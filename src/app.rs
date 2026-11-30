@@ -67,13 +67,14 @@ struct ImportState {
     title: String,
 }
 
-/// A place the user can navigate back to.
+/// A place the user can navigate back or forward to.
 #[derive(Clone)]
 enum Loc {
     Home,
     Search,
     Playlist(OpenPlaylist),
     Artist(u64),
+    Import(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -240,6 +241,7 @@ pub struct App {
     search_pending: Option<Instant>,
     search_tab: SearchTab,
     history: Vec<Loc>,
+    forward_history: Vec<Loc>,
     current_artist: Option<u64>,
     artist_pages: HashMap<u64, ArtistPage>,
     artist_all_tracks: bool,
@@ -431,6 +433,7 @@ impl App {
             search_pending: None,
             search_tab: SearchTab::All,
             history: Vec::new(),
+            forward_history: Vec::new(),
             current_artist: None,
             artist_pages: HashMap::new(),
             artist_all_tracks: false,
@@ -797,7 +800,8 @@ impl App {
                     self.search_tab = SearchTab::All;
                     self.results = Some(results);
                     self.search_loading = false;
-                    self.view = View::Search;
+                    // perform_search already opened the view; a late reply must not
+                    // undo Back/Forward navigation in the meantime.
                 }
                 Ev::SpotifyPlaylist(id) => self.start_import(id),
                 Ev::Open(opened, false) => match opened {
@@ -1527,7 +1531,7 @@ impl App {
         match self.view {
             View::Search => Loc::Search,
             View::Artist => self.current_artist.map(Loc::Artist).unwrap_or(Loc::Home),
-            View::Import => Loc::Home,
+            View::Import => Loc::Import(self.import_job),
             View::Playlists => self
                 .open_playlist
                 .clone()
@@ -1538,6 +1542,7 @@ impl App {
 
     fn push_history(&mut self) {
         self.now_open = false;
+        self.forward_history.clear();
         let here = self.current_loc();
         self.history.push(here);
         if self.history.len() > 40 {
@@ -1546,29 +1551,61 @@ impl App {
     }
 
     fn go_back(&mut self) {
-        match self.history.pop() {
-            Some(Loc::Search) => {
+        if let Some(loc) = self.history.pop() {
+            self.forward_history.push(self.current_loc());
+            self.restore_loc(loc);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(loc) = self.forward_history.pop() {
+            self.history.push(self.current_loc());
+            self.restore_loc(loc);
+        }
+    }
+
+    fn restore_loc(&mut self, loc: Loc) {
+        self.now_open = false;
+        self.search_pending = None;
+        match loc {
+            Loc::Search => {
                 self.view = View::Search;
                 self.open_playlist = None;
             }
-            Some(Loc::Artist(id)) => {
+            Loc::Artist(id) => {
                 self.view = View::Artist;
                 self.current_artist = Some(id);
                 self.open_playlist = None;
             }
-            Some(Loc::Playlist(open)) => {
+            Loc::Playlist(open) => {
                 self.request_collection(&open.uuid);
                 self.open_playlist = Some(open);
                 self.view = View::Playlists;
             }
-            Some(Loc::Home) | None => self.go_home(),
+            Loc::Import(job) if self.import.as_ref().is_some_and(|state| state.job == job) => {
+                self.view = View::Import;
+                self.open_playlist = None;
+            }
+            Loc::Home | Loc::Import(_) => {
+                self.view = View::Playlists;
+                self.open_playlist = None;
+            }
         }
     }
 
     fn go_home(&mut self) {
+        if self.view != View::Playlists || self.open_playlist.is_some() {
+            self.push_history();
+        }
+        self.restore_loc(Loc::Home);
+    }
+
+    fn go_search(&mut self) {
+        if self.view != View::Search {
+            self.push_history();
+        }
         self.now_open = false;
-        self.history.clear();
-        self.view = View::Playlists;
+        self.view = View::Search;
         self.open_playlist = None;
     }
 
@@ -1963,6 +2000,8 @@ impl App {
         self.cfg.save();
         self.dirty = false;
         self.user = None;
+        self.history.clear();
+        self.forward_history.clear();
         self.playlists.clear();
         self.open_playlist = None;
         self.results = None;
@@ -2088,8 +2127,7 @@ impl App {
                 self.search_pending = None;
                 self.perform_search(false);
             } else {
-                self.view = View::Search;
-                self.now_open = false;
+                self.go_search();
                 self.search_pending = Some(Instant::now());
             }
         }
@@ -2710,8 +2748,7 @@ impl App {
             return;
         }
         self.search_loading = true;
-        self.view = View::Search;
-        self.now_open = false;
+        self.go_search();
         if let Some(link) = link::parse(&query) {
             if link.service == link::Service::Spotify && link.kind == link::Kind::Playlist {
                 self.last_query = query;
@@ -5019,7 +5056,38 @@ fn toast_kind(message: &str) -> (&'static str, Color32) {
     }
 }
 
+/// Consume both edges before egui derives pointer/drag state from the events.
+fn navigation_input(input: &mut egui::RawInput, mut navigate: impl FnMut(egui::PointerButton)) {
+    input.events.retain(|event| {
+        if let egui::Event::PointerButton {
+            button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2),
+            pressed,
+            ..
+        } = event
+        {
+            if *pressed {
+                navigate(*button);
+            }
+            false
+        } else {
+            true
+        }
+    });
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        navigation_input(input, |button| {
+            if self.user.is_some() {
+                match button {
+                    egui::PointerButton::Extra1 => self.go_back(),
+                    egui::PointerButton::Extra2 => self.go_forward(),
+                    _ => unreachable!(),
+                }
+            }
+        });
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.pl.manager.stop_all();
         self.remember_position();
@@ -6617,6 +6685,70 @@ mod debug_shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_buttons_navigate_once_without_leaking_pointer_state() {
+        let ctx = egui::Context::default();
+        let mut navigations = Vec::new();
+        for button in [egui::PointerButton::Extra1, egui::PointerButton::Extra2] {
+            // Press, hold/move, release: none of these may become a UI drag/click.
+            for pressed in [Some(true), None, Some(false)] {
+                let pos = egui::pos2(20.0, 30.0);
+                let mut input = egui::RawInput::default();
+                input.events.push(egui::Event::PointerMoved(pos));
+                if let Some(pressed) = pressed {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                navigation_input(&mut input, |button| navigations.push(button));
+                let _ = ctx.run(input, |ctx| {
+                    ctx.input(|i| {
+                        assert!(!i.pointer.any_down());
+                        assert!(!i.pointer.any_pressed());
+                        assert!(!i.pointer.any_released());
+                        assert!(!i.pointer.any_click());
+                    });
+                });
+            }
+        }
+        assert_eq!(navigations, [egui::PointerButton::Extra1, egui::PointerButton::Extra2]);
+    }
+
+    #[test]
+    fn side_button_filter_preserves_other_input_and_navigation_order() {
+        let button_event = |button, pressed| egui::Event::PointerButton {
+            pos: egui::pos2(20.0, 30.0),
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let ordinary = vec![
+            button_event(egui::PointerButton::Primary, true),
+            button_event(egui::PointerButton::Primary, false),
+            button_event(egui::PointerButton::Secondary, true),
+            button_event(egui::PointerButton::Middle, true),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 40.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("search".into()),
+        ];
+        let mut input = egui::RawInput::default();
+        input.events = ordinary.clone();
+        input.events.insert(1, button_event(egui::PointerButton::Extra2, true));
+        input.events.insert(2, button_event(egui::PointerButton::Extra2, false));
+        input.events.push(button_event(egui::PointerButton::Extra1, true));
+        input.events.push(button_event(egui::PointerButton::Extra1, false));
+        let mut navigations = Vec::new();
+        navigation_input(&mut input, |button| navigations.push(button));
+        assert_eq!(input.events, ordinary);
+        assert_eq!(navigations, [egui::PointerButton::Extra2, egui::PointerButton::Extra1]);
+    }
 
     #[test]
     fn sizes_read_naturally() {
