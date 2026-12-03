@@ -105,7 +105,11 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    // With vsync, drawing on Wayland waits until the compositor shows the window. For a hidden one
+    // that never happens: the whole loop would stand still (no next song, no answer to "close",
+    // which holds up a shutdown). `App::update` limits the frame rate instead.
+    let vsync = !app::on_wayland();
+    let options = eframe::NativeOptions { viewport, vsync, ..Default::default() };
 
     eframe::run_native(
         "oxytide",

@@ -87,6 +87,10 @@ pub enum Cmd {
     AlbumInfo {
         id: u64,
     },
+    /// The picture of an artist, for Discord.
+    ArtistPicture {
+        id: u64,
+    },
     /// Lyrics and credits for the full-screen player.
     LoadTrackInfo {
         track_id: u64,
@@ -184,6 +188,15 @@ pub enum Ev {
     },
     /// What an album is (single, EP, album), when it came out and how many tracks it has;
     /// `None` if it could not be found out.
+    /// An artist's picture (`None`: there is none, or it could not be loaded).
+    ArtistPicture {
+        id: u64,
+        picture: Option<String>,
+    },
+    /// The next song could not be looked up for preloading.
+    PreloadFailed {
+        track_id: u64,
+    },
     AlbumMeta {
         id: u64,
         meta: Option<crate::presence::AlbumMeta>,
@@ -262,6 +275,7 @@ async fn worker(
             | Cmd::LoadArtist { .. }
             | Cmd::Radio { .. }
             | Cmd::AlbumInfo { .. }
+            | Cmd::ArtistPicture { .. }
             | Cmd::Search(_) => {
                 let (client, ev) = (client.clone(), ev.clone());
                 tokio::spawn(read_only(client, cmd, ev));
@@ -280,6 +294,7 @@ async fn worker(
             | Cmd::LoadArtist { .. }
             | Cmd::Radio { .. }
             | Cmd::AlbumInfo { .. }
+            | Cmd::ArtistPicture { .. }
             | Cmd::Search(_) => unreachable!("handled above"),
             Cmd::SetLiked { track_id, liked } => {
                 if let Err(e) = client.set_liked(track_id, liked).await {
@@ -442,8 +457,11 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
                     let _ = ev.send(Ev::StreamFailed { track_id, message: e.to_string() });
                 }
             }
-            // a failed preload just means no smooth transition
-            Err(e) if preload => log::warn!("preload resolve failed: {e:#}"),
+            // the app tries again a little later
+            Err(e) if preload => {
+                log::warn!("preload resolve failed: {e:#}");
+                let _ = ev.send(Ev::PreloadFailed { track_id });
+            }
             Err(e) => {
                 log::warn!("stream failed: {e:#}");
                 let _ = ev.send(Ev::StreamFailed { track_id, message: e.to_string() });
@@ -481,6 +499,16 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>) {
                 }
             };
             let _ = ev.send(Ev::AlbumMeta { id, meta });
+        }
+        Cmd::ArtistPicture { id } => {
+            let picture = match client.artist_info(id).await {
+                Ok(artist) => artist.picture,
+                Err(e) => {
+                    log::warn!("artist picture failed: {e:#}");
+                    None
+                }
+            };
+            let _ = ev.send(Ev::ArtistPicture { id, picture });
         }
         Cmd::Search(query) => match client.search(&query).await {
             Ok(results) => {

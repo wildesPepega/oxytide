@@ -31,6 +31,8 @@ pub enum DiscordCmd {
     SetTrack {
         info: Info,
         art_url: String,
+        /// The picture of the main artist (the small round image), empty when there is none.
+        artist_url: String,
         url: String,
     },
     /// The texts of the status (templates), and what is shown around them.
@@ -54,6 +56,7 @@ pub enum DiscordCmd {
 struct Track {
     info: Info,
     art_url: String,
+    artist_url: String,
     url: String,
 }
 
@@ -185,12 +188,15 @@ impl Worker {
                 self.want = false;
                 self.close();
             }
-            DiscordCmd::SetTrack { info, art_url, url } => {
-                let track = Track { info, art_url, url };
+            DiscordCmd::SetTrack { info, art_url, artist_url, url } => {
+                let track = Track { info, art_url, artist_url, url };
                 if track != self.now.track {
+                    // a new track starts from the beginning; more details about the same one
+                    // (the artist's picture arrives later) leave the clock alone
+                    if track.url != self.now.track.url {
+                        self.now.start_epoch = now_epoch();
+                    }
                     self.now.track = track;
-                    // a new track starts from the beginning
-                    self.now.start_epoch = now_epoch();
                 }
             }
             DiscordCmd::SetPlaying { playing, position } => {
@@ -372,6 +378,12 @@ fn build_activity(now: &Now) -> activity::Activity<'static> {
         if !hover.is_empty() {
             assets = assets.large_text(fit(&hover));
         }
+        if !t.artist_url.is_empty() {
+            assets = assets.small_image(t.artist_url.clone());
+            if !t.info.main_artist.is_empty() {
+                assets = assets.small_text(fit(&t.info.main_artist));
+            }
+        }
         act = act.assets(assets);
     }
 
@@ -405,6 +417,7 @@ mod tests {
                     ..Default::default()
                 },
                 art_url: "https://example.invalid/c.jpg".into(),
+                artist_url: "https://example.invalid/a.jpg".into(),
                 url: "https://tidal.com/browse/track/1".into(),
             },
             playing,
@@ -418,12 +431,35 @@ mod tests {
     }
 
     #[test]
-    fn the_default_status_is_title_release_and_album() {
+    fn the_default_status_is_title_artist_and_release() {
         let v = json(&now(true));
-        assert_eq!(v["state"], "Album: Static Bloom");
+        assert_eq!(v["name"], "Neon Orchard");
+        assert_eq!(v["state"], "Neon Orchard");
         assert_eq!(v["details"], "Slow Voltage");
-        assert_eq!(v["assets"]["large_text"], "Static Bloom");
+        assert_eq!(v["assets"]["large_text"], "Album: Static Bloom");
         assert_eq!(v["buttons"][0]["label"], "Listen on TIDAL");
+    }
+
+    #[test]
+    fn the_artist_is_the_small_picture() {
+        let v = json(&now(true));
+        assert_eq!(v["assets"]["small_image"], "https://example.invalid/a.jpg");
+        assert_eq!(v["assets"]["small_text"], "Neon Orchard");
+        let mut n = now(true);
+        n.track.artist_url.clear();
+        let v = json(&n);
+        assert!(v["assets"].get("small_image").is_none());
+        assert!(v["assets"].get("small_text").is_none());
+    }
+
+    #[test]
+    fn a_late_artist_picture_does_not_restart_the_clock() {
+        let mut w = Worker::new(false);
+        w.now = now(true);
+        let t = w.now.track.clone();
+        w.apply(DiscordCmd::SetTrack { info: t.info, art_url: t.art_url, artist_url: "https://example.invalid/b.jpg".into(), url: t.url });
+        assert_eq!(w.now.start_epoch, 1_000_000);
+        assert_eq!(w.now.track.artist_url, "https://example.invalid/b.jpg");
     }
 
     #[test]

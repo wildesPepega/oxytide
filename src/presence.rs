@@ -24,10 +24,10 @@ pub struct DiscordFormat {
 impl Default for DiscordFormat {
     fn default() -> Self {
         Self {
-            name: "{title} by {artist}".into(),
+            name: "{artist}".into(),
             details: "{title}".into(),
-            state: "{release}".into(),
-            hover: "{album}".into(),
+            state: "{artist}".into(),
+            hover: "{release}".into(),
             button_label: "Listen on TIDAL".into(),
             show_button: true,
             show_time: true,
@@ -212,13 +212,13 @@ mod tests {
     }
 
     #[test]
-    fn the_default_format_is_what_the_status_always_said() {
+    fn the_default_format_shows_artist_title_and_release() {
         let f = DiscordFormat::default();
         let i = song();
-        assert_eq!(render(&f.name, &i), "Slow Voltage by Neon Orchard, Kite Harbor");
+        assert_eq!(render(&f.name, &i), "Neon Orchard, Kite Harbor");
         assert_eq!(render(&f.details, &i), "Slow Voltage");
-        assert_eq!(render(&f.state, &i), "Album: Static Bloom");
-        assert_eq!(render(&f.hover, &i), "Static Bloom");
+        assert_eq!(render(&f.state, &i), "Neon Orchard, Kite Harbor");
+        assert_eq!(render(&f.hover, &i), "Album: Static Bloom");
     }
 
     #[test]
@@ -281,7 +281,7 @@ mod tests {
         // missing fields fall back to the defaults
         let partial: DiscordFormat = serde_json::from_str(r#"{"details":"x"}"#).unwrap();
         assert_eq!(partial.details, "x");
-        assert_eq!(partial.state, "{release}");
+        assert_eq!(partial.state, "{artist}");
         assert!(partial.show_button);
     }
 }

@@ -224,6 +224,8 @@ pub struct App {
     /// Which text field of the Discord settings was used last (a clicked variable goes there).
     discord_focus: usize,
     album_asked: HashSet<u64>,
+    /// Pictures of artists whose songs did not bring one along (`None`: asked, nothing there yet).
+    artist_pics: HashMap<u64, Option<String>>,
     /// A song whose Discord line waits for its album's type: (track id, since when).
     discord_wait: Option<(u64, Instant)>,
 
@@ -302,6 +304,8 @@ pub struct App {
     unmuted_volume: f32,
     /// The upcoming track handed to the audio engine: (queue index, shuffle position, track id).
     preload: Option<(usize, Option<usize>, u64)>,
+    /// Preloading failed: not again before this moment.
+    preload_retry: Option<Instant>,
     updater: Updater,
     update: UpdateState,
     overlay: crate::overlay::Overlay,
@@ -325,6 +329,10 @@ pub struct App {
     system: System,
     /// The window is hidden (in the tray).
     window_hidden: bool,
+    /// When the last frame began.
+    frame_at: Instant,
+    /// When the window was hidden last.
+    hidden_at: Instant,
     /// Quit for real, even with "close to tray".
     quitting: bool,
     /// What the desktop's media controls were last told: (track id, playing).
@@ -420,6 +428,7 @@ impl App {
             discord_quality: String::new(),
             discord_focus: 1,
             album_asked: HashSet::new(),
+            artist_pics: HashMap::new(),
             discord_wait: None,
             user,
             device_code: None,
@@ -483,6 +492,7 @@ impl App {
             search_popup_rect: egui::Rect::NOTHING,
             unmuted_volume: 0.8,
             preload: None,
+            preload_retry: None,
             now_open: false,
             now_tab: NowTab::Lyrics,
             info_for: None,
@@ -509,6 +519,8 @@ impl App {
             cover_preview: None,
             system: System::new(cc),
             window_hidden: false,
+            frame_at: Instant::now(),
+            hidden_at: Instant::now(),
             quitting: false,
             sys_sent: None,
             sys_dirty: false,
@@ -682,6 +694,8 @@ impl App {
                     }
                 }
                 Ev::AlbumMeta { id, meta } => self.album_meta_known(id, meta),
+                Ev::ArtistPicture { id, picture } => self.artist_picture_known(id, picture),
+                Ev::PreloadFailed { track_id } => self.preload_failed(track_id),
                 Ev::Info(message) => self.toast(message),
                 Ev::Home(sections) => {
                     self.home = sections;
@@ -945,6 +959,7 @@ impl App {
                         self.net.send(Cmd::ResolveTrack { track_id, preload: true });
                     }
                 }
+                AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Ended => {
                     if self.loading.is_none() {
                         if self.sleep == Some(Sleep::EndOfTrack) {
@@ -1216,6 +1231,13 @@ impl App {
     /// moment for the answer).
     fn discord_track(&mut self, track: &Track, quality: &str) {
         self.discord_quality = quality.to_string();
+        // the artist's picture, if the song did not bring it along
+        if let Some(artist) = track.artist_list().into_iter().next() {
+            if artist.picture.is_none() && artist.id != 0 && !self.artist_pics.contains_key(&artist.id) {
+                self.artist_pics.insert(artist.id, None);
+                self.net.send(Cmd::ArtistPicture { id: artist.id });
+            }
+        }
         let Some(album_id) = track.album.as_ref().map(|a| a.id).filter(|id| *id != 0) else {
             self.send_discord_track(track, None);
             return;
@@ -1253,11 +1275,39 @@ impl App {
         self.discord.send(DiscordCmd::SetTrack {
             info: self.presence_info(track, meta),
             art_url: track.cover_url(COVER_NOW).unwrap_or_default(),
+            artist_url: self.artist_picture(track).unwrap_or_default(),
             url: track
                 .url
                 .clone()
                 .unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", track.id)),
         });
+    }
+
+    /// The picture of a song's main artist, as far as it is known.
+    fn artist_picture(&self, track: &Track) -> Option<String> {
+        let mut artist = track.artist_list().into_iter().next()?;
+        if artist.picture.is_none() {
+            artist.picture = self.artist_pics.get(&artist.id).cloned().flatten();
+        }
+        artist.picture_url(320)
+    }
+
+    /// An artist's picture arrived: add it to the status if that artist is playing.
+    fn artist_picture_known(&mut self, id: u64, picture: Option<String>) {
+        let Some(picture) = picture.filter(|p| !p.is_empty()) else {
+            // nothing: ask again with the artist's next song
+            self.artist_pics.remove(&id);
+            return;
+        };
+        self.artist_pics.insert(id, Some(picture));
+        // (a song that still waits for its album's details is sent with the picture anyway)
+        if self.discord_wait.is_some() || self.loading.is_some() {
+            return;
+        }
+        if let Some(track) = self.current.clone().filter(|t| t.artist_list().first().map(|a| a.id) == Some(id)) {
+            let meta = track.album.as_ref().and_then(|a| self.album_meta.get(&a.id)).cloned().flatten();
+            self.send_discord_track(&track, meta.as_ref());
+        }
     }
 
     /// The album's details arrived (or did not): send the waiting song now.
@@ -1289,9 +1339,21 @@ impl App {
         }
     }
 
+    /// The next song could not be fetched ahead of time: try again in a moment, so there is no
+    /// gap at the end of this one.
+    fn preload_failed(&mut self, track_id: u64) {
+        if self.preload.is_some_and(|(_, _, id)| id == track_id) {
+            self.preload = None;
+            self.preload_retry = Some(Instant::now() + Duration::from_secs(5));
+        }
+    }
+
     /// Keep the audio engine's next track in line with the queue, so it can
     /// crossfade or play gaplessly into it.
     fn refresh_preload(&mut self) {
+        if self.preload_retry.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
         if self.current.is_none() || self.finished {
             return;
         }
@@ -1878,10 +1940,18 @@ impl App {
             }
         }
 
+        // a window we hid that has the focus again was brought back by the desktop itself
+        if self.window_hidden
+            && self.hidden_at.elapsed() > HIDE_SETTLE
+            && ctx.input(|i| i.viewport().focused == Some(true))
+        {
+            self.window_hidden = false;
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
             && self.cfg.close_to_tray
             && self.system.tray_active()
+            && !closing_for_good(self.window_hidden, self.hidden_at.elapsed(), session_ending)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_window(ctx);
@@ -1949,6 +2019,7 @@ impl App {
 
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.window_hidden = true;
+        self.hidden_at = Instant::now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         // Wayland can't hide a window, only minimise it ...
         if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -4308,7 +4379,7 @@ impl App {
                     self.touch();
                 }
                 ui.label(
-                    RichText::new("Shows what you are listening to in Discord, with cover art, progress and a button to open it on TIDAL.")
+                    RichText::new("Shows what you are listening to in Discord, with cover art, the artist's picture, progress and a button to open it on TIDAL.")
                         .color(TEXT_DIM),
                 );
                 ui.add_space(10.0);
@@ -4335,10 +4406,10 @@ impl App {
                 ui.add_space(8.0);
                 let before = self.cfg.discord_format.clone();
                 let fields: [(&str, &str); 5] = [
-                    ("Status name (“Listening to …”)", "{title} by {artist}"),
+                    ("Status name (“Listening to …”)", "{artist}"),
                     ("Line 1", "{title}"),
-                    ("Line 2", "{release}"),
-                    ("Cover hover text", "{album}"),
+                    ("Line 2", "{artist}"),
+                    ("Cover hover text", "{release}"),
                     ("Button text", "Listen on TIDAL"),
                 ];
                 for (i, (label, hint)) in fields.iter().enumerate() {
@@ -5095,6 +5166,12 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // no vsync there (see `main`): do not draw faster than a screen can show
+        if on_wayland() {
+            let gap = if self.window_hidden { HIDDEN_FRAME_GAP } else { FRAME_GAP };
+            std::thread::sleep(gap.saturating_sub(self.frame_at.elapsed()));
+        }
+        self.frame_at = Instant::now();
         #[cfg(debug_assertions)]
         self.debug_shot(ctx);
         self.sync_budget = 24;
@@ -5340,6 +5417,48 @@ impl eframe::App for App {
 }
 
 // ------------------------------------------------------------- free helpers
+
+/// The shortest time between two frames on Wayland, and the same while the window is hidden.
+const FRAME_GAP: Duration = Duration::from_micros(6_900);
+const HIDDEN_FRAME_GAP: Duration = Duration::from_millis(100);
+/// Hiding takes the desktop a moment; until then a second click on "close" can still arrive.
+const HIDE_SETTLE: Duration = Duration::from_secs(2);
+
+/// Does the window live on Wayland?
+pub fn on_wayland() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+/// Is the desktop logging out or shutting down?
+fn session_ending() -> bool {
+    #[cfg(target_os = "linux")]
+    if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("KDE"))) {
+        return crate::kwin::session_ending();
+    }
+    false
+}
+
+/// A request to close the window that must end the app instead of sending it to the tray: nobody
+/// can click "close" on a hidden window, so that is the session ending; a visible one has to ask.
+fn closing_for_good(hidden: bool, hidden_for: Duration, session_ending: impl Fn() -> bool) -> bool {
+    (hidden && hidden_for > HIDE_SETTLE) || session_ending()
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn closing_ends_the_app_only_when_the_session_ends() {
+        let long = Duration::from_secs(60);
+        // the close button, also clicked twice
+        assert!(!closing_for_good(false, long, || false));
+        assert!(!closing_for_good(true, Duration::from_millis(300), || false));
+        // shutdown, in the tray or with the window open
+        assert!(closing_for_good(true, long, || false));
+        assert!(closing_for_good(false, long, || true));
+    }
+}
 
 /// A size on disk, measured every few seconds on a thread of its own: walking a cache with
 /// thousands of files must not stall the frame.

@@ -111,6 +111,8 @@ pub enum AudioEv {
         track_id: u64,
         preload: bool,
     },
+    /// The next track could not be downloaded ahead of time.
+    PreloadFailed { track_id: u64 },
     Ended,
     /// The sleep timer ran out and playback was faded out and paused (`ended`: the song ended
     /// during the fade, nothing is loaded any more).
@@ -173,6 +175,15 @@ impl Deck {
 /// so the next track starts on the planned sample, not on the next tick.
 const LOOKAHEAD: f64 = 0.12;
 
+/// How long a finished song waits for a next track that is still downloading, before the app
+/// starts that track anew.
+const PRELOAD_GRACE: Duration = Duration::from_secs(8);
+
+/// Keep waiting for the next track's download? Starting it over would throw away what has arrived.
+fn wait_for_preload(downloading: bool, ended_for: Duration) -> bool {
+    downloading && ended_for < PRELOAD_GRACE
+}
+
 /// The next track, while it downloads.
 struct Pending {
     id: u64,
@@ -218,6 +229,8 @@ struct Engine {
     jobs_rx: Receiver<Job>,
     next_id: u64,
     last_progress: Instant,
+    /// The song is over, but the next one is still downloading: since when.
+    ended_at: Option<Instant>,
     /// When the sleep timer runs out, and when its fade-out is over.
     sleep_at: Option<Instant>,
     sleep_fade: Option<Instant>,
@@ -241,6 +254,7 @@ impl Engine {
             jobs_rx,
             next_id: 0,
             last_progress: Instant::now(),
+            ended_at: None,
             sleep_at: None,
             sleep_fade: None,
         }
@@ -479,7 +493,9 @@ impl Engine {
                     }
                     Err(e) => {
                         log::warn!("preload failed: {e}");
-                        self.next = None;
+                        if let Some(next) = self.next.take() {
+                            let _ = ev.send(AudioEv::PreloadFailed { track_id: next.track.id });
+                        }
                     }
                 }
             }
@@ -567,7 +583,15 @@ impl Engine {
             }
         }
 
-        if ended {
+        if !ended {
+            self.ended_at = None;
+        } else {
+            let since = self.ended_at.get_or_insert_with(Instant::now).elapsed();
+            let downloading = self.next.as_ref().is_some_and(|n| n.bytes.is_none());
+            if wait_for_preload(downloading, since) {
+                return;
+            }
+            self.ended_at = None;
             // Report the end once; the UI decides what comes next.
             self.cur = None;
             let _ = ev.send(AudioEv::Ended);
@@ -855,6 +879,18 @@ fn download(url: &str) -> Result<Vec<u8>> {
         ));
     }
     Ok(resp.bytes().context("reading audio data")?.to_vec())
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_song_waits_for_a_running_download_but_not_forever() {
+        assert!(wait_for_preload(true, Duration::ZERO));
+        assert!(!wait_for_preload(true, PRELOAD_GRACE));
+        assert!(!wait_for_preload(false, Duration::ZERO));
+    }
 }
 
 #[cfg(test)]
