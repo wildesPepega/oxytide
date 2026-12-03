@@ -1,7 +1,7 @@
 //! Desktop integration: media keys / system media controls and the tray icon.
 //!
 //! - Media keys and the "now playing" widgets of the desktop go through
-//!   `souvlaki`: MPRIS on Linux (KDE, GNOME, Waybar's `mpris` module,
+//!   `mpris` on Linux (KDE, GNOME, Noctalia, Waybar's `mpris` module,
 //!   `playerctl`, …) and the System Media Transport Controls on Windows.
 //! - The tray icon is a StatusNotifierItem on Linux (KDE, Waybar, GNOME with
 //!   the AppIndicator extension, …) and a notification-area icon on Windows.
@@ -10,9 +10,7 @@
 //! frame; the senders wake the UI so it also reacts while hidden.
 
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
-
-use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection};
+use std::time::Instant;
 
 use crate::desktop::ICON_PNG;
 
@@ -74,11 +72,14 @@ pub struct System {
     notifier: Notifier,
     rx: Receiver<SysEvent>,
     hwnd: Option<*mut std::ffi::c_void>,
-    media: Option<MediaControls>,
+    media: Option<media::Media>,
     tray: Option<tray::Tray>,
     /// Last state pushed to the desktop, to resend it after (re)enabling.
     now: Option<NowPlaying>,
     playback: Option<(bool, f64)>,
+    playback_at: Instant,
+    #[cfg(target_os = "linux")]
+    visualizer: Option<crate::visualizer::Visualizer>,
 }
 
 impl System {
@@ -97,6 +98,9 @@ impl System {
             tray: None,
             now: None,
             playback: None,
+            playback_at: Instant::now(),
+            #[cfg(target_os = "linux")]
+            visualizer: None,
         }
     }
 
@@ -123,45 +127,29 @@ impl System {
             log::warn!("no window handle for the media controls");
             return;
         }
-        let config = PlatformConfig {
-            dbus_name: "oxytide",
-            display_name: "Oxytide",
-            hwnd: self.hwnd,
-        };
-        let mut controls = match MediaControls::new(config) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("media controls unavailable: {e:?}");
-                return;
-            }
-        };
         let notifier = self.notifier.clone();
-        let attached = controls.attach(move |event| {
-            let sys = match event {
-                MediaControlEvent::Play => SysEvent::Play,
-                MediaControlEvent::Pause => SysEvent::Pause,
-                MediaControlEvent::Toggle => SysEvent::Toggle,
-                MediaControlEvent::Next => SysEvent::Next,
-                MediaControlEvent::Previous => SysEvent::Previous,
-                MediaControlEvent::Stop => SysEvent::Stop,
-                MediaControlEvent::Seek(SeekDirection::Forward) => SysEvent::SeekBy(10.0),
-                MediaControlEvent::Seek(SeekDirection::Backward) => SysEvent::SeekBy(-10.0),
-                MediaControlEvent::SeekBy(SeekDirection::Forward, d) => SysEvent::SeekBy(d.as_secs_f64()),
-                MediaControlEvent::SeekBy(SeekDirection::Backward, d) => SysEvent::SeekBy(-d.as_secs_f64()),
-                MediaControlEvent::SetPosition(MediaPosition(d)) => SysEvent::SeekTo(d.as_secs_f64()),
-                MediaControlEvent::Raise => SysEvent::Show,
-                MediaControlEvent::Quit => SysEvent::Quit,
-                MediaControlEvent::SetVolume(_) | MediaControlEvent::OpenUri(_) => return,
-            };
-            notifier.send(sys);
-        });
-        if let Err(e) = attached {
-            log::warn!("media controls unavailable: {e:?}");
-            return;
-        }
+        let Some(controls) = media::Media::start(self.hwnd, move |event| notifier.send(event)) else { return };
         self.media = Some(controls);
         self.push_now();
         self.push_playback();
+    }
+
+    /// Let Noctalia's audio visualizer hear the output Oxytide plays on.
+    #[cfg(target_os = "linux")]
+    pub fn set_visualizer(&mut self, on: bool) {
+        if !on {
+            self.visualizer = None;
+        } else if self.visualizer.is_none() {
+            let playing = self.playback.is_some_and(|(playing, _)| playing);
+            self.visualizer = crate::visualizer::Visualizer::start(playing);
+        }
+    }
+
+    /// Is the song somewhere else than the desktop believes (a restart, a stall while loading)?
+    pub fn drifted(&self, position: f64) -> bool {
+        let Some((playing, sent)) = self.playback else { return false };
+        let expected = if playing { sent + self.playback_at.elapsed().as_secs_f64() } else { sent };
+        (position - expected).abs() > 1.5
     }
 
     /// Show or remove the tray icon.
@@ -184,7 +172,12 @@ impl System {
 
     /// Playing/paused and the current position in seconds.
     pub fn set_playback(&mut self, playing: bool, position: f64) {
+        #[cfg(target_os = "linux")]
+        if let Some(visualizer) = &self.visualizer {
+            visualizer.set_playing(playing);
+        }
         self.playback = Some((playing, position));
+        self.playback_at = Instant::now();
         self.push_playback();
         if let Some(tray) = &self.tray {
             tray.set_playing(playing);
@@ -192,38 +185,18 @@ impl System {
     }
 
     fn push_now(&mut self) {
-        let (Some(media), Some(now)) = (self.media.as_mut(), self.now.as_ref()) else { return };
-        let result = media.set_metadata(MediaMetadata {
-            title: non_empty(&now.title),
-            artist: non_empty(&now.artist),
-            album: non_empty(&now.album),
-            cover_url: non_empty(&now.cover_url),
-            duration: (now.duration > 0.0).then(|| Duration::from_secs_f64(now.duration)),
-        });
-        if let Err(e) = result {
-            log::debug!("media metadata failed: {e:?}");
-        }
+        let Some(media) = self.media.as_mut() else { return };
+        media.set_track(self.now.clone());
     }
 
     fn push_playback(&mut self) {
         let Some(media) = self.media.as_mut() else { return };
-        let playback = match (&self.now, self.playback) {
-            (None, _) | (_, None) => MediaPlayback::Stopped,
-            (Some(_), Some((playing, position))) => {
-                let progress = Some(MediaPosition(Duration::from_secs_f64(position.max(0.0))));
-                if playing {
-                    MediaPlayback::Playing { progress }
-                } else {
-                    MediaPlayback::Paused { progress }
-                }
-            }
-        };
-        if let Err(e) = media.set_playback(playback) {
-            log::debug!("media playback state failed: {e:?}");
-        }
+        let (playing, position) = self.playback.unwrap_or_default();
+        media.set_playback(self.now.is_some(), playing, position);
     }
 }
 
+#[cfg(windows)]
 fn non_empty(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
@@ -248,6 +221,113 @@ fn icon_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
     let image = image.resize(size, size, image::imageops::FilterType::Lanczos3).to_rgba8();
     let (w, h) = image.dimensions();
     Some((image.into_raw(), w, h))
+}
+
+// ------------------------------------------------------------ Media controls
+
+#[cfg(target_os = "linux")]
+mod media {
+    use super::{NowPlaying, SysEvent};
+
+    pub struct Media(crate::mpris::Mpris);
+
+    impl Media {
+        pub fn start(_hwnd: Option<*mut std::ffi::c_void>, send: impl Fn(SysEvent) + Send + Sync + 'static) -> Option<Self> {
+            crate::mpris::Mpris::start(send).map(Self)
+        }
+
+        pub fn set_track(&mut self, now: Option<NowPlaying>) {
+            self.0.set_track(now);
+        }
+
+        pub fn set_playback(&mut self, _loaded: bool, playing: bool, position: f64) {
+            self.0.set_playback(playing, position);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod media {
+    use std::time::Duration;
+
+    use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection};
+
+    use super::{non_empty, NowPlaying, SysEvent};
+
+    pub struct Media(MediaControls);
+
+    impl Media {
+        pub fn start(hwnd: Option<*mut std::ffi::c_void>, send: impl Fn(SysEvent) + Send + Sync + 'static) -> Option<Self> {
+            let config = PlatformConfig { dbus_name: "oxytide", display_name: "Oxytide", hwnd };
+            let mut controls = MediaControls::new(config).map_err(|e| log::warn!("media controls unavailable: {e:?}")).ok()?;
+            controls
+                .attach(move |event| {
+                    let sys = match event {
+                        MediaControlEvent::Play => SysEvent::Play,
+                        MediaControlEvent::Pause => SysEvent::Pause,
+                        MediaControlEvent::Toggle => SysEvent::Toggle,
+                        MediaControlEvent::Next => SysEvent::Next,
+                        MediaControlEvent::Previous => SysEvent::Previous,
+                        MediaControlEvent::Stop => SysEvent::Stop,
+                        MediaControlEvent::Seek(SeekDirection::Forward) => SysEvent::SeekBy(10.0),
+                        MediaControlEvent::Seek(SeekDirection::Backward) => SysEvent::SeekBy(-10.0),
+                        MediaControlEvent::SeekBy(SeekDirection::Forward, d) => SysEvent::SeekBy(d.as_secs_f64()),
+                        MediaControlEvent::SeekBy(SeekDirection::Backward, d) => SysEvent::SeekBy(-d.as_secs_f64()),
+                        MediaControlEvent::SetPosition(MediaPosition(d)) => SysEvent::SeekTo(d.as_secs_f64()),
+                        MediaControlEvent::Raise => SysEvent::Show,
+                        MediaControlEvent::Quit => SysEvent::Quit,
+                        MediaControlEvent::SetVolume(_) | MediaControlEvent::OpenUri(_) => return,
+                    };
+                    send(sys);
+                })
+                .map_err(|e| log::warn!("media controls unavailable: {e:?}"))
+                .ok()?;
+            Some(Self(controls))
+        }
+
+        pub fn set_track(&mut self, now: Option<NowPlaying>) {
+            let Some(now) = now else { return };
+            let result = self.0.set_metadata(MediaMetadata {
+                title: non_empty(&now.title),
+                artist: non_empty(&now.artist),
+                album: non_empty(&now.album),
+                cover_url: non_empty(&now.cover_url),
+                duration: (now.duration > 0.0).then(|| Duration::from_secs_f64(now.duration)),
+            });
+            if let Err(e) = result {
+                log::debug!("media metadata failed: {e:?}");
+            }
+        }
+
+        pub fn set_playback(&mut self, loaded: bool, playing: bool, position: f64) {
+            let progress = Some(MediaPosition(Duration::from_secs_f64(position.max(0.0))));
+            let playback = match (loaded, playing) {
+                (false, _) => MediaPlayback::Stopped,
+                (true, true) => MediaPlayback::Playing { progress },
+                (true, false) => MediaPlayback::Paused { progress },
+            };
+            if let Err(e) = self.0.set_playback(playback) {
+                log::debug!("media playback state failed: {e:?}");
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+mod media {
+    use super::{NowPlaying, SysEvent};
+
+    pub struct Media;
+
+    impl Media {
+        pub fn start(_hwnd: Option<*mut std::ffi::c_void>, _send: impl Fn(SysEvent) + Send + Sync + 'static) -> Option<Self> {
+            None
+        }
+
+        pub fn set_track(&mut self, _now: Option<NowPlaying>) {}
+
+        pub fn set_playback(&mut self, _loaded: bool, _playing: bool, _position: f64) {}
+    }
 }
 
 // ------------------------------------------------------------------- Linux

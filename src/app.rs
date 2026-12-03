@@ -559,6 +559,8 @@ impl App {
             app.unmuted_volume = app.cfg.volume;
         }
         app.system.set_media(app.cfg.media_keys);
+        #[cfg(target_os = "linux")]
+        app.system.set_visualizer(app.cfg.noctalia_visualizer);
         app.system.set_tray(app.cfg.tray);
         if logged_in {
             // Show the last known account data immediately; fresh data replaces it.
@@ -1989,7 +1991,7 @@ impl App {
         // keep the desktop's media widgets in step with what plays
         let id = self.current.as_ref().map(|t| t.id);
         let playing = self.playing && !self.finished;
-        if self.sys_sent != Some((id, playing)) || self.sys_dirty {
+        if self.sys_sent != Some((id, playing)) || self.sys_dirty || self.system.drifted(self.position) {
             if self.sys_sent.map(|(sent, _)| sent) != Some(id) {
                 let now = self.current.as_ref().map(|t| NowPlaying {
                     title: t.title.clone(),
@@ -4655,6 +4657,24 @@ impl App {
                     )
                     .color(TEXT_DIM),
                 );
+
+                #[cfg(target_os = "linux")]
+                {
+                    ui.add_space(14.0);
+                    let mut visualizer = self.cfg.noctalia_visualizer;
+                    if ui::checkbox(ui, &mut visualizer, "Noctalia audio visualizer").changed() {
+                        self.cfg.noctalia_visualizer = visualizer;
+                        self.system.set_visualizer(visualizer);
+                        self.touch();
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Noctalia's visualizer only listens to the default output. This lets it hear Oxytide on any \
+                             other output too, without changing your sound. Needs PipeWire and its pw-link tool.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
 
                 ui.add_space(14.0);
                 let mut tray = self.cfg.tray;
