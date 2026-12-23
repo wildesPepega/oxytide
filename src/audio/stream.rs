@@ -119,12 +119,11 @@ impl Http {
     /// Wait for the server, but not for long.
     async fn hear<T>(&self, failures: u32, answer: impl Future<Output = reqwest::Result<T>>) -> Result<T, String> {
         let patience = (SILENCE * (failures + 1)).min(MAX_SILENCE);
-        match tokio::time::timeout(patience, answer).await {
-            Ok(answer) => answer.map_err(|e| e.without_url().to_string()),
-            Err(_) => {
-                self.give_up();
-                Err(format!("nothing came for {patience:?}"))
-            }
+        if let Ok(answer) = tokio::time::timeout(patience, answer).await {
+            answer.map_err(|e| e.without_url().to_string())
+        } else {
+            self.give_up();
+            Err(format!("nothing came for {patience:?}"))
         }
     }
 }
