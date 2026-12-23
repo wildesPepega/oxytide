@@ -5,13 +5,14 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::jam::{clip_chars, invitation, read_invitation, JamIntent};
 use super::settings_kit::{divider, note, page_header, row, row_below, section};
-use super::{pointer_on_hover, App, Dialog, TEXT_DIM};
+use super::{pointer_on_hover, App, Dialog};
 use crate::config::{DEFAULT_JAM_SERVER, JAM_OFFSET_MAX_MS};
 use crate::jam::code::Code;
 use crate::jam::direct::Path;
 use crate::jam::room::{Member, Settings};
 use crate::jam::seal::SenderId;
 use crate::jam::JamCmd;
+use crate::theme::look;
 use crate::ui::{self, icons};
 
 /// The longest name in a jam (characters).
@@ -48,12 +49,12 @@ fn beta_switch(ui: &mut Ui, on: &mut bool, title: &str, help: &str, blocked: Opt
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(14.5).color(ui::TEXT));
+                ui.label(RichText::new(title).size(14.5).color(look().text));
                 ui::beta(ui);
             });
-            ui.add(egui::Label::new(RichText::new(help).size(12.0).color(TEXT_DIM)).wrap());
+            ui.add(egui::Label::new(RichText::new(help).size(12.0).color(look().text_dim)).wrap());
             if let Some(why) = blocked {
-                ui.label(RichText::new(format!("{}  {why}", icons::INFO)).size(12.0).color(TEXT_DIM));
+                ui.label(RichText::new(format!("{}  {why}", icons::INFO)).size(12.0).color(look().text_dim));
             }
         });
     });
@@ -81,14 +82,14 @@ pub(super) enum JamDone {
 
 /// A small caption over a field.
 fn caption(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(TEXT_DIM));
+    ui.label(RichText::new(text).size(12.0).color(look().text_dim));
 }
 
 /// Who sees what, and (on the local network, under Windows and macOS) the system's permission.
 fn notices(ui: &mut Ui, lan: bool) {
-    ui.add(egui::Label::new(RichText::new(IP_NOTICE).size(12.5).color(TEXT_DIM)).wrap());
+    ui.add(egui::Label::new(RichText::new(IP_NOTICE).size(12.5).color(look().text_dim)).wrap());
     if lan && cfg!(any(windows, target_os = "macos")) {
-        ui.add(egui::Label::new(RichText::new(FIREWALL_NOTICE).size(12.5).color(TEXT_DIM)).wrap());
+        ui.add(egui::Label::new(RichText::new(FIREWALL_NOTICE).size(12.5).color(look().text_dim)).wrap());
     }
 }
 
@@ -112,6 +113,7 @@ fn people(members: &[Member], creator: Option<SenderId>) -> Vec<&Member> {
 impl App {
     /// The jam's dialogs: what stays open, and what was decided.
     pub(super) fn jam_dialog(&mut self, ui: &mut Ui, dialog: Dialog) -> (Option<Dialog>, Option<JamDone>) {
+        let l = look();
         match dialog {
             Dialog::JamJoin { mut code, mut server, error } => {
                 ui.heading("Join a jam");
@@ -126,8 +128,8 @@ impl App {
                 let parsed = Code::parse(&code);
                 if !code.trim().is_empty() {
                     let (icon, text, color) = match parsed {
-                        Some(_) => (icons::CHECK_CIRCLE, "That is a jam code", ui::accent()),
-                        None => (icons::WARNING_CIRCLE, "16 letters and digits, as the jam shows them", TEXT_DIM),
+                        Some(_) => (icons::CHECK_CIRCLE, "That is a jam code", l.accent),
+                        None => (icons::WARNING_CIRCLE, "16 letters and digits, as the jam shows them", l.text_dim),
                     };
                     ui.label(RichText::new(format!("{icon}  {text}")).size(12.0).color(color));
                 }
@@ -138,7 +140,7 @@ impl App {
                 notices(ui, server.trim().is_empty());
                 if let Some(e) = &error {
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(e).size(13.0).color(ui::DANGER)).wrap());
+                    ui.add(egui::Label::new(RichText::new(e).size(13.0).color(l.danger)).wrap());
                 }
                 ui.add_space(10.0);
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -193,7 +195,7 @@ impl App {
                 caption(ui, "Your name in jams");
                 let field = ui::glass_input(ui, egui::Id::new("jam_name"), &mut name, "What the others see", f32::INFINITY, 1, 15.0);
                 clip_chars(&mut name, NAME_MAX);
-                ui.label(RichText::new("You can change it later in Settings, Jam.").size(12.0).color(TEXT_DIM));
+                ui.label(RichText::new("You can change it later in Settings, Jam.").size(12.0).color(l.text_dim));
                 ui.add_space(10.0);
                 let lan = match &then {
                     JamIntent::Start { server, .. } | JamIntent::Join { server, .. } => server.trim().is_empty(),
@@ -218,7 +220,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.label("Everyone else moves to a new code.");
                 ui.add_space(10.0);
-                let (remove, cancel) = buttons(ui, RichText::new("Remove").color(ui::DANGER), true);
+                let (remove, cancel) = buttons(ui, RichText::new("Remove").color(l.danger), true);
                 if remove {
                     (None, Some(JamDone::Kick(sender)))
                 } else if cancel {
@@ -244,6 +246,7 @@ impl App {
 
     /// The jam tab next to the queue: the code to share, who is in, and the way out.
     pub(super) fn jam_panel(&mut self, ui: &mut Ui) {
+        let l = look();
         let Some(state) = &self.jam else { return };
         let room = state.room.clone();
         let (me, code, server, reconnecting, path) = (state.me, state.code.clone(), state.server.clone(), state.reconnecting, state.path);
@@ -258,13 +261,13 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     egui::Frame::new()
-                        .fill(ui::with_alpha(ui::WARN, 28))
+                        .fill(ui::with_alpha(l.warn, 28))
                         .corner_radius(egui::CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new().size(12.0).color(ui::WARN));
-                                ui.label(RichText::new("Reconnecting…").size(12.5).color(ui::WARN));
+                                ui.add(egui::Spinner::new().size(12.0).color(l.warn));
+                                ui.label(RichText::new("Reconnecting…").size(12.5).color(l.warn));
                             });
                         });
                 });
@@ -279,7 +282,7 @@ impl App {
                 ui.label(RichText::new(code.display()).monospace().size(19.0).strong());
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
                 pointer_on_hover(&resp);
-                let color = if resp.hovered() { ui::TEXT } else { TEXT_DIM };
+                let color = if resp.hovered() { l.text } else { l.text_dim };
                 ui::paint_icon(ui.painter(), rect.center(), icons::COPY, 17.0, color, egui::FontFamily::Proportional);
                 copy = resp.on_hover_text("Copy the code").clicked();
             });
@@ -289,7 +292,7 @@ impl App {
                     Some(s) => format!("{}  Server {s}", icons::GLOBE),
                     None => format!("{}  Local network", icons::WIFI_HIGH),
                 };
-                ui.label(RichText::new(mode).size(12.5).color(TEXT_DIM));
+                ui.label(RichText::new(mode).size(12.5).color(l.text_dim));
             });
             ui.add_space(16.0);
             let list = people(&room.members, room.creator);
@@ -300,17 +303,17 @@ impl App {
             for m in list {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
                 if resp.hovered() {
-                    ui.painter().rect_filled(rect, 8.0, ui::CARD);
+                    ui.painter().rect_filled(rect, 8.0, l.card);
                 }
                 let mut x = rect.left() + 12.0;
                 let y = rect.center().y;
                 if room.creator == Some(m.sender) {
-                    ui::paint_icon(ui.painter(), egui::pos2(x + 8.0, y), icons::CROWN, 15.0, ui::WARN, egui::FontFamily::Proportional);
+                    ui::paint_icon(ui.painter(), egui::pos2(x + 8.0, y), icons::CROWN, 15.0, l.warn, egui::FontFamily::Proportional);
                 } else {
-                    ui::paint_icon(ui.painter(), egui::pos2(x + 8.0, y), icons::USER, 15.0, TEXT_DIM, egui::FontFamily::Proportional);
+                    ui::paint_icon(ui.painter(), egui::pos2(x + 8.0, y), icons::USER, 15.0, l.text_dim, egui::FontFamily::Proportional);
                 }
                 x += 24.0;
-                let name = ui.painter().text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, super::ellipsize(&m.name, 26), egui::FontId::proportional(14.0), ui::TEXT);
+                let name = ui.painter().text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, super::ellipsize(&m.name, 26), egui::FontId::proportional(14.0), l.text);
                 let mut tags = Vec::new();
                 if m.sender == me {
                     tags.push("you");
@@ -319,13 +322,13 @@ impl App {
                     tags.push("away");
                 }
                 if !tags.is_empty() {
-                    ui.painter().text(egui::pos2(name.right() + 8.0, y), egui::Align2::LEFT_CENTER, tags.join(" · "), egui::FontId::proportional(12.0), TEXT_DIM);
+                    ui.painter().text(egui::pos2(name.right() + 8.0, y), egui::Align2::LEFT_CENTER, tags.join(" · "), egui::FontId::proportional(12.0), l.text_dim);
                 }
                 if creator && m.sender != me {
                     let k = egui::Rect::from_center_size(egui::pos2(rect.right() - 20.0, y), egui::vec2(28.0, 28.0));
                     let kr = ui.interact(k, egui::Id::new(("jam_kick", m.sender)), egui::Sense::click());
                     pointer_on_hover(&kr);
-                    let color = if kr.hovered() { ui::DANGER } else { TEXT_DIM };
+                    let color = if kr.hovered() { l.danger } else { l.text_dim };
                     ui::paint_icon(ui.painter(), k.center(), icons::USER_MINUS, 16.0, color, egui::FontFamily::Proportional);
                     if kr.on_hover_text("Remove from the jam").clicked() {
                         kick = Some((m.sender, m.name.clone()));
@@ -347,16 +350,16 @@ impl App {
                 });
                 ui.add_space(4.0);
                 if creator && room.settings.direct {
-                    ui.add(egui::Label::new(RichText::new(LIVES_HERE).size(12.0).color(TEXT_DIM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(LIVES_HERE).size(12.0).color(l.text_dim)).wrap());
                 } else {
                     let (icon, text) = path_line(server.is_none(), path);
-                    ui.label(RichText::new(format!("{icon}  {text}")).size(12.5).color(TEXT_DIM));
+                    ui.label(RichText::new(format!("{icon}  {text}")).size(12.5).color(l.text_dim));
                 }
             });
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
-                leave = ui.add(egui::Button::new(RichText::new(format!("{}  Leave jam", icons::SIGN_OUT)).color(ui::DANGER))).clicked();
+                leave = ui.add(egui::Button::new(RichText::new(format!("{}  Leave jam", icons::SIGN_OUT)).color(l.danger))).clicked();
             });
         });
         if creator && settings != room.settings {

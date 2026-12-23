@@ -4,7 +4,8 @@
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect};
 
-use crate::ui::{self, TEXT};
+use crate::theme::look;
+use crate::ui;
 
 /// One timed line of lyrics. An empty `words` list is an instrumental break.
 #[derive(Debug, Clone, PartialEq)]
@@ -199,22 +200,22 @@ impl View {
                     let lit = if is_active { (p * 3.0 - k as f32).clamp(0.0, 1.0) } else { 0.0 };
                     let a = (base + (1.0 - base) * lit * 0.9) * edge;
                     let r = 5.0 + 1.5 * lit;
-                    painter.circle_filled(Pos2::new(inner.left() + 10.0 + k as f32 * 22.0, y0 + lay.height * 0.5), r, with_alpha_f(TEXT, a));
+                    painter.circle_filled(Pos2::new(inner.left() + 10.0 + k as f32 * 22.0, y0 + lay.height * 0.5), r, with_alpha_f(look().text, a));
                 }
                 continue;
             }
 
             for (w, b) in line.words.iter().zip(&lay.words) {
                 let pos = Pos2::new(inner.left() + b.x, y0 + b.y);
-                let dim = with_alpha_f(TEXT, base);
+                let dim = with_alpha_f(look().text, base);
                 if !is_active {
                     // far from the sung line the words go out of focus: a ring of faint copies
                     let blur = if self.depth { smoothstep(0.14, 0.60, dist) * 3.6 } else { 0.0 };
                     if blur > 0.5 {
-                        painter.text(pos, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(TEXT, base * 0.10));
+                        painter.text(pos, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(look().text, base * 0.10));
                         for k in 0..8 {
                             let a = k as f32 * std::f32::consts::FRAC_PI_4;
-                            painter.text(pos + egui::vec2(a.cos(), a.sin()) * blur, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(TEXT, base * 0.022));
+                            painter.text(pos + egui::vec2(a.cos(), a.sin()) * blur, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(look().text, base * 0.022));
                         }
                     } else {
                         painter.text(pos, egui::Align2::LEFT_TOP, w, font.clone(), dim);
@@ -225,10 +226,10 @@ impl View {
                 for (radius, alpha) in GLOW {
                     for k in 0..8 {
                         let a = k as f32 * std::f32::consts::FRAC_PI_4;
-                        painter.text(pos + egui::vec2(a.cos(), a.sin()) * radius, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(TEXT, alpha * edge));
+                        painter.text(pos + egui::vec2(a.cos(), a.sin()) * radius, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(look().text, alpha * edge));
                     }
                 }
-                painter.text(pos, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(TEXT, edge));
+                painter.text(pos, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(look().text, edge));
             }
         }
         if playing || active.is_some() && now < self.follow_after {

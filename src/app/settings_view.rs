@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, vec2, Align, Layout, RichText, Ui};
 
 use super::settings_kit::{divider, note, page_header, row, row_below, section, switch_row};
-use super::{ellipsize, human_bytes, open_url, App, SettingsTab, UpdateStatus, LINE, TEXT_DIM};
+use super::{ellipsize, human_bytes, open_url, App, SettingsTab, UpdateStatus};
 use crate::audio::AudioCmd;
 use crate::config::StreamQuality;
 use crate::discord::DiscordCmd;
 use crate::net::Cmd;
 use crate::transition::TransitionMode;
+use crate::theme::look;
 use crate::ui::{self, action_button, icons, nav_item, pill};
 use crate::update;
 
@@ -61,12 +62,13 @@ const QUALITIES: [(StreamQuality, &str); 3] =
 
 impl App {
     pub(super) fn settings_modal(&mut self, ctx: &egui::Context) {
+        let l = look();
         if !self.settings_open {
             return;
         }
         let frame = egui::Frame::new()
-            .fill(ui::panel_solid())
-            .stroke(egui::Stroke::new(1.0_f32, ui::EDGE))
+            .fill(l.panel_solid)
+            .stroke(egui::Stroke::new(1.0_f32, l.edge))
             .corner_radius(egui::CornerRadius::same(18))
             .inner_margin(egui::Margin::same(0));
         let modal = egui::Modal::new(egui::Id::new("settings_modal")).frame(frame).show(ctx, |ui| {
@@ -81,7 +83,7 @@ impl App {
                 let sep = ui.max_rect();
                 ui.painter().line_segment(
                     [egui::pos2(sep.left() + SIDEBAR_W, sep.top()), egui::pos2(sep.left() + SIDEBAR_W, sep.top() + modal_h)],
-                    egui::Stroke::new(1.0_f32, LINE),
+                    egui::Stroke::new(1.0_f32, l.line),
                 );
                 ui.allocate_ui_with_layout(vec2(modal_w - SIDEBAR_W - 1.0, modal_h), Layout::top_down(Align::Min), |ui| {
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(30, 24)).show(ui, |ui| {
@@ -117,7 +119,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
-                    ui.label(RichText::new(caption.to_uppercase()).size(10.5).strong().color(TEXT_DIM));
+                    ui.label(RichText::new(caption.to_uppercase()).size(10.5).strong().color(look().text_dim));
                 });
                 ui.add_space(2.0);
                 for (tab, icon, label) in pages {
@@ -359,9 +361,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(human_bytes(used)).size(22.0).strong());
                 let of = if limit > 0.0 { format!("used of {limit:.0} GB") } else { "used".to_string() };
-                ui.label(RichText::new(of).size(13.5).color(TEXT_DIM));
+                ui.label(RichText::new(of).size(13.5).color(look().text_dim));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(state).size(13.0).color(TEXT_DIM));
+                    ui.label(RichText::new(state).size(13.0).color(look().text_dim));
                 });
             });
             if limit > 0.0 {
@@ -741,7 +743,7 @@ impl App {
                     // the fields line up behind labels of one width
                     let label_w = 210.0_f32.min(ui.available_width() * 0.4);
                     let (rect, _) = ui.allocate_exact_size(vec2(label_w, 40.0), egui::Sense::hover());
-                    ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, *label, egui::FontId::proportional(13.5), ui::TEXT);
+                    ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, *label, egui::FontId::proportional(13.5), look().text);
                     let format = &mut self.cfg.discord_format;
                     let text = match i {
                         0 => &mut format.name,
@@ -758,7 +760,7 @@ impl App {
                 ui.add_space(2.0);
             }
             ui.add_space(8.0);
-            ui.label(RichText::new("Variables").size(13.0).color(TEXT_DIM));
+            ui.label(RichText::new("Variables").size(13.0).color(look().text_dim));
             let mut insert: Option<&str> = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -830,21 +832,21 @@ impl App {
         };
         let format = &self.cfg.discord_format;
         let texts = format.texts(&info);
-        ui.label(RichText::new(format!("Member list: Listening to {}", texts.member_line())).size(12.5).color(TEXT_DIM));
+        ui.label(RichText::new(format!("Member list: Listening to {}", texts.member_line())).size(12.5).color(look().text_dim));
         ui.add_space(6.0);
-        ui.label(RichText::new(format!("Profile: Listening to {}", texts.name)).size(12.5).color(TEXT_DIM));
+        ui.label(RichText::new(format!("Profile: Listening to {}", texts.name)).size(12.5).color(look().text_dim));
         ui.label(RichText::new(&texts.details).strong().size(15.0));
         if !texts.state.is_empty() {
-            ui.label(RichText::new(&texts.state).color(TEXT_DIM));
+            ui.label(RichText::new(&texts.state).color(look().text_dim));
         }
         let hover = crate::presence::render(&format.hover, &info);
         if !hover.is_empty() {
-            ui.label(RichText::new(format!("On the cover: {hover}")).size(12.0).color(TEXT_DIM));
+            ui.label(RichText::new(format!("On the cover: {hover}")).size(12.0).color(look().text_dim));
         }
         if format.show_button {
             let label = crate::presence::render(&format.button_label, &info);
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("[ {} ]", if label.is_empty() { "Listen on TIDAL".to_string() } else { label })).size(12.5).color(ui::accent()));
+            ui.label(RichText::new(format!("[ {} ]", if label.is_empty() { "Listen on TIDAL".to_string() } else { label })).size(12.5).color(look().accent));
         }
     }
 
@@ -902,7 +904,7 @@ impl App {
         if self.overlay.error.is_some() || (self.overlay.running() && (self.cfg.overlay || self.cfg.overlay_api)) {
             section(ui, "Addresses", |ui| {
                 if let Some(err) = &self.overlay.error {
-                    ui.label(RichText::new(err.clone()).color(ui::DANGER));
+                    ui.label(RichText::new(err.clone()).color(look().danger));
                     return;
                 }
                 let base = format!("http://127.0.0.1:{}", self.cfg.overlay_port);
@@ -1036,7 +1038,7 @@ impl App {
             ui.add_space(10.0);
             ui::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("Version {} is available", release.version)).strong().color(ui::accent()));
+                ui.label(RichText::new(format!("Version {} is available", release.version)).strong().color(look().accent));
                 if !release.notes.is_empty() {
                     // the release notes, shown the way GitHub shows them
                     let notes: String = release.notes.chars().take(8000).collect();
@@ -1111,11 +1113,11 @@ impl App {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                ui.label(RichText::new("The Wave cover transition is based on").size(12.5).color(TEXT_DIM));
+                ui.label(RichText::new("The Wave cover transition is based on").size(12.5).color(look().text_dim));
                 ui.hyperlink_to(RichText::new("Radiant Lyrics").size(12.5), "https://radiant-lyrics.org");
-                ui.label(RichText::new("by meowarex (GPL-3.0), which is based on the DJ cover transitions by").size(12.5).color(TEXT_DIM));
+                ui.label(RichText::new("by meowarex (GPL-3.0), which is based on the DJ cover transitions by").size(12.5).color(look().text_dim));
                 ui.hyperlink_to(RichText::new("visiuun").size(12.5), "https://github.com/visiuun/tidaluna-plugins");
-                ui.label(RichText::new(".").size(12.5).color(TEXT_DIM));
+                ui.label(RichText::new(".").size(12.5).color(look().text_dim));
             });
         });
     }
@@ -1151,11 +1153,11 @@ fn shortcuts_page(ui: &mut Ui) {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for (j, combo) in keys.split(" / ").collect::<Vec<_>>().into_iter().rev().enumerate() {
                         if j > 0 {
-                            ui.label(RichText::new("or").size(11.5).color(TEXT_DIM));
+                            ui.label(RichText::new("or").size(11.5).color(look().text_dim));
                         }
                         for (k, key) in combo.split('+').collect::<Vec<_>>().into_iter().rev().enumerate() {
                             if k > 0 {
-                                ui.label(RichText::new("+").size(11.5).color(TEXT_DIM));
+                                ui.label(RichText::new("+").size(11.5).color(look().text_dim));
                             }
                             ui::keycap(ui, key);
                         }
@@ -1168,10 +1170,11 @@ fn shortcuts_page(ui: &mut Ui) {
 
 /// How much of the allowed space is used: a thin bar that turns warm near the end.
 fn usage_bar(ui: &mut Ui, share: f32) {
+    let l = look();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 3.0, ui::with_alpha(ui::TEXT, 20));
-    let color = if share > 0.9 { ui::WARN } else { ui::accent() };
+    p.rect_filled(rect, 3.0, ui::with_alpha(l.text, 20));
+    let color = if share > 0.9 { l.warn } else { l.accent };
     let mut filled = rect;
     filled.set_width(rect.width() * share);
     p.rect_filled(filled, 3.0, color);

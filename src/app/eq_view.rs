@@ -10,9 +10,9 @@ use crate::eq::{
     self, curve_freq, Band, FilterKind, UserPreset, MAX_FREQ, MAX_GAIN_DB, MAX_PREAMP_DB, MAX_Q,
     MIN_FREQ, MIN_Q, NUM_BANDS, SPEC_BINS,
 };
+use crate::theme::look;
 use crate::ui::{
-    from_hsl, pill, pointer_on_hover, to_hsl, with_alpha, accent, plot_background, BG, CARD_HOVER, DANGER, LINE, OK, TEXT,
-    TEXT_DIM, WARN,
+    from_hsl, pill, pointer_on_hover, to_hsl, with_alpha, plot_background,
 };
 
 use super::settings_kit::{divider, note, row, section, switch_row};
@@ -27,7 +27,7 @@ const FADER_HEIGHT: f32 = 160.0;
 /// turned a little from band to band so that neighbours stay apart.
 fn band_color(index: usize) -> Color32 {
     let at = index as f32 / (NUM_BANDS - 1).max(1) as f32;
-    let (hue, sat, light) = to_hsl(accent());
+    let (hue, sat, light) = to_hsl(look().accent);
     from_hsl(hue + (at - 0.5) * 0.16, sat.clamp(0.45, 0.85), light.clamp(0.6, 0.76))
 }
 
@@ -54,21 +54,22 @@ fn db_label(db: f32) -> String {
 
 /// A chip as wide as its label.
 fn chip(ui: &mut Ui, label: &str, active: bool) -> Response {
-    let width = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), TEXT).size().x + 26.0;
+    let width = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), look().text).size().x + 26.0;
     pill(ui, label, active, width)
 }
 
 impl App {
     pub(super) fn equalizer_view(&mut self, ui: &mut Ui) {
+        let l = look();
         let mut changed = false;
 
         // the title, with the switch for the whole equaliser
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Equalizer").size(25.0).strong().color(TEXT));
+            ui.label(RichText::new("Equalizer").size(25.0).strong().color(l.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 changed |= crate::ui::switch(ui, &mut self.cfg.eq.enabled).changed();
                 let state = if self.cfg.eq.enabled { "On" } else { "Off" };
-                ui.label(RichText::new(state).size(14.0).color(if self.cfg.eq.enabled { accent() } else { TEXT_DIM }));
+                ui.label(RichText::new(state).size(14.0).color(if self.cfg.eq.enabled { l.accent } else { l.text_dim }));
             });
         });
         ui.add_space(3.0);
@@ -118,7 +119,7 @@ impl App {
         }
         if !self.cfg.eq.user_presets.is_empty() {
             ui.add_space(10.0);
-            ui.label(RichText::new("Yours").size(12.5).color(TEXT_DIM));
+            ui.label(RichText::new("Yours").size(12.5).color(look().text_dim));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for (i, preset) in self.cfg.eq.user_presets.iter().enumerate() {
@@ -164,6 +165,7 @@ impl App {
 
     /// The response of all bands over the spectrum of what plays, with a point per band to drag.
     fn eq_graph(&mut self, ui: &mut Ui) -> bool {
+        let l = look();
         let mut changed = false;
         let (resp, painter) = ui.allocate_painter(vec2(ui.available_width(), GRAPH_HEIGHT), Sense::hover());
         let outer = resp.rect;
@@ -176,7 +178,7 @@ impl App {
 
         let enabled = self.cfg.eq.enabled;
         let sr = self.eq_shared.sample_rate().max(8000.0);
-        let tone = if enabled { accent() } else { Color32::from_gray(120) };
+        let tone = if enabled { l.accent } else { l.tone(120) };
 
         painter.rect_filled(plot.expand(6.0), CornerRadius::same(10), plot_background());
         let clipped = painter.with_clip_rect(plot);
@@ -184,15 +186,15 @@ impl App {
         // grid: a line every 6 dB, the zero line brighter; the round frequencies
         for db in [-12, -6, 0, 6, 12] {
             let y = y_of(db as f32);
-            let stroke = if db == 0 { Stroke::new(1.0_f32, with_alpha(TEXT, 60)) } else { Stroke::new(1.0_f32, with_alpha(LINE, 90)) };
+            let stroke = if db == 0 { Stroke::new(1.0_f32, with_alpha(l.text, 60)) } else { Stroke::new(1.0_f32, with_alpha(l.line, 90)) };
             painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], stroke);
             let text = if db == 0 { "0".to_string() } else { format!("{db:+}") };
-            painter.text(pos2(plot.left() - 10.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(10.5), TEXT_DIM);
+            painter.text(pos2(plot.left() - 10.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(10.5), l.text_dim);
         }
         for f in [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0] {
             let x = x_of(f);
-            painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0_f32, with_alpha(LINE, 60)));
-            painter.text(pos2(x, plot.bottom() + 8.0), Align2::CENTER_TOP, freq_label(f), FontId::proportional(10.5), TEXT_DIM);
+            painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0_f32, with_alpha(l.line, 60)));
+            painter.text(pos2(x, plot.bottom() + 8.0), Align2::CENTER_TOP, freq_label(f), FontId::proportional(10.5), l.text_dim);
         }
 
         // what plays: the spectrum as a soft area that fades towards the bottom
@@ -206,7 +208,7 @@ impl App {
                 pos2(plot.left() + (i as f32 + 0.5) * step, plot.bottom() - frac * plot.height() * 0.85)
             })
             .collect();
-        clipped.add(area(&tops, plot.bottom(), with_alpha(TEXT, 22), with_alpha(TEXT, 0)));
+        clipped.add(area(&tops, plot.bottom(), with_alpha(l.text, 22), with_alpha(l.text, 0)));
 
         // the response, filled towards the zero line
         let curve = self.cfg.eq.curve(sr, CURVE_POINTS);
@@ -280,15 +282,15 @@ impl App {
         for (i, &band) in self.cfg.eq.bands.iter().enumerate() {
             let gain = if band.kind.has_gain() { band.gain_db } else { 0.0 };
             let pos = pos2(x_of(band.freq), y_of(gain));
-            let color = if band.enabled && enabled { band_color(i) } else { Color32::from_gray(95) };
+            let color = if band.enabled && enabled { band_color(i) } else { l.tone(95) };
             let is_sel = i == selected;
             let radius = if is_sel { 10.0 } else { 8.0 };
             if is_sel {
                 painter.circle_filled(pos, radius + 5.0, with_alpha(color, 50));
             }
             painter.circle_filled(pos, radius, color);
-            painter.circle_stroke(pos, radius, Stroke::new(if is_sel { 2.0_f32 } else { 1.5_f32 }, if is_sel { TEXT } else { BG }));
-            painter.text(pos, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(if is_sel { 11.0 } else { 10.0 }), BG);
+            painter.circle_stroke(pos, radius, Stroke::new(if is_sel { 2.0_f32 } else { 1.5_f32 }, if is_sel { l.text } else { l.background }));
+            painter.text(pos, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(if is_sel { 11.0 } else { 10.0 }), l.on_accent);
         }
         if let Some((i, node)) = hovered_info {
             let b = self.cfg.eq.bands[i];
@@ -298,7 +300,7 @@ impl App {
             });
         }
         if !enabled {
-            painter.text(plot.center(), Align2::CENTER_CENTER, "Equalizer is off", FontId::proportional(15.0), TEXT_DIM);
+            painter.text(plot.center(), Align2::CENTER_CENTER, "Equalizer is off", FontId::proportional(15.0), l.text_dim);
         }
         changed
     }
@@ -314,16 +316,16 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (dot, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 12.0, color);
-            ui.painter().text(dot.center(), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(12.0), BG);
+            ui.painter().text(dot.center(), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(12.0), look().on_accent);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new(format!("Band {}", i + 1)).size(15.0).strong());
-                ui.label(RichText::new("Click a point or a fader to choose a band").size(11.5).color(TEXT_DIM));
+                ui.label(RichText::new("Click a point or a fader to choose a band").size(11.5).color(look().text_dim));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let band = &mut self.cfg.eq.bands[i];
                 changed |= crate::ui::switch(ui, &mut band.enabled).changed();
-                ui.label(RichText::new("Active").size(13.0).color(TEXT_DIM));
+                ui.label(RichText::new("Active").size(13.0).color(look().text_dim));
             });
         });
         ui.add_space(10.0);
@@ -363,6 +365,7 @@ impl App {
     // ----------------------------------------------------------------- faders
 
     fn eq_faders(&mut self, ui: &mut Ui) -> bool {
+        let l = look();
         let mut changed = false;
         let enabled = self.cfg.eq.enabled;
         let columns = NUM_BANDS + 2;
@@ -375,11 +378,11 @@ impl App {
             // preamp
             ui.allocate_ui_with_layout(vec2(col_w, total_h), Layout::top_down(Align::Center), |ui| {
                 ui.label(RichText::new(db_label(self.cfg.eq.preamp_db)).monospace().size(12.0));
-                changed |= fader(ui, &mut self.cfg.eq.preamp_db, MAX_PREAMP_DB, col_w, TEXT, false, enabled).changed();
-                ui.label(RichText::new("Preamp").size(11.5).color(TEXT_DIM));
+                changed |= fader(ui, &mut self.cfg.eq.preamp_db, MAX_PREAMP_DB, col_w, l.text, false, enabled).changed();
+                ui.label(RichText::new("Preamp").size(11.5).color(l.text_dim));
                 if self.cfg.eq.auto_headroom && enabled {
                     let auto = self.cfg.eq.auto_gain_db(self.eq_shared.sample_rate().max(8000.0));
-                    ui.label(RichText::new(format!("auto {auto:.1}")).size(10.5).color(TEXT_DIM));
+                    ui.label(RichText::new(format!("auto {auto:.1}")).size(10.5).color(l.text_dim));
                 }
             });
 
@@ -398,7 +401,7 @@ impl App {
                         self.eq_selected = i;
                         changed = true;
                     }
-                    let label_color = if i == self.eq_selected { TEXT } else { TEXT_DIM };
+                    let label_color = if i == self.eq_selected { l.text } else { l.text_dim };
                     ui.label(RichText::new(freq_label(band.freq)).size(11.5).color(label_color));
                 });
             }
@@ -412,12 +415,12 @@ impl App {
                     RichText::new(if peak > 1e-4 { format!("{peak_db:.1}") } else { "-∞".to_string() })
                         .monospace()
                         .size(12.0)
-                        .color(if clip { DANGER } else { TEXT }),
+                        .color(if clip { l.danger } else { l.text }),
                 );
                 meter(ui, peak_db, FADER_HEIGHT);
-                ui.label(RichText::new("Output").size(11.5).color(TEXT_DIM));
+                ui.label(RichText::new("Output").size(11.5).color(l.text_dim));
                 let gr = if self.playing && enabled { self.eq_shared.reduction_db() } else { 0.0 };
-                ui.label(RichText::new(format!("Limiter {gr:.1}")).size(10.5).color(if gr > 0.1 { WARN } else { TEXT_DIM }));
+                ui.label(RichText::new(format!("Limiter {gr:.1}")).size(10.5).color(if gr > 0.1 { l.warn } else { l.text_dim }));
             });
         });
         divider(ui);
@@ -430,7 +433,7 @@ impl App {
 fn field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        ui.label(RichText::new(label).size(11.5).color(TEXT_DIM));
+        ui.label(RichText::new(label).size(11.5).color(look().text_dim));
         add(ui);
     });
 }
@@ -494,7 +497,7 @@ fn fader(
 
     let cx = rect.center().x;
     let p = ui.painter();
-    let tone = if active { color } else { Color32::from_gray(90) };
+    let tone = if active { color } else { look().tone(90) };
     if selected {
         p.rect_filled(rect.shrink2(vec2(2.0, 0.0)), CornerRadius::same(6), with_alpha(color, 16));
     }
@@ -507,7 +510,7 @@ fn fader(
         let len = if major { 9.0 } else { 4.0 };
         p.line_segment(
             [pos2(cx - 8.0 - len, y), pos2(cx - 8.0, y)],
-            Stroke::new(1.0_f32, if major { Color32::from_gray(120) } else { LINE }),
+            Stroke::new(1.0_f32, if major { look().tone(120) } else { look().line }),
         );
         db += step;
     }
@@ -515,7 +518,7 @@ fn fader(
     p.rect_filled(
         Rect::from_min_max(pos2(cx - 2.0, top), pos2(cx + 2.0, bottom)),
         2.0,
-        LINE,
+        look().line,
     );
     let (y0, y1) = (y_of(0.0), y_of(*value));
     p.rect_filled(
@@ -529,7 +532,7 @@ fn fader(
     p.rect_filled(
         knob,
         CornerRadius::same(4),
-        if hot { Color32::from_gray(238) } else { Color32::from_gray(205) },
+        if hot { look().tone(238) } else { look().tone(205) },
     );
     p.line_segment(
         [pos2(knob.left() + 4.0, y1), pos2(knob.right() - 4.0, y1)],
@@ -540,9 +543,10 @@ fn fader(
 
 /// Vertical level meter, -60 … 0 dBFS with green/yellow/red zones.
 fn meter(ui: &mut Ui, peak_db: f32, height: f32) {
+    let l = look();
     let (rect, _) = ui.allocate_exact_size(vec2(16.0, height), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(3), CARD_HOVER);
+    p.rect_filled(rect, CornerRadius::same(3), l.card_hover);
     let segments = 48;
     let gap = 1.5;
     let seg_h = (rect.height() - gap * (segments as f32 - 1.0)) / segments as f32;
@@ -553,11 +557,11 @@ fn meter(ui: &mut Ui, peak_db: f32, height: f32) {
         let seg = Rect::from_min_max(pos2(rect.left() + 2.0, y1 - seg_h), pos2(rect.right() - 2.0, y1));
         let db = frac * 60.0 - 60.0;
         let color = if db > -3.0 {
-            DANGER
+            l.danger
         } else if db > -12.0 {
-            WARN
+            l.warn
         } else {
-            OK
+            l.ok
         };
         let lit = frac <= level;
         p.rect_filled(seg, 1.0, if lit { color } else { with_alpha(color, 22) });

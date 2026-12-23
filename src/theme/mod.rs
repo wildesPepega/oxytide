@@ -67,6 +67,11 @@ impl Look {
             border: 1.0,
         }
     }
+
+    /// A neutral step between dark and light: 0 is black, 255 the lightest.
+    pub fn tone(&self, grey: u8) -> Color32 {
+        ui::lerp_color(Color32::BLACK, self.glare, f32::from(grey) / 255.0)
+    }
 }
 
 thread_local! {
@@ -103,6 +108,9 @@ mod tests {
         assert_eq!(l.ok, Color32::from_rgb(166, 227, 161));
         assert_eq!(l.panel_solid, Color32::from_rgb(20, 21, 32));
         assert_eq!([l.radius, l.gap, l.border], [16.0, 12.0, 1.0]);
+        for grey in [0, 90, 120, 238, 255] {
+            assert_eq!(l.tone(grey), Color32::from_gray(grey));
+        }
     }
 
     #[test]

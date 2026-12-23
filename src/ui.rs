@@ -21,16 +21,6 @@ pub const fn glass(alpha: u8, r: u8, g: u8, b: u8) -> Color32 {
 
 // Acrylic dark theme: panels are translucent, so the wallpaper built from the
 // current track's colours glows through them like frosted glass.
-pub const BG: Color32 = Color32::from_rgb(11, 12, 18); // window clear colour
-pub const CARD: Color32 = glass(14, 255, 255, 255);
-pub const CARD_HOVER: Color32 = glass(30, 255, 255, 255);
-pub const LINE: Color32 = glass(34, 255, 255, 255);
-pub const EDGE: Color32 = glass(40, 255, 255, 255); // hairline on glass
-pub const TEXT: Color32 = Color32::from_rgb(222, 228, 246);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(150, 156, 180);
-pub const DANGER: Color32 = Color32::from_rgb(243, 139, 168); // red
-pub const WARN: Color32 = Color32::from_rgb(249, 226, 175); // yellow
-pub const OK: Color32 = Color32::from_rgb(166, 227, 161); // green
 
 
 // ------------------------------------------------------------------ the theme
@@ -92,29 +82,9 @@ pub fn set_theme(theme: Theme) {
     set_look(Look::glass(theme));
 }
 
-pub fn accent() -> Color32 {
-    look().accent
-}
-
-pub fn accent_dim() -> Color32 {
-    look().accent_dim
-}
-
 /// The dark field behind plots and meters: the glass, a little darker.
 pub fn plot_background() -> Color32 {
-    lerp_color(BG, panel_solid(), 0.5)
-}
-
-pub fn panel() -> Color32 {
-    look().panel
-}
-
-pub fn panel_clear() -> Color32 {
-    look().panel_clear
-}
-
-pub fn panel_solid() -> Color32 {
-    look().panel_solid
+    lerp_color(look().background, look().panel_solid, 0.5)
 }
 
 #[allow(clippy::float_cmp, reason = "the largest channel is one of them, exactly")]
@@ -355,7 +325,7 @@ pub fn blur_thumb(rgba: &[u8], width: usize, height: usize) -> egui::ColorImage 
     // filtering this gives a soft, artefact-free backdrop
     let n = 32;
     if width == 0 || height == 0 || rgba.len() < width * height * 4 {
-        return egui::ColorImage::new([n, n], BG);
+        return egui::ColorImage::new([n, n], look().background);
     }
     let mut px = vec![[0f32; 3]; n * n];
     for cy in 0..n {
@@ -403,7 +373,7 @@ pub fn blur_thumb(rgba: &[u8], width: usize, height: usize) -> egui::ColorImage 
         }
     }
     // a little extra saturation: blurring washes colours out
-    let mut img = egui::ColorImage::new([n, n], BG);
+    let mut img = egui::ColorImage::new([n, n], look().background);
     for (out, v) in img.pixels.iter_mut().zip(px) {
         let grey = (v[0] + v[1] + v[2]) / 3.0;
         let c = v.map(|x| (grey + (x - grey) * 1.35).clamp(0.0, 255.0) as u8);
@@ -488,7 +458,7 @@ pub fn paint_song_wallpaper(
 ) {
     let rect = ctx.screen_rect();
     let painter = ctx.layer_painter(egui::LayerId::background());
-    painter.rect_filled(rect, 0.0, BG);
+    painter.rect_filled(rect, 0.0, look().background);
 
     // a square cover filling a wide window: crop top and bottom
     let aspect = rect.height() / rect.width().max(1.0);
@@ -581,7 +551,7 @@ pub const CARD_RADIUS: u8 = 16;
 pub fn paint_card(painter: &egui::Painter, rect: Rect, fill: Color32) {
     let radius = CornerRadius::same(CARD_RADIUS);
     painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, look().edge), egui::StrokeKind::Inside);
 }
 
 /// Family with the filled Phosphor glyphs (play, heart, …).
@@ -624,54 +594,55 @@ pub fn apply_theme(ctx: &egui::Context) {
 
 /// Set egui's colours and spacing from the current theme (cheap; again whenever the accent moves).
 pub fn apply_visuals(ctx: &egui::Context) {
+    let l = look();
     let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = panel_solid();
-    v.extreme_bg_color = lerp_color(panel_solid(), Color32::WHITE, 0.055);
-    v.faint_bg_color = CARD;
-    v.window_stroke = Stroke::new(1.0_f32, EDGE);
+    v.panel_fill = l.background;
+    v.window_fill = l.panel_solid;
+    v.extreme_bg_color = lerp_color(l.panel_solid, l.glare, 0.055);
+    v.faint_bg_color = l.card;
+    v.window_stroke = Stroke::new(1.0_f32, l.edge);
     v.window_corner_radius = CornerRadius::same(14);
     v.menu_corner_radius = CornerRadius::same(12);
     v.override_text_color = None;
-    v.hyperlink_color = accent();
-    v.warn_fg_color = WARN;
-    v.error_fg_color = DANGER;
-    v.selection.bg_fill = accent_dim();
-    v.selection.stroke = Stroke::new(1.0_f32, accent());
+    v.hyperlink_color = l.accent;
+    v.warn_fg_color = l.warn;
+    v.error_fg_color = l.danger;
+    v.selection.bg_fill = l.accent_dim;
+    v.selection.stroke = Stroke::new(1.0_f32, l.accent);
     v.window_shadow = egui::Shadow { offset: [0, 10], blur: 34, spread: 0, color: Color32::from_black_alpha(130) };
     v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 26, spread: 0, color: Color32::from_black_alpha(120) };
 
     let radius = CornerRadius::same(10);
     let w = &mut v.widgets;
-    w.noninteractive.bg_fill = CARD;
-    w.noninteractive.weak_bg_fill = CARD;
-    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, EDGE);
+    w.noninteractive.bg_fill = l.card;
+    w.noninteractive.weak_bg_fill = l.card;
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, l.edge);
     w.noninteractive.corner_radius = radius;
-    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, l.text);
 
-    w.inactive.bg_fill = CARD;
-    w.inactive.weak_bg_fill = CARD;
-    w.inactive.bg_stroke = Stroke::new(1.0_f32, EDGE);
+    w.inactive.bg_fill = l.card;
+    w.inactive.weak_bg_fill = l.card;
+    w.inactive.bg_stroke = Stroke::new(1.0_f32, l.edge);
     w.inactive.corner_radius = radius;
-    w.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, l.text);
 
-    w.hovered.bg_fill = CARD_HOVER;
-    w.hovered.weak_bg_fill = CARD_HOVER;
-    w.hovered.bg_stroke = Stroke::new(1.0_f32, EDGE);
+    w.hovered.bg_fill = l.card_hover;
+    w.hovered.weak_bg_fill = l.card_hover;
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, l.edge);
     w.hovered.corner_radius = radius;
-    w.hovered.fg_stroke = Stroke::new(1.5_f32, TEXT);
+    w.hovered.fg_stroke = Stroke::new(1.5_f32, l.text);
 
     // pressed: a lighter frosted surface. egui also takes bold text colour from here.
-    w.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
-    w.active.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
-    w.active.bg_stroke = Stroke::new(1.0_f32, accent());
+    w.active.bg_fill = with_alpha(l.glare, 42);
+    w.active.weak_bg_fill = with_alpha(l.glare, 42);
+    w.active.bg_stroke = Stroke::new(1.0_f32, l.accent);
     w.active.corner_radius = radius;
-    w.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    w.active.fg_stroke = Stroke::new(1.5_f32, l.glare);
 
-    w.open.bg_fill = CARD_HOVER;
-    w.open.weak_bg_fill = CARD_HOVER;
+    w.open.bg_fill = l.card_hover;
+    w.open.weak_bg_fill = l.card_hover;
     w.open.corner_radius = radius;
-    w.open.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    w.open.fg_stroke = Stroke::new(1.0_f32, l.text);
     ctx.set_visuals(v);
 
     ctx.style_mut(|style| {
@@ -708,44 +679,46 @@ pub fn apply_visuals(ctx: &egui::Context) {
 /// (Text selection keeps the dim green, as egui does not recolour selected text.)
 pub fn green_selection(ui: &mut Ui) {
     let v = ui.visuals_mut();
-    v.selection.bg_fill = accent();
-    v.selection.stroke = Stroke::new(1.0_f32, BG);
+    v.selection.bg_fill = look().accent;
+    v.selection.stroke = Stroke::new(1.0_f32, look().on_accent);
 }
 
 /// A round flat icon button, drawn inside `rect`.
 pub fn round_icon_button(ui: &mut Ui, id: egui::Id, rect: Rect, icon: &str) -> Response {
+    let l = look();
     let resp = ui.interact(rect, id, Sense::click());
     pointer_on_hover(&resp);
     if resp.hovered() {
-        ui.painter().circle_filled(rect.center(), rect.width() / 2.0, CARD_HOVER);
+        ui.painter().circle_filled(rect.center(), rect.width() / 2.0, l.card_hover);
     }
-    let color = if resp.hovered() { TEXT } else { TEXT_DIM };
+    let color = if resp.hovered() { l.text } else { l.text_dim };
     paint_icon(ui.painter(), rect.center(), icon, 18.0, color, FontFamily::Proportional);
     resp
 }
 
 /// A key cap for shortcut hints.
 pub fn keycap(ui: &mut Ui, key: &str) {
+    let l = look();
     egui::Frame::new()
-        .fill(CARD_HOVER)
-        .stroke(Stroke::new(1.0_f32, LINE))
+        .fill(l.card_hover)
+        .stroke(Stroke::new(1.0_f32, l.line))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(egui::Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(key).size(12.0).color(TEXT));
+            ui.label(egui::RichText::new(key).size(12.0).color(l.text));
         });
 }
 
 /// A highlighted row (current track): frosted surface with an accent bar.
 pub fn paint_current_row(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(10), CARD_HOVER);
+    painter.rect_filled(rect, CornerRadius::same(10), look().card_hover);
     painter.rect_filled(
         Rect::from_min_size(
             egui::pos2(rect.left(), rect.top() + 10.0),
             egui::vec2(3.0, rect.height() - 20.0),
         ),
         2.0,
-        accent(),
+        look().accent,
     );
 }
 
@@ -779,14 +752,15 @@ pub enum Icon {
 
 /// A flat transport icon button.
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, active: bool) -> Response {
+    let l = look();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     pointer_on_hover(&resp);
     let color = if active || resp.is_pointer_button_down_on() {
-        accent()
+        l.accent
     } else if resp.hovered() {
-        TEXT
+        l.text
     } else {
-        TEXT_DIM
+        l.text_dim
     };
     let (glyph, family) = match icon {
         Icon::Prev => (icons::SKIP_BACK, fill_family()),
@@ -802,20 +776,21 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, active: bool) -> Response
 
 /// The round primary play/pause button.
 pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
+    let l = look();
     let size = 42.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     pointer_on_hover(&resp);
     let fill = if resp.is_pointer_button_down_on() {
-        accent()
+        l.accent
     } else if resp.hovered() {
-        Color32::WHITE
+        l.glare
     } else {
-        TEXT
+        l.text
     };
     let p = ui.painter();
     p.circle_filled(rect.center(), size * 0.5, fill);
     let glyph = if playing { icons::PAUSE } else { icons::PLAY };
-    paint_icon(p, rect.center(), glyph, size * 0.46, BG, fill_family());
+    paint_icon(p, rect.center(), glyph, size * 0.46, l.on_accent, fill_family());
     resp
 }
 
@@ -827,9 +802,10 @@ pub fn corners(height: f32) -> CornerRadius {
 }
 
 pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
+    let l = look();
     let width = ui
         .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(14.0), TEXT)
+        .layout_no_wrap(label.to_string(), FontId::proportional(14.0), l.text)
         .size()
         .x;
     let icon_w = if icon.is_empty() { 0.0 } else { 24.0 };
@@ -840,11 +816,11 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
         pointer_on_hover(&resp);
     }
     let (fill, ink) = match (enabled, primary, resp.hovered()) {
-        (false, _, _) => (CARD, TEXT_DIM),
-        (true, true, false) => (accent(), BG),
-        (true, true, true) => (lerp_color(accent(), Color32::WHITE, 0.25), BG),
-        (true, false, false) => (CARD, TEXT),
-        (true, false, true) => (CARD_HOVER, TEXT),
+        (false, _, _) => (l.card, l.text_dim),
+        (true, true, false) => (l.accent, l.on_accent),
+        (true, true, true) => (lerp_color(l.accent, l.glare, 0.25), l.on_accent),
+        (true, false, false) => (l.card, l.text),
+        (true, false, true) => (l.card_hover, l.text),
     };
     let galley = ui
         .painter()
@@ -864,14 +840,15 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
 /// Fill and edge of the glass controls (header buttons, tabs): the panel glass with a breath of
 /// the accent, more when hovered or selected.
 pub fn glass_colors(hovered: bool, active: bool) -> (Color32, Color32) {
+    let l = look();
     let glow = if active { 0.26 } else if hovered { 0.17 } else { 0.08 };
-    let fill = with_alpha(lerp_color(panel_solid(), accent(), glow), if hovered || active { 238 } else { 220 });
+    let fill = with_alpha(lerp_color(l.panel_solid, l.accent, glow), if hovered || active { 238 } else { 220 });
     let edge = if active {
-        with_alpha(accent(), 160)
+        with_alpha(l.accent, 160)
     } else if hovered {
-        with_alpha(accent(), 100)
+        with_alpha(l.accent, 100)
     } else {
-        with_alpha(lerp_color(Color32::WHITE, accent(), 0.5), 56)
+        with_alpha(lerp_color(l.glare, l.accent, 0.5), 56)
     };
     (fill, edge)
 }
@@ -890,6 +867,7 @@ pub fn glass_secret(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, wi
 
 #[allow(clippy::too_many_arguments, reason = "the two public forms above keep the calls short")]
 fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: f32, rows: usize, font_size: f32, password: bool) -> Response {
+    let l = look();
     let single = rows <= 1;
     let height = if single { (font_size + 24.0).max(40.0) } else { rows as f32 * (font_size + 8.0) + 22.0 };
     let width = if width.is_finite() { width } else { ui.available_width() };
@@ -898,12 +876,12 @@ fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: 
     let hovered = ui.rect_contains_pointer(rect);
 
     // a little lighter than the glass around it, with the accent seeping in while typing
-    let base = lerp_color(panel_solid(), Color32::WHITE, 0.055);
-    let fill = with_alpha(lerp_color(base, accent(), if focused { 0.09 } else { 0.0 }), 250);
+    let base = lerp_color(l.panel_solid, l.glare, 0.055);
+    let fill = with_alpha(lerp_color(base, l.accent, if focused { 0.09 } else { 0.0 }), 250);
     let (stroke, edge) = if focused {
-        (1.5_f32, with_alpha(accent(), 210))
+        (1.5_f32, with_alpha(l.accent, 210))
     } else if hovered {
-        (1.0_f32, with_alpha(accent(), 100))
+        (1.0_f32, with_alpha(l.accent, 100))
     } else {
         (1.0_f32, glass_colors(false, false).1)
     };
@@ -919,7 +897,7 @@ fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: 
         edit.id(id)
             .password(password)
             .frame(false)
-            .hint_text(egui::RichText::new(hint).color(TEXT_DIM))
+            .hint_text(egui::RichText::new(hint).color(l.text_dim))
             .font(FontId::proportional(font_size))
             .margin(egui::vec2(0.0, 0.0))
             .vertical_align(if single { egui::Align::Center } else { egui::Align::Min })
@@ -936,6 +914,7 @@ fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: 
 
 /// An on/off switch: a capsule whose knob slides to the right when on.
 pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
+    let l = look();
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(42.0, 24.0), Sense::click());
     let enabled = ui.is_enabled();
     if enabled {
@@ -946,9 +925,9 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.14);
-    let off = lerp_color(panel_solid(), Color32::WHITE, if resp.hovered() { 0.17 } else { 0.11 });
-    let mut fill = lerp_color(off, accent(), t);
-    let mut knob = lerp_color(TEXT_DIM, Color32::WHITE, 0.35 + 0.65 * t);
+    let off = lerp_color(l.panel_solid, l.glare, if resp.hovered() { 0.17 } else { 0.11 });
+    let mut fill = lerp_color(off, l.accent, t);
+    let mut knob = lerp_color(l.text_dim, l.glare, 0.35 + 0.65 * t);
     if !enabled {
         fill = with_alpha(fill, 110);
         knob = with_alpha(knob, 140);
@@ -957,7 +936,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     let radius = corners(rect.height());
     p.rect_filled(rect, radius, fill);
     if t < 0.99 {
-        p.rect_stroke(rect, radius, Stroke::new(1.0_f32, with_alpha(EDGE, ((1.0 - t) * 255.0) as u8)), egui::StrokeKind::Inside);
+        p.rect_stroke(rect, radius, Stroke::new(1.0_f32, with_alpha(l.edge, ((1.0 - t) * 255.0) as u8)), egui::StrokeKind::Inside);
     }
     let x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
     let knob_rect = Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(17.0, 17.0));
@@ -967,7 +946,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
 
 /// A glass button with an icon and a label, the height of the segmented control.
 pub fn glass_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), TEXT).size().x;
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), look().text).size().x;
     let icon_w = if icon.is_empty() { 0.0 } else { 26.0 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(text_w + icon_w + 34.0, 38.0), Sense::click());
     pointer_on_hover(&resp);
@@ -976,7 +955,7 @@ pub fn glass_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
     let radius = corners(rect.height());
     p.rect_filled(rect, radius, fill);
     p.rect_stroke(rect, radius, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
-    let ink = lerp_color(TEXT, accent(), if resp.hovered() { 0.5 } else { 0.3 });
+    let ink = lerp_color(look().text, look().accent, if resp.hovered() { 0.5 } else { 0.3 });
     let mut x = rect.left() + 17.0;
     if !icon.is_empty() {
         paint_icon(p, egui::pos2(x + 8.0, rect.center().y), icon, 17.0, ink, FontFamily::Proportional);
@@ -988,10 +967,11 @@ pub fn glass_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
 
 /// Tabs in one glass capsule; the highlight slides to the chosen one. Returns the index clicked.
 pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) -> Option<usize> {
+    let l = look();
     let font = FontId::proportional(14.0);
     let widths: Vec<f32> = labels
         .iter()
-        .map(|l| ui.painter().layout_no_wrap((*l).to_string(), font.clone(), TEXT).size().x + 34.0)
+        .map(|label| ui.painter().layout_no_wrap((*label).to_string(), font.clone(), l.text).size().x + 34.0)
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 38.0), Sense::hover());
@@ -1026,8 +1006,8 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
         _ => rect,
     };
     let p = ui.painter();
-    p.rect_filled(mark, corners(mark.height()), with_alpha(lerp_color(panel_solid(), accent(), 0.34), 255));
-    p.rect_stroke(mark, corners(mark.height()), Stroke::new(1.0_f32, with_alpha(accent(), 150)), egui::StrokeKind::Inside);
+    p.rect_filled(mark, corners(mark.height()), with_alpha(lerp_color(l.panel_solid, l.accent, 0.34), 255));
+    p.rect_stroke(mark, corners(mark.height()), Stroke::new(1.0_f32, with_alpha(l.accent, 150)), egui::StrokeKind::Inside);
 
     let mut clicked = None;
     for (i, (slot, label)) in slots.iter().zip(labels).enumerate() {
@@ -1037,11 +1017,11 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
             clicked = Some(i);
         }
         let ink = if i == selected {
-            accent()
+            l.accent
         } else if resp.hovered() {
-            TEXT
+            l.text
         } else {
-            TEXT_DIM
+            l.text_dim
         };
         ui.painter().text(slot.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
     }
@@ -1051,24 +1031,25 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
 /// The small accent badge for what is still being tried out.
 pub fn beta(ui: &mut Ui) -> Response {
     let font = FontId::proportional(9.5);
-    let text = ui.painter().layout_no_wrap("BETA".to_string(), font, BG);
+    let text = ui.painter().layout_no_wrap("BETA".to_string(), font, look().on_accent);
     let (rect, resp) = ui.allocate_exact_size(text.size() + egui::vec2(10.0, 4.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, corners(rect.height()), accent());
-    p.galley(rect.center() - text.size() / 2.0, text, BG);
+    p.rect_filled(rect, corners(rect.height()), look().accent);
+    p.galley(rect.center() - text.size() / 2.0, text, look().on_accent);
     resp
 }
 
 /// A compact toggle pill with a text label.
 pub fn pill(ui: &mut Ui, label: &str, active: bool, width: f32) -> Response {
+    let l = look();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
     pointer_on_hover(&resp);
     let (fill, text) = if active {
-        (accent(), BG)
+        (l.accent, l.on_accent)
     } else if resp.hovered() {
-        (CARD_HOVER, TEXT)
+        (l.card_hover, l.text)
     } else {
-        (CARD, TEXT_DIM)
+        (l.card, l.text_dim)
     };
     let p = ui.painter();
     p.rect_filled(rect, corners(rect.height()), fill);
@@ -1084,6 +1065,7 @@ pub fn pill(ui: &mut Ui, label: &str, active: bool, width: f32) -> Response {
 
 /// A full-width sidebar entry with an accent bar when selected.
 pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool, badge: Option<&str>) -> Response {
+    let l = look();
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 36.0),
         Sense::click(),
@@ -1091,25 +1073,25 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool, badge: Opt
     pointer_on_hover(&resp);
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, CornerRadius::same(10), CARD_HOVER);
+        p.rect_filled(rect, CornerRadius::same(10), l.card_hover);
         p.rect_filled(
             egui::Rect::from_min_size(
                 egui::pos2(rect.left(), rect.top() + 8.0),
                 egui::vec2(3.0, rect.height() - 16.0),
             ),
             2.0,
-            accent(),
+            l.accent,
         );
     } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(10), CARD);
+        p.rect_filled(rect, CornerRadius::same(10), l.card);
     }
-    let ink = if selected { TEXT } else { TEXT_DIM };
+    let ink = if selected { l.text } else { l.text_dim };
     paint_icon(
         p,
         egui::pos2(rect.left() + 26.0, rect.center().y),
         icon,
         18.0,
-        if selected { accent() } else { ink },
+        if selected { l.accent } else { ink },
         FontFamily::Proportional,
     );
     p.text(
@@ -1120,20 +1102,21 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool, badge: Opt
         ink,
     );
     if let Some(badge) = badge {
-        let galley = p.layout_no_wrap(badge.to_string(), FontId::proportional(10.5), BG);
+        let galley = p.layout_no_wrap(badge.to_string(), FontId::proportional(10.5), l.on_accent);
         let size = galley.size() + egui::vec2(10.0, 4.0);
         let r = egui::Rect::from_center_size(
             egui::pos2(rect.right() - size.x * 0.5 - 8.0, rect.center().y),
             size,
         );
-        p.rect_filled(r, corners(r.height()), accent());
-        p.galley(r.center() - galley.size() * 0.5, galley, BG);
+        p.rect_filled(r, corners(r.height()), l.accent);
+        p.galley(r.center() - galley.size() * 0.5, galley, l.on_accent);
     }
     resp
 }
 
 /// A thin horizontal slider on a normalised 0‥1 value (seek bar, volume).
 pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> Response {
+    let l = look();
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(width, 20.0), Sense::click_and_drag());
     pointer_on_hover(&resp);
     let pad = 7.0;
@@ -1156,15 +1139,15 @@ pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> Response {
     p.rect_filled(
         egui::Rect::from_min_max(egui::pos2(x0, y - 2.0), egui::pos2(x0 + track_w, y + 2.0)),
         2.0,
-        LINE,
+        l.line,
     );
     p.rect_filled(
         egui::Rect::from_min_max(egui::pos2(x0, y - 2.0), egui::pos2(x1.max(x0), y + 2.0)),
         2.0,
-        if active { accent() } else { TEXT_DIM },
+        if active { l.accent } else { l.text_dim },
     );
     if active {
-        p.circle_filled(egui::pos2(x1, y), 6.0, TEXT);
+        p.circle_filled(egui::pos2(x1, y), 6.0, l.text);
     }
     resp
 }
@@ -1172,8 +1155,8 @@ pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> Response {
 /// A lightweight card frame.
 pub fn card() -> egui::Frame {
     egui::Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0_f32, EDGE))
+        .fill(look().card)
+        .stroke(Stroke::new(1.0_f32, look().edge))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::same(14))
 }
@@ -1186,18 +1169,19 @@ pub fn paint_heart(painter: &egui::Painter, center: egui::Pos2, size: f32, color
 
 /// A round heart toggle button.
 pub fn heart_button(ui: &mut Ui, liked: bool, size: f32, enabled: bool) -> Response {
+    let l = look();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size + 8.0, size + 8.0), Sense::click());
     if enabled {
         pointer_on_hover(&resp);
     }
     let color = if !enabled {
-        LINE
+        l.line
     } else if liked {
-        accent()
+        l.accent
     } else if resp.hovered() {
-        TEXT
+        l.text
     } else {
-        TEXT_DIM
+        l.text_dim
     };
     paint_heart(ui.painter(), rect.center(), size, color, liked);
     resp
@@ -1240,7 +1224,7 @@ mod theme_tests {
             let c = from_hsl(step as f32 / 72.0, 0.85, 0.5);
             let t = theme_for(flat(c));
             assert!(contrast(t.accent, panel_solid_for(t.tint)) >= 4.5, "hue {step}: {:?}", t.accent);
-            assert!(contrast(t.accent, BG) >= 5.0, "hue {step}: dark text on the accent");
+            assert!(contrast(t.accent, look().on_accent) >= 5.0, "hue {step}: dark text on the accent");
         }
     }
 
@@ -1257,9 +1241,9 @@ mod theme_tests {
         let bright = theme_for(flat(Color32::from_rgb(255, 235, 120)));
         assert!(bright.light > 0.8 && dark.light < 0.2, "{} {}", bright.light, dark.light);
         set_theme(dark);
-        let a_dark = panel().a();
+        let a_dark = look().panel.a();
         set_theme(bright);
-        let a_bright = panel().a();
+        let a_bright = look().panel.a();
         set_theme(Theme::default());
         assert!(a_bright > a_dark + 30, "{a_bright} vs {a_dark}");
     }
