@@ -5075,7 +5075,11 @@ impl App {
                     self.toast = Some(("Code copied".to_string(), Instant::now()));
                 }
             });
-            ui.add_space(18.0);
+            ui.add_space(14.0);
+            if login::address(ui, &url).clicked() {
+                open_url(&url);
+            }
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let w = 200.0;
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
