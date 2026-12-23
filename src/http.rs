@@ -16,6 +16,7 @@ pub const MAX_PAGE: usize = 8 * 1024 * 1024;
 /// A cover or an artist picture.
 pub const MAX_IMAGE: usize = 16 * 1024 * 1024;
 /// An animated cover (a few seconds of H.264).
+#[cfg(feature = "animated-covers")]
 pub const MAX_VIDEO: usize = 64 * 1024 * 1024;
 
 /// Debug builds also talk to test servers on this machine over plain HTTP.

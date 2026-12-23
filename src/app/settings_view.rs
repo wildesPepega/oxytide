@@ -550,12 +550,14 @@ impl App {
         });
 
         section(ui, "Cover", |ui| {
-            let mut v = self.cfg.animated_covers;
-            if switch_row(ui, &mut v, "Animated covers", "Some albums have a looping video. It plays in the full-screen player and moves the backdrop along.") {
-                self.cfg.animated_covers = v;
-                self.touch();
+            if cfg!(feature = "animated-covers") {
+                let mut v = self.cfg.animated_covers;
+                if switch_row(ui, &mut v, "Animated covers", "Some albums have a looping video. It plays in the full-screen player and moves the backdrop along.") {
+                    self.cfg.animated_covers = v;
+                    self.touch();
+                }
+                divider(ui);
             }
-            divider(ui);
             let mut v = self.cfg.cover_reflection;
             if switch_row(ui, &mut v, "Reflection", "A soft mirror image below the cover in the full-screen player.") {
                 self.cfg.cover_reflection = v;

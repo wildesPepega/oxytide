@@ -21,6 +21,7 @@
 
 #[cfg(target_os = "linux")]
 mod activation;
+#[cfg_attr(not(feature = "animated-covers"), path = "animcover_off.rs")]
 mod animcover;
 mod app;
 mod audio;

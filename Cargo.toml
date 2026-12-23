@@ -9,6 +9,11 @@ edition = "2021"
 description = "A simple, native TIDAL client built with egui"
 license = "GPL-3.0-only"
 
+[features]
+default = ["animated-covers"]
+# TIDAL's looping cover videos; brings the H.264 decoder
+animated-covers = ["dep:openh264", "dep:mp4"]
+
 [dependencies]
 anyhow = "1"
 thiserror = "2"
@@ -38,8 +43,8 @@ discord-rich-presence = "1.1"
 md5 = "0.8.1"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 sha2 = "0.11.1"
-openh264 = "0.9"
-mp4 = "0.14"
+openh264 = { version = "0.9", optional = true }
+mp4 = { version = "0.14", optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 toml = "1.2.2"
 symphonia = { version = "0.5", default-features = false, features = ["flac", "isomp4", "aac", "pcm", "wav"] }

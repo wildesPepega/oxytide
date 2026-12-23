@@ -2201,7 +2201,7 @@ impl App {
         if crate::demo::enabled() {
             return std::env::var("OXYTIDE_DEMO_VIDEO").ok().map(|p| format!("file://{p}"));
         }
-        Some(crate::animcover::video_url(&id, 640))
+        Some(crate::model::tidal_video_url(&id, 640))
     }
 
     /// The cover the window background is made from.

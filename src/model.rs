@@ -328,6 +328,11 @@ pub fn tidal_image_url(id: &str, size: u32) -> String {
     format!("https://resources.tidal.com/images/{path}/{size}x{size}.jpg")
 }
 
+/// Where TIDAL keeps the video of an animated cover (`size` 640 is plenty).
+pub fn tidal_video_url(id: &str, size: u32) -> String {
+    format!("https://resources.tidal.com/videos/{}/{size}x{size}.mp4", id.replace('-', "/"))
+}
+
 fn normalize_image(value: Option<&str>) -> Option<String> {
     let v = value?.trim();
     if v.is_empty() {
@@ -352,6 +357,14 @@ pub fn format_duration(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_the_url_from_the_video_id() {
+        assert_eq!(
+            tidal_video_url("e9e126a9-97b6-4f99-b7b6-c242cb6eb31d", 640),
+            "https://resources.tidal.com/videos/e9e126a9/97b6/4f99/b7b6/c242cb6eb31d/640x640.mp4"
+        );
+    }
 
     fn album(id: u64, title: &str, kind: &str, tracks: u32, explicit: bool) -> Album {
         Album {
