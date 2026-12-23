@@ -1,7 +1,5 @@
 # Flood and Relief Probe Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Find out, with throwaway code in the real app, whether the flood, the opening into the detail view and the relief work in egui, what they cost, and whether Oxytide can tell on Wayland that its window is not visible.
 
 **Architecture:** A debug-only view (`src/probe.rs`) replaces the normal window content when `OXYTIDE_PROBE` is set. It draws a hard-coded Flood main view and a detail view with egui and two OpenGL paint callbacks (`src/probe_gl.rs`), driven by an invented beat, because the demo mode has no sound. A script compares its CPU use with today's views from the same build.
