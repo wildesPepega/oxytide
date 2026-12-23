@@ -4,6 +4,10 @@ pub mod color;
 #[allow(dead_code)]
 mod layout;
 pub mod old;
+#[allow(dead_code)]
+mod parts;
+#[allow(dead_code)]
+mod read;
 
 use std::cell::Cell;
 

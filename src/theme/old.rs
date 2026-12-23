@@ -72,7 +72,7 @@ pub fn parse_hex(text: &str) -> Result<Color32, String> {
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
 }
 
@@ -84,13 +84,49 @@ pub fn parse(id: &str, text: &str) -> Result<CustomTheme, String> {
     if raw.name.trim().is_empty() {
         return Err("name is empty".into());
     }
-    let accent_in = parse_hex(&raw.colors.accent)?;
+    let accent = parse_hex(&raw.colors.accent)?;
+    let panel = raw.colors.panel.as_deref().map(parse_hex).transpose()?;
+    let wallpaper = match &raw.colors.wallpaper {
+        Some(list) => {
+            let colors = list.iter().map(|c| parse_hex(c)).collect::<Result<Vec<_>, _>>()?;
+            Some(three_colors(&colors).ok_or("wallpaper takes one to three colours")?)
+        }
+        None => None,
+    };
+    let (song, wallpaper) = readable(accent, panel, wallpaper, raw.colors.light);
+    Ok(CustomTheme {
+        id: id.to_string(),
+        name: clip(&raw.name, 40),
+        author: clip(&raw.author, 60),
+        description: clip(&raw.description, 200),
+        follow_cover: raw.follow_cover,
+        accent: song.accent,
+        tint: song.tint,
+        light: song.light,
+        wallpaper,
+    })
+}
+
+/// One to three colours of a wallpaper, the last one repeated.
+pub(super) fn three_colors(list: &[Color32]) -> Option<[Color32; 3]> {
+    match *list {
+        [a] => Some([a; 3]),
+        [a, b] => Some([a, b, b]),
+        [a, b, c] => Some([a, b, c]),
+        _ => None,
+    }
+}
+
+/// The colours of a file, corrected where they would be hard to read, and the ones it leaves out.
+pub(super) fn readable(
+    accent_in: Color32,
+    panel: Option<Color32>,
+    wallpaper: Option<[Color32; 3]>,
+    light: Option<f32>,
+) -> (Song, [Color32; 3]) {
     let (h, s, _) = color::to_hsl(accent_in);
     // the glass is always dark; its hue follows the accent unless the theme says otherwise
-    let tint_in = match &raw.colors.panel {
-        Some(p) => parse_hex(p)?,
-        None => color::from_hsl(h, (s * 0.6).clamp(0.25, 0.5), 0.115),
-    };
+    let tint_in = panel.unwrap_or_else(|| color::from_hsl(h, (s * 0.6).clamp(0.25, 0.5), 0.115));
     let (th, ts, tl) = color::to_hsl(tint_in);
     let tint = color::from_hsl(th, ts, tl.min(0.2));
     // an accent is text and button fill on the glass: lighten it until it can be read
@@ -101,34 +137,16 @@ pub fn parse(id: &str, text: &str) -> Result<CustomTheme, String> {
         al += 0.03;
         accent = color::from_hsl(ah, as_, al);
     }
-    let wallpaper = match &raw.colors.wallpaper {
-        Some(list) => {
-            if list.is_empty() || list.len() > 3 {
-                return Err("wallpaper takes one to three colours".into());
-            }
-            let parsed: Result<Vec<Color32>, String> = list.iter().map(|c| parse_hex(c)).collect();
-            let parsed = parsed?;
-            [parsed[0], parsed[parsed.len().min(2) - 1], parsed[parsed.len() - 1]]
-        }
-        None => [
+    let wallpaper = wallpaper.unwrap_or_else(|| {
+        [
             color::from_hsl(h, (s * 0.7).clamp(0.3, 0.7), 0.36),
             color::from_hsl((h + 0.08).rem_euclid(1.0), (s * 0.7).clamp(0.3, 0.7), 0.32),
             color::from_hsl((h + 0.62).rem_euclid(1.0), (s * 0.6).clamp(0.25, 0.6), 0.36),
-        ],
-    };
+        ]
+    });
     let mean = wallpaper.iter().map(|c| color::luminance(*c)).sum::<f32>() / 3.0;
-    let light = raw.colors.light.unwrap_or(((mean - 0.18) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    Ok(CustomTheme {
-        id: id.to_string(),
-        name: clip(&raw.name, 40),
-        author: clip(&raw.author, 60),
-        description: clip(&raw.description, 200),
-        follow_cover: raw.follow_cover,
-        accent,
-        tint,
-        light,
-        wallpaper,
-    })
+    let light = light.unwrap_or(((mean - 0.18) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    (Song { accent, tint, light }, wallpaper)
 }
 
 /// A theme's id (its file name): small letters, digits, `-` and `_`, at most 40 characters.

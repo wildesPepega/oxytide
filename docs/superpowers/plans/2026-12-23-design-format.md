@@ -345,12 +345,13 @@ layout = "home . search . settings"
 [detail.card]
 background = "panel_clear"
 padding = [18, 26]
-row_gap = 13
-columns = ["1fr"]
+columns = ["50%", "1fr"]
+column_gap = 20
 rows = ["38", "1fr"]
+row_gap = 13
 layout = """
-head
-body
+head head
+art  lyrics
 """
 
 [detail.head]
@@ -360,12 +361,6 @@ layout = "close . tabs"
 
 [detail.tabs]
 style = "switch"
-
-[detail.body]
-columns = ["50%", "1fr"]
-column_gap = 20
-rows = ["1fr"]
-layout = "art lyrics"
 
 [detail.art]
 valign = "center"

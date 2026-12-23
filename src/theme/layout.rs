@@ -4,6 +4,8 @@ use std::ops::Range;
 
 use eframe::egui::{Rangef, Rect, Vec2, pos2, vec2};
 
+use super::parts::{GroupStyle, Piece};
+
 const MAX_TRACKS: usize = 32;
 
 /// A name with its columns and rows.
@@ -62,12 +64,6 @@ pub enum What {
     Piece(Piece),
 }
 
-#[derive(Clone, PartialEq, Debug)]
-pub struct GroupStyle;
-
-#[derive(Clone, PartialEq, Debug)]
-pub struct Piece;
-
 #[derive(Clone, Copy, Debug)]
 pub struct Placed<'a> {
     pub cell: &'a Cell,
@@ -89,7 +85,7 @@ impl Length {
 
 impl Size {
     /// `None` for `fr` and `auto`, which depend on the other tracks.
-    fn fixed(&self, full: f32, window: Vec2) -> Option<f32> {
+    pub fn fixed(&self, full: f32, window: Vec2) -> Option<f32> {
         match self {
             Size::Fixed(length) => Some(length.points(full, window)),
             Size::Clamp(smallest, wanted, largest) => {
@@ -391,6 +387,7 @@ fn solve_tracks(
 
 #[cfg(test)]
 mod tests {
+    use super::super::parts::{Element, Options, Style};
     use super::*;
 
     fn window(w: f32, h: f32) -> Rect {
@@ -402,10 +399,15 @@ mod tests {
         let sizes = |texts: &[&str]| texts.iter().map(|t| parse_size(t).unwrap()).collect::<Vec<_>>();
         let (width, height, areas) = parse_layout(layout).unwrap();
         assert_eq!((width, height), (columns.len(), rows.len()));
+        let style = Style::plain(Align::Start);
         let cells = areas.into_iter().map(|(name, columns, rows)| {
             let what = match groups.iter().find(|(group, _)| *group == name) {
-                Some((_, inner)) => What::Group(Box::new(inner.clone()), GroupStyle),
-                None => What::Piece(Piece),
+                Some((_, inner)) => What::Group(Box::new(inner.clone()), GroupStyle(style.clone())),
+                None => What::Piece(Piece {
+                    element: Element::Title,
+                    style: style.clone(),
+                    options: Options::None,
+                }),
             };
             Cell { name, columns, rows, what }
         });
