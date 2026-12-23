@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use eframe::egui::{Rangef, Rect, Vec2, vec2};
+use eframe::egui::{Rangef, Rect, Vec2, pos2, vec2};
 
 const MAX_TRACKS: usize = 32;
 
@@ -225,7 +225,7 @@ fn place<'a>(
         let (Some(x), Some(y)) = (grid.columns.extent(&cell.columns), grid.rows.extent(&cell.rows)) else {
             continue;
         };
-        let rect = Rect::from_x_y_ranges(x, y);
+        let rect = Rect::from_min_size(pos2(x.start, y.start), vec2(x.length, y.length));
         placed.push(Placed { cell, rect });
         if let What::Group(inner, _) = &cell.what {
             place(inner, rect, window, measure, placed);
@@ -240,18 +240,25 @@ struct Grid {
     needed: Vec2,
 }
 
+/// Not a `Rangef`: `max - min` is not exactly the length that went in, and text could be cut off.
+#[derive(Clone, Copy)]
+struct Span {
+    start: f32,
+    length: f32,
+}
+
 struct Tracks {
     /// `None` for an `auto` track that is not there now.
-    spans: Vec<Option<Rangef>>,
+    spans: Vec<Option<Span>>,
     needed: f32,
 }
 
 impl Tracks {
-    fn extent(&self, tracks: &Range<usize>) -> Option<Rangef> {
+    fn extent(&self, tracks: &Range<usize>) -> Option<Span> {
         let mut there = self.spans[tracks.clone()].iter().flatten();
         let first = there.next()?;
         let last = there.last().unwrap_or(first);
-        Some(Rangef::new(first.min, last.max))
+        Some(Span { start: first.start, length: last.start - first.start + last.length })
     }
 }
 
@@ -262,21 +269,30 @@ fn solve(drawing: &Drawing, area: Rect, window: Vec2, measure: &mut dyn FnMut(&C
     let column_gap = drawing.column_gap.points(x.span(), window);
     let row_gap = drawing.row_gap.points(y.span(), window);
 
+    // Any number of tracks can name the same cell, and measuring a group measures all that is in it.
+    let mut widths: Vec<Option<f32>> = vec![None; drawing.cells.len()];
     let columns = solve_tracks(&drawing.columns, column_gap, x, drawing.align, window, |track, width| {
-        let cells = drawing.cells.iter().filter(|c| drawing.columns[track].is_measured_by(track, &c.name, &c.columns));
+        let size = &drawing.columns[track];
+        let cells = drawing.cells.iter().zip(&mut widths);
         cells
-            .map(|cell| {
-                let height = room_before_solving(&drawing.rows, &cell.rows, row_gap, y.span(), window);
-                size_of(cell, vec2(width, height), window, measure).x
+            .filter(|(cell, _)| size.is_measured_by(track, &cell.name, &cell.columns))
+            .map(|(cell, known)| {
+                *known.get_or_insert_with(|| {
+                    let height = room_before_solving(&drawing.rows, &cell.rows, row_gap, y.span(), window);
+                    size_of(cell, vec2(width, height), window, measure).x
+                })
             })
             .fold(0.0, f32::max)
     });
+    let mut heights: Vec<Option<f32>> = vec![None; drawing.cells.len()];
     let rows = solve_tracks(&drawing.rows, row_gap, y, drawing.valign, window, |track, height| {
-        let cells = drawing.cells.iter().filter(|c| drawing.rows[track].is_measured_by(track, &c.name, &c.rows));
+        let size = &drawing.rows[track];
+        let cells = drawing.cells.iter().zip(&mut heights);
         cells
-            .filter_map(|cell| {
-                let width = columns.extent(&cell.columns)?.span();
-                Some(size_of(cell, vec2(width, height), window, measure).y)
+            .filter(|(cell, _)| size.is_measured_by(track, &cell.name, &cell.rows))
+            .filter_map(|(cell, known)| {
+                let width = columns.extent(&cell.columns)?.length;
+                Some(*known.get_or_insert_with(|| size_of(cell, vec2(width, height), window, measure).y))
             })
             .fold(0.0, f32::max)
     });
@@ -366,9 +382,9 @@ fn solve_tracks(
             Size::Fr(weight) => shared * (weight / weights),
             _ => length? * scale,
         };
-        let span = Rangef::new(position, position + length);
-        position = span.max + gap * scale;
-        Some(span)
+        let start = position;
+        position += length + gap * scale;
+        Some(Span { start, length })
     });
     Tracks { spans: spans.collect(), needed: needed + shared }
 }
@@ -376,7 +392,6 @@ fn solve_tracks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::pos2;
 
     fn window(w: f32, h: f32) -> Rect {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))
@@ -652,6 +667,47 @@ mod tests {
             vec2(room.x, 1000.0 / room.x)
         });
         assert_eq!(find(&placed, "text"), Some(window(50.0, 20.0)));
+    }
+
+    #[test]
+    fn a_cell_is_measured_once_however_many_tracks_name_it() {
+        let calls = |tracks: usize| {
+            let nest = |name: &str, inner: &[(&str, Drawing)]| {
+                let size = format!("auto({name})");
+                let sizes = vec![size.as_str(); tracks];
+                let empty = " .".repeat(tracks - 1);
+                let layout = format!("{name}{empty}{}", format!("\n.{empty}").repeat(tracks - 1));
+                drawing(&sizes, &sizes, &layout, inner)
+            };
+            let view = nest("a", &[("a", nest("b", &[("b", nest("c", &[("c", nest("x", &[]))]))]))]);
+            let mut calls = 0;
+            arrange(&view, window(900.0, 900.0), vec2(900.0, 900.0), &mut |_, _| {
+                calls += 1;
+                vec2(1.0, 1.0)
+            });
+            calls
+        };
+        assert_eq!(calls(1), 30);
+        assert_eq!(calls(32), 30);
+    }
+
+    #[test]
+    fn a_row_is_measured_with_no_less_than_its_cell_asked_for() {
+        let view = drawing(&["61.7", "auto"], &["auto"], ". text", &[]);
+        let differing: Vec<_> = (0..1000)
+            .filter_map(|i| {
+                let asked = 10.0 + i as f32 * 0.137;
+                let mut offered = Vec::new();
+                let placed = arrange(&view, window(900.0, 100.0), vec2(900.0, 100.0), &mut |_, room| {
+                    offered.push(room.x);
+                    vec2(asked, 10.0)
+                });
+                assert!((placed[0].rect.width() - asked).abs() < 1e-4, "{asked}: {:?}", placed[0].rect);
+                assert_eq!(offered.len(), 2);
+                (offered[1] != asked).then_some((asked, offered[1]))
+            })
+            .collect();
+        assert!(differing.is_empty(), "{} of 1000, such as {:?}", differing.len(), differing[0]);
     }
 
     #[test]
