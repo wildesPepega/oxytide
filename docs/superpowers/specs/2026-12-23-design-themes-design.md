@@ -1,0 +1,613 @@
+# New look and full theme files
+
+Date: 2026-12-23 · Status: draft, waiting for approval
+
+## Why
+
+Oxytide's look today is glass cards on a blurred cover, like many other players.
+This project gives it a look that comes from the song that is playing. It also
+lets a theme file describe the whole design, where today it can only set colours.
+
+The new look ships as a theme file, and so does today's glass look. Writing both
+in the format shows whether it can carry two very different designs.
+
+## Goals
+
+- A new main view, **Flood**, which is the default look.
+- A new detail view that joins **Relief** (the cover as a moving landscape) and
+  **Timeline** (the song, its lyrics and the queue on one time axis).
+- One TOML file describes a complete design: arrangement, colours, type, shapes,
+  spacing, motion, and what each element looks like.
+- Today's look stays available as the shipped theme **Glass**.
+- Colour themes made for the current format keep working unchanged.
+- Saving a theme file changes the running app at once.
+
+## Non-goals
+
+- New visual effects from a theme file. Flood, relief and timeline are built in
+  and can be adjusted; a new effect needs code in Oxytide.
+- A theme editor in the app, or a gallery to download themes from.
+- Word-by-word lyrics from a new source. The view can show them, but TIDAL only
+  delivers line times (see "Lyrics on the timeline").
+- Restyling the WinAMP look. It keeps its own skins and is not touched.
+- Free arrangement of settings, dialogs, menus and the sign-in page. They take
+  colours, fonts and shapes from the theme and keep their structure.
+
+## Anti-goals
+
+Any of these would make the project a failure even if it runs:
+
+- A theme can run code, reach the network, or read files outside the themes
+  folder.
+- A theme can lock the user out, for example by leaving no way to the settings.
+- Oxytide animates while its window cannot be seen or the music is paused.
+- Guessed word times are shown as if they were real.
+- A function that exists today cannot be reached in Flood.
+
+## Constraints
+
+- Rust, egui/eframe 0.31 with the glow renderer. The cover effects already need
+  OpenGL 3.3 or OpenGL ES 3.0, and the new effects may need the same.
+- The smallest window is 960 × 600 points at 100 % interface size. The size
+  setting goes up to 200 %, which leaves 480 × 300 points for the layout.
+- On Wayland the app is not told that its window is minimised or covered.
+- egui clips only to rectangles, has no variable font weights, and cannot
+  stretch text in one direction. The sections below say how to get around that.
+- The FFT behind `EqShared::spectrum` runs every 2048 samples, about 21 times a
+  second. That is too coarse for a moving edge.
+- Only about 4 MB of the stream are loaded ahead (`AHEAD` in
+  `src/audio/stream.rs`), roughly half a minute of FLAC. The waveform of a whole
+  song is not known while it streams.
+
+## Approaches
+
+1. **Building blocks.** The file sets colours, fonts, radii and spacing and
+   picks from finished parts, such as `player = "flood"`. Least work and hard to
+   break, but an arrangement nobody planned for is impossible.
+2. **The window as a drawing (chosen).** The file also draws where everything
+   sits, as a grid of names, and styles each element. Effects are built in. It
+   costs more, because the main view and the detail view have to be rebuilt from
+   separate pieces.
+3. **Scripts and shaders in themes.** Everything would be possible, but a
+   downloaded theme would run foreign code. Oxytide promises today that themes
+   cannot do that.
+
+Approach 1 does not cover the whole design, and approach 3 breaks that promise.
+
+## The look
+
+The numbers here come from the mockup that was approved. `vw` and `vh` are
+hundredths of the window's width and height, `W` and `H` its width and height.
+
+### Colours of a song
+
+Every cover gives three colours: `dark`, `mid` and `light`.
+
+- `dark` has the hue of the cover's main colour at 8 to 16 % lightness.
+- `light` has the hue of its most vivid contrasting colour. It is lightened
+  until its contrast to `dark` is at least 7.
+- `mid` lies between them and keeps the main colour's saturation.
+- A grey cover, or no cover, uses the colours in the theme file.
+
+With Flood the colours change hard with the song, as described below. Views
+without the flood let them glide as they do today.
+
+### Main view: Flood
+
+The window shows two colours only, `dark` as the ground and `light` for text. A
+flood of `light` rises from the left edge. Its front stands at the playing
+position: at half the song, half the window is flooded. Everything under the
+flood has its colours swapped, so text the front runs through is light on one
+side and dark on the other. Covers keep their own colours.
+
+Arrangement:
+
+- Left, 190 points: Home, Search, Settings, then the library as plain text.
+  "Settings" opens today's menu with Rewind, jam, settings, WinAMP look and
+  sign-out.
+- Middle: the current page (playlist, search, artist, home, import, Rewind).
+  Song rows are text without covers and without dividers. The playing song is
+  heavier.
+- Right, 30 vh wide: the cover, square, with the sung line below it.
+- Bottom third: the song title across the window, as large as fits into 93.6 % of
+  the width and 25 vh of height. Below it the artist, the time and the controls.
+  The time travels with the front inside the space between artist and controls.
+  In a jam, a line with the number of listeners stands next to the artist and
+  opens the jam panel.
+
+The front moves with the music. At height `y` it is displaced by up to about
+10 points at rest and about 110 points on a strong beat, as the sum of two sine
+waves. The amplitude comes from the bass, with a delay towards the bottom, plus
+one of seven frequency bands per height. When paused, the amplitude falls to
+zero within about a second and the front becomes a straight line.
+
+When the song changes, the ground takes the new colours at once. The old flood
+runs out to the left within 1.1 seconds in the old colours, then the new one
+begins. This takes 1.1 seconds with a crossfade too.
+
+A click on a free spot of the bottom third opens the detail view, and so does a
+click on the cover. Dragging sideways in the bottom third seeks: the full window
+width is the full song. Title and artist stay links.
+
+### Detail view: Relief and Timeline
+
+**Opening.** The flood's front opens to both sides and reveals the detail view.
+The front becomes the playhead. Closing plays the same in reverse. Esc and the
+close button close it.
+
+**Relief.** In the upper part the cover lies as a landscape of 88 × 88 blocks,
+tilted by about 48° and turned slightly by the mouse. Each block has the colour
+of its place on the cover. Its height comes from three things: a small base, the
+bass running outwards from the centre as rings over 0.77 seconds, and one of
+eight frequency bands picked by the block's brightness. When paused, the blocks
+sink and the cover stands up flat. A click on the relief plays or pauses.
+Neighbouring songs of the queue stand left and right of it, mostly outside the
+window.
+
+**Timeline.** In the lower part lies one time axis with the waveform of all songs
+in the queue, one after the other. The playhead is a white line with the time
+next to it. The played part has the song's `light` colour.
+
+There are three zoom levels, chosen with a switch at the top right or
+continuously with the mouse wheel:
+
+| Level  | Shows | Playhead |
+|--------|-------|----------|
+| Queue  | The songs side by side, each as wide as it is long, with its cover above it | Moves, the songs stand still |
+| Song   | A stretch as long as the song across 80 % of the width; it slides, so the neighbouring songs come into view at the ends | Fixed at 34 % of the width |
+| Lyrics | A few seconds, with the lyrics running through the waveform | Fixed at 34 % of the width |
+
+Between Queue and Song the playhead glides from one behaviour to the other.
+
+The mouse on the waveform: a click jumps to that position, also into another
+song. Dragging seeks. On Song and Lyrics the waveform is dragged along under the
+playhead, on Queue the playhead follows the mouse.
+
+The view opens on Lyrics if the song has timed lyrics, otherwise on Song.
+
+**The queue level replaces the queue panel in Flood.** The mouse on the covers: a
+click plays that song, or pauses if it is the current one. Dragging moves the row
+sideways. Pointing at a cover shows a button to remove it, and a "Clear" button
+empties the queue. Up to nine songs fit into the window (the one before, the
+current one and the next seven). Dragging reaches the rest, up to the 150 songs
+the queue panel shows today.
+
+**Everything else from today's full-screen player** opens in a drawer from the
+right, 360 points wide. Two buttons next to the zoom levels open it: "Text" for
+the whole text of the lyrics and "Credits". The jam panel uses the same drawer.
+The drawer exists in both views and lies above everything else.
+
+### Lyrics on the timeline
+
+**Line times only (every TIDAL song today).** The first word of the sung line
+stands at the playhead, in the song's `light` colour. The line stays there until
+the next one starts. The change takes 0.45 seconds and ends exactly on the start
+of the next line. Lines already sung are at 28 % opacity, coming ones at 50 %.
+
+**Word times.** The text is fixed to the time axis and moves exactly as fast as
+the waveform. The rules, in this order:
+
+1. All words have the same height. The size is chosen once per song.
+2. A word starts where it is sung.
+3. Its width follows how long it is sung, but only between 0.85 and 1.3 times
+   its natural width.
+4. The space between words takes up the rest, and is at least 0.3 of the font
+   size.
+5. Where fast words do not fit, neighbours move aside together by the smallest
+   amount that works (isotonic regression over the word positions).
+
+The sung part has the `light` colour, the rest is white. There are no lines or
+marks for held notes.
+
+The data type for lyrics gets an optional list of word times per line. No source
+fills it in this project. Until one does, the word mode is covered by tests and
+by the demo mode only. Word times are never estimated from line times.
+
+A song without timed lyrics shows only the waveform, and the Lyrics level is
+greyed out.
+
+### The waveform of a whole song
+
+The timeline needs the loudness of the whole song in advance. While the detail
+view is open, Oxytide loads the 96 kbit/s version of the current and the next
+song in the background and keeps 100 loudness values per second of it. That is
+about 2.7 MB of traffic for a song of 3:46, and 23 KB of memory. The audio itself
+is thrown away. Downloaded songs are read from disk instead.
+
+- The values stay in memory (at most 200 songs) and are never written to disk.
+- The request starts two seconds after the song, so skipping through songs does
+  not load anything, and playback always has priority.
+- If it fails or is switched off, the waveform builds up while the song plays and
+  the part ahead is a thin line.
+- On the queue level, songs whose values are not known are plain blocks.
+- *Settings → Appearance → Waveform of the whole song* switches it off.
+
+## Theme files
+
+### Which format a file has
+
+`format = 2` marks the new format. A file without `format` is a colour theme of
+the current kind. It is read by the current rules and shown with the Glass
+arrangement, so it looks the same as today.
+
+### Example
+
+This is Flood itself, shortened:
+
+```toml
+format = 2
+name = "Flood"
+author = "paul_wtf"
+description = "The song floods the window."
+
+[colors]
+source = "cover"            # "cover" or "fixed"
+recipe = "duo"              # "duo" (dark, mid, light) or "glass" (see below)
+dark = "#1b1030"            # used for "fixed" and for grey covers
+mid = "#5b3f9e"
+light = "#d9c8ff"
+background = "dark"
+text = "light"
+text_dim = "light 80%"
+accent = "light"
+panel = "dark"
+
+[fonts]
+display = { family = "Unbounded", weight = 700 }
+text = { family = "Onest", weight = 400 }
+strong = { family = "Onest", weight = 700 }
+
+[shape]
+radius = 0
+gap = 0
+border = 0
+
+[motion]
+amount = 1.0
+
+[main]
+background = "flood"
+padding = ["5vh", "3.2vw", "14", "3.2vw"]
+columns = ["190", "1fr", "30vh"]
+rows = ["30vh", "1fr", "auto"]
+column_gap = "40"
+layout = """
+nav  content cover
+nav  content lyrics
+foot foot    foot
+"""
+
+[main.foot]                 # a group: a drawing inside the drawing
+click = "detail"
+drag = "seek"
+columns = ["auto", "auto", "1fr", "auto"]
+rows = ["25vh", "48"]
+layout = """
+title  title  title title
+artist status time  controls
+"""
+
+[main.title]
+font = "display"
+size = "fit"
+
+[main.status]
+show = ["jam"]
+
+[main.time]
+follow = "flood"            # moves with the front, inside its own cell
+
+[main.content]
+rows = "text"               # "text" or "covers"
+
+[detail]
+background = "dark"
+rows = ["10vh", "1fr", "27vh", "60"]
+columns = ["1fr", "auto", "auto", "auto"]
+layout = """
+title    tabs     levels   close
+relief   relief   relief   relief
+timeline timeline timeline timeline
+controls controls controls controls
+"""
+
+[detail.tabs]
+style = "drawer"            # "Text" and "Credits" open the drawer
+
+[detail.timeline]
+playhead = "34%"
+```
+
+### The drawing
+
+- `layout` is a grid. Each line is a row, each word a cell. `.` is an empty cell.
+  The same name in neighbouring cells makes one larger area, which must be a
+  rectangle.
+- A name that is not an element is a **group**: a section of that name holds a
+  drawing of its own, with its own `columns`, `rows` and `layout`. A group can
+  have a background, border, radius and padding, so it is also how several
+  elements share one card. Groups can be nested three deep.
+- Every name may appear once per view. To show an element twice, add a word after
+  a hyphen: `cover-large` is a second `cover` with its own section
+  `[detail.cover-large]`.
+- `columns` and `rows` give one size per column and row: a number (points), `vw`,
+  `vh`, `%` of the surrounding drawing, `auto` (as large as the element needs),
+  `fr` (a share of what is left), or `clamp(280, 42%, 560)` with a smallest,
+  a wanted and a largest size.
+- A column or row that is `auto` and empty takes no room, and neither does the gap
+  next to it. A closed queue panel disappears this way.
+- An element is clipped to its area. Only `relief` may paint beyond it, below the
+  other elements. Text that does not fit ends in "…".
+- `[[main.narrow]]` and `[[detail.narrow]]` give another drawing below a width:
+  `below = 1100` plus its own `columns`, `rows` and `layout`. What is not given is
+  taken from the main drawing. Flood brings one for less than 900 points (no
+  cover column) and one for less than 640 (no `nav`; its entries move into a menu
+  button).
+- If the fixed sizes do not fit the window, they shrink in proportion, so nothing
+  ever ends up outside. If `controls` still gets too little room, it moves its
+  last buttons into a "…" menu.
+
+### What a click does
+
+Every group and every element can have `click` (`"detail"`, `"play"` or `"none"`)
+and `drag` (`"seek"` or `"none"`). They apply where nothing inside handles the
+mouse itself, such as a button or a link. If a file says nothing, `cover` has
+`click = "detail"` in the main view, and so does the group that contains
+`controls`. A theme in which nothing opens the detail view is allowed; the "…"
+menu and the key F open it in every theme. F is a new shortcut.
+
+### What a file may leave out
+
+`name` is required. A missing `[colors]`, `[fonts]`, `[shape]`, `[motion]`,
+`[main]` or `[detail]` is taken from Flood as a whole. If `[main]` or `[detail]`
+is there, it needs a `layout`. All other keys have a default value, listed in
+`API.md`.
+
+### Elements
+
+| Name | Main | Detail | What it is |
+|------|:----:|:------:|------------|
+| `content` | required | | The current page |
+| `nav` | yes | | Home, Search, Settings, library with "New playlist" and the downloads filter. `show` picks the parts, `style` is `text` or `covers` (collapsible, as today) |
+| `home`, `search`, `settings` | yes | yes | The single buttons and the search field |
+| `cover` | yes | yes | The cover, in the detail view with today's transitions, reflection and foil |
+| `title`, `artist`, `time` | yes | yes | Text; `size` is a number or `"fit"` |
+| `status` | yes | yes | Quality, crossfade, jam; `show` picks the parts |
+| `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue |
+| `seek` | yes | yes | The classic seek bar with times |
+| `lyrics` | yes | yes | `style` is `line` (the sung line) or `column` (today's view) |
+| `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
+| `relief`, `timeline`, `levels` | | yes | As described above |
+| `tabs` | | yes | Lyrics text and credits. `style` is `switch` (as today, for a `lyrics` column beside it) or `drawer` |
+| `close` | | yes | Closes the detail view |
+
+Every element takes the common keys `font`, `size`, `color`, `background`,
+`radius`, `border`, `padding`, `align` and `valign`. `background` in `[main]` and
+`[detail]` is a colour, `flood` (main only), `cover` (the blurred cover) or
+`fluid` (today's drifting gradient).
+
+### Functions without a place
+
+A theme may leave elements out. Their functions stay reachable:
+
+- No `search`: the search page has the field at its top, and Ctrl + F opens it.
+- No `queue`: the queue button opens the detail view on the queue level if the
+  theme has a `timeline`, otherwise the drawer.
+- No `close`: the button is drawn in the top right corner.
+- No `tabs`: "Text" and "Credits" are in the "…" menu of `controls` and open the
+  drawer.
+- No `queue` and no `status`: the jam panel opens from the settings menu, in the
+  drawer.
+
+A theme is refused if it has no `content`, no `controls` with `play`, or neither
+`nav` with settings nor `settings`. In addition, Ctrl + , opens the settings in
+every theme. This is a new shortcut.
+
+### Colours and readability
+
+A colour is `#rgb`, `#rrggbb`, or one of `dark`, `mid`, `light`, each optionally
+followed by an opacity such as `80%`. Light themes are allowed in format 2.
+
+`recipe = "glass"` is today's way to get colours from a cover: an accent, a dark
+tint for the panels and three colours for the wallpaper, with panels that get
+more opaque on bright covers. It gives the names `accent`, `panel`, `text`,
+`text_dim` and `wallpaper` instead of `dark`, `mid` and `light`, and takes the
+keys of today's `[colors]` for `source = "fixed"`. Glass uses it, so its colours
+are exactly the current ones. `flood` as a background needs `duo`.
+
+Text colours are moved towards black or white until their contrast to the ground
+below them is at least 4.5. For Flood this is checked on both sides of the front.
+
+### Fonts
+
+Oxytide ships Unbounded (700) and Onest (400, 600, 700) as separate static files,
+because egui cannot read weights from a variable font. Both are under the Open
+Font License; the licence texts go next to the files and the fonts are named in
+the README. `"Default"` is the font used today.
+
+A theme can also name a `.ttf` or `.otf` file that lies in the themes folder. The
+name must not contain a path, and the file may be at most 5 MB. If it is missing
+or broken, the default font is used and the theme picker says so. Characters a
+font does not have come from the default font.
+
+### Problems in a file
+
+- The size limit is 64 KB.
+- A file that cannot be used is listed below the picker with the line and the
+  reason, for example `line 24: "titel" is not an element, did you mean "title"?`
+- An unknown key is a warning, not an error, so newer themes work in older
+  versions.
+- If the theme in use is a user's file, it is checked once a second for changes
+  while the window is open, with or without focus. If the new version is broken,
+  the last good one stays and a toast names the reason.
+
+### Picking and copying
+
+The picker in *Settings → Appearance* shows Flood, Glass and the user's themes.
+"Copy this theme" writes the current theme as a new file into the themes folder
+and opens the folder, so nobody starts from an empty file.
+
+Settings that only matter for some themes (cover transition, reflection, foil,
+depth blur, fluid gradient, blurred backdrop) are hidden while the current theme
+does not use them. "Match the interface to the cover" stays and turns
+`source = "cover"` into `"fixed"`.
+
+### Who gets which look after the update
+
+- No theme chosen: Flood. A toast on the first start says where to switch back.
+- A colour theme chosen: that theme, with the Glass arrangement, as before.
+- WinAMP look on: nothing changes.
+- No OpenGL 3.3 or ES 3.0, or the shaders fail: Glass instead of Flood, with a
+  note in the picker. In other themes a `flood` background becomes a plain one
+  and `relief` a flat cover.
+
+## Motion and CPU
+
+- New setting *Settings → Appearance → Motion*: **Full** (default) or **Calm**.
+  With Calm the flood's front is straight, the relief does not react to the music
+  and only turns with the mouse, and the timeline still runs.
+- Full: up to 60 frames per second in the detail view and 30 in the main view.
+- Window visible but without focus: 30 and 15 frames.
+- Paused, once everything has settled: no animation. The app still wakes up twice
+  a second, as today, because `tick()` handles network and audio events there.
+- Window not visible: no animation and no loading of waveforms, only those slow
+  wake-ups. The app uses what the window system reports about minimised and
+  covered windows. Wayland reports nothing, so there the app asks the compositor
+  for frame callbacks on its surface (`src/activation.rs` already talks to it) and
+  treats a window that gets none for a second as not visible. Where a system
+  gives no usable answer, a window without focus is drawn every 150 ms while
+  music plays, as today.
+- `[motion] amount` in a theme scales the movement from 0 to 1.
+
+Target, measured in a release build on the same machine with a playlist of 500
+songs open and the playing song in view: Flood's main view needs at most 1.5 times
+the CPU of today's view, and the detail view no more than today's full-screen
+player. Today's view already draws about 30 frames per second in that case,
+because of the small moving bars in the playing row; with that row out of view it
+draws 7. The measurement of the old state comes first and goes into the pull
+request.
+
+If the main view misses the target, the interface is laid out only 7 times a
+second and kept as a picture, and only the flood is drawn over it 30 times a
+second.
+
+## How to build it
+
+These are proposals from reading the code. The builder may choose another way if
+the result is the same.
+
+**Swapping the colours under the flood.** Drawing the interface twice is not
+possible with rectangular clipping and would cost double. Instead, a paint
+callback after the interface copies the framebuffer into a texture and draws the
+flood's shape with it. Every pixel of the interface is a mix of `dark` and
+`light`. The shader works out how far it lies between the two and mixes the
+flood's own two colours the other way round, antialiased edges included. The
+flood's colours can be those of the song before, which the song change needs. The
+shape has holes where covers are. This only works if the main view uses nothing
+but the two colours and their mixes, so in Flood:
+
+- the translucent white of cards, lines and edges (`CARD`, `LINE`, `EDGE`) becomes
+  a mix of the two colours, made with `gamma_multiply` or already opaque, because
+  `Color32::from_rgba_unmultiplied` gives colours beside the line between them;
+- warnings are marked with an icon instead of red.
+
+**Opening the detail view.** Take a picture of the main view at the start in the
+same way, draw the detail view, and draw the picture over it outside the opening.
+
+**Relief.** One instanced draw call in a paint callback, as in `src/cover3d.rs`.
+It needs either a depth buffer in `NativeOptions` or blocks sorted from back to
+front. Without OpenGL 3.3 or ES 3.0 the cover stands flat.
+
+**Stretched words.** Take the triangles of the laid-out text and scale their `x`.
+While zooming, scale them too instead of laying out the text at every size,
+because each new size fills egui's font texture. For the same reason the title's
+fitted size is rounded to steps of 4 points.
+
+**Live values.** Run the analyser every 1024 samples and smooth between two
+results in the interface. The bass value is kept for 0.77 seconds for the rings.
+The equaliser page and the WinAMP look read the same analyser and must look the
+same as before, so its smoothing factors, which apply per run, are adjusted.
+
+**Structure.** `src/app.rs` has more than 7,500 lines. New code goes into its own
+modules:
+
+| Module | Job |
+|--------|-----|
+| `src/theme/` | Reading, checking and watching theme files; replaces `src/theme_file.rs` |
+| `src/theme/layout.rs` | From a drawing and a window size to rectangles, without egui's `Ui` |
+| `src/app/pieces/` | One function per element |
+| `src/flood.rs`, `src/relief.rs`, `src/timeline.rs` | The effects |
+| `src/envelope.rs` | Loading and keeping whole-song waveforms |
+
+Fixed sizes and colours in the interface code (about 380 places) become roles
+from the theme, such as `theme.radius` and `theme.text_dim`.
+
+## Numbers from the mockup
+
+Starting values, to be tuned against real music. `kick` is the loudness of the
+bass and `band[k]` that of one frequency band, both from 0 to 1.
+
+- **Front.** `t` is the time in seconds, `y` the height in points, `q = y / H`.
+  Amplitude `a = 12 + 60 · kick(q · 0.35 s ago) + 44 · band[6q](q · 0.1 s ago)`,
+  with a smooth change between neighbouring bands. Displacement
+  `0.5 a · sin(0.021 y + 2.1 t) + 0.32 a · sin(0.052 y − 3.3 t)`.
+- **Block height**, where the whole cover is 2 wide: `0.03 + 0.4 · kick(ring) · (0.3 + b) +
+  0.36 · band[8b] · b`, where `b` is the block's brightness and `ring` grows from
+  the centre to the corners over 0.77 seconds. Left sides are shaded to 62 %,
+  front sides to 40 %, and the top gets brighter with its height.
+- **Relief.** Centre at 36.5 % of the height, at most 60 vh or 42 vw wide.
+- **Waveform.** Up to 13.5 vh above and below its centre; bars of 3.6 points
+  every 5 points, on the queue level 1.6 every 3. The part ahead has 38 %
+  opacity.
+- **Lyrics.** With line times the font size is 8.4 vh, or less so that the longest
+  line fills at most 62 % of the width. The next line follows after a gap of 1.5
+  font sizes. With word times the zoom is between 220 and 360 points per second,
+  so that 95 % of the words fit without moving, and the font is at most 8.1 vh.
+- **Opening.** The view follows its goal with a speed of 4.2 per second
+  (exponential), so it is open after about a second.
+- **Controls.** Plain filled icons of 21 points in fields of 42, without circles.
+- **Type.** Song rows 16.5 points, the page's name 34 in the display font, the
+  sung line below the cover 19.
+
+## Order of work
+
+Each step is its own pull request and leaves a usable app. Flood becomes the
+default only in the last one.
+
+1. **Probe, thrown away afterwards:** colour swap, opening and relief in egui with
+   the real frame cost, and frame callbacks on Wayland. If the swap does not work
+   or misses the CPU target even with the kept picture, the design comes back for
+   discussion before anything else is built.
+2. Roles for colours, fonts and shapes. The app looks the same as before.
+3. The format, the grid and the elements. Glass becomes a file, and the picker,
+   reloading and copying arrive.
+4. Flood's main view, selectable.
+5. The detail view with relief, timeline, queue level and waveforms.
+6. Flood as default, `API.md`, README with new pictures, example themes.
+
+## How we know it works
+
+- **Glass is the old look.** For 960 × 600, 1080 × 720 and 1920 × 1080 the grid
+  gives the same rectangles as today's code, to the point. Screenshots of the
+  demo mode before and after are compared by eye.
+- **Old themes.** The three files in `examples/themes/` give exactly the colours
+  they give today.
+- **Grid.** Tests for sizes, spans, groups, narrow drawings, areas that are not
+  rectangles, unknown names and windows down to 480 × 300 points.
+- **Broken files.** Random and cut-off input never crashes the reader, and paths
+  in font names are refused.
+- **Lyrics.** Every line reaches the playhead at its start. With word times, no
+  two words overlap, all widths stay within 0.85 to 1.3, and the order is kept.
+- **Nothing lost.** A list of all functions in today's header, library, player bar
+  and full-screen player is worked through in Flood with the demo mode's clicks.
+- **CPU.** The measurement described under "Motion and CPU", plus a count of the
+  frames drawn while paused and while the window is on another workspace.
+- The existing tests, clippy and `nix flake check` pass on every step.
+
+## Left to the builder
+
+- Names of types and functions, and how the elements get their data from `App`.
+- The exact curves for easing and smoothing, as long as the times above hold.
+- How pages with tiles (home, artist, search) look in two colours, within the
+  rules above: covers keep their colours, everything else is text.
+- Icons, wording of messages, and the order of the new settings.
