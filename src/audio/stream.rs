@@ -7,6 +7,7 @@
 //! starts again at the segment it needs.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -22,6 +23,10 @@ pub const BEHIND: usize = 1024 * 1024;
 const STALL: Duration = Duration::from_secs(30);
 /// Connection failures in a row before the download gives up.
 const RETRIES: u32 = 4;
+/// A connection that says nothing for this long is given up, well before `AHEAD` has been played.
+/// Every failure in a row adds as much again, for slow networks.
+const SILENCE: Duration = Duration::from_secs(5);
+const MAX_SILENCE: Duration = Duration::from_secs(15);
 
 /// What to fetch.
 #[derive(Clone, Debug)]
@@ -84,34 +89,69 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
     .as_ref()
 }
 
-fn client() -> Option<&'static reqwest::Client> {
-    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent(crate::http::USER_AGENT)
-                .connect_timeout(Duration::from_secs(10))
-                // no limit for the whole answer (a paused track holds it open), but for each read
-                .read_timeout(Duration::from_secs(20))
-                // a connection to the CDN costs about half a second to open: keep it for a while
-                .pool_idle_timeout(Duration::from_secs(600))
-                .http2_keep_alive_interval(Duration::from_secs(30))
-                .http2_keep_alive_timeout(Duration::from_secs(10))
-                .http2_keep_alive_while_idle(true)
-                .https_only(!cfg!(debug_assertions))
-                .redirect(reqwest::redirect::Policy::limited(3))
-                .build()
-                .map_err(|e| log::error!("no HTTP client for streams: {e}"))
-                .ok()
-        })
-        .as_ref()
+/// The client all downloads share, and how many there were before it.
+#[derive(Clone)]
+struct Http {
+    client: reqwest::Client,
+    nth: u64,
+}
+
+static HTTP: Mutex<(u64, Option<reqwest::Client>)> = Mutex::new((0, None));
+
+impl Http {
+    fn get() -> Option<Self> {
+        let mut http = HTTP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if http.1.is_none() {
+            http.1 = build_client();
+        }
+        Some(Self { client: http.1.clone()?, nth: http.0 })
+    }
+
+    /// Requests after this go over a new connection: a pool keeps sending them over the HTTP/2
+    /// connection it has, even when that no longer answers.
+    fn give_up(&self) {
+        let mut http = HTTP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if http.0 == self.nth {
+            *http = (self.nth + 1, None);
+        }
+    }
+
+    /// Wait for the server, but not for long.
+    async fn hear<T>(&self, failures: u32, answer: impl Future<Output = reqwest::Result<T>>) -> Result<T, String> {
+        let patience = (SILENCE * (failures + 1)).min(MAX_SILENCE);
+        match tokio::time::timeout(patience, answer).await {
+            Ok(answer) => answer.map_err(|e| e.without_url().to_string()),
+            Err(_) => {
+                self.give_up();
+                Err(format!("nothing came for {patience:?}"))
+            }
+        }
+    }
+}
+
+fn build_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(crate::http::USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        // no limit for the whole answer (a paused track holds it open), but for each read
+        .read_timeout(Duration::from_secs(20))
+        // a connection to the CDN costs about half a second to open: keep it for a while
+        .pool_idle_timeout(Duration::from_secs(600))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .https_only(!cfg!(debug_assertions))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| log::error!("no HTTP client for streams: {e}"))
+        .ok()
 }
 
 /// Open a connection to where a track's bytes come from before it plays: the handshake with the
 /// CDN (about half a second when cold) is then done when the track starts. Asks for one byte.
 pub fn warm(url: &str) {
-    let (Some(rt), Some(client)) = (runtime(), client()) else { return };
-    let request = client.get(url).header(reqwest::header::RANGE, "bytes=0-0");
+    let (Some(rt), Some(http)) = (runtime(), Http::get()) else { return };
+    let request = http.client.get(url).header(reqwest::header::RANGE, "bytes=0-0");
     rt.spawn(async move {
         let began = std::time::Instant::now();
         match request.send().await {
@@ -144,8 +184,7 @@ impl StreamReader {
         .try_for_each(|url| crate::manifest::check_url(url).map_err(|e| e.to_string()));
         let started = checked.and_then(|()| {
             let rt = runtime().ok_or("no download runtime")?;
-            let http = client().ok_or("no HTTP client")?.clone();
-            rt.spawn(download(http, plan, shared.clone()));
+            rt.spawn(download(plan, shared.clone()));
             Ok::<(), String>(())
         });
         if let Err(e) = started {
@@ -315,10 +354,10 @@ impl symphonia::core::io::MediaSource for StreamReader {
 }
 
 /// Fetch `plan` into the shared window until it is all there, stopped, or failed for good.
-async fn download(http: reqwest::Client, plan: Plan, shared: Arc<Shared>) {
+async fn download(plan: Plan, shared: Arc<Shared>) {
     let result = match plan {
-        Plan::File(url) => fetch_file(&http, &url, &shared).await,
-        Plan::Sequence(urls) => fetch_sequence(&http, &urls, &shared).await,
+        Plan::File(url) => fetch_file(&url, &shared).await,
+        Plan::Sequence(urls) => fetch_sequence(&urls, &shared).await,
     };
     let mut state = shared.lock();
     match result {
@@ -343,7 +382,7 @@ enum Pass {
 }
 
 /// Feed one answer's body into the window, keeping its size in bounds.
-async fn pump(resp: &mut reqwest::Response, shared: &Shared, mut skip: u64) -> Result<Pass, String> {
+async fn pump(http: &Http, resp: &mut reqwest::Response, shared: &Shared, mut skip: u64, mut failures: u32) -> Result<Pass, String> {
     loop {
         // wait while the window ahead is full
         loop {
@@ -362,7 +401,8 @@ async fn pump(resp: &mut reqwest::Response, shared: &Shared, mut skip: u64) -> R
             }
             notified.await;
         }
-        let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? else { return Ok(Pass::End) };
+        let Some(chunk) = http.hear(failures, resp.chunk()).await? else { return Ok(Pass::End) };
+        failures = 0;
         let mut chunk = &chunk[..];
         if skip > 0 {
             // a server that ignored the range: drop what comes before it
@@ -387,7 +427,7 @@ async fn pump(resp: &mut reqwest::Response, shared: &Shared, mut skip: u64) -> R
     }
 }
 
-async fn fetch_file(http: &reqwest::Client, url: &str, shared: &Shared) -> Result<(), String> {
+async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
     let mut failures = 0;
     loop {
         let from = {
@@ -417,7 +457,8 @@ async fn fetch_file(http: &reqwest::Client, url: &str, shared: &Shared) -> Resul
             continue;
         };
         let asked = std::time::Instant::now();
-        let resp = http.get(url).header(reqwest::header::RANGE, format!("bytes={from}-")).send().await;
+        let http = Http::get().ok_or("no HTTP client")?;
+        let resp = http.hear(failures, http.client.get(url).header(reqwest::header::RANGE, format!("bytes={from}-")).send()).await;
         log::debug!("range from {from}: answer after {:?}", asked.elapsed());
         let mut resp = match resp {
             Ok(r) if r.status().is_success() => r,
@@ -430,7 +471,7 @@ async fn fetch_file(http: &reqwest::Client, url: &str, shared: &Shared) -> Resul
             Err(e) => {
                 failures += 1;
                 if failures > RETRIES {
-                    return Err(e.without_url().to_string());
+                    return Err(e);
                 }
                 tokio::time::sleep(Duration::from_millis(250 << failures)).await;
                 continue;
@@ -450,12 +491,15 @@ async fn fetch_file(http: &reqwest::Client, url: &str, shared: &Shared) -> Resul
         }
         shared.arrived.notify_all();
         let skip = if partial { 0 } else { from };
-        match pump(&mut resp, shared, skip).await {
+        match pump(&http, &mut resp, shared, skip, failures).await {
             Ok(Pass::Restart) => failures = 0,
             // all there now, or the server closed early (a long pause): the loop decides
             Ok(Pass::End) => set_len_to_end(shared),
             Err(e) if shared.cancel.load(Ordering::Relaxed) => return Err(e),
             Err(e) => {
+                if shared.lock().end() > from {
+                    failures = 0;
+                }
                 failures += 1;
                 if failures > RETRIES {
                     return Err(e);
@@ -475,26 +519,31 @@ fn set_len_to_end(shared: &Shared) {
     }
 }
 
-async fn fetch_sequence(http: &reqwest::Client, urls: &[String], shared: &Shared) -> Result<(), String> {
+async fn fetch_sequence(urls: &[String], shared: &Shared) -> Result<(), String> {
     for url in urls {
         let mut failures = 0;
         // a segment that breaks off is fetched again from where it stopped
         let mut got: u64 = 0;
         loop {
-            let mut req = http.get(url);
+            let http = Http::get().ok_or("no HTTP client")?;
+            let mut req = http.client.get(url);
             if got > 0 {
                 req = req.header(reqwest::header::RANGE, format!("bytes={got}-"));
             }
-            let result = match req.send().await {
+            let result = match http.hear(failures, req.send()).await {
                 Ok(mut r) if r.status().is_success() => {
                     let skip = if got > 0 && r.status() != reqwest::StatusCode::PARTIAL_CONTENT { got } else { 0 };
                     let before = shared.lock().end();
-                    let pass = pump(&mut r, shared, skip).await;
-                    got += shared.lock().end() - before;
+                    let pass = pump(&http, &mut r, shared, skip, failures).await;
+                    let more = shared.lock().end() - before;
+                    if more > 0 {
+                        got += more;
+                        failures = 0;
+                    }
                     pass
                 }
                 Ok(r) => return Err(format!("the stream answered with {}", r.status())),
-                Err(e) => Err(e.without_url().to_string()),
+                Err(e) => Err(e),
             };
             match result {
                 Ok(Pass::End) => break,
@@ -599,6 +648,42 @@ pub mod tests {
         assert_eq!(all.len(), 3 * d.len());
         assert_eq!(all[d.len()..2 * d.len()], d[..]);
 
+    }
+
+    #[test]
+    fn a_server_that_goes_silent_is_asked_again_over_a_new_connection() {
+        let d = data(300_000);
+        let (good, _) = serve(d.clone(), true);
+        let good = good.trim_start_matches("http://").trim_end_matches("/t").to_owned();
+        for file in [true, false] {
+            // the first connection hands over 100 kB and then says nothing, the others work
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}/t", listener.local_addr().unwrap().port());
+            let (d2, good) = (d.clone(), good.clone());
+            std::thread::spawn(move || {
+                let (mut silent, _) = listener.accept().unwrap();
+                let _ = silent.read(&mut [0u8; 4096]);
+                let _ = silent.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", d2.len()).as_bytes());
+                let _ = silent.write_all(&d2[..100_000]);
+                for s in listener.incoming() {
+                    let (Ok(mut from), Ok(mut to)) = (s, std::net::TcpStream::connect(&good)) else { return };
+                    let (mut back, mut answer) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut answer, &mut back);
+                        let _ = back.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            });
+            let before = Http::get().unwrap().nth;
+            let began = std::time::Instant::now();
+            let mut r = StreamReader::open(if file { Plan::File(url) } else { Plan::Sequence(vec![url]) }).unwrap();
+            let mut all = Vec::new();
+            r.read_to_end(&mut all).unwrap();
+            assert!(all == *d, "{} bytes", all.len());
+            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+            assert!(Http::get().unwrap().nth > before);
+        }
     }
 
     #[test]
