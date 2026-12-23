@@ -730,7 +730,7 @@ impl App {
             note(ui, "Write what you like and put variables in curly braces. Click a variable below to add it to the field you are in.");
             ui.add_space(12.0);
             let fields: [(&str, &str); 5] = [
-                ("Status name (“Listening to …”)", "{artist}"),
+                ("Status name (“Listening to …”)", "TIDAL"),
                 ("Line 1", "{title}"),
                 ("Line 2", "{artist}"),
                 ("Cover hover text", "{release}"),
@@ -782,6 +782,17 @@ impl App {
                 let _ = write!(text, "{{{name}}}");
             }
             divider(ui);
+            {
+                use crate::presence::StatusLine;
+                const LINES: [(StatusLine, &str); 3] = [(StatusLine::Name, "Status name"), (StatusLine::Details, "Line 1"), (StatusLine::State, "Line 2")];
+                let chosen = LINES.iter().position(|(l, _)| *l == self.cfg.discord_format.status).unwrap_or(0);
+                let help = "What your friends see after “Listening to” in the member list. Your profile always shows the status name.";
+                let picked = row_below(ui, "In the member list", help, |ui| ui::segmented(ui, egui::Id::new("discord_status_line"), &LINES.map(|(_, l)| l), chosen));
+                if let Some((line, _)) = picked.and_then(|i| LINES.get(i)) {
+                    self.cfg.discord_format.status = *line;
+                }
+            }
+            divider(ui);
             switch_row(ui, &mut self.cfg.discord_format.show_button, "Show the button", "A button under the status that opens the song on TIDAL.");
             divider(ui);
             switch_row(ui, &mut self.cfg.discord_format.show_time, "Show the progress bar", "With the running clock.");
@@ -818,13 +829,13 @@ impl App {
             },
         };
         let format = &self.cfg.discord_format;
-        let name = crate::presence::render(&format.name, &info);
-        ui.label(RichText::new(format!("Listening to {}", if name.is_empty() { info.title.clone() } else { name })).size(12.5).color(TEXT_DIM));
-        let line1 = crate::presence::render(&format.details, &info);
-        ui.label(RichText::new(if line1.is_empty() { info.title.clone() } else { line1 }).strong().size(15.0));
-        let line2 = crate::presence::render(&format.state, &info);
-        if !line2.is_empty() {
-            ui.label(RichText::new(line2).color(TEXT_DIM));
+        let texts = format.texts(&info);
+        ui.label(RichText::new(format!("Member list: Listening to {}", texts.member_line())).size(12.5).color(TEXT_DIM));
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("Profile: Listening to {}", texts.name)).size(12.5).color(TEXT_DIM));
+        ui.label(RichText::new(&texts.details).strong().size(15.0));
+        if !texts.state.is_empty() {
+            ui.label(RichText::new(&texts.state).color(TEXT_DIM));
         }
         let hover = crate::presence::render(&format.hover, &info);
         if !hover.is_empty() {

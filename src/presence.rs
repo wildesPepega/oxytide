@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 /// The texts of the status and what is shown around them. All of them are templates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "StoredFormat")]
 pub struct DiscordFormat {
-    /// "Listening to …" in the member list.
+    /// "Listening to …" on the profile (and in the member list when `status` says so).
     pub name: String,
     /// First line.
     pub details: String,
@@ -19,19 +19,107 @@ pub struct DiscordFormat {
     pub show_button: bool,
     /// The running clock / progress bar.
     pub show_time: bool,
+    /// Which text the member list shows after "Listening to".
+    pub status: StatusLine,
 }
 
 impl Default for DiscordFormat {
     fn default() -> Self {
         Self {
-            name: "{artist}".into(),
+            name: "TIDAL".into(),
             details: "{title}".into(),
             state: "{artist}".into(),
             hover: "{release}".into(),
             button_label: "Listen on TIDAL".into(),
             show_button: true,
             show_time: true,
+            status: StatusLine::State,
         }
+    }
+}
+
+/// The text the member list (and the friends list) shows after "Listening to".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatusLine {
+    /// The status name.
+    Name,
+    /// The first line.
+    Details,
+    /// The second line.
+    State,
+}
+
+/// A format as the settings file holds it. Files from before `status` existed showed the name
+/// in the member list and on the profile alike: they keep their member list line and say
+/// "TIDAL" on the profile, unless the name is a text of its own.
+#[derive(Deserialize)]
+#[serde(default)]
+struct StoredFormat {
+    name: String,
+    details: String,
+    state: String,
+    hover: String,
+    button_label: String,
+    show_button: bool,
+    show_time: bool,
+    /// Kept loose: a value this version does not know must not cost the whole settings file.
+    status: Option<serde_json::Value>,
+}
+
+impl Default for StoredFormat {
+    fn default() -> Self {
+        let d = DiscordFormat::default();
+        // what older versions used when the file had no name
+        Self { name: "{artist}".into(), details: d.details, state: d.state, hover: d.hover, button_label: d.button_label, show_button: d.show_button, show_time: d.show_time, status: None }
+    }
+}
+
+impl From<StoredFormat> for DiscordFormat {
+    fn from(s: StoredFormat) -> Self {
+        let known = s.status.and_then(|v| serde_json::from_value::<StatusLine>(v).ok());
+        let (name, status) = match known {
+            Some(status) => (s.name, status),
+            None if s.name == s.state => ("TIDAL".into(), StatusLine::State),
+            None if s.name == s.details => ("TIDAL".into(), StatusLine::Details),
+            None => (s.name, StatusLine::Name),
+        };
+        Self { name, details: s.details, state: s.state, hover: s.hover, button_label: s.button_label, show_button: s.show_button, show_time: s.show_time, status }
+    }
+}
+
+/// The texts of the status for one song, as Discord gets them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Texts {
+    pub name: String,
+    pub details: String,
+    /// Empty: there is no second line.
+    pub state: String,
+    /// What the member list shows: never an empty line.
+    pub status: StatusLine,
+}
+
+impl Texts {
+    /// The text after "Listening to" in the member list.
+    pub fn member_line(&self) -> &str {
+        match self.status {
+            StatusLine::Name => &self.name,
+            StatusLine::Details => &self.details,
+            StatusLine::State => &self.state,
+        }
+    }
+}
+
+impl DiscordFormat {
+    /// Fills in the templates; an empty name or first line becomes the song title.
+    pub fn texts(&self, info: &Info) -> Texts {
+        let or_title = |template: &str| {
+            let rendered = render(template, info);
+            if rendered.is_empty() { info.title.clone() } else { rendered }
+        };
+        let state = render(&self.state, info);
+        // Discord gets no second line when it is empty, so the member list shows the first
+        let status = if self.status == StatusLine::State && state.is_empty() { StatusLine::Details } else { self.status };
+        Texts { name: or_title(&self.name), details: or_title(&self.details), state, status }
     }
 }
 
@@ -213,7 +301,7 @@ mod tests {
     fn the_default_format_shows_artist_title_and_release() {
         let f = DiscordFormat::default();
         let i = song();
-        assert_eq!(render(&f.name, &i), "Neon Orchard, Kite Harbor");
+        assert_eq!(render(&f.name, &i), "TIDAL");
         assert_eq!(render(&f.details, &i), "Slow Voltage");
         assert_eq!(render(&f.state, &i), "Neon Orchard, Kite Harbor");
         assert_eq!(render(&f.hover, &i), "Album: Static Bloom");
@@ -282,5 +370,54 @@ mod tests {
         assert_eq!(partial.details, "x");
         assert_eq!(partial.state, "{artist}");
         assert!(partial.show_button);
+    }
+
+    #[test]
+    fn the_default_says_tidal_on_the_profile_and_the_artist_in_the_member_list() {
+        let f = DiscordFormat::default();
+        assert_eq!(f.name, "TIDAL");
+        assert_eq!(f.status, StatusLine::State);
+        assert_eq!(f.state, "{artist}");
+    }
+
+    #[test]
+    fn an_older_file_keeps_its_member_list_line_and_says_tidal_on_the_profile() {
+        // the name was the second line: that line goes to the member list
+        let f: DiscordFormat = serde_json::from_str(r#"{"name":"{artist}","details":"{title}","state":"{artist}"}"#).unwrap();
+        assert_eq!((f.name.as_str(), f.status), ("TIDAL", StatusLine::State));
+        // the name was the first line
+        let f: DiscordFormat = serde_json::from_str(r#"{"name":"{title}","details":"{title}","state":"{artist}"}"#).unwrap();
+        assert_eq!((f.name.as_str(), f.status), ("TIDAL", StatusLine::Details));
+        // a text of its own stays the name, and the member list keeps showing it
+        let f: DiscordFormat = serde_json::from_str(r#"{"name":"{album} on repeat","details":"{title}","state":"{artist}"}"#).unwrap();
+        assert_eq!((f.name.as_str(), f.status), ("{album} on repeat", StatusLine::Name));
+        // a file without any of them had the old defaults
+        let f: DiscordFormat = serde_json::from_str("{}").unwrap();
+        assert_eq!(f, DiscordFormat::default());
+    }
+
+    #[test]
+    fn a_chosen_member_list_line_is_never_changed_again() {
+        let f = DiscordFormat { name: "{artist}".into(), status: StatusLine::Name, ..DiscordFormat::default() };
+        let text = serde_json::to_string(&f).unwrap();
+        assert_eq!(serde_json::from_str::<DiscordFormat>(&text).unwrap(), f);
+    }
+
+    #[test]
+    fn an_unknown_member_list_line_does_not_break_the_settings() {
+        let f: DiscordFormat = serde_json::from_str(r#"{"name":"{artist}","state":"{artist}","status":"Sideways"}"#).unwrap();
+        assert_eq!((f.name.as_str(), f.status), ("TIDAL", StatusLine::State));
+        let f: DiscordFormat = serde_json::from_str(r#"{"status":7}"#).unwrap();
+        assert_eq!(f.status, StatusLine::State);
+    }
+
+    #[test]
+    fn the_member_list_falls_back_to_the_first_line_when_the_second_is_empty() {
+        let f = DiscordFormat { state: String::new(), ..DiscordFormat::default() };
+        let t = f.texts(&song());
+        assert_eq!(t.status, StatusLine::Details);
+        assert_eq!(t.member_line(), "Slow Voltage");
+        let t = DiscordFormat::default().texts(&song());
+        assert_eq!((t.name.as_str(), t.member_line()), ("TIDAL", "Neon Orchard, Kite Harbor"));
     }
 }

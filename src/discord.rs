@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 
-use crate::presence::{render, DiscordFormat, Info};
+use crate::presence::{render, DiscordFormat, Info, StatusLine};
 
 /// Discord application id of oxytide.
 const APP_ID: &str = "1562542679034961980";
@@ -367,19 +367,19 @@ fn fit(text: &str) -> String {
 fn build_activity(now: &Now) -> activity::Activity<'static> {
     let t = &now.track;
     let f = &now.format;
-    let title = &t.info.title;
-    let text = |template: &str, fallback: &str| {
-        let rendered = render(template, &t.info);
-        if rendered.is_empty() { fallback.to_string() } else { rendered }
+    let texts = f.texts(&t.info);
+    let shown = match texts.status {
+        StatusLine::Name => activity::StatusDisplayType::Name,
+        StatusLine::Details => activity::StatusDisplayType::Details,
+        StatusLine::State => activity::StatusDisplayType::State,
     };
     let mut act = activity::Activity::new()
         .activity_type(activity::ActivityType::Listening)
-        .name(fit(&text(&f.name, title)))
-        .status_display_type(activity::StatusDisplayType::Name)
-        .details(fit(&text(&f.details, title)));
-    let state = render(&f.state, &t.info);
-    if !state.is_empty() {
-        act = act.state(fit(&state));
+        .name(fit(&texts.name))
+        .status_display_type(shown)
+        .details(fit(&texts.details));
+    if !texts.state.is_empty() {
+        act = act.state(fit(&texts.state));
     }
 
     // a running clock only while it plays
@@ -408,7 +408,8 @@ fn build_activity(now: &Now) -> activity::Activity<'static> {
 
     if f.show_button && !t.url.is_empty() {
         // Discord allows 32 characters on a button
-        let label: String = text(&f.button_label, "Listen on TIDAL").chars().take(32).collect();
+        let label = render(&f.button_label, &t.info);
+        let label: String = if label.is_empty() { "Listen on TIDAL" } else { &label }.chars().take(32).collect();
         act = act.buttons(vec![activity::Button::new(fit(&label), t.url.clone())]);
     }
 
@@ -459,11 +460,24 @@ mod tests {
     #[test]
     fn the_default_status_is_title_artist_and_release() {
         let v = json(&now(true));
-        assert_eq!(v["name"], "Neon Orchard");
+        assert_eq!(v["name"], "TIDAL");
+        // the member list shows the second line: the artist
+        assert_eq!(v["status_display_type"], 1);
         assert_eq!(v["state"], "Neon Orchard");
         assert_eq!(v["details"], "Slow Voltage");
         assert_eq!(v["assets"]["large_text"], "Album: Static Bloom");
         assert_eq!(v["buttons"][0]["label"], "Listen on TIDAL");
+    }
+
+    #[test]
+    fn the_member_list_shows_the_first_line_when_the_second_is_empty() {
+        let mut n = now(true);
+        n.format.state = String::new();
+        let v = json(&n);
+        assert!(v.get("state").is_none());
+        assert_eq!(v["status_display_type"], 2);
+        n.format.status = StatusLine::Name;
+        assert_eq!(json(&n)["status_display_type"], 0);
     }
 
     #[test]
