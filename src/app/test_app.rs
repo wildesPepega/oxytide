@@ -1,0 +1,126 @@
+//! The whole app for tests, drawn without a window. Nobody listens to its channels, and nothing of
+//! the person who runs the tests is read or written.
+
+use eframe::egui::{self, Event, Pos2, Rect, Shape, Vec2};
+use tokio::sync::mpsc::Receiver;
+
+use super::themes_ui::Themes;
+use super::{App, Parts, User};
+use crate::audio::Audio;
+use crate::config::Settings;
+use crate::discord::Discord;
+use crate::download::Downloads;
+use crate::eq::EqShared;
+use crate::model::{Playlist, Track};
+use crate::net::{Cmd, Net};
+use crate::scrobble::Scrobbler;
+
+pub struct TestApp {
+    pub app: App,
+    /// What the app asked of the network.
+    pub commands: Receiver<Cmd>,
+    pub ctx: egui::Context,
+    pub window: Vec2,
+    time: f64,
+}
+
+impl TestApp {
+    /// Signed in, with two playlists, in the middle of the second of four songs.
+    pub fn new(window: Vec2) -> Self {
+        let cfg = Settings { check_updates: false, discord: false, media_keys: false, ..Settings::default() };
+        let (net, commands) = Net::silent();
+        let parts = Parts {
+            net,
+            audio: Audio::silent(),
+            eq_shared: EqShared::new(cfg.eq.clone()),
+            discord: Discord::silent(),
+            scrobbler: Scrobbler::silent(),
+            downloads: Downloads::new(Some(std::env::temp_dir().join("oxytide-no-downloads"))),
+            link_rx: std::sync::mpsc::channel().1,
+            themes: Themes { list: Vec::new(), problems: Vec::new() },
+        };
+        let user = User { name: "Alex".into(), country: "US".into() };
+        let mut app = App::from_parts(cfg, Some(user), parts);
+        app.playlists_loading = false;
+        app.playlists = ["Morning", "Evening"].map(|title| Playlist { uuid: title.into(), title: title.into(), ..Default::default() }).into();
+        app.queue = (1..=4).map(song).collect();
+        app.queue_index = 1;
+        app.current = Some(song(2));
+        app.playing = true;
+        app.duration = 200.0;
+        app.position = 100.0;
+
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        app.egui_ctx = Some(ctx.clone());
+        Self { app, commands, ctx, window, time: 0.0 }
+    }
+
+    /// One frame, a tenth of a second after the last one.
+    pub fn frame(&mut self, events: Vec<Event>) -> Drawn {
+        self.time += 0.1;
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.window));
+        let mut input = egui::RawInput { screen_rect, events, time: Some(self.time), focused: true, ..Default::default() };
+        eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
+        let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
+        Drawn { shapes: output.shapes }
+    }
+}
+
+/// Song `id` of an album and an artist of its own.
+pub fn song(id: u64) -> Track {
+    let track = serde_json::json!({
+        "id": id,
+        "title": format!("Song {id}"),
+        "duration": 200,
+        "artist": {"id": 10 + id, "name": format!("Artist {id}")},
+        "album": {"id": 20 + id, "title": format!("Album {id}"), "cover": format!("cover-{id}")},
+    });
+    serde_json::from_value(track).unwrap()
+}
+
+/// What a frame has painted.
+pub struct Drawn {
+    pub shapes: Vec<egui::epaint::ClippedShape>,
+}
+
+impl Drawn {
+    /// Where exactly `text` can be seen, in the order it was painted.
+    pub fn texts(&self, text: &str) -> Vec<Rect> {
+        fn collect(shape: &Shape, clip: Rect, text: &str, found: &mut Vec<Rect>) {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, text, found)),
+                Shape::Text(shape) if shape.galley.text() == text => {
+                    let rect = shape.visual_bounding_rect();
+                    if clip.contains(rect.center()) {
+                        found.push(rect);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        self.shapes.iter().for_each(|clipped| collect(&clipped.shape, clipped.clip_rect, text, &mut found));
+        found
+    }
+}
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_shows_the_song_and_asks_for_its_cover() {
+        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
+        let drawn = test.frame(vec![]);
+        assert_eq!(drawn.texts("Song 2").len(), 1);
+        let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
+        let mut asked = std::iter::from_fn(|| test.commands.try_recv().ok());
+        assert!(asked.any(|cmd| matches!(cmd, Cmd::Image(url) if url == cover)));
+    }
+
+    #[test]
+    fn tests_have_no_cache() {
+        assert_eq!(crate::cache::dir(), None);
+        assert_eq!(crate::net::cache_dir(), None);
+    }
+}

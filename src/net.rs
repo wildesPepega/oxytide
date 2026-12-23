@@ -294,6 +294,14 @@ impl Net {
         })
     }
 
+    /// Nobody answers; what was asked for comes out of the receiver.
+    #[cfg(test)]
+    pub fn silent() -> (Self, CmdReceiver<Cmd>) {
+        let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        (Self { tx, rx: mpsc::channel().1, _rt: rt }, commands)
+    }
+
     pub fn send(&self, cmd: Cmd) {
         if let Err(e) = self.tx.try_send(cmd) {
             log::warn!("network worker busy, request dropped: {}", match e {
@@ -1098,7 +1106,11 @@ const MAX_COVER_ALLOC: u64 = 96 * 1024 * 1024;
 /// Upper bound for the on-disk cover cache.
 const CACHE_LIMIT_BYTES: u64 = 400 * 1024 * 1024;
 
+/// `None` in tests, as in `cache::dir`.
 pub fn cache_dir() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     dirs::cache_dir().map(|d| d.join("oxytide").join("covers"))
 }
 

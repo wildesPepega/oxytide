@@ -5,6 +5,8 @@ mod jam;
 mod jam_view;
 mod settings_kit;
 mod settings_view;
+#[cfg(test)]
+mod test_app;
 mod themes_ui;
 mod winamp_view;
 
@@ -486,6 +488,18 @@ pub struct App {
     last_save: Instant,
 }
 
+/// What reaches out of the app: to the network, the speakers, other programs and the disk.
+struct Parts {
+    net: Net,
+    audio: Audio,
+    eq_shared: Arc<EqShared>,
+    discord: Discord,
+    scrobbler: crate::scrobble::Scrobbler,
+    downloads: crate::download::Downloads,
+    link_rx: std::sync::mpsc::Receiver<String>,
+    themes: themes_ui::Themes,
+}
+
 impl App {
     pub fn new(start_link: Option<String>) -> anyhow::Result<Self> {
 
@@ -521,9 +535,20 @@ impl App {
             name: cfg.user_name.clone(),
             country: cfg.country_code.clone(),
         });
+        let link_rx = if cfg!(debug_assertions) && std::env::var_os("OXYTIDE_SHOT").is_some() {
+            std::sync::mpsc::channel().1
+        } else {
+            crate::ipc::listen()
+        };
+        let themes = themes_ui::Themes::load();
+        let app = Self::from_parts(cfg, user, Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes });
+        Ok(app.begin(start_link))
+    }
 
-        let mut app = Self {
-            playlists_loading: logged_in,
+    fn from_parts(cfg: Settings, user: Option<User>, parts: Parts) -> Self {
+        let Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes } = parts;
+        Self {
+            playlists_loading: user.is_some(),
             cfg,
             net,
             audio,
@@ -561,11 +586,7 @@ impl App {
             current_artist: None,
             artist_pages: Lru::new(ARTIST_PAGES),
             artist_all_tracks: false,
-            link_rx: if cfg!(debug_assertions) && std::env::var_os("OXYTIDE_SHOT").is_some() {
-                std::sync::mpsc::channel().1
-            } else {
-                crate::ipc::listen()
-            },
+            link_rx,
             home: Vec::new(),
             radio_for: None,
             list_filter: String::new(),
@@ -647,7 +668,7 @@ impl App {
             viz_ref: -40.0,
             avatar_rect: egui::Rect::NOTHING,
             settings_tab: SettingsTab::Playback,
-            themes: themes_ui::Themes::load(),
+            themes,
             lib_click: None,
             overlay: crate::overlay::Overlay::new(),
             cover3d: crate::cover3d::Cover3d::default(),
@@ -690,8 +711,13 @@ impl App {
             shot: debug_shot::Shot::from_env(),
             dirty: false,
             last_save: Instant::now(),
-        };
+        }
+    }
 
+    /// Pick up where the last session stopped.
+    fn begin(self, start_link: Option<String>) -> Self {
+        let mut app = self;
+        let logged_in = app.user.is_some();
         // a different hint in the search field at every start
         app.search_hint = next_search_hint(app.cfg.last_search_hint);
         app.cfg.last_search_hint = app.search_hint;
@@ -762,7 +788,7 @@ impl App {
         if let Some(from) = std::env::var_os("OXYTIDE_INSTALLED_FROM") {
             app.toast(format!("Oxytide is installed. You can delete the downloaded file ({}).", std::path::Path::new(&from).display()));
         }
-        Ok(app)
+        app
     }
 
     // ---------------------------------------------------------------- events

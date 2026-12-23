@@ -4,7 +4,11 @@ use std::path::PathBuf;
 
 use serde::{de::DeserializeOwned, Serialize};
 
+/// `None` in tests, which must neither read nor clear the cache of whoever runs them.
 pub fn dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     dirs::cache_dir().map(|d| d.join("oxytide").join("data"))
 }
 
