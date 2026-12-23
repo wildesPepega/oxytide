@@ -5530,6 +5530,8 @@ impl eframe::App for App {
 
 /// Cover textures kept at most (bytes on the GPU); what is on screen stays regardless.
 const TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+/// Songs this far (in points) above and below the visible part of a list get their covers already.
+const COVERS_AHEAD: f32 = 800.0;
 /// How long the pointer rests on a song before it is made ready to play.
 const HOVER_PREPARE: Duration = Duration::from_millis(150);
 /// A prepared stream address is kept a minute; prepare a song again after that.
@@ -5976,6 +5978,13 @@ fn share_menu(ui: &mut egui::Ui, target: &mut Option<ShareTarget>) {
     }
 }
 
+/// Ask for the cover of a song out of view if a little scrolling would show it.
+fn want_cover_ahead(ui: &egui::Ui, row: egui::Rect, track: &Track, want: &mut Vec<String>) {
+    if ui.is_rect_visible(row.expand2(egui::vec2(0.0, COVERS_AHEAD))) {
+        want.extend(track.cover_url(COVER_ROW));
+    }
+}
+
 fn track_row(
     ui: &mut egui::Ui,
     textures: &Textures,
@@ -5986,9 +5995,14 @@ fn track_row(
     ctx: &TrackCtx,
     action: &mut Option<(Track, TrackAction)>,
 ) -> egui::Response {
-    let url = track.cover_url(COVER_ROW);
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
+    // an open menu stays while its song scrolls out of view
+    if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
+        want_cover_ahead(ui, rect, track, want);
+        return resp;
+    }
+    let url = track.cover_url(COVER_ROW);
     pointer_on_hover(&resp);
     // offline, songs that are not downloaded cannot play: they are shown faded
     let opacity = ui.opacity();
@@ -6208,6 +6222,10 @@ fn queue_row(
         egui::vec2(ui.available_width(), if added_by.is_some() { 62.0 } else { 50.0 }),
         if current { egui::Sense::hover() } else { egui::Sense::click() },
     );
+    if !ui.is_rect_visible(rect) {
+        want_cover_ahead(ui, rect, track, want);
+        return QueueClick::None;
+    }
     let hovered = ui.rect_contains_pointer(rect);
     if current {
         ui::paint_current_row(ui.painter(), rect);
@@ -7306,6 +7324,42 @@ mod tests {
         // equal lengths keep their order
         assert_eq!(list_rows(&tracks, "", ListSort::Length), [1, 3, 0, 2]);
         assert_eq!(list_rows(&tracks, "blue", ListSort::Length), [3, 0]);
+    }
+
+    #[test]
+    fn a_long_list_draws_only_the_songs_in_view() {
+        const SONGS: u32 = 2000;
+        let tracks: Vec<Track> = (0..SONGS)
+            .map(|i| serde_json::from_value(serde_json::json!({"id": i, "title": format!("Song {i}"), "album": {"id": i, "title": "Album", "cover": format!("cover-{i}")}})).unwrap())
+            .collect();
+        let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
+        let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
+        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, remove_at: None };
+        let ctx = egui::Context::default();
+        ui::setup_fonts(&ctx);
+        let draw = |offset: f32| {
+            let mut want = Vec::new();
+            let mut height = 0.0;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let list = egui::ScrollArea::vertical().vertical_scroll_offset(offset).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (i, track) in tracks.iter().enumerate() {
+                            track_row(ui, &textures, i + 1, track, false, &mut want, &row_ctx, &mut None);
+                        }
+                    });
+                    height = list.content_size.y;
+                });
+            });
+            (want, height)
+        };
+        for (offset, in_view) in [(0.0, 0), (54.0 * 1000.0, 1000)] {
+            let (want, height) = draw(offset);
+            assert!((height - 54.0 * SONGS as f32).abs() < 1.0, "the scroll bar still covers the whole list: {height}");
+            assert!(want.contains(&tracks[in_view].cover_url(COVER_ROW).unwrap()));
+            assert!(want.len() < 60, "{} covers asked for", want.len());
+        }
     }
 
     #[test]
