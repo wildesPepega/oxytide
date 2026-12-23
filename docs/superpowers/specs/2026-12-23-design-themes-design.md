@@ -517,10 +517,12 @@ does not use them. "Match the interface to the cover" stays and turns
 - `[motion] amount` in a theme scales the movement from 0 to 1.
 
 Target, measured in a release build on the same machine with a playlist of 500
-songs open and the playing song in view: Flood's main view needs at most 1.5 times
-the CPU of today's view, and the detail view no more than today's full-screen
-player. The probe reached both by a wide margin (see "Probe results"). The pull
-requests for the two views measure again, with the complete interface.
+songs open and the playing song in view: per frame, Flood's main view needs at
+most as much CPU as today's main view, and the detail view at most 1.5 times as
+much as today's full-screen player. The comparison is per frame because today's
+app draws twice as often as intended (see "Probe results"), and that may be fixed
+before the new views arrive. The pull requests for the two views measure again,
+with the complete interface.
 
 If the main view misses the target there, the interface is laid out only 7 times
 a second and kept as a picture, and only the flood is drawn over it 30 times a
@@ -558,8 +560,11 @@ front when the view closes.
 **Relief.** One instanced draw call in a paint callback, as in `src/cover3d.rs`.
 It draws into its own framebuffer with depth and 4× multisampling, which is then
 drawn into the window. `NativeOptions` stays as it is, no block has to be sorted,
-and the edges are smooth. This costs about 20 MB of graphics memory. Without
-OpenGL 3.3 or ES 3.0 the cover stands flat.
+and the edges are smooth. This costs about 20 MB of graphics memory at 1440 × 900
+and about 135 MB in a 4K window, so the target is no larger than the relief needs
+and is freed when the detail view closes. Its centre is measured on the window; an
+area cut off at the top must not push the relief down. Without OpenGL 3.3 or
+ES 3.0, or if the multisampled framebuffer is not complete, the cover stands flat.
 
 **Stretched words.** Take the triangles of the laid-out text and scale their `x`.
 While zooming, scale them too instead of laying out the text at every size,
@@ -627,22 +632,25 @@ CPU in per cent of one core, release build, each view measured twice:
 | Main view | 6.1–6.6 at 60 frames per second | 1.4–1.5 at 30 |
 | Main view, covers in the song rows | 6.7–7.2 at 60 | 1.7–1.9 at 30 |
 | Full-screen player / detail view | 5.4–6.1 at 144 | 2.6–2.7 at 59 |
-| Paused, main view | 0.2 at 2 | 0.1 at 2 |
-| Paused, detail view | not measured | 0.0 at 2 |
+| Halfway through the opening | | 3.7–3.9 at 59 |
+| Paused | 0.2 at 2 | 0.0–0.1 at 2 |
 
 Per frame, the flood costs about half of today's main view, but the detail view
-slightly more than today's full-screen player. It only comes out ahead because it
-draws less often. The probe has fewer controls than the finished views will have,
-and we have not tried slower graphics cards.
+slightly more than today's full-screen player, which would need 2.3 to 2.5 % at 60
+frames per second. The detail view only comes out ahead because it draws less
+often. The probe has fewer controls than the finished views will have, and we have
+not tried slower graphics cards. An integrated one has to be measured before
+step 5.
 
-- **Colour swap.** Correct to within 2 of 255 at 100 % and 150 % interface size
-  and during a song change. The kept picture was not needed.
-- **Window sizes.** Ten sizes from 960 × 600 to 1800 × 1050 showed no error. At
-  1800 × 640 the probe's hand-placed list ran into the title, so the tests for the
-  grid include wide and low windows.
+- **Colour swap.** Plain areas on both sides of the front are correct to within 2
+  of 255 at 100 % and 150 % interface size and during a song change. The edges of
+  text and of the front were checked by eye. The kept picture was not needed.
+- **Window sizes.** Ten sizes, 960 to 1800 points wide and 600 to 1050 high, showed
+  no error once they had settled. At 1800 × 640 the probe's hand-placed list ran
+  into the title, so the tests for the grid include wide and low windows.
 - **Wayland.** Frame callbacks work on Hyprland. A window on a workspace nobody
-  sees is noticed after about a second and drawn twice a second from then on.
-  When it is shown again, it runs at full speed at once. A window covered by
+  sees is noticed after about a second and drawn twice a second from then on. When
+  it came back in the live test, it ran at full speed at once. A window covered by
   another one was not tried.
 - **Today's frame rates.** Because of the 1/60 second that egui takes off, today's
   app draws 60 frames per second where it asks for 30, and 144 where it asks for
@@ -650,6 +658,23 @@ and we have not tried slower graphics cards.
 
 The look was approved in the running probe. Two things changed afterwards: song
 rows have covers, and the library has the wall of covers.
+
+A review of the probe's code found mistakes that the real code must not repeat:
+
+- Textures, buffers and shaders belong to one OpenGL context. They are dropped when
+  the window closes to the tray and made anew when it opens, as `cover3d` does
+  today. This includes the state "shaders failed".
+- The flood is drawn below menus, dialogs, toasts and the drawer. In the probe it
+  painted over them. The wall of covers belongs to the main view and lies under
+  the flood.
+- A cover's hole in the flood is as large as the part of the cover that is drawn.
+  Rows cut off by scrolling need egui's clip rectangle for that, and a cover that
+  has not loaded gets no hole.
+- After a pause, frames are half a second apart. The first step of a new motion
+  uses the time of one frame, or it starts with a jump. All gliding values depend
+  on time and never on the number of frames.
+- An answer to a frame callback wakes the interface. Otherwise a window that is
+  uncovered can stay still for up to half a second.
 
 ## Order of work
 
