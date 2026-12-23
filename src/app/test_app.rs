@@ -76,7 +76,7 @@ impl TestApp {
         let mut input = egui::RawInput { screen_rect, events, time: Some(self.time), focused: true, ..Default::default() };
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
-        Drawn { shapes: output.shapes }
+        Drawn { shapes: output.shapes, repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay }
     }
 
     pub fn click(&mut self, pos: Pos2) -> Drawn {
@@ -108,6 +108,8 @@ pub fn song(id: u64) -> Track {
 /// What a frame has painted.
 pub struct Drawn {
     pub shapes: Vec<egui::epaint::ClippedShape>,
+    /// How soon the app wants to draw again.
+    pub repaint: std::time::Duration,
 }
 
 impl Drawn {

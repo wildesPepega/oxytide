@@ -1,5 +1,6 @@
 //! Draws a view of a theme: the grid says where, and one function per element says what.
 
+mod detail;
 mod header;
 mod library;
 mod player;
@@ -17,7 +18,7 @@ use crate::theme::parts::{Button, Click, Element, Font, GroupStyle, Options, Pie
 use crate::theme::read::{has, View};
 use crate::ui;
 
-pub use header::{top_tile, HEADER_HEIGHT};
+pub use header::HEADER_HEIGHT;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 
 const QUEUE_WIDTH: f32 = 330.0;
@@ -28,6 +29,8 @@ pub struct PieceRects {
     pub search: Option<Rect>,
     /// The outermost group with the play button in it.
     pub controls: Option<Rect>,
+    /// The cover that has the effects.
+    pub effects: Option<Rect>,
 }
 
 pub enum Want {
@@ -56,6 +59,8 @@ struct Around<'a> {
     /// What a click does that nothing takes, and whether the pointer is where it would.
     click: Option<Click>,
     hovered: bool,
+    /// Inside the edges of the innermost group with a background.
+    card: Rect,
 }
 
 impl App {
@@ -75,16 +80,18 @@ impl App {
             What::Group(..) => Vec2::ZERO,
         });
         self.rects.controls = drawing.cells.iter().find(|cell| has_play(cell)).and_then(|cell| place_of(&placed, cell));
-        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false });
+        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, card: ui.clip_rect() });
         for want in std::mem::take(&mut self.wants) {
             self.carry_out(want);
         }
     }
 
     /// In each of its font files, egui gives all sizes that round to the same pixels the line height of
-    /// the first one it meets. Which sizes those are depends on the interface size. With the header and
-    /// the player first, in this order, everything is as high wherever a theme puts them.
+    /// the first one it meets. Which sizes those are depends on the interface size. With the header, the
+    /// player and the top of the detail view first, in this order, everything is as high wherever a
+    /// theme puts them.
     fn settle_fonts(&self, ctx: &egui::Context, drawing: &Drawing) {
+        let full = self.shows_detail();
         let has_status = has(drawing, &|piece| matches!(&piece.options, Options::Status(show) if self.status_text(piece, show).is_some()));
         let fonts = [
             Some(FontId::proportional(header::SEARCH_ICON)),
@@ -98,6 +105,9 @@ impl App {
             Some(FontId::proportional(player::TIME)),
             Some(FontId::proportional(player::SPEAKER)),
             Some(ui::heart_font(player::HEART, self.plays_liked())),
+            full.then(|| FontId::proportional(ui::SEGMENT)),
+            full.then(|| FontId::new(detail::TITLE, ui::display_family())),
+            full.then(|| FontId::proportional(detail::ARTIST)),
         ];
         ctx.fonts(|all| {
             for font in fonts.iter().flatten() {
@@ -115,11 +125,8 @@ impl App {
                 What::Group(inner, GroupStyle(style)) => {
                     let around = self.click_area(ui, &cell.name, style, rect, around);
                     let mut child = section(ui, &cell.name, style, rect, inside(rect, &style.padding, window), downwards);
-                    if cell.name == "card" {
-                        self.now_playing_view(&mut child);
-                    } else {
-                        self.draw_cells(&mut child, inner, around);
-                    }
+                    let card = if style.background.is_some() { child.clip_rect() } else { around.card };
+                    self.draw_cells(&mut child, inner, Around { card, ..around });
                 }
                 What::Piece(piece) => {
                     let size = self.measure(ui, piece, rect.size());
@@ -140,6 +147,10 @@ impl App {
                         // The rings around it when the Rewind is there reach beyond it.
                         child.set_clip_rect(ui.clip_rect());
                     }
+                    if matches!(piece.options, Options::Cover { effects: true, .. }) && piece.style.background.is_none() {
+                        // So do its shadow and reflection, up to the edges of the card it lies on.
+                        child.set_clip_rect(around.card);
+                    }
                     self.draw_piece(&mut child, piece, around.click == Some(Click::Detail) && around.hovered);
                 }
             }
@@ -154,14 +165,17 @@ impl App {
             (Element::Home, _) => self.piece_home(ui),
             (Element::Search, _) => self.piece_search(ui),
             (Element::Settings, _) => self.piece_settings(ui),
-            (Element::Cover, _) => self.piece_cover(ui, piece, opens),
+            (Element::Cover, Options::Cover { effects, .. }) => self.piece_cover(ui, piece, *effects, opens),
             (Element::Title, _) => self.piece_title(ui, piece),
             (Element::Artist, _) => self.piece_artist(ui, piece),
             (Element::Status, Options::Status(show)) => self.piece_status(ui, piece, show),
             (Element::Controls, Options::Controls(buttons)) => self.piece_controls(ui, buttons),
             (Element::Seek, _) => self.piece_seek(ui),
             (Element::Queue, _) => self.piece_queue(ui),
-            (Element::Status | Element::Controls | Element::Time | Element::Lyrics | Element::Tabs | Element::Close, _) => {}
+            (Element::Lyrics, _) => self.piece_lyrics(ui),
+            (Element::Tabs, _) => self.piece_tabs(ui),
+            (Element::Close, _) => self.piece_close(ui),
+            (Element::Cover | Element::Status | Element::Controls | Element::Time, _) => {}
         }
     }
 
@@ -193,6 +207,9 @@ impl App {
             }
             (Element::Controls, Options::Controls(buttons)) => self.controls_size(ui, buttons, inner.x),
             (Element::Seek, _) => vec2(inner.x, 20.0),
+            (Element::Lyrics, _) if self.current.is_some() => inner,
+            (Element::Tabs, _) if self.current.is_some() => detail::tabs_size(ui),
+            (Element::Close, _) => Vec2::splat(detail::CLOSE),
             _ => Vec2::ZERO,
         };
         if size == Vec2::ZERO { size } else { size + room - inner }
@@ -397,20 +414,20 @@ mod tests {
     use crate::theme::read::{read, Design};
     use crate::transition::TransitionMode;
 
-    const WINDOW: egui::Vec2 = vec2(1440.0, 900.0);
+    pub const WINDOW: egui::Vec2 = vec2(1440.0, 900.0);
     /// In Glass: the gap between the song and the transport buttons, and the free room right of the song's name.
-    const FREE: [Pos2; 2] = [pos2(432.0, 844.0), pos2(400.0, 816.0)];
-    const COVER: Pos2 = pos2(58.0, 844.0);
+    pub const FREE: [Pos2; 2] = [pos2(432.0, 844.0), pos2(400.0, 816.0)];
+    pub const COVER: Pos2 = pos2(58.0, 844.0);
     const PLAY: Pos2 = pos2(714.0, 833.0);
 
-    fn glass() -> TestApp {
+    pub fn glass() -> TestApp {
         let mut test = TestApp::new(WINDOW);
         test.frame(vec![]);
         test
     }
 
     /// `main` is the whole section `[main]` and the sections in it.
-    fn themed(main: &str) -> TestApp {
+    pub fn themed(main: &str) -> TestApp {
         let text = format!("format = 2\nname = \"Test\"\n[main]\n{main}");
         let mut test = TestApp::new(WINDOW);
         test.app.design = Arc::new(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
@@ -419,7 +436,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn only(drawn: &Drawn, text: &str) -> Rect {
+    pub fn only(drawn: &Drawn, text: &str) -> Rect {
         let found = drawn.texts(text);
         assert_eq!(found.len(), 1, "\"{text}\" at {found:?}");
         found[0]
@@ -565,8 +582,9 @@ mod tests {
     #[test]
     fn a_font_the_player_does_not_draw_changes_no_other() {
         let height = |ctx: &egui::Context, size| ctx.fonts(|f| f.row_height(&egui::FontId::proportional(size)));
-        // Sizes that share their pixels with the artist or the status; the badge "BETA" has the second.
-        for (scale, size, drawn_with) in [(1.0, 13.2, 13.0), (0.8, 9.5, 10.5)] {
+        // Sizes that share their pixels with the artist, the status (the badge "BETA" has this one), the
+        // tabs and the large title.
+        for (scale, size, drawn_with) in [(1.0, 13.2, 13.0), (0.8, 9.5, 10.5), (1.0, 14.2, 14.0), (1.0, 27.8, 28.0)] {
             let fresh = || {
                 let ctx = egui::Context::default();
                 // Without the app's text styles: egui asks for those itself, and one has the artist's size.
@@ -578,6 +596,7 @@ mod tests {
             let settled = |drawn: bool| {
                 let mut test = TestApp::new(WINDOW);
                 test.app.current = test.app.current.filter(|_| drawn);
+                test.app.now_open = drawn;
                 test.app.cfg.transition = if drawn { TransitionMode::Crossfade } else { TransitionMode::Off };
                 let ctx = fresh();
                 test.app.settle_fonts(&ctx, &test.app.design.main.wide);

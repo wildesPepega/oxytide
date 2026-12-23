@@ -1,0 +1,525 @@
+//! What only the full-screen player shows, and the large cover with its effects.
+
+use eframe::egui::{self, RichText, Vec2};
+
+use super::header::top_tile;
+use super::player::picture_size;
+use super::{corner, Want};
+use crate::app::{paint_cover_r, App, NowTab, COVER_NOW};
+use crate::model::{Artist, Track};
+use crate::net::Cmd;
+use crate::theme::look;
+use crate::theme::parts::Piece;
+use crate::ui::{self, icons, pointer_on_hover};
+
+pub const CLOSE: f32 = 38.0;
+/// What Glass gives the large title and the large artist.
+pub const TITLE: f32 = 28.0;
+pub const ARTIST: f32 = 17.0;
+const TABS: [(&str, NowTab); 2] = [("Lyrics", NowTab::Lyrics), ("Credits", NowTab::Credits)];
+
+pub fn tabs_size(ui: &egui::Ui) -> Vec2 {
+    ui::segmented_size(ui, &TABS.map(|(label, _)| label))
+}
+
+impl App {
+    pub(super) fn piece_close(&mut self, ui: &mut egui::Ui) {
+        // an icon-only tile in the look of the home and settings buttons
+        let (tile, resp) = ui.allocate_exact_size(Vec2::splat(CLOSE), egui::Sense::click());
+        pointer_on_hover(&resp);
+        top_tile(ui, tile, resp.hovered(), false, icons::ARROWS_IN_SIMPLE, 18.0, look().text, egui::FontFamily::Proportional);
+        if resp.on_hover_text("Minimize (Esc)").clicked() {
+            self.now_open = false;
+        }
+    }
+
+    pub(super) fn piece_tabs(&mut self, ui: &mut egui::Ui) {
+        let selected = usize::from(self.now_tab != NowTab::Lyrics);
+        if let Some(i) = ui::segmented(ui, egui::Id::new("now_tabs"), &TABS.map(|(label, _)| label), selected) {
+            self.now_tab = TABS[i].1;
+        }
+    }
+
+    pub(super) fn cover_with_effects(&mut self, ui: &mut egui::Ui, piece: &Piece, track: &Track) {
+        let cover_rect = ui.max_rect();
+        let big = track.cover_url(picture_size(cover_rect));
+        if let Some(url) = &big {
+            self.request_cover(url);
+        }
+        let url = match &big {
+            Some(u) if self.textures.contains_key(u) => Some(u.clone()),
+            _ => track.cover_url(COVER_NOW),
+        };
+        let best = self.animated.texture(track.id).or_else(|| big.as_ref().and_then(|u| self.textures.get(u)).map(eframe::egui::TextureHandle::id));
+        let small = track.cover_url(COVER_NOW).and_then(|u| self.textures.get(&u)).map(eframe::egui::TextureHandle::id);
+        let age = self.track_changed.elapsed().as_secs_f32();
+        let textures = &self.textures;
+        self.cover3d.reflection = self.cfg.cover_reflection;
+        self.cover3d.holo = self.cfg.cover_holo;
+        self.cover3d.show(
+            ui,
+            cover_rect,
+            track.id,
+            best,
+            small,
+            age,
+            self.cover_flood_secs,
+            self.cfg.cover_effect,
+            |ui, rect| {
+                paint_cover_r(ui, textures, url.as_deref(), rect, corner(piece.style.radius));
+            },
+        );
+    }
+
+    pub(super) fn piece_lyrics(&mut self, ui: &mut egui::Ui) {
+        self.load_track_info();
+        match self.now_tab {
+            NowTab::Lyrics => {
+                if let Some(t) = self.lyrics_panel(ui) {
+                    self.seek(t);
+                }
+            }
+            NowTab::Credits => {
+                let person = self.credits_panel(ui);
+                self.wants.extend(person.map(Want::Artist));
+            }
+        }
+    }
+
+    /// Asks for the lyrics and credits of a song that has not been shown yet.
+    fn load_track_info(&mut self) {
+        let id = self.current.as_ref().map(|t| t.id);
+        if self.info_for != id {
+            self.info_for = id;
+            self.lyrics = None;
+            self.credits = None;
+            self.lyrics_view.clear();
+            if let Some(track_id) = id {
+                self.net.send(Cmd::LoadTrackInfo { track_id });
+            }
+        }
+    }
+
+    /// Lyrics with the currently sung line highlighted; returns a clicked line's time.
+    fn lyrics_panel(&mut self, ui: &mut egui::Ui) -> Option<f64> {
+        let Some(lyrics) = self.lyrics.clone() else {
+            ui.add_space(40.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Loading lyrics…").color(look().text_dim));
+            });
+            return None;
+        };
+        if lyrics.is_empty() {
+            ui.add_space(40.0);
+            ui.label(RichText::new("No lyrics available for this track.").size(16.0).color(look().text_dim));
+            return None;
+        }
+
+        if lyrics.synced.is_empty() {
+            egui::ScrollArea::vertical().id_salt("lyrics_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(ui.available_height() * 0.2);
+                for line in lyrics.plain.lines() {
+                    ui.add(egui::Label::new(RichText::new(line).size(24.0).color(look().text)));
+                }
+                ui.add_space(40.0);
+            });
+            return None;
+        }
+        let id = self.current.as_ref().map_or(0, |t| t.id);
+        if self.lyrics_view.track != Some(id) {
+            self.lyrics_view.set(id, &lyrics.synced, self.duration);
+        }
+        let time = self.lyric_time();
+        self.lyrics_view.depth = self.cfg.lyric_depth;
+        self.lyrics_view.show(ui, time, self.playing && !self.finished)
+    }
+
+    /// The song's time as the ear has it: the engine's count, run on smoothly, a hair behind.
+    fn lyric_time(&self) -> f64 {
+        let ahead = if self.playing && !self.finished && self.loading.is_none() && !self.scrubbing {
+            self.position_at.elapsed().as_secs_f64().min(0.6)
+        } else {
+            0.0
+        };
+        self.position + ahead - 0.06 + f64::from(self.cfg.lyric_offset_ms) / 1000.0
+    }
+
+    /// Songwriters, performers and crew; returns a clicked person who has an artist page.
+    fn credits_panel(&mut self, ui: &mut egui::Ui) -> Option<Artist> {
+        let l = look();
+        let Some(groups) = self.credits.clone() else {
+            ui.add_space(40.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Loading credits…").color(l.text_dim));
+            });
+            return None;
+        };
+        if groups.is_empty() {
+            ui.add_space(40.0);
+            ui.label(RichText::new("No credits available for this track.").size(16.0).color(l.text_dim));
+            return None;
+        }
+        let mut groups = groups;
+        groups.sort_by_key(|g| credit_priority(&g.role));
+
+        let mut clicked = None;
+        egui::ScrollArea::vertical()
+            .id_salt("credits_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                for group in &groups {
+                    ui.label(ui::strong(RichText::new(credit_role(&group.role)).size(12.5).color(l.accent)));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (i, (name, id)) in group.people.iter().enumerate() {
+                            if i > 0 {
+                                ui.label(RichText::new(", ").size(18.0).color(l.text_dim));
+                            }
+                            let label = egui::Label::new(RichText::new(name).size(18.0));
+                            match id {
+                                Some(id) => {
+                                    let resp = ui.add(label.sense(egui::Sense::click()));
+                                    if resp.hovered() {
+                                        resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        let y = resp.rect.bottom() - 1.0;
+                                        ui.painter().line_segment(
+                                            [egui::pos2(resp.rect.left(), y), egui::pos2(resp.rect.right(), y)],
+                                            egui::Stroke::new(1.0_f32, l.text),
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        clicked = Some(Artist { id: *id, name: name.clone(), picture: None });
+                                    }
+                                }
+                                None => {
+                                    ui.add(label);
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(14.0);
+                }
+            });
+        clicked
+    }
+}
+
+/// Vocals first, then writers, then producers, then the rest.
+fn credit_priority(role: &str) -> u8 {
+    let r = role.to_lowercase();
+    if r.contains("vocal") || r.contains("singer") || r.contains("main artist") {
+        0
+    } else if r.contains("composer") || r.contains("lyricist") || r.contains("writer") {
+        1
+    } else if r.contains("producer") {
+        2
+    } else {
+        3
+    }
+}
+
+fn credit_role(role: &str) -> String {
+    role.to_uppercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, TextureOptions, Vec2};
+
+    use super::super::tests::{glass, only, themed, COVER, FREE, WINDOW};
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::app::View as Page;
+    use crate::model::{CreditGroup, Lyrics};
+    use crate::net::Cmd;
+    use crate::theme::read::read;
+    use crate::ui::icons;
+
+    const CLOSE: Pos2 = pos2(57.0, 105.0);
+
+    fn open(mut test: TestApp) -> TestApp {
+        test.app.now_open = true;
+        test.app.playing = false;
+        test.frame(vec![]);
+        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: [(0.0, "Alpha"), (99.0, "Beta"), (150.0, "Gamma")].map(|(at, line)| (at, line.into())).into() });
+        test.app.credits = Some(vec![CreditGroup { role: "Composer".into(), people: vec![("Clara".into(), Some(7)), ("Robert".into(), None)] }]);
+        test.frame(vec![]);
+        test
+    }
+
+    /// `detail` is the whole section `[detail]` and the sections in it.
+    fn detailed(detail: &str) -> TestApp {
+        let mut test = TestApp::new(WINDOW);
+        test.app.design = Arc::new(read(&format!("format = 2\nname = \"Test\"\n[detail]\n{detail}")).unwrap_or_else(|problem| panic!("{problem}")));
+        open(test)
+    }
+
+    /// Gives the app the picture of a song in this size, and says which one it is.
+    fn load(test: &mut TestApp, id: u64, size: u32) -> TextureId {
+        let url = song(id).cover_url(size).unwrap();
+        let texture = test.ctx.load_texture(url.clone(), ColorImage::new([1, 1], Color32::RED), TextureOptions::LINEAR);
+        let picture = texture.id();
+        test.app.textures.insert(&url, texture, 4);
+        picture
+    }
+
+    fn play(test: &mut TestApp, id: u64) {
+        test.app.queue_index = id as usize - 1;
+        test.app.current = Some(song(id));
+        test.app.track_changed = std::time::Instant::now();
+    }
+
+    fn pictures(drawn: &Drawn) -> Vec<(f32, TextureId)> {
+        let all = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            Shape::Rect(shape) => shape.brush.as_ref().map(|brush| (shape.rect.width().round(), brush.fill_texture_id)),
+            _ => None,
+        });
+        all.collect()
+    }
+
+    /// Where the shaders may paint.
+    fn effects(drawn: &Drawn) -> Vec<Rect> {
+        let all = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            Shape::Callback(callback) => Some(callback.rect),
+            _ => None,
+        });
+        all.collect()
+    }
+
+    fn asked_for_the_large_picture(test: &mut TestApp) -> bool {
+        let large = song(2).cover_url(750).unwrap();
+        std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::Image(url) if url == large))
+    }
+
+    #[test]
+    fn controls_have_the_same_ids_in_both_views() {
+        for start in [false, true] {
+            let mut test = glass();
+            test.app.now_open = start;
+            test.app.cfg.shuffle = false;
+            let shuffle = pos2(628.0, 833.0);
+            let button = |pressed| Event::PointerButton { pos: shuffle, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            test.frame(vec![Event::PointerMoved(shuffle)]);
+            test.frame(vec![button(true)]);
+            test.app.now_open = !start;
+            test.frame(vec![]);
+            test.frame(vec![button(false)]);
+            assert!(test.app.cfg.shuffle, "started with the detail view open: {start}");
+        }
+    }
+
+    #[test]
+    fn closing_the_detail_view_works_by_button_escape_and_bar() {
+        for spot in [CLOSE, COVER, FREE[0]] {
+            let mut test = open(glass());
+            only(&test.frame(vec![]), icons::ARROWS_IN_SIMPLE);
+            let drawn = test.click(spot);
+            assert!(!test.app.now_open, "{spot:?}");
+            assert!(!drawn.contains(icons::ARROWS_IN_SIMPLE), "{spot:?}");
+        }
+        let mut test = open(glass());
+        let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert!(!test.frame(vec![escape]).contains(icons::ARROWS_IN_SIMPLE));
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn without_a_song_there_is_no_detail_view() {
+        let mut test = open(glass());
+        test.app.current = None;
+        let drawn = test.frame(vec![]);
+        assert!(drawn.contains("Nothing playing") && !drawn.contains(icons::ARROWS_IN_SIMPLE) && !drawn.contains("Credits"));
+    }
+
+    #[test]
+    fn the_large_cover_loads_the_large_picture() {
+        assert!(asked_for_the_large_picture(&mut open(glass())));
+        assert!(!asked_for_the_large_picture(&mut glass()));
+        for effects in [false, true] {
+            for (size, large) in [(160, false), (161, true)] {
+                let mut test = detailed(&format!("layout = \"cover\"\n[detail.cover]\nsize = {size}\neffects = {effects}"));
+                assert_eq!(asked_for_the_large_picture(&mut test), large, "{size}, effects {effects}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_window_keeps_the_large_cover_inside() {
+        for (window, size) in [((960.0, 600.0), Some(223.0)), ((700.0, 500.0), Some(123.0)), ((480.0, 300.0), None)] {
+            let mut test = open(TestApp::new(window.into()));
+            let drawn = test.frame(vec![]);
+            // Without a picture a cover is a plain square, larger than everything else that is one.
+            let covers: Vec<Rect> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                Shape::Rect(shape) if (shape.rect.width() - shape.rect.height()).abs() < 0.1 && shape.rect.width() > 60.0 => Some(shape.rect),
+                _ => None,
+            }).collect();
+            let inner = Rect::from_min_max(pos2(38.0, 86.0), pos2(window.0 - 38.0, window.1 - 130.0));
+            assert!(covers.iter().all(|cover| inner.contains_rect(*cover)), "{window:?}: {covers:?}, not in {inner:?}");
+            assert_eq!(covers.first().map(|cover| cover.width().round()), size, "{window:?}");
+        }
+    }
+
+    #[test]
+    fn a_theme_puts_the_parts_of_the_player_where_it_wants() {
+        let mut test = detailed(r#"
+            columns = ["1fr", "auto"]
+            rows = ["1fr", "auto"]
+            layout = "lyrics close\ntabs title"
+            [detail.title]
+            size = 28
+        "#);
+        let drawn = test.frame(vec![]);
+        let [close, tab, title] = [icons::ARROWS_IN_SIMPLE, "Credits", "Song 2"].map(|text| only(&drawn, text));
+        assert!(close.left() > title.left() && title.top() > close.bottom() && tab.top() > close.bottom() && tab.right() < title.left(), "{close:?} {tab:?} {title:?}");
+        assert!(drawn.contains("Beta"));
+        test.click(tab.center());
+        let drawn = test.frame(vec![]);
+        assert!(drawn.contains("Clara") && !drawn.contains("Beta"));
+        test.click(close.center());
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn a_group_can_have_any_name() {
+        let mut test = themed("rows = [\"1fr\", \"88\"]\ncolumns = [\"1fr\", \"44\"]\nlayout = \"\"\"\ncard card\ncontrols settings\n\"\"\"\n[main.card]\nlayout = \"content\"");
+        let drawn = test.frame(vec![]);
+        assert!(!drawn.contains(icons::ARROWS_IN_SIMPLE) && drawn.contains("Morning"));
+    }
+
+    #[test]
+    fn a_click_on_a_line_of_the_lyrics_goes_there() {
+        let mut test = open(glass());
+        let line = test.frame(vec![]).texts("Gamma")[0];
+        test.click(line.center());
+        assert_eq!(test.app.position, 150.0);
+        assert!(test.app.now_open);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_lyrics_until_they_return() {
+        let mut test = open(glass());
+        let line = |test: &mut TestApp, events| test.frame(events).texts("Beta")[0].center();
+        let sung = line(&mut test, vec![]);
+        let wheel = Event::MouseWheel { unit: eframe::egui::MouseWheelUnit::Point, delta: vec2(0.0, 40.0), modifiers: Modifiers::NONE };
+        test.frame(vec![Event::PointerMoved(sung)]);
+        test.frame(vec![wheel]);
+        for _ in 0..10 {
+            test.frame(vec![]);
+        }
+        assert!(line(&mut test, vec![]).y > sung.y + 20.0);
+        for _ in 0..60 {
+            test.frame(vec![]);
+        }
+        assert!((line(&mut test, vec![]).y - sung.y).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_names_below_the_large_cover_lead_to_the_album_and_the_artist() {
+        // The large ones come before the small ones in the player bar.
+        let find = |test: &mut TestApp, text| *test.frame(vec![]).texts(text).iter().max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
+        for (name, album) in [("Song 2", true), ("Artist 2", false)] {
+            let mut test = open(glass());
+            let name = find(&mut test, name).center();
+            assert!(name.y < 780.0);
+            assert!(!test.press(name, PointerButton::Secondary).contains("Add to queue"));
+            assert!(test.app.now_open);
+            test.click(name);
+            assert!(!test.app.now_open);
+            assert_eq!((test.app.open_playlist.is_some(), test.app.view == Page::Artist), (album, !album));
+        }
+    }
+
+    #[test]
+    fn a_person_in_the_credits_has_a_page() {
+        let mut test = open(glass());
+        let tab = only(&test.frame(vec![]), "Credits");
+        test.click(tab.center());
+        let drawn = test.frame(vec![]);
+        assert!(drawn.contains("COMPOSER"));
+        test.click(only(&drawn, "Robert").center());
+        assert!(test.app.now_open);
+        test.click(only(&drawn, "Clara").center());
+        assert!(test.app.view == Page::Artist && !test.app.now_open);
+    }
+
+    #[test]
+    fn a_song_change_asks_for_the_new_lyrics() {
+        let mut test = open(glass());
+        while test.commands.try_recv().is_ok() {}
+        play(&mut test, 3);
+        assert!(test.frame(vec![]).contains("Loading lyrics…"));
+        let mut asked = std::iter::from_fn(|| test.commands.try_recv().ok());
+        assert!(asked.any(|cmd| matches!(cmd, Cmd::LoadTrackInfo { track_id: 3 })));
+    }
+
+    #[test]
+    fn the_effects_reach_beyond_the_cover_and_below_the_title() {
+        let mut test = glass();
+        load(&mut test, 2, 750);
+        let mut test = open(test);
+        let drawn = test.frame(vec![]);
+        let reach = effects(&drawn);
+        // From the edge of the card to its padding; the cover itself lies from 117 to 640.
+        let (left, top, bottom) = (14.0, 86.0, 770.0);
+        assert!(matches!(reach[..], [r] if (r.left(), r.top(), r.bottom()) == (left, top, bottom) && r.right() > 740.0), "{reach:?}");
+        let place = |wanted: &dyn Fn(&Shape) -> bool| drawn.shapes.iter().position(|clipped| wanted(&clipped.shape)).unwrap();
+        let title = place(&|shape| matches!(shape, Shape::Text(text) if text.galley.text() == "Song 2"));
+        assert!(place(&|shape| matches!(shape, Shape::Callback(_))) < title);
+    }
+
+    const TWO: &str = "columns = [\"1fr\", \"1fr\"]\nlayout = \"cover cover-large\"\n[detail.cover]\nsize = 100\neffects = ONE\n[detail.cover-large]\nsize = 300\neffects = ONE";
+
+    #[test]
+    fn only_the_first_cover_with_effects_has_them() {
+        let mut test = detailed(&TWO.replace("ONE", "true"));
+        let small = load(&mut test, 2, 320);
+        let large = load(&mut test, 2, 750);
+        assert_ne!(small, large);
+        for _ in 0..3 {
+            let drawn = test.frame(vec![]);
+            assert_eq!(effects(&drawn).len(), 1);
+            assert_eq!(pictures(&drawn), [(300.0, large)]);
+        }
+    }
+
+    #[test]
+    fn each_cover_keeps_its_old_picture_until_the_next_is_there() {
+        let mut test = detailed(&TWO.replace("ONE", "false"));
+        let [small, large] = [320, 750].map(|size| load(&mut test, 2, size));
+        assert_eq!(pictures(&test.frame(vec![])), [(100.0, small), (300.0, large)]);
+        play(&mut test, 3);
+        assert_eq!(pictures(&test.frame(vec![])), [(100.0, small), (300.0, large)]);
+        let next_small = load(&mut test, 3, 320);
+        assert_eq!(pictures(&test.frame(vec![])), [(100.0, next_small), (300.0, next_small)]);
+        let next_large = load(&mut test, 3, 750);
+        assert_eq!(pictures(&test.frame(vec![])), [(100.0, next_small), (300.0, next_large)]);
+    }
+
+    #[test]
+    fn the_effects_come_to_rest_in_every_view() {
+        const COVER_IN_MAIN: &str = "columns = [\"1fr\", \"300\"]\nrows = [\"300\", \"44\"]\nlayout = \"\"\"\ncontent cover\ncontrols settings\n\"\"\"\n[main.cover]\neffects = true";
+        let mut test = themed(COVER_IN_MAIN);
+        test.app.playing = false;
+        load(&mut test, 2, 750);
+        test.app.track_changed -= Duration::from_secs(10);
+        test.frame(vec![Event::PointerMoved(pos2(WINDOW.x - 40.0, 40.0))]);
+        for _ in 0..100 {
+            test.frame(vec![]);
+        }
+        let drawn = test.frame(vec![]);
+        assert_eq!(effects(&drawn).len(), 1);
+        assert!(drawn.repaint > Duration::ZERO, "the cover never stops to tilt");
+    }
+
+    #[test]
+    fn the_app_draws_where_nothing_fits() {
+        for window in [vec2(300.0, 60.0), Vec2::ZERO] {
+            open(TestApp::new(window));
+        }
+    }
+}

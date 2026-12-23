@@ -1,6 +1,6 @@
 //! The song that plays, and the buttons for it.
 
-use eframe::egui::{self, Color32, RichText, Vec2};
+use eframe::egui::{self, Color32, Rect, RichText, Vec2};
 
 use super::{corner, styled, text_size, Want};
 use crate::app::{artist_links, paint_cover_r, title_link, App, COVER_NOW};
@@ -21,22 +21,18 @@ const SPEAKER_GAP: f32 = 6.0;
 
 impl App {
     /// `opens`: the pointer is where a click opens the detail view.
-    pub(super) fn piece_cover(&mut self, ui: &mut egui::Ui, piece: &Piece, opens: bool) {
-        // the old cover stays until the new one is loaded: no empty square in between
-        let cover_url = self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW));
-        if let Some(url) = &cover_url {
-            self.request_cover(url);
-        }
-        match &cover_url {
-            Some(u) if self.textures.contains_key(u) => self.bar_cover = Some(u.clone()),
-            None => self.bar_cover = None,
-            _ => {}
-        }
+    pub(super) fn piece_cover(&mut self, ui: &mut egui::Ui, piece: &Piece, effects: bool, opens: bool) {
         let cover_rect = ui.max_rect();
-        let radius = corner(piece.style.radius);
-        paint_cover_r(ui, &self.textures, self.bar_cover.as_deref(), cover_rect, radius);
+        // there is one plate in space: of several covers with effects the first gets it
+        match self.current.as_ref().filter(|_| effects && self.rects.effects.is_none()).cloned() {
+            Some(track) => {
+                self.rects.effects = Some(cover_rect);
+                self.cover_with_effects(ui, piece, &track);
+            }
+            None => self.flat_cover(ui, piece),
+        }
         if opens {
-            ui.painter().rect_filled(cover_rect, radius, Color32::from_black_alpha(130));
+            ui.painter().rect_filled(cover_rect, corner(piece.style.radius), Color32::from_black_alpha(130));
             ui::paint_icon(
                 ui.painter(),
                 cover_rect.center(),
@@ -46,6 +42,23 @@ impl App {
                 egui::FontFamily::Proportional,
             );
         }
+    }
+
+    fn flat_cover(&mut self, ui: &egui::Ui, piece: &Piece) {
+        let cover_rect = ui.max_rect();
+        // the old cover stays until the new one is loaded: no empty square in between
+        let cover_url = self.current.as_ref().and_then(|t| t.cover_url(picture_size(cover_rect)));
+        if let Some(url) = &cover_url {
+            self.request_cover(url);
+        }
+        let small = self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW));
+        if cover_url.is_none() {
+            self.shown_covers.remove(&ui.id());
+        } else if let Some(u) = [cover_url, small].into_iter().flatten().find(|u| self.textures.contains_key(u)) {
+            self.shown_covers.insert(ui.id(), u);
+        }
+        let shown = self.shown_covers.get(&ui.id()).map(String::as_str);
+        paint_cover_r(ui, &self.textures, shown, cover_rect, corner(piece.style.radius));
     }
 
     pub(super) fn title_text(&self, piece: &Piece) -> RichText {
@@ -285,6 +298,11 @@ impl App {
         }
         time(ui, self.duration, egui::Align::Min);
     }
+}
+
+/// Which size of its picture a cover of this size on the screen shows.
+pub fn picture_size(cover: Rect) -> u32 {
+    if cover.width().round() <= 160.0 { COVER_NOW } else { 750 }
 }
 
 fn artist_text(piece: &Piece, text: &str) -> RichText {

@@ -11,7 +11,7 @@ mod test_app;
 mod themes_ui;
 mod winamp_view;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::lru::Lru;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ use crate::net::{Cmd, Ev, Net, Opened};
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, look, set_look, Look};
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
-use pieces::{beside, top_tile, HEADER_HEIGHT};
+use pieces::{beside, HEADER_HEIGHT};
 
 const COVER_ROW: u32 = 160;
 const COVER_NOW: u32 = 320;
@@ -475,8 +475,8 @@ pub struct App {
     /// The last song colours found; kept while the next cover is still loading, so the colours
     /// do not flash to the defaults and back at every song change.
     last_palette: Option<[Color32; 3]>,
-    /// The cover shown in the player bar: stays until the new one is loaded.
-    bar_cover: Option<String>,
+    /// The picture in each cover without effects: stays until the new one is loaded.
+    shown_covers: HashMap<egui::Id, String>,
     /// Backdrop currently shown, the one fading out, and the fade progress.
     wall_url: Option<String>,
     wall_prev: Option<String>,
@@ -704,7 +704,7 @@ impl App {
             theme_glide: ui::Glide::new(theme::Song::default()),
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             last_palette: None,
-            bar_cover: None,
+            shown_covers: HashMap::new(),
             wall_url: None,
             wall_prev: None,
             wall_t: 1.0,
@@ -2754,6 +2754,10 @@ impl App {
 
     // ------------------------------------------------------------------ draw
 
+    fn shows_detail(&self) -> bool {
+        self.now_open && self.current.is_some() && self.user.is_some()
+    }
+
     /// Where the settings button is, or, where there is none (while signing in), would be in Glass.
     fn settings_place(&self, ctx: &egui::Context) -> egui::Rect {
         self.rects.settings.unwrap_or_else(|| {
@@ -4233,227 +4237,6 @@ impl App {
         }
     }
 
-    // -------------------------------------------------- full-screen player
-
-    fn now_playing_view(&mut self, ui: &mut egui::Ui) {
-        let Some(track) = self.current.clone() else { return };
-        let mut close = false;
-
-        // top bar: close on the left, tabs on the right, in the look of the header buttons
-        ui.horizontal(|ui| {
-            // an icon-only tile in the look of the home and settings buttons
-            let (tile, resp) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::click());
-            pointer_on_hover(&resp);
-            top_tile(ui, tile, resp.hovered(), false, icons::ARROWS_IN_SIMPLE, 18.0, look().text, egui::FontFamily::Proportional);
-            if resp.on_hover_text("Minimize (Esc)").clicked() {
-                close = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let tabs = [("Lyrics", NowTab::Lyrics), ("Credits", NowTab::Credits)];
-                let selected = usize::from(self.now_tab != NowTab::Lyrics);
-                let labels: Vec<&str> = tabs.iter().map(|(l, _)| *l).collect();
-                if let Some(i) = ui::segmented(ui, egui::Id::new("now_tabs"), &labels, selected) {
-                    self.now_tab = tabs[i].1;
-                }
-            });
-        });
-        ui.add_space(6.0);
-
-        let area = ui.available_rect_before_wrap();
-        let left_w = area.width() * 0.5;
-
-        // cover, title and artists
-        let size = (left_w - 40.0).min(area.height() - 110.0).clamp(180.0, 620.0);
-        let block_h = size + 96.0;
-        let top = area.top() + ((area.height() - block_h) * 0.5).max(0.0);
-        let cover_rect = egui::Rect::from_min_size(
-            egui::pos2(area.left() + (left_w - size) * 0.5, top),
-            egui::vec2(size, size),
-        );
-        let big = track.cover_url(750);
-        if let Some(url) = &big {
-            self.request_cover(url);
-        }
-        let url = match &big {
-            Some(u) if self.textures.contains_key(u) => Some(u.clone()),
-            _ => track.cover_url(COVER_NOW),
-        };
-        let best = self.animated.texture(track.id).or_else(|| big.as_ref().and_then(|u| self.textures.get(u)).map(eframe::egui::TextureHandle::id));
-        let small = track.cover_url(COVER_NOW).and_then(|u| self.textures.get(&u)).map(eframe::egui::TextureHandle::id);
-        let age = self.track_changed.elapsed().as_secs_f32();
-        let textures = &self.textures;
-        self.cover3d.reflection = self.cfg.cover_reflection;
-        self.cover3d.holo = self.cfg.cover_holo;
-        self.cover3d.show(
-            ui,
-            cover_rect,
-            track.id,
-            best,
-            small,
-            age,
-            self.cover_flood_secs,
-            self.cfg.cover_effect,
-            |ui, rect| {
-                paint_cover_r(ui, textures, url.as_deref(), rect, look().round(14.0));
-            },
-        );
-
-        let text_rect = egui::Rect::from_min_size(
-            egui::pos2(cover_rect.left(), cover_rect.bottom() + 16.0),
-            egui::vec2(size, 76.0),
-        );
-        let mut text = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(text_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        text.spacing_mut().item_spacing.y = 4.0;
-        let open_album = title_link(&mut text, ui::display(RichText::new(&track.title).size(28.0)), Some(&track));
-        let mut open_artist = artist_links(&mut text, &track.artist_list(), |name| RichText::new(name).size(17.0).color(look().text_dim));
-
-        // right column: lyrics or credits
-        let right = egui::Rect::from_min_max(
-            egui::pos2(area.left() + left_w + 20.0, area.top()),
-            area.max,
-        );
-        let mut side = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(right)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        let mut seek_to = None;
-        match self.now_tab {
-            NowTab::Lyrics => seek_to = self.lyrics_panel(&mut side),
-            NowTab::Credits => {
-                if open_artist.is_none() {
-                    open_artist = self.credits_panel(&mut side);
-                } else {
-                    self.credits_panel(&mut side);
-                }
-            }
-        }
-        ui.allocate_rect(area, egui::Sense::hover());
-
-        if let Some(t) = seek_to {
-            self.seek(t);
-        }
-        if close {
-            self.now_open = false;
-        }
-        if let Some(artist) = open_artist {
-            self.open_artist(artist.id, Some(artist));
-        }
-        if let Some(album) = open_album {
-            self.open_playlist_from(&album.as_playlist());
-        }
-    }
-
-    /// Lyrics with the currently sung line highlighted; returns a clicked line's time.
-    fn lyrics_panel(&mut self, ui: &mut egui::Ui) -> Option<f64> {
-        let Some(lyrics) = self.lyrics.clone() else {
-            ui.add_space(40.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Loading lyrics…").color(look().text_dim));
-            });
-            return None;
-        };
-        if lyrics.is_empty() {
-            ui.add_space(40.0);
-            ui.label(RichText::new("No lyrics available for this track.").size(16.0).color(look().text_dim));
-            return None;
-        }
-
-        if lyrics.synced.is_empty() {
-            egui::ScrollArea::vertical().id_salt("lyrics_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_space(ui.available_height() * 0.2);
-                for line in lyrics.plain.lines() {
-                    ui.add(egui::Label::new(RichText::new(line).size(24.0).color(look().text)));
-                }
-                ui.add_space(40.0);
-            });
-            return None;
-        }
-        let id = self.current.as_ref().map_or(0, |t| t.id);
-        if self.lyrics_view.track != Some(id) {
-            self.lyrics_view.set(id, &lyrics.synced, self.duration);
-        }
-        let time = self.lyric_time();
-        self.lyrics_view.depth = self.cfg.lyric_depth;
-        self.lyrics_view.show(ui, time, self.playing && !self.finished)
-    }
-
-    /// The song's time as the ear has it: the engine's count, run on smoothly, a hair behind.
-    fn lyric_time(&self) -> f64 {
-        let ahead = if self.playing && !self.finished && self.loading.is_none() && !self.scrubbing {
-            self.position_at.elapsed().as_secs_f64().min(0.6)
-        } else {
-            0.0
-        };
-        self.position + ahead - 0.06 + f64::from(self.cfg.lyric_offset_ms) / 1000.0
-    }
-
-    /// Songwriters, performers and crew; returns a clicked person who has an artist page.
-    fn credits_panel(&mut self, ui: &mut egui::Ui) -> Option<Artist> {
-        let l = look();
-        let Some(groups) = self.credits.clone() else {
-            ui.add_space(40.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Loading credits…").color(l.text_dim));
-            });
-            return None;
-        };
-        if groups.is_empty() {
-            ui.add_space(40.0);
-            ui.label(RichText::new("No credits available for this track.").size(16.0).color(l.text_dim));
-            return None;
-        }
-        let mut groups = groups;
-        groups.sort_by_key(|g| credit_priority(&g.role));
-
-        let mut clicked = None;
-        egui::ScrollArea::vertical()
-            .id_salt("credits_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(12.0);
-                for group in &groups {
-                    ui.label(ui::strong(RichText::new(credit_role(&group.role)).size(12.5).color(l.accent)));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for (i, (name, id)) in group.people.iter().enumerate() {
-                            if i > 0 {
-                                ui.label(RichText::new(", ").size(18.0).color(l.text_dim));
-                            }
-                            let label = egui::Label::new(RichText::new(name).size(18.0));
-                            match id {
-                                Some(id) => {
-                                    let resp = ui.add(label.sense(egui::Sense::click()));
-                                    if resp.hovered() {
-                                        resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        let y = resp.rect.bottom() - 1.0;
-                                        ui.painter().line_segment(
-                                            [egui::pos2(resp.rect.left(), y), egui::pos2(resp.rect.right(), y)],
-                                            egui::Stroke::new(1.0_f32, l.text),
-                                        );
-                                    }
-                                    if resp.clicked() {
-                                        clicked = Some(Artist { id: *id, name: name.clone(), picture: None });
-                                    }
-                                }
-                                None => {
-                                    ui.add(label);
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(14.0);
-                }
-            });
-        clicked
-    }
-
     fn request_all(&mut self, urls: Vec<String>) {
         for url in urls {
             self.request_cover(&url);
@@ -4738,21 +4521,8 @@ impl eframe::App for App {
         self.tick();
         self.prepare_hovered(ctx);
         self.prefetch_covers();
-        let full = self.now_open && self.current.is_some() && self.user.is_some();
-        if full && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() {
+        if self.shows_detail() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() {
             self.now_open = false;
-        }
-        if full {
-            let id = self.current.as_ref().map(|t| t.id);
-            if self.info_for != id {
-                self.info_for = id;
-                self.lyrics = None;
-                self.credits = None;
-                self.lyrics_view.clear();
-                if let Some(track_id) = id {
-                    self.net.send(Cmd::LoadTrackInfo { track_id });
-                }
-            }
         }
         self.viz = if self.playing {
             viz_bars(&self.eq_shared.spectrum(), &mut self.viz_ref, ctx.input(|i| i.stable_dt))
@@ -4869,8 +4639,7 @@ impl eframe::App for App {
         }
         let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(eframe::egui::TextureHandle::id);
         let backdrop = use_cover_backdrop;
-        let full = self.now_open && self.current.is_some() && self.user.is_some();
-        let view = if full { &design.detail } else { &design.main };
+        let view = if self.shows_detail() { &design.detail } else { &design.main };
         if let Background::Color(color) = view.background {
             ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, look().color(color));
         } else {
@@ -4888,10 +4657,6 @@ impl eframe::App for App {
             }
         }
 
-        if !full {
-            // closed: the next time it opens, no flood for a song that changed meanwhile
-            self.cover3d.reset();
-        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
@@ -4902,6 +4667,10 @@ impl eframe::App for App {
                     self.login_view(ui, ui.max_rect());
                 }
             });
+        if self.rects.effects.is_none() {
+            // closed: the next time it opens, no flood for a song that changed meanwhile
+            self.cover3d.reset();
+        }
 
         self.auto_search(ctx);
         self.dialog_ui(ctx);
@@ -5555,24 +5324,6 @@ fn artist_links(ui: &mut egui::Ui, artists: &[Artist], text: impl Fn(&str) -> Ri
         }
     });
     clicked
-}
-
-/// Vocals first, then writers, then producers, then the rest.
-fn credit_priority(role: &str) -> u8 {
-    let r = role.to_lowercase();
-    if r.contains("vocal") || r.contains("singer") || r.contains("main artist") {
-        0
-    } else if r.contains("composer") || r.contains("lyricist") || r.contains("writer") {
-        1
-    } else if r.contains("producer") {
-        2
-    } else {
-        3
-    }
-}
-
-fn credit_role(role: &str) -> String {
-    role.to_uppercase()
 }
 
 /// One import entry: checkbox, TIDAL match and status. True when clicked.
