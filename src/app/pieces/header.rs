@@ -17,7 +17,7 @@ impl App {
         let home_tile = ui.max_rect();
         let home = ui.interact(home_tile, egui::Id::new("home_button"), egui::Sense::click());
         pointer_on_hover(&home);
-        top_tile(ui, home_tile, home.hovered(), false, icons::HOUSE, 21.0, look().text, egui::FontFamily::Proportional);
+        top_tile(ui, home_tile, home.hovered(), false, icons::HOUSE, ui::TOP_ICON, look().text, egui::FontFamily::Proportional);
         if home.on_hover_text("Home").clicked() {
             self.go_home();
         }
@@ -117,7 +117,7 @@ impl App {
         let resp = ui.interact(settings_tile, egui::Id::new("settings_button"), egui::Sense::click());
         pointer_on_hover(&resp);
         let color = if self.profile_menu_open { l.accent } else { l.text };
-        top_tile(ui, settings_tile, resp.hovered(), self.profile_menu_open, icons::GEAR, 21.0, color, egui::FontFamily::Proportional);
+        top_tile(ui, settings_tile, resp.hovered(), self.profile_menu_open, icons::GEAR, ui::TOP_ICON, color, egui::FontFamily::Proportional);
         if self.update.available.is_some() || self.rewind_waiting() {
             // a new version is waiting, or the year's Rewind
             let dot = settings_tile.right_top() + egui::vec2(-8.0, 8.0);

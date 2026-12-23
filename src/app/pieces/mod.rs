@@ -362,6 +362,7 @@ mod tests {
 
     use eframe::egui::{self, pos2, vec2, Color32, Event, PointerButton, Pos2, Rect};
 
+    use super::super::settings_view::SCALES;
     use super::super::test_app::{Drawn, TestApp};
     use super::super::View as Page;
     use crate::theme::look;
@@ -512,9 +513,24 @@ mod tests {
             rows = ["1fr", "42", "44"]
             layout = "content\ncontrols\nsettings"
         "#;
-        for test in [glass(), themed(above), themed(below)] {
-            let heading = test.ctx.fonts(|f| f.layout_no_wrap("Home".into(), egui::FontId::proportional(20.0), look().text));
-            assert_eq!(heading.size().y, 22.0);
+        // Of the gear, the transport icons and the headings, at each interface size.
+        let heights = [
+            [24.125, 23.40625, 23.40625],
+            [24.125, 24.125, 22.96875],
+            [24.125, 23.40625, 22.1875],
+            [24.125, 23.40625, 23.40625],
+            [24.125, 24.125, 22.96875],
+            [24.125, 23.40625, 23.40625],
+        ];
+        for (name, theme) in [("Glass", None), ("above", Some(above)), ("below", Some(below))] {
+            let drawn = SCALES.map(|(scale, _)| {
+                let mut test = theme.map_or_else(glass, themed);
+                test.ctx.set_zoom_factor(scale);
+                test.frame(vec![]);
+                assert_eq!(test.ctx.pixels_per_point(), scale);
+                [21.0, 20.4, 20.0].map(|size| test.ctx.fonts(|f| f.row_height(&egui::FontId::proportional(size))))
+            });
+            assert_eq!(drawn, heights, "{name}");
         }
     }
 

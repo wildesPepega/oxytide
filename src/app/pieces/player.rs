@@ -110,10 +110,10 @@ impl App {
     /// All buttons with the room between them, but without the slider of the volume.
     fn buttons_width(&self, ui: &egui::Ui, buttons: &[Button]) -> f32 {
         let own = buttons.iter().map(|button| match button {
-            Button::Play => 42.0,
+            Button::Play => ui::PLAY_BUTTON,
             Button::Like => 26.0,
             Button::Volume => text_size(ui, self.speaker(), f32::INFINITY).x + SPEAKER_GAP,
-            Button::Shuffle | Button::Previous | Button::Next | Button::Repeat | Button::Queue => 30.0,
+            Button::Shuffle | Button::Previous | Button::Next | Button::Repeat | Button::Queue => ui::ICON_BUTTON,
         });
         own.sum::<f32>() + buttons.windows(2).map(|pair| gap(pair[0], pair[1])).sum::<f32>()
     }
@@ -122,7 +122,7 @@ impl App {
         let width = self.buttons_width(ui, buttons);
         // 18 points stay free, so that the buttons do not reach the ones beside them.
         let slider = if buttons.contains(&Button::Volume) { (room - width - 18.0).clamp(50.0, 120.0) } else { 0.0 };
-        egui::vec2(width + slider, 42.0)
+        egui::vec2(width + slider, ui::PLAY_BUTTON)
     }
 
     pub(super) fn piece_controls(&mut self, ui: &mut egui::Ui, buttons: &[Button]) {
@@ -136,12 +136,12 @@ impl App {
                 Button::Shuffle => {
                     let shuffle_on = self.shuffle_on();
                     let shuffle_tip = if shuffle_on { "Shuffle off" } else { "Shuffle on" };
-                    if icon_button(ui, Icon::Shuffle, 30.0, shuffle_on).on_hover_text(shuffle_tip).clicked() {
+                    if icon_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(shuffle_tip).clicked() {
                         self.wants.push(Want::Shuffle);
                     }
                 }
                 Button::Previous => {
-                    if icon_button(ui, Icon::Prev, 30.0, false)
+                    if icon_button(ui, Icon::Prev, false)
                         .on_hover_text(format!("Previous (Ctrl + {})", icons::ARROW_LEFT))
                         .clicked()
                     {
@@ -155,7 +155,7 @@ impl App {
                     }
                 }
                 Button::Next => {
-                    if icon_button(ui, Icon::Next, 30.0, false)
+                    if icon_button(ui, Icon::Next, false)
                         .on_hover_text(format!("Next (Ctrl + {})", icons::ARROW_RIGHT))
                         .clicked()
                     {
@@ -172,7 +172,6 @@ impl App {
                     if icon_button(
                         ui,
                         Icon::Repeat(repeat == RepeatMode::One),
-                        30.0,
                         repeat != RepeatMode::Off,
                     )
                     .on_hover_text(repeat_tip)
@@ -190,7 +189,7 @@ impl App {
                 }
                 Button::Volume => self.volume(ui, slider_w),
                 Button::Queue => {
-                    if icon_button(ui, Icon::Queue, 30.0, self.queue_open).on_hover_text("Queue").clicked() {
+                    if icon_button(ui, Icon::Queue, self.queue_open).on_hover_text("Queue").clicked() {
                         self.wants.push(Want::Queue);
                     }
                 }

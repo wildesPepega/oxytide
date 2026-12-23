@@ -25,6 +25,9 @@ const SIDEBAR_W: f32 = 214.0;
 /// Sliders on the right of a row.
 const SLIDER_W: f32 = 200.0;
 
+/// The interface sizes to choose from.
+pub const SCALES: [(f32, &str); 6] = [(0.8, "80 %"), (0.9, "90 %"), (1.0, "100 %"), (1.1, "110 %"), (1.25, "125 %"), (1.5, "150 %")];
+
 /// A page in the sidebar: which, its icon and its name.
 type Page = (SettingsTab, &'static str, &'static str);
 
@@ -488,7 +491,6 @@ impl App {
         section(ui, "Theme", |ui| self.theme_settings(ui));
 
         section(ui, "Size", |ui| {
-            const SCALES: [(f32, &str); 6] = [(0.8, "80 %"), (0.9, "90 %"), (1.0, "100 %"), (1.1, "110 %"), (1.25, "125 %"), (1.5, "150 %")];
             let chosen = SCALES
                 .iter()
                 .enumerate()
