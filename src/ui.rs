@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use eframe::egui::{
-    self, Rect, Align2, Color32, FontFamily, FontId, Response, Sense, Stroke, TextStyle, Ui,
+    self, Rect, Align2, Color32, FontFamily, FontId, Response, RichText, Sense, Stroke, TextStyle, Ui,
 };
 pub use egui_phosphor::regular as icons;
 
@@ -559,6 +559,24 @@ pub fn bold_family() -> FontFamily {
     FontFamily::Name("phosphor-bold".into())
 }
 
+/// Bold text: the family of the role "strong", with egui's emphasis colour.
+pub fn strong(text: RichText) -> RichText {
+    text.strong().family(strong_family())
+}
+
+/// Names of pages and songs: the family of the role "display".
+pub fn display(text: RichText) -> RichText {
+    text.strong().family(display_family())
+}
+
+pub fn strong_family() -> FontFamily {
+    FontFamily::Name("strong".into())
+}
+
+pub fn display_family() -> FontFamily {
+    FontFamily::Name("display".into())
+}
+
 /// Install the Phosphor icon fonts. Regular glyphs work inside any text;
 /// filled and bold ones need `fill_family()` / `bold_family()`.
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -573,6 +591,10 @@ pub fn setup_fonts(ctx: &egui::Context) {
         let mut family = vec![name.to_string()];
         family.extend(fonts.families[&FontFamily::Proportional].clone());
         fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    for family in [strong_family(), display_family()] {
+        let text = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(family, text);
     }
     ctx.set_fonts(fonts);
 }
@@ -700,7 +722,7 @@ pub fn keycap(ui: &mut Ui, key: &str) {
         .corner_radius(l.round(5.0))
         .inner_margin(egui::Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(key).size(12.0).color(l.text));
+            ui.label(RichText::new(key).size(12.0).color(l.text));
         });
 }
 
@@ -887,7 +909,7 @@ fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: 
         edit.id(id)
             .password(password)
             .frame(false)
-            .hint_text(egui::RichText::new(hint).color(l.text_dim))
+            .hint_text(RichText::new(hint).color(l.text_dim))
             .font(FontId::proportional(font_size))
             .margin(egui::vec2(0.0, 0.0))
             .vertical_align(if single { egui::Align::Center } else { egui::Align::Min })
@@ -1196,6 +1218,18 @@ mod theme_tests {
         let _ = ctx.run(notch, |ctx| scrolled = ctx.input(|i| i.raw_scroll_delta.y));
         assert!((scrolled + 120.0).abs() < 1e-3, "{scrolled}");
         assert!((wheel_turn(&ctx, scrolled) + 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn every_face_has_the_icons() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for family in [FontFamily::Proportional, strong_family(), display_family()] {
+                let font = FontId::new(14.0, family);
+                assert!(ctx.fonts(|f| f.has_glyphs(&font, icons::PLAY) && f.has_glyphs(&font, "Aä")), "{font:?}");
+            }
+        });
     }
 
     fn flat(c: Color32) -> [Color32; 3] {

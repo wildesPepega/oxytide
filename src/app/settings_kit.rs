@@ -14,7 +14,7 @@ const TEXT_GAP: f32 = 28.0;
 
 /// The title of a settings page, with a line about what is on it.
 pub(super) fn page_header(ui: &mut Ui, title: &str, about: &str) {
-    ui.label(RichText::new(title).size(25.0).strong().color(look().text));
+    ui.label(ui::display(RichText::new(title).size(25.0).color(look().text)));
     if !about.is_empty() {
         ui.add_space(3.0);
         ui.add(Label::new(RichText::new(about).size(13.0).color(look().text_dim)).wrap());
@@ -28,7 +28,7 @@ pub(super) fn section<R>(ui: &mut Ui, caption: &str, add: impl FnOnce(&mut Ui) -
     if !caption.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new(caption.to_uppercase()).size(11.5).strong().color(l.text_dim));
+            ui.label(ui::strong(RichText::new(caption.to_uppercase()).size(11.5).color(l.text_dim)));
         });
     }
     let inner = egui::Frame::new()
