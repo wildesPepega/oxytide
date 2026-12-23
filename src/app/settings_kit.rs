@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, vec2, Align, Label, Layout, Margin, RichText, Sense, Ui};
 
+use crate::theme::color;
 use crate::theme::look;
 use crate::ui;
 
@@ -50,7 +51,7 @@ pub(super) fn section<R>(ui: &mut Ui, caption: &str, add: impl FnOnce(&mut Ui) -
 pub(super) fn divider(ui: &mut Ui) {
     ui.add_space(ROW_GAP - 4.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, ui::with_alpha(look().text, 16));
+    ui.painter().rect_filled(rect, 0.0, color::with_alpha(look().text, 16));
     ui.add_space(ROW_GAP);
 }
 

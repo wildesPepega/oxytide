@@ -6,6 +6,7 @@
 use eframe::egui::{self, Color32, RichText};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use crate::theme::color;
 use crate::theme::look;
 use crate::ui;
 
@@ -226,7 +227,7 @@ pub fn parse(markdown: &str) -> Vec<Block> {
 
 /// Body text: a little dimmer than the headings.
 fn body_color() -> Color32 {
-    ui::lerp_color(look().text, look().text_dim, 0.28)
+    color::lerp_color(look().text, look().text_dim, 0.28)
 }
 
 fn run(text: &str, style: Style, size: f32, base: Color32) -> RichText {
@@ -241,7 +242,7 @@ fn run(text: &str, style: Style, size: f32, base: Color32) -> RichText {
         t = t.strikethrough();
     }
     if style.code {
-        t = t.monospace().size(size - 0.5).background_color(ui::with_alpha(look().glare, 20)).color(look().text);
+        t = t.monospace().size(size - 0.5).background_color(color::with_alpha(look().glare, 20)).color(look().text);
     }
     t
 }
@@ -324,7 +325,7 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
                     // GitHub draws a thin line under the big headings
                     ui.add_space(2.0);
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 0.0, ui::with_alpha(l.text, 30));
+                    ui.painter().rect_filled(rect, 0.0, color::with_alpha(l.text, 30));
                 }
                 ui.add_space(4.0);
             }
@@ -336,7 +337,7 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
             }
             Block::Code(text) => {
                 egui::Frame::new()
-                    .fill(ui::with_alpha(Color32::BLACK, 70))
+                    .fill(l.code_ground)
                     .corner_radius(l.round(6.0))
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
@@ -379,13 +380,13 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
                     l.round(1.5),
-                    ui::with_alpha(l.accent, 140),
+                    color::with_alpha(l.accent, 140),
                 );
             }
             Block::Rule => {
                 ui.add_space(4.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 0.0, ui::with_alpha(l.text, 40));
+                ui.painter().rect_filled(rect, 0.0, color::with_alpha(l.text, 40));
                 ui.add_space(6.0);
             }
             Block::Table { head, rows } => {

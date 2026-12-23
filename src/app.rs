@@ -28,7 +28,7 @@ use crate::link;
 use crate::nav::shuffle_with;
 use crate::model::{format_duration, Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, SearchResults, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
-use crate::theme::look;
+use crate::theme::{self, color, look};
 use crate::ui::{
     self, action_button, icon_button, icons, pill, play_button, pointer_on_hover,
     thin_slider, Icon,
@@ -465,8 +465,8 @@ pub struct App {
     /// The wallpaper colours currently shown (eased towards the song's).
     bg_colors: [Color32; 3],
     /// The interface colours currently shown (eased the same way).
-    theme: ui::Theme,
-    theme_glide: ui::Glide<ui::Theme>,
+    theme: theme::Song,
+    theme_glide: ui::Glide<theme::Song>,
     bg_glide: ui::Glide<[Color32; 3]>,
     /// The last song colours found; kept while the next cover is still loading, so the colours
     /// do not flash to the defaults and back at every song change.
@@ -675,10 +675,10 @@ impl App {
             requested: HashSet::new(),
             palettes: Lru::new(METADATA_ENTRIES),
             blur_tex: Lru::new(BACKDROPS),
-            bg_colors: ui::DEFAULT_PALETTE,
-            theme: ui::Theme::default(),
-            theme_glide: ui::Glide::new(ui::Theme::default()),
-            bg_glide: ui::Glide::new(ui::DEFAULT_PALETTE),
+            bg_colors: color::DEFAULT_PALETTE,
+            theme: theme::Song::default(),
+            theme_glide: ui::Glide::new(theme::Song::default()),
+            bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             last_palette: None,
             bar_cover: None,
             wall_url: None,
@@ -2218,7 +2218,7 @@ impl App {
         if self.blur_tex.contains_key(url) || self.wallpaper_url().as_deref() != Some(url) {
             return;
         }
-        self.palettes.insert(url.to_string(), ui::palette_from_rgba(rgba, width, height), 1);
+        self.palettes.insert(url.to_string(), color::palette_from_rgba(rgba, width, height), 1);
         let thumb = ui::blur_thumb(rgba, width, height);
         let tex = ctx.load_texture(format!("bg:{url}"), thumb, egui::TextureOptions::LINEAR);
         self.blur_tex.insert(url.to_string(), tex, 1);
@@ -2766,7 +2766,7 @@ impl App {
         let border = if focused {
             egui::Stroke::new(1.5_f32, l.accent)
         } else if hovered {
-            egui::Stroke::new(l.border, ui::with_alpha(l.accent, 110))
+            egui::Stroke::new(l.border, color::with_alpha(l.accent, 110))
         } else {
             l.outline()
         };
@@ -3005,7 +3005,7 @@ impl App {
         let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + (LIBRARY_COLLAPSED - 16.0) / 2.0, row.center().y), button);
         let toggle = ui::round_icon_button(ui, egui::Id::new("library_toggle"), chevron, icon).on_hover_text(tip).clicked();
         if t > 0.3 {
-            let fade = |c: Color32| ui::with_alpha(c, (((t - 0.3) / 0.7).clamp(0.0, 1.0) * 255.0) as u8);
+            let fade = |c: Color32| color::with_alpha(c, (((t - 0.3) / 0.7).clamp(0.0, 1.0) * 255.0) as u8);
             ui.painter().text(
                 egui::pos2(chevron.right() + 10.0, row.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -4129,7 +4129,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(ui::display(RichText::new(&open.title).size(24.0)));
                 if !open.creator.is_empty() {
-                    ui.label(RichText::new(&open.creator).weak());
+                    ui.label(RichText::new(&open.creator).color(look().text_weak));
                 }
                 if !open.description.is_empty() {
                     ui.add_space(4.0);
@@ -4138,7 +4138,7 @@ impl App {
                 }
                 ui.add_space(6.0);
                 let count = if rows.len() == open.tracks.len() { format!("{} tracks", open.tracks.len()) } else { format!("{} of {} tracks", rows.len(), open.tracks.len()) };
-                ui.label(RichText::new(count).weak().size(12.0));
+                ui.label(RichText::new(count).color(look().text_weak).size(12.0));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
@@ -4170,7 +4170,7 @@ impl App {
             return;
         }
         if open.tracks.is_empty() {
-            ui.label(RichText::new("This playlist is empty.").weak());
+            ui.label(RichText::new("This playlist is empty.").color(look().text_weak));
             return;
         }
 
@@ -4180,7 +4180,7 @@ impl App {
         self.list_toolbar(ui);
         if rows.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new(format!("No songs with \u{201c}{}\u{201d} in them.", self.list_filter.trim())).weak());
+            ui.label(RichText::new(format!("No songs with \u{201c}{}\u{201d} in them.", self.list_filter.trim())).color(look().text_weak));
             return;
         }
         // songs of the user's own playlists can be taken out
@@ -5144,7 +5144,7 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let p = ui.painter();
                 let round = l.pill(size.y);
-                p.rect_filled(rect, round, ui::with_alpha(l.panel_solid, 220));
+                p.rect_filled(rect, round, color::with_alpha(l.panel_solid, 220));
                 p.rect_stroke(rect, round, l.outline(), egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 17.0, rect.center().y), icons::WIFI_SLASH, 14.0, l.text_dim, egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, l.text_dim);
@@ -5169,7 +5169,7 @@ impl App {
         let appear = smooth(age / 0.25);
         let alpha = appear * (1.0 - smooth((age - (LIFE - 0.4)) / 0.4));
         let (icon, tone) = toast_kind(message);
-        let fade = |c: Color32, a: f32| ui::with_alpha(c, (a * alpha).clamp(0.0, 255.0) as u8);
+        let fade = |c: Color32, a: f32| color::with_alpha(c, (a * alpha).clamp(0.0, 255.0) as u8);
         egui::Area::new(egui::Id::new("toast"))
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -(PLAYER_HEIGHT + l.gap * 3.0) + (1.0 - appear) * 10.0))
             .interactable(false)
@@ -5364,19 +5364,19 @@ impl eframe::App for App {
                 let cover = if c.follow_cover { palette } else { None };
                 let theme = match cover {
                     Some(p) => {
-                        let t = ui::theme_for(p);
+                        let t = color::theme_for(p);
                         // a grey cover has nothing to follow: the theme's own colours stay
-                        if t.accent == ui::DEFAULT_ACCENT { ui::Theme { light: t.light, ..c.theme() } } else { t }
+                        if t.accent == color::DEFAULT_ACCENT { theme::Song { light: t.light, ..c.theme() } } else { t }
                     }
                     None => c.theme(),
                 };
                 (cover.unwrap_or(c.wallpaper), theme)
             }
             None => (
-                if self.cfg.cover_backdrop { palette.unwrap_or(ui::DEFAULT_PALETTE) } else { ui::DEFAULT_PALETTE },
+                if self.cfg.cover_backdrop { palette.unwrap_or(color::DEFAULT_PALETTE) } else { color::DEFAULT_PALETTE },
                 match palette {
-                    Some(p) if self.cfg.theme_from_cover => ui::theme_for(p),
-                    _ => ui::Theme::default(),
+                    Some(p) if self.cfg.theme_from_cover => color::theme_for(p),
+                    _ => theme::Song::default(),
                 },
             ),
         };
@@ -5388,10 +5388,10 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         let age = self.track_changed.elapsed().as_secs_f32();
         let (secs, head) = if age < 2.5 { (self.cover_flood_secs.clamp(1.4, 10.0), age) } else { (1.0, 0.0) };
-        let lerp3 = |a: [Color32; 3], b: [Color32; 3], t: f32| [ui::lerp_color(a[0], b[0], t), ui::lerp_color(a[1], b[1], t), ui::lerp_color(a[2], b[2], t)];
+        let lerp3 = |a: [Color32; 3], b: [Color32; 3], t: f32| [color::lerp_color(a[0], b[0], t), color::lerp_color(a[1], b[1], t), color::lerp_color(a[2], b[2], t)];
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
-        let theme = self.theme_glide.at(now, target_theme, secs, head, ui::lerp_theme);
+        let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
         let moving = !self.bg_glide.done(now) || !self.theme_glide.done(now);
         if theme != self.theme {
             self.theme = theme;
@@ -5856,7 +5856,7 @@ fn month_bars(ui: &mut egui::Ui, rewind: &crate::model::Rewind, picked: Option<u
         let hit = egui::Rect::from_min_max(egui::pos2(x - slot * 0.5, rect.top()), egui::pos2(x + slot * 0.5, rect.bottom()));
         let resp = ui.interact(hit, ui.id().with(("month_bar", i)), egui::Sense::click());
         let on = picked == Some(month) || resp.hovered();
-        let color = if streams == 0 { ui::with_alpha(l.text_dim, 40) } else if on { l.accent } else { ui::with_alpha(l.accent, 150) };
+        let color = if streams == 0 { color::with_alpha(l.text_dim, 40) } else if on { l.accent } else { color::with_alpha(l.accent, 150) };
         ui.painter().rect_filled(bar, l.round(5.0), color);
         ui.painter().text(egui::pos2(x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, *name, egui::FontId::proportional(11.5), if on { l.text } else { l.text_dim });
         if streams > 0 {
@@ -6154,7 +6154,7 @@ fn download_mark(ui: &egui::Ui, center: egui::Pos2, status: Option<crate::downlo
         Some(Status::Saved) => ui::paint_icon(painter, center, icons::ARROW_CIRCLE_DOWN, 13.0, l.accent, ui::fill_family()),
         Some(Status::Queued) => ui::paint_icon(painter, center, icons::CLOCK, 12.0, l.text_dim, egui::FontFamily::Proportional),
         Some(Status::Loading(f)) => {
-            painter.circle_stroke(center, 5.5, egui::Stroke::new(1.5_f32, ui::with_alpha(l.text_dim, 90)));
+            painter.circle_stroke(center, 5.5, egui::Stroke::new(1.5_f32, color::with_alpha(l.text_dim, 90)));
             let n = 24;
             let points: Vec<egui::Pos2> = (0..=n)
                 .map(|i| {
@@ -6697,7 +6697,7 @@ fn top_tile(
     painter.rect_filled(tile, radius, fill);
     painter.rect_stroke(tile, radius, egui::Stroke::new(l.border, edge), egui::StrokeKind::Inside);
     // the icon takes a little of the accent too
-    let ink = if active { color } else { ui::lerp_color(color, l.accent, if hovered { 0.5 } else { 0.3 }) };
+    let ink = if active { color } else { color::lerp_color(color, l.accent, if hovered { 0.5 } else { 0.3 }) };
     ui::paint_icon(painter, tile.center(), icon, size, ink, family);
 }
 
@@ -6715,13 +6715,13 @@ fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
     }
     let art_x = ((LIBRARY_COLLAPSED - 16.0 - 46.0) * 0.5).floor();
     let art = egui::Rect::from_min_size(rect.min + egui::vec2(art_x, 6.0), egui::vec2(46.0, 46.0));
-    let fill = if active { ui::with_alpha(l.accent, 46) } else { l.card_hover };
+    let fill = if active { color::with_alpha(l.accent, 46) } else { l.card_hover };
     ui.painter().rect_filled(art, l.round(8.0), fill);
-    ui.painter().rect_stroke(art, l.round(8.0), egui::Stroke::new(l.border, if active { ui::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(art, l.round(8.0), egui::Stroke::new(l.border, if active { color::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
     let (color, family) = if active { (l.accent, ui::fill_family()) } else { (l.text, egui::FontFamily::Proportional) };
     ui::paint_icon(ui.painter(), art.center(), icons::HOUSE, 24.0, color, family);
     if reveal > 0.05 {
-        let fade = ui::with_alpha(if active { l.accent } else { l.text }, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
+        let fade = color::with_alpha(if active { l.accent } else { l.text }, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
         ui.painter().text(
             egui::pos2(art.right() + 10.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -6804,7 +6804,7 @@ fn library_row(
     );
     child.spacing_mut().item_spacing.y = 2.0;
     // names fade in while the sidebar slides open
-    let fade = |c: Color32| ui::with_alpha(c, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
+    let fade = |c: Color32| color::with_alpha(c, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
     let highlight = selected || st.playing_here;
     let t = RichText::new(title).size(14.0).color(fade(if highlight { l.accent } else { l.text }));
     child.add(egui::Label::new(if highlight { ui::strong(t) } else { t }).truncate());

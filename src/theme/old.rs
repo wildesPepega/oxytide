@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui::Color32;
 use serde::Deserialize;
 
-use crate::ui::{self, Theme};
+use super::color;
+use super::Song;
 
 #[derive(Debug, Deserialize)]
 struct RawColors {
@@ -49,8 +50,8 @@ pub struct CustomTheme {
 }
 
 impl CustomTheme {
-    pub fn theme(&self) -> Theme {
-        Theme { accent: self.accent, tint: self.tint, light: self.light }
+    pub fn theme(&self) -> Song {
+        Song { accent: self.accent, tint: self.tint, light: self.light }
     }
 }
 
@@ -84,21 +85,21 @@ pub fn parse(id: &str, text: &str) -> Result<CustomTheme, String> {
         return Err("name is empty".into());
     }
     let accent_in = parse_hex(&raw.colors.accent)?;
-    let (h, s, _) = ui::to_hsl(accent_in);
+    let (h, s, _) = color::to_hsl(accent_in);
     // the glass is always dark; its hue follows the accent unless the theme says otherwise
     let tint_in = match &raw.colors.panel {
         Some(p) => parse_hex(p)?,
-        None => ui::from_hsl(h, (s * 0.6).clamp(0.25, 0.5), 0.115),
+        None => color::from_hsl(h, (s * 0.6).clamp(0.25, 0.5), 0.115),
     };
-    let (th, ts, tl) = ui::to_hsl(tint_in);
-    let tint = ui::from_hsl(th, ts, tl.min(0.2));
+    let (th, ts, tl) = color::to_hsl(tint_in);
+    let tint = color::from_hsl(th, ts, tl.min(0.2));
     // an accent is text and button fill on the glass: lighten it until it can be read
-    let glass = ui::panel_solid_for(tint);
-    let (ah, as_, mut al) = ui::to_hsl(accent_in);
+    let glass = color::panel_solid_for(tint);
+    let (ah, as_, mut al) = color::to_hsl(accent_in);
     let mut accent = accent_in;
-    while ui::contrast(accent, glass) < 4.5 && al < 0.95 {
+    while color::contrast(accent, glass) < 4.5 && al < 0.95 {
         al += 0.03;
-        accent = ui::from_hsl(ah, as_, al);
+        accent = color::from_hsl(ah, as_, al);
     }
     let wallpaper = match &raw.colors.wallpaper {
         Some(list) => {
@@ -110,12 +111,12 @@ pub fn parse(id: &str, text: &str) -> Result<CustomTheme, String> {
             [parsed[0], parsed[parsed.len().min(2) - 1], parsed[parsed.len() - 1]]
         }
         None => [
-            ui::from_hsl(h, (s * 0.7).clamp(0.3, 0.7), 0.36),
-            ui::from_hsl((h + 0.08).rem_euclid(1.0), (s * 0.7).clamp(0.3, 0.7), 0.32),
-            ui::from_hsl((h + 0.62).rem_euclid(1.0), (s * 0.6).clamp(0.25, 0.6), 0.36),
+            color::from_hsl(h, (s * 0.7).clamp(0.3, 0.7), 0.36),
+            color::from_hsl((h + 0.08).rem_euclid(1.0), (s * 0.7).clamp(0.3, 0.7), 0.32),
+            color::from_hsl((h + 0.62).rem_euclid(1.0), (s * 0.6).clamp(0.25, 0.6), 0.36),
         ],
     };
-    let mean = wallpaper.iter().map(|c| ui::luminance(*c)).sum::<f32>() / 3.0;
+    let mean = wallpaper.iter().map(|c| color::luminance(*c)).sum::<f32>() / 3.0;
     let light = raw.colors.light.unwrap_or(((mean - 0.18) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
     Ok(CustomTheme {
         id: id.to_string(),
@@ -169,7 +170,7 @@ mod tests {
         assert_eq!(t.name, "Mini");
         assert_eq!(t.accent, Color32::from_rgb(0x8a, 0xb4, 0xf8));
         assert!(!t.follow_cover);
-        assert!(ui::luminance(t.tint) < 0.05, "the glass is dark");
+        assert!(color::luminance(t.tint) < 0.05, "the glass is dark");
         assert_eq!(t.wallpaper.len(), 3);
     }
 
@@ -204,10 +205,10 @@ mod tests {
     fn unreadable_colours_are_corrected() {
         // a near-black accent on dark glass would be invisible
         let t = parse("dark", "name = \"d\"\n[colors]\naccent = \"#202020\"\n").unwrap();
-        assert!(ui::contrast(t.accent, ui::panel_solid_for(t.tint)) >= 4.5, "{:?}", t.accent);
+        assert!(color::contrast(t.accent, color::panel_solid_for(t.tint)) >= 4.5, "{:?}", t.accent);
         // light glass is not possible: the panel is cut down to dark
         let t = parse("bright", "name = \"b\"\n[colors]\naccent = \"#8ab4f8\"\npanel = \"#ffffff\"\n").unwrap();
-        assert!(ui::to_hsl(t.tint).2 <= 0.2 + 1e-3);
+        assert!(color::to_hsl(t.tint).2 <= 0.2 + 1e-3);
     }
 
     #[test]

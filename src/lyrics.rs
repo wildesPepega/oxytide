@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect};
 
+use crate::theme::color;
 use crate::theme::look;
 use crate::ui;
 
@@ -245,7 +246,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 }
 
 fn with_alpha_f(c: Color32, a: f32) -> Color32 {
-    ui::with_alpha(c, (a.clamp(0.0, 1.0) * 255.0) as u8)
+    color::with_alpha(c, (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
 #[cfg(test)]

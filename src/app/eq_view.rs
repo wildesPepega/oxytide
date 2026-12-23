@@ -10,9 +10,10 @@ use crate::eq::{
     self, curve_freq, Band, FilterKind, UserPreset, MAX_FREQ, MAX_GAIN_DB, MAX_PREAMP_DB, MAX_Q,
     MIN_FREQ, MIN_Q, NUM_BANDS, SPEC_BINS,
 };
+use crate::theme::color::{from_hsl, to_hsl, with_alpha};
 use crate::theme::look;
 use crate::ui::{
-    self, from_hsl, pill, pointer_on_hover, to_hsl, with_alpha, plot_background,
+    self, pill, pointer_on_hover, plot_background,
 };
 
 use super::settings_kit::{divider, note, row, section, switch_row};

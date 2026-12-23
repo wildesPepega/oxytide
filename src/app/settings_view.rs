@@ -14,6 +14,7 @@ use crate::audio::AudioCmd;
 use crate::config::StreamQuality;
 use crate::discord::DiscordCmd;
 use crate::net::Cmd;
+use crate::theme::color;
 use crate::theme::look;
 use crate::transition::TransitionMode;
 use crate::ui::{self, action_button, icons, nav_item, pill};
@@ -1173,7 +1174,7 @@ fn usage_bar(ui: &mut Ui, share: f32) {
     let l = look();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, l.round(3.0), ui::with_alpha(l.text, 20));
+    p.rect_filled(rect, l.round(3.0), color::with_alpha(l.text, 20));
     let color = if share > 0.9 { l.warn } else { l.accent };
     let mut filled = rect;
     filled.set_width(rect.width() * share);
