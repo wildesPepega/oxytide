@@ -1,6 +1,8 @@
 //! The look of the interface: one value with a field per role, so that a theme can change it.
 
 pub mod color;
+#[allow(dead_code)]
+mod layout;
 pub mod old;
 
 use std::cell::Cell;

@@ -117,7 +117,6 @@ pub const DEFAULT_PALETTE: [Color32; 3] = [
     Color32::from_rgb(110, 96, 168),
 ];
 
-/// A translucent "acrylic" frame: dark glass with a hairline edge.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let f = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
