@@ -14,8 +14,8 @@ use crate::audio::AudioCmd;
 use crate::config::StreamQuality;
 use crate::discord::DiscordCmd;
 use crate::net::Cmd;
-use crate::transition::TransitionMode;
 use crate::theme::look;
+use crate::transition::TransitionMode;
 use crate::ui::{self, action_button, icons, nav_item, pill};
 use crate::update;
 
@@ -1051,7 +1051,7 @@ impl App {
                         restart = action_button(ui, icons::ARROW_CLOCKWISE, "Restart now", true).clicked();
                     }
                     UpdateStatus::Downloading(p) => {
-                        ui.add(egui::ProgressBar::new(*p).desired_width(220.0).show_percentage());
+                        ui.add(ui::progress(*p).desired_width(220.0).show_percentage());
                     }
                     _ => {
                         if release.asset.is_some() && blocked.is_none() {

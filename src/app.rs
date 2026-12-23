@@ -4504,7 +4504,7 @@ impl App {
                 ui.add_space(4.0);
                 if done < total {
                     ui.add(
-                        egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                        ui::progress(done as f32 / total.max(1) as f32)
                             .desired_width(380.0)
                             .fill(l.accent),
                     );
@@ -5134,7 +5134,7 @@ impl App {
         }
         egui::Area::new(egui::Id::new("offline_pill"))
             // in the top bar, left of the settings button
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-(l.gap + 58.0), 21.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-(l.gap + 58.0), l.gap + 9.0))
             .interactable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -5152,8 +5152,8 @@ impl App {
     }
 
     fn status_toast(&mut self, ctx: &egui::Context) {
-        let l = look();
         const LIFE: f32 = 3.6;
+        let l = look();
         let Some((message, at)) = &self.toast else {
             return;
         };
@@ -5840,8 +5840,8 @@ fn rewind_artist_row(ui: &mut egui::Ui, textures: &Textures, rank: usize, artist
 
 /// The months of a year as bars; returns the month clicked.
 fn month_bars(ui: &mut egui::Ui, rewind: &crate::model::Rewind, picked: Option<u32>, grow: f32) -> Option<u32> {
-    let l = look();
     const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let l = look();
     let width = ui.available_width().min(720.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 150.0), egui::Sense::hover());
     let most = rewind.months.iter().map(|m| m.streams).max().unwrap_or(0).max(1);
@@ -6146,8 +6146,8 @@ fn track_row(
 
 /// The small mark of a song's download beside its length.
 fn download_mark(ui: &egui::Ui, center: egui::Pos2, status: Option<crate::download::Status>) {
-    let l = look();
     use crate::download::Status;
+    let l = look();
     let painter = ui.painter();
     match status {
         None => {}
@@ -6636,7 +6636,7 @@ fn media_card(
     }
     let art = egui::Rect::from_min_size(rect.min + egui::vec2(16.0, 14.0), egui::vec2(img, img));
     if liked {
-        paint_liked_art(ui.painter(), art, look().round(12.0), 0);
+        paint_liked_art(ui.painter(), art, l.round(12.0), 0);
     } else {
         paint_cover_r(ui, textures, url, art, if round { (img / 2.0).into() } else { l.round(12.0) });
     }
@@ -6769,7 +6769,7 @@ fn library_row(
         0
     };
     if liked {
-        paint_liked_art(ui.painter(), art, look().round(8.0), dim);
+        paint_liked_art(ui.painter(), art, l.round(8.0), dim);
     } else {
         paint_cover_r(ui, textures, cover_url, art, l.round(8.0));
         if dim > 0 {

@@ -19,10 +19,6 @@ pub const fn glass(alpha: u8, r: u8, g: u8, b: u8) -> Color32 {
     )
 }
 
-// Acrylic dark theme: panels are translucent, so the wallpaper built from the
-// current track's colours glows through them like frosted glass.
-
-
 // ------------------------------------------------------------------ the theme
 
 /// The colours that follow the song: the accent and a dark tint for the panels.
@@ -170,7 +166,7 @@ pub fn theme_for(palette: [Color32; 3]) -> Theme {
 }
 
 pub fn panel_solid_for(tint: Color32) -> Color32 {
-    Color32::from_rgb(tint.r() + 3, tint.g() + 3, tint.b() + 4)
+    Color32::from_rgb(tint.r().saturating_add(3), tint.g().saturating_add(3), tint.b().saturating_add(4))
 }
 
 /// Eases a value from wherever it is to a new goal over a set time (smoothstep), and starts over
@@ -685,7 +681,7 @@ pub fn apply_visuals(ctx: &egui::Context) {
             (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
             (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
             (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
-            (TextStyle::Heading, FontId::new(25.0, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(25.0, display_family())),
             (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
         ]
         .into();
@@ -798,17 +794,17 @@ pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
     let size = 42.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     pointer_on_hover(&resp);
-    let fill = if resp.is_pointer_button_down_on() {
-        l.accent
+    let (fill, ink) = if resp.is_pointer_button_down_on() {
+        (l.accent, l.on_accent)
     } else if resp.hovered() {
-        l.glare
+        (l.glare, l.background)
     } else {
-        l.text
+        (l.text, l.background)
     };
     let p = ui.painter();
     p.circle_filled(rect.center(), size * 0.5, fill);
     let glyph = if playing { icons::PAUSE } else { icons::PLAY };
-    paint_icon(p, rect.center(), glyph, size * 0.46, l.on_accent, fill_family());
+    paint_icon(p, rect.center(), glyph, size * 0.46, ink, fill_family());
     resp
 }
 
@@ -893,9 +889,9 @@ fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: 
     let (stroke, edge) = if focused {
         (1.5_f32, with_alpha(l.accent, 210))
     } else if hovered {
-        (1.0_f32, with_alpha(l.accent, 100))
+        (l.border, with_alpha(l.accent, 100))
     } else {
-        (1.0_f32, glass_colors(false, false).1)
+        (l.border, glass_colors(false, false).1)
     };
     let radius = l.round(12.0);
     ui.painter().rect_filled(rect, radius, fill);
@@ -1166,6 +1162,12 @@ pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> Response {
     resp
 }
 
+pub fn progress(done: f32) -> egui::ProgressBar {
+    let height = 30.0;
+    let radius = (height / 2.0 * look().radius / 16.0).min(height / 2.0);
+    egui::ProgressBar::new(done).desired_height(height).corner_radius(radius)
+}
+
 /// A lightweight card frame.
 pub fn card() -> egui::Frame {
     let l = look();
@@ -1230,6 +1232,97 @@ mod theme_tests {
                 assert!(ctx.fonts(|f| f.has_glyphs(&font, icons::PLAY) && f.has_glyphs(&font, "Aä")), "{font:?}");
             }
         });
+    }
+
+    #[test]
+    fn headings_use_the_display_font() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        assert_eq!(ctx.style().text_styles[&TextStyle::Heading].family, display_family());
+    }
+
+    fn drawn(look: Look, add: impl Fn(&mut Ui)) -> Vec<egui::Shape> {
+        fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, out)),
+                shape => out.push(shape),
+            }
+        }
+        set_look(look);
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 900.0))), ..Default::default() };
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            out.clear();
+            let frame = ctx.run(input(), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| add(ui));
+            });
+            frame.shapes.into_iter().for_each(|s| flatten(s.shape, &mut out));
+        }
+        out
+    }
+
+    #[test]
+    fn a_square_look_without_borders_reaches_every_control() {
+        let square = Look { radius: 0.0, border: 0.0, ..Look::glass(Theme::default()) };
+        type Control = (&'static str, fn(&mut Ui));
+        let controls: [Control; 11] = [
+            ("text field", |ui| drop(glass_input(ui, egui::Id::new("a"), &mut String::new(), "hint", 200.0, 1, 14.0))),
+            ("action button", |ui| drop(action_button(ui, icons::PLAY, "Play", false))),
+            ("glass button", |ui| drop(glass_button(ui, icons::PLAY, "Play"))),
+            ("egui's button", |ui| drop(ui.button("Play"))),
+            ("switch", |ui| drop(switch(ui, &mut false))),
+            ("segments", |ui| {
+                segmented(ui, egui::Id::new("b"), &["a", "b"], 0);
+            }),
+            ("chip", |ui| drop(pill(ui, "chip", true, 60.0))),
+            ("navigation", |ui| drop(nav_item(ui, icons::PLAY, "Play", true, Some("1")))),
+            ("slider", |ui| drop(thin_slider(ui, &mut 0.5, 100.0))),
+            ("progress", |ui| drop(ui.add(progress(0.5)))),
+            ("card", |ui| drop(card().show(ui, |ui| ui.label("x")))),
+        ];
+        let mut wrong = Vec::new();
+        for (name, add) in controls {
+            for shape in drawn(square, add) {
+                if let egui::Shape::Rect(r) = shape {
+                    if r.corner_radius != egui::CornerRadius::ZERO || !r.stroke.is_empty() {
+                        wrong.push((name, r.corner_radius, r.stroke));
+                    }
+                }
+            }
+        }
+        set_look(Look::glass(Theme::default()));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn the_play_icon_is_readable_when_text_on_the_accent_is_light() {
+        let look = Look { on_accent: Color32::WHITE, ..Look::glass(Theme::default()) };
+        let shapes = drawn(look, |ui| drop(play_button(ui, false)));
+        set_look(Look::glass(Theme::default()));
+        let ink = shapes.iter().find_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.job.sections[0].format.color),
+            _ => None,
+        });
+        assert_eq!(ink, Some(look.background));
+    }
+
+    #[test]
+    fn a_light_tint_gives_a_light_panel() {
+        assert_eq!(panel_solid_for(Color32::WHITE), Color32::WHITE);
+    }
+
+    #[test]
+    fn progress_bars_keep_todays_shape() {
+        let radius = |look: Look| {
+            let shapes = drawn(look, |ui| drop(ui.add(progress(0.5))));
+            shapes.iter().find_map(|s| match s {
+                egui::Shape::Rect(r) if r.corner_radius != egui::CornerRadius::ZERO => Some(r.corner_radius),
+                _ => None,
+            })
+        };
+        assert_eq!(radius(Look::glass(Theme::default())), Some(egui::CornerRadius::same(15)));
     }
 
     fn flat(c: Color32) -> [Color32; 3] {

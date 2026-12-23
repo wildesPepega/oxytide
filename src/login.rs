@@ -111,7 +111,7 @@ pub fn hint(text: &str) -> RichText {
 
 /// Centred text that stays readable on any background: light, with a soft dark shadow.
 pub fn title(ui: &mut Ui, text: &str, size: f32) {
-    let font = FontId::proportional(size);
+    let font = FontId::new(size, if size >= 18.0 { ui::display_family() } else { egui::FontFamily::Proportional });
     let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), look().text);
     let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(0.0, 2.0), Sense::hover());
     let at = rect.center_top();

@@ -393,6 +393,7 @@ impl Cover3d {
             floor_px: 0.0,
             cut_ramp,
             holo: if self.holo { 1.0 } else { 0.0 },
+            corner: (0.06 * crate::theme::look().radius / 16.0).min(0.5),
         };
         let state = self.gpu.clone();
         ui.painter().add(egui::PaintCallback {
@@ -452,6 +453,8 @@ struct Params {
     cut_ramp: f32,
     /// Foil sheen strength.
     holo: f32,
+    /// How round the cover's corners are, as a fraction of its edge.
+    corner: f32,
 }
 
 struct Gpu {
@@ -514,6 +517,7 @@ uniform vec2 u_origin;
 uniform float u_time;
 uniform vec2 u_light;
 uniform float u_glare;
+uniform float u_corner;
 uniform float u_size;
 uniform int u_srgb;
 uniform int u_effect;
@@ -779,8 +783,8 @@ void main() {
         return;
     }
     // rounded corners
-    vec2 q = abs(uv - 0.5) - (0.5 - 0.06);
-    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.06;
+    vec2 q = abs(uv - 0.5) - (0.5 - u_corner);
+    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_corner;
     float aa = 1.2 / u_size;
     float alpha = clamp(0.5 - sdf / aa, 0.0, 1.0);
     if (alpha <= 0.0) { o = vec4(0.0); return; }
@@ -996,6 +1000,7 @@ uniform sampler2D u_to;
 uniform float u_size;
 uniform int u_srgb;
 uniform float u_glare;
+uniform float u_corner;
 uniform vec2 u_light;
 uniform int u_reflect;
 uniform float u_time;
@@ -1012,8 +1017,8 @@ vec3 sample_tex(sampler2D s, vec2 p) {
 
 void main() {
     // the rounded corners of the plate, as in the normal picture
-    vec2 q = abs(uv - 0.5) - (0.5 - 0.06);
-    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.06;
+    vec2 q = abs(uv - 0.5) - (0.5 - u_corner);
+    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_corner;
     float alpha = clamp(0.5 - sdf * u_size / 1.2, 0.0, 1.0) * alpha_s;
     if (alpha <= 0.0) { o = vec4(0.0); return; }
     float edge = 1.0 - smoothstep(0.0, 0.07, min(bary.x, min(bary.y, bary.z)));
@@ -1215,6 +1220,7 @@ impl Gpu {
             i1("u_bake", i32::from(p.baking));
             f2("u_floor", [p.floor_px, p.cut_ramp]);
             f1("u_holo", p.holo);
+            f1("u_corner", p.corner);
             f1("u_flip", p.flip);
             i1("u_srgb", i32::from(self.srgb_textures && !p.raw));
             i1("u_pass", pass);
