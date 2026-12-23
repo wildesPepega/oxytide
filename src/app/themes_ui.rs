@@ -4,8 +4,8 @@
 use eframe::egui::{self, RichText};
 
 use super::settings_kit::{divider, row, row_below};
-use crate::theme::look;
 use super::{App, pill, ui, icons, open_url};
+use crate::theme::look;
 use crate::theme_file::{self, CustomTheme};
 
 /// The theme files found in the themes folder, and the ones that could not be read.
