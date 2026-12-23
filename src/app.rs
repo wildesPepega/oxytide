@@ -2902,7 +2902,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add_space(8.0);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&name).strong().size(15.0));
+                                ui.label(ui::strong(RichText::new(&name).size(15.0)));
                                 ui.label(RichText::new(format!("Region {country}")).size(12.0).color(l.text_dim));
                             });
                         });
@@ -3173,7 +3173,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let title = current
                     .as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone());
-                want_album = title_link(ui, RichText::new(title).strong().size(15.0), current.as_ref());
+                want_album = title_link(ui, ui::strong(RichText::new(title).size(15.0)), current.as_ref());
                 if let Some(track) = &current {
                     want_artist = artist_links(ui, &track.artist_list(), 13.0, l.text_dim);
                 }
@@ -3572,7 +3572,7 @@ impl App {
         let current_id = self.current.as_ref().map(|t| t.id);
 
         if (all || tab == SearchTab::Tracks) && !results.tracks.is_empty() {
-            ui.label(RichText::new("Tracks").strong().size(18.0));
+            ui.label(ui::display(RichText::new("Tracks").size(18.0)));
             ui.add_space(4.0);
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
@@ -3587,7 +3587,7 @@ impl App {
         }
 
         if (all || tab == SearchTab::Albums) && !results.albums.is_empty() {
-            ui.label(RichText::new("Albums").strong().size(18.0));
+            ui.label(ui::display(RichText::new("Albums").size(18.0)));
             ui.add_space(4.0);
             let limit = if all { 6 } else { results.albums.len() };
             ui.horizontal_wrapped(|ui| {
@@ -3608,7 +3608,7 @@ impl App {
         }
 
         if (all || tab == SearchTab::Artists) && !results.artists.is_empty() {
-            ui.label(RichText::new("Artists").strong().size(18.0));
+            ui.label(ui::display(RichText::new("Artists").size(18.0)));
             ui.add_space(4.0);
             let limit = if all { 6 } else { results.artists.len() };
             ui.horizontal_wrapped(|ui| {
@@ -3637,7 +3637,7 @@ impl App {
         }
 
         if (all || tab == SearchTab::Playlists) && !results.playlists.is_empty() {
-            ui.label(RichText::new("Playlists").strong().size(18.0));
+            ui.label(ui::display(RichText::new("Playlists").size(18.0)));
             ui.add_space(4.0);
             let limit = if all { 6 } else { results.playlists.len() };
             ui.horizontal_wrapped(|ui| {
@@ -3700,7 +3700,7 @@ impl App {
         let mut act: Option<(Playlist, PlAction)> = None;
         for (title, list) in &sections {
             ui.add_space(8.0);
-            ui.label(RichText::new(title).strong().size(20.0));
+            ui.label(ui::display(RichText::new(title).size(20.0)));
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for pl in list {
@@ -4127,7 +4127,7 @@ impl App {
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add_space(8.0);
-                ui.label(RichText::new(&open.title).size(24.0).strong());
+                ui.label(ui::display(RichText::new(&open.title).size(24.0)));
                 if !open.creator.is_empty() {
                     ui.label(RichText::new(&open.creator).weak());
                 }
@@ -4328,7 +4328,7 @@ impl App {
         };
         let mut pick_year = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Your {} in music", rewind.year)).size(26.0).strong());
+            ui.label(ui::display(RichText::new(format!("Your {} in music", rewind.year)).size(26.0)));
             if self.rewind_loading {
                 ui.spinner();
             }
@@ -4362,7 +4362,7 @@ impl App {
         ui.scope(|ui| {
             ui.multiply_opacity(appear(0.0));
             let shown = (total as f64 * f64::from(1.0 - (1.0 - (age / 1.4).min(1.0)).powi(3))).round() as u64;
-            ui.label(RichText::new(group_thousands(shown)).size(64.0).strong().color(look().accent));
+            ui.label(ui::display(RichText::new(group_thousands(shown)).size(64.0).color(look().accent)));
             ui.label(RichText::new(format!("streams in {}", rewind.year)).size(16.0).color(look().text_dim));
         });
         ui.add_space(20.0);
@@ -4386,7 +4386,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.add_space(34.0);
                         ui.label(RichText::new("Your top artist").size(13.0).color(look().text_dim));
-                        ui.label(RichText::new(&artist.name).size(30.0).strong());
+                        ui.label(ui::display(RichText::new(&artist.name).size(30.0)));
                         ui.label(RichText::new(format!("{} streams", group_thousands(*n))).size(14.0).color(look().accent));
                     });
                 });
@@ -4438,7 +4438,7 @@ impl App {
             }
             if let Some(month) = self.rewind_month.and_then(|m| rewind.months.iter().find(|x| x.month == m)) {
                 ui.add_space(10.0);
-                ui.label(RichText::new(format!("{} · {} streams", month.title, group_thousands(month.streams))).size(15.0).strong());
+                ui.label(ui::strong(RichText::new(format!("{} · {} streams", month.title, group_thousands(month.streams))).size(15.0)));
                 for (i, (artist, n)) in month.artists.iter().take(10).enumerate() {
                     if let Some(a) = rewind_artist_row(ui, &self.textures, i + 1, artist, *n, &mut want) {
                         open_artist = Some(a);
@@ -4498,7 +4498,7 @@ impl App {
             ui.add_space(14.0);
             ui.vertical(|ui| {
                 ui.add_space(4.0);
-                ui.label(RichText::new("IMPORT SPOTIFY PLAYLIST").size(11.5).strong().color(l.accent));
+                ui.label(ui::strong(RichText::new("IMPORT SPOTIFY PLAYLIST").size(11.5).color(l.accent)));
                 ui.add_space(2.0);
                 ui::glass_input(ui, egui::Id::new("import_title"), &mut st.title, "", 380.0, 1, 21.0);
                 ui.add_space(4.0);
@@ -4601,8 +4601,8 @@ impl App {
             ui.add_space(14.0);
             ui.vertical(|ui| {
                 ui.add_space(26.0);
-                ui.label(RichText::new("ARTIST").size(11.5).strong().color(look().accent));
-                ui.label(RichText::new(&artist.name).size(34.0).strong());
+                ui.label(ui::strong(RichText::new("ARTIST").size(11.5).color(look().accent)));
+                ui.label(ui::display(RichText::new(&artist.name).size(34.0)));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if !page.top_tracks.is_empty()
@@ -4794,7 +4794,7 @@ impl App {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         text.spacing_mut().item_spacing.y = 4.0;
-        let open_album = title_link(&mut text, RichText::new(&track.title).size(28.0).strong(), Some(&track));
+        let open_album = title_link(&mut text, ui::display(RichText::new(&track.title).size(28.0)), Some(&track));
         let mut open_artist = artist_links(&mut text, &track.artist_list(), 17.0, look().text_dim);
 
         // right column: lyrics or credits
@@ -4905,7 +4905,7 @@ impl App {
             .show(ui, |ui| {
                 ui.add_space(12.0);
                 for group in &groups {
-                    ui.label(RichText::new(credit_role(&group.role)).size(12.5).strong().color(l.accent));
+                    ui.label(ui::strong(RichText::new(credit_role(&group.role)).size(12.5).color(l.accent)));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         for (i, (name, id)) in group.people.iter().enumerate() {
@@ -4964,7 +4964,7 @@ impl App {
                     tab = Some(true);
                 }
             } else {
-                ui.label(RichText::new("Queue").strong().size(18.0));
+                ui.label(ui::display(RichText::new("Queue").size(18.0)));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
@@ -6082,7 +6082,7 @@ fn track_row(
     );
     child.spacing_mut().item_spacing.y = 1.0;
     let title = RichText::new(&track.title).size(14.5);
-    let title = if is_current { title.color(l.accent).strong() } else { title };
+    let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
     child.add(egui::Label::new(title).truncate());
     if let Some(artist) = artist_links(&mut child, &track.artist_list(), 12.5, l.text_dim) {
         *action = Some((track.clone(), TrackAction::OpenArtist(artist)));
@@ -6240,7 +6240,7 @@ fn queue_heading(ui: &mut egui::Ui, title: &str, action: Option<&str>) -> bool {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(8.0);
-        ui.label(RichText::new(title).strong().size(13.5).color(look().text_dim));
+        ui.label(ui::strong(RichText::new(title).size(13.5).color(look().text_dim)));
         if let Some(label) = action {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
@@ -6302,7 +6302,7 @@ fn queue_row(
     );
     child.spacing_mut().item_spacing.y = 1.0;
     let title = RichText::new(&track.title).size(14.0);
-    child.add(egui::Label::new(if current { title.color(l.accent).strong() } else { title }).truncate());
+    child.add(egui::Label::new(if current { ui::strong(title.color(l.accent)) } else { title }).truncate());
     child.add(egui::Label::new(RichText::new(track.artist_name()).size(12.0).color(l.text_dim)).truncate());
     if let Some(name) = added_by {
         child.add(egui::Label::new(RichText::new(format!("added by {name}")).size(10.5).color(l.text_dim)).truncate());
@@ -6419,7 +6419,7 @@ fn import_row(
 
 fn section_title(ui: &mut egui::Ui, title: &str) {
     ui.add_space(18.0);
-    ui.label(RichText::new(title).strong().size(20.0));
+    ui.label(ui::display(RichText::new(title).size(20.0)));
     ui.add_space(6.0);
 }
 
@@ -6663,7 +6663,7 @@ fn media_card(
             .layout(egui::Layout::top_down(if round { egui::Align::Center } else { egui::Align::Min })),
     );
     child.spacing_mut().item_spacing.y = 1.0;
-    let t = RichText::new(title).strong().size(13.5);
+    let t = ui::strong(RichText::new(title).size(13.5));
     child.add(egui::Label::new(if st.playing_here { t.color(l.accent) } else { t }).truncate());
     child.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(l.text_dim)).truncate());
 
@@ -6807,7 +6807,7 @@ fn library_row(
     let fade = |c: Color32| ui::with_alpha(c, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
     let highlight = selected || st.playing_here;
     let t = RichText::new(title).size(14.0).color(fade(if highlight { l.accent } else { l.text }));
-    child.add(egui::Label::new(if highlight { t.strong() } else { t }).truncate());
+    child.add(egui::Label::new(if highlight { ui::strong(t) } else { t }).truncate());
     child.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(fade(l.text_dim))).truncate());
 
     resp.context_menu(|ui| playlist_menu(ui, st, &mut action));

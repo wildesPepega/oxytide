@@ -232,7 +232,7 @@ fn body_color() -> Color32 {
 fn run(text: &str, style: Style, size: f32, base: Color32) -> RichText {
     let mut t = RichText::new(text).size(size).color(if style.bold { look().text } else { base });
     if style.bold {
-        t = t.strong();
+        t = if style.code { t.strong() } else { ui::strong(t) };
     }
     if style.italic {
         t = t.italics();
@@ -436,6 +436,18 @@ mod tests {
                 .collect(),
             _ => String::new(),
         }
+    }
+
+    #[test]
+    fn bold_code_stays_monospace() {
+        let family = |code| {
+            let text = run("x", Style { bold: true, code, ..Default::default() }, 14.0, Color32::WHITE);
+            let mut job = egui::text::LayoutJob::default();
+            text.append_to(&mut job, &egui::Style::default(), egui::FontSelection::Default, egui::Align::Center);
+            job.sections[0].format.font_id.family.clone()
+        };
+        assert_eq!(family(true), egui::FontFamily::Monospace);
+        assert_eq!(family(false), ui::strong_family());
     }
 
     #[test]

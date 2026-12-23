@@ -12,7 +12,7 @@ use crate::eq::{
 };
 use crate::theme::look;
 use crate::ui::{
-    from_hsl, pill, pointer_on_hover, to_hsl, with_alpha, plot_background,
+    self, from_hsl, pill, pointer_on_hover, to_hsl, with_alpha, plot_background,
 };
 
 use super::settings_kit::{divider, note, row, section, switch_row};
@@ -65,7 +65,7 @@ impl App {
 
         // the title, with the switch for the whole equaliser
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Equalizer").size(25.0).strong().color(l.text));
+            ui.label(ui::display(RichText::new("Equalizer").size(25.0).color(l.text)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 changed |= crate::ui::switch(ui, &mut self.cfg.eq.enabled).changed();
                 let state = if self.cfg.eq.enabled { "On" } else { "Off" };
@@ -295,7 +295,7 @@ impl App {
         if let Some((i, node)) = hovered_info {
             let b = self.cfg.eq.bands[i];
             node.on_hover_ui(|ui| {
-                ui.label(RichText::new(format!("Band {} · {}", i + 1, b.kind.label())).strong());
+                ui.label(ui::strong(RichText::new(format!("Band {} · {}", i + 1, b.kind.label()))));
                 ui.label(format!("{} Hz   {} dB   Q {:.2}", freq_label(b.freq), db_label(b.gain_db), b.q));
             });
         }
@@ -319,7 +319,7 @@ impl App {
             ui.painter().text(dot.center(), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(12.0), look().on_accent);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(format!("Band {}", i + 1)).size(15.0).strong());
+                ui.label(ui::strong(RichText::new(format!("Band {}", i + 1)).size(15.0)));
                 ui.label(RichText::new("Click a point or a fader to choose a band").size(11.5).color(look().text_dim));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

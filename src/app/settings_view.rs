@@ -111,7 +111,7 @@ impl App {
         ui.add_space(22.0);
         ui.horizontal(|ui| {
             ui.add_space(22.0);
-            ui.label(RichText::new("Settings").strong().size(19.0));
+            ui.label(ui::display(RichText::new("Settings").size(19.0)));
         });
         ui.add_space(14.0);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| {
@@ -119,7 +119,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
-                    ui.label(RichText::new(caption.to_uppercase()).size(10.5).strong().color(look().text_dim));
+                    ui.label(ui::strong(RichText::new(caption.to_uppercase()).size(10.5).color(look().text_dim)));
                 });
                 ui.add_space(2.0);
                 for (tab, icon, label) in pages {
@@ -359,7 +359,7 @@ impl App {
                 "Everything is downloaded".to_string()
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(human_bytes(used)).size(22.0).strong());
+                ui.label(ui::display(RichText::new(human_bytes(used)).size(22.0)));
                 let of = if limit > 0.0 { format!("used of {limit:.0} GB") } else { "used".to_string() };
                 ui.label(RichText::new(of).size(13.5).color(look().text_dim));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -835,7 +835,7 @@ impl App {
         ui.label(RichText::new(format!("Member list: Listening to {}", texts.member_line())).size(12.5).color(look().text_dim));
         ui.add_space(6.0);
         ui.label(RichText::new(format!("Profile: Listening to {}", texts.name)).size(12.5).color(look().text_dim));
-        ui.label(RichText::new(&texts.details).strong().size(15.0));
+        ui.label(ui::strong(RichText::new(&texts.details).size(15.0)));
         if !texts.state.is_empty() {
             ui.label(RichText::new(&texts.state).color(look().text_dim));
         }
@@ -1038,7 +1038,7 @@ impl App {
             ui.add_space(10.0);
             ui::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("Version {} is available", release.version)).strong().color(look().accent));
+                ui.label(ui::strong(RichText::new(format!("Version {} is available", release.version)).color(look().accent)));
                 if !release.notes.is_empty() {
                     // the release notes, shown the way GitHub shows them
                     let notes: String = release.notes.chars().take(8000).collect();
@@ -1105,7 +1105,7 @@ impl App {
             }
         });
         section(ui, "About", |ui| {
-            ui.label(RichText::new(format!("Oxytide {}", env!("CARGO_PKG_VERSION"))).strong().size(15.0));
+            ui.label(ui::strong(RichText::new(format!("Oxytide {}", env!("CARGO_PKG_VERSION"))).size(15.0)));
             ui.add_space(2.0);
             note(ui, "Oxytide is free software under the GNU GPL v3.");
             divider(ui);
