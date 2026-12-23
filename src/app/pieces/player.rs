@@ -24,9 +24,9 @@ impl App {
     pub(super) fn piece_cover(&mut self, ui: &mut egui::Ui, piece: &Piece, effects: bool, opens: bool) {
         let cover_rect = ui.max_rect();
         // there is one plate in space: of several covers with effects the first gets it
-        match self.current.as_ref().filter(|_| effects && self.rects.effects.is_none()).cloned() {
+        match self.current.as_ref().filter(|_| effects && !self.rects.effects).cloned() {
             Some(track) => {
-                self.rects.effects = Some(cover_rect);
+                self.rects.effects = true;
                 self.cover_with_effects(ui, piece, &track);
             }
             None => self.flat_cover(ui, piece),

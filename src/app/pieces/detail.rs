@@ -56,6 +56,7 @@ impl App {
         let textures = &self.textures;
         self.cover3d.reflection = self.cfg.cover_reflection;
         self.cover3d.holo = self.cfg.cover_holo;
+        self.cover3d.radius = piece.style.radius.unwrap_or(look().radius);
         self.cover3d.show(
             ui,
             cover_rect,
@@ -230,7 +231,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, TextureOptions, Vec2};
+    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, TextureOptions, Vec2};
 
     use super::super::tests::{glass, only, themed, COVER, FREE, WINDOW};
     use crate::app::test_app::{song, Drawn, TestApp};
@@ -238,7 +239,7 @@ mod tests {
     use crate::model::{CreditGroup, Lyrics};
     use crate::net::Cmd;
     use crate::theme::read::read;
-    use crate::ui::icons;
+    use crate::ui::{display_family, icons};
 
     const CLOSE: Pos2 = pos2(57.0, 105.0);
 
@@ -470,6 +471,28 @@ mod tests {
         let place = |wanted: &dyn Fn(&Shape) -> bool| drawn.shapes.iter().position(|clipped| wanted(&clipped.shape)).unwrap();
         let title = place(&|shape| matches!(shape, Shape::Text(text) if text.galley.text() == "Song 2"));
         assert!(place(&|shape| matches!(shape, Shape::Callback(_))) < title);
+    }
+
+    #[test]
+    fn a_theme_rounds_the_plate_of_the_large_cover() {
+        assert_eq!(open(glass()).app.cover3d.corner(), 0.06);
+        for (radius, corner) in [(0, 0.0), (28, 0.12)] {
+            let test = detailed(&format!("layout = \"cover-large\"\n[detail.cover-large]\nradius = {radius}\neffects = true"));
+            assert_eq!(test.app.cover3d.corner(), corner, "radius {radius}");
+        }
+    }
+
+    /// `settle_fonts` asks for them by these numbers.
+    #[test]
+    fn glass_draws_the_large_names_in_the_sizes_that_are_settled() {
+        let drawn = open(glass()).frame(vec![]);
+        for (name, font) in [("Song 2", FontId::new(super::TITLE, display_family())), ("Artist 2", FontId::proportional(super::ARTIST))] {
+            let fonts: Vec<&FontId> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == name => Some(&text.galley.job.sections[0].format.font_id),
+                _ => None,
+            }).collect();
+            assert!(fonts.contains(&&font), "{name} in {fonts:?}, not in {font:?}");
+        }
     }
 
     const TWO: &str = "columns = [\"1fr\", \"1fr\"]\nlayout = \"cover cover-large\"\n[detail.cover]\nsize = 100\neffects = ONE\n[detail.cover-large]\nsize = 300\neffects = ONE";

@@ -752,8 +752,12 @@ fn segment_widths(ui: &Ui, labels: &[&str]) -> Vec<f32> {
         .collect()
 }
 
+fn capsule_size(widths: &[f32]) -> egui::Vec2 {
+    egui::vec2(widths.iter().sum::<f32>() + 6.0, 38.0)
+}
+
 pub fn segmented_size(ui: &Ui, labels: &[&str]) -> egui::Vec2 {
-    egui::vec2(segment_widths(ui, labels).iter().sum::<f32>() + 6.0, 38.0)
+    capsule_size(&segment_widths(ui, labels))
 }
 
 /// Tabs in one glass capsule; the highlight slides to the chosen one. Returns the index clicked.
@@ -761,7 +765,7 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
     let l = look();
     let font = FontId::proportional(SEGMENT);
     let widths = segment_widths(ui, labels);
-    let (rect, _) = ui.allocate_exact_size(segmented_size(ui, labels), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(capsule_size(&widths), Sense::hover());
     let (fill, edge) = glass_colors(false, false);
     let p = ui.painter();
     p.rect_filled(rect, l.pill(rect.height()), fill);

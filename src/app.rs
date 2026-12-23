@@ -4667,7 +4667,7 @@ impl eframe::App for App {
                     self.login_view(ui, ui.max_rect());
                 }
             });
-        if self.rects.effects.is_none() {
+        if !self.rects.effects {
             // closed: the next time it opens, no flood for a song that changed meanwhile
             self.cover3d.reset();
         }

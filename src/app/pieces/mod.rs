@@ -29,8 +29,8 @@ pub struct PieceRects {
     pub search: Option<Rect>,
     /// The outermost group with the play button in it.
     pub controls: Option<Rect>,
-    /// The cover that has the effects.
-    pub effects: Option<Rect>,
+    /// A cover has the effects.
+    pub effects: bool,
 }
 
 pub enum Want {
