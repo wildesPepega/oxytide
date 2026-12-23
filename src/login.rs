@@ -75,6 +75,14 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     resp
 }
 
+/// The sign-in address, to click or to type in by hand.
+pub fn address(ui: &mut Ui, url: &str) -> Response {
+    let shown = url.strip_prefix("https://").unwrap_or(url);
+    let resp = ui.add(egui::Label::new(RichText::new(shown).size(14.0).color(accent()).underline()).sense(Sense::click()));
+    ui::pointer_on_hover(&resp);
+    resp
+}
+
 /// The device code, one tile per character.
 pub fn code_tiles(ui: &mut Ui, code: &str) {
     let chars: Vec<char> = code.chars().collect();

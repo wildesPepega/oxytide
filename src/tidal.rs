@@ -81,6 +81,19 @@ pub struct DeviceAuth {
     pub interval: u64,
 }
 
+impl DeviceAuth {
+    fn parse(body: &str) -> Result<Self> {
+        let mut device: Self = serde_json::from_str(body).context("parsing device_authorization")?;
+        // TIDAL leaves out the scheme ("link.tidal.com/ABCDE")
+        for uri in std::iter::once(&mut device.verification_uri).chain(&mut device.verification_uri_complete) {
+            if !uri.contains("://") {
+                uri.insert_str(0, "https://");
+            }
+        }
+        Ok(device)
+    }
+}
+
 pub enum Poll {
     Pending,
     SlowDown,
@@ -213,7 +226,7 @@ impl TidalClient {
         if !status.is_success() {
             return Err(anyhow!("device_authorization failed ({status}): {}", truncate(&body, 200)));
         }
-        serde_json::from_str(&body).context("parsing device_authorization")
+        DeviceAuth::parse(&body)
     }
 
     pub async fn poll_device_token(&mut self, device_code: &str) -> Result<Poll> {
@@ -1450,6 +1463,28 @@ fn backfill_artist(track: &mut Track) {
 
 fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod device_auth_tests {
+    use super::DeviceAuth;
+
+    fn addresses(uri: &str, complete: &str) -> (String, Option<String>) {
+        let body = serde_json::json!({
+            "deviceCode": "d", "userCode": "ABCDE", "verificationUri": uri,
+            "verificationUriComplete": complete, "expiresIn": 300, "interval": 2,
+        });
+        let device = DeviceAuth::parse(&body.to_string()).unwrap();
+        (device.verification_uri, device.verification_uri_complete)
+    }
+
+    #[test]
+    fn the_sign_in_address_is_a_whole_web_address() {
+        let whole = ("https://link.tidal.com".to_string(), Some("https://link.tidal.com/ABCDE".to_string()));
+        // what TIDAL sends
+        assert_eq!(addresses("link.tidal.com", "link.tidal.com/ABCDE"), whole);
+        assert_eq!(addresses("https://link.tidal.com", "https://link.tidal.com/ABCDE"), whole);
+    }
 }
 
 #[cfg(test)]
