@@ -5,7 +5,7 @@ use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape, Vec
 use tokio::sync::mpsc::Receiver;
 
 use super::themes_ui::Themes;
-use super::{App, Parts, User};
+use super::{App, OpenPlaylist, Parts, User};
 use crate::audio::Audio;
 use crate::config::Settings;
 use crate::discord::Discord;
@@ -54,6 +54,19 @@ impl TestApp {
         crate::ui::apply_theme(&ctx);
         app.egui_ctx = Some(ctx.clone());
         Self { app, commands, ctx, window, time: 0.0 }
+    }
+
+    /// Shows a playlist with the songs up to `count`.
+    pub fn open_songs(&mut self, count: u64) {
+        self.app.open_playlist = Some(OpenPlaylist {
+            uuid: "Morning".into(),
+            title: "Morning".into(),
+            creator: String::new(),
+            description: String::new(),
+            cover: None,
+            tracks: (1..=count).map(song).collect(),
+            loading: false,
+        });
     }
 
     /// One frame, a tenth of a second after the last one.

@@ -6,7 +6,7 @@ mod player;
 mod queue;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, Id, Layout, Pos2, Rangef, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rangef, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
 };
 
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
@@ -61,7 +61,7 @@ struct Around<'a> {
 impl App {
     /// Draws a whole view and carries out what was clicked.
     pub(super) fn draw_view(&mut self, ui: &mut Ui, view: &View) {
-        ui::settle_line_heights(ui.ctx());
+        settle_fonts(ui.ctx(), self.plays_liked());
         self.sidebar_t = ui.ctx().animate_bool_with_time_and_easing(
             Id::new("library_open"),
             self.cfg.sidebar_expanded,
@@ -105,6 +105,8 @@ impl App {
                     let room = inside(rect, &piece.style.padding, window);
                     let content = aligned(room, size - (rect.size() - room.size()), piece);
                     let layout = match piece.element {
+                        // Added up from the left, their places are a hair off. At 125 % that moves the speaker by a pixel.
+                        Element::Controls if piece.style.align == Align::End => Layout::right_to_left(egui::Align::Center),
                         Element::Controls | Element::Seek => Layout::left_to_right(egui::Align::Center),
                         _ => downwards,
                     };
@@ -241,6 +243,30 @@ impl App {
     }
 }
 
+/// In each of its font files, egui gives all sizes that round to the same pixels the line height of
+/// the first one it meets. Which sizes those are depends on the interface size. With the header and
+/// the player first, in this order, everything is as high wherever a theme puts them.
+fn settle_fonts(ctx: &egui::Context, liked: bool) {
+    let fonts = [
+        FontId::proportional(header::SEARCH_ICON),
+        FontId::proportional(header::TOP_ICON),
+        FontId::new(player::TITLE, ui::strong_family()),
+        FontId::proportional(player::ARTIST),
+        FontId::proportional(player::STATUS),
+        FontId::new(ui::BUTTON_ICON, ui::bold_family()),
+        FontId::new(ui::BUTTON_ICON, ui::fill_family()),
+        FontId::new(ui::PLAY_ICON, ui::fill_family()),
+        FontId::proportional(player::TIME),
+        FontId::proportional(player::SPEAKER),
+        ui::heart_font(player::HEART, liked),
+    ];
+    ctx.fonts(|all| {
+        for font in &fonts {
+            all.row_height(font);
+        }
+    });
+}
+
 /// Paints the background of a cell and gives the [`Ui`] for its `content`, clipped so that
 /// nothing can spill over the edges of the background.
 fn section(ui: &Ui, name: &str, style: &Style, rect: Rect, content: Rect, layout: Layout) -> Ui {
@@ -278,13 +304,13 @@ fn corner(radius: Option<f32>) -> CornerRadius {
 fn aligned(room: Rect, size: Vec2, piece: &Piece) -> Rect {
     let is_text = matches!(piece.element, Element::Title | Element::Artist | Element::Time | Element::Status);
     let along = |room: Rangef, length: f32, align: Align| {
-        let free = (room.span() - length).max(0.0);
+        let length = length.min(room.span());
         let start = match align {
-            Align::Start => 0.0,
-            Align::Center => free / 2.0,
-            Align::End => free,
+            Align::Start => room.min,
+            Align::Center => room.min + (room.span() - length) / 2.0,
+            Align::End => return Rangef::new(room.max - length, room.max),
         };
-        Rangef::new(room.min + start, room.min + start + length.min(room.span()))
+        Rangef::new(start, start + length)
     };
     let style = &piece.style;
     // Text gets the whole room where it can: some letters reach a little beyond their own width.
@@ -368,6 +394,7 @@ mod tests {
     use crate::theme::look;
     use crate::theme::old::CustomTheme;
     use crate::theme::read::{read, Design};
+    use crate::transition::TransitionMode;
 
     const WINDOW: egui::Vec2 = vec2(1440.0, 900.0);
     /// In Glass: the gap between the song and the transport buttons, and the free room right of the song's name.
@@ -532,6 +559,67 @@ mod tests {
             });
             assert_eq!(drawn, heights, "{name}");
         }
+    }
+
+    #[test]
+    fn hearts_sit_where_they_did_at_every_interface_size() {
+        // How far below the middle: plain and filled in a row, plain and filled in the bar.
+        let below = [
+            [1.25, 0.625, 0.625, 0.625],
+            [0.557, 0.556, 0.559, 1.104],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.912, 0.909, 1.371, 1.365],
+            [1.197, 0.406, 0.4, 0.394],
+            [1.005, 0.661, 0.333, 0.672],
+        ];
+        // Not a size of the settings: only here it matters which of the hearts the bar shows.
+        let odd = |filled| ((1.15, "115 %"), [0.877, 0.872, 1.306, filled]);
+        for (liked, odd) in [(vec![1, 3], odd(0.432)), (vec![1, 2, 3], odd(1.302))] {
+            for ((scale, name), below) in SCALES.into_iter().zip(below).chain([odd]) {
+                let mut test = TestApp::new(WINDOW);
+                test.app.liked_ids.extend(&liked);
+                test.open_songs(30);
+                test.ctx.set_zoom_factor(scale);
+                assert!(!test.frame(vec![]).texts(crate::ui::icons::HEART).is_empty());
+                let hearts = [(17.0, false), (17.0, true), (18.0, false), (18.0, true)].map(|(size, filled)| {
+                    let font = crate::ui::heart_font(size, filled);
+                    let heart = test.ctx.fonts(|f| f.layout_no_wrap(crate::ui::icons::HEART.into(), font, Color32::WHITE));
+                    heart.mesh_bounds.center().y - heart.size().y / 2.0
+                });
+                assert!(hearts.iter().zip(below).all(|(is, was)| (is - was).abs() < 0.001), "{name}, liked {liked:?}: {hearts:?}, not {below:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_speaker_lies_on_the_same_pixel_as_before() {
+        let mut test = glass();
+        test.ctx.set_zoom_factor(1.25);
+        test.frame(vec![]);
+        let speaker = only(&test.frame(vec![]), crate::ui::icons::SPEAKER_HIGH);
+        assert_eq!(speaker.right() * 1.25, 1557.5, "a hair less, and it is drawn a pixel further left");
+    }
+
+    #[test]
+    fn a_short_volume_slider_is_as_long_at_every_interface_size() {
+        for (scale, name) in SCALES {
+            let mut test = TestApp::new(vec2(900.0, 640.0));
+            test.ctx.set_zoom_factor(scale);
+            test.frame(vec![]);
+            let speaker = only(&test.frame(vec![]), crate::ui::icons::SPEAKER_HIGH);
+            assert!((speaker.right() - 716.41).abs() < 0.02, "{name}: {speaker:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_song_the_status_comes_right_below_the_title() {
+        let mut test = glass();
+        test.app.current = None;
+        test.app.cfg.transition = TransitionMode::Crossfade;
+        let drawn = test.frame(vec![]);
+        let title = only(&drawn, "Nothing playing");
+        let status = only(&drawn, &format!("CROSSFADE {:.1} s", test.app.cfg.crossfade_secs));
+        assert!((0.0..12.0).contains(&(status.top() - title.bottom())), "{title:?} {status:?}");
     }
 
     #[test]

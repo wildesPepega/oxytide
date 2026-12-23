@@ -11,13 +11,16 @@ use crate::ui::{self, icons, pointer_on_hover};
 
 /// Height of the search field and the header buttons.
 pub const HEADER_HEIGHT: f32 = 44.0;
+pub const SEARCH_ICON: f32 = 17.0;
+/// The house and the gear.
+pub const TOP_ICON: f32 = 21.0;
 
 impl App {
     pub(super) fn piece_home(&mut self, ui: &mut egui::Ui) {
         let home_tile = ui.max_rect();
         let home = ui.interact(home_tile, egui::Id::new("home_button"), egui::Sense::click());
         pointer_on_hover(&home);
-        top_tile(ui, home_tile, home.hovered(), false, icons::HOUSE, ui::TOP_ICON, look().text, egui::FontFamily::Proportional);
+        top_tile(ui, home_tile, home.hovered(), false, icons::HOUSE, TOP_ICON, look().text, egui::FontFamily::Proportional);
         if home.on_hover_text("Home").clicked() {
             self.go_home();
         }
@@ -47,7 +50,7 @@ impl App {
             egui::pos2(field.left() + 20.0, field.center().y),
             egui::Align2::LEFT_CENTER,
             icons::MAGNIFYING_GLASS,
-            egui::FontId::proportional(17.0),
+            egui::FontId::proportional(SEARCH_ICON),
             if focused { l.accent } else { l.text_dim },
         );
 
@@ -117,7 +120,7 @@ impl App {
         let resp = ui.interact(settings_tile, egui::Id::new("settings_button"), egui::Sense::click());
         pointer_on_hover(&resp);
         let color = if self.profile_menu_open { l.accent } else { l.text };
-        top_tile(ui, settings_tile, resp.hovered(), self.profile_menu_open, icons::GEAR, ui::TOP_ICON, color, egui::FontFamily::Proportional);
+        top_tile(ui, settings_tile, resp.hovered(), self.profile_menu_open, icons::GEAR, TOP_ICON, color, egui::FontFamily::Proportional);
         if self.update.available.is_some() || self.rewind_waiting() {
             // a new version is waiting, or the year's Rewind
             let dot = settings_tile.right_top() + egui::vec2(-8.0, 8.0);

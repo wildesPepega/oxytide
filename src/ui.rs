@@ -527,23 +527,10 @@ pub enum Icon {
     Queue,
 }
 
-/// The house and the gear at the top.
-pub const TOP_ICON: f32 = 21.0;
 pub const ICON_BUTTON: f32 = 30.0;
-const BUTTON_ICON: f32 = ICON_BUTTON * 0.68;
+pub const BUTTON_ICON: f32 = ICON_BUTTON * 0.68;
 pub const PLAY_BUTTON: f32 = 42.0;
-const PLAY_ICON: f32 = PLAY_BUTTON * 0.46;
-
-/// egui gives all sizes that round to the same pixels the line height of the first one it meets.
-/// Which sizes those are depends on the interface size. With these first, and in this order, text
-/// is as high wherever a theme puts the buttons.
-pub fn settle_line_heights(ctx: &egui::Context) {
-    ctx.fonts(|fonts| {
-        for size in [TOP_ICON, BUTTON_ICON, PLAY_ICON] {
-            fonts.row_height(&FontId::proportional(size));
-        }
-    });
-}
+pub const PLAY_ICON: f32 = PLAY_BUTTON * 0.46;
 
 /// A flat transport icon button.
 pub fn icon_button(ui: &mut Ui, icon: Icon, active: bool) -> Response {
@@ -961,8 +948,12 @@ pub fn card() -> egui::Frame {
 
 /// A heart, either filled or as an outline.
 pub fn paint_heart(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32, filled: bool) {
-    let family = if filled { fill_family() } else { FontFamily::Proportional };
-    paint_icon(painter, center, icons::HEART, size * 1.15, color, family);
+    let FontId { size, family } = heart_font(size, filled);
+    paint_icon(painter, center, icons::HEART, size, color, family);
+}
+
+pub fn heart_font(size: f32, filled: bool) -> FontId {
+    FontId::new(size * 1.15, if filled { fill_family() } else { FontFamily::Proportional })
 }
 
 /// A round heart toggle button.

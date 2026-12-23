@@ -62,7 +62,7 @@ radius = 8
 [main.words]
 row_gap = 2
 columns = ["1fr"]
-rows = ["auto", "30", "auto"]
+rows = ["auto", "auto", "auto"]
 layout = """
 title
 artist
@@ -195,7 +195,7 @@ radius = 8
 [detail.words]
 row_gap = 2
 columns = ["1fr"]
-rows = ["auto", "30", "auto"]
+rows = ["auto", "auto", "auto"]
 layout = """
 title
 artist
