@@ -2,7 +2,7 @@
 //! title, sections (a caption over a card) and rows (what a setting is and does on the left, its
 //! control on the right, or below it when the control is wide).
 
-use eframe::egui::{self, vec2, Align, CornerRadius, Label, Layout, Margin, RichText, Sense, Stroke, Ui};
+use eframe::egui::{self, vec2, Align, Label, Layout, Margin, RichText, Sense, Ui};
 
 use crate::theme::look;
 use crate::ui;
@@ -33,8 +33,8 @@ pub(super) fn section<R>(ui: &mut Ui, caption: &str, add: impl FnOnce(&mut Ui) -
     }
     let inner = egui::Frame::new()
         .fill(l.card)
-        .stroke(Stroke::new(1.0_f32, l.edge))
-        .corner_radius(CornerRadius::same(14))
+        .stroke(l.outline())
+        .corner_radius(l.round(14.0))
         .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

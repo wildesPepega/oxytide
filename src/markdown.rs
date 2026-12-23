@@ -337,7 +337,7 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
             Block::Code(text) => {
                 egui::Frame::new()
                     .fill(ui::with_alpha(Color32::BLACK, 70))
-                    .corner_radius(6.0)
+                    .corner_radius(l.round(6.0))
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -378,7 +378,7 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
                 let rect = resp.response.rect;
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
-                    1.5,
+                    l.round(1.5),
                     ui::with_alpha(l.accent, 140),
                 );
             }

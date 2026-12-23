@@ -2,7 +2,7 @@
 //! nodes, the editor of the chosen band, and faders with preamp and an output meter.
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Mesh, Rect,
+    self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Mesh, Rect,
     Response, RichText, Sense, Shape, Stroke, Ui,
 };
 
@@ -180,7 +180,7 @@ impl App {
         let sr = self.eq_shared.sample_rate().max(8000.0);
         let tone = if enabled { l.accent } else { l.tone(120) };
 
-        painter.rect_filled(plot.expand(6.0), CornerRadius::same(10), plot_background());
+        painter.rect_filled(plot.expand(6.0), l.round(10.0), plot_background());
         let clipped = painter.with_clip_rect(plot);
 
         // grid: a line every 6 dB, the zero line brighter; the round frequencies
@@ -464,6 +464,7 @@ fn fader(
     selected: bool,
     active: bool,
 ) -> Response {
+    let l = look();
     let (rect, mut resp) = ui.allocate_exact_size(vec2(width, FADER_HEIGHT), Sense::click_and_drag());
     pointer_on_hover(&resp);
     let top = rect.top() + 10.0;
@@ -497,9 +498,9 @@ fn fader(
 
     let cx = rect.center().x;
     let p = ui.painter();
-    let tone = if active { color } else { look().tone(90) };
+    let tone = if active { color } else { l.tone(90) };
     if selected {
-        p.rect_filled(rect.shrink2(vec2(2.0, 0.0)), CornerRadius::same(6), with_alpha(color, 16));
+        p.rect_filled(rect.shrink2(vec2(2.0, 0.0)), l.round(6.0), with_alpha(color, 16));
     }
     // ticks
     let step = 3.0;
@@ -510,20 +511,20 @@ fn fader(
         let len = if major { 9.0 } else { 4.0 };
         p.line_segment(
             [pos2(cx - 8.0 - len, y), pos2(cx - 8.0, y)],
-            Stroke::new(1.0_f32, if major { look().tone(120) } else { look().line }),
+            Stroke::new(1.0_f32, if major { l.tone(120) } else { l.line }),
         );
         db += step;
     }
     // groove and throw
     p.rect_filled(
         Rect::from_min_max(pos2(cx - 2.0, top), pos2(cx + 2.0, bottom)),
-        2.0,
-        look().line,
+        l.round(2.0),
+        l.line,
     );
     let (y0, y1) = (y_of(0.0), y_of(*value));
     p.rect_filled(
         Rect::from_min_max(pos2(cx - 2.0, y0.min(y1)), pos2(cx + 2.0, y0.max(y1))),
-        2.0,
+        l.round(2.0),
         tone,
     );
     // knob
@@ -531,8 +532,8 @@ fn fader(
     let hot = resp.hovered() || resp.dragged();
     p.rect_filled(
         knob,
-        CornerRadius::same(4),
-        if hot { look().tone(238) } else { look().tone(205) },
+        l.round(4.0),
+        if hot { l.tone(238) } else { l.tone(205) },
     );
     p.line_segment(
         [pos2(knob.left() + 4.0, y1), pos2(knob.right() - 4.0, y1)],
@@ -546,7 +547,7 @@ fn meter(ui: &mut Ui, peak_db: f32, height: f32) {
     let l = look();
     let (rect, _) = ui.allocate_exact_size(vec2(16.0, height), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(3), l.card_hover);
+    p.rect_filled(rect, l.round(3.0), l.card_hover);
     let segments = 48;
     let gap = 1.5;
     let seg_h = (rect.height() - gap * (segments as f32 - 1.0)) / segments as f32;
@@ -564,6 +565,6 @@ fn meter(ui: &mut Ui, peak_db: f32, height: f32) {
             l.ok
         };
         let lit = frac <= level;
-        p.rect_filled(seg, 1.0, if lit { color } else { with_alpha(color, 22) });
+        p.rect_filled(seg, l.round(1.0), if lit { color } else { with_alpha(color, 22) });
     }
 }

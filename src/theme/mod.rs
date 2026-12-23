@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use eframe::egui::Color32;
+use eframe::egui::{Color32, CornerRadius, Stroke};
 
 use crate::ui;
 
@@ -68,6 +68,23 @@ impl Look {
         }
     }
 
+    /// A corner that is `points` round where the cards have 16.
+    pub fn round(&self, points: f32) -> CornerRadius {
+        CornerRadius::same((points * self.radius / 16.0).round() as u8)
+    }
+
+    /// The corners of a button, field or chip `height` high: in the proportion of the home
+    /// button's (14 on 44), so that they all have the same shape instead of some being capsules.
+    pub fn pill(&self, height: f32) -> CornerRadius {
+        let radius = height * 14.0 / 44.0 * self.radius / 16.0;
+        CornerRadius::same(radius.min(height / 2.0).round() as u8)
+    }
+
+    /// The hairline around cards and controls.
+    pub fn outline(&self) -> Stroke {
+        Stroke::new(self.border, self.edge)
+    }
+
     /// A neutral step between dark and light: 0 is black, 255 the lightest.
     pub fn tone(&self, grey: u8) -> Color32 {
         ui::lerp_color(Color32::BLACK, self.glare, f32::from(grey) / 255.0)
@@ -111,6 +128,32 @@ mod tests {
         for grey in [0, 90, 120, 238, 255] {
             assert_eq!(l.tone(grey), Color32::from_gray(grey));
         }
+    }
+
+    #[test]
+    fn glass_keeps_todays_corners() {
+        let l = Look::glass(ui::Theme::default());
+        for n in [1.0, 3.0, 5.0, 8.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0] {
+            assert_eq!(l.round(n), CornerRadius::from(n), "{n}");
+        }
+        assert_eq!(l.pill(44.0), CornerRadius::same(14));
+        assert_eq!(l.pill(24.0), CornerRadius::same(8));
+        assert_eq!(l.outline(), Stroke::new(1.0_f32, l.edge));
+    }
+
+    #[test]
+    fn a_radius_of_zero_makes_everything_square() {
+        let l = Look { radius: 0.0, ..Look::glass(ui::Theme::default()) };
+        assert_eq!(l.round(14.0), CornerRadius::ZERO);
+        assert_eq!(l.pill(44.0), CornerRadius::ZERO);
+    }
+
+    #[test]
+    fn a_large_radius_stays_inside_the_control() {
+        let l = Look { radius: 200.0, ..Look::glass(ui::Theme::default()) };
+        assert_eq!(l.pill(24.0), CornerRadius::same(12));
+        assert_eq!(l.round(16.0), CornerRadius::same(200));
+        assert_eq!(l.round(30.0), CornerRadius::same(255));
     }
 
     #[test]

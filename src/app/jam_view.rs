@@ -262,7 +262,7 @@ impl App {
                     ui.add_space(8.0);
                     egui::Frame::new()
                         .fill(ui::with_alpha(l.warn, 28))
-                        .corner_radius(egui::CornerRadius::same(12))
+                        .corner_radius(l.round(12.0))
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -303,7 +303,7 @@ impl App {
             for m in list {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
                 if resp.hovered() {
-                    ui.painter().rect_filled(rect, 8.0, l.card);
+                    ui.painter().rect_filled(rect, l.round(8.0), l.card);
                 }
                 let mut x = rect.left() + 12.0;
                 let y = rect.center().y;
