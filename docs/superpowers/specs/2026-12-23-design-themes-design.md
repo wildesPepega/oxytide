@@ -363,6 +363,7 @@ playhead = "34%"
   `[detail.cover-large]`.
 - `columns` and `rows` give one size per column and row: a number (points), `vw`,
   `vh`, `%` of the surrounding drawing, `auto` (as large as the element needs),
+  `auto(cover-large)` (as large as that one element needs, whatever else is there),
   `fr` (a share of what is left), or `clamp(280, 42%, 560)` with a smallest,
   a wanted and a largest size.
 - A column or row that is `auto` and empty takes no room, and neither does the gap
@@ -390,8 +391,9 @@ menu and the key F open it in every theme. F is a new shortcut.
 ### What a file may leave out
 
 `name` is required. A missing `[colors]`, `[fonts]`, `[shape]`, `[motion]`,
-`[main]` or `[detail]` is taken from Flood as a whole. If `[main]` or `[detail]`
-is there, it needs a `layout`. All other keys have a default value, listed in
+`[main]` or `[detail]` is taken from the default theme as a whole. That is Glass
+until the last step makes it Flood, so a file that should always look the same
+has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All other keys have a default value, listed in
 `API.md`.
 
 ### Elements
@@ -439,7 +441,9 @@ every theme. This is a new shortcut.
 ### Colours and readability
 
 A colour is `#rgb`, `#rrggbb`, or one of `dark`, `mid`, `light`, each optionally
-followed by an opacity such as `80%`. Light themes are allowed in format 2.
+followed by an opacity such as `80%`. Outside `[colors]`, every name from there
+works too, for example `background = "panel"`. Light themes are allowed in
+format 2.
 
 `recipe = "glass"` is today's way to get colours from a cover: an accent, a dark
 tint for the panels and three colours for the wallpaper, with panels that get
@@ -684,11 +688,14 @@ default only in the last one.
 1. **Probe, thrown away afterwards:** colour swap, opening and relief in egui with
    the real frame cost, and frame callbacks on Wayland. Done, see "Probe results".
 2. Roles for colours, fonts and shapes. The app looks the same as before.
-3. The format, the grid and the elements. Glass becomes a file, and the picker,
-   reloading and copying arrive.
+3. The format, the grid and the elements, in two pull requests. In the first,
+   Glass becomes a file and nothing looks different. The second lets users write
+   such files, with the picker, reloading, copying, the drawer and a description
+   in `API.md`.
 4. Flood's main view with the wall of covers, selectable.
 5. The detail view with relief, timeline, queue level and waveforms.
-6. Flood as default, `API.md`, README with new pictures, example themes.
+6. Flood as default, the rest of `API.md`, README with new pictures, more example
+   themes.
 
 ## How we know it works
 
