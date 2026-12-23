@@ -7,6 +7,8 @@ use eframe::egui::{
 };
 pub use egui_phosphor::regular as icons;
 
+use crate::theme::{look, set_look, Look};
+
 /// Translucent colour, usable in `const` (premultiplies by hand).
 pub const fn glass(alpha: u8, r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgba_premultiplied(
@@ -52,9 +54,6 @@ impl Default for Theme {
     }
 }
 
-static ACCENT_BITS: AtomicU32 = AtomicU32::new(0);
-static TINT_BITS: AtomicU32 = AtomicU32::new(0);
-static LIGHT_BITS: AtomicU32 = AtomicU32::new(0);
 /// The three colours of the song's wallpaper (as they glide from song to song).
 static WALL_BITS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
@@ -88,20 +87,17 @@ pub fn liked_colors() -> [Color32; 3] {
     [bright(wall(0)), bright(wall(1)), bright(wall(2))]
 }
 
-/// Make this the theme all widgets draw with.
+/// Make these the colours all widgets draw with.
 pub fn set_theme(theme: Theme) {
-    ACCENT_BITS.store(pack(theme.accent), Ordering::Relaxed);
-    TINT_BITS.store(pack(theme.tint), Ordering::Relaxed);
-    LIGHT_BITS.store(theme.light.to_bits(), Ordering::Relaxed);
+    set_look(Look::glass(theme));
 }
 
 pub fn accent() -> Color32 {
-    unpack(ACCENT_BITS.load(Ordering::Relaxed), DEFAULT_ACCENT)
+    look().accent
 }
 
 pub fn accent_dim() -> Color32 {
-    let a = accent();
-    glass(70, a.r(), a.g(), a.b())
+    look().accent_dim
 }
 
 /// The dark field behind plots and meters: the glass, a little darker.
@@ -109,31 +105,16 @@ pub fn plot_background() -> Color32 {
     lerp_color(BG, panel_solid(), 0.5)
 }
 
-fn tint() -> Color32 {
-    unpack(TINT_BITS.load(Ordering::Relaxed), DEFAULT_TINT)
-}
-
-fn light() -> f32 {
-    f32::from_bits(LIGHT_BITS.load(Ordering::Relaxed))
-}
-
-/// Acrylic glass: dark, tinted by the song, more opaque in front of a bright backdrop.
 pub fn panel() -> Color32 {
-    let t = tint();
-    glass((178.0 + 48.0 * light()) as u8, t.r(), t.g(), t.b())
+    look().panel
 }
 
-/// Extra transparent glass (the full-screen player).
 pub fn panel_clear() -> Color32 {
-    let t = tint();
-    glass((118.0 + 70.0 * light()) as u8, t.r(), t.g(), t.b())
+    look().panel_clear
 }
 
-/// Menus and dialogs: fully opaque.
 pub fn panel_solid() -> Color32 {
-    let t = tint();
-    let (r, g, b) = (u16::from(t.r()) + 3, u16::from(t.g()) + 3, u16::from(t.b()) + 4);
-    Color32::from_rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8)
+    look().panel_solid
 }
 
 #[allow(clippy::float_cmp, reason = "the largest channel is one of them, exactly")]
