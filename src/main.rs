@@ -61,6 +61,7 @@ mod presence;
 mod scrobble;
 mod overlay;
 mod system;
+mod theme;
 mod theme_file;
 mod tidal;
 mod transition;
