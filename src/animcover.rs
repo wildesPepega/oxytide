@@ -17,11 +17,6 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-/// Where TIDAL keeps the video of an animated cover (`size` 640 is plenty).
-pub fn video_url(id: &str, size: u32) -> String {
-    format!("https://resources.tidal.com/videos/{}/{size}x{size}.mp4", id.replace('-', "/"))
-}
-
 struct Shared {
     frame: Mutex<Option<Frame>>,
     stop: AtomicBool,
@@ -293,14 +288,6 @@ fn run(url: &str, shared: &Shared, ctx: &eframe::egui::Context) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn builds_the_url_from_the_video_id() {
-        assert_eq!(
-            video_url("e9e126a9-97b6-4f99-b7b6-c242cb6eb31d", 640),
-            "https://resources.tidal.com/videos/e9e126a9/97b6/4f99/b7b6/c242cb6eb31d/640x640.mp4"
-        );
-    }
 
     #[test]
     fn turns_length_prefixed_units_into_start_code_units() {

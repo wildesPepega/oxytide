@@ -13,6 +13,7 @@
   libxrandr,
   imagemagick,
   libicns,
+  animatedCovers ? true,
 }:
 
 let
@@ -35,6 +36,7 @@ rustPlatform.buildRustPackage {
   src = import ./source.nix { inherit lib; };
   cargoLock.lockFile = ../Cargo.lock;
 
+  buildNoDefaultFeatures = !animatedCovers;
   cargoBuildFlags = [
     "--package"
     "oxytide"
