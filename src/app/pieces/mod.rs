@@ -61,15 +61,15 @@ struct Around<'a> {
 impl App {
     /// Draws a whole view and carries out what was clicked.
     pub(super) fn draw_view(&mut self, ui: &mut Ui, view: &View) {
-        settle_fonts(ui.ctx(), self.plays_liked());
+        let area = ui.max_rect();
+        let drawing = view.drawing(area.width());
+        self.settle_fonts(ui.ctx(), drawing);
         self.sidebar_t = ui.ctx().animate_bool_with_time_and_easing(
             Id::new("library_open"),
             self.cfg.sidebar_expanded,
             0.24,
             egui::emath::easing::cubic_in_out,
         );
-        let area = ui.max_rect();
-        let drawing = view.drawing(area.width());
         let placed = arrange(drawing, area, area.size(), &mut |cell, room| match &cell.what {
             What::Piece(piece) => self.measure(ui, piece, room),
             What::Group(..) => Vec2::ZERO,
@@ -79,6 +79,31 @@ impl App {
         for want in std::mem::take(&mut self.wants) {
             self.carry_out(want);
         }
+    }
+
+    /// In each of its font files, egui gives all sizes that round to the same pixels the line height of
+    /// the first one it meets. Which sizes those are depends on the interface size. With the header and
+    /// the player first, in this order, everything is as high wherever a theme puts them.
+    fn settle_fonts(&self, ctx: &egui::Context, drawing: &Drawing) {
+        let has_status = has(drawing, &|piece| matches!(&piece.options, Options::Status(show) if self.status_text(piece, show).is_some()));
+        let fonts = [
+            Some(FontId::proportional(header::SEARCH_ICON)),
+            Some(FontId::proportional(header::TOP_ICON)),
+            Some(FontId::new(player::TITLE, ui::strong_family())),
+            self.current.as_ref().map(|_| FontId::proportional(player::ARTIST)),
+            has_status.then(|| FontId::proportional(player::STATUS)),
+            Some(FontId::new(ui::BUTTON_ICON, ui::bold_family())),
+            Some(FontId::new(ui::BUTTON_ICON, ui::fill_family())),
+            Some(FontId::new(ui::PLAY_ICON, ui::fill_family())),
+            Some(FontId::proportional(player::TIME)),
+            Some(FontId::proportional(player::SPEAKER)),
+            Some(ui::heart_font(player::HEART, self.plays_liked())),
+        ];
+        ctx.fonts(|all| {
+            for font in fonts.iter().flatten() {
+                all.row_height(font);
+            }
+        });
     }
 
     fn draw_cells(&mut self, ui: &mut Ui, drawing: &Drawing, around: Around) {
@@ -241,30 +266,6 @@ impl App {
                 ui.add_space(8.0);
             });
     }
-}
-
-/// In each of its font files, egui gives all sizes that round to the same pixels the line height of
-/// the first one it meets. Which sizes those are depends on the interface size. With the header and
-/// the player first, in this order, everything is as high wherever a theme puts them.
-fn settle_fonts(ctx: &egui::Context, liked: bool) {
-    let fonts = [
-        FontId::proportional(header::SEARCH_ICON),
-        FontId::proportional(header::TOP_ICON),
-        FontId::new(player::TITLE, ui::strong_family()),
-        FontId::proportional(player::ARTIST),
-        FontId::proportional(player::STATUS),
-        FontId::new(ui::BUTTON_ICON, ui::bold_family()),
-        FontId::new(ui::BUTTON_ICON, ui::fill_family()),
-        FontId::new(ui::PLAY_ICON, ui::fill_family()),
-        FontId::proportional(player::TIME),
-        FontId::proportional(player::SPEAKER),
-        ui::heart_font(player::HEART, liked),
-    ];
-    ctx.fonts(|all| {
-        for font in &fonts {
-            all.row_height(font);
-        }
-    });
 }
 
 /// Paints the background of a cell and gives the [`Ui`] for its `content`, clipped so that
@@ -558,6 +559,33 @@ mod tests {
                 [21.0, 20.4, 20.0].map(|size| test.ctx.fonts(|f| f.row_height(&egui::FontId::proportional(size))))
             });
             assert_eq!(drawn, heights, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_font_the_player_does_not_draw_changes_no_other() {
+        let height = |ctx: &egui::Context, size| ctx.fonts(|f| f.row_height(&egui::FontId::proportional(size)));
+        // Sizes that share their pixels with the artist or the status; the badge "BETA" has the second.
+        for (scale, size, drawn_with) in [(1.0, 13.2, 13.0), (0.8, 9.5, 10.5)] {
+            let fresh = || {
+                let ctx = egui::Context::default();
+                // Without the app's text styles: egui asks for those itself, and one has the artist's size.
+                crate::ui::setup_fonts(&ctx);
+                ctx.set_zoom_factor(scale);
+                let _ = ctx.run(egui::RawInput::default(), |_| {});
+                ctx
+            };
+            let settled = |drawn: bool| {
+                let mut test = TestApp::new(WINDOW);
+                test.app.current = test.app.current.filter(|_| drawn);
+                test.app.cfg.transition = if drawn { TransitionMode::Crossfade } else { TransitionMode::Off };
+                let ctx = fresh();
+                test.app.settle_fonts(&ctx, &test.app.design.main.wide);
+                height(&ctx, size)
+            };
+            assert_eq!(settled(false), height(&fresh(), size), "{size} without it");
+            assert_eq!(settled(true), height(&fresh(), drawn_with), "{size} with it");
+            assert_ne!(settled(false), settled(true));
         }
     }
 
