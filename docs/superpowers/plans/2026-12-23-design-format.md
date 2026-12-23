@@ -86,8 +86,8 @@ Part A moves about 2,000 lines out of `src/app.rs`. It can be checked pixel by p
 fn glass_names_the_last_four_colours() {
     let l = Look::glass(Song::default());
     let mut v = egui::Visuals::dark();
-    v.override_text_color = Some(l.text);
-    v.panel_fill = l.panel_solid;
+    v.widgets.noninteractive.fg_stroke.color = l.text;
+    v.widgets.noninteractive.weak_bg_fill = l.card;
     assert_eq!(l.text_weak, v.weak_text_color());
     assert_eq!(l.menu_edge, egui::Visuals::dark().widgets.open.bg_stroke.color);
     assert_eq!(l.code_ground, Color32::from_black_alpha(70));
