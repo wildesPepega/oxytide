@@ -1,18 +1,18 @@
 //! Reads a theme file of format 2. Every problem names its line.
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
-use eframe::egui::Color32;
-use toml::de::{DeTable, DeValue};
-use toml::Spanned;
+use toml::de::DeTable;
 
-use super::layout::{parse_layout, parse_size, Align, Area, Cell, Drawing, Length, Size, What};
+use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What};
 use super::old::{self, CustomTheme};
 use super::parts::{
-    find, words, words_of, Button, Click, ColorRef, Element, GroupStyle, Options, Piece, Role, Word, LATER_COLORS,
+    Button, Click, ColorRef, Element, GroupStyle, Options, Piece, Role, Shape, BORDER, LATER_COLORS, RADIUS,
+};
+use super::reader::{
+    closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
 };
 
 #[derive(Clone, PartialEq, Debug)]
@@ -27,23 +27,10 @@ pub struct Design {
     pub warnings: Vec<Problem>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Problem {
-    pub line: usize,
-    pub text: String,
-}
-
 #[derive(Clone, PartialEq, Debug)]
 pub enum Colors {
     /// `fixed` is also what a song without a cover gets.
     Glass { from_cover: bool, fixed: Option<CustomTheme> },
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Shape {
-    pub radius: f32,
-    pub gap: f32,
-    pub border: f32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -60,12 +47,6 @@ pub enum Background {
     Cover,
     Fluid,
     Color(ColorRef),
-}
-
-impl fmt::Display for Problem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}", self.line, self.text)
-    }
 }
 
 impl Design {
@@ -91,106 +72,40 @@ pub fn glass() -> &'static Design {
     GLASS.get_or_init(|| read(include_str!("glass.toml")).unwrap_or_else(|problem| panic!("glass.toml, {problem}")))
 }
 
-pub type Read<T> = Result<T, Problem>;
-
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 3;
-pub const RADIUS: RangeInclusive<f32> = 0.0..=64.0;
+/// Each one reads and keeps all groups of the view again.
+const MAX_NARROW: usize = 8;
 const GAP: RangeInclusive<f32> = 0.0..=64.0;
-pub const BORDER: RangeInclusive<f32> = 0.0..=8.0;
 
 const FILE_KEYS: &[&str] =
     &["format", "name", "author", "description", "colors", "fonts", "shape", "motion", "main", "detail"];
 const COLOR_KEYS: &[&str] = &["source", "recipe", "accent", "panel", "wallpaper", "light"];
 const SHAPE_KEYS: &[&str] = &["radius", "gap", "border"];
-const GRID_KEYS: &[&str] = &["layout", "columns", "rows", "column_gap", "row_gap"];
 const NARROW_KEYS: &[&str] = &["below", "layout", "columns", "rows"];
-/// For groups and elements alike.
-pub const STYLE_KEYS: &[&str] =
-    &["background", "radius", "border", "border_color", "padding", "align", "valign", "click", "drag"];
-const TEXT_KEYS: &[&str] = &["color", "font", "size"];
-const OPTION_KEYS: &[&str] = &["show", "buttons", "effects", "style"];
-
 const LATER_ELEMENTS: &[&str] = &["relief", "timeline", "levels"];
-const LATER_KEYS: &[&str] = &["follow", "playhead"];
 
 pub fn read(text: &str) -> Result<Design, Problem> {
     if text.len() > MAX_BYTES {
         return Err(Problem { line: 1, text: "the file is larger than 64 KB".to_owned() });
     }
-    let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
-    let reader = Reader { text, lines, warnings: Vec::new() };
+    let reader = Reader::new(text);
     let table = DeTable::parse(text)
         .map_err(|error| reader.problem(error.span().map_or(0, |span| span.start), error.message()))?;
     reader.design(&Section { path: "a theme".to_owned(), table: Some(table.get_ref()), at: 0 })
 }
 
-pub struct Reader<'a> {
-    text: &'a str,
-    /// Where each line starts.
-    lines: Vec<usize>,
-    warnings: Vec<Problem>,
-}
-
-#[derive(Clone, Copy)]
-pub struct Entry<'a> {
-    pub key: &'a str,
-    pub key_at: usize,
-    pub value: &'a Spanned<DeValue<'a>>,
-}
-
-#[derive(Clone)]
-pub struct Section<'a> {
-    /// As the file writes it, such as `[main.bar]`.
-    path: String,
-    /// `None` if the file has no such section.
-    table: Option<&'a DeTable<'a>>,
-    at: usize,
-}
-
 /// One view on its way through the drawings in it.
-pub struct Walk<'a> {
-    pub name: &'static str,
+struct Walk<'a> {
+    name: &'static str,
     section: Section<'a>,
-    pub shape: Shape,
+    shape: Shape,
     /// In the current drawing with its groups.
     names: BTreeSet<String>,
     /// In any drawing of the view.
     drawn: BTreeSet<String>,
 }
 
-impl<'a> Entry<'a> {
-    pub fn value_at(self) -> usize {
-        self.value.span().start
-    }
-
-    fn table(self) -> Option<&'a DeTable<'a>> {
-        self.value.get_ref().as_table()
-    }
-
-    fn number(self) -> Option<f32> {
-        match self.value.get_ref() {
-            DeValue::Integer(number) => {
-                i64::from_str_radix(number.as_str(), number.radix()).ok().map(|number| number as f32)
-            }
-            DeValue::Float(number) => number.as_str().parse().ok(),
-            _ => None,
-        }
-    }
-}
-
-impl<'a> Section<'a> {
-    fn entries(&self) -> impl Iterator<Item = Entry<'a>> {
-        self.table.into_iter().flatten().map(|(key, value)| Entry { key: key.get_ref(), key_at: key.span().start, value })
-    }
-
-    pub fn get(&self, key: &str) -> Option<Entry<'a>> {
-        let (key, value) = self.table?.get_key_value(key)?;
-        Some(Entry { key: key.get_ref(), key_at: key.span().start, value })
-    }
-}
-
-/// Whole files, sections and drawings.
 impl<'a> Reader<'a> {
     fn design(mut self, file: &Section<'a>) -> Read<Design> {
         let format = file.get("format").ok_or_else(|| self.problem(0, "\"format = 2\" is missing"))?;
@@ -212,7 +127,7 @@ impl<'a> Reader<'a> {
         self.check_keys(file, FILE_KEYS)?;
         for later in ["fonts", "motion"] {
             if let Some(entry) = file.get(later) {
-                self.warnings.push(self.later(entry.key_at, later));
+                self.warnings.insert(self.later(entry.key_at, later));
             }
         }
         let colors = self.colors(file, [&name, &author, &description])?;
@@ -220,10 +135,8 @@ impl<'a> Reader<'a> {
         let main = self.view(file, "main", shape)?.unwrap_or_else(|| glass().main.clone());
         let detail = self.view(file, "detail", shape)?.unwrap_or_else(|| glass().detail.clone());
 
-        // Drawings can share a section, and its warnings with it.
-        self.warnings.sort_by(|a, b| (a.line, &a.text).cmp(&(b.line, &b.text)));
-        self.warnings.dedup();
-        Ok(Design { name, author, description, colors, shape, main, detail, warnings: self.warnings })
+        let warnings = self.warnings.into_iter().collect();
+        Ok(Design { name, author, description, colors, shape, main, detail, warnings })
     }
 
     fn colors(&mut self, file: &Section<'a>, [name, author, description]: [&str; 3]) -> Read<Colors> {
@@ -298,9 +211,13 @@ impl<'a> Reader<'a> {
         };
         let mut walk =
             Walk { name, section: section.clone(), shape, names: BTreeSet::new(), drawn: BTreeSet::new() };
-        let wide = self.drawing(&mut walk, &section, None, 0)?;
+        let mut wide = self.drawing(&mut walk, &section, None, 0)?;
         self.check_required(&walk, &section, &wide)?;
-        let narrow = self.narrow(&mut walk)?;
+        let mut narrow = self.narrow(&mut walk)?;
+        if name == "main" {
+            default_clicks(&mut wide);
+            narrow.iter_mut().for_each(|(_, drawing)| default_clicks(drawing));
+        }
 
         for entry in section.entries().filter(|e| e.table().is_some() && !walk.drawn.contains(e.key)) {
             self.warn(entry.key_at, format!("nothing in {} draws \"{}\"", section.path, entry.key));
@@ -316,8 +233,13 @@ impl<'a> Reader<'a> {
         let Some(list) = walk.section.get("narrow") else { return Ok(Vec::new()) };
         let path = format!("[[{}.narrow]]", walk.name);
         let not_a_list = |reader: &Self| reader.problem(list.key_at, format!("write \"narrow\" as {path}"));
+        let items = list.value.get_ref().as_array().ok_or_else(|| not_a_list(self))?;
+        if let Some(item) = items.get(MAX_NARROW) {
+            let text = format!("{path} is there {} times, {MAX_NARROW} are allowed", items.len());
+            return Err(self.problem(item.span().start, text));
+        }
         let mut narrow: Vec<(f32, Drawing)> = Vec::new();
-        for item in list.value.get_ref().as_array().ok_or_else(|| not_a_list(self))? {
+        for item in items.iter() {
             let table = item.get_ref().as_table().ok_or_else(|| not_a_list(self))?;
             let section = Section { path: path.clone(), table: Some(table), at: item.span().start };
             self.check_keys(&section, NARROW_KEYS)?;
@@ -450,197 +372,27 @@ impl<'a> Reader<'a> {
                 return Err(self.problem(at, format!("\"{name}\" has no place in {}", walk.section.path)));
             }
             let section = section.unwrap_or(Section { path, table: None, at });
-            return self.piece(walk, element, &section).map(What::Piece);
+            return self.piece(element, &section, walk.shape).map(What::Piece);
         }
 
-        let Some(section) = section.filter(|section| section.get("layout").is_some()) else {
-            let text = match closest(first, words_of::<Element>()) {
-                Some(word) => format!("did you mean \"{word}{}\"?", &name[first.len()..]),
-                None => format!("and there is no {path} with a \"layout\""),
-            };
+        let similar = closest(first, words_of::<Element>())
+            .map(|word| format!("did you mean \"{word}{}\"?", &name[first.len()..]));
+        let Some(section) = section else {
+            let text = similar.unwrap_or_else(|| format!("and there is no {path} with a \"layout\""));
             return Err(self.problem(at, format!("\"{name}\" is not an element, {text}")));
         };
+        if section.get("layout").is_none() {
+            let similar = similar.map(|text| format!(", {text}")).unwrap_or_default();
+            let text = format!("{path} needs a \"layout\", because \"{name}\" is not an element{similar}");
+            return Err(self.problem(section.at, text));
+        }
         if depth == MAX_DEPTH {
             return Err(self.problem(at, format!("\"{name}\" is a group four deep, three are allowed")));
         }
         self.check_keys(&section, &[GRID_KEYS, STYLE_KEYS].concat())?;
-        let mut style = self.style(&section, None, walk.shape)?;
+        let style = self.style(&section, None, walk.shape)?;
         let inner = self.drawing(walk, &section, None, depth + 1)?;
-        let is_controls = |cell: &Cell| matches!(&cell.what, What::Piece(p) if p.element == Element::Controls);
-        if walk.name == "main" && inner.cells.iter().any(is_controls) {
-            style.click = style.click.or(Some(Click::Detail));
-        }
         Ok(What::Group(Box::new(inner), GroupStyle(style)))
-    }
-
-    pub fn placement(&self, section: &Section<'a>, valign: Align) -> Read<([Length; 4], Align, Align)> {
-        let padding = section.get("padding").map_or(Ok([Length::Points(0.0); 4]), |entry| self.padding(entry))?;
-        let align = section.get("align").map_or(Ok(Align::Start), |entry| self.word(entry, &[]))?;
-        let valign = section.get("valign").map_or(Ok(valign), |entry| self.word(entry, &[]))?;
-        Ok((padding, align, valign))
-    }
-}
-
-/// Single values, and what to say about them.
-impl<'a> Reader<'a> {
-    pub fn problem(&self, at: usize, text: impl AsRef<str>) -> Problem {
-        let line = self.lines.partition_point(|start| *start <= at);
-        Problem { line, text: old::clip(text.as_ref(), 200) }
-    }
-
-    pub fn later(&self, at: usize, word: &str) -> Problem {
-        self.problem(at, format!("\"{word}\" needs a newer version of Oxytide"))
-    }
-
-    pub fn warn(&mut self, at: usize, text: String) {
-        self.warnings.push(self.problem(at, text));
-    }
-
-    /// The place of a word in a layout, or of the layout if escapes hide the word.
-    fn word_at(&self, layout: Entry<'a>, word: &str) -> usize {
-        let span = layout.value.span();
-        let raw = &self.text[span.clone()];
-        let ends = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '"' || c == '\'');
-        raw.match_indices(word)
-            .find(|(at, _)| ends(raw[..*at].chars().next_back()) && ends(raw[at + word.len()..].chars().next()))
-            .map_or(layout.key_at, |(at, _)| span.start + at)
-    }
-
-    pub fn check_keys(&mut self, section: &Section<'a>, known: &[&str]) -> Read<()> {
-        section.entries().try_for_each(|entry| self.check_key(section, entry, known))
-    }
-
-    fn check_key(&mut self, section: &Section<'a>, entry: Entry<'a>, known: &[&str]) -> Read<()> {
-        let key = entry.key;
-        if known.contains(&key) {
-            return Ok(());
-        }
-        if LATER_KEYS.contains(&key) {
-            return Err(self.later(entry.key_at, key));
-        }
-        let elsewhere = [GRID_KEYS, STYLE_KEYS, TEXT_KEYS, OPTION_KEYS].concat();
-        let text = if elsewhere.contains(&key) {
-            format!("\"{key}\" does nothing in {}", section.path)
-        } else {
-            let hint = closest(key, known.iter().copied()).map(|word| format!(", did you mean \"{word}\"?"));
-            format!("\"{key}\" is not a key of {}{}", section.path, hint.unwrap_or_default())
-        };
-        self.warn(entry.key_at, text);
-        Ok(())
-    }
-
-    fn section(&self, parent: &Section<'a>, key: &str, path: &str) -> Read<Option<Section<'a>>> {
-        let Some(entry) = parent.get(key) else { return Ok(None) };
-        let table = entry
-            .table()
-            .ok_or_else(|| self.problem(entry.key_at, format!("\"{key}\" must be a section")))?;
-        Ok(Some(Section { path: path.to_owned(), table: Some(table), at: entry.key_at }))
-    }
-
-    pub fn string(&self, entry: Entry<'a>) -> Read<&'a str> {
-        let text = entry.value.get_ref().as_str();
-        text.ok_or_else(|| self.problem(entry.value_at(), format!("\"{}\" must be text in quotes", entry.key)))
-    }
-
-    pub fn boolean(&self, entry: Entry<'a>) -> Read<bool> {
-        let value = entry.value.get_ref().as_bool();
-        value.ok_or_else(|| self.problem(entry.value_at(), format!("\"{}\" must be true or false", entry.key)))
-    }
-
-    pub fn number(&self, entry: Entry<'a>, limits: RangeInclusive<f32>) -> Read<f32> {
-        entry.number().filter(|number| limits.contains(number)).ok_or_else(|| {
-            let (from, to) = limits.into_inner();
-            self.problem(entry.value_at(), format!("\"{}\" must be a number from {from} to {to}", entry.key))
-        })
-    }
-
-    fn items(&self, entry: Entry<'a>) -> Read<Vec<Entry<'a>>> {
-        let list = entry.value.get_ref().as_array();
-        let list = list
-            .ok_or_else(|| self.problem(entry.value_at(), format!("\"{}\" must be a list", entry.key)))?;
-        Ok(list.iter().map(|value| Entry { value, ..entry }).collect())
-    }
-
-    fn pick(&self, entry: Entry<'a>, words: &[&str], later: &[&str]) -> Read<usize> {
-        let text = self.string(entry)?;
-        if let Some(at) = words.iter().position(|word| *word == text) {
-            return Ok(at);
-        }
-        if later.contains(&text) {
-            return Err(self.later(entry.value_at(), text));
-        }
-        let quoted: Vec<String> = words.iter().map(|word| format!("\"{word}\"")).collect();
-        let choice = match quoted.split_last() {
-            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
-            _ => quoted.concat(),
-        };
-        Err(self.problem(entry.value_at(), format!("\"{text}\" is not a value of \"{}\", use {choice}", entry.key)))
-    }
-
-    pub fn word<T: Word>(&self, entry: Entry<'a>, later: &[&str]) -> Read<T> {
-        let words: Vec<&str> = words_of::<T>().collect();
-        Ok(T::WORDS[self.pick(entry, &words, later)?].1)
-    }
-
-    pub fn words<T: Word + PartialEq>(&self, entry: Entry<'a>, later: &[&str]) -> Read<Vec<T>> {
-        let mut list = Vec::new();
-        for item in self.items(entry)? {
-            let word = self.word(item, later)?;
-            if list.contains(&word) {
-                let text = format!("\"{}\" is in \"{}\" twice", self.string(item)?, entry.key);
-                return Err(self.problem(item.value_at(), text));
-            }
-            list.push(word);
-        }
-        Ok(list)
-    }
-
-    /// For a key that has one value so far.
-    pub fn only(&self, section: &Section<'a>, key: &str, now: &str, later: &[&str]) -> Read<()> {
-        section.get(key).map_or(Ok(()), |entry| self.pick(entry, &[now], later).map(drop))
-    }
-
-    pub fn size(&self, entry: Entry<'a>) -> Read<Size> {
-        let text = match (entry.value.get_ref(), entry.number()) {
-            (DeValue::String(text), _) => text.to_string(),
-            (_, Some(number)) => number.to_string(),
-            _ => {
-                let text = format!("\"{}\" must be a size such as 12 or \"5vh\"", entry.key);
-                return Err(self.problem(entry.value_at(), text));
-            }
-        };
-        parse_size(&text).map_err(|text| self.problem(entry.value_at(), text))
-    }
-
-    fn length(&self, entry: Entry<'a>) -> Read<Length> {
-        match self.size(entry)? {
-            Size::Fixed(length) => Ok(length),
-            _ => {
-                let text = format!("\"{}\" is not a length, write it like 12, \"5vh\" or \"3%\"", self.string(entry)?);
-                Err(self.problem(entry.value_at(), text))
-            }
-        }
-    }
-
-    fn padding(&self, entry: Entry<'a>) -> Read<[Length; 4]> {
-        let items = if entry.value.get_ref().is_array() { self.items(entry)? } else { vec![entry] };
-        let lengths = items.into_iter().map(|item| self.length(item)).collect::<Read<Vec<_>>>()?;
-        match lengths[..] {
-            [all] => Ok([all; 4]),
-            [ends, sides] => Ok([ends, sides, ends, sides]),
-            [top, right, bottom, left] => Ok([top, right, bottom, left]),
-            _ => Err(self.problem(
-                entry.key_at,
-                "\"padding\" takes one value, two (top and bottom, sides) or four (top, right, bottom, left)",
-            )),
-        }
-    }
-
-    fn hex(&self, entry: Entry<'a>) -> Read<Color32> {
-        let text = self.string(entry)?;
-        old::parse_hex(text).map_err(|_| {
-            self.problem(entry.value_at(), format!("\"{text}\" is not a colour, write it like \"#a6e3a1\""))
-        })
     }
 }
 
@@ -651,28 +403,23 @@ fn has(drawing: &Drawing, test: &dyn Fn(&Piece) -> bool) -> bool {
     })
 }
 
-/// The word at most two letters away.
-fn closest<'w>(text: &str, words: impl Iterator<Item = &'w str>) -> Option<&'w str> {
-    words
-        .map(|word| (letters_apart(text, word), word))
-        .filter(|(apart, _)| *apart <= 2)
-        .min_by_key(|(apart, _)| *apart)
-        .map(|(_, word)| word)
-}
-
-/// The Levenshtein distance.
-fn letters_apart(a: &str, b: &str) -> usize {
-    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
-    for (y, from) in a.chars().enumerate() {
-        let mut corner = row[0];
-        row[0] = y + 1;
-        for (x, to) in b.chars().enumerate() {
-            let changed = corner + usize::from(from != to);
-            corner = row[x + 1];
-            row[x + 1] = changed.min(corner + 1).min(row[x] + 1);
+/// A click on a free spot of the player, or on a cover, opens the detail view if the file does not say otherwise.
+fn default_clicks(drawing: &mut Drawing) {
+    for cell in &mut drawing.cells {
+        match &mut cell.what {
+            What::Group(inner, GroupStyle(style)) if style.click.is_none() => {
+                if has(inner, &|piece| piece.element == Element::Controls) {
+                    style.click = Some(Click::Detail);
+                } else {
+                    default_clicks(inner);
+                }
+            }
+            What::Piece(piece) if piece.element == Element::Cover => {
+                piece.style.click.get_or_insert(Click::Detail);
+            }
+            _ => {}
         }
     }
-    row[b.chars().count()]
 }
 
 #[cfg(test)]
@@ -957,10 +704,17 @@ settings
             refused(&SMALL.replace("settings", "sidebar")),
             "line 8: \"sidebar\" is not an element, and there is no [main.sidebar] with a \"layout\""
         );
-        assert_eq!(
-            refused(&format!("{}[main.titel]\nsize = 9", SMALL.replace("settings", "titel"))),
-            "line 8: \"titel\" is not an element, did you mean \"title\"?"
-        );
+    }
+
+    #[test]
+    fn a_group_without_a_layout_says_so() {
+        let with = |name: &str| {
+            refused(&format!("{}[main.{name}]\nbackground = \"panel\"", SMALL.replace("settings", name)))
+        };
+        let problem = |name: &str| format!("line 10: [main.{name}] needs a \"layout\", because \"{name}\" is not an element");
+        assert_eq!(with("sidebar"), problem("sidebar"));
+        assert_eq!(with("titel"), format!("{}, did you mean \"title\"?", problem("titel")));
+        assert_eq!(with("bar"), format!("{}, did you mean \"nav\"?", problem("bar")));
     }
 
     #[test]
@@ -1022,6 +776,25 @@ settings
         let narrow = "[[main.narrow]]\nbelow = 900\nlayout = \"settings content controls\"\n";
         let design = accepted(&format!("{narrow}[main.settings]\nwobble = 1"));
         assert_eq!(warnings(&design), ["line 14: \"wobble\" is not a key of [main.settings]"]);
+    }
+
+    #[test]
+    fn a_ninth_narrow_drawing_is_refused() {
+        let narrow = |count: usize, rest: &str| -> String {
+            (1..=count).map(|i| format!("[[main.narrow]]\nbelow = {}{rest}\n", i * 100)).collect()
+        };
+        assert_eq!(accepted(&narrow(8, "")).main.narrow.len(), 8);
+        let problem = "[[main.narrow]] is there 9 times, 8 are allowed";
+        assert_eq!(small_refused(&narrow(9, "")), format!("line 26: {problem}"));
+        assert_eq!(small_refused(&narrow(9, "\nlayout = 3")), format!("line 34: {problem}"));
+        assert_eq!(small_refused("narrow = [1, 2, 3, 4, 5, 6, 7, 8, 9]"), format!("line 10: {problem}"));
+    }
+
+    #[test]
+    fn warnings_do_not_pile_up() {
+        let narrow: String = (1..=8).map(|i| format!("[[main.narrow]]\nbelow = {}\n", i * 100)).collect();
+        let keys: String = (0..500).map(|i| format!("wobble{i} = 1\n")).collect();
+        assert_eq!(accepted(&format!("{narrow}[main.settings]\n{keys}")).warnings.len(), 500);
     }
 
     #[test]
@@ -1302,17 +1075,62 @@ settings
             read(&format!("{text}{more}")).unwrap_or_else(|problem| panic!("{problem}")).main.wide
         };
         let main = foot("");
-        assert_eq!(group(&main, "foot").1.click, Some(Click::Detail));
-        assert_eq!(piece(&main, "cover").style.click, Some(Click::Detail));
         assert_eq!((piece(&main, "title").style.click, piece(&main, "title").style.drag), (None, None));
 
         let main = foot("click = \"none\"\ndrag = \"seek\"\n[main.cover]\nclick = \"play\"\ndrag = \"none\"");
         assert_eq!((group(&main, "foot").1.click, group(&main, "foot").1.drag), (Some(Click::None), Some(Drag::Seek)));
         assert_eq!(piece(&main, "cover").style.click, Some(Click::Play));
         assert_eq!(piece(&main, "cover").style.drag, Some(Drag::None));
+    }
 
-        let detail = accepted("[detail]\nlayout = \"foot\"\n[detail.foot]\nlayout = \"controls cover\"").detail.wide;
-        assert_eq!((group(&detail, "foot").1.click, piece(&detail, "cover").style.click), (None, None));
+    /// Everything that has a `click`, in the order of the drawing.
+    fn clicks(drawing: &Drawing) -> Vec<(&str, Click)> {
+        let all = drawing.cells.iter().flat_map(|cell| {
+            let (style, inner) = match &cell.what {
+                What::Group(inner, style) => (&style.0, clicks(inner)),
+                What::Piece(piece) => (&piece.style, Vec::new()),
+            };
+            style.click.map(|click| (cell.name.as_str(), click)).into_iter().chain(inner)
+        });
+        all.collect()
+    }
+
+    #[test]
+    fn a_click_on_the_player_opens_the_detail_view_if_the_file_says_nothing() {
+        assert_eq!(clicks(&glass().main.wide), [("bar", Click::Detail)]);
+        assert_eq!(clicks(&glass().detail.wide), [("bar", Click::Detail)]);
+
+        let layout = |view: &str| {
+            format!(
+                "[{view}.foot]\nlayout = \"art middle\"\n[{view}.art]\nlayout = \"cover title\"\n\
+                 [{view}.middle]\nlayout = \"controls seek\"\n[{view}.side]\nlayout = \"cover-2 time\"\n"
+            )
+        };
+        let main = |more: &str| {
+            let text = SMALL.replace("controls\nsettings", "foot\nside\nsettings");
+            let narrow = "[[main.narrow]]\nbelow = 900\n";
+            read(&format!("{text}{narrow}{}{more}", layout("main"))).unwrap_or_else(|p| panic!("{p}")).main
+        };
+        let silent = main("");
+        for drawing in [&silent.wide, &silent.narrow[0].1] {
+            assert_eq!(clicks(drawing), [("foot", Click::Detail), ("cover-2", Click::Detail)]);
+        }
+
+        let controls = main("[main.controls]\nclick = \"play\"").wide;
+        let expected = [("foot", Click::Detail), ("controls", Click::Play), ("cover-2", Click::Detail)];
+        assert_eq!(clicks(&controls), expected);
+        let detail = accepted(&format!("[detail]\nlayout = \"foot side\"\n{}", layout("detail"))).detail.wide;
+        assert_eq!(clicks(&detail), []);
+    }
+
+    #[test]
+    fn a_click_that_is_set_leaves_no_default_inside() {
+        for (word, click) in [("none", Click::None), ("play", Click::Play), ("detail", Click::Detail)] {
+            let text = SMALL.replace("controls\nsettings", "foot\nsettings");
+            let groups = "[main.middle]\nlayout = \"controls cover\"\n[main.foot]\nlayout = \"middle\"\n";
+            let main = read(&format!("{text}{groups}click = \"{word}\"")).unwrap().main.wide;
+            assert_eq!(clicks(&main), [("foot", click)], "{word}");
+        }
     }
 
     #[test]

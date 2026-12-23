@@ -61,6 +61,8 @@ Part A moves about 2,000 lines out of `src/app.rs`. It can be checked pixel by p
 | `src/theme/color.rs` | Colour maths and the colours of a song, moved from `src/ui.rs` |
 | `src/theme/layout.rs` | Sizes, drawings, `arrange` |
 | `src/theme/read.rs` | A format 2 file into a `Design`, with line numbers |
+| `src/theme/reader.rs` | Single values of a file, their positions and problems |
+| `src/theme/parts.rs` | What a drawing is made of: elements, styles, options, and how to read them |
 | `src/theme/old.rs` | Colour themes without `format`, moved from `src/theme_file.rs` |
 | `src/theme/files.rs` | Themes folder, watching, copying |
 | `src/theme/fonts.rs` | Checking font files and building `FontDefinitions` |
@@ -180,7 +182,7 @@ fn nothing_ends_up_outside_the_window() {
 
 ### Task 3: The reader and `glass.toml`
 
-**Files:** Create `src/theme/read.rs`, `src/theme/glass.toml`. Modify `src/theme/mod.rs`, `src/theme/layout.rs`.
+**Files:** Create `src/theme/read.rs`, `src/theme/reader.rs`, `src/theme/parts.rs`, `src/theme/glass.toml`. Modify `src/theme/mod.rs`, `src/theme/layout.rs`.
 
 **Interfaces:**
 - Consumes: Task 2's types and `parse_size`, `parse_layout`.
@@ -211,7 +213,7 @@ impl Design { pub fn with_old_colors(theme: CustomTheme) -> Design } // Glass's 
 Rules that the tests pin down:
 
 - Read into `toml::de::DeTable`; every message has the line of the key or value it is about. Syntax errors use the span of `toml`'s error.
-- Limits: 64 KB per file, groups three deep, names of small letters, digits, `-` and `_`, starting with a letter.
+- Limits: 64 KB per file, at most 8 narrow drawings per view, groups three deep, names of small letters, digits, `-` and `_`, starting with a letter.
 - A name in a layout is an element if the part before the first `-` is one, otherwise a group, and a group needs a section with a `layout`. Unknown name without a section: `"titel" is not an element, did you mean "title"?`, if one is at most two letters away.
 - `layout`, `rows`, `columns`, `narrow` and the names of the common keys cannot be names of groups.
 - A section whose name is in no drawing of its view, an unknown key, and a key that does nothing on this element are warnings.

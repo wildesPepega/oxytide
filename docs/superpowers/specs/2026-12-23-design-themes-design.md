@@ -372,9 +372,9 @@ playhead = "34%"
   other elements. Text that does not fit ends in "…".
 - `[[main.narrow]]` and `[[detail.narrow]]` give another drawing below a width:
   `below = 1100` plus its own `columns`, `rows` and `layout`. What is not given is
-  taken from the main drawing. Flood brings one for less than 900 points (no
-  cover column) and one for less than 640 (no `nav`; its entries move into a menu
-  button).
+  taken from the main drawing. A view can have at most 8 of them. Flood brings one
+  for less than 900 points (no cover column) and one for less than 640 (no `nav`;
+  its entries move into a menu button).
 - If the fixed sizes do not fit the window, they shrink in proportion, so nothing
   ever ends up outside. If `controls` still gets too little room, it moves its
   last buttons into a "…" menu.
@@ -383,10 +383,11 @@ playhead = "34%"
 
 Every group and every element can have `click` (`"detail"`, `"play"` or `"none"`)
 and `drag` (`"seek"` or `"none"`). They apply where nothing inside handles the
-mouse itself, such as a button or a link. If a file says nothing, `cover` has
-`click = "detail"` in the main view, and so does the group that contains
-`controls`. A theme in which nothing opens the detail view is allowed; the "…"
-menu and the key F open it in every theme. F is a new shortcut.
+mouse itself, such as a button or a link. If a file says nothing, two things in
+the main view have `click = "detail"`: the outermost group around `controls`, and
+`cover`. Neither gets it inside a group that already has a `click`. A theme in
+which nothing opens the detail view is allowed; the "…" menu and the key F open
+it in every theme. F is a new shortcut.
 
 ### What a file may leave out
 
@@ -447,10 +448,11 @@ format 2.
 
 `recipe = "glass"` is today's way to get colours from a cover: an accent, a dark
 tint for the panels and three colours for the wallpaper, with panels that get
-more opaque on bright covers. It gives the names `accent`, `panel`, `text`,
-`text_dim` and `wallpaper` instead of `dark`, `mid` and `light`, and takes the
-keys of today's `[colors]` for `source = "fixed"`. Glass uses it, so its colours
-are exactly the current ones. `flood` as a background needs `duo`.
+more opaque on bright covers. It gives the names `accent`, `panel`, `text` and
+`text_dim` instead of `dark`, `mid` and `light`, and takes the keys of today's
+`[colors]` for `source = "fixed"`. One of these keys, `wallpaper`, cannot be used
+as a colour elsewhere, because it holds up to three. Glass uses this recipe, so
+its colours are exactly the current ones. `flood` as a background needs `duo`.
 
 Text colours are moved towards black or white until their contrast to the ground
 below them is at least 4.5. For Flood this is checked on both sides of the front.

@@ -6,32 +6,13 @@ use eframe::egui::Color32;
 
 use super::layout::{Align, Length, Size};
 use super::old::parse_hex;
-use super::read::{Entry, Read, Reader, Section, Shape, Walk, BORDER, RADIUS, STYLE_KEYS};
+use super::reader::{find, words, Entry, Read, Reader, Section, Word, STYLE_KEYS};
 
+pub const RADIUS: RangeInclusive<f32> = 0.0..=64.0;
+pub const BORDER: RangeInclusive<f32> = 0.0..=8.0;
 const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
 /// The colours of the recipe "duo", and the background that needs it.
 pub const LATER_COLORS: &[&str] = &["dark", "mid", "light", "flood"];
-
-/// A closed set of words that a theme file picks from.
-pub trait Word: Copy + 'static {
-    const WORDS: &'static [(&'static str, Self)];
-}
-
-macro_rules! words {
-    ($(#[$note:meta])* $name:ident { $($variant:ident = $word:literal),+ $(,)? }) => {
-        $(#[$note])*
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        pub enum $name {
-            $($variant),+
-        }
-
-        impl Word for $name {
-            const WORDS: &'static [(&'static str, Self)] = &[$(($word, Self::$variant)),+];
-        }
-    };
-}
-
-pub(super) use words;
 
 words!(Element {
     Content = "content",
@@ -98,9 +79,12 @@ words!(
     }
 );
 
-impl Word for Align {
-    const WORDS: &'static [(&'static str, Self)] =
-        &[("start", Self::Start), ("center", Self::Center), ("end", Self::End)];
+/// What a file says once for all backgrounds and gaps.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shape {
+    pub radius: f32,
+    pub gap: f32,
+    pub border: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -184,7 +168,7 @@ impl Style {
 }
 
 impl<'a> Reader<'a> {
-    pub fn piece(&mut self, walk: &Walk<'a>, element: Element, section: &Section<'a>) -> Read<Piece> {
+    pub fn piece(&mut self, element: Element, section: &Section<'a>, shape: Shape) -> Read<Piece> {
         let is_text = matches!(element, Element::Title | Element::Artist | Element::Time | Element::Status);
         let mut keys = STYLE_KEYS.to_vec();
         if element != Element::Cover {
@@ -204,12 +188,8 @@ impl<'a> Reader<'a> {
         });
         self.check_keys(section, &keys)?;
 
-        let mut style = self.style(section, Some(element), walk.shape)?;
-        if element == Element::Cover {
-            if walk.name == "main" {
-                style.click = style.click.or(Some(Click::Detail));
-            }
-        } else {
+        let mut style = self.style(section, Some(element), shape)?;
+        if element != Element::Cover {
             style.color = section.get("color").map(|entry| self.color(entry)).transpose()?;
         }
         if is_text {
@@ -323,12 +303,4 @@ impl<'a> Reader<'a> {
 fn percent(text: &str) -> Option<f32> {
     let share: f32 = text.strip_suffix('%')?.parse().ok()?;
     (0.0..=100.0).contains(&share).then_some(share / 100.0)
-}
-
-pub fn words_of<T: Word>() -> impl Iterator<Item = &'static str> {
-    T::WORDS.iter().map(|(word, _)| *word)
-}
-
-pub fn find<T: Word>(text: &str) -> Option<T> {
-    T::WORDS.iter().find(|(word, _)| *word == text).map(|(_, value)| *value)
 }

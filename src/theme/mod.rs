@@ -8,6 +8,8 @@ pub mod old;
 mod parts;
 #[allow(dead_code)]
 mod read;
+#[allow(dead_code)]
+mod reader;
 
 use std::cell::Cell;
 
