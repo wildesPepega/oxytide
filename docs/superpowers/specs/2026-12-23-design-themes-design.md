@@ -1,6 +1,6 @@
 # New look and full theme files
 
-Date: 2026-12-23 · Status: draft, waiting for approval
+Date: 2026-12-23 · Status: approved
 
 ## Why
 
