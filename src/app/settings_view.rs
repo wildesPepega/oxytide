@@ -68,8 +68,8 @@ impl App {
         }
         let frame = egui::Frame::new()
             .fill(l.panel_solid)
-            .stroke(egui::Stroke::new(1.0_f32, l.edge))
-            .corner_radius(egui::CornerRadius::same(18))
+            .stroke(l.outline())
+            .corner_radius(l.round(18.0))
             .inner_margin(egui::Margin::same(0));
         let modal = egui::Modal::new(egui::Id::new("settings_modal")).frame(frame).show(ctx, |ui| {
             let screen = ctx.screen_rect().size();
@@ -1173,11 +1173,11 @@ fn usage_bar(ui: &mut Ui, share: f32) {
     let l = look();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 3.0, ui::with_alpha(l.text, 20));
+    p.rect_filled(rect, l.round(3.0), ui::with_alpha(l.text, 20));
     let color = if share > 0.9 { l.warn } else { l.accent };
     let mut filled = rect;
     filled.set_width(rect.width() * share);
-    p.rect_filled(filled, 3.0, color);
+    p.rect_filled(filled, l.round(3.0), color);
 }
 
 /// "44.1 kHz", "96 kHz".

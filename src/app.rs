@@ -2766,11 +2766,11 @@ impl App {
         let border = if focused {
             egui::Stroke::new(1.5_f32, l.accent)
         } else if hovered {
-            egui::Stroke::new(1.0_f32, ui::with_alpha(l.accent, 110))
+            egui::Stroke::new(l.border, ui::with_alpha(l.accent, 110))
         } else {
-            egui::Stroke::new(1.0_f32, l.edge)
+            l.outline()
         };
-        let round = ui::corners(HEADER_HEIGHT);
+        let round = l.pill(HEADER_HEIGHT);
         let back = mid.interact(field, search_id.with("capsule"), egui::Sense::click());
         mid.painter().rect_filled(field, round, if hovered || focused { l.card_hover } else { l.card });
         mid.painter().rect_stroke(field, round, border, egui::StrokeKind::Inside);
@@ -2861,7 +2861,7 @@ impl App {
                 let ring = settings_tile.expand(2.0 + phase * 12.0);
                 let alpha = ((1.0 - phase) * 200.0) as u8;
                 let color = egui::Color32::from_rgba_unmultiplied(l.accent.r(), l.accent.g(), l.accent.b(), alpha);
-                ui.painter().rect_stroke(ring, 12.0_f32 + phase * 6.0, egui::Stroke::new(2.0_f32, color), egui::StrokeKind::Outside);
+                ui.painter().rect_stroke(ring, l.round(12.0 + phase * 6.0), egui::Stroke::new(2.0_f32, color), egui::StrokeKind::Outside);
                 ui.ctx().request_repaint();
             } else if t < 0.0 {
                 ui.ctx().request_repaint_after(Duration::from_secs_f32(-t));
@@ -2889,11 +2889,11 @@ impl App {
         let (in_jam, connecting) = (self.in_jam(), self.jam_connecting());
         let area = egui::Area::new(egui::Id::new("profile_menu"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-ui::GAP, self.avatar_rect.bottom() + 8.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-l.gap, self.avatar_rect.bottom() + 8.0))
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .fill(l.panel_solid)
-                    .corner_radius(egui::CornerRadius::same(14))
+                    .corner_radius(l.round(14.0))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(210.0);
@@ -3104,6 +3104,7 @@ impl App {
 
     /// `bar` is the whole card, below everything on it.
     fn player_bar(&mut self, ui: &mut egui::Ui, bar: &egui::Response) {
+        let l = look();
         let current = self.current.clone();
         if let Some(url) = current.as_ref().and_then(|t| t.cover_url(COVER_NOW)) {
             self.request_cover(&url);
@@ -3157,7 +3158,7 @@ impl App {
             cover_rect = cover_resp.rect;
             if now_resp.as_ref().is_some_and(|r| r.hovered() || bar.hovered()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                ui.painter().rect_filled(cover_rect, 8.0, Color32::from_black_alpha(130));
+                ui.painter().rect_filled(cover_rect, l.round(8.0), Color32::from_black_alpha(130));
                 ui::paint_icon(
                     ui.painter(),
                     cover_rect.center(),
@@ -3174,7 +3175,7 @@ impl App {
                     .as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone());
                 want_album = title_link(ui, RichText::new(title).strong().size(15.0), current.as_ref());
                 if let Some(track) = &current {
-                    want_artist = artist_links(ui, &track.artist_list(), 13.0, look().text_dim);
+                    want_artist = artist_links(ui, &track.artist_list(), 13.0, l.text_dim);
                 }
                 let mut meta = Vec::new();
                 match self.cfg.transition {
@@ -3183,12 +3184,12 @@ impl App {
                     TransitionMode::Crossfade | TransitionMode::Off => {}
                 }
                 if let Some(n) = self.jam_people() {
-                    let text = RichText::new(format!("{}  JAM · {n} LISTENING", icons::USERS_THREE)).size(10.5).color(look().accent);
+                    let text = RichText::new(format!("{}  JAM · {n} LISTENING", icons::USERS_THREE)).size(10.5).color(l.accent);
                     let jam = ui.add(egui::Label::new(text).sense(egui::Sense::click()).truncate());
                     pointer_on_hover(&jam);
                     want_jam |= jam.on_hover_text("Open the jam").clicked();
                 } else if !meta.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(meta.join("  ·  ")).size(10.5).color(look().accent)).truncate());
+                    ui.add(egui::Label::new(RichText::new(meta.join("  ·  ")).size(10.5).color(l.accent)).truncate());
                 }
             });
         }
@@ -3246,7 +3247,7 @@ impl App {
                 let shown = if self.scrubbing { self.scrub } else { self.position };
                 let time = |ui: &mut egui::Ui, secs: f64, align: egui::Align| {
                     ui.allocate_ui_with_layout(egui::vec2(time_w, 20.0), egui::Layout::left_to_right(egui::Align::Center).with_main_align(align), |ui| {
-                        ui.label(RichText::new(format_duration(secs)).size(11.5).color(look().text_dim));
+                        ui.label(RichText::new(format_duration(secs)).size(11.5).color(l.text_dim));
                     });
                 };
                 time(ui, shown, egui::Align::Max);
@@ -3298,7 +3299,7 @@ impl App {
             };
             let mute_tip = if self.cfg.volume <= 0.0 { "Unmute (M)" } else { "Mute (M)" };
             let speaker = ui
-                .add(egui::Label::new(RichText::new(speaker).size(18.0).color(look().text_dim)).sense(egui::Sense::click()))
+                .add(egui::Label::new(RichText::new(speaker).size(18.0).color(l.text_dim)).sense(egui::Sense::click()))
                 .on_hover_text(mute_tip);
             pointer_on_hover(&speaker);
             want_mute |= speaker.clicked();
@@ -3389,8 +3390,8 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(l.panel_solid)
-                    .stroke(egui::Stroke::new(1.0_f32, l.edge))
-                    .corner_radius(egui::CornerRadius::same(16))
+                    .stroke(l.outline())
+                    .corner_radius(l.round(16.0))
                     .inner_margin(egui::Margin::same(8))
                     .shadow(ui.visuals().popup_shadow)
                     .show(ui, |ui| {
@@ -3416,7 +3417,7 @@ impl App {
                             pointer_on_hover(&resp);
                             let hovered = ui.rect_contains_pointer(row);
                             if hovered {
-                                ui.painter().rect_filled(row, 10.0, l.card_hover);
+                                ui.painter().rect_filled(row, l.round(10.0), l.card_hover);
                             }
                             let mid = row.center().y;
                             ui::paint_icon(
@@ -3874,14 +3875,14 @@ impl App {
                             };
                             if let Some(id) = shown {
                                 egui::Image::new(egui::load::SizedTexture::new(id, rect.size()))
-                                    .corner_radius(10.0)
+                                    .corner_radius(l.round(10.0))
                                     .paint_at(ui, rect);
                             } else {
-                                ui.painter().rect_filled(rect, 10.0, l.card_hover);
+                                ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
                                 ui::paint_icon(ui.painter(), rect.center(), icons::IMAGE, 30.0, l.text_dim, egui::FontFamily::Proportional);
                             }
                             if resp.hovered() {
-                                ui.painter().rect_filled(rect, 10.0, Color32::from_black_alpha(90));
+                                ui.painter().rect_filled(rect, l.round(10.0), Color32::from_black_alpha(90));
                                 ui::paint_icon(ui.painter(), rect.center(), icons::PENCIL_SIMPLE, 24.0, Color32::WHITE, egui::FontFamily::Proportional);
                             }
                             let mut pick = resp.on_hover_text("Choose a cover image").clicked();
@@ -4373,7 +4374,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let url = artist.picture_url(320);
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::click());
-                    paint_cover_r(ui, &self.textures, url.as_deref(), rect, 75.0);
+                    paint_cover_r(ui, &self.textures, url.as_deref(), rect, 75.0.into());
                     pointer_on_hover(&resp);
                     if resp.clicked() {
                         open_artist = Some(artist.clone());
@@ -4493,7 +4494,7 @@ impl App {
         let mut create = false;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(130.0, 130.0), egui::Sense::hover());
-            paint_cover_r(ui, &self.textures, st.cover.as_deref(), rect, 10.0);
+            paint_cover_r(ui, &self.textures, st.cover.as_deref(), rect, l.round(10.0));
             ui.add_space(14.0);
             ui.vertical(|ui| {
                 ui.add_space(4.0);
@@ -4596,7 +4597,7 @@ impl App {
         let mut share = false;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::hover());
-            paint_cover_r(ui, &self.textures, pic.as_deref(), rect, 75.0);
+            paint_cover_r(ui, &self.textures, pic.as_deref(), rect, 75.0.into());
             ui.add_space(14.0);
             ui.vertical(|ui| {
                 ui.add_space(26.0);
@@ -4779,7 +4780,7 @@ impl App {
             self.cover_flood_secs,
             self.cfg.cover_effect,
             |ui, rect| {
-                paint_cover_r(ui, textures, url.as_deref(), rect, 14.0);
+                paint_cover_r(ui, textures, url.as_deref(), rect, look().round(14.0));
             },
         );
 
@@ -5133,7 +5134,7 @@ impl App {
         }
         egui::Area::new(egui::Id::new("offline_pill"))
             // in the top bar, left of the settings button
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-(ui::GAP + 58.0), 21.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-(l.gap + 58.0), 21.0))
             .interactable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -5142,15 +5143,16 @@ impl App {
                 let size = egui::vec2(galley.size().x + 44.0, 26.0);
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let p = ui.painter();
-                let round = ui::corners(size.y);
+                let round = l.pill(size.y);
                 p.rect_filled(rect, round, ui::with_alpha(l.panel_solid, 220));
-                p.rect_stroke(rect, round, egui::Stroke::new(1.0_f32, l.edge), egui::StrokeKind::Inside);
+                p.rect_stroke(rect, round, l.outline(), egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 17.0, rect.center().y), icons::WIFI_SLASH, 14.0, l.text_dim, egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, l.text_dim);
             });
     }
 
     fn status_toast(&mut self, ctx: &egui::Context) {
+        let l = look();
         const LIFE: f32 = 3.6;
         let Some((message, at)) = &self.toast else {
             return;
@@ -5169,24 +5171,24 @@ impl App {
         let (icon, tone) = toast_kind(message);
         let fade = |c: Color32, a: f32| ui::with_alpha(c, (a * alpha).clamp(0.0, 255.0) as u8);
         egui::Area::new(egui::Id::new("toast"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -(PLAYER_HEIGHT + ui::GAP * 3.0) + (1.0 - appear) * 10.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -(PLAYER_HEIGHT + l.gap * 3.0) + (1.0 - appear) * 10.0))
             .interactable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let galley = ui.painter().layout(
                     message.clone(),
                     egui::FontId::proportional(13.5),
-                    fade(look().text, 255.0),
+                    fade(l.text, 255.0),
                     (ctx.screen_rect().width() - 140.0).clamp(160.0, 440.0),
                 );
                 let size = egui::vec2(galley.size().x + 58.0, galley.size().y.max(18.0) + 20.0);
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let p = ui.painter();
-                let round = egui::CornerRadius::same(14);
-                p.rect_filled(rect, round, fade(look().panel_solid, 240.0));
-                p.rect_stroke(rect, round, egui::Stroke::new(1.0_f32, fade(look().text, 26.0)), egui::StrokeKind::Inside);
+                let round = l.round(14.0);
+                p.rect_filled(rect, round, fade(l.panel_solid, 240.0));
+                p.rect_stroke(rect, round, egui::Stroke::new(l.border, fade(l.text, 26.0)), egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
-                p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(look().text, 255.0));
+                p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
             });
         ctx.request_repaint();
     }
@@ -5456,7 +5458,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                let g = ui::GAP;
+                let g = look().gap;
                 let screen = ui.max_rect();
                 if !logged_in {
                     self.login_view(ui, screen);
@@ -5715,7 +5717,7 @@ fn paint_cover(
     url: Option<&str>,
     rect: egui::Rect,
 ) {
-    paint_cover_r(ui, textures, url, rect, 8.0);
+    paint_cover_r(ui, textures, url, rect, look().round(8.0));
 }
 
 fn paint_cover_r(
@@ -5723,7 +5725,7 @@ fn paint_cover_r(
     textures: &Textures,
     url: Option<&str>,
     rect: egui::Rect,
-    radius: f32,
+    radius: egui::CornerRadius,
 ) {
     match url.and_then(|u| textures.get(u)) {
         Some(tex) => {
@@ -5822,12 +5824,12 @@ fn rewind_artist_row(ui: &mut egui::Ui, textures: &Textures, rank: usize, artist
     pointer_on_hover(&resp);
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, 10.0, l.card);
+        p.rect_filled(rect, l.round(10.0), l.card);
     }
     let mid = rect.center().y;
     p.text(egui::pos2(rect.left() + 20.0, mid), egui::Align2::CENTER_CENTER, rank.to_string(), egui::FontId::proportional(14.0), l.text_dim);
     let url = artist.picture_url(160);
-    paint_cover_r(ui, textures, url.as_deref(), egui::Rect::from_center_size(egui::pos2(rect.left() + 60.0, mid), egui::vec2(38.0, 38.0)), 19.0);
+    paint_cover_r(ui, textures, url.as_deref(), egui::Rect::from_center_size(egui::pos2(rect.left() + 60.0, mid), egui::vec2(38.0, 38.0)), 19.0.into());
     if let Some(u) = url {
         want.push(u);
     }
@@ -5855,7 +5857,7 @@ fn month_bars(ui: &mut egui::Ui, rewind: &crate::model::Rewind, picked: Option<u
         let resp = ui.interact(hit, ui.id().with(("month_bar", i)), egui::Sense::click());
         let on = picked == Some(month) || resp.hovered();
         let color = if streams == 0 { ui::with_alpha(l.text_dim, 40) } else if on { l.accent } else { ui::with_alpha(l.accent, 150) };
-        ui.painter().rect_filled(bar, 5.0, color);
+        ui.painter().rect_filled(bar, l.round(5.0), color);
         ui.painter().text(egui::pos2(x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, *name, egui::FontId::proportional(11.5), if on { l.text } else { l.text_dim });
         if streams > 0 {
             pointer_on_hover(&resp);
@@ -6037,7 +6039,7 @@ fn track_row(
     if is_current {
         ui::paint_current_row(painter, rect);
     } else if hovered {
-        painter.rect_filled(rect, 10.0, l.card);
+        painter.rect_filled(rect, l.round(10.0), l.card);
     }
     let mid = rect.center().y;
     let num_pos = egui::pos2(rect.left() + 24.0, mid);
@@ -6277,7 +6279,7 @@ fn queue_row(
         ui::paint_current_row(ui.painter(), rect);
     } else if hovered {
         pointer_on_hover(&resp);
-        ui.painter().rect_filled(rect, 10.0, l.card);
+        ui.painter().rect_filled(rect, l.round(10.0), l.card);
     }
     let url = track.cover_url(COVER_ROW);
     let cover_rect = egui::Rect::from_center_size(
@@ -6358,7 +6360,7 @@ fn import_row(
     if selectable {
         pointer_on_hover(&resp);
         if resp.hovered() {
-            ui.painter().rect_filled(rect, 10.0, l.card);
+            ui.painter().rect_filled(rect, l.round(10.0), l.card);
         }
     }
     let mid = rect.center().y;
@@ -6434,7 +6436,7 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
     pointer_on_hover(&resp);
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 8.0, l.card_hover);
+        ui.painter().rect_filled(rect, l.round(8.0), l.card_hover);
     }
     ui::paint_icon(
         ui.painter(),
@@ -6457,7 +6459,7 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
 /// The green-to-cyan "liked songs" tile with a heart.
 fn liked_art(ui: &mut egui::Ui, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    paint_liked_art(ui.painter(), rect, 12.0, 0);
+    paint_liked_art(ui.painter(), rect, look().round(12.0), 0);
     resp
 }
 
@@ -6465,7 +6467,7 @@ fn liked_art(ui: &mut egui::Ui, size: f32) -> egui::Response {
 /// like every other cover (so hover overlays line up with it).
 /// `dim`: black overlay strength (0‥255), baked into the colours so it covers
 /// exactly the same area as the art, down to the last edge pixel.
-fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: f32, dim: u8) {
+fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: egui::CornerRadius, dim: u8) {
     // the tile wears the colours of the wallpaper, so it follows the song like everything else
     let [a, mid, b] = ui::liked_colors();
     // colour at a point: bilinear blend of the four corner colours
@@ -6484,7 +6486,7 @@ fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: f32, dim: 
         Color32::from_rgb((f32::from(c.r()) * keep) as u8, (f32::from(c.g()) * keep) as u8, (f32::from(c.b()) * keep) as u8)
     };
     // outline of the rounded rectangle, as a fan around the centre
-    let r = radius.min(rect.width() * 0.5).max(0.0);
+    let r = f32::from(radius.nw).min(rect.width() * 0.5);
     let corners = [
         (egui::pos2(rect.right() - r, rect.top() + r), -90.0f32),
         (egui::pos2(rect.right() - r, rect.bottom() - r), 0.0),
@@ -6564,7 +6566,7 @@ fn playing_bars(ui: &egui::Ui, center: egui::Pos2, height: f32, color: Color32, 
                 egui::pos2(x - height * 0.09, center.y + height * 0.5 - h),
                 egui::pos2(x + height * 0.09, center.y + height * 0.5),
             ),
-            1.0,
+            look().round(1.0),
             color,
         );
     }
@@ -6630,13 +6632,13 @@ fn media_card(
     pointer_on_hover(&resp);
     let hovered = ui.rect_contains_pointer(rect);
     if hovered {
-        ui.painter().rect_filled(rect, 14.0, l.card);
+        ui.painter().rect_filled(rect, l.round(14.0), l.card);
     }
     let art = egui::Rect::from_min_size(rect.min + egui::vec2(16.0, 14.0), egui::vec2(img, img));
     if liked {
-        paint_liked_art(ui.painter(), art, 12.0, 0);
+        paint_liked_art(ui.painter(), art, look().round(12.0), 0);
     } else {
-        paint_cover_r(ui, textures, url, art, if round { img / 2.0 } else { 12.0 });
+        paint_cover_r(ui, textures, url, art, if round { (img / 2.0).into() } else { l.round(12.0) });
     }
 
     let mut action = None;
@@ -6688,13 +6690,14 @@ fn top_tile(
     color: Color32,
     family: egui::FontFamily,
 ) {
+    let l = look();
     let (fill, edge) = ui::glass_colors(hovered, active);
     let painter = ui.painter();
-    let radius = egui::CornerRadius::same(14);
+    let radius = l.round(14.0);
     painter.rect_filled(tile, radius, fill);
-    painter.rect_stroke(tile, radius, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    painter.rect_stroke(tile, radius, egui::Stroke::new(l.border, edge), egui::StrokeKind::Inside);
     // the icon takes a little of the accent too
-    let ink = if active { color } else { ui::lerp_color(color, look().accent, if hovered { 0.5 } else { 0.3 }) };
+    let ink = if active { color } else { ui::lerp_color(color, l.accent, if hovered { 0.5 } else { 0.3 }) };
     ui::paint_icon(painter, tile.center(), icon, size, ink, family);
 }
 
@@ -6706,15 +6709,15 @@ fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
     let resp = if reveal < 0.5 { resp.on_hover_text("Home") } else { resp };
     let hovered = ui.rect_contains_pointer(rect);
     if active {
-        ui.painter().rect_filled(rect, 10.0, l.card_hover);
+        ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
     } else if hovered {
-        ui.painter().rect_filled(rect, 10.0, l.card);
+        ui.painter().rect_filled(rect, l.round(10.0), l.card);
     }
     let art_x = ((LIBRARY_COLLAPSED - 16.0 - 46.0) * 0.5).floor();
     let art = egui::Rect::from_min_size(rect.min + egui::vec2(art_x, 6.0), egui::vec2(46.0, 46.0));
     let fill = if active { ui::with_alpha(l.accent, 46) } else { l.card_hover };
-    ui.painter().rect_filled(art, 8.0, fill);
-    ui.painter().rect_stroke(art, 8.0, egui::Stroke::new(1.0_f32, if active { ui::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(art, l.round(8.0), fill);
+    ui.painter().rect_stroke(art, l.round(8.0), egui::Stroke::new(l.border, if active { ui::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
     let (color, family) = if active { (l.accent, ui::fill_family()) } else { (l.text, egui::FontFamily::Proportional) };
     ui::paint_icon(ui.painter(), art.center(), icons::HOUSE, 24.0, color, family);
     if reveal > 0.05 {
@@ -6748,9 +6751,9 @@ fn library_row(
     let resp = if reveal < 0.5 { resp.on_hover_text(title) } else { resp };
     let hovered = ui.rect_contains_pointer(rect);
     if selected {
-        ui.painter().rect_filled(rect, 10.0, l.card_hover);
+        ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
     } else if hovered {
-        ui.painter().rect_filled(rect, 10.0, l.card);
+        ui.painter().rect_filled(rect, l.round(10.0), l.card);
     }
     // centred in the collapsed sidebar: (72 − 2 × 8 padding − 46) / 2
     let art_x = ((LIBRARY_COLLAPSED - 16.0 - 46.0) * 0.5).floor();
@@ -6766,11 +6769,11 @@ fn library_row(
         0
     };
     if liked {
-        paint_liked_art(ui.painter(), art, 8.0, dim);
+        paint_liked_art(ui.painter(), art, look().round(8.0), dim);
     } else {
-        paint_cover_r(ui, textures, cover_url, art, 8.0);
+        paint_cover_r(ui, textures, cover_url, art, l.round(8.0));
         if dim > 0 {
-            ui.painter().rect_filled(art, 8.0, Color32::from_black_alpha(dim));
+            ui.painter().rect_filled(art, l.round(8.0), Color32::from_black_alpha(dim));
         }
     }
 

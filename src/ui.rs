@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use eframe::egui::{
-    self, Rect, Align2, Color32, CornerRadius, FontFamily, FontId, Response, Sense, Stroke, TextStyle, Ui,
+    self, Rect, Align2, Color32, FontFamily, FontId, Response, Sense, Stroke, TextStyle, Ui,
 };
 pub use egui_phosphor::regular as icons;
 
@@ -542,16 +542,11 @@ fn paint_palette_glow(painter: &egui::Painter, rect: Rect, colors: &[Color32; 3]
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Spacing between the floating cards and the window edges.
-pub const GAP: f32 = 12.0;
-/// Corner radius of the floating cards.
-pub const CARD_RADIUS: u8 = 16;
-
 /// Paint a floating glass card.
 pub fn paint_card(painter: &egui::Painter, rect: Rect, fill: Color32) {
-    let radius = CornerRadius::same(CARD_RADIUS);
+    let radius = look().round(16.0);
     painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, look().edge), egui::StrokeKind::Inside);
+    painter.rect_stroke(rect, radius, look().outline(), egui::StrokeKind::Inside);
 }
 
 /// Family with the filled Phosphor glyphs (play, heart, …).
@@ -600,9 +595,9 @@ pub fn apply_visuals(ctx: &egui::Context) {
     v.window_fill = l.panel_solid;
     v.extreme_bg_color = lerp_color(l.panel_solid, l.glare, 0.055);
     v.faint_bg_color = l.card;
-    v.window_stroke = Stroke::new(1.0_f32, l.edge);
-    v.window_corner_radius = CornerRadius::same(14);
-    v.menu_corner_radius = CornerRadius::same(12);
+    v.window_stroke = l.outline();
+    v.window_corner_radius = l.round(14.0);
+    v.menu_corner_radius = l.round(12.0);
     v.override_text_color = None;
     v.hyperlink_color = l.accent;
     v.warn_fg_color = l.warn;
@@ -612,30 +607,30 @@ pub fn apply_visuals(ctx: &egui::Context) {
     v.window_shadow = egui::Shadow { offset: [0, 10], blur: 34, spread: 0, color: Color32::from_black_alpha(130) };
     v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 26, spread: 0, color: Color32::from_black_alpha(120) };
 
-    let radius = CornerRadius::same(10);
+    let radius = l.round(10.0);
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = l.card;
     w.noninteractive.weak_bg_fill = l.card;
-    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, l.edge);
+    w.noninteractive.bg_stroke = l.outline();
     w.noninteractive.corner_radius = radius;
     w.noninteractive.fg_stroke = Stroke::new(1.0_f32, l.text);
 
     w.inactive.bg_fill = l.card;
     w.inactive.weak_bg_fill = l.card;
-    w.inactive.bg_stroke = Stroke::new(1.0_f32, l.edge);
+    w.inactive.bg_stroke = l.outline();
     w.inactive.corner_radius = radius;
     w.inactive.fg_stroke = Stroke::new(1.0_f32, l.text);
 
     w.hovered.bg_fill = l.card_hover;
     w.hovered.weak_bg_fill = l.card_hover;
-    w.hovered.bg_stroke = Stroke::new(1.0_f32, l.edge);
+    w.hovered.bg_stroke = l.outline();
     w.hovered.corner_radius = radius;
     w.hovered.fg_stroke = Stroke::new(1.5_f32, l.text);
 
     // pressed: a lighter frosted surface. egui also takes bold text colour from here.
     w.active.bg_fill = with_alpha(l.glare, 42);
     w.active.weak_bg_fill = with_alpha(l.glare, 42);
-    w.active.bg_stroke = Stroke::new(1.0_f32, l.accent);
+    w.active.bg_stroke = Stroke::new(l.border, l.accent);
     w.active.corner_radius = radius;
     w.active.fg_stroke = Stroke::new(1.5_f32, l.glare);
 
@@ -701,8 +696,8 @@ pub fn keycap(ui: &mut Ui, key: &str) {
     let l = look();
     egui::Frame::new()
         .fill(l.card_hover)
-        .stroke(Stroke::new(1.0_f32, l.line))
-        .corner_radius(CornerRadius::same(5))
+        .stroke(Stroke::new(l.border, l.line))
+        .corner_radius(l.round(5.0))
         .inner_margin(egui::Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(key).size(12.0).color(l.text));
@@ -711,14 +706,15 @@ pub fn keycap(ui: &mut Ui, key: &str) {
 
 /// A highlighted row (current track): frosted surface with an accent bar.
 pub fn paint_current_row(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(10), look().card_hover);
+    let l = look();
+    painter.rect_filled(rect, l.round(10.0), l.card_hover);
     painter.rect_filled(
         Rect::from_min_size(
             egui::pos2(rect.left(), rect.top() + 10.0),
             egui::vec2(3.0, rect.height() - 20.0),
         ),
-        2.0,
-        look().accent,
+        l.round(2.0),
+        l.accent,
     );
 }
 
@@ -795,12 +791,6 @@ pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
 }
 
 /// A rounded text button with an optional leading icon.
-/// The corners of a button, field or chip `height` high: in the proportion of the home button's
-/// (14 on 44), so that they all have the same shape instead of some being capsules.
-pub fn corners(height: f32) -> CornerRadius {
-    CornerRadius::same((height * 14.0 / 44.0).round() as u8)
-}
-
 pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
     let l = look();
     let width = ui
@@ -826,7 +816,7 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(14.0), ink);
     let p = ui.painter();
-    p.rect_filled(rect, corners(rect.height()), fill);
+    p.rect_filled(rect, l.pill(rect.height()), fill);
     let mut x = rect.left() + 16.0;
     if !icon.is_empty() {
         let family = if primary { fill_family() } else { FontFamily::Proportional };
@@ -885,7 +875,7 @@ fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: 
     } else {
         (1.0_f32, glass_colors(false, false).1)
     };
-    let radius = CornerRadius::same(12);
+    let radius = l.round(12.0);
     ui.painter().rect_filled(rect, radius, fill);
     ui.painter().rect_stroke(rect, radius, Stroke::new(stroke, edge), egui::StrokeKind::Inside);
 
@@ -933,29 +923,30 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
         knob = with_alpha(knob, 140);
     }
     let p = ui.painter();
-    let radius = corners(rect.height());
+    let radius = l.pill(rect.height());
     p.rect_filled(rect, radius, fill);
     if t < 0.99 {
-        p.rect_stroke(rect, radius, Stroke::new(1.0_f32, with_alpha(l.edge, ((1.0 - t) * 255.0) as u8)), egui::StrokeKind::Inside);
+        p.rect_stroke(rect, radius, Stroke::new(l.border, with_alpha(l.edge, ((1.0 - t) * 255.0) as u8)), egui::StrokeKind::Inside);
     }
     let x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
     let knob_rect = Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(17.0, 17.0));
-    p.rect_filled(knob_rect, corners(knob_rect.height()), knob);
+    p.rect_filled(knob_rect, l.pill(knob_rect.height()), knob);
     resp
 }
 
 /// A glass button with an icon and a label, the height of the segmented control.
 pub fn glass_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), look().text).size().x;
+    let l = look();
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), l.text).size().x;
     let icon_w = if icon.is_empty() { 0.0 } else { 26.0 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(text_w + icon_w + 34.0, 38.0), Sense::click());
     pointer_on_hover(&resp);
     let (fill, edge) = glass_colors(resp.hovered(), false);
     let p = ui.painter();
-    let radius = corners(rect.height());
+    let radius = l.pill(rect.height());
     p.rect_filled(rect, radius, fill);
-    p.rect_stroke(rect, radius, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
-    let ink = lerp_color(look().text, look().accent, if resp.hovered() { 0.5 } else { 0.3 });
+    p.rect_stroke(rect, radius, Stroke::new(l.border, edge), egui::StrokeKind::Inside);
+    let ink = lerp_color(l.text, l.accent, if resp.hovered() { 0.5 } else { 0.3 });
     let mut x = rect.left() + 17.0;
     if !icon.is_empty() {
         paint_icon(p, egui::pos2(x + 8.0, rect.center().y), icon, 17.0, ink, FontFamily::Proportional);
@@ -977,8 +968,8 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 38.0), Sense::hover());
     let (fill, edge) = glass_colors(false, false);
     let p = ui.painter();
-    p.rect_filled(rect, corners(rect.height()), fill);
-    p.rect_stroke(rect, corners(rect.height()), Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    p.rect_filled(rect, l.pill(rect.height()), fill);
+    p.rect_stroke(rect, l.pill(rect.height()), Stroke::new(l.border, edge), egui::StrokeKind::Inside);
 
     // where each segment is, and the highlight gliding to the chosen one
     let mut x = rect.left() + 3.0;
@@ -1006,8 +997,8 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
         _ => rect,
     };
     let p = ui.painter();
-    p.rect_filled(mark, corners(mark.height()), with_alpha(lerp_color(l.panel_solid, l.accent, 0.34), 255));
-    p.rect_stroke(mark, corners(mark.height()), Stroke::new(1.0_f32, with_alpha(l.accent, 150)), egui::StrokeKind::Inside);
+    p.rect_filled(mark, l.pill(mark.height()), with_alpha(lerp_color(l.panel_solid, l.accent, 0.34), 255));
+    p.rect_stroke(mark, l.pill(mark.height()), Stroke::new(l.border, with_alpha(l.accent, 150)), egui::StrokeKind::Inside);
 
     let mut clicked = None;
     for (i, (slot, label)) in slots.iter().zip(labels).enumerate() {
@@ -1030,12 +1021,13 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
 
 /// The small accent badge for what is still being tried out.
 pub fn beta(ui: &mut Ui) -> Response {
+    let l = look();
     let font = FontId::proportional(9.5);
-    let text = ui.painter().layout_no_wrap("BETA".to_string(), font, look().on_accent);
+    let text = ui.painter().layout_no_wrap("BETA".to_string(), font, l.on_accent);
     let (rect, resp) = ui.allocate_exact_size(text.size() + egui::vec2(10.0, 4.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, corners(rect.height()), look().accent);
-    p.galley(rect.center() - text.size() / 2.0, text, look().on_accent);
+    p.rect_filled(rect, l.pill(rect.height()), l.accent);
+    p.galley(rect.center() - text.size() / 2.0, text, l.on_accent);
     resp
 }
 
@@ -1052,7 +1044,7 @@ pub fn pill(ui: &mut Ui, label: &str, active: bool, width: f32) -> Response {
         (l.card, l.text_dim)
     };
     let p = ui.painter();
-    p.rect_filled(rect, corners(rect.height()), fill);
+    p.rect_filled(rect, l.pill(rect.height()), fill);
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1073,17 +1065,17 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool, badge: Opt
     pointer_on_hover(&resp);
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, CornerRadius::same(10), l.card_hover);
+        p.rect_filled(rect, l.round(10.0), l.card_hover);
         p.rect_filled(
             egui::Rect::from_min_size(
                 egui::pos2(rect.left(), rect.top() + 8.0),
                 egui::vec2(3.0, rect.height() - 16.0),
             ),
-            2.0,
+            l.round(2.0),
             l.accent,
         );
     } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(10), l.card);
+        p.rect_filled(rect, l.round(10.0), l.card);
     }
     let ink = if selected { l.text } else { l.text_dim };
     paint_icon(
@@ -1108,7 +1100,7 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool, badge: Opt
             egui::pos2(rect.right() - size.x * 0.5 - 8.0, rect.center().y),
             size,
         );
-        p.rect_filled(r, corners(r.height()), l.accent);
+        p.rect_filled(r, l.pill(r.height()), l.accent);
         p.galley(r.center() - galley.size() * 0.5, galley, l.on_accent);
     }
     resp
@@ -1138,12 +1130,12 @@ pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> Response {
     let p = ui.painter();
     p.rect_filled(
         egui::Rect::from_min_max(egui::pos2(x0, y - 2.0), egui::pos2(x0 + track_w, y + 2.0)),
-        2.0,
+        l.round(2.0),
         l.line,
     );
     p.rect_filled(
         egui::Rect::from_min_max(egui::pos2(x0, y - 2.0), egui::pos2(x1.max(x0), y + 2.0)),
-        2.0,
+        l.round(2.0),
         if active { l.accent } else { l.text_dim },
     );
     if active {
@@ -1154,10 +1146,11 @@ pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> Response {
 
 /// A lightweight card frame.
 pub fn card() -> egui::Frame {
+    let l = look();
     egui::Frame::new()
-        .fill(look().card)
-        .stroke(Stroke::new(1.0_f32, look().edge))
-        .corner_radius(CornerRadius::same(14))
+        .fill(l.card)
+        .stroke(l.outline())
+        .corner_radius(l.round(14.0))
         .inner_margin(egui::Margin::same(14))
 }
 

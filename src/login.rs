@@ -56,9 +56,9 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     if enabled {
         // a halo that grows when hovered
         let halo = rect.expand(1.5 + 3.0 * hover);
-        p.rect_filled(halo, ui::corners(halo.height()), with_alpha(l.accent, (12.0 + 26.0 * hover) as u8));
+        p.rect_filled(halo, l.pill(halo.height()), with_alpha(l.accent, (12.0 + 26.0 * hover) as u8));
     }
-    p.rect_filled(rect, ui::corners(rect.height()), fill);
+    p.rect_filled(rect, l.pill(rect.height()), fill);
     let dark = if ui::luminance(fill) > 0.5 { Color32::from_rgb(14, 15, 22) } else { Color32::WHITE };
     p.text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(16.0), dark);
     resp
@@ -66,14 +66,15 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 
 /// A quieter button with an outline.
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
+    let l = look();
     let font = FontId::proportional(14.0);
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), look().text).size().x;
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), l.text).size().x;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(text_w + 34.0, 36.0), Sense::click());
     ui::pointer_on_hover(&resp);
     let (fill, edge) = ui::glass_colors(resp.hovered(), false);
-    ui.painter().rect_filled(rect, ui::corners(rect.height()), fill);
-    ui.painter().rect_stroke(rect, ui::corners(rect.height()), egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, look().text);
+    ui.painter().rect_filled(rect, l.pill(rect.height()), fill);
+    ui.painter().rect_stroke(rect, l.pill(rect.height()), egui::Stroke::new(l.border, edge), egui::StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, l.text);
     resp
 }
 
@@ -87,6 +88,7 @@ pub fn address(ui: &mut Ui, url: &str) -> Response {
 
 /// The device code, one tile per character.
 pub fn code_tiles(ui: &mut Ui, code: &str) {
+    let l = look();
     let chars: Vec<char> = code.chars().collect();
     let tile = egui::vec2(40.0, 54.0);
     let gap = 7.0;
@@ -96,9 +98,9 @@ pub fn code_tiles(ui: &mut Ui, code: &str) {
     for (i, c) in chars.iter().enumerate() {
         let min = rect.min + egui::vec2(i as f32 * (tile.x + gap), 0.0);
         let r = Rect::from_min_size(min, tile);
-        p.rect_filled(r, 11.0, ui::lerp_color(look().panel_solid, look().accent, 0.10));
-        p.rect_stroke(r, 11.0, egui::Stroke::new(1.0_f32, with_alpha(look().accent, 110)), egui::StrokeKind::Inside);
-        p.text(r.center(), egui::Align2::CENTER_CENTER, c, FontId::monospace(30.0), look().accent);
+        p.rect_filled(r, l.round(11.0), ui::lerp_color(l.panel_solid, l.accent, 0.10));
+        p.rect_stroke(r, l.round(11.0), egui::Stroke::new(l.border, with_alpha(l.accent, 110)), egui::StrokeKind::Inside);
+        p.text(r.center(), egui::Align2::CENTER_CENTER, c, FontId::monospace(30.0), l.accent);
     }
 }
 
