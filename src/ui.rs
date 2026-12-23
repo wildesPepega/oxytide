@@ -8,7 +8,7 @@ use eframe::egui::{
 pub use egui_phosphor::regular as icons;
 
 use crate::theme::color::{from_hsl, lerp_color, to_hsl, with_alpha, DEFAULT_PALETTE};
-use crate::theme::{look, set_look, Look, Song};
+use crate::theme::look;
 
 /// The three colours of the song's wallpaper (as they glide from song to song).
 static WALL_BITS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
@@ -41,11 +41,6 @@ pub fn liked_colors() -> [Color32; 3] {
     };
     let wall = |i: usize| unpack(WALL_BITS[i].load(Ordering::Relaxed), DEFAULT_PALETTE[i]);
     [bright(wall(0)), bright(wall(1)), bright(wall(2))]
-}
-
-/// Make these the colours all widgets draw with.
-pub fn set_theme(song: Song) {
-    set_look(Look::glass(song));
 }
 
 /// The dark field behind plots and meters: the glass, a little darker.
@@ -316,13 +311,6 @@ fn paint_palette_glow(painter: &egui::Painter, rect: Rect, colors: &[Color32; 3]
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Paint a floating glass card.
-pub fn paint_card(painter: &egui::Painter, rect: Rect, fill: Color32) {
-    let radius = look().round(16.0);
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, look().outline(), egui::StrokeKind::Inside);
-}
-
 /// Family with the filled Phosphor glyphs (play, heart, …).
 pub fn fill_family() -> FontFamily {
     FontFamily::Name("phosphor-fill".into())
@@ -563,10 +551,19 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, active: bool) -> Response
     resp
 }
 
+const PLAY_BUTTON: f32 = 42.0;
+const PLAY_ICON: f32 = PLAY_BUTTON * 0.46;
+
+/// egui gives all sizes that round to the same pixels the line height of the first one it meets.
+/// Without this, headings would be a point higher where a theme draws them before the play button.
+pub fn settle_line_heights(ctx: &egui::Context) {
+    ctx.fonts(|fonts| fonts.row_height(&FontId::proportional(PLAY_ICON)));
+}
+
 /// The round primary play/pause button.
 pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
     let l = look();
-    let size = 42.0;
+    let size = PLAY_BUTTON;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     pointer_on_hover(&resp);
     let (fill, ink) = if resp.is_pointer_button_down_on() {
@@ -579,7 +576,7 @@ pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
     let p = ui.painter();
     p.circle_filled(rect.center(), size * 0.5, fill);
     let glyph = if playing { icons::PAUSE } else { icons::PLAY };
-    paint_icon(p, rect.center(), glyph, size * 0.46, ink, fill_family());
+    paint_icon(p, rect.center(), glyph, PLAY_ICON, ink, fill_family());
     resp
 }
 
@@ -982,6 +979,7 @@ pub fn heart_button(ui: &mut Ui, liked: bool, size: f32, enabled: bool) -> Respo
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+    use crate::theme::{set_look, Look, Song};
     use crate::theme::color::DEFAULT_ACCENT;
 
     #[test]
@@ -1086,9 +1084,9 @@ mod theme_tests {
 
     #[test]
     fn the_look_follows_the_song() {
-        set_theme(Song { accent: Color32::RED, ..Default::default() });
+        set_look(Look::glass(Song { accent: Color32::RED, ..Default::default() }));
         assert_eq!(look().accent, Color32::RED);
-        set_theme(Song::default());
+        set_look(Look::glass(Song::default()));
         assert_eq!(look().accent, DEFAULT_ACCENT);
     }
 

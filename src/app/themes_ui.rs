@@ -1,12 +1,15 @@
 //! The theme files in the interface: which one is in use, and the picker in
 //! *Settings → Appearance → Theme*.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, RichText};
 
 use super::settings_kit::{divider, row, row_below};
 use super::{App, pill, ui, icons, open_url};
 use crate::theme::look;
 use crate::theme::old::{self, CustomTheme};
+use crate::theme::read::{glass, Colors, Design};
 
 /// The theme files found in the themes folder, and the ones that could not be read.
 pub struct Themes {
@@ -28,6 +31,14 @@ impl App {
             return None;
         }
         self.themes.list.iter().find(|t| t.id == self.cfg.theme)
+    }
+
+    pub(super) fn follow_chosen_theme(&mut self) {
+        let Colors::Glass { fixed, .. } = &self.design.colors;
+        let chosen = self.custom_theme();
+        if chosen != fixed.as_ref() {
+            self.design = Arc::new(chosen.map_or_else(|| glass().clone(), |theme| Design::with_old_colors(theme.clone())));
+        }
     }
 
     /// The rows of *Settings → Appearance → Theme*.

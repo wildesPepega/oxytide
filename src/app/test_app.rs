@@ -1,7 +1,7 @@
 //! The whole app for tests, drawn without a window. Nobody listens to its channels, and nothing of
 //! the person who runs the tests is read or written.
 
-use eframe::egui::{self, Event, Pos2, Rect, Shape, Vec2};
+use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2};
 use tokio::sync::mpsc::Receiver;
 
 use super::themes_ui::Themes;
@@ -65,6 +65,19 @@ impl TestApp {
         let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
         Drawn { shapes: output.shapes }
     }
+
+    pub fn click(&mut self, pos: Pos2) -> Drawn {
+        self.press(pos, PointerButton::Primary)
+    }
+
+    /// Goes there, presses, lets go and shows what came of it.
+    pub fn press(&mut self, pos: Pos2, button: PointerButton) -> Drawn {
+        let event = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        for event in [Event::PointerMoved(pos), event(true), event(false)] {
+            self.frame(vec![event]);
+        }
+        self.frame(vec![])
+    }
 }
 
 /// Song `id` of an album and an artist of its own.
@@ -87,10 +100,18 @@ pub struct Drawn {
 impl Drawn {
     /// Where exactly `text` can be seen, in the order it was painted.
     pub fn texts(&self, text: &str) -> Vec<Rect> {
-        fn collect(shape: &Shape, clip: Rect, text: &str, found: &mut Vec<Rect>) {
+        self.find(|painted| painted == text)
+    }
+
+    pub fn contains(&self, text: &str) -> bool {
+        !self.find(|painted| painted.contains(text)).is_empty()
+    }
+
+    fn find(&self, wanted: impl Fn(&str) -> bool) -> Vec<Rect> {
+        fn collect(shape: &Shape, clip: Rect, wanted: &dyn Fn(&str) -> bool, found: &mut Vec<Rect>) {
             match shape {
-                Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, text, found)),
-                Shape::Text(shape) if shape.galley.text() == text => {
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, wanted, found)),
+                Shape::Text(shape) if wanted(shape.galley.text()) => {
                     let rect = shape.visual_bounding_rect();
                     if clip.contains(rect.center()) {
                         found.push(rect);
@@ -100,7 +121,7 @@ impl Drawn {
             }
         }
         let mut found = Vec::new();
-        self.shapes.iter().for_each(|clipped| collect(&clipped.shape, clipped.clip_rect, text, &mut found));
+        self.shapes.iter().for_each(|clipped| collect(&clipped.shape, clipped.clip_rect, &wanted, &mut found));
         found
     }
 }

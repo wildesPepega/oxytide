@@ -1,19 +1,17 @@
 //! The look of the interface: one value with a field per role, so that a theme can change it.
 
 pub mod color;
-#[allow(dead_code)]
-mod layout;
+pub mod layout;
 pub mod old;
-#[allow(dead_code)]
-mod parts;
-#[allow(dead_code)]
-mod read;
-#[allow(dead_code)]
+pub mod parts;
+pub mod read;
 mod reader;
 
 use std::cell::Cell;
 
 use eframe::egui::{Color32, CornerRadius, Stroke};
+
+use parts::{ColorName, ColorRef, Role, Shape};
 
 /// The colours that follow the song: the accent and a dark tint for the panels.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -102,6 +100,45 @@ impl Look {
         }
     }
 
+    pub fn shaped(self, shape: Shape) -> Self {
+        let Shape { radius, gap, border } = shape;
+        Self { radius, gap, border, ..self }
+    }
+
+    pub fn color(&self, color: ColorRef) -> Color32 {
+        let base = match color.base {
+            ColorName::Hex(color) => color,
+            ColorName::Role(role) => self.role(role),
+        };
+        base.gamma_multiply(color.opacity)
+    }
+
+    fn role(&self, role: Role) -> Color32 {
+        match role {
+            Role::Background => self.background,
+            Role::OnAccent => self.on_accent,
+            Role::Text => self.text,
+            Role::TextDim => self.text_dim,
+            Role::TextWeak => self.text_weak,
+            Role::Card => self.card,
+            Role::CardHover => self.card_hover,
+            Role::Line => self.line,
+            Role::Edge => self.edge,
+            Role::Glare => self.glare,
+            Role::Accent => self.accent,
+            Role::AccentDim => self.accent_dim,
+            Role::Panel => self.panel,
+            Role::PanelClear => self.panel_clear,
+            Role::PanelSolid => self.panel_solid,
+            Role::Danger => self.danger,
+            Role::Warn => self.warn,
+            Role::Ok => self.ok,
+            Role::MenuEdge => self.menu_edge,
+            Role::CodeGround => self.code_ground,
+            Role::SignInText => self.sign_in_text,
+        }
+    }
+
     /// A corner that is `points` round where the cards have 16.
     pub fn round(&self, points: f32) -> CornerRadius {
         CornerRadius::same((points * self.radius / 16.0).round() as u8)
@@ -163,6 +200,16 @@ mod tests {
         for grey in [0, 90, 120, 238, 255] {
             assert_eq!(l.tone(grey), Color32::from_gray(grey));
         }
+    }
+
+    #[test]
+    fn a_full_colour_of_a_file_is_the_looks_own() {
+        let l = Look::glass(Song::default());
+        for (role, own) in [(Role::Panel, l.panel), (Role::Edge, l.edge), (Role::Accent, l.accent)] {
+            assert_eq!(l.color(ColorRef { base: ColorName::Role(role), opacity: 1.0 }), own, "{role:?}");
+        }
+        let half = l.color(ColorRef { base: ColorName::Hex(Color32::WHITE), opacity: 0.5 });
+        assert_eq!(half, Color32::from_rgba_premultiplied(128, 128, 128, 128));
     }
 
     #[test]

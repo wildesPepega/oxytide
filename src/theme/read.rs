@@ -396,7 +396,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn has(drawing: &Drawing, test: &dyn Fn(&Piece) -> bool) -> bool {
+pub fn has(drawing: &Drawing, test: &dyn Fn(&Piece) -> bool) -> bool {
     drawing.cells.iter().any(|cell| match &cell.what {
         What::Group(inner, _) => has(inner, test),
         What::Piece(piece) => test(piece),
@@ -657,7 +657,8 @@ settings
         assert_eq!(style.padding, bar.padding);
         assert_eq!((style.background, style.radius, style.border), (role(Role::Panel), Some(16.0), Some(1.0)));
         assert_eq!(style.click, Some(Click::Detail));
-        assert_eq!(group(main, "words").0.valign, Align::Center);
+        assert_eq!(group(main, "words").0.valign, Align::Start);
+        assert_eq!(group(main, "transport").0.valign, Align::Center);
         assert_eq!(group(main, "top").1.radius, None);
 
         let cover = piece(main, "cover");

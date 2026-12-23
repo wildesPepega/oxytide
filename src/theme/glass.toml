@@ -60,7 +60,6 @@ size = 56
 radius = 8
 
 [main.words]
-valign = "center"
 row_gap = 2
 columns = ["1fr"]
 rows = ["auto", "30", "auto"]
@@ -94,6 +93,7 @@ seek
 """
 
 [main.controls]
+padding = [0, 12, 0, 0]
 align = "center"
 buttons = ["shuffle", "previous", "play", "next", "repeat"]
 
@@ -193,7 +193,6 @@ size = 56
 radius = 8
 
 [detail.words]
-valign = "center"
 row_gap = 2
 columns = ["1fr"]
 rows = ["auto", "30", "auto"]
@@ -227,6 +226,7 @@ seek
 """
 
 [detail.controls]
+padding = [0, 12, 0, 0]
 align = "center"
 buttons = ["shuffle", "previous", "play", "next", "repeat"]
 

@@ -1,0 +1,619 @@
+//! Draws a view of a theme: the grid says where, and one function per element says what.
+
+mod header;
+mod library;
+mod player;
+mod queue;
+
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, Id, Layout, Pos2, Rangef, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
+};
+
+use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
+use crate::model::{Album, Artist, Track};
+use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
+use crate::theme::look;
+use crate::theme::parts::{Button, Click, Element, Font, GroupStyle, Options, Piece, Style, TextSize};
+use crate::theme::read::{has, View};
+use crate::ui;
+
+pub use header::{top_tile, HEADER_HEIGHT};
+use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
+
+const QUEUE_WIDTH: f32 = 330.0;
+
+#[derive(Default)]
+pub struct PieceRects {
+    pub settings: Option<Rect>,
+    pub search: Option<Rect>,
+    /// The outermost group with the play button in it.
+    pub controls: Option<Rect>,
+}
+
+pub enum Want {
+    Play,
+    Previous,
+    Next,
+    Shuffle,
+    Repeat,
+    Volume(f32),
+    Mute,
+    Like(u64, bool),
+    Queue,
+    Detail,
+    Jam,
+    Track(Box<(Track, TrackAction)>),
+    Artist(Artist),
+    Album(Album),
+}
+
+/// What the cells of a drawing need to know of the view around them.
+#[derive(Clone, Copy)]
+struct Around<'a> {
+    placed: &'a [Placed<'a>],
+    /// The group with the song's menu.
+    menu: Option<&'a str>,
+    /// What a click does that nothing takes, and whether the pointer is where it would.
+    click: Option<Click>,
+    hovered: bool,
+}
+
+impl App {
+    /// Draws a whole view and carries out what was clicked.
+    pub(super) fn draw_view(&mut self, ui: &mut Ui, view: &View) {
+        ui::settle_line_heights(ui.ctx());
+        self.sidebar_t = ui.ctx().animate_bool_with_time_and_easing(
+            Id::new("library_open"),
+            self.cfg.sidebar_expanded,
+            0.24,
+            egui::emath::easing::cubic_in_out,
+        );
+        let area = ui.max_rect();
+        let drawing = view.drawing(area.width());
+        let placed = arrange(drawing, area, area.size(), &mut |cell, room| match &cell.what {
+            What::Piece(piece) => self.measure(ui, piece, room),
+            What::Group(..) => Vec2::ZERO,
+        });
+        self.rects.controls = drawing.cells.iter().find(|cell| has_play(cell)).and_then(|cell| place_of(&placed, cell));
+        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false });
+        for want in std::mem::take(&mut self.wants) {
+            self.carry_out(want);
+        }
+    }
+
+    fn draw_cells(&mut self, ui: &mut Ui, drawing: &Drawing, around: Around) {
+        let window = ui.ctx().screen_rect().size();
+        let downwards = Layout::top_down(egui::Align::Min);
+        for cell in &drawing.cells {
+            let Some(rect) = place_of(around.placed, cell) else { continue };
+            match &cell.what {
+                What::Group(inner, GroupStyle(style)) => {
+                    let around = self.click_area(ui, &cell.name, style, rect, around);
+                    let mut child = section(ui, &cell.name, style, rect, inside(rect, &style.padding, window), downwards);
+                    if cell.name == "card" {
+                        self.now_playing_view(&mut child);
+                    } else {
+                        self.draw_cells(&mut child, inner, around);
+                    }
+                }
+                What::Piece(piece) => {
+                    let size = self.measure(ui, piece, rect.size());
+                    if size == Vec2::ZERO {
+                        continue;
+                    }
+                    let around = self.click_area(ui, &cell.name, &piece.style, rect, around);
+                    let room = inside(rect, &piece.style.padding, window);
+                    let content = aligned(room, size - (rect.size() - room.size()), piece);
+                    let layout = match piece.element {
+                        Element::Controls | Element::Seek => Layout::left_to_right(egui::Align::Center),
+                        _ => downwards,
+                    };
+                    let mut child = section(ui, &cell.name, &piece.style, rect, content, layout);
+                    if piece.element == Element::Settings {
+                        // The rings around it when the Rewind is there reach beyond it.
+                        child.set_clip_rect(ui.clip_rect());
+                    }
+                    self.draw_piece(&mut child, piece, around.click == Some(Click::Detail) && around.hovered);
+                }
+            }
+        }
+    }
+
+    /// `opens`: the pointer is where a click opens the detail view.
+    fn draw_piece(&mut self, ui: &mut Ui, piece: &Piece, opens: bool) {
+        match (&piece.element, &piece.options) {
+            (Element::Content, _) => self.piece_content(ui),
+            (Element::Nav, _) => self.piece_nav(ui),
+            (Element::Home, _) => self.piece_home(ui),
+            (Element::Search, _) => self.piece_search(ui),
+            (Element::Settings, _) => self.piece_settings(ui),
+            (Element::Cover, _) => self.piece_cover(ui, piece, opens),
+            (Element::Title, _) => self.piece_title(ui, piece),
+            (Element::Artist, _) => self.piece_artist(ui, piece),
+            (Element::Status, Options::Status(show)) => self.piece_status(ui, piece, show),
+            (Element::Controls, Options::Controls(buttons)) => self.piece_controls(ui, buttons),
+            (Element::Seek, _) => self.piece_seek(ui),
+            (Element::Queue, _) => self.piece_queue(ui),
+            (Element::Status | Element::Controls | Element::Time | Element::Lyrics | Element::Tabs | Element::Close, _) => {}
+        }
+    }
+
+    /// What an element needs with its padding; zero if there is nothing of it now.
+    fn measure(&self, ui: &Ui, piece: &Piece, room: Vec2) -> Vec2 {
+        let window = ui.ctx().screen_rect().size();
+        let inner = inside(Rect::from_min_size(Pos2::ZERO, room), &piece.style.padding, window).size();
+        let text = |text: RichText| {
+            let size = text_size(ui, text, inner.x);
+            // Tracks add up to a hair less than asked for, and the text would end in "…".
+            vec2((size.x + 0.01).min(inner.x), size.y)
+        };
+        let size = match (&piece.element, &piece.options) {
+            (Element::Nav, _) => {
+                return vec2(LIBRARY_COLLAPSED + (LIBRARY_EXPANDED - LIBRARY_COLLAPSED) * self.sidebar_t, room.y);
+            }
+            (Element::Queue, _) if self.queue_open => return vec2(QUEUE_WIDTH, room.y),
+            (Element::Content, _) => inner,
+            (Element::Home | Element::Settings, _) => Vec2::splat(HEADER_HEIGHT),
+            (Element::Search, _) => vec2(inner.x, HEADER_HEIGHT),
+            (Element::Cover, Options::Cover { size, .. }) => {
+                let side = inner.min_elem();
+                Vec2::splat(size.fixed(side, window).map_or(side, |size| size.min(side)))
+            }
+            (Element::Title, _) => text(self.title_text(piece)),
+            (Element::Artist, _) => self.artist_size(ui, piece).min(vec2(inner.x, f32::INFINITY)),
+            (Element::Status, Options::Status(show)) => {
+                self.status_text(piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
+            }
+            (Element::Controls, Options::Controls(buttons)) => self.controls_size(ui, buttons, inner.x),
+            (Element::Seek, _) => vec2(inner.x, 20.0),
+            _ => Vec2::ZERO,
+        };
+        if size == Vec2::ZERO { size } else { size + room - inner }
+    }
+
+    /// Comes before what lies in the area, so that the buttons and links there win.
+    fn click_area<'a>(&mut self, ui: &Ui, name: &str, style: &Style, rect: Rect, around: Around<'a>) -> Around<'a> {
+        let menu = around.menu == Some(name);
+        let Some(track) = self.current.as_ref().filter(|_| menu || style.click.is_some()) else { return around };
+        let resp = ui.interact(rect, Id::new(("click", name)), Sense::click());
+        let hovered = resp.hovered() || (style.click.is_none() && around.hovered);
+        let click = style.click.or(around.click);
+        let want = match click {
+            Some(Click::Detail) => Some(Want::Detail),
+            Some(Click::Play) => Some(Want::Play),
+            Some(Click::None) | None => None,
+        };
+        if hovered && want.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            self.wants.extend(want);
+        }
+        if menu {
+            let mut action = None;
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None };
+            let liked = self.liked_ids.contains(&track.id);
+            resp.context_menu(|ui| track_menu(ui, track, liked, &ctx, &mut action));
+            self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
+        }
+        Around { click, hovered, ..around }
+    }
+
+    fn carry_out(&mut self, want: Want) {
+        match want {
+            Want::Play => self.toggle_play(),
+            Want::Previous => self.previous(),
+            Want::Next => self.advance(false),
+            Want::Shuffle => self.toggle_shuffle(),
+            Want::Repeat => self.cycle_repeat(),
+            Want::Volume(vol) => self.set_volume(vol),
+            Want::Mute => self.toggle_mute(),
+            Want::Like(id, liked) => self.set_liked(id, liked),
+            Want::Queue => self.queue_open = !self.queue_open,
+            Want::Detail => self.now_open = !self.now_open,
+            Want::Jam => {
+                self.queue_open = true;
+                self.jam_tab = true;
+            }
+            Want::Track(chosen) => self.apply_track_action(chosen.0, chosen.1),
+            Want::Artist(artist) => self.open_artist(artist.id, Some(artist)),
+            Want::Album(album) => self.open_playlist_from(&album.as_playlist()),
+        }
+    }
+
+    fn piece_content(&mut self, ui: &mut Ui) {
+        // little side padding here: the scrollbar sits near the card edge,
+        // the content gets its own margin inside the scroll area
+        let pad = egui::Margin::symmetric(18, 0);
+        egui::ScrollArea::vertical()
+            .id_salt(("main_scroll", self.view as u8))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new().inner_margin(pad).show(ui, |ui| match self.view {
+                    Page::Search => self.search_view(ui),
+                    Page::Playlists => self.playlists_view(ui),
+                    Page::Artist => self.artist_view(ui),
+                    Page::Import => self.import_view(ui),
+                    Page::Rewind => self.rewind_view(ui),
+                });
+                ui.add_space(8.0);
+            });
+    }
+}
+
+/// Paints the background of a cell and gives the [`Ui`] for its `content`, clipped so that
+/// nothing can spill over the edges of the background.
+fn section(ui: &Ui, name: &str, style: &Style, rect: Rect, content: Rect, layout: Layout) -> Ui {
+    let l = look();
+    let clip = if let Some(fill) = style.background {
+        let radius = corner(style.radius);
+        let edge = style.border_color.map_or(l.edge, |color| l.color(color));
+        ui.painter().rect_filled(rect, radius, l.color(fill));
+        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(style.border.unwrap_or(l.border), edge), egui::StrokeKind::Inside);
+        // clip at the vertical padding, so scrolled content never runs into the
+        // rounded corners; sideways only the border is kept free
+        let inner = inside(rect, &style.padding, ui.ctx().screen_rect().size());
+        Rect::from_x_y_ranges(rect.x_range().shrink(2.0), inner.y_range())
+    } else {
+        // (without a card there is no edge to keep free: only keep it on screen)
+        rect.expand(4.0)
+    };
+    // Not a child of `ui`: those are numbered in the order they come, and lose what egui
+    // remembers of them when another cell comes or goes.
+    let builder = UiBuilder::new()
+        .layer_id(ui.layer_id())
+        .max_rect(content)
+        .layout(layout)
+        .style(ui.style().clone());
+    let mut child = Ui::new(ui.ctx().clone(), Id::new(("piece", name)), builder);
+    child.set_clip_rect(clip.intersect(ui.clip_rect()));
+    child
+}
+
+fn corner(radius: Option<f32>) -> CornerRadius {
+    CornerRadius::same(radius.unwrap_or(look().radius).round() as u8)
+}
+
+/// Where an element of `size` lies in its room.
+fn aligned(room: Rect, size: Vec2, piece: &Piece) -> Rect {
+    let is_text = matches!(piece.element, Element::Title | Element::Artist | Element::Time | Element::Status);
+    let along = |room: Rangef, length: f32, align: Align| {
+        let free = (room.span() - length).max(0.0);
+        let start = match align {
+            Align::Start => 0.0,
+            Align::Center => free / 2.0,
+            Align::End => free,
+        };
+        Rangef::new(room.min + start, room.min + start + length.min(room.span()))
+    };
+    let style = &piece.style;
+    // Text gets the whole room where it can: some letters reach a little beyond their own width.
+    let x = if is_text && style.align == Align::Start { room.x_range() } else { along(room.x_range(), size.x, style.align) };
+    Rect::from_x_y_ranges(x, along(room.y_range(), size.y, style.valign))
+}
+
+fn place_of(placed: &[Placed], cell: &Cell) -> Option<Rect> {
+    placed.iter().find(|placed| placed.cell.name == cell.name).map(|placed| placed.rect)
+}
+
+fn has_play(cell: &Cell) -> bool {
+    let is_play = |piece: &Piece| matches!(&piece.options, Options::Controls(buttons) if buttons.contains(&Button::Play));
+    match &cell.what {
+        What::Group(inner, _) => has(inner, &is_play),
+        What::Piece(piece) => is_play(piece),
+    }
+}
+
+/// The smallest group around the title that has the song's cover too, or else just the smallest.
+fn song_group(drawing: &Drawing) -> Option<&str> {
+    fn collect<'a>(drawing: &'a Drawing, around: &mut Vec<(&'a str, &'a Drawing)>) -> bool {
+        drawing.cells.iter().any(|cell| match &cell.what {
+            What::Piece(_) => cell.name == "title",
+            What::Group(inner, _) => {
+                around.push((&cell.name, inner));
+                let found = collect(inner, around);
+                if !found {
+                    around.pop();
+                }
+                found
+            }
+        })
+    }
+    let mut around = Vec::new();
+    collect(drawing, &mut around);
+    let holds = |drawing: &Drawing, element| has(drawing, &|piece| piece.element == element);
+    let with_cover = around.iter().rev().find(|(_, group)| holds(group, Element::Cover) && !holds(group, Element::Content));
+    with_cover.or(around.last()).map(|(name, _)| *name)
+}
+
+/// The text of an element as its file wants it, or else in this font, size and colour.
+fn styled(text: impl Into<String>, style: &Style, font: Font, size: f32, color: Option<Color32>) -> RichText {
+    let TextSize::Points(size) = style.size.unwrap_or(TextSize::Points(size));
+    let text = RichText::new(text).size(size);
+    let text = match style.font.unwrap_or(font) {
+        Font::Text => text,
+        Font::Strong => ui::strong(text),
+        Font::Display => ui::display(text),
+    };
+    match style.color.map(|color| look().color(color)).or(color) {
+        Some(color) => text.color(color),
+        None => text,
+    }
+}
+
+fn text_size(ui: &Ui, text: RichText, width: f32) -> Vec2 {
+    egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body).size()
+}
+
+/// Where something opens that belongs to `rect`, and which of its corners lies there: below it,
+/// or above it if there is more room, and towards the middle of the window.
+pub fn beside(rect: Rect, window: Rect) -> (Pos2, Align2) {
+    let below = window.bottom() - rect.bottom() >= rect.top() - window.top();
+    let (y, vertical) = if below { (rect.bottom() + 8.0, egui::Align::Min) } else { (rect.top() - 8.0, egui::Align::Max) };
+    let right = rect.center().x > window.center().x;
+    let (x, horizontal) = if right { (rect.right(), egui::Align::Max) } else { (rect.left(), egui::Align::Min) };
+    (pos2(x, y), Align2([horizontal, vertical]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use eframe::egui::{self, pos2, vec2, Color32, Event, PointerButton, Pos2, Rect};
+
+    use super::super::test_app::{Drawn, TestApp};
+    use super::super::View as Page;
+    use crate::theme::look;
+    use crate::theme::old::CustomTheme;
+    use crate::theme::read::{read, Design};
+
+    const WINDOW: egui::Vec2 = vec2(1440.0, 900.0);
+    /// In Glass: the gap between the song and the transport buttons, and the free room right of the song's name.
+    const FREE: [Pos2; 2] = [pos2(432.0, 844.0), pos2(400.0, 816.0)];
+    const COVER: Pos2 = pos2(58.0, 844.0);
+    const PLAY: Pos2 = pos2(714.0, 833.0);
+
+    fn glass() -> TestApp {
+        let mut test = TestApp::new(WINDOW);
+        test.frame(vec![]);
+        test
+    }
+
+    /// `main` is the whole section `[main]` and the sections in it.
+    fn themed(main: &str) -> TestApp {
+        let text = format!("format = 2\nname = \"Test\"\n[main]\n{main}");
+        let mut test = TestApp::new(WINDOW);
+        test.app.design = Arc::new(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
+        test.frame(vec![]);
+        test
+    }
+
+    #[track_caller]
+    fn only(drawn: &Drawn, text: &str) -> Rect {
+        let found = drawn.texts(text);
+        assert_eq!(found.len(), 1, "\"{text}\" at {found:?}");
+        found[0]
+    }
+
+    #[test]
+    fn a_click_on_the_bar_opens_the_detail_view() {
+        for spot in FREE.into_iter().chain([COVER]) {
+            let mut test = glass();
+            test.click(spot);
+            assert!(test.app.now_open, "{spot:?}");
+            test.click(spot);
+            assert!(!test.app.now_open, "{spot:?}, again");
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_bar_without_a_song_does_nothing() {
+        let mut test = glass();
+        test.app.current = None;
+        test.click(FREE[0]);
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn a_click_on_a_button_in_the_bar_does_not() {
+        let mut test = glass();
+        // While a song loads, the app itself remembers whether it is to play.
+        test.app.loading = Some(2);
+        test.app.autoplay = true;
+        test.click(PLAY);
+        assert!(!test.app.playing, "the play button was missed");
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn the_names_in_the_bar_lead_to_the_album_and_the_artist() {
+        let mut test = glass();
+        let title = only(&test.frame(vec![]), "Song 2");
+        test.click(title.center());
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("Album 2"));
+
+        let mut test = glass();
+        let artist = only(&test.frame(vec![]), "Artist 2");
+        test.click(artist.center());
+        assert!(test.app.view == Page::Artist);
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn the_song_in_the_bar_has_a_menu_on_the_right_button() {
+        for spot in [COVER, FREE[1]] {
+            let mut test = glass();
+            let drawn = test.press(spot, PointerButton::Secondary);
+            assert!(drawn.contains("Add to queue"), "{spot:?}");
+            assert!(!test.app.now_open);
+        }
+        let mut test = glass();
+        assert!(!test.press(FREE[0], PointerButton::Secondary).contains("Add to queue"));
+    }
+
+    #[test]
+    fn the_cover_shows_where_a_click_opens_the_detail_view() {
+        let open = |test: &mut TestApp, pointer: Pos2| {
+            test.frame(vec![Event::PointerMoved(pointer)]);
+            let icon = test.frame(vec![]).texts(crate::ui::icons::ARROWS_OUT_SIMPLE);
+            assert!(icon.iter().all(|icon| icon.center().distance(COVER) < 2.0), "{icon:?}");
+            icon.len()
+        };
+        let mut test = glass();
+        for spot in FREE.into_iter().chain([COVER]) {
+            assert_eq!(open(&mut test, spot), 1, "{spot:?}");
+        }
+        assert_eq!(open(&mut test, PLAY), 0);
+        assert_eq!(open(&mut test, WINDOW.to_pos2() / 2.0), 0);
+    }
+
+    #[test]
+    fn the_wheel_over_the_volume_changes_it() {
+        let mut test = glass();
+        test.app.cfg.volume = 0.5;
+        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 1.0), modifiers: Default::default() };
+        let slider = pos2(1310.0, 844.0);
+        test.frame(vec![Event::PointerMoved(slider)]);
+        test.frame(vec![Event::PointerMoved(slider), wheel]);
+        assert!((test.app.cfg.volume - 0.53).abs() < 0.001, "{}", test.app.cfg.volume);
+    }
+
+    #[test]
+    fn a_closed_queue_takes_no_room() {
+        let mut test = themed("columns = [\"1fr\", \"auto\"]\nrows = [\"1fr\", \"88\"]\nlayout = \"\"\"\ncontent queue\ncontrols settings\n\"\"\"");
+        assert!(!test.frame(vec![]).contains("Next up"));
+        let closed = test.app.rects.settings.unwrap();
+        test.app.queue_open = true;
+        assert!(test.frame(vec![]).contains("Next up"));
+        let open = test.app.rects.settings.unwrap();
+        // The button starts its column, and only the queue makes that one wider.
+        assert_eq!((closed.right(), open.left()), (WINDOW.x, WINDOW.x - 330.0));
+    }
+
+    #[test]
+    fn the_queue_closes_at_its_own_button() {
+        let mut test = glass();
+        test.app.queue_open = true;
+        test.frame(vec![]);
+        test.click(pos2(1404.0, 94.0));
+        assert!(!test.app.queue_open);
+    }
+
+    #[test]
+    fn headings_are_as_high_wherever_a_theme_puts_the_controls() {
+        let above = r#"
+            columns = ["1fr"]
+            rows = ["42", "1fr", "44"]
+            layout = "controls\ncontent\nsettings"
+        "#;
+        let below = r#"
+            columns = ["1fr"]
+            rows = ["1fr", "42", "44"]
+            layout = "content\ncontrols\nsettings"
+        "#;
+        for test in [glass(), themed(above), themed(below)] {
+            let heading = test.ctx.fonts(|f| f.layout_no_wrap("Home".into(), egui::FontId::proportional(20.0), look().text));
+            assert_eq!(heading.size().y, 22.0);
+        }
+    }
+
+    #[test]
+    fn a_click_survives_that_the_queue_opens_in_the_middle_of_it() {
+        let mut test = glass();
+        test.app.cfg.shuffle = false;
+        let shuffle = pos2(628.0, 833.0);
+        let button = |pressed| Event::PointerButton { pos: shuffle, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        test.frame(vec![Event::PointerMoved(shuffle)]);
+        test.frame(vec![button(true)]);
+        test.app.queue_open = true;
+        test.frame(vec![]);
+        test.frame(vec![button(false)]);
+        assert!(test.app.cfg.shuffle);
+    }
+
+    #[test]
+    fn a_chosen_colour_theme_sets_the_colours_and_goes_again() {
+        let blue = CustomTheme {
+            id: "blue".into(),
+            name: "Blue".into(),
+            author: String::new(),
+            description: String::new(),
+            follow_cover: false,
+            accent: Color32::BLUE,
+            tint: Color32::BLACK,
+            light: 0.0,
+            wallpaper: [Color32::BLACK; 3],
+        };
+        let mut test = glass();
+        test.app.themes.list.push(blue.clone());
+        let accent = |test: &mut TestApp| {
+            for _ in 0..30 {
+                test.frame(vec![]);
+            }
+            look().accent
+        };
+        let own = accent(&mut test);
+        test.app.cfg.theme = "blue".into();
+        assert_eq!(accent(&mut test), Color32::BLUE);
+        assert_eq!(*test.app.design, Design::with_old_colors(blue));
+        let chosen = test.app.design.clone();
+        test.frame(vec![]);
+        assert!(Arc::ptr_eq(&chosen, &test.app.design));
+
+        test.app.cfg.theme.clear();
+        assert_eq!(accent(&mut test), own);
+        assert_eq!(*test.app.design, *crate::theme::read::glass());
+    }
+
+    const BUTTON_BELOW: &str = "rows = [\"1fr\", \"88\"]\ncolumns = [\"88\", \"1fr\"]\nlayout = \"\"\"\ncontent content\nsettings controls\n\"\"\"";
+
+    #[test]
+    fn the_settings_menu_opens_at_its_button() {
+        let mut test = glass();
+        test.app.profile_menu_open = true;
+        test.frame(vec![]);
+        let item = only(&test.frame(vec![]), "Sign out");
+        assert!(item.top() > 56.0 && item.right() < WINDOW.x && item.left() > WINDOW.x / 2.0, "{item:?}");
+
+        let mut test = themed(BUTTON_BELOW);
+        let button = test.app.rects.settings.unwrap();
+        test.click(button.center());
+        assert!(test.app.profile_menu_open);
+        let item = only(&test.frame(vec![]), "Sign out");
+        assert!(item.bottom() < button.top() && item.top() > WINDOW.y / 2.0, "{item:?}");
+        assert!(item.left() > 0.0 && item.right() < 250.0, "{item:?}");
+    }
+
+    #[test]
+    fn the_toast_stays_clear_of_the_controls() {
+        let toast = |mut test: TestApp| {
+            test.app.toast = Some(("Hello".into(), Instant::now() - Duration::from_secs(1)));
+            test.frame(vec![]);
+            only(&test.frame(vec![]), "Hello").center().y
+        };
+        // 124 points above the edge, and half of its own height
+        let above_the_bar = toast(glass());
+        assert!((750.0..776.0).contains(&above_the_bar), "{above_the_bar}");
+        let at_the_edge = toast(themed("rows = [\"88\", \"1fr\"]\ncolumns = [\"1fr\", \"44\"]\nlayout = \"\"\"\ncontrols settings\ncontent content\n\"\"\""));
+        assert!((838.0..864.0).contains(&at_the_edge), "{at_the_edge}");
+    }
+
+    #[test]
+    fn the_offline_note_lies_beside_the_settings_button() {
+        const NOTE: &str = "Offline · downloads play";
+        let mut test = glass();
+        test.app.offline = true;
+        test.frame(vec![]);
+        let note = only(&test.frame(vec![]), NOTE);
+        assert!((note.center().y - 34.0).abs() < 1.5 && note.right() < 1370.0 && note.right() > 1350.0, "{note:?}");
+
+        let mut test = themed(BUTTON_BELOW);
+        test.app.offline = true;
+        test.frame(vec![]);
+        let button = test.app.rects.settings.unwrap();
+        let note = only(&test.frame(vec![]), NOTE);
+        assert!((note.center().y - button.center().y).abs() < 1.5 && note.left() > button.right(), "{note:?}");
+    }
+
+}

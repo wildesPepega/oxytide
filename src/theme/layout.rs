@@ -302,6 +302,13 @@ fn solve(drawing: &Drawing, area: Rect, window: Vec2, measure: &mut dyn FnMut(&C
     Grid { columns, rows, needed }
 }
 
+pub fn inside(rect: Rect, padding: &[Length; 4], window: Vec2) -> Rect {
+    let [top, right, bottom, left] = *padding;
+    let (x, _) = without_padding(rect.x_range(), left, right, window);
+    let (y, _) = without_padding(rect.y_range(), top, bottom, window);
+    Rect::from_x_y_ranges(x, y)
+}
+
 /// The range inside the padding, and how much padding there should be.
 fn without_padding(range: Rangef, before: Length, after: Length, window: Vec2) -> (Rangef, f32) {
     let full = range.span().max(0.0);

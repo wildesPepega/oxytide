@@ -1,0 +1,265 @@
+//! The way around: home, and the playlists of the library.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+
+use crate::app::{
+    overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, PlAction, Textures,
+    View, LIKED_UUID,
+};
+use crate::model::Playlist;
+use crate::theme::{color, look};
+use crate::ui::{self, icons, pointer_on_hover};
+
+/// Library width with covers only, and with names.
+pub const LIBRARY_COLLAPSED: f32 = 72.0;
+pub const LIBRARY_EXPANDED: f32 = 236.0;
+
+impl App {
+    /// Liked songs first, then the user's own playlists. Collapsed
+    /// it shows only the covers; the button on top slides the names in.
+    pub(super) fn piece_nav(&mut self, ui: &mut egui::Ui) {
+        let l = look();
+        let t = self.sidebar_t;
+        let mut want_create = false;
+        // home, above the library itself
+        let at_home = self.view == View::Playlists && self.open_playlist.is_none() && !self.now_open;
+        if home_row(ui, at_home, t) {
+            self.go_home();
+        }
+        ui.add_space(2.0);
+        let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().line_segment([line.left_center() + egui::vec2(6.0, 0.0), line.right_center() - egui::vec2(6.0, 0.0)], egui::Stroke::new(1.0_f32, l.line));
+        ui.add_space(8.0);
+
+        // One row of round buttons: the chevron always sits in the middle of the
+        // collapsed width (under the home button); "New playlist" and the title
+        // appear when the library is open.
+        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
+        let button = egui::vec2(36.0, 36.0);
+        let (icon, tip) = if self.cfg.sidebar_expanded {
+            (icons::CARET_DOUBLE_LEFT, "Collapse library")
+        } else {
+            (icons::CARET_DOUBLE_RIGHT, "Expand library")
+        };
+        let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + (LIBRARY_COLLAPSED - 16.0) / 2.0, row.center().y), button);
+        let toggle = ui::round_icon_button(ui, egui::Id::new("library_toggle"), chevron, icon).on_hover_text(tip).clicked();
+        if t > 0.3 {
+            let fade = |c: Color32| color::with_alpha(c, (((t - 0.3) / 0.7).clamp(0.0, 1.0) * 255.0) as u8);
+            ui.painter().text(
+                egui::pos2(chevron.right() + 10.0, row.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Your library",
+                egui::FontId::proportional(15.0),
+                fade(l.text),
+            );
+            let plus = egui::Rect::from_center_size(egui::pos2(row.right() - 18.0, row.center().y), button);
+            want_create = ui::round_icon_button(ui, egui::Id::new("library_add"), plus, icons::PLUS)
+                .on_hover_text("New playlist")
+                .clicked();
+            if self.downloads.signed_in() {
+                let filter = egui::Rect::from_center_size(egui::pos2(row.right() - 58.0, row.center().y), button);
+                let (icon, tip) = if self.library_downloads { (icons::X, "Show the whole library") } else { (icons::DOWNLOAD_SIMPLE, "Show only downloads") };
+                if ui::round_icon_button(ui, egui::Id::new("library_downloads"), filter, icon).on_hover_text(tip).clicked() {
+                    self.library_downloads = !self.library_downloads;
+                }
+            }
+        }
+        if toggle {
+            self.cfg.sidebar_expanded = !self.cfg.sidebar_expanded;
+            self.touch();
+        }
+        ui.add_space(6.0);
+
+        let all = if self.library_downloads || (self.offline && self.playlists.is_empty()) { self.downloaded_playlists() } else { self.all_playlists() };
+        let open_uuid = self.open_playlist.as_ref().map(|o| o.uuid.clone());
+        let on_playlists = self.view == View::Playlists;
+        let mut want = Vec::new();
+        let mut act: Option<(Playlist, PlAction)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("library_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for pl in &all {
+                    let url = pl.cover_url();
+                    let selected = on_playlists && open_uuid.as_deref() == Some(pl.uuid.as_str());
+                    let sub = match (pl.uuid == LIKED_UUID, pl.number_of_tracks) {
+                        (true, Some(n)) => format!("Playlist · {n} tracks"),
+                        (true, None) => "Playlist".to_string(),
+                        (false, _) => format!("Playlist · {} tracks", pl.track_count()),
+                    };
+                    let st = self.card_state(&pl.uuid);
+                    if let Some(a) = library_row(
+                        ui,
+                        &self.textures,
+                        pl.uuid == LIKED_UUID,
+                        url.as_deref(),
+                        &pl.title,
+                        &sub,
+                        selected,
+                        &st,
+                        t,
+                    ) {
+                        act = Some((pl.clone(), a));
+                    }
+                    if let Some(u) = url {
+                        want.push(u);
+                    }
+                }
+                if self.playlists_loading && self.playlists.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.spinner();
+                        ui.label(RichText::new("Loading playlists…").color(l.text_dim));
+                    });
+                }
+            });
+        self.request_all(want);
+        if want_create {
+            self.dialog = Some(Dialog::Create { text: String::new() });
+        }
+        if let Some((pl, mut action)) = act {
+            // Collapsed sidebar: a click opens, a second click on the *same*
+            // playlist plays. (egui's own double click ignores which widget
+            // was hit, so quick clicks on two playlists would count.)
+            if matches!(action, PlAction::Open) && self.sidebar_t < 0.5 {
+                let again = self
+                    .lib_click
+                    .as_ref()
+                    .is_some_and(|(uuid, at)| *uuid == pl.uuid && at.elapsed() < Duration::from_millis(400));
+                if again {
+                    action = PlAction::Play;
+                    self.lib_click = None;
+                } else {
+                    self.lib_click = Some((pl.uuid.clone(), Instant::now()));
+                }
+            } else {
+                self.lib_click = None;
+            }
+            self.apply_pl_action(pl, action);
+        }
+    }
+}
+
+/// The home entry at the top of the library: a tile like the covers below it, with its name when open.
+fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
+    let l = look();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
+    pointer_on_hover(&resp);
+    let resp = if reveal < 0.5 { resp.on_hover_text("Home") } else { resp };
+    let hovered = ui.rect_contains_pointer(rect);
+    if active {
+        ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
+    } else if hovered {
+        ui.painter().rect_filled(rect, l.round(10.0), l.card);
+    }
+    let art_x = ((LIBRARY_COLLAPSED - 16.0 - 46.0) * 0.5).floor();
+    let art = egui::Rect::from_min_size(rect.min + egui::vec2(art_x, 6.0), egui::vec2(46.0, 46.0));
+    let fill = if active { color::with_alpha(l.accent, 46) } else { l.card_hover };
+    ui.painter().rect_filled(art, l.round(8.0), fill);
+    ui.painter().rect_stroke(art, l.round(8.0), egui::Stroke::new(l.border, if active { color::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
+    let (color, family) = if active { (l.accent, ui::fill_family()) } else { (l.text, egui::FontFamily::Proportional) };
+    ui::paint_icon(ui.painter(), art.center(), icons::HOUSE, 24.0, color, family);
+    if reveal > 0.05 {
+        let fade = color::with_alpha(if active { l.accent } else { l.text }, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
+        ui.painter().text(
+            egui::pos2(art.right() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Home",
+            egui::FontId::proportional(15.0),
+            fade,
+        );
+    }
+    resp.clicked()
+}
+
+/// One entry of the library: cover (with play button on hover and the
+/// visualizer while playing), title and subtitle.
+#[allow(clippy::too_many_arguments)]
+fn library_row(
+    ui: &mut egui::Ui,
+    textures: &Textures,
+    liked: bool,
+    cover_url: Option<&str>,
+    title: &str,
+    subtitle: &str,
+    selected: bool,
+    st: &CardState,
+    reveal: f32,
+) -> Option<PlAction> {
+    let l = look();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
+    pointer_on_hover(&resp);
+    // collapsed: the name moves into a tooltip
+    let resp = if reveal < 0.5 { resp.on_hover_text(title) } else { resp };
+    let hovered = ui.rect_contains_pointer(rect);
+    if selected {
+        ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
+    } else if hovered {
+        ui.painter().rect_filled(rect, l.round(10.0), l.card);
+    }
+    // centred in the collapsed sidebar: (72 − 2 × 8 padding − 46) / 2
+    let art_x = ((LIBRARY_COLLAPSED - 16.0 - 46.0) * 0.5).floor();
+    let art = egui::Rect::from_min_size(rect.min + egui::vec2(art_x, 6.0), egui::vec2(46.0, 46.0));
+    let collapsed = reveal < 0.5;
+    // the dimming and the play button belong to the cover alone
+    let over_art = ui.rect_contains_pointer(art);
+    let dim = if over_art {
+        120
+    } else if st.playing_here {
+        150
+    } else {
+        0
+    };
+    if liked {
+        paint_liked_art(ui.painter(), art, l.round(8.0), dim);
+    } else {
+        paint_cover_r(ui, textures, cover_url, art, l.round(8.0));
+        if dim > 0 {
+            ui.painter().rect_filled(art, l.round(8.0), Color32::from_black_alpha(dim));
+        }
+    }
+
+    let mut action = None;
+    if over_art {
+        // collapsed: a click opens the playlist (a quick second click plays
+        // it, see `piece_nav`); expanded: play button on the cover
+        if !collapsed {
+            let pause = st.playing_here && st.playing;
+            if overlay_play(ui, art.center(), 15.0, pause, resp.id.with("play")).clicked() {
+                action = Some(PlAction::Play);
+            }
+        } else if st.playing_here {
+            playing_bars(ui, art.center(), 22.0, l.accent, &st.bars, st.playing);
+        }
+    } else if st.playing_here {
+        playing_bars(ui, art.center(), 22.0, l.accent, &st.bars, st.playing);
+    }
+
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(art.right() + 10.0, rect.top() + 10.0),
+        egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.spacing_mut().item_spacing.y = 2.0;
+    // names fade in while the sidebar slides open
+    let fade = |c: Color32| color::with_alpha(c, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
+    let highlight = selected || st.playing_here;
+    let t = RichText::new(title).size(14.0).color(fade(if highlight { l.accent } else { l.text }));
+    child.add(egui::Label::new(if highlight { ui::strong(t) } else { t }).truncate());
+    child.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(fade(l.text_dim))).truncate());
+
+    resp.context_menu(|ui| playlist_menu(ui, st, &mut action));
+    if action.is_none()
+        && resp.clicked() {
+            action = Some(PlAction::Open);
+        }
+    action
+}
