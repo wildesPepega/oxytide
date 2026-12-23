@@ -2008,6 +2008,7 @@ impl App {
     }
 
     fn open_artist(&mut self, id: u64, hint: Option<Artist>) {
+        self.now_open = false;
         if self.view == View::Artist && self.current_artist == Some(id) {
             return;
         }
@@ -3097,7 +3098,8 @@ impl App {
         }
     }
 
-    fn player_bar(&mut self, ui: &mut egui::Ui) {
+    /// `bar` is the whole card, below everything on it.
+    fn player_bar(&mut self, ui: &mut egui::Ui, bar: &egui::Response) {
         let current = self.current.clone();
         if let Some(url) = current.as_ref().and_then(|t| t.cover_url(COVER_NOW)) {
             self.request_cover(&url);
@@ -3110,6 +3112,7 @@ impl App {
         let mut want_repeat = false;
         let mut want_like: Option<(u64, bool)> = None;
         let mut want_artist: Option<Artist> = None;
+        let mut want_album: Option<Album> = None;
         let want_queue: bool;
         let mut want_mute = false;
         let mut want_now = false;
@@ -3148,7 +3151,7 @@ impl App {
             }
             let cover_resp = cover(ui, &self.textures, self.bar_cover.as_deref(), 56.0);
             cover_rect = cover_resp.rect;
-            if current.is_some() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| cover_rect.contains(p)) {
+            if now_resp.as_ref().is_some_and(|r| r.hovered() || bar.hovered()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 ui.painter().rect_filled(cover_rect, 8.0, Color32::from_black_alpha(130));
                 ui::paint_icon(
@@ -3165,7 +3168,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let title = current
                     .as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone());
-                ui.add(egui::Label::new(RichText::new(title).strong().size(15.0)).truncate());
+                want_album = title_link(ui, RichText::new(title).strong().size(15.0), current.as_ref());
                 if let Some(track) = &current {
                     want_artist = artist_links(ui, &track.artist_list(), 13.0, TEXT_DIM);
                 }
@@ -3186,7 +3189,7 @@ impl App {
             });
         }
         if let Some(resp) = &now_resp {
-            want_now = resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| cover_rect.contains(p));
+            want_now = resp.clicked() || bar.clicked();
         }
         if let (Some(resp), Some(track)) = (now_resp, &current) {
             let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None };
@@ -3343,6 +3346,9 @@ impl App {
         }
         if let Some(artist) = want_artist {
             self.open_artist(artist.id, Some(artist));
+        }
+        if let Some(album) = want_album {
+            self.open_playlist_from(&album.as_playlist());
         }
     }
 
@@ -4062,6 +4068,7 @@ impl App {
     }
 
     fn open_playlist_from(&mut self, pl: &Playlist) {
+        self.now_open = false;
         let cached = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
             .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()));
         let same = self.view == View::Playlists
@@ -4779,7 +4786,7 @@ impl App {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         text.spacing_mut().item_spacing.y = 4.0;
-        text.add(egui::Label::new(RichText::new(&track.title).size(28.0).strong()).truncate());
+        let open_album = title_link(&mut text, RichText::new(&track.title).size(28.0).strong(), Some(&track));
         let mut open_artist = artist_links(&mut text, &track.artist_list(), 17.0, TEXT_DIM);
 
         // right column: lyrics or credits
@@ -4813,6 +4820,9 @@ impl App {
         }
         if let Some(artist) = open_artist {
             self.open_artist(artist.id, Some(artist));
+        }
+        if let Some(album) = open_album {
+            self.open_playlist_from(&album.as_playlist());
         }
     }
 
@@ -5455,8 +5465,9 @@ impl eframe::App for App {
 
                 section(ui, "header", header, None, egui::Vec2::ZERO, |ui| self.header(ui, full));
                 if show_player {
+                    let bar = ui.interact(player, egui::Id::new("player_card"), egui::Sense::click());
                     section(ui, "player", player, Some(ui::panel()), egui::vec2(18.0, 10.0), |ui| {
-                        self.player_bar(ui);
+                        self.player_bar(ui, &bar);
                     });
                 }
                 if logged_in && !full {
@@ -5918,12 +5929,8 @@ fn track_menu(
         }
     }
     ui.separator();
-    if let Some(album) = track.album.as_ref().filter(|a| a.id != 0) {
+    if let Some(album) = album_of(track) {
         if ui.button(item(icons::VINYL_RECORD, "Go to album")).clicked() {
-            let mut album = album.clone();
-            if album.artists.is_empty() {
-                album.artists = track.artist_list();
-            }
             *action = Some((track.clone(), TrackAction::OpenAlbum(album)));
             ui.close_menu();
         }
@@ -6133,6 +6140,35 @@ fn download_mark(ui: &egui::Ui, center: egui::Pos2, status: Option<crate::downlo
     }
 }
 
+/// The album of a song, if it has a page (videos have none).
+fn album_of(track: &Track) -> Option<Album> {
+    let mut album = track.album.clone().filter(|a| a.id != 0)?;
+    if album.artists.is_empty() {
+        album.artists = track.artist_list();
+    }
+    Some(album)
+}
+
+fn underline(ui: &egui::Ui, rect: egui::Rect) {
+    let y = rect.bottom() - 1.0;
+    ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(1.0_f32, ui::TEXT));
+}
+
+/// A song's title as a link to its album; returns the album when it was clicked.
+fn title_link(ui: &mut egui::Ui, title: RichText, track: Option<&Track>) -> Option<Album> {
+    let label = egui::Label::new(title).truncate();
+    let Some(album) = track.and_then(album_of) else {
+        ui.add(label);
+        return None;
+    };
+    let resp = ui.add(label.sense(egui::Sense::click()));
+    pointer_on_hover(&resp);
+    if resp.hovered() {
+        underline(ui, resp.rect);
+    }
+    resp.clicked().then_some(album)
+}
+
 /// Artist names as individual links; returns the artist that was clicked.
 fn artist_links(ui: &mut egui::Ui, artists: &[Artist], size: f32, color: Color32) -> Option<Artist> {
     let mut clicked = None;
@@ -6147,13 +6183,9 @@ fn artist_links(ui: &mut egui::Ui, artists: &[Artist], size: f32, color: Color32
                 egui::Label::new(RichText::new(&artist.name).size(size).color(color))
                     .sense(egui::Sense::click()),
             );
+            pointer_on_hover(&resp);
             if resp.hovered() {
-                resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                let y = resp.rect.bottom() - 1.0;
-                ui.painter().line_segment(
-                    [egui::pos2(resp.rect.left(), y), egui::pos2(resp.rect.right(), y)],
-                    egui::Stroke::new(1.0_f32, ui::TEXT),
-                );
+                underline(ui, resp.rect);
             }
             if resp.clicked() {
                 clicked = Some(artist.clone());
@@ -7277,6 +7309,31 @@ mod debug_shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_on_the_title_opens_the_album_if_there_is_one() {
+        let click = |track: &Track| {
+            let ctx = egui::Context::default();
+            ui::setup_fonts(&ctx);
+            let pos = egui::pos2(20.0, 16.0);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let mut opened = None;
+            for events in [vec![], vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]] {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0))), events, ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track)));
+                    });
+                });
+            }
+            opened
+        };
+        let mut song: Track = serde_json::from_value(serde_json::json!({"id": 1, "title": "Night Drive", "artist": {"id": 7, "name": "Marlow"}, "album": {"id": 5, "title": "Blue Hours"}})).unwrap();
+        let album = click(&song).unwrap();
+        assert_eq!((album.id, album.artist_names().as_str()), (5, "Marlow"));
+        song.album = None;
+        assert!(click(&song).is_none());
+    }
 
     #[test]
     fn a_list_shows_the_songs_with_every_word_in_the_order_picked() {
