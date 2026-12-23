@@ -6,7 +6,8 @@
 use eframe::egui::{self, Color32, RichText};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use crate::ui::{self, accent, TEXT, TEXT_DIM};
+use crate::theme::look;
+use crate::ui;
 
 // ---------------------------------------------------------------------------- the parsed text
 
@@ -225,11 +226,11 @@ pub fn parse(markdown: &str) -> Vec<Block> {
 
 /// Body text: a little dimmer than the headings.
 fn body_color() -> Color32 {
-    ui::lerp_color(TEXT, TEXT_DIM, 0.28)
+    ui::lerp_color(look().text, look().text_dim, 0.28)
 }
 
 fn run(text: &str, style: Style, size: f32, base: Color32) -> RichText {
-    let mut t = RichText::new(text).size(size).color(if style.bold { TEXT } else { base });
+    let mut t = RichText::new(text).size(size).color(if style.bold { look().text } else { base });
     if style.bold {
         t = t.strong();
     }
@@ -240,7 +241,7 @@ fn run(text: &str, style: Style, size: f32, base: Color32) -> RichText {
         t = t.strikethrough();
     }
     if style.code {
-        t = t.monospace().size(size - 0.5).background_color(ui::with_alpha(Color32::WHITE, 20)).color(TEXT);
+        t = t.monospace().size(size - 0.5).background_color(ui::with_alpha(look().glare, 20)).color(look().text);
     }
     t
 }
@@ -277,7 +278,7 @@ fn inlines(ui: &mut egui::Ui, items: &[Inline], size: f32, base: Color32, wrap: 
                 }
                 Inline::Link { runs, url } => {
                     for (text, style) in runs {
-                        let label = run(&printable(text), *style, size, accent()).color(accent()).underline();
+                        let label = run(&printable(text), *style, size, look().accent).color(look().accent).underline();
                         let resp = ui.add(egui::Link::new(label));
                         if resp.clicked() && (url.starts_with("https://") || url.starts_with("http://")) {
                             crate::app::open_url(url);
@@ -297,6 +298,7 @@ fn inlines(ui: &mut egui::Ui, items: &[Inline], size: f32, base: Color32, wrap: 
 }
 
 fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
+    let l = look();
     for (i, block) in items.iter().enumerate() {
         let id = id.with(i);
         match block {
@@ -317,12 +319,12 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
                         other => other.clone(),
                     })
                     .collect();
-                inlines(ui, &bold, size, TEXT, true);
+                inlines(ui, &bold, size, l.text, true);
                 if *level <= 2 {
                     // GitHub draws a thin line under the big headings
                     ui.add_space(2.0);
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 0.0, ui::with_alpha(TEXT, 30));
+                    ui.painter().rect_filled(rect, 0.0, ui::with_alpha(l.text, 30));
                 }
                 ui.add_space(4.0);
             }
@@ -340,7 +342,7 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(printable(text)).monospace().size(12.0).color(TEXT)).extend());
+                            ui.add(egui::Label::new(RichText::new(printable(text)).monospace().size(12.0).color(l.text)).extend());
                         });
                     });
                 ui.add_space(6.0);
@@ -357,7 +359,7 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
                             (None, Some(first)) => format!("{}.", first + n as u64),
                             (None, None) => "•".to_string(),
                         };
-                        let color = if entry.task == Some(true) { accent() } else { TEXT_DIM };
+                        let color = if entry.task == Some(true) { l.accent } else { l.text_dim };
                         let size = if marker == "•" { 17.0 } else { 13.0 };
                         ui.add_sized([18.0, 18.0], egui::Label::new(RichText::new(marker).size(size).color(color)));
                         ui.vertical(|ui| {
@@ -377,13 +379,13 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
                     1.5,
-                    ui::with_alpha(accent(), 140),
+                    ui::with_alpha(l.accent, 140),
                 );
             }
             Block::Rule => {
                 ui.add_space(4.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 0.0, ui::with_alpha(TEXT, 40));
+                ui.painter().rect_filled(rect, 0.0, ui::with_alpha(l.text, 40));
                 ui.add_space(6.0);
             }
             Block::Table { head, rows } => {
@@ -396,7 +398,7 @@ fn blocks(ui: &mut egui::Ui, items: &[Block], id: egui::Id) {
                                 other => other.clone(),
                             })
                             .collect();
-                        inlines(ui, &bold, 12.5, TEXT, false);
+                        inlines(ui, &bold, 12.5, l.text, false);
                     }
                     ui.end_row();
                     for row in rows {

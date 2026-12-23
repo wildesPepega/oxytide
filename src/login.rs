@@ -3,7 +3,8 @@
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Response, RichText, Sense, Ui};
 
-use crate::ui::{self, accent, with_alpha, TEXT, TEXT_DIM};
+use crate::theme::look;
+use crate::ui::{self, with_alpha};
 
 /// A soft round glow: opaque in the middle, nothing at the edge.
 pub fn orb(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
@@ -12,7 +13,7 @@ pub fn orb(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
 
 /// Colour clouds that drift around slowly (in the colours of the theme).
 pub fn backdrop(painter: &egui::Painter, rect: Rect, time: f32) {
-    let a = accent();
+    let a = look().accent;
     let (h, s, l) = ui::to_hsl(a);
     let shifted = |dh: f32| ui::from_hsl((h + dh).rem_euclid(1.0), s.max(0.45), l.clamp(0.4, 0.62));
     let colors = [a, shifted(0.12), shifted(-0.1), shifted(0.5)];
@@ -41,20 +42,21 @@ pub fn logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 
 /// The main button: filled with the accent colour, brighter under the mouse.
 pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    let l = look();
     let font = FontId::proportional(16.0);
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x;
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), l.text).size().x;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2((text_w + 56.0).max(230.0), 46.0), if enabled { Sense::click() } else { Sense::hover() });
     if enabled {
         ui::pointer_on_hover(&resp);
     }
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.15);
-    let base = if enabled { accent() } else { ui::lerp_color(ui::panel_solid(), accent(), 0.35) };
-    let fill = ui::lerp_color(base, Color32::WHITE, 0.16 * hover);
+    let base = if enabled { l.accent } else { ui::lerp_color(l.panel_solid, l.accent, 0.35) };
+    let fill = ui::lerp_color(base, l.glare, 0.16 * hover);
     let p = ui.painter();
     if enabled {
         // a halo that grows when hovered
         let halo = rect.expand(1.5 + 3.0 * hover);
-        p.rect_filled(halo, ui::corners(halo.height()), with_alpha(accent(), (12.0 + 26.0 * hover) as u8));
+        p.rect_filled(halo, ui::corners(halo.height()), with_alpha(l.accent, (12.0 + 26.0 * hover) as u8));
     }
     p.rect_filled(rect, ui::corners(rect.height()), fill);
     let dark = if ui::luminance(fill) > 0.5 { Color32::from_rgb(14, 15, 22) } else { Color32::WHITE };
@@ -65,20 +67,20 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 /// A quieter button with an outline.
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     let font = FontId::proportional(14.0);
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x;
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), look().text).size().x;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(text_w + 34.0, 36.0), Sense::click());
     ui::pointer_on_hover(&resp);
     let (fill, edge) = ui::glass_colors(resp.hovered(), false);
     ui.painter().rect_filled(rect, ui::corners(rect.height()), fill);
     ui.painter().rect_stroke(rect, ui::corners(rect.height()), egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, TEXT);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, look().text);
     resp
 }
 
 /// The sign-in address, to click or to type in by hand.
 pub fn address(ui: &mut Ui, url: &str) -> Response {
     let shown = url.strip_prefix("https://").unwrap_or(url);
-    let resp = ui.add(egui::Label::new(RichText::new(shown).size(14.0).color(accent()).underline()).sense(Sense::click()));
+    let resp = ui.add(egui::Label::new(RichText::new(shown).size(14.0).color(look().accent).underline()).sense(Sense::click()));
     ui::pointer_on_hover(&resp);
     resp
 }
@@ -94,21 +96,21 @@ pub fn code_tiles(ui: &mut Ui, code: &str) {
     for (i, c) in chars.iter().enumerate() {
         let min = rect.min + egui::vec2(i as f32 * (tile.x + gap), 0.0);
         let r = Rect::from_min_size(min, tile);
-        p.rect_filled(r, 11.0, ui::lerp_color(ui::panel_solid(), accent(), 0.10));
-        p.rect_stroke(r, 11.0, egui::Stroke::new(1.0_f32, with_alpha(accent(), 110)), egui::StrokeKind::Inside);
-        p.text(r.center(), egui::Align2::CENTER_CENTER, c, FontId::monospace(30.0), accent());
+        p.rect_filled(r, 11.0, ui::lerp_color(look().panel_solid, look().accent, 0.10));
+        p.rect_stroke(r, 11.0, egui::Stroke::new(1.0_f32, with_alpha(look().accent, 110)), egui::StrokeKind::Inside);
+        p.text(r.center(), egui::Align2::CENTER_CENTER, c, FontId::monospace(30.0), look().accent);
     }
 }
 
 /// Small grey text.
 pub fn hint(text: &str) -> RichText {
-    RichText::new(text).size(12.5).color(TEXT_DIM)
+    RichText::new(text).size(12.5).color(look().text_dim)
 }
 
 /// Centred text that stays readable on any background: light, with a soft dark shadow.
 pub fn title(ui: &mut Ui, text: &str, size: f32) {
     let font = FontId::proportional(size);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), TEXT);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), look().text);
     let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(0.0, 2.0), Sense::hover());
     let at = rect.center_top();
     for (dx, dy, a) in [(0.0, 1.5, 120u8), (0.0, 0.0, 70)] {

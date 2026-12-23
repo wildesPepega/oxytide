@@ -4,7 +4,8 @@
 
 use eframe::egui::{self, vec2, Align, CornerRadius, Label, Layout, Margin, RichText, Sense, Stroke, Ui};
 
-use crate::ui::{self, TEXT, TEXT_DIM};
+use crate::theme::look;
+use crate::ui;
 
 /// Space above and below the line between two rows.
 const ROW_GAP: f32 = 12.0;
@@ -13,25 +14,26 @@ const TEXT_GAP: f32 = 28.0;
 
 /// The title of a settings page, with a line about what is on it.
 pub(super) fn page_header(ui: &mut Ui, title: &str, about: &str) {
-    ui.label(RichText::new(title).size(25.0).strong().color(TEXT));
+    ui.label(RichText::new(title).size(25.0).strong().color(look().text));
     if !about.is_empty() {
         ui.add_space(3.0);
-        ui.add(Label::new(RichText::new(about).size(13.0).color(TEXT_DIM)).wrap());
+        ui.add(Label::new(RichText::new(about).size(13.0).color(look().text_dim)).wrap());
     }
     ui.add_space(18.0);
 }
 
 /// A group of settings: a small caption, then a card that holds its rows.
 pub(super) fn section<R>(ui: &mut Ui, caption: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let l = look();
     if !caption.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new(caption.to_uppercase()).size(11.5).strong().color(TEXT_DIM));
+            ui.label(RichText::new(caption.to_uppercase()).size(11.5).strong().color(l.text_dim));
         });
     }
     let inner = egui::Frame::new()
-        .fill(ui::CARD)
-        .stroke(Stroke::new(1.0_f32, ui::EDGE))
+        .fill(l.card)
+        .stroke(Stroke::new(1.0_f32, l.edge))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
@@ -48,7 +50,7 @@ pub(super) fn section<R>(ui: &mut Ui, caption: &str, add: impl FnOnce(&mut Ui) -
 pub(super) fn divider(ui: &mut Ui) {
     ui.add_space(ROW_GAP - 4.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, ui::with_alpha(TEXT, 16));
+    ui.painter().rect_filled(rect, 0.0, ui::with_alpha(look().text, 16));
     ui.add_space(ROW_GAP);
 }
 
@@ -57,9 +59,9 @@ fn describe(ui: &mut Ui, width: f32, title: &str, help: &str) -> egui::Rect {
     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 3.0;
-        ui.add(Label::new(RichText::new(title).size(14.5).color(TEXT)).wrap());
+        ui.add(Label::new(RichText::new(title).size(14.5).color(look().text)).wrap());
         if !help.is_empty() {
-            ui.add(Label::new(RichText::new(help).size(12.5).color(TEXT_DIM)).wrap());
+            ui.add(Label::new(RichText::new(help).size(12.5).color(look().text_dim)).wrap());
         }
     })
     .response
@@ -111,5 +113,5 @@ pub(super) fn switch_row(ui: &mut Ui, value: &mut bool, title: &str, help: &str)
 
 /// Help that belongs to the whole section, not one row.
 pub(super) fn note(ui: &mut Ui, text: &str) {
-    ui.add(Label::new(RichText::new(text).size(12.5).color(TEXT_DIM)).wrap());
+    ui.add(Label::new(RichText::new(text).size(12.5).color(look().text_dim)).wrap());
 }

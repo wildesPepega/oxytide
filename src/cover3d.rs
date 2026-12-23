@@ -334,7 +334,7 @@ impl Cover3d {
             let middle = rect.bottom() + rect.height() * 0.07;
             let reach = (rect.height() * 0.22).min((ui.clip_rect().bottom() - middle) * 0.95);
             if lit > 0.02 && reach > 1.0 {
-                let a = crate::ui::accent();
+                let a = crate::theme::look().accent;
                 let glow = egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), (78.0 * lit) as u8);
                 crate::ui::soft_ellipse(
                     &ui.painter().with_clip_rect(ui.clip_rect()),

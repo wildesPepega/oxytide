@@ -4,6 +4,7 @@
 use eframe::egui::{self, RichText};
 
 use super::settings_kit::{divider, row, row_below};
+use crate::theme::look;
 use super::{App, pill, ui, icons, open_url};
 use crate::theme_file::{self, CustomTheme};
 
@@ -52,7 +53,7 @@ impl App {
                     }
                 });
                 for (name, why) in &self.themes.problems {
-                    ui.label(RichText::new(format!("{name}.toml: {why}")).size(12.0).color(ui::DANGER));
+                    ui.label(RichText::new(format!("{name}.toml: {why}")).size(12.0).color(look().danger));
                 }
             },
         );
