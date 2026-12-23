@@ -88,6 +88,9 @@ Every cover gives three colours: `dark`, `mid` and `light`.
   until its contrast to `dark` is at least 7.
 - `mid` lies between them and keeps the main colour's saturation.
 - A grey cover, or no cover, uses the colours in the theme file.
+- The colours of the next song are worked out before it starts, so its cover is
+  loaded ahead of time. Today they arrive after the change, which is too late for
+  a hard switch.
 
 With Flood the colours change hard with the song, as described below. Views
 without the flood let them glide as they do today.
@@ -102,12 +105,13 @@ side and dark on the other. Covers keep their own colours.
 
 Arrangement:
 
-- Left, 190 points: Home, Search, Settings, then the library as plain text.
-  "Settings" opens today's menu with Rewind, jam, settings, WinAMP look and
-  sign-out.
+- Left, 190 points: Home, Search, Playlists, Settings, then the first five
+  playlists of the library as plain text. "Playlists" opens the wall of covers
+  described below. "Settings" opens today's menu with Rewind, jam, settings,
+  WinAMP look and sign-out.
 - Middle: the current page (playlist, search, artist, home, import, Rewind).
-  Song rows are text without covers and without dividers. The playing song is
-  heavier.
+  Song rows are 46 points high and have a square cover of 36 points, without
+  dividers. The playing song is heavier.
 - Right, 30 vh wide: the cover, square, with the sung line below it.
 - Bottom third: the song title across the window, as large as fits into 93.6 % of
   the width and 25 vh of height. Below it the artist, the time and the controls.
@@ -128,6 +132,33 @@ begins. This takes 1.1 seconds with a crossfade too.
 A click on a free spot of the bottom third opens the detail view, and so does a
 click on the cover. Dragging sideways in the bottom third seeks: the full window
 width is the full song. Title and artist stay links.
+
+### The wall of covers
+
+The wall shows the whole library as a grid of covers. It lies over the page, the
+big cover and the sung line; `nav` and the bottom third stay where they are.
+
+- **Opening.** A click on "Playlists" lets the wall flow in from the edge of `nav`
+  to the right, with the same moving edge as the flood, in about a second. Esc,
+  "Close" and another click on "Playlists" let it flow back.
+- **Head.** The word "Playlists" in the display font, then "New playlist",
+  "Import", "Downloaded only" (if downloads are signed in) and, at the right end,
+  "Close".
+- **Tiles.** Square covers at least 17.5 vh wide, as many per row as fit, with the
+  name below. The order is the library's, Liked Songs first. The open playlist is
+  heavier, and the one that is playing shows today's moving bars. The grid
+  scrolls.
+- **Pointing at a tile** puts the playlist's name into the big title at the bottom
+  and its number of songs in the artist's place. The cover shows a play button.
+  When the mouse leaves, the song's title and artist come back.
+- **Clicking** the play button plays the playlist, or pauses it if it is playing.
+  Anywhere else on the tile the click opens the playlist and closes the wall.
+- **Right click** opens today's menu (Play, Open, Share, Edit details, Delete),
+  with Shuffle, Add to queue and Download added. The five playlists in `nav` have
+  the same menu.
+
+The flood runs over the wall and swaps its colours like everywhere else. The
+covers keep theirs, even while the wall is moving.
 
 ### Detail view: Relief and Timeline
 
@@ -298,7 +329,7 @@ show = ["jam"]
 follow = "flood"            # moves with the front, inside its own cell
 
 [main.content]
-rows = "text"               # "text" or "covers"
+rows = "covers"             # "covers" or "text"
 
 [detail]
 background = "dark"
@@ -368,7 +399,7 @@ is there, it needs a `layout`. All other keys have a default value, listed in
 | Name | Main | Detail | What it is |
 |------|:----:|:------:|------------|
 | `content` | required | | The current page |
-| `nav` | yes | | Home, Search, Settings, library with "New playlist" and the downloads filter. `show` picks the parts, `style` is `text` or `covers` (collapsible, as today) |
+| `nav` | yes | | Home, Search, Playlists, Settings and the library. `show` picks the parts. `style` is `text` (five playlists, and "Playlists" opens the wall) or `covers` (the whole library with "New playlist" and the downloads filter, collapsible, as today) |
 | `home`, `search`, `settings` | yes | yes | The single buttons and the search field |
 | `cover` | yes | yes | The cover, in the detail view with today's transitions, reflection and foil |
 | `title`, `artist`, `time` | yes | yes | Text; `size` is a number or `"fit"` |
@@ -398,6 +429,8 @@ A theme may leave elements out. Their functions stay reachable:
   drawer.
 - No `queue` and no `status`: the jam panel opens from the settings menu, in the
   drawer.
+- No `nav`: the settings menu has an entry "Playlists" that opens the wall. In a
+  theme without a `flood` background the wall fades in instead of flowing.
 
 A theme is refused if it has no `content`, no `controls` with `play`, or neither
 `nav` with settings nor `settings`. In addition, Ctrl + , opens the settings in
@@ -467,6 +500,10 @@ does not use them. "Match the interface to the cover" stays and turns
   With Calm the flood's front is straight, the relief does not react to the music
   and only turns with the mouse, and the timeline still runs.
 - Full: up to 60 frames per second in the detail view and 30 in the main view.
+  Mouse movement draws at most 60. egui draws on every movement, and in the probe
+  that went up to 144.
+- egui takes 1/60 second off every interval passed to `request_repaint_after`. A
+  helper adds it back, and all timed redraws go through that helper.
 - Window visible but without focus: 30 and 15 frames.
 - Paused, once everything has settled: no animation. The app still wakes up twice
   a second, as today, because `tick()` handles network and audio events there.
@@ -482,13 +519,11 @@ does not use them. "Match the interface to the cover" stays and turns
 Target, measured in a release build on the same machine with a playlist of 500
 songs open and the playing song in view: Flood's main view needs at most 1.5 times
 the CPU of today's view, and the detail view no more than today's full-screen
-player. Today's view already draws about 30 frames per second in that case,
-because of the small moving bars in the playing row; with that row out of view it
-draws 7. The measurement of the old state comes first and goes into the pull
-request.
+player. The probe reached both by a wide margin (see "Probe results"). The pull
+requests for the two views measure again, with the complete interface.
 
-If the main view misses the target, the interface is laid out only 7 times a
-second and kept as a picture, and only the flood is drawn over it 30 times a
+If the main view misses the target there, the interface is laid out only 7 times
+a second and kept as a picture, and only the flood is drawn over it 30 times a
 second.
 
 ## How to build it
@@ -511,12 +546,20 @@ but the two colours and their mixes, so in Flood:
   `Color32::from_rgba_unmultiplied` gives colours beside the line between them;
 - warnings are marked with an icon instead of red.
 
-**Opening the detail view.** Take a picture of the main view at the start in the
-same way, draw the detail view, and draw the picture over it outside the opening.
+The front's smooth edge comes from the shader, which gets the front as 129 `x`
+values. The mesh only leaves out the covers.
+
+**Opening the detail view.** While it opens or closes, draw the main view with its
+flood, copy the framebuffer in the same way, draw the detail view over it, and
+draw the copy on top outside the opening. The copy is taken anew for every frame.
+With a single picture from the start, the wave in it would not match the moving
+front when the view closes.
 
 **Relief.** One instanced draw call in a paint callback, as in `src/cover3d.rs`.
-It needs either a depth buffer in `NativeOptions` or blocks sorted from back to
-front. Without OpenGL 3.3 or ES 3.0 the cover stands flat.
+It draws into its own framebuffer with depth and 4× multisampling, which is then
+drawn into the window. `NativeOptions` stays as it is, no block has to be sorted,
+and the edges are smooth. This costs about 20 MB of graphics memory. Without
+OpenGL 3.3 or ES 3.0 the cover stands flat.
 
 **Stretched words.** Take the triangles of the laid-out text and scale their `x`.
 While zooming, scale them too instead of laying out the text at every size,
@@ -555,7 +598,8 @@ bass and `band[k]` that of one frequency band, both from 0 to 1.
   0.36 · band[8b] · b`, where `b` is the block's brightness and `ring` grows from
   the centre to the corners over 0.77 seconds. Left sides are shaded to 62 %,
   front sides to 40 %, and the top gets brighter with its height.
-- **Relief.** Centre at 36.5 % of the height, at most 60 vh or 42 vw wide.
+- **Relief.** Centre at 36.5 % of the height, at most 57 vh or 42 vw wide. With
+  60 vh the flat cover reached into the waveform.
 - **Waveform.** Up to 13.5 vh above and below its centre; bars of 3.6 points
   every 5 points, on the queue level 1.6 every 3. The part ahead has 38 %
   opacity.
@@ -569,19 +613,55 @@ bass and `band[k]` that of one frequency band, both from 0 to 1.
 - **Type.** Song rows 16.5 points, the page's name 34 in the display font, the
   sung line below the cover 19.
 
+## Probe results
+
+Step 1 of the work, done on 2026-12-23. The probe drew the colour swap, the
+opening and the relief inside the real app, with 500 songs in the list and a
+made-up beat. The machine has a Ryzen 9 9950X3D and a GeForce RTX 4090 and runs
+Hyprland.
+
+CPU in per cent of one core, release build, each view measured twice:
+
+| View | Today | Probe |
+|------|-------|-------|
+| Main view | 6.1–6.6 at 60 frames per second | 1.4–1.5 at 30 |
+| Main view, covers in the song rows | 6.7–7.2 at 60 | 1.7–1.9 at 30 |
+| Full-screen player / detail view | 5.4–6.1 at 144 | 2.6–2.7 at 59 |
+| Paused, main view | 0.2 at 2 | 0.1 at 2 |
+| Paused, detail view | not measured | 0.0 at 2 |
+
+Per frame, the flood costs about half of today's main view, but the detail view
+slightly more than today's full-screen player. It only comes out ahead because it
+draws less often. The probe has fewer controls than the finished views will have,
+and we have not tried slower graphics cards.
+
+- **Colour swap.** Correct to within 2 of 255 at 100 % and 150 % interface size
+  and during a song change. The kept picture was not needed.
+- **Window sizes.** Ten sizes from 960 × 600 to 1800 × 1050 showed no error. At
+  1800 × 640 the probe's hand-placed list ran into the title, so the tests for the
+  grid include wide and low windows.
+- **Wayland.** Frame callbacks work on Hyprland. A window on a workspace nobody
+  sees is noticed after about a second and drawn twice a second from then on.
+  When it is shown again, it runs at full speed at once. A window covered by
+  another one was not tried.
+- **Today's frame rates.** Because of the 1/60 second that egui takes off, today's
+  app draws 60 frames per second where it asks for 30, and 144 where it asks for
+  60.
+
+The look was approved in the running probe. Two things changed afterwards: song
+rows have covers, and the library has the wall of covers.
+
 ## Order of work
 
 Each step is its own pull request and leaves a usable app. Flood becomes the
 default only in the last one.
 
 1. **Probe, thrown away afterwards:** colour swap, opening and relief in egui with
-   the real frame cost, and frame callbacks on Wayland. If the swap does not work
-   or misses the CPU target even with the kept picture, the design comes back for
-   discussion before anything else is built.
+   the real frame cost, and frame callbacks on Wayland. Done, see "Probe results".
 2. Roles for colours, fonts and shapes. The app looks the same as before.
 3. The format, the grid and the elements. Glass becomes a file, and the picker,
    reloading and copying arrive.
-4. Flood's main view, selectable.
+4. Flood's main view with the wall of covers, selectable.
 5. The detail view with relief, timeline, queue level and waveforms.
 6. Flood as default, `API.md`, README with new pictures, example themes.
 
@@ -593,7 +673,8 @@ default only in the last one.
 - **Old themes.** The three files in `examples/themes/` give exactly the colours
   they give today.
 - **Grid.** Tests for sizes, spans, groups, narrow drawings, areas that are not
-  rectangles, unknown names and windows down to 480 × 300 points.
+  rectangles, unknown names, wide and low windows such as 1800 × 640, and windows
+  down to 480 × 300 points.
 - **Broken files.** Random and cut-off input never crashes the reader, and paths
   in font names are refused.
 - **Lyrics.** Every line reaches the playhead at its start. With word times, no
