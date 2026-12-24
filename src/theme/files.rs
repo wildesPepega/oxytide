@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::old;
 use super::read::{glass, read, Design, MAX_BYTES};
-use super::reader::{self, Problem};
+use super::reader::{self, Problem, Reader};
 use crate::fsx;
 
 pub const MAX_FILES: usize = 100;
@@ -28,19 +28,47 @@ pub fn themes_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("oxytide").join("themes")
 }
 
-/// All themes in a folder by their ids, which are the file names without `.toml`.
+/// All themes in a folder by their ids, which are the file names without `.toml`. A file with another ending
+/// that was meant to be this one has its whole name as its id.
 pub fn discover(dir: &Path) -> Vec<(String, Found)> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = entries
+    let mut ids: Vec<(bool, String)> = entries
         .flatten()
-        .map(|entry| entry.path())
-        // Links count as what they lead to.
-        .filter(|path| path.extension().is_some_and(|end| end == "toml") && path.is_file())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (is_misnamed, id) = match (misnamed(&name), name.strip_suffix(".toml")) {
+                (Some(_), _) => (true, name),
+                (None, Some(id)) if !id.is_empty() => (false, id.to_owned()),
+                _ => return None,
+            };
+            // Links count as what they lead to.
+            entry.path().is_file().then_some((is_misnamed, id))
+        })
         .collect();
-    files.sort_by(|a, b| a.file_stem().cmp(&b.file_stem()));
-    files.truncate(MAX_FILES);
-    let ids = files.iter().filter_map(|path| Some(path.file_stem()?.to_string_lossy().into_owned()));
-    ids.map(|id| (id.clone(), find(dir, &id))).collect()
+    ids.sort();
+    ids.truncate(MAX_FILES);
+    let one = |(is_misnamed, id): (bool, String)| {
+        let found = if is_misnamed { Found::Problem(right_name(&id)) } else { find(dir, &id) };
+        (id, found)
+    };
+    let mut found: Vec<_> = ids.into_iter().map(one).collect();
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    found
+}
+
+/// What a file name has before an ending that only looks like `.toml`. Windows hides the last one of two.
+fn misnamed(name: &str) -> Option<&str> {
+    let small = name.to_ascii_lowercase();
+    let end = [".toml.txt", ".toml.toml", ".toml"].into_iter().find(|end| small.ends_with(end))?;
+    let (start, own_end) = name.split_at(name.len() - end.len());
+    (own_end != ".toml" && !start.is_empty()).then_some(start)
+}
+
+fn right_name(name: &str) -> String {
+    let start = misnamed(name).unwrap_or(name);
+    let id = if is_valid(start) { start.to_owned() } else { id_for(&old::clip(start, MAX_NAME)) };
+    let id = if id.is_empty() { "my-theme" } else { &id };
+    format!("a theme file has to end in \".toml\" and nothing else, rename it to \"{id}.toml\"")
 }
 
 /// The theme with this id.
@@ -66,11 +94,26 @@ pub(super) fn parse(id: &str, text: &str) -> Result<Design, Problem> {
         return Err(Problem::of_file(TOO_LARGE));
     }
     let (file, _) = reader::parse(text)?;
-    if file.contains_key("format") { read(text) } else { old::parse(id, text).map(Design::with_old_colors) }
+    if file.contains_key("format") {
+        return read(text);
+    }
+    const HINT: &str = "without \"format = 2\" at the top, only the colours count";
+    let is_of_a_design = |key: &str| ["format", "main", "detail", "fonts", "shape"].iter().any(|word| key.eq_ignore_ascii_case(word));
+    let first = file.keys().filter(|key| is_of_a_design(key.get_ref())).map(|key| key.span().start).min();
+    match (old::parse(id, text), first) {
+        (colors, None) => colors.map(Design::with_old_colors),
+        (Ok(colors), Some(at)) => Ok(Design { warnings: vec![Reader::new(text).problem(at, HINT)], ..Design::with_old_colors(colors) }),
+        (Err(problem), Some(_)) => Err(Problem { text: format!("{}; {HINT}", old::clip(&problem.text, 140)), ..problem }),
+    }
 }
 
 pub fn path_of(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.toml"))
+}
+
+/// What the name of a file has after its `id`.
+pub fn ending(id: &str) -> &'static str {
+    if misnamed(id).is_some() { "" } else { ".toml" }
 }
 
 pub fn is_valid(id: &str) -> bool {
@@ -161,6 +204,10 @@ impl Watch {
         let mut watch = Self { dir: dir.to_owned(), id: id.to_owned(), file, fonts: Vec::new(), design: None, text: None, problem: None, next: None };
         if let Some(known) = known {
             watch.compare_with(known);
+        }
+        // The first check says what is wrong with it.
+        if watch.problem.is_some() {
+            watch.file.seen = None;
         }
         watch
     }
@@ -378,6 +425,56 @@ pub mod tests {
     }
 
     #[test]
+    fn a_design_without_its_format_is_told_so() {
+        const HINT: &str = "without \"format = 2\" at the top, only the colours count";
+        let board = include_str!("../../examples/themes/board.toml");
+        let below = "name = \"x\"\n[shape]\nformat = 2\ngap = 3\n";
+        for text in [board.replace("format = 2\n", ""), board.replace("format = 2\n", "Format = 2\n"), below.into(), format!("Format = 2\n{below}")] {
+            let problem = parse("x", &text).unwrap_err().to_string();
+            assert!(problem.starts_with("line ") && problem.ends_with(&format!("; {HINT}")), "{problem}\n{text}");
+        }
+        let long = format!("name = \"x\"\ncolors = \"{}\"\n[fonts]\n", "x".repeat(999));
+        let problem = parse("x", &long).unwrap_err();
+        assert!(problem.text.chars().count() <= 200 && problem.text.ends_with(HINT), "{problem}");
+
+        for (more, line) in [("[main]\nlayout = \"content\"\n", 4), ("[motion]\n[detail]\n", 5), ("[Shape]\n", 4)] {
+            let design = parse("x", &format!("{OLD}{more}")).unwrap();
+            assert_eq!(design.warnings, [Problem { line, text: HINT.into() }], "{more}");
+        }
+        for fine in [OLD.to_owned(), format!("{OLD}[motion]\n"), format!("mood = 3\n{OLD}")] {
+            assert_eq!(parse("x", &fine).unwrap().warnings, []);
+        }
+        assert_eq!(parse("x", "name = \"x\"\n").unwrap_err().to_string(), "line 1: missing field `colors`");
+    }
+
+    #[test]
+    fn files_with_another_ending_say_how_to_name_them() {
+        let names = ["mine.toml.txt", "Other.TOML", "My Own.Toml", "twice.toml.toml", "good.toml", "notes.txt", "old.toml.bak", ".toml", "toml.txt"];
+        let folder = Folder::new("endings", &names.map(|name| (name, OLD)));
+        fs::create_dir(folder.0.join("folder.TOML")).unwrap();
+        let rename = |file: &str, new: &str| problem(file, &format!("a theme file has to end in \".toml\" and nothing else, rename it to \"{new}.toml\""));
+        assert_eq!(
+            folder.found(),
+            [
+                rename("My Own.Toml", "my-own"),
+                rename("Other.TOML", "other"),
+                ok("good", "Mini"),
+                rename("mine.toml.txt", "mine"),
+                rename("twice.toml.toml", "twice"),
+            ]
+        );
+        assert_eq!(["good", "Bad Name", "mine.toml.txt", "Other.TOML"].map(ending), [".toml", ".toml", "", ""]);
+
+        for i in 0..MAX_FILES {
+            fs::write(folder.0.join(format!("a{i}.toml.txt")), OLD).unwrap();
+        }
+        let found = folder.found();
+        assert_eq!(found.len(), MAX_FILES);
+        assert!(found.contains(&ok("good", "Mini")), "files that can be used go first");
+        assert!(found.is_sorted_by(|(a, _), (b, _)| a < b));
+    }
+
+    #[test]
     fn a_deeply_nested_file_is_refused() {
         const WHY: &str = "sections and lists are nested too deeply here, 16 levels are allowed";
         let deepest = nested(80, 79);
@@ -458,9 +555,13 @@ pub mod tests {
     impl Used {
         fn new(name: &str, files: &[(&str, &[u8])]) -> Self {
             let folder = Folder::new(name, files);
-            let mut watch = Watch::new(&folder.0, "used", Some(&find(&folder.0, "used")));
+            let known = find(&folder.0, "used");
+            let mut watch = Watch::new(&folder.0, "used", Some(&known));
             let now = Instant::now();
-            for second in 0..3 {
+            if let Found::Problem(why) = known {
+                assert_eq!(watch.check(now).unwrap().unwrap_err().to_string(), why, "nobody has said it yet");
+            }
+            for second in 1..3 {
                 assert!(watch.check(now + SECOND * second).is_none(), "nothing has changed");
             }
             Self { folder, watch, now: now + SECOND * 2 }

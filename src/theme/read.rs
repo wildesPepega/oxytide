@@ -1177,6 +1177,28 @@ settings
     }
 
     #[test]
+    fn a_section_in_the_wrong_place_is_shown_the_right_one() {
+        let group = "[main]\nlayout = \"\"\"\ncontent\nbar\n\"\"\"\n[main.bar]\nlayout = \"controls settings\"\nrows = [30]\n";
+        let found = |more: &str| warnings(&read(&format!("format = 2\nname = \"x\"\n{group}{more}")).unwrap());
+        for (section, warning) in [
+            ("[main.bar.title]", "\"title\" is not a key of [main.bar], write it as [main.title]"),
+            ("[main.bar.inner]", "\"inner\" is not a key of [main.bar], write it as [main.inner]"),
+            ("[main.controls.time]", "\"time\" is not a key of [main.controls], write it as [main.time]"),
+            ("[color]", "\"color\" is not a key of a theme, did you mean \"colors\"?"),
+            ("[font]", "\"font\" is not a key of a theme, did you mean \"fonts\"?"),
+            ("[colours]", "\"colours\" is not a key of a theme, did you mean \"colors\"?"),
+            ("[columns]", "\"columns\" does nothing in a theme"),
+            ("[colors.title]", "\"title\" is not a key of [colors]"),
+        ] {
+            assert_eq!(found(section), [format!("line 11: {warning}")]);
+        }
+        assert_eq!(found("title.size = 20"), ["line 11: \"title\" is not a key of [main.bar], write it as [main.title]"]);
+        assert_eq!(warnings(&read("format = 2\nname = \"x\"\ncolor = \"#ffffff\"").unwrap()), ["line 3: \"color\" does nothing in a theme"]);
+        let narrow = "[[main.narrow]]\nbelow = 900\n[main.narrow.title]\nsize = 9";
+        assert_eq!(found(narrow), ["line 13: \"title\" is not a key of [[main.narrow]], write it as [main.title]"]);
+    }
+
+    #[test]
     fn fonts_are_files_or_the_default() {
         let design = accepted(
             "[fonts]\ntext = { family = \"Hack.ttf\" }\nstrong = { family = \"Bold Face.OTF\", weight = 700 }\n",

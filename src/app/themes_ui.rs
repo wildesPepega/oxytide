@@ -8,7 +8,7 @@ use eframe::egui::{self, RichText};
 use super::settings_kit::{divider, row_below};
 use super::theme_folder::News;
 use super::{ellipsize, icons, open_url, pill, ui, App};
-use crate::theme::files::{Found, GLASS, MAX_FILES};
+use crate::theme::files::{self, Found, GLASS, MAX_FILES};
 use crate::theme::look;
 
 /// How many lines there can be about broken files and about the theme in use.
@@ -91,7 +91,8 @@ impl App {
         }
         divider(ui);
         let found = match self.themes.usable().len() {
-            0 => "No theme files yet. Copy this theme to start from one that works.".to_string(),
+            0 if self.themes.found.is_empty() => "No theme files yet. Copy this theme to start from one that works.".to_string(),
+            0 => "None of the theme files can be used, see above. Copy this theme to start from one that works.".to_string(),
             1 => "One theme file found. Save a change in it to see it here.".to_string(),
             _ if self.themes.found.len() >= MAX_FILES => format!("Only the first {MAX_FILES} theme files are listed."),
             n => format!("{n} theme files found. Save a change in the one in use to see it here."),
@@ -140,7 +141,7 @@ impl App {
 /// Both can come from strangers, with line breaks and as long as they like.
 fn about_file(id: &str, text: &str) -> String {
     let line = |text: &str, most| ellipsize(&text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>(), most);
-    format!("{}.toml: {}", line(id, 60), line(text, 220))
+    format!("{}{}: {}", line(id, 60), files::ending(id), line(text, 220))
 }
 
 #[cfg(test)]
@@ -148,10 +149,12 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use eframe::egui::{vec2, Event, Modifiers, MouseWheelUnit, Rect};
 
     use super::super::test_app::{Drawn, TestApp};
+    use super::super::theme_folder::Themes;
     use super::super::{SettingsTab, OPENED};
     use super::*;
     use crate::theme::files::tests::Folder;
@@ -306,6 +309,30 @@ mod tests {
         click(&mut test, "Reload");
         test.after_seconds(3);
         assert_eq!(toast(&test), "", "it was said already");
+    }
+
+    #[test]
+    fn a_chosen_theme_that_is_broken_at_the_start_says_why_once() {
+        let folder = Folder::new("broken-start", &[("own.toml", OWN.replace("gap = 20", "gap = 99"))]);
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.cfg.theme = "own".into();
+        test.app.themes = Themes::load_from(folder.0.clone(), "own", Duration::from_secs(60));
+        test.after_seconds(1);
+        assert!(Arc::ptr_eq(&test.app.design, glass()));
+        assert_eq!(toast(&test), "own.toml, line 4: \"gap\" must be a number from 0 to 64");
+        test.app.toast = None;
+        test.after_seconds(3);
+        assert_eq!(toast(&test), "", "it was said already");
+    }
+
+    #[test]
+    fn a_file_with_another_ending_is_listed_by_its_name() {
+        let (mut test, folder) = settings("ending", &[("mine.toml.txt", OWN)], "");
+        let page = test.frame(vec![]);
+        assert!(page.contains("mine.toml.txt: a theme file has to end in \".toml\"") && !page.contains("No theme files yet"));
+        assert!(page.contains("None of the theme files can be used"));
+        fs::rename(folder.0.join("mine.toml.txt"), folder.0.join("mine.toml")).unwrap();
+        assert!(click(&mut test, "Reload").contains("One theme file found."));
     }
 
     #[test]

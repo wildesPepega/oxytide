@@ -175,6 +175,12 @@ impl<'a> Section<'a> {
         self.table.into_iter().flatten().map(|(key, value)| Entry { key: key.get_ref(), key_at: key.span().start, value })
     }
 
+    /// The view that this is one of the parts of. All of them are written side by side, whatever is in what.
+    fn view(&self) -> Option<&str> {
+        let (view, _) = self.path.trim_start_matches('[').split_once('.')?;
+        ["main", "detail"].contains(&view).then_some(view)
+    }
+
     pub fn get(&self, key: &str) -> Option<Entry<'a>> {
         let (key, value) = self.table?.get_key_value(key)?;
         Some(Entry { key: key.get_ref(), key_at: key.span().start, value })
@@ -223,10 +229,13 @@ impl<'a> Reader<'a> {
             return Err(self.later(entry.key_at, key));
         }
         let elsewhere = [GRID_KEYS, STYLE_KEYS, TEXT_KEYS, OPTION_KEYS].concat();
-        let text = if elsewhere.contains(&key) {
+        let is_section = entry.table().is_some();
+        let place = section.view().filter(|_| is_section).map(|view| format!(", write it as [{view}.{key}]"));
+        let similar = || closest(key, known.iter().copied()).map(|word| format!(", did you mean \"{word}\"?"));
+        let hint = place.or_else(similar);
+        let text = if elsewhere.contains(&key) && !(is_section && hint.is_some()) {
             format!("\"{key}\" does nothing in {}", section.path)
         } else {
-            let hint = closest(key, known.iter().copied()).map(|word| format!(", did you mean \"{word}\"?"));
             format!("\"{key}\" is not a key of {}{}", section.path, hint.unwrap_or_default())
         };
         self.warn(entry.key_at, text);

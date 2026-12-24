@@ -56,7 +56,7 @@ impl Themes {
         Self::load_from(themes_dir(), chosen, Duration::from_secs(2))
     }
 
-    fn load_from(dir: PathBuf, chosen: &str, patience: Duration) -> Self {
+    pub(super) fn load_from(dir: PathBuf, chosen: &str, patience: Duration) -> Self {
         let mut themes = Self::new(dir);
         themes.is_starting = themes.send(Job::Read { dir: themes.dir.clone(), chosen: chosen.to_owned() });
         match themes.worker.as_ref().map(|(_, news)| news.recv_timeout(patience)) {

@@ -402,10 +402,11 @@ A file with a mistake is listed below the theme picker with the line and the rea
 - Keys that Oxytide does not know, so a theme for a newer version can work in an older one
 - Keys that do nothing where they are, such as `radius` without a `background`
 - Sections that no drawing uses
+- A design without `format = 2` at the top. Oxytide reads it as a colour theme and uses only its colours. If it has none that can be used, it is refused.
 - A group without `rows` in an `auto` row, or without `columns` in an `auto` column
 - Fonts that cannot be used, or only without some of their letters
 
-**Files:** a design can be 64 KB large, and a colour theme 16 KB. Only regular files count, and links to them. The picker lists the first 100 by name.
+**Files:** a design can be 64 KB large, and a colour theme 16 KB. Only regular files count, and links to them. The name has to end in `.toml`, in small letters. Files such as `mine.toml.txt` or `mine.TOML` are listed with the name that they need. The picker lists the first 100 by name.
 
 With home-manager, a theme file can be a link into the Nix store, but a font has to be copied:
 
