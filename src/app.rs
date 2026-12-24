@@ -3585,8 +3585,9 @@ impl App {
                             ui.add_space(6.0);
                             ui.label(RichText::new("Description").size(12.0).color(l.text_dim));
                             ui::glass_input(ui, egui::Id::new("edit_description"), &mut description, "What is this playlist about?", f32::INFINITY, 4, 14.5);
+                            // A field with several lines paints 10 points more than it counts.
+                            ui.add_space(10.0 - ui.spacing().item_spacing.y);
                         });
-                        // No space as in the other dialogs: a field with several lines counts 10 points less than it paints, but not in a scroll area.
                         let ok = !title.trim().is_empty();
                         let (done, cancel) = ui::two_buttons(ui, "Save".into(), ok, "Cancel");
                         if done {

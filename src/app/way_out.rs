@@ -205,6 +205,20 @@ fn the_buttons_are_as_far_below_the_last_field_as_before_the_dialogs_could_scrol
 }
 
 #[test]
+fn a_long_description_keeps_its_space_above_the_buttons() {
+    for (lines, before) in [(5, 26.0), (6, 19.0), (12, 19.0)] {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        let description = vec!["Line"; lines].join("\n");
+        test.app.dialog = Some(Dialog::Edit { uuid: "Morning".into(), title: "Morning".into(), description: description.clone(), cover: None, current: None, remove: false });
+        let drawn = settled(&mut test);
+        let label = drawn.texts("Save").last().unwrap().center();
+        let rects = drawn.shapes.iter().filter_map(|clipped| if let Shape::Rect(shape) = &clipped.shape { Some(shape.rect) } else { None });
+        let button = rects.filter(|rect| rect.contains(label)).min_by(|a, b| a.area().total_cmp(&b.area())).unwrap();
+        assert_eq!((button.top() - drawn.texts(&description)[0].bottom()).round(), before, "{lines} lines");
+    }
+}
+
+#[test]
 fn a_toast_lies_over_the_settings_and_inside_the_window() {
     everywhere(|test, place| {
         let toast = |test: &mut TestApp| {
