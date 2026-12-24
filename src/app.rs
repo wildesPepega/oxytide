@@ -4584,6 +4584,7 @@ impl eframe::App for Window<'_> {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.fonts.limit_texture(input);
         #[cfg(debug_assertions)]
         shot_clicks(input);
         navigation_input(input, |button| {

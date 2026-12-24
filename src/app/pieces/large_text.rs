@@ -324,6 +324,11 @@ impl LargeText {
         self.limits = Default::default();
     }
 
+    #[cfg(test)]
+    pub fn holds_letters(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     /// In the order in which their room was worked out.
     pub fn draw_letters(&self, ctx: &egui::Context) {
         self.shapes.draw(ctx, &self.held);

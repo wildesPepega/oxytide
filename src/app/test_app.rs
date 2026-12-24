@@ -32,6 +32,8 @@ pub struct TestApp {
     pub pixels_per_point: f32,
     /// What the graphics card can do.
     pub texture_side: usize,
+    /// Told to egui when it is another one, like at the start of the app.
+    told_side: usize,
     time: f64,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
@@ -66,7 +68,17 @@ impl TestApp {
         let ctx = egui::Context::default();
         crate::ui::apply_theme(&ctx);
         app.egui_ctx = Some(ctx.clone());
-        Self { app, commands, ctx, window, pixels_per_point: 1.0, texture_side: 2048, time: 0.0, looked: Instant::now() + Duration::from_secs(3600) }
+        Self {
+            app,
+            commands,
+            ctx,
+            window,
+            pixels_per_point: 1.0,
+            texture_side: 2048,
+            told_side: 0,
+            time: 0.0,
+            looked: Instant::now() + Duration::from_secs(3600),
+        }
     }
 
     /// Shows a playlist with the songs up to `count`.
@@ -146,14 +158,20 @@ impl TestApp {
     pub fn frame(&mut self, events: Vec<Event>) -> Drawn {
         self.time += 0.1;
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.window));
-        let max_texture_side = Some(self.texture_side);
+        let max_texture_side = (std::mem::replace(&mut self.told_side, self.texture_side) != self.texture_side).then_some(self.texture_side);
         let mut input = egui::RawInput { screen_rect, max_texture_side, events, time: Some(self.time), focused: true, ..Default::default() };
         input.viewports.entry(input.viewport_id).or_default().native_pixels_per_point = Some(self.pixels_per_point);
         // On Wayland, the app would sleep until a screen is ready for the next frame.
         self.app.frame_at = Instant::now() - Duration::from_secs(1);
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
-        Drawn { window: self.window, shapes: output.shapes, repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay }
+        let sent = output.textures_delta.set.iter().map(|(_, delta)| &delta.image).filter(|image| matches!(image, egui::ImageData::Font(_)));
+        Drawn {
+            window: self.window,
+            font_images: sent.map(|image| image.size()).collect(),
+            shapes: output.shapes,
+            repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        }
     }
 
     pub fn click(&mut self, pos: Pos2) -> Drawn {
@@ -186,6 +204,8 @@ pub fn song(id: u64) -> Track {
 pub struct Drawn {
     pub window: Vec2,
     pub shapes: Vec<egui::epaint::ClippedShape>,
+    /// Width and height of what the graphics card gets of the font texture, of all passes.
+    pub font_images: Vec<[usize; 2]>,
     /// How soon the app wants to draw again.
     pub repaint: Duration,
 }

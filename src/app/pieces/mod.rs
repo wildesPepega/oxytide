@@ -32,7 +32,7 @@ use crate::theme::read::{cell_has, has, View};
 use crate::ui;
 
 pub use drawer::Drawer;
-pub use font_texture::{empty as empty_texture, used_rows, TEXTURE_LIMIT};
+pub use font_texture::{empty as empty_texture, used_rows, FULL, TEXTURE_LIMIT};
 pub use header::HEADER_HEIGHT;
 pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};

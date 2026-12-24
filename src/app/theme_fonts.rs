@@ -7,29 +7,30 @@ use std::sync::Arc;
 
 use eframe::egui::{self, FontDefinitions};
 
-use super::pieces::{empty_texture, used_rows, LargeText, TEXTURE_LIMIT};
+use super::pieces::{empty_texture, used_rows, LargeText, FULL, TEXTURE_LIMIT};
 use super::App;
 use crate::theme::fonts::{self, Loaded, WIDEST};
 use crate::theme::read::{glass, Design};
 
 /// The largest text of the app itself, in points. The sizes in a theme file are limited one by one.
 const LARGEST: f32 = 64.0;
-/// Pixels of the font texture that one frame can use with the fonts of a theme.
-const MOST: usize = 2 * TEXTURE_LIMIT;
+/// The font texture with the fonts of a theme is at most this wide and high. One frame can fill it before
+/// anyone can look, so its square is what a theme can take in memory.
+const LARGEST_SIDE: usize = 8192;
 
 pub(super) struct ThemeFonts {
     design: Arc<Design>,
     files: Loaded,
-    /// Large files take longer than a frame.
-    next: Option<(Arc<Design>, Receiver<Loaded>)>,
+    /// The check of a design's files, which can take longer than a frame. There is never more than one.
+    check: Option<(Arc<Design>, Receiver<Loaded>)>,
     /// egui uses them from its next pass on.
     are_new: bool,
-    /// Pixels per point, and the largest texture that the graphics card can have.
+    /// The largest texture that the graphics card can have.
+    card: usize,
+    /// Pixels per point, and the largest side that the font texture can have.
     screen: (f32, usize),
     /// The font texture of this screen is too small for them.
     no_room: bool,
-    /// What the last pass has left of the texture.
-    rows: usize,
     was_full: bool,
 }
 
@@ -38,11 +39,11 @@ impl ThemeFonts {
         Self {
             design: glass().clone(),
             files: Loaded::default(),
-            next: None,
+            check: None,
             are_new: false,
+            card: 2048,
             screen: (1.0, 2048),
             no_room: false,
-            rows: 0,
             was_full: false,
         }
     }
@@ -51,6 +52,22 @@ impl ThemeFonts {
     pub fn set_up(&mut self, ctx: &egui::Context) {
         ctx.set_fonts(self.definitions());
         self.have_changed(ctx);
+    }
+
+    /// egui hears about the graphics card in the first frame only.
+    pub fn limit_texture(&mut self, input: &mut egui::RawInput) {
+        if let Some(side) = &mut input.max_texture_side {
+            self.card = *side;
+            *side = self.side();
+        }
+    }
+
+    fn has_own(&self) -> bool {
+        !self.no_room && !self.files.is_empty()
+    }
+
+    fn side(&self) -> usize {
+        if self.has_own() { self.card.min(LARGEST_SIDE) } else { self.card }
     }
 
     fn definitions(&self) -> FontDefinitions {
@@ -65,9 +82,12 @@ impl ThemeFonts {
 
     fn have_changed(&mut self, ctx: &egui::Context) {
         self.are_new = true;
-        let has_own = !self.no_room && !self.files.is_empty();
-        // Two to find out that there is no room for them, and one more to draw without them.
-        let passes = if has_own { 4 } else { 2 };
+        let has_own = self.has_own();
+        // Two to find out that there is no room for them, one to draw without them, and one more each time
+        // that a view asks for it.
+        let passes = if has_own { 6 } else { 2 };
+        let side = self.side();
+        ctx.input_mut(|input| input.max_texture_side = side);
         ctx.options_mut(|options| {
             options.max_passes = NonZeroUsize::new(passes).unwrap_or(NonZeroUsize::MIN);
             // egui would draw letters on a new screen before anyone can look at its size.
@@ -78,36 +98,42 @@ impl ThemeFonts {
 
     /// Whether the fonts of `design` have arrived in this pass.
     fn follow(&mut self, ctx: &egui::Context, design: &Arc<Design>, dir: &Path) -> bool {
-        let wanted = self.next.as_ref().map_or(&self.design, |(next, _)| next);
-        if !Arc::ptr_eq(wanted, design) {
-            let (send, files) = channel();
-            if design.fonts.has_files() {
-                let (dir, fonts, ctx) = (dir.to_owned(), design.fonts.clone(), ctx.clone());
-                let check = move || {
-                    let _ = send.send(Loaded::new(&dir, &fonts));
-                    ctx.request_repaint();
-                };
-                if let Err(error) = std::thread::Builder::new().name("theme-fonts".into()).spawn(check) {
-                    eprintln!("Theme fonts: {error}");
+        if let Some((checked, files)) = &self.check {
+            match files.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                files if Arc::ptr_eq(checked, design) => {
+                    (self.design, self.files, self.check) = (design.clone(), files.unwrap_or_default(), None);
+                    return true;
                 }
-            } else {
-                let _ = send.send(Loaded::default());
+                // Another one was picked since.
+                _ => self.check = None,
             }
-            self.next = Some((design.clone(), files));
         }
-        let files = match self.next.as_ref().map(|(_, files)| files.try_recv()) {
-            None | Some(Err(TryRecvError::Empty)) => return false,
-            Some(files) => files.unwrap_or_default(),
-        };
-        if let Some((design, _)) = self.next.take() {
-            (self.design, self.files) = (design, files);
+        if Arc::ptr_eq(&self.design, design) {
+            return false;
         }
-        true
+        if !design.fonts.has_files() {
+            (self.design, self.files) = (design.clone(), Loaded::default());
+            return true;
+        }
+        if self.check.is_none() {
+            let (send, files) = channel();
+            let (dir, fonts, ctx) = (dir.to_owned(), design.fonts.clone(), ctx.clone());
+            let check = move || {
+                let _ = send.send(Loaded::new(&dir, &fonts));
+                ctx.request_repaint();
+            };
+            if let Err(error) = std::thread::Builder::new().name("theme-fonts".into()).spawn(check) {
+                eprintln!("Theme fonts: {error}");
+            }
+            self.check = Some((design.clone(), files));
+        }
+        false
     }
 
     #[cfg(test)]
     pub fn are_loading(&self) -> bool {
-        self.next.is_some() || self.are_new
+        self.check.is_some() || self.are_new
     }
 
     /// What is wrong with the fonts of `design`.
@@ -137,7 +163,7 @@ impl App {
             self.lyrics_view.forget_layout();
             self.drawer_lyrics.forget_layout();
         }
-        let screen = ctx.fonts(|fonts| (fonts.pixels_per_point(), fonts.max_texture_side()));
+        let screen = (ctx.pixels_per_point(), self.fonts.card.min(LARGEST_SIDE));
         let has_arrived = self.fonts.follow(ctx, &self.design, &self.themes.dir);
         if has_arrived || self.fonts.screen != screen {
             self.fonts.screen = screen;
@@ -151,14 +177,6 @@ impl App {
             ctx.request_discard("the theme's fonts are too large for this screen");
             return false;
         }
-        let rows = used_rows(ctx);
-        let is_large = rows * width(ctx) > TEXTURE_LIMIT;
-        if is_large {
-            empty_texture(ctx);
-        }
-        if is_large || rows < self.fonts.rows {
-            self.large_text.texture_is_empty();
-        }
         true
     }
 
@@ -167,24 +185,22 @@ impl App {
         if !has_theme_fonts(ctx) {
             return;
         }
-        self.fonts.rows = used_rows(ctx);
-        let is_full = ctx.fonts(|fonts| fonts.font_atlas_fill_ratio()) >= 1.0 || self.fonts.rows * width(ctx) > MOST;
-        // The pass after a full one begins with an empty texture.
-        if is_full && self.fonts.was_full {
+        let (rows, side) = (used_rows(ctx), ctx.fonts(|fonts| fonts.max_texture_side()));
+        // egui draws everything again in every frame that starts with more than its own limit.
+        let is_full = rows as f32 > FULL * side as f32 || rows * side > TEXTURE_LIMIT;
+        if !is_full {
+            self.fonts.was_full = false;
+            return;
+        }
+        // egui would upload the texture of this pass as well.
+        empty_texture(ctx);
+        self.large_text.texture_is_empty();
+        ctx.request_discard("the font texture was full");
+        if std::mem::replace(&mut self.fonts.was_full, true) {
             self.fonts.no_room = true;
             self.fonts.set(ctx);
-        } else {
-            self.fonts.was_full = is_full;
-        }
-        if is_full {
-            ctx.request_discard("the font texture was full");
         }
     }
-}
-
-/// Of the font texture.
-fn width(ctx: &egui::Context) -> usize {
-    ctx.fonts(|fonts| fonts.font_image_size()[0])
 }
 
 fn has_theme_fonts(ctx: &egui::Context) -> bool {
@@ -279,8 +295,11 @@ size = 40
         let (mut test, _folder) = with_fonts("three-fonts", &[("text.ttf", boxes("Artis 2")), ("strong.ttf", real()), ("display.otf", outlined())], VIEWS);
         let mut without = TestApp::new(vec2(1440.0, 900.0));
         without.frame(vec![]);
+        let settings = |test: &TestApp| test.ctx.options(|options| (options.preload_font_glyphs, options.max_passes.get()));
+        assert_eq!((settings(&without), settings(&test)), ((true, 2), (true, 2)));
         let today = families.clone().map(|family| letter_width(&without, &family, 'A'));
         test.wait_for_fonts();
+        assert!(!settings(&test).0 && settings(&test).1 > 2);
         let now = families.clone().map(|family| letter_width(&test, &family, 'A'));
         assert_eq!([now[0], now[2]], [100.0, 100.0]);
         assert!((now[1] - 60.2).abs() < 0.5 && (today[1] - now[1]).abs() > 3.0, "{now:?} instead of {today:?}");
@@ -300,6 +319,7 @@ size = 40
         test.app.cfg.theme.clear();
         test.wait_for_fonts();
         assert!(!has_own(&test) && letter_width(&test, &FontFamily::Proportional, 'A') == today[0]);
+        assert_eq!(settings(&test), (true, 2));
     }
 
     #[test]
@@ -402,22 +422,26 @@ size = 40
                 if side >= 8192 {
                     assert!(has_own(&test), "the theme's fonts are not used: {case}");
                 }
-                assert!(largest <= MOST, "{largest} pixels: {case}");
+                assert!(largest <= TEXTURE_LIMIT, "{largest} pixels: {case}");
             }
         }
     }
 
     #[test]
     fn fonts_that_the_texture_cannot_hold_are_left_out() {
-        let huge = true_type(&(' '..='\u{17f}').zip(1..).collect::<Vec<_>>(), &vec![outline(&[[0, -700, 6900, 2700]]); 0x160]);
+        // A font can have only a few that are this large.
+        let glyph = |letter: char| if "The quick brown fox ÄÖÜßöü".contains(letter) { 1 } else { 2 };
+        let huge = true_type(&('!'..='\u{17f}').map(|letter| (letter, glyph(letter))).collect::<Vec<_>>(), &[outline(&[[0, -700, 6900, 2700]]), outline(&[[0, 0, 300, 300]])]);
         let files = [("a.ttf", huge.clone()), ("b.ttf", huge.clone()), ("c.ttf", huge)];
         for (size, side, pixels_per_point, fits) in [
             ("400", 2048, 1.0, true),
             ("400", 2048, 4.0, false),
-            ("400", 16384, 4.0, true),
-            ("90", 8192, 4.0, true),
+            ("400", 16384, 4.0, false),
+            ("60", 16384, 2.0, true),
+            ("90", 8192, 1.0, true),
+            ("90", 8192, 4.0, false),
             ("\"fit\"", 2048, 2.0, false),
-            ("\"fit\"", 8192, 3.0, true),
+            ("\"fit\"", 8192, 1.0, true),
         ] {
             let (mut test, _folder) = with_fonts("huge-letters", &files, &VIEWS.replace("size = 40", &format!("size = {size}")));
             (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
@@ -446,11 +470,13 @@ size = 40
         (test.texture_side, test.pixels_per_point) = (8192, 2.0);
         test.wait_for_fonts();
         assert!(has_own(&test));
-        // The same window on another screen.
-        (test.texture_side, test.pixels_per_point) = (2048, 16.0);
-        test.frame(vec![]);
-        test.frame(vec![]);
-        assert!(!has_own(&test));
+        // The same window on other screens. The second one could hold the letters if its texture was not limited.
+        for screen in [(2048, 16.0), (16384, 30.0)] {
+            (test.texture_side, test.pixels_per_point) = screen;
+            test.frame(vec![]);
+            test.frame(vec![]);
+            assert!(!has_own(&test) && is_too_small(test.app.fonts.screen));
+        }
         assert!(problems(&mut test).contains("do not fit into the font texture"));
         (test.texture_side, test.pixels_per_point) = (8192, 2.0);
         test.frame(vec![]);
@@ -466,8 +492,7 @@ size = 40
             (test.texture_side, test.pixels_per_point) = (16384, 4.0);
             test.wait_for_fonts();
             (test.app.queue_open, test.app.cfg.winamp.enabled) = (true, is_winamp);
-            // One frame can go beyond the limit.
-            let most = TEXTURE_LIMIT / 16384 * 5 / 4;
+            let most = TEXTURE_LIMIT / LARGEST_SIDE;
             let mut drawn = 0;
             for round in 0..80 {
                 test.app.queue = (round * 40 + 1..round * 40 + 40).map(chinese_song).collect();
@@ -493,6 +518,137 @@ size = 40
         test.frame(vec![]);
         assert!(!has_own(&test));
         assert!(problems(&mut test).contains("do not fit into the font texture"));
+    }
+
+    /// The app with letters that are all boxes of this size, in font sizes, and with large text and long lists.
+    fn with_boxes(name: &str, wide: i16, high: i16, side: usize, pixels_per_point: f32) -> (TestApp, Folder) {
+        let letters: Vec<(char, u16)> = ('!'..='\u{24f}').chain('\u{4e00}'..='\u{9fff}').map(|letter| (letter, 1)).collect();
+        let font = true_type(&letters, &[outline(&[[20, 0, wide, high]])]);
+        let (mut test, folder) = with_fonts(name, &[("a.ttf", font.clone()), ("b.ttf", font.clone()), ("c.ttf", font)], VIEWS);
+        (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
+        test.wait_for_fonts();
+        assert_eq!(test.app.fonts.files.problems().next(), None);
+        test.open_songs(40);
+        (test.app.cfg.sidebar_expanded, test.app.queue_open) = (true, true);
+        (test, folder)
+    }
+
+    #[test]
+    fn letters_are_drawn_only_once_while_nothing_changes() {
+        let mut own = 0;
+        for (side, pixels_per_point) in [(2048, 1.0), (2048, 2.0), (2048, 3.0), (2048, 4.0), (4096, 2.0), (8192, 3.0), (16384, 1.5), (16384, 4.0)] {
+            for size in (500..=1700).step_by(120) {
+                let (mut test, _folder) = with_boxes("boxes-again", size, size, side, pixels_per_point);
+                test.app.open_playlist.as_mut().unwrap().tracks = (100..140).map(chinese_song).collect();
+                test.app.current = Some(song(2));
+                (test.app.now_open, test.app.info_for) = (true, Some(2));
+                let plain = (0..60).map(|line| words(line, 20) + "\n").collect();
+                test.app.lyrics = Some(Lyrics { plain, synced: Vec::new() });
+                test.frame(vec![]);
+                test.frame(vec![]);
+                own += usize::from(has_own(&test));
+                for _ in 0..3 {
+                    let again = test.frame(vec![]).font_images;
+                    assert!(again.is_empty(), "{again:?} for boxes of {size}, {side} wide, {pixels_per_point} pixels per point");
+                }
+            }
+        }
+        assert!((40..88).contains(&own), "{own} of 88 have their own fonts");
+    }
+
+    #[test]
+    fn the_font_texture_takes_little_memory() {
+        let mut given_up = 0;
+        for (high, side, pixels_per_point) in [(2900, 2048, 4.0), (2900, 2048, 1.0), (900, 4096, 4.0), (2900, 16384, 4.0), (2900, 16384, 2.0), (900, 16384, 4.0)] {
+            for wide in [1000, 200] {
+                let (mut test, _folder) = with_boxes("boxes-memory", wide, high, side, pixels_per_point);
+                for round in 0..6 {
+                    test.app.open_playlist.as_mut().unwrap().tracks = (round * 40..round * 40 + 40).map(chinese_song).collect();
+                    test.app.now_open = round % 3 == 2;
+                    let images = test.frame(vec![]).font_images;
+                    let pixels: usize = images.iter().map(|[wide, high]| wide * high).sum();
+                    assert!(pixels <= TEXTURE_LIMIT * 21 / 20, "{images:?} for boxes of {wide} x {high}, {side} wide, {pixels_per_point} pixels per point, round {round}");
+                }
+                given_up += usize::from(!has_own(&test));
+            }
+        }
+        assert!((1..12).contains(&given_up), "{given_up} of 12 have the default fonts");
+    }
+
+    #[test]
+    fn the_font_texture_is_never_higher_than_the_graphics_card_allows() {
+        for side in [2048, 4096] {
+            let (mut test, _folder) = with_boxes("boxes-height", 900, 900, side, 1.0);
+            test.frame(vec![]);
+            let rows = used_rows(&test.ctx);
+            let height = |test: &TestApp| test.ctx.fonts(|fonts| fonts.font_image_size()[1]);
+            // Up to the last row, where egui makes it twice as high.
+            let atlas = test.ctx.fonts(|fonts| fonts.texture_atlas());
+            atlas.lock().allocate((side, side - rows - 1));
+            drop(atlas);
+            assert_eq!(height(&test), 2 * side);
+            let images = test.frame(vec![]).font_images;
+            assert!(images.iter().all(|[_, high]| *high <= side), "{images:?}");
+            assert!(height(&test) <= side && has_own(&test));
+        }
+    }
+
+    #[test]
+    fn no_letter_counts_as_drawn_after_the_texture_was_emptied() {
+        let (mut test, _folder) = with_boxes("boxes-emptied", 900, 900, 2048, 1.0);
+        assert!(has_own(&test) && test.app.large_text.holds_letters());
+        let (rows, atlas) = (used_rows(&test.ctx), test.ctx.fonts(|fonts| fonts.texture_atlas()));
+        atlas.lock().allocate((2048, 2048 - rows - 1));
+        drop(atlas);
+        test.app.check_font_texture(&test.ctx);
+        assert!(used_rows(&test.ctx) < rows && !test.app.large_text.holds_letters());
+    }
+
+    #[test]
+    fn only_themes_with_fonts_have_a_smaller_texture() {
+        let (mut test, _folder) = with_fonts("side", &[("a.ttf", real())], VIEWS);
+        test.texture_side = 16384;
+        let side = |test: &TestApp| (test.ctx.fonts(|fonts| fonts.max_texture_side()), test.ctx.input(|input| input.max_texture_side));
+        test.frame(vec![]);
+        assert_eq!(side(&test), (16384, 16384));
+        test.wait_for_fonts();
+        assert_eq!(side(&test), (LARGEST_SIDE, LARGEST_SIDE));
+        test.texture_side = 4096;
+        test.frame(vec![]);
+        assert_eq!(side(&test), (4096, 4096));
+        test.texture_side = 16384;
+        test.frame(vec![]);
+        test.app.cfg.theme.clear();
+        test.wait_for_fonts();
+        assert_eq!(side(&test), (16384, 16384));
+    }
+
+    #[test]
+    fn one_check_runs_and_only_the_last_pick_waits() {
+        let (mut test, _folder) = with_fonts("picks", &[("a.ttf", real()), ("b.ttf", boxes("a"))], VIEWS);
+        let named = |file: &str| read(&format!("format = 2\nname = \"F\"\n[fonts]\ntext = {{ family = \"{file}\" }}")).unwrap();
+        // A check that takes as long as the test wants.
+        let (slow, (send, files)) = (Arc::new(named("a.ttf")), channel());
+        test.app.fonts.check = Some((slow.clone(), files));
+        for file in ["a.ttf", "missing.ttf", "a.ttf", "b.ttf"] {
+            test.pick(named(file));
+            test.frame(vec![]);
+            assert!(Arc::ptr_eq(&test.app.fonts.check.as_ref().unwrap().0, &slow), "a second check has started");
+            assert!(!has_own(&test));
+        }
+        send.send(Loaded::new(&test.app.themes.dir, &slow.fonts)).unwrap();
+        test.frame(vec![]);
+        assert!(test.app.fonts.check.as_ref().is_none_or(|(design, _)| Arc::ptr_eq(design, &test.app.design)));
+        test.wait_for_fonts();
+        assert_eq!(letter_width(&test, &FontFamily::Proportional, 'a'), 100.0);
+
+        // Today's fonts need no check, so they do not wait for one.
+        let (_send, files) = channel();
+        test.app.fonts.check = Some((slow, files));
+        test.app.cfg.theme.clear();
+        test.frame(vec![]);
+        test.frame(vec![]);
+        assert!(!has_own(&test));
     }
 
     #[test]

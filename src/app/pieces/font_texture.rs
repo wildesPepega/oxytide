@@ -10,7 +10,7 @@ use crate::theme::fonts::are_of_a_theme;
 /// Pixels of the font texture. Each takes 4 bytes in memory and 4 more on the graphics card.
 pub const TEXTURE_LIMIT: usize = 4096 * 4096;
 /// egui starts anew in the next frame when more of the texture is full.
-const FULL: f32 = 0.8;
+pub const FULL: f32 = 0.8;
 /// The size in pixels at which the shape of a letter is measured.
 const MEASURED: f32 = 128.0;
 /// The height of a line in font sizes, about the same in all of today's fonts.
