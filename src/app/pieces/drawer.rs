@@ -405,7 +405,8 @@ mod tests {
 
     #[test]
     fn the_smallest_theme_reaches_everything() {
-        let themes: [(&str, fn() -> TestApp); 4] = [
+        type Start = fn() -> TestApp;
+        let themes: [(&str, Start); 4] = [
             ("smallest", smallest),
             ("squeezed", || squeezed(WINDOW)),
             ("high lines", || in_font(smallest(), sized_boxes(500, 2000))),
