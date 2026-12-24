@@ -2112,7 +2112,8 @@ impl App {
         if self.view != View::Search {
             self.push_history();
         }
-        self.show_page();
+        // Not `show_page`: a search starts a moment after the last letter and closes no menu opened since.
+        (self.now_open, self.drawer) = (false, None);
         self.view = View::Search;
         self.open_playlist = None;
     }
@@ -6543,6 +6544,28 @@ mod tests {
             }
         }
         assert!(left.is_empty(), "still there: {left:?}");
+    }
+
+    #[test]
+    fn a_search_that_starts_late_leaves_the_menus_open() {
+        for (is_context_menu, entry) in [(false, "Sign out"), (true, "Edit details")] {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.open_songs(4);
+            test.app.search_query = "neon".into();
+            test.app.go_search();
+            if is_context_menu {
+                let playlist = test.frame(vec![]).texts("Evening")[0].center();
+                test.press(egui::pos2(40.0, playlist.y), egui::PointerButton::Secondary);
+            } else {
+                test.app.profile_menu_open = true;
+            }
+            test.frame(vec![]);
+            assert!(test.frame(vec![]).contains(entry));
+            test.app.search_pending = Some(Instant::now() - Duration::from_secs(1));
+            test.frame(vec![]);
+            assert!(test.frame(vec![]).contains(entry), "{entry}");
+            assert_eq!(test.app.last_query, "neon");
+        }
     }
 
     #[test]
