@@ -58,7 +58,9 @@ pub fn load(dir: &Path, id: &str) -> Result<(Design, String), Problem> {
         return Err(Problem::of_file("the file name may only have small letters, digits, - and _"));
     }
     let text = read_text(&path_of(dir, id)).map_err(Problem::of_file)?;
-    Ok((parse(id, &text)?, text))
+    let mut design = parse(id, &text)?;
+    design.fonts.versions = design.fonts.file_names().into_iter().map(|name| Stamp::of(&dir.join(name))).collect();
+    Ok((design, text))
 }
 
 pub(super) fn parse(id: &str, text: &str) -> Result<Design, Problem> {
@@ -96,7 +98,7 @@ fn read_text(path: &Path) -> Result<String, String> {
 
 /// Where a file is, and as much of it as can be seen without reading it.
 #[derive(Clone, PartialEq, Debug)]
-struct Stamp {
+pub struct Stamp {
     /// What a link leads to. In a Nix store all files have the same time, and often the same size.
     place: PathBuf,
     changed: Option<SystemTime>,
@@ -120,9 +122,8 @@ struct Watched {
 }
 
 impl Watched {
-    fn new(path: PathBuf) -> Self {
-        let now = Stamp::of(&path);
-        Self { path, seen: now.clone(), last: now }
+    fn new(path: PathBuf, seen: Option<Stamp>) -> Self {
+        Self { path, last: seen.clone(), seen }
     }
 
     /// Whether there is another version, and it was already there at the last check: some editors write in
@@ -202,8 +203,9 @@ impl Watch {
     }
 
     fn watch_fonts(&mut self) {
-        let names = self.design.iter().flat_map(|design| design.fonts.file_names());
-        self.fonts = names.map(|name| Watched::new(self.dir.join(name))).collect();
+        let fonts = self.design.iter().map(|design| &design.fonts);
+        let files = fonts.flat_map(|fonts| fonts.file_names().into_iter().zip(&fonts.versions));
+        self.fonts = files.map(|(name, seen)| Watched::new(self.dir.join(name), seen.clone())).collect();
     }
 
     pub fn dir(&self) -> &Path {
@@ -219,7 +221,7 @@ impl Watch {
         Some((self.design.as_ref()?.name.clone(), self.text.clone()?))
     }
 
-    /// Another version of the theme, once. A design with new fonts is a new one, even if it is equal.
+    /// Another version of the theme or of its fonts, once.
     pub fn check(&mut self, now: Instant) -> Option<Result<Arc<Design>, Problem>> {
         if self.next.is_some_and(|next| now < next) {
             return None;
@@ -229,7 +231,9 @@ impl Watch {
         if !self.file.has_changed() {
             // While the file is broken, its problem stays. Repairing it loads the fonts again.
             return self.design.as_mut().filter(|_| has_new_fonts && self.problem.is_none()).map(|design| {
-                *design = Arc::new(Design::clone(design));
+                let mut new = Design::clone(design);
+                new.fonts.versions = self.fonts.iter().map(|font| font.seen.clone()).collect();
+                *design = Arc::new(new);
                 Ok(design.clone())
             });
         }
@@ -516,6 +520,19 @@ pub mod tests {
     }
 
     #[test]
+    fn a_font_that_changes_between_the_search_and_the_choice_is_seen() {
+        let theme = format!("{NEW}[fonts]\ntext = {{ family = \"a.ttf\" }}\n");
+        let folder = Folder::new("font-between", &[("used.toml", theme.as_str()), ("a.ttf", "one")]);
+        let old = find(&folder.0, "used");
+        fs::write(folder.0.join("a.ttf"), "other").unwrap();
+        let mut watch = Watch::new(&folder.0, "used", Some(&old));
+        let now = Instant::now();
+        assert!(watch.check(now).is_none());
+        assert!(watch.check(now + SECOND).is_some_and(|version| version.is_ok()), "nothing has changed");
+        assert!((2..5).all(|second| watch.check(now + SECOND * second).is_none()), "once is enough");
+    }
+
+    #[test]
     fn the_last_good_text_is_that_of_the_last_good_design() {
         let mut used = Used::new("good-text", &[("used.toml", NEW.as_bytes())]);
         assert_eq!(used.watch.good().unwrap().1, NEW);
@@ -552,7 +569,8 @@ pub mod tests {
         used.stays();
         used.save("b.ttf", "new");
         let second = used.settled().unwrap();
-        assert!(first == second && !Arc::ptr_eq(&first, &second), "the app loads the fonts of a new design");
+        assert!(!second.fonts.are_known(&first.fonts), "the app loads them again");
+        assert_eq!((&second.fonts.text, &second.colors), (&first.fonts.text, &first.colors));
         fs::remove_file(used.folder.0.join("b.ttf")).unwrap();
         used.stays();
 

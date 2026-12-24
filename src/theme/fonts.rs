@@ -10,6 +10,7 @@ use std::sync::{Arc, Once};
 
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily};
 
+use super::files::Stamp;
 use super::read::Design;
 use super::{font_file, old};
 use crate::ui;
@@ -39,6 +40,9 @@ pub struct Fonts {
     pub text: FontChoice,
     pub strong: FontChoice,
     pub display: FontChoice,
+    /// The versions of the files when the design was read, in the order of [`Self::file_names`]. Empty if
+    /// nobody has looked.
+    pub versions: Vec<Option<Stamp>>,
 }
 
 impl Default for FontChoice {
@@ -59,6 +63,11 @@ impl FontChoice {
 impl Fonts {
     pub fn has_files(&self) -> bool {
         !self.file_names().is_empty()
+    }
+
+    /// Whether these are the same files, and none of them has changed.
+    pub fn are_known(&self, before: &Self) -> bool {
+        !self.versions.is_empty() && self == before
     }
 
     pub fn file_names(&self) -> BTreeSet<&str> {
@@ -201,7 +210,7 @@ mod tests {
 
     fn design(file: &str) -> Design {
         let choice = FontChoice { family: Family::File(file.to_owned()), ..FontChoice::default() };
-        Design { fonts: Fonts { text: choice.clone(), strong: choice.clone(), display: choice }, ..Design::clone(glass()) }
+        Design { fonts: Fonts { text: choice.clone(), strong: choice.clone(), display: choice, versions: Vec::new() }, ..Design::clone(glass()) }
     }
 
     fn families() -> [FontFamily; 3] {

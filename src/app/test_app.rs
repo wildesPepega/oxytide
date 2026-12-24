@@ -120,7 +120,7 @@ impl TestApp {
         let folder = Folder::new(&format!("in-font-{}", FOLDERS.fetch_add(1, Ordering::Relaxed)), &[("a.ttf", font)]);
         self.app.themes.dir = folder.0.clone();
         let choice = FontChoice { family: Family::File("a.ttf".into()), ..Default::default() };
-        let fonts = Fonts { text: choice.clone(), strong: choice.clone(), display: choice };
+        let fonts = Fonts { text: choice.clone(), strong: choice.clone(), display: choice, versions: Vec::new() };
         // The app follows what was picked only now.
         self.frame(vec![]);
         self.pick(Design { fonts, ..Design::clone(&self.app.design) });

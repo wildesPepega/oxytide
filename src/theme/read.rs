@@ -1172,7 +1172,7 @@ settings
             "[fonts]\ntext = { family = \"Hack.ttf\" }\nstrong = { family = \"Bold Face.OTF\", weight = 700 }\n",
         );
         let file = |name: &str, weight| FontChoice { family: Family::File(name.into()), weight };
-        let fonts = Fonts { text: file("Hack.ttf", 400), strong: file("Bold Face.OTF", 700), display: FontChoice::default() };
+        let fonts = Fonts { text: file("Hack.ttf", 400), strong: file("Bold Face.OTF", 700), ..Fonts::default() };
         assert_eq!(design.fonts, fonts);
         assert!(design.warnings.is_empty());
         for nothing in ["", "[fonts]", "[fonts.text]\nfamily = \"Default\""] {

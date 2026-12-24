@@ -28,7 +28,10 @@ impl App {
 
     fn take_theme_news(&mut self, news: News) {
         match news {
-            News::Read(found) => self.themes.found = found,
+            News::Read(found) => {
+                self.themes.found = found;
+                self.fonts.check_again();
+            }
             News::Looked(None) => {}
             News::Looked(Some((id, version))) => {
                 let found = match version {
@@ -504,6 +507,25 @@ mod tests {
         assert!(picker < key && key < font && font < files);
         click(&mut test, "Glass");
         assert!(!test.frame(vec![]).contains("wobble"));
+    }
+
+    #[test]
+    fn letters_that_were_left_out_are_named_below_the_picker() {
+        use crate::theme::test_fonts::{outline, true_type};
+        let own = format!("{OWN}[fonts]\ntext = {{ family = \"a.ttf\" }}\n[main.controls]\nwobble = 1\n");
+        let font = |right: i16| true_type(&[('a', 1), ('\u{fdfd}', 2)], &[outline(&[[0, 0, 500, 700]]), outline(&[[0, 0, right, 700]])]);
+        let (mut test, folder) = settings("left-out-letter", &[("own.toml", own.as_bytes()), ("a.ttf", &font(7001))], "own");
+        test.wait_for_fonts();
+        let page = test.frame(vec![]);
+        let place = |text: &str| page.containing(text).first().unwrap_or_else(|| panic!("no {text}")).top();
+        assert!(place("own.toml: line 14: \"wobble\"") < place("own.toml: a.ttf: left out 1 letter that is far too large (U+FDFD)"));
+
+        fs::write(folder.0.join("own.toml"), own.replace("gap = 20", "gap = 30")).unwrap();
+        assert!(test.after_seconds(2).contains("a.ttf: left out 1 letter"), "other changes do not hide it");
+        fs::write(folder.0.join("a.ttf"), font(900)).unwrap();
+        test.after_seconds(2);
+        test.wait_for_fonts();
+        assert!(!test.frame(vec![]).contains("a.ttf: "));
     }
 
     #[test]

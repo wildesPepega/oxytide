@@ -23,6 +23,8 @@ pub(super) struct ThemeFonts {
     files: Loaded,
     /// The check of a design's files, which can take longer than a frame. There is never more than one.
     check: Option<(Arc<Design>, Receiver<Loaded>)>,
+    /// Even if they are the same files as before.
+    must_check: bool,
     /// egui uses them from its next pass on.
     are_new: bool,
     /// The largest texture that the graphics card can have.
@@ -40,6 +42,7 @@ impl ThemeFonts {
             design: glass().clone(),
             files: Loaded::default(),
             check: None,
+            must_check: false,
             are_new: false,
             card: 2048,
             screen: (1.0, 2048),
@@ -96,12 +99,17 @@ impl ThemeFonts {
         ctx.request_repaint();
     }
 
+    /// Someone wants to be sure that the present files are used.
+    pub fn check_again(&mut self) {
+        self.must_check = true;
+    }
+
     /// Whether the fonts of `design` have arrived in this pass.
     fn follow(&mut self, ctx: &egui::Context, design: &Arc<Design>, dir: &Path) -> bool {
         if let Some((checked, files)) = &self.check {
             match files.try_recv() {
                 Err(TryRecvError::Empty) => {}
-                files if Arc::ptr_eq(checked, design) => {
+                files if Arc::ptr_eq(checked, design) || design.fonts.are_known(&checked.fonts) => {
                     (self.design, self.files, self.check) = (design.clone(), files.unwrap_or_default(), None);
                     return true;
                 }
@@ -109,14 +117,20 @@ impl ThemeFonts {
                 _ => self.check = None,
             }
         }
-        if Arc::ptr_eq(&self.design, design) {
-            return false;
-        }
         if !design.fonts.has_files() {
+            self.must_check = false;
+            if Arc::ptr_eq(&self.design, design) {
+                return false;
+            }
             (self.design, self.files) = (design.clone(), Loaded::default());
             return true;
         }
+        if !self.must_check && (Arc::ptr_eq(&self.design, design) || design.fonts.are_known(&self.design.fonts)) {
+            self.design = design.clone();
+            return false;
+        }
         if self.check.is_none() {
+            self.must_check = false;
             let (send, files) = channel();
             let (dir, fonts, ctx) = (dir.to_owned(), design.fonts.clone(), ctx.clone());
             let check = move || {
@@ -218,7 +232,7 @@ mod tests {
     use crate::model::{Lyrics, Track};
     use crate::theme::files::tests::Folder;
     use crate::theme::read::read;
-    use crate::theme::test_fonts::{boxes, outline, outlined, real, true_type};
+    use crate::theme::test_fonts::{boxes, outline, outlined, real, sized_boxes, true_type};
     use crate::ui::{self, icons};
 
     const VIEWS: &str = r#"[main]
@@ -649,6 +663,86 @@ size = 40
         test.frame(vec![]);
         test.frame(vec![]);
         assert!(!has_own(&test));
+    }
+
+    const COLORED: &str = "format = 2\nname = \"Own\"\n[fonts]\ntext = { family = \"a.ttf\" }\n[colors]\nrecipe = \"duo\"\nsource = \"fixed\"\ndark = \"#101010\"\nmid = \"#b8321a\"\nlight = \"#f0f0f0\"\n";
+
+    /// The theme [`COLORED`] in a folder that the app looks at. Its font has letters `wide` thousandths of the
+    /// font size wide.
+    fn watched(name: &str, wide: u16) -> (TestApp, Folder) {
+        let folder = Folder::new(name, &[("own.toml", COLORED.as_bytes()), ("a.ttf", &sized_boxes(wide, 1100))]);
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.themes.dir = folder.0.clone();
+        test.app.cfg.theme = "own".into();
+        test.app.themes.read("own");
+        test.wait_for_themes();
+        test.wait_for_fonts();
+        test.after_seconds(2);
+        assert_eq!(width(&test), f32::from(wide) / 10.0);
+        (test, folder)
+    }
+
+    fn width(test: &TestApp) -> f32 {
+        letter_width(test, &FontFamily::Proportional, 'a')
+    }
+
+    #[test]
+    fn new_colors_alone_check_no_font_and_keep_the_texture() {
+        let (mut test, folder) = watched("new-colors", 500);
+        // A check would find another font, but nobody can see from outside that the file has changed.
+        let file = folder.0.join("a.ttf");
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, sized_boxes(800, 1100)).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        let (before, rows) = (test.app.design.clone(), used_rows(&test.ctx));
+        for color in ["#1ab832", "#321ab8"] {
+            std::fs::write(folder.0.join("own.toml"), COLORED.replace("#b8321a", color)).unwrap();
+            test.after_seconds(2);
+            test.wait_for_fonts();
+            assert!(test.app.design.colors != before.colors && Arc::ptr_eq(&test.app.fonts.design, &test.app.design));
+            assert_eq!(width(&test), 50.0);
+            assert!(used_rows(&test.ctx) >= rows, "the texture was emptied");
+        }
+
+        // Someone who asks for it gets the present file.
+        test.app.themes.read("own");
+        test.wait_for_themes();
+        test.wait_for_fonts();
+        assert_eq!(width(&test), 80.0);
+    }
+
+    #[test]
+    fn a_font_that_changes_during_a_check_is_not_lost() {
+        let (mut test, folder) = watched("change-in-check", 500);
+        let save = |wide: u16, color: &str| {
+            std::fs::write(folder.0.join("a.ttf"), sized_boxes(wide, 1100)).unwrap();
+            std::fs::write(folder.0.join("own.toml"), COLORED.replace("#b8321a", color)).unwrap();
+        };
+        // With and without other colours at the same time.
+        for (wide, color) in [(600, "#b8321a"), (700, "#1ab832")] {
+            // A check of the font before, which takes as long as the test wants.
+            let (checked, before) = (test.app.design.clone(), Loaded::new(&folder.0, &test.app.design.fonts));
+            let (send, files) = channel();
+            test.app.fonts.check = Some((checked.clone(), files));
+            save(wide, color);
+            test.after_seconds(2);
+            assert!(!test.app.design.fonts.are_known(&checked.fonts));
+            assert!(Arc::ptr_eq(&test.app.fonts.check.as_ref().unwrap().0, &checked), "a second check has started");
+            send.send(before).unwrap();
+            test.wait_for_fonts();
+            assert_eq!(width(&test), f32::from(wide) / 10.0);
+        }
+
+        // Other colours alone take the answer of the check that is under way.
+        let (checked, present) = (test.app.design.clone(), Loaded::new(&folder.0, &test.app.design.fonts));
+        let (send, files) = channel();
+        test.app.fonts.check = Some((checked, files));
+        test.app.fonts.design = glass().clone();
+        std::fs::write(folder.0.join("own.toml"), COLORED).unwrap();
+        test.after_seconds(2);
+        send.send(present).unwrap();
+        test.frame(vec![]);
+        assert!(test.app.fonts.check.is_none() && Arc::ptr_eq(&test.app.fonts.design, &test.app.design));
     }
 
     #[test]
