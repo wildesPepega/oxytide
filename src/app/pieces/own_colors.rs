@@ -377,13 +377,12 @@ fn an_unchanged_frame_looks_for_no_colour() {
             let mut test = with_cover(design.clone(), BLUES);
             set(&mut test);
             settle(&mut test);
-            // The tests that run at the same time change the wallpaper's colours for this one too.
-            let counts = [(); 5].map(|()| {
-                let before = COMPARED.get();
-                test.frame(vec![]);
-                COMPARED.get() - before
-            });
-            wrong.extend(counts.into_iter().min().filter(|count| *count > 0).map(|count| format!("{source}, {scene}: {count}")));
+            let before = COMPARED.get();
+            test.frame(vec![]);
+            let count = COMPARED.get() - before;
+            if count > 0 {
+                wrong.push(format!("{source}, {scene}: {count}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "colours compared:\n{}", wrong.join("\n"));

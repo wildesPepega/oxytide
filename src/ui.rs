@@ -1,6 +1,6 @@
 //! Theme and small custom widgets shared by all views.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::cell::Cell;
 
 use eframe::egui::{
     self, Rect, Align2, Color32, FontFamily, FontId, Response, RichText, Sense, Stroke, TextStyle, Ui,
@@ -10,26 +10,14 @@ pub use egui_phosphor::regular as icons;
 use crate::theme::color::{from_hsl, lerp_color, luminance, to_hsl, with_alpha, DEFAULT_PALETTE};
 use crate::theme::{file_look, look, popup_look, Look};
 
-/// The three colours of the song's wallpaper (as they glide from song to song).
-static WALL_BITS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-
-fn pack(c: Color32) -> u32 {
-    u32::from_be_bytes([1, c.r(), c.g(), c.b()])
-}
-
-fn unpack(bits: u32, fallback: Color32) -> Color32 {
-    if bits == 0 {
-        return fallback;
-    }
-    let [_, r, g, b] = bits.to_be_bytes();
-    Color32::from_rgb(r, g, b)
+thread_local! {
+    /// The three colours of the song's wallpaper (as they glide from song to song).
+    static WALL: Cell<[Color32; 3]> = const { Cell::new(DEFAULT_PALETTE) };
 }
 
 /// Tell the widgets the wallpaper's current colours (every frame, they glide).
 pub fn set_wall_colors(colors: &[Color32; 3]) {
-    for (slot, c) in WALL_BITS.iter().zip(colors) {
-        slot.store(pack(*c), Ordering::Relaxed);
-    }
+    WALL.set(*colors);
 }
 
 /// The colours of the "Liked songs" tile: the wallpaper's three colours, made bright and clear
@@ -39,8 +27,7 @@ pub fn liked_colors() -> [Color32; 3] {
         let (h, s, _) = to_hsl(c);
         from_hsl(h, (s * 0.9).clamp(0.45, 0.85), 0.72)
     };
-    let wall = |i: usize| unpack(WALL_BITS[i].load(Ordering::Relaxed), DEFAULT_PALETTE[i]);
-    [bright(wall(0)), bright(wall(1)), bright(wall(2))]
+    WALL.get().map(bright)
 }
 
 /// The dark field behind plots and meters: the glass, a little darker.
