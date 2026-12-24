@@ -336,7 +336,7 @@ impl App {
                     ui.add_space(ui.spacing().button_padding.x);
                     self.mute_button(ui);
                     ui.add_space(4.0);
-                    self.volume_slider(ui, 120.0);
+                    self.volume_slider(ui, 120.0, false);
                 });
                 return;
             }

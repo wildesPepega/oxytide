@@ -281,14 +281,14 @@ impl App {
                     }
                 }
                 Button::Volume if from_right => {
-                    self.volume_slider(ui, slider_w);
+                    self.volume_slider(ui, slider_w, true);
                     ui.add_space(SPEAKER_GAP);
                     self.mute_button(ui);
                 }
                 Button::Volume => {
                     self.mute_button(ui);
                     ui.add_space(SPEAKER_GAP);
-                    self.volume_slider(ui, slider_w);
+                    self.volume_slider(ui, slider_w, true);
                 }
                 Button::Queue => {
                     let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) } else { self.queue_open };
@@ -315,15 +315,15 @@ impl App {
         }
     }
 
-    pub(super) fn volume_slider(&mut self, ui: &mut egui::Ui, slider_w: f32) {
+    /// `takes_wheel`: the mouse wheel over the slider changes the volume too.
+    pub(super) fn volume_slider(&mut self, ui: &mut egui::Ui, slider_w: f32, takes_wheel: bool) {
         let mut vol = self.cfg.volume;
         let slider = thin_slider(ui, &mut vol, slider_w)
             .on_hover_text(format!("{} %", (self.cfg.volume * 100.0).round() as i32));
         if slider.changed() {
             self.wants.push(Want::Volume(vol));
         }
-        // mouse wheel over the slider changes the volume too
-        if slider.hovered() {
+        if takes_wheel && slider.hovered() {
             let dy = ui.input(|i| i.raw_scroll_delta.y);
             if dy != 0.0 {
                 self.wants.push(Want::Volume((vol + dy.signum() * 0.03).clamp(0.0, 1.0)));
@@ -450,12 +450,13 @@ pub fn gap(left: Button, right: Button) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2};
+    use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
 
     use super::super::tests::{glass, only, themed, WINDOW};
     use super::Note;
     use crate::app::test_app::{song, TestApp};
     use crate::app::App;
+    use crate::theme::read::read;
     use crate::transition::TransitionMode;
     use crate::ui::icons;
 
@@ -738,6 +739,40 @@ mod tests {
         assert_eq!(status(&[Note::Quality], |app| app.now_quality.clear()), None);
         let (jam, shown) = status(&[Note::Quality, Note::Crossfade, Note::Jam], App::join_silent_jam).unwrap();
         assert!(jam && shown.starts_with("HI-RES LOSSLESS  ·  ") && shown.contains("LISTENING") && !shown.contains("CROSSFADE"), "{shown}");
+    }
+
+    /// The speaker after the wheel was turned by a notch over the slider beside it.
+    fn wheel_beside_the_speaker(test: &mut TestApp) -> [Rect; 2] {
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        test.app.cfg.volume = 0.8;
+        let before = only(&test.frame(vec![]), icons::SPEAKER_HIGH);
+        test.frame(vec![Event::PointerMoved(before.center() + vec2(60.0, 0.0))]);
+        test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, -1.0), modifiers: Modifiers::NONE }]);
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        [before, only(&test.frame(vec![]), icons::SPEAKER_HIGH)]
+    }
+
+    #[test]
+    fn the_wheel_changes_the_volume_in_the_bar() {
+        let mut test = glass();
+        wheel_beside_the_speaker(&mut test);
+        assert_eq!(test.app.cfg.volume, 0.8 - 0.03);
+    }
+
+    #[test]
+    fn scrolling_a_menu_leaves_the_volume_alone() {
+        let mut test = TestApp::new(vec2(480.0, 300.0));
+        test.pick(read(include_str!("../../../examples/themes/board.toml")).unwrap());
+        test.frame(vec![]);
+        let more = only(&test.frame(vec![]), icons::DOTS_THREE);
+        test.click(more.center());
+        let [before, after] = wheel_beside_the_speaker(&mut test);
+        assert!(after.top() < before.top(), "the menu did not scroll: {before:?}, {after:?}");
+        assert_eq!(test.app.cfg.volume, 0.8);
     }
 
     #[test]
