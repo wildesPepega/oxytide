@@ -74,8 +74,13 @@ pub fn empty(ctx: &egui::Context) {
 /// How wide and high letters and lines are, as shares of the font size.
 #[derive(Default)]
 pub struct Shapes {
-    letters: BTreeMap<(FontFamily, char), Shape>,
-    lines: BTreeMap<FontFamily, f32>,
+    families: BTreeMap<FontFamily, Family>,
+}
+
+#[derive(Default)]
+struct Family {
+    letters: BTreeMap<char, Shape>,
+    line: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -87,8 +92,8 @@ struct Shape {
 impl Shapes {
     /// `letters` have to be here before anything else is asked about them.
     pub fn learn<'a>(&mut self, ctx: &egui::Context, letters: impl Iterator<Item = (&'a FontFamily, char)>) {
-        let new: BTreeSet<(FontFamily, char)> =
-            letters.map(|(family, letter)| (family.clone(), letter)).filter(|key| !self.letters.contains_key(key)).collect();
+        let new: BTreeSet<(&FontFamily, char)> =
+            letters.filter(|(family, letter)| self.families.get(*family).is_none_or(|known| !known.letters.contains_key(letter))).collect();
         if new.is_empty() {
             return;
         }
@@ -101,25 +106,31 @@ impl Shapes {
             let advance = font.glyph_width(letter) / MEASURED;
             let has_own = letter == MISSING || font.has_glyph(letter);
             let size = if has_own { font.uv_rect(letter).size / MEASURED } else { Vec2::ZERO };
-            self.lines.insert(family.clone(), font.row_height() / MEASURED);
-            self.letters.insert((family, letter), Shape { advance, size });
+            let line = font.row_height() / MEASURED;
+            let known = self.families.entry(family.clone()).or_default();
+            known.line = line;
+            known.letters.insert(letter, Shape { advance, size });
         }
     }
 
+    fn shape(&self, family: &FontFamily, letter: char) -> Shape {
+        self.families[family].letters[&letter]
+    }
+
     pub fn advance(&self, family: &FontFamily, letter: char) -> f32 {
-        self.letters[&(family.clone(), letter)].advance
+        self.shape(family, letter).advance
     }
 
     /// The height of a line.
     pub fn line(&self, family: &FontFamily) -> f32 {
-        self.lines.get(family).map_or(LINE, |line| line.max(LINE))
+        self.families.get(family).map_or(LINE, |known| known.line.max(LINE))
     }
 
     /// `letters` as [`Self::draw`] draws them, with their sizes in points. The one for missing letters comes
     /// first, because egui draws it as soon as it uses a font in a size. The others go from high to low: where
     /// one is narrower than it was measured, a row can start later than expected, but never get higher.
     fn in_order<'a>(&self, letters: impl Iterator<Item = &'a Letter>) -> Vec<(&'a Letter, Vec2)> {
-        let sized = |letter: &'a Letter| (letter, self.letters[&(letter.0.clone(), letter.2)].size * f32::from_bits(letter.1));
+        let sized = |letter: &'a Letter| (letter, self.shape(&letter.0, letter.2).size * f32::from_bits(letter.1));
         let mut letters: Vec<(&Letter, Vec2)> = letters.map(sized).collect();
         letters.sort_by(|(a, a_size), (b, b_size)| (a.2 != MISSING).cmp(&(b.2 != MISSING)).then(b_size.y.total_cmp(&a_size.y)));
         letters
@@ -243,7 +254,8 @@ mod tests {
     fn a_letter_wider_than_the_texture_is_refused() {
         let texture = Texture { pixels_per_point: 4.0, width: 2048, has_theme_fonts: false };
         let mut shapes = Shapes::default();
-        shapes.letters.insert((FontFamily::Proportional, 'm'), Shape { advance: 1.0, size: egui::vec2(1.3, 0.5) });
+        let letters = BTreeMap::from([('m', Shape { advance: 1.0, size: egui::vec2(1.3, 0.5) })]);
+        shapes.families.insert(FontFamily::Proportional, Family { letters, line: LINE });
         let rows = |size: f32| shapes.rows([(FontFamily::Proportional, size.to_bits(), 'm')].iter(), texture);
         assert_eq!(rows(400.0), None);
         assert!(rows(300.0).is_some());
