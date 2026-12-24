@@ -92,7 +92,7 @@ impl App {
             let x = ui.interact(x_rect, search_id.with("clear"), egui::Sense::click());
             pointer_on_hover(&x);
             if x.hovered() {
-                ui.painter().circle_filled(x_rect.center(), 12.0, l.line);
+                ui::disc(ui.painter(), x_rect.center(), 12.0, l.line);
             }
             ui.painter().text(
                 x_rect.center(),
@@ -153,7 +153,7 @@ impl App {
                 let phase = (t / REWIND_CALL_FOR * 3.0).fract();
                 let ring = settings_tile.expand(2.0 + phase * 12.0);
                 let alpha = ((1.0 - phase) * 200.0) as u8;
-                let color = egui::Color32::from_rgba_unmultiplied(l.accent.r(), l.accent.g(), l.accent.b(), alpha);
+                let color = color::with_alpha(l.accent, alpha);
                 ui.painter().rect_stroke(ring, l.round(12.0 + phase * 6.0), egui::Stroke::new(2.0_f32, color), egui::StrokeKind::Outside);
                 ui.ctx().request_repaint();
             } else if t < 0.0 {

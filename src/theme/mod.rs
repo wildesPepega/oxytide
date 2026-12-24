@@ -393,6 +393,11 @@ impl Look {
         CornerRadius::same(radius.min(height / 2.0).round() as u8)
     }
 
+    /// The corners of what is a circle in Glass, `radius` large.
+    pub fn disc(&self, radius: f32) -> CornerRadius {
+        CornerRadius::from(radius * (self.radius / 16.0).min(1.0))
+    }
+
     /// The hairline around cards and controls.
     pub fn outline(&self) -> Stroke {
         Stroke::new(self.border, self.edge)

@@ -160,7 +160,13 @@ pub fn soft_ellipse(painter: &egui::Painter, center: egui::Pos2, radii: egui::Ve
     // (distance from the middle, strength): close to a Gaussian
     const RINGS: [(f32, f32); 6] = [(0.0, 1.0), (0.25, 0.80), (0.5, 0.42), (0.72, 0.16), (0.88, 0.04), (1.0, 0.0)];
     let mut mesh = egui::Mesh::default();
-    let at = |k: f32| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (f32::from(color.a()) * k) as u8);
+    let is_duo = look().duo.is_some();
+    let at = |k: f32| {
+        if is_duo {
+            return color.gamma_multiply(k);
+        }
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (f32::from(color.a()) * k) as u8)
+    };
     mesh.colored_vertex(center, at(1.0));
     for &(r, k) in RINGS.iter().skip(1) {
         for i in 0..SEGMENTS {
@@ -431,6 +437,9 @@ fn visuals(l: Look) -> egui::Visuals {
     v.selection.bg_fill = l.accent_dim;
     v.selection.stroke = Stroke::new(1.0_f32, l.accent);
     let shadow = |alpha: u8| Color32::from_black_alpha(if is_light { alpha / 3 } else { alpha });
+    if l.radius == 0.0 {
+        v.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.5 };
+    }
     v.window_shadow = egui::Shadow { offset: [0, 10], blur: 34, spread: 0, color: shadow(130) };
     v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 26, spread: 0, color: shadow(120) };
 
@@ -491,7 +500,7 @@ pub fn round_icon_button(ui: &mut Ui, id: egui::Id, rect: Rect, icon: &str) -> R
     let resp = ui.interact(rect, id, Sense::click());
     pointer_on_hover(&resp);
     if resp.hovered() {
-        ui.painter().circle_filled(rect.center(), rect.width() / 2.0, l.card_hover);
+        disc(ui.painter(), rect.center(), rect.width() / 2.0, l.card_hover);
     }
     let color = if resp.hovered() { l.text } else { l.text_dim };
     paint_icon(ui.painter(), rect.center(), icon, 18.0, color, FontFamily::Proportional);
@@ -578,6 +587,16 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, active: bool) -> Response {
     resp
 }
 
+/// A filled circle, as square as the theme's corners are.
+pub fn disc(painter: &egui::Painter, center: egui::Pos2, radius: f32, fill: Color32) {
+    let l = look();
+    if l.radius >= 16.0 {
+        painter.circle_filled(center, radius, fill);
+    } else {
+        painter.rect_filled(Rect::from_center_size(center, egui::Vec2::splat(radius * 2.0)), l.disc(radius), fill);
+    }
+}
+
 /// The round primary play/pause button.
 pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
     let l = look();
@@ -592,7 +611,7 @@ pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
         (l.text, l.background)
     };
     let p = ui.painter();
-    p.circle_filled(rect.center(), size * 0.5, fill);
+    disc(p, rect.center(), size * 0.5, fill);
     let glyph = if playing { icons::PAUSE } else { icons::PLAY };
     paint_icon(p, rect.center(), glyph, PLAY_ICON, l.ink(ink, fill), fill_family());
     resp
@@ -641,7 +660,8 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
 pub fn glass_colors(hovered: bool, active: bool) -> (Color32, Color32) {
     let l = look();
     let glow = if active { 0.26 } else if hovered { 0.17 } else { 0.08 };
-    let fill = with_alpha(lerp_color(l.panel_solid, l.accent, glow), if hovered || active { 238 } else { 220 });
+    let opacity = if l.duo.is_some() { 255 } else if hovered || active { 238 } else { 220 };
+    let fill = with_alpha(lerp_color(l.panel_solid, l.accent, glow), opacity);
     let edge = if active {
         with_alpha(l.accent, 160)
     } else if hovered {
@@ -729,7 +749,8 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     let off = lerp_color(l.panel_solid, l.glare, if resp.hovered() { 0.17 } else { 0.11 });
     let mut fill = lerp_color(off, l.accent, t);
     let mut knob = if l.duo.is_some() { lerp_color(l.text_dim, l.on_accent, t) } else { lerp_color(l.text_dim, l.glare, 0.35 + 0.65 * t) };
-    if !enabled {
+    // egui fades what is disabled too, and on a light ground makes translucent colours white.
+    if !enabled && l.duo.is_none() {
         fill = with_alpha(fill, 110);
         knob = with_alpha(knob, 140);
     }
@@ -967,7 +988,7 @@ pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> Response {
         if active { l.accent } else { l.text_dim },
     );
     if active {
-        p.circle_filled(egui::pos2(x1, y), 6.0, l.text);
+        disc(p, egui::pos2(x1, y), 6.0, l.text);
     }
     resp
 }
@@ -1083,7 +1104,9 @@ mod theme_tests {
     fn a_square_look_without_borders_reaches_every_control() {
         let square = Look { radius: 0.0, border: 0.0, ..Look::glass(Song::default()) };
         type Control = (&'static str, fn(&mut Ui));
-        let controls: [Control; 11] = [
+        let controls: [Control; 13] = [
+            ("play button", |ui| drop(play_button(ui, false))),
+            ("disc", |ui| disc(ui.painter(), egui::pos2(50.0, 50.0), 20.0, Color32::RED)),
             ("text field", |ui| drop(glass_input(ui, egui::Id::new("a"), &mut String::new(), "hint", 200.0, 1, 14.0))),
             ("action button", |ui| drop(action_button(ui, icons::PLAY, "Play", false))),
             ("glass button", |ui| drop(glass_button(ui, icons::PLAY, "Play"))),
@@ -1101,15 +1124,56 @@ mod theme_tests {
         let mut wrong = Vec::new();
         for (name, add) in controls {
             for shape in drawn(square, add) {
-                if let egui::Shape::Rect(r) = shape {
-                    if r.corner_radius != egui::CornerRadius::ZERO || !r.stroke.is_empty() {
-                        wrong.push((name, r.corner_radius, r.stroke));
+                match shape {
+                    egui::Shape::Rect(r) if r.corner_radius != egui::CornerRadius::ZERO || !r.stroke.is_empty() => {
+                        wrong.push((name, format!("{r:?}")));
                     }
+                    egui::Shape::Circle(c) => wrong.push((name, format!("{c:?}"))),
+                    _ => {}
                 }
             }
         }
+        let handle = visuals(square).handle_shape;
         set_look(Look::glass(Song::default()));
         assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(matches!(handle, egui::style::HandleShape::Rect { .. }));
+        assert_eq!(visuals(Look::glass(Song::default())).handle_shape, egui::style::HandleShape::Circle);
+    }
+
+    #[test]
+    fn controls_on_paper_are_not_lighter_than_the_paper() {
+        use crate::theme::color::Duo;
+        let paper = Duo { dark: Color32::from_rgb(243, 238, 226), mid: Color32::from_rgb(184, 50, 26), light: Color32::from_rgb(23, 21, 15) };
+        let shape = crate::theme::parts::Shape { radius: 0.0, gap: 0.0, border: 2.0 };
+        let look = Look { accent: paper.mid, ..Look::duo(paper, &Vec::new(), &shape) };
+        let colors = |add: fn(&mut Ui)| {
+            let shapes = drawn(look, add);
+            shapes.into_iter().filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some([r.fill, r.stroke.color]),
+                _ => None,
+            }).flatten().filter(|c| *c != Color32::TRANSPARENT).map(|c| paper.dark.blend(c)).collect::<Vec<_>>()
+        };
+        let mut wrong = Vec::new();
+        for (name, add) in [
+            ("button", (|ui| drop(glass_button(ui, icons::PLAY, "Play"))) as fn(&mut Ui)),
+            ("field", |ui| drop(glass_input(ui, egui::Id::new("a"), &mut String::new(), "hint", 200.0, 1, 14.0))),
+            ("disabled switch", |ui| {
+                apply_visuals(ui.ctx());
+                ui.set_style(ui.ctx().style());
+                ui.disable();
+                switch(ui, &mut false);
+            }),
+        ] {
+            let seen = colors(add);
+            assert!(!seen.is_empty());
+            // egui rounds when it fades, by 2 of 255 here.
+            wrong.extend(seen.into_iter().filter(|c| luminance(*c) > luminance(paper.dark) + 0.01).map(|c| (name, c)));
+        }
+        // Its track, its edge, its knob
+        let edge = colors(|ui| drop(switch(ui, &mut false)))[1];
+        set_look(Look::glass(Song::default()));
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(edge, paper.dark.blend(look.edge), "the switch has the edge of the other controls");
     }
 
     #[test]

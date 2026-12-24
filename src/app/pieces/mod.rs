@@ -998,8 +998,11 @@ mod tests {
         // 124 points above the edge, and half of its own height
         let above_the_bar = toast(glass());
         assert!((750.0..776.0).contains(&above_the_bar), "{above_the_bar}");
-        let at_the_edge = toast(themed("rows = [\"88\", \"1fr\"]\ncolumns = [\"1fr\", \"44\"]\nlayout = \"\"\"\ncontrols settings\ncontent content\n\"\"\""));
+        const CONTROLS_ON_TOP: &str = "rows = [\"88\", \"1fr\"]\ncolumns = [\"1fr\", \"44\"]\nlayout = \"\"\"\ncontrols settings\ncontent content\n\"\"\"";
+        let at_the_edge = toast(themed(CONTROLS_ON_TOP));
         assert!((838.0..864.0).contains(&at_the_edge), "{at_the_edge}");
+        let without_gaps = toast(themed(&format!("{CONTROLS_ON_TOP}\n[shape]\ngap = 0")));
+        assert!((850.0..870.0).contains(&without_gaps), "{without_gaps}");
     }
 
     #[test]

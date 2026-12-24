@@ -190,16 +190,17 @@ impl App {
         let clipped = painter.with_clip_rect(plot);
 
         // grid: a line every 6 dB, the zero line brighter; the round frequencies
+        let line = |alpha| Stroke::new(1.0_f32, if l.duo.is_some() { l.line } else { with_alpha(l.line, alpha) });
         for db in [-12, -6, 0, 6, 12] {
             let y = y_of(db as f32);
-            let stroke = if db == 0 { Stroke::new(1.0_f32, with_alpha(l.text, 60)) } else { Stroke::new(1.0_f32, with_alpha(l.line, 90)) };
+            let stroke = if db == 0 { Stroke::new(1.0_f32, with_alpha(l.text, 60)) } else { line(90) };
             painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], stroke);
             let text = if db == 0 { "0".to_string() } else { format!("{db:+}") };
             painter.text(pos2(plot.left() - 10.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(10.5), l.text_dim);
         }
         for f in [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0] {
             let x = x_of(f);
-            painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0_f32, with_alpha(l.line, 60)));
+            painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], line(60));
             painter.text(pos2(x, plot.bottom() + 8.0), Align2::CENTER_TOP, freq_label(f), FontId::proportional(10.5), l.text_dim);
         }
 

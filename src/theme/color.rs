@@ -394,7 +394,12 @@ fn color_dist(a: Color32, b: Color32) -> f32 {
     (d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())).sqrt()
 }
 
+/// `color` at `alpha` of 255. egui mixes in linear light here, which Glass is made for. Over a light
+/// ground that is lighter than both colours, so a duo gets the plain share.
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    if super::look().duo.is_some() {
+        return color.gamma_multiply_u8(alpha);
+    }
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 

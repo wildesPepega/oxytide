@@ -3913,7 +3913,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let url = artist.picture_url(320);
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::click());
-                    paint_cover_r(ui, &self.textures, url.as_deref(), rect, 75.0.into());
+                    paint_cover_r(ui, &self.textures, url.as_deref(), rect, look().disc(75.0));
                     pointer_on_hover(&resp);
                     if resp.clicked() {
                         open_artist = Some(artist.clone());
@@ -4136,7 +4136,7 @@ impl App {
         let mut share = false;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::hover());
-            paint_cover_r(ui, &self.textures, pic.as_deref(), rect, 75.0.into());
+            paint_cover_r(ui, &self.textures, pic.as_deref(), rect, look().disc(75.0));
             ui.add_space(14.0);
             ui.vertical(|ui| {
                 ui.add_space(26.0);
@@ -4401,12 +4401,13 @@ impl App {
         let fade = |c: Color32, a: f32| color::with_alpha(c, (a * alpha).clamp(0.0, 255.0) as u8);
         // clear of the player where that lies at the lower edge, as it does in Glass
         let screen = ctx.screen_rect();
+        let gap = l.gap.max(8.0);
         let lift = match self.rects.controls {
-            None => 88.0 + l.gap * 3.0,
-            Some(player) if player.bottom() > screen.bottom() - l.gap * 3.0 - 40.0 && player.height() < screen.height() / 2.0 => {
-                screen.bottom() - player.top() + l.gap * 2.0
+            None => 88.0 + gap * 3.0,
+            Some(player) if player.bottom() > screen.bottom() - gap * 3.0 - 40.0 && player.height() < screen.height() / 2.0 => {
+                screen.bottom() - player.top() + gap * 2.0
             }
-            Some(_) => l.gap * 3.0,
+            Some(_) => gap * 3.0,
         };
         egui::Area::new(egui::Id::new("toast"))
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -lift + (1.0 - appear) * 10.0))
@@ -4977,7 +4978,7 @@ fn rewind_artist_row(ui: &mut egui::Ui, textures: &Textures, rank: usize, artist
     let mid = rect.center().y;
     p.text(egui::pos2(rect.left() + 20.0, mid), egui::Align2::CENTER_CENTER, rank.to_string(), egui::FontId::proportional(14.0), l.text_dim);
     let url = artist.picture_url(160);
-    paint_cover_r(ui, textures, url.as_deref(), egui::Rect::from_center_size(egui::pos2(rect.left() + 60.0, mid), egui::vec2(38.0, 38.0)), 19.0.into());
+    paint_cover_r(ui, textures, url.as_deref(), egui::Rect::from_center_size(egui::pos2(rect.left() + 60.0, mid), egui::vec2(38.0, 38.0)), l.disc(19.0));
     if let Some(u) = url {
         want.push(u);
     }
@@ -5548,8 +5549,8 @@ fn overlay_play(ui: &mut egui::Ui, center: egui::Pos2, radius: f32, pause: bool,
     pointer_on_hover(&resp);
     let r = if resp.hovered() { radius + 1.5 } else { radius };
     let painter = ui.painter();
-    painter.circle_filled(center + egui::vec2(0.0, 1.5), r, Color32::from_black_alpha(70));
-    painter.circle_filled(center, r, look().accent);
+    ui::disc(painter, center + egui::vec2(0.0, 1.5), r, Color32::from_black_alpha(70));
+    ui::disc(painter, center, r, look().accent);
     let glyph = if pause { icons::PAUSE } else { icons::PLAY };
     ui::paint_icon(painter, center, glyph, radius * 0.95, look().on_accent, ui::fill_family());
     resp
@@ -5666,7 +5667,7 @@ fn media_card(
     if liked {
         paint_liked_art(ui.painter(), art, l.round(12.0), 0);
     } else {
-        paint_cover_r(ui, textures, url, art, if round { (img / 2.0).into() } else { l.round(12.0) });
+        paint_cover_r(ui, textures, url, art, if round { l.disc(img / 2.0) } else { l.round(12.0) });
     }
 
     let mut action = None;
@@ -5677,7 +5678,7 @@ fn media_card(
             action = Some(PlAction::Play);
         }
     } else if st.playing_here {
-        ui.painter().circle_filled(btn_center, 17.0, l.accent);
+        ui::disc(ui.painter(), btn_center, 17.0, l.accent);
         playing_bars(ui, btn_center, 17.0, l.on_accent, &st.bars, st.playing);
     }
 

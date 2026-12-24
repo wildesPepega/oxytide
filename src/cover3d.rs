@@ -353,7 +353,7 @@ impl Cover3d {
             let reach = (rect.height() * 0.22).min((ui.clip_rect().bottom() - middle) * 0.95);
             if lit > 0.02 && reach > 1.0 {
                 let a = l.duo.map_or(l.accent, |duo| duo.mid);
-                let glow = egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), (GLOWING * lit) as u8);
+                let glow = crate::theme::color::with_alpha(a, (GLOWING * lit) as u8);
                 crate::ui::soft_ellipse(
                     &ui.painter().with_clip_rect(ui.clip_rect()),
                     egui::pos2(rect.center().x, middle),
