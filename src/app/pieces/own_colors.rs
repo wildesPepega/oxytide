@@ -10,14 +10,17 @@ use super::super::test_app::{song, Drawn, TestApp};
 use super::super::{DeviceCode, Dialog, NowTab, SettingsTab, View as Page};
 use crate::jam::seal::SenderId;
 use crate::model::{ActivityMonth, CreditGroup, Lyrics, Rewind, SearchResults};
-use crate::theme::color::{contrast, Duo, DEFAULT_PALETTE};
+use crate::theme::color::{contrast, CoverColors, Duo, COMPARED, DEFAULT_PALETTE};
 use crate::theme::parts::Role;
 use crate::theme::read::{glass, read, Background, Design};
-use crate::theme::{file_look, look, Look, Song};
+use crate::theme::{file_look, look, window_ground, Look, Song};
 
 const WINDOW: Vec2 = vec2(1440.0, 900.0);
 const PAPER: &str = "dark = \"#f4efe6\"\nlight = \"#1b1a18\"\n";
 const BLUES: [Color32; 3] = [Color32::from_rgb(60, 90, 185), Color32::from_rgb(100, 80, 185), Color32::from_rgb(185, 120, 40)];
+const ENDS: [Color32; 2] = [Color32::from_rgb(12, 14, 30), Color32::from_rgb(190, 150, 90)];
+/// [`READABLE`](crate::theme::color::READABLE) less what rounding to 8 bits can take away.
+const READABLE_AS_PAINTED: f32 = 4.4;
 
 /// Glass's drawings in the colours of a duo.
 fn duo(colors: &str, background: Background) -> Design {
@@ -31,11 +34,15 @@ fn duo(colors: &str, background: Background) -> Design {
 /// The song's cover has these colours, and they have arrived in the window.
 fn with_cover(design: Design, palette: [Color32; 3]) -> TestApp {
     let mut test = TestApp::new(WINDOW);
-    let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
-    test.app.palettes.insert(cover, palette, 1);
+    cover_arrives(&mut test, palette);
     test.pick(design);
     settle(&mut test);
     test
+}
+
+fn cover_arrives(test: &mut TestApp, palette: [Color32; 3]) {
+    let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
+    test.app.cover_colors.insert(cover, CoverColors { palette, ends: ENDS }, 1);
 }
 
 fn settle(test: &mut TestApp) -> Drawn {
@@ -97,8 +104,7 @@ fn the_three_colours_glide_to_the_next_song() {
     let mut test = with_cover(duo("", Background::Cover), BLUES);
     let before = colours(&mut test);
     test.app.current = Some(song(3));
-    let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
-    test.app.palettes.insert(cover, [Color32::from_rgb(185, 60, 60), Color32::from_rgb(60, 185, 100), Color32::from_rgb(60, 90, 185)], 1);
+    cover_arrives(&mut test, [Color32::from_rgb(185, 60, 60), Color32::from_rgb(60, 185, 100), Color32::from_rgb(60, 90, 185)]);
     let mut seen = vec![];
     for _ in 0..40 {
         test.frame(vec![]);
@@ -322,6 +328,9 @@ fn themes() -> Vec<(&'static str, Design)> {
     let color = |text: &str| Background::Color(crate::theme::parts::ColorRef { base: crate::theme::parts::ColorName::Hex(crate::theme::old::parse_hex(text).unwrap()), opacity: 1.0 });
     let role = |role| Background::Color(crate::theme::parts::ColorRef { base: crate::theme::parts::ColorName::Role(role), opacity: 1.0 });
     let fixed = |more: &str| format!("source = \"fixed\"\n{more}");
+    let panels = |dark: &str, light: &str, fill: &str| {
+        duo(&fixed(&format!("dark = \"{dark}\"\nlight = \"{light}\"\npanel = \"{fill}\"\npanel_clear = \"{fill}\"")), Background::Cover)
+    };
     vec![
         ("paper", duo(&fixed(PAPER), role(Role::Background))),
         ("paper on a wallpaper", duo(&fixed(PAPER), Background::Fluid)),
@@ -330,6 +339,11 @@ fn themes() -> Vec<(&'static str, Design)> {
         ("white panels", duo(&fixed("dark = \"#1b1030\"\nlight = \"#d9c8ff\"\npanel = \"#fff\"\npanel_clear = \"#fff 80%\""), role(Role::Background))),
         ("white menus", duo(&fixed("dark = \"#1b1030\"\nlight = \"#d9c8ff\"\npanel_solid = \"#fff\""), Background::Cover)),
         ("every role the same", duo(&fixed("dark = \"#246\"\nlight = \"#246\"\ncard = \"light\"\ncard_hover = \"light\"\nglare = \"dark\"\naccent_dim = \"light\"\ncode_ground = \"light\""), color("#abc"))),
+        ("thin white panels on a dark wallpaper", panels("#1b1030", "#d9c8ff", "#fff 30%")),
+        ("white panels on a dark wallpaper", panels("#1b1030", "#d9c8ff", "#fff 40%")),
+        ("grey panels on a dark wallpaper", panels("#1b1030", "#d9c8ff", "#888 80%")),
+        ("thin black panels on a light wallpaper", panels("#f4efe6", "#1b1a18", "#000 40%")),
+        ("black panels on a light wallpaper", panels("#f4efe6", "#1b1a18", "#000 50%")),
     ]
 }
 
@@ -349,10 +363,55 @@ fn every_text_can_be_read_in_every_theme() {
             test.frame(vec![]);
             test.frame(vec![]);
             let drawn = test.frame(vec![]);
-            wrong.extend(report(theme, scene, &unreadable(&drawn, 4.4)));
+            wrong.extend(report(theme, scene, &unreadable(&drawn, READABLE_AS_PAINTED)));
         }
     }
     assert!(wrong.is_empty(), "{} texts:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn an_unchanged_frame_looks_for_no_colour() {
+    let mut wrong = vec![];
+    for (source, design) in [("fixed", duo(&format!("source = \"fixed\"\n{PAPER}"), Background::Cover)), ("cover", duo("", Background::Cover))] {
+        for (scene, set) in SCENES {
+            let mut test = with_cover(design.clone(), BLUES);
+            set(&mut test);
+            settle(&mut test);
+            // The tests that run at the same time change the wallpaper's colours for this one too.
+            let counts = [(); 5].map(|()| {
+                let before = COMPARED.get();
+                test.frame(vec![]);
+                COMPARED.get() - before
+            });
+            wrong.extend(counts.into_iter().min().filter(|count| *count > 0).map(|count| format!("{source}, {scene}: {count}")));
+        }
+    }
+    assert!(wrong.is_empty(), "colours compared:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_words_below_the_large_cover_can_be_read_on_its_reflection() {
+    let own = "[detail]\nbackground = \"cover\"\nlayout = \"\"\"\ncover\ntitle\nartist\ncontrols\n\"\"\"\nrows = [\"400\", \"40\", \"30\", \"60\"]\ncolumns = [\"400\"]\n\
+        [detail.cover]\neffects = true\n[detail.title]\ncolor = \"#ffb454\"\n";
+    for colors in ["", PAPER] {
+        let design = read(&format!("format = 2\nname = \"Test\"\n[colors]\nrecipe = \"duo\"\n{colors}{own}")).unwrap();
+        let mut test = with_cover(design, BLUES);
+        test.app.now_open = true;
+        let drawn = settle(&mut test);
+        let strength = test.app.cover3d.mirrored;
+        assert!(strength > 0.0);
+        let below = window_ground(Background::Cover);
+        for (wanted, text) in ["Song 2", "Artist 2"].into_iter().zip(["title", "artist"]) {
+            let color = flat(&drawn).iter().find_map(|(_, shape)| match shape {
+                Shape::Text(shape) if shape.galley.text() == wanted => Some(shape.galley.job.sections[0].format.color).filter(|color| *color != Color32::PLACEHOLDER).or(Some(shape.fallback_color)),
+                _ => None,
+            });
+            for seen in below.mirroring(file_look().duo.unwrap().mid, ENDS, strength).concat() {
+                let contrast = contrast(color.unwrap(), seen);
+                assert!(contrast >= READABLE_AS_PAINTED, "{text} {color:?} on {seen:?} is {contrast}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -378,7 +437,7 @@ fn every_text_can_be_read_under_the_pointer() {
                 for _ in 0..3 {
                     test.frame(vec![]);
                 }
-                let mut found = unreadable(&test.frame(vec![]), 4.4);
+                let mut found = unreadable(&test.frame(vec![]), READABLE_AS_PAINTED);
                 // The heart of the liked songs steps back with its tile, as in Glass.
                 found.retain(|text| !text.starts_with(&format!("{:?}", crate::ui::icons::HEART)));
                 wrong.extend(report(theme, scene, &found));
@@ -428,7 +487,7 @@ fn a_menu_of_an_element_has_the_colours_of_menus() {
     let place = settle(&mut test).texts("Song 4").last().unwrap().center();
     let menu = test.press(place, PointerButton::Secondary);
     assert!(menu.contains("Add to queue"), "the menu is open");
-    assert_eq!(unreadable(&menu, 4.4), BTreeSet::new());
+    assert_eq!(unreadable(&menu, READABLE_AS_PAINTED), BTreeSet::new());
     let colors = |drawn: &Drawn, wanted: &str| -> Vec<Color32> {
         flat(drawn).iter().filter_map(|(_, shape)| match shape {
             Shape::Text(text) if text.galley.text().contains(wanted) => {
@@ -448,7 +507,7 @@ fn a_menu_of_an_element_has_the_colours_of_menus() {
     test.frame(vec![]);
     let list = settle(&mut test);
     assert_eq!(colors(&list, "neon"), [look().text]);
-    assert_eq!(unreadable(&list, 4.4), BTreeSet::new());
+    assert_eq!(unreadable(&list, READABLE_AS_PAINTED), BTreeSet::new());
 }
 
 #[test]

@@ -254,7 +254,7 @@ pub fn paint_song_wallpaper(
     }
 
     if l.duo.is_some() {
-        painter.rect_filled(rect, 0.0, l.veil());
+        painter.rect_filled(rect, 0.0, crate::theme::veil());
         return;
     }
     // dim evenly, a little more towards the edges and the bottom

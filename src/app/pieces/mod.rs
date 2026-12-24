@@ -17,7 +17,7 @@ use eframe::egui::{
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
-use crate::theme::{file_look, look, popup_look, with_look, Ground};
+use crate::theme::{element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
 use crate::theme::parts::{Click, Element, Font, GroupStyle, Options, Piece, Style, TextSize};
 use crate::theme::read::{cell_has, has, View};
 use crate::ui;
@@ -71,12 +71,21 @@ struct Around<'a> {
     /// Inside the edges of the innermost group with a background.
     card: Rect,
     ground: Ground,
+    /// Where the large cover is mirrored on that card.
+    mirror: Option<(Rect, Mirror)>,
 }
 
 impl Around<'_> {
-    fn on(self, style: &Style) -> Self {
-        let ground = style.background.map_or(self.ground, |fill| self.ground.under(file_look().color(fill)));
-        Self { ground, ..self }
+    /// What lies under a cell in `rect`.
+    fn ground_at(&self, rect: Rect) -> Ground {
+        self.mirror.filter(|(area, _)| area.intersects(rect)).map_or(self.ground, |(_, mirror)| mirror.ground)
+    }
+
+    /// Inside a cell in `rect`, and what its background is painted with.
+    fn on(self, style: &Style, rect: Rect) -> (Self, Option<Color32>) {
+        let Some(background) = style.background else { return (self, None) };
+        let (fill, ground) = fill_on(background, self.ground_at(rect));
+        (Self { ground, mirror: None, ..self }, Some(fill))
     }
 }
 
@@ -98,8 +107,9 @@ impl App {
         });
         let player = drawing.cells.iter().find(|cell| cell_has(cell, &Piece::has_play));
         self.rects.controls = player.and_then(|cell| place_of(&placed, cell));
-        let ground = file_look().ground(view.background);
-        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, card: ui.clip_rect(), ground });
+        let ground = window_ground(view.background);
+        let mirror = self.mirror_on(ui, drawing, &placed, ground);
+        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, card: ui.clip_rect(), ground, mirror });
         for want in std::mem::take(&mut self.wants) {
             self.carry_out(want);
         }
@@ -146,42 +156,56 @@ impl App {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
-                    let around = self.click_area(ui, &cell.name, style, rect, around).on(style);
-                    let mut child = section(ui, &cell.name, style, rect, inside(rect, &style.padding, window), downwards);
-                    let card = if style.background.is_some() { child.clip_rect() } else { around.card };
-                    self.draw_cells(&mut child, inner, Around { card, ..around });
+                    let (mut around, fill) = self.click_area(ui, &cell.name, style, rect, around).on(style, rect);
+                    let mut child = section(ui, &cell.name, style, fill, around.ground, rect, inside(rect, &style.padding, window), downwards);
+                    if fill.is_some() {
+                        around.card = child.clip_rect();
+                        around.mirror = self.mirror_on(ui, inner, around.placed, around.ground);
+                    }
+                    self.draw_cells(&mut child, inner, around);
                 }
                 What::Piece(piece) => {
                     let size = self.measure(ui, piece, rect.size());
                     if size == Vec2::ZERO {
                         continue;
                     }
-                    let around = self.click_area(ui, &cell.name, &piece.style, rect, around).on(&piece.style);
-                    let room = inside(rect, &piece.style.padding, window);
-                    let content = aligned(room, size - (rect.size() - room.size()), piece);
+                    let (around, fill) = self.click_area(ui, &cell.name, &piece.style, rect, around).on(&piece.style, rect);
+                    let content = content_rect(rect, size, piece, window);
                     let layout = match piece.element {
                         // Added up from the left, their places are a hair off. At 125 % that moves the speaker by a pixel.
                         Element::Controls if piece.style.align == Align::End => Layout::right_to_left(egui::Align::Center),
                         Element::Controls | Element::Seek => Layout::left_to_right(egui::Align::Center),
                         _ => downwards,
                     };
-                    let mut child = section(ui, &cell.name, &piece.style, rect, content, layout);
+                    let mut child = section(ui, &cell.name, &piece.style, fill, around.ground, rect, content, layout);
                     if piece.element == Element::Settings {
                         // The rings around it when the Rewind is there reach beyond it.
                         child.set_clip_rect(ui.clip_rect());
                     }
-                    if matches!(piece.options, Options::Cover { effects: true, .. }) && piece.style.background.is_none() {
+                    if reaches_beyond_itself(piece) {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
                         child.set_clip_rect(around.card);
+                        self.cover3d.mirrored = around.mirror.map_or(1.0, |(_, mirror)| mirror.strength);
                     }
                     let opens = around.click == Some(Click::Detail) && around.hovered;
-                    with_look(file_look().element(piece.style.color, around.ground), || {
+                    with_look(element_look(piece.style.color, around.ground_at(rect)), || {
                         ui::use_look(&mut child);
                         self.draw_piece(&mut child, piece, rect, opens);
                     });
                 }
             }
         }
+    }
+
+    /// Where the large cover is mirrored on the card with this drawing, if it lies there.
+    fn mirror_on(&self, ui: &Ui, drawing: &Drawing, placed: &[Placed], ground: Ground) -> Option<(Rect, Mirror)> {
+        if !self.cfg.cover_reflection || self.current.is_none() || file_look().duo.is_none() {
+            return None;
+        }
+        let (cell, piece) = mirrored_cover(drawing)?;
+        let rect = place_of(placed, cell)?;
+        let cover = content_rect(rect, self.measure(ui, piece, rect.size()), piece, ui.ctx().screen_rect().size());
+        Some((crate::cover3d::floor_below(cover), mirror(ground, self.cover_ends)))
     }
 
     /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
@@ -314,14 +338,15 @@ impl App {
     }
 }
 
-/// Paints the background of a cell and gives the [`Ui`] for its `content`, clipped so that
-/// nothing can spill over the edges of the background.
-fn section(ui: &Ui, name: &str, style: &Style, rect: Rect, content: Rect, layout: Layout) -> Ui {
+/// Paints the background of a cell with `fill` and gives the [`Ui`] for its `content`, clipped so that
+/// nothing can spill over the edges of the background. `ground` is what there is with the background.
+#[allow(clippy::too_many_arguments)]
+fn section(ui: &Ui, name: &str, style: &Style, fill: Option<Color32>, ground: Ground, rect: Rect, content: Rect, layout: Layout) -> Ui {
     let l = file_look();
-    let clip = if let Some(fill) = style.background {
+    let clip = if let Some(fill) = fill {
         let radius = corner(style.radius);
-        let edge = style.border_color.map_or(l.edge, |color| l.color(color));
-        ui.painter().rect_filled(rect, radius, l.color(fill));
+        let edge = style.border_color.map_or_else(|| element_look(None, ground).edge, |color| l.color(color));
+        ui.painter().rect_filled(rect, radius, fill);
         ui.painter().rect_stroke(rect, radius, egui::Stroke::new(style.border.unwrap_or(l.border), edge), egui::StrokeKind::Inside);
         // clip at the vertical padding, so scrolled content never runs into the
         // rounded corners; sideways only the border is kept free
@@ -357,6 +382,26 @@ fn first(drawing: &Drawing, element: Element) -> Option<&str> {
 
 fn corner(radius: Option<f32>) -> CornerRadius {
     CornerRadius::same(radius.unwrap_or(look().radius).round() as u8)
+}
+
+/// The cover with a reflection and a shadow, which spill over what surrounds it.
+fn reaches_beyond_itself(piece: &Piece) -> bool {
+    matches!(piece.options, Options::Cover { effects: true, .. }) && piece.style.background.is_none()
+}
+
+/// The first cover that is mirrored on the same card as this drawing.
+fn mirrored_cover(drawing: &Drawing) -> Option<(&Cell, &Piece)> {
+    drawing.cells.iter().find_map(|cell| match &cell.what {
+        What::Group(inner, GroupStyle(style)) if style.background.is_none() => mirrored_cover(inner),
+        What::Group(..) => None,
+        What::Piece(piece) => reaches_beyond_itself(piece).then_some((cell, piece)),
+    })
+}
+
+/// Where an element that needs `size` with its padding lies in its cell.
+fn content_rect(cell: Rect, size: Vec2, piece: &Piece, window: Vec2) -> Rect {
+    let room = inside(cell, &piece.style.padding, window);
+    aligned(room, size - (cell.size() - room.size()), piece)
 }
 
 /// Where an element of `size` lies in its room.

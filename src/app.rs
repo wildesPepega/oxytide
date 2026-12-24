@@ -467,7 +467,7 @@ pub struct App {
     textures: Textures,
     requested: HashSet<String>,
     /// Colours sampled from each loaded cover, used for the wallpaper.
-    palettes: Lru<String, [Color32; 3]>,
+    cover_colors: Lru<String, color::CoverColors>,
     /// Tiny blurred copies of covers, stretched behind the UI.
     blur_tex: Lru<String, TextureHandle>,
     /// The wallpaper colours currently shown (eased towards the song's).
@@ -477,9 +477,14 @@ pub struct App {
     bg_glide: ui::Glide<[Color32; 3]>,
     /// Only while a theme with three colours is in use.
     duo_glide: Option<ui::Glide<color::Duo>>,
+    /// The three colours of the file and the palette of the cover, and what came of them.
+    own_duo: Option<(color::Duo, Option<[Color32; 3]>, color::Duo)>,
+    /// The darkest and the lightest colour of the large cover's reflection, eased like the others.
+    cover_ends: [Color32; 2],
+    ends_glide: ui::Glide<[Color32; 2]>,
     /// The last song colours found; kept while the next cover is still loading, so the colours
     /// do not flash to the defaults and back at every song change.
-    last_palette: Option<[Color32; 3]>,
+    last_cover_colors: Option<color::CoverColors>,
     /// The picture in each cover without effects: stays until the new one is loaded.
     shown_covers: HashMap<egui::Id, String>,
     /// Backdrop currently shown, the one fading out, and the fade progress.
@@ -704,13 +709,16 @@ impl App {
             eq_new_name: String::new(),
             textures: Textures::new(TEXTURE_BYTES),
             requested: HashSet::new(),
-            palettes: Lru::new(METADATA_ENTRIES),
+            cover_colors: Lru::new(METADATA_ENTRIES),
             blur_tex: Lru::new(BACKDROPS),
             bg_colors: color::DEFAULT_PALETTE,
             theme_glide: ui::Glide::new(theme::Song::default()),
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             duo_glide: None,
-            last_palette: None,
+            own_duo: None,
+            cover_ends: color::ANY_COVER,
+            ends_glide: ui::Glide::new(color::ANY_COVER),
+            last_cover_colors: None,
             shown_covers: HashMap::new(),
             wall_url: None,
             wall_prev: None,
@@ -2254,7 +2262,7 @@ impl App {
         if self.blur_tex.contains_key(url) || self.wallpaper_url().as_deref() != Some(url) {
             return;
         }
-        self.palettes.insert(url.to_string(), color::palette_from_rgba(rgba, width, height), 1);
+        self.cover_colors.insert(url.to_string(), color::CoverColors::from_rgba(rgba, width, height), 1);
         let thumb = ui::blur_thumb(rgba, width, height);
         let tex = ctx.load_texture(format!("bg:{url}"), thumb, egui::TextureOptions::LINEAR);
         self.blur_tex.insert(url.to_string(), tex, 1);
@@ -4564,15 +4572,16 @@ impl eframe::App for App {
 
         // wallpaper: blurred cover + the palette of the current song
         let cover_url = self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW));
-        let mut palette = cover_url.as_ref().and_then(|u| self.palettes.get(u)).copied();
-        if palette.is_some() {
-            self.last_palette = palette;
+        let mut cover_colors = cover_url.as_ref().and_then(|u| self.cover_colors.get(u)).copied();
+        if cover_colors.is_some() {
+            self.last_cover_colors = cover_colors;
         } else if cover_url.is_some() {
             // the cover is still on its way: keep the colours of the song before
-            palette = self.last_palette;
+            cover_colors = self.last_cover_colors;
         } else {
-            self.last_palette = None;
+            self.last_cover_colors = None;
         }
+        let palette = cover_colors.map(|colors| colors.palette);
         self.follow_chosen_theme();
         let design = self.design.clone();
         // a theme file sets the colours itself (and with `from_cover` still follows the cover)
@@ -4580,7 +4589,11 @@ impl eframe::App for App {
         let (from_cover, target, target_theme) = match &design.colors {
             Colors::Duo { from_cover, fixed, roles } => {
                 let cover = palette.filter(|_| *from_cover && self.cfg.theme_from_cover);
-                let own = color::duo_like(*fixed, cover);
+                let own = match self.own_duo {
+                    Some((of_file, of_cover, own)) if (of_file, of_cover) == (*fixed, cover) => own,
+                    _ => color::duo_like(*fixed, cover),
+                };
+                self.own_duo = Some((*fixed, cover, own));
                 duo = Some((own, roles));
                 (*from_cover, own.wallpaper(), theme::Song::default())
             }
@@ -4614,6 +4627,10 @@ impl eframe::App for App {
         let age = self.track_changed.elapsed().as_secs_f32();
         let (secs, head) = if age < 2.5 { (self.cover_flood_secs.clamp(1.4, 10.0), age) } else { (1.0, 0.0) };
         let lerp3 = |a: [Color32; 3], b: [Color32; 3], t: f32| [color::lerp_color(a[0], b[0], t), color::lerp_color(a[1], b[1], t), color::lerp_color(a[2], b[2], t)];
+        let is_animated = self.current.as_ref().is_some_and(|track| self.animated.texture(track.id).is_some());
+        let ends = cover_colors.filter(|_| !is_animated).map_or(color::ANY_COVER, |colors| colors.ends);
+        let lerp2 = |a: [Color32; 2], b: [Color32; 2], t: f32| [a[0].lerp_to_gamma(b[0], t), a[1].lerp_to_gamma(b[1], t)];
+        self.cover_ends = self.ends_glide.at(now, ends, secs, head, lerp2);
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
@@ -4624,7 +4641,7 @@ impl eframe::App for App {
             self.duo_glide = None;
             Look::glass(theme).shaped(design.shape)
         };
-        let moving = !self.bg_glide.done(now) || !self.theme_glide.done(now) || self.duo_glide.as_ref().is_some_and(|glide| !glide.done(now));
+        let moving = !self.bg_glide.done(now) || !self.theme_glide.done(now) || self.duo_glide.as_ref().is_some_and(|glide| !glide.done(now) || !self.ends_glide.done(now));
         if new_look != file_look() {
             set_look(new_look);
             ui::apply_visuals(ctx);
@@ -4667,7 +4684,7 @@ impl eframe::App for App {
         let backdrop = use_cover_backdrop;
         let view = self.shown_view(&design);
         if let Background::Color(_) = view.background {
-            let ground = file_look().ground(view.background);
+            let ground = theme::window_ground(view.background);
             ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, ground.color);
         } else {
             let fluid = self.cfg.fluid_backdrop || view.background == Background::Fluid;
@@ -4691,8 +4708,7 @@ impl eframe::App for App {
                 if self.user.is_some() {
                     self.draw_view(ui, view);
                 } else {
-                    let l = file_look();
-                    with_look(l.on(l.ground(Background::Cover)), || {
+                    with_look(theme::element_look(None, theme::window_ground(Background::Cover)), || {
                         ui::use_look(ui);
                         self.login_view(ui, ui.max_rect());
                     });

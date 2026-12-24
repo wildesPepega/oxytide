@@ -465,6 +465,8 @@ its colours are exactly the current ones. `flood` as a background needs `duo`.
 
 Text colours are moved towards black or white until their contrast to the ground
 below them is at least 4.5. For Flood this is checked on both sides of the front.
+A translucent background over the wallpaper gets more opaque where no text colour
+could be read on it otherwise.
 
 ### Fonts
 

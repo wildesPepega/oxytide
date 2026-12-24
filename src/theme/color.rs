@@ -1,6 +1,6 @@
 use eframe::egui::Color32;
 
-use super::Song;
+use super::{Song, MIRROR_CURVE, MIRROR_DEPTH};
 
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(166, 227, 161); // green
 pub(super) const DEFAULT_TINT: Color32 = Color32::from_rgb(17, 18, 28);
@@ -61,8 +61,16 @@ pub fn luminance(c: Color32) -> f32 {
     0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has compared two colours.
+    pub static COMPARED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// WCAG contrast ratio of two colours.
 pub fn contrast(a: Color32, b: Color32) -> f32 {
+    #[cfg(test)]
+    COMPARED.set(COMPARED.get() + 1);
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
@@ -217,6 +225,60 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 
 // ------------------------------------------------------------- song colours
 
+/// The colours of a cover that the window needs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CoverColors {
+    pub palette: [Color32; 3],
+    /// The darkest and the lightest colour of its reflection, as opaque as they are in there.
+    pub ends: [Color32; 2],
+}
+
+/// These two of a cover nobody has looked at.
+pub const ANY_COVER: [Color32; 2] = [Color32::BLACK, Color32::WHITE];
+
+impl CoverColors {
+    pub fn from_rgba(rgba: &[u8], width: usize, height: usize) -> Self {
+        Self { palette: palette_from_rgba(rgba, width, height), ends: ends_from_rgba(rgba, width, height) }
+    }
+}
+
+/// How much is left of the reflection `far` below the cover, as in `cover3d`'s shaders.
+fn mirror_fade(far: f32) -> f32 {
+    let t = (far / MIRROR_DEPTH).clamp(0.0, 1.0);
+    (1.0 - t * t * (3.0 - 2.0 * t)).powf(MIRROR_CURVE)
+}
+
+/// [`CoverColors::ends`] of cover art (RGBA8), in spots about as large as a letter in front of the
+/// reflection: a single pixel does not count.
+fn ends_from_rgba(rgba: &[u8], width: usize, height: usize) -> [Color32; 2] {
+    const SPOTS: usize = 32;
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return ANY_COVER;
+    }
+    let pixels = |at: usize, length: usize| {
+        let from = at * length / SPOTS;
+        from..((at + 1) * length / SPOTS).max(from + 1)
+    };
+    let spots = (0..SPOTS * SPOTS).map(|spot| {
+        let (mut sum, mut count) = ([0_u32; 3], 0);
+        for y in pixels(spot / SPOTS, height) {
+            for x in pixels(spot % SPOTS, width) {
+                let at = (y * width + x) * 4;
+                (0..3).for_each(|channel| sum[channel] += u32::from(rgba[at + channel]));
+                count += 1;
+            }
+        }
+        let [r, g, b] = sum.map(|sum| (sum / count) as u8);
+        let far = 1.0 - ((spot / SPOTS) as f32 + 0.5) / SPOTS as f32;
+        Color32::from_rgb(r, g, b).gamma_multiply(mirror_fade(far))
+    });
+    let on = |ground: Color32| move |spot: Color32| luminance(ground.blend(spot));
+    let (on_white, on_black) = (on(Color32::WHITE), on(Color32::BLACK));
+    spots.fold([Color32::TRANSPARENT; 2], |[dark, light], spot| {
+        [if on_white(spot) < on_white(dark) { spot } else { dark }, if on_black(spot) > on_black(light) { spot } else { light }]
+    })
+}
+
 /// Pick up to three vivid colours from cover art (RGBA8).
 pub fn palette_from_rgba(rgba: &[u8], width: usize, height: usize) -> [Color32; 3] {
     let total = width * height;
@@ -301,6 +363,13 @@ fn color_dist(a: Color32, b: Color32) -> f32 {
 
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// `color` more and more opaque than `opacity`, up to fully.
+pub fn denser(color: Color32, opacity: f32) -> impl Iterator<Item = Color32> {
+    let full = |channel: u8| (u32::from(channel) * 255 / u32::from(color.a()).max(1)).min(255) as u8;
+    let solid = Color32::from_rgb(full(color.r()), full(color.g()), full(color.b()));
+    (1..=20_u8).map(move |step| solid.gamma_multiply(opacity + (1.0 - opacity) * f32::from(step) / 20.0))
 }
 
 #[cfg(test)]
@@ -397,6 +466,27 @@ mod tests {
         let grey: Vec<u8> = (0..64 * 64_u32).flat_map(|i| [(i % 200) as u8, (i % 200) as u8, (i % 200) as u8, 255]).collect();
         assert_eq!(duo_for(palette_from_rgba(&grey, 64, 64)), None);
         assert_eq!(duo_for(flat(Color32::from_rgb(120, 124, 122))), None);
+    }
+
+    #[test]
+    fn the_ends_are_spots_of_the_mirrored_part_of_a_cover() {
+        let mut cover = [70, 90, 110, 255].repeat(320 * 320);
+        let mut paint = |x: usize, y: usize, size: usize, color: [u8; 4]| {
+            for at in (0..size * size).map(|i| ((y + i / size) * 320 + x + i % size) * 4) {
+                cover[at..at + 4].copy_from_slice(&color);
+            }
+        };
+        paint(5, 315, 1, [255; 4]);
+        paint(100, 20, 100, [255; 4]);
+        paint(200, 280, 40, [220, 180, 90, 255]);
+        paint(40, 280, 40, [4, 2, 1, 255]);
+        let colors = CoverColors::from_rgba(&cover, 320, 320);
+        let nearest = mirror_fade(0.5 / 32.0);
+        assert!(nearest > 0.98);
+        assert_eq!(colors.ends, [Color32::from_rgb(4, 2, 1), Color32::from_rgb(220, 180, 90)].map(|color| color.gamma_multiply(nearest)));
+        assert_eq!(colors.palette, palette_from_rgba(&cover, 320, 320));
+        assert_eq!(CoverColors::from_rgba(&cover[..40], 320, 320).ends, ANY_COVER);
+        assert_eq!(CoverColors::from_rgba(&[200, 200, 200, 255], 1, 1).ends[1], Color32::from_gray(200).gamma_multiply(nearest));
     }
 
     #[test]

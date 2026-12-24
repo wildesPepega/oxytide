@@ -4,7 +4,7 @@
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Response, RichText, Sense, Ui};
 
 use crate::theme::color::{self, with_alpha};
-use crate::theme::look;
+use crate::theme::{look, veil};
 use crate::ui;
 
 /// A soft round glow: opaque in the middle, nothing at the edge.
@@ -27,7 +27,7 @@ pub fn backdrop(painter: &egui::Painter, rect: Rect, time: f32) {
         orb(painter, center, size * (0.42 + 0.05 * (time * 0.2 + k).sin()), with_alpha(*color, 62));
     }
     if look().duo.is_some() {
-        painter.rect_filled(rect, 0.0, look().veil());
+        painter.rect_filled(rect, 0.0, veil());
     }
 }
 

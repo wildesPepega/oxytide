@@ -8,7 +8,7 @@ pub mod parts;
 pub mod read;
 pub mod reader;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use eframe::egui::{Color32, CornerRadius, Stroke};
 
@@ -72,8 +72,16 @@ pub struct Look {
 
 /// How far controls go towards the glare under the pointer, at most.
 const RAISED: f32 = 0.22;
-/// The opacity of the reflection below the large cover where it is strongest, as in `cover3d`'s shaders.
-const REFLECTED: f32 = 0.62;
+/// The contrast of the lines in Glass, such as the part of a song that is still to come.
+const SEEN: f32 = 1.52;
+/// The contrast of the reflection of a cover to what is beside it, at most. The blur and the shape of
+/// the light leave about 1.6 of it on a dark ground, which is what Glass has.
+const MIRRORED: f32 = 2.2;
+/// The opacity of the reflection below the large cover where it is strongest.
+pub const REFLECTED: f32 = 0.62;
+/// How far down the reflection reaches, as a fraction of the cover, and how it fades until there.
+pub const MIRROR_DEPTH: f32 = 0.45;
+pub const MIRROR_CURVE: f32 = 1.25;
 /// The alpha of the light around that reflection, of 255.
 pub const GLOWING: f32 = 78.0;
 
@@ -93,6 +101,31 @@ impl Ground {
     pub fn under(self, fill: Color32) -> Self {
         Self { color: self.color.blend(fill), range: self.range.map(|color| color.blend(fill)) }
     }
+
+    fn all(self) -> [Color32; 3] {
+        [self.color, self.range[0], self.range[1]]
+    }
+
+    /// Whether black or white can be read on all of it, and so some shade of every colour.
+    fn can_carry_text(self) -> bool {
+        color::readable_on(Color32::BLACK, &self.all()).is_some()
+    }
+
+    /// What there can be where a cover with these `ends` is mirrored in a glow of `mid`.
+    pub fn mirroring(self, mid: Color32, [dark, light]: [Color32; 2], strength: f32) -> [[Color32; 3]; 4] {
+        let glowing = self.all().map(|ground| ground.blend(mid.gamma_multiply(GLOWING / 255.0 * strength)));
+        let mirrored = |color: Color32| glowing.map(|ground| ground.blend(color.gamma_multiply(REFLECTED * strength)));
+        [self.all(), glowing, mirrored(dark), mirrored(light)]
+    }
+}
+
+/// The reflection of the large cover and the light around it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Mirror {
+    /// 1 is as strong as in Glass.
+    pub strength: f32,
+    /// What there is for the words on it.
+    pub ground: Ground,
 }
 
 impl Look {
@@ -171,14 +204,11 @@ impl Look {
             return self;
         }
         let seen = |color| ground.color.blend(color);
-        let [darkest, lightest] = ground.range;
-        let bare = [ground.color, darkest, lightest];
+        let bare = ground.all();
         let with_cards = [Color32::TRANSPARENT, self.card, self.card_hover].map(|card| bare.map(|ground| ground.blend(card))).concat();
         let legible = |color| {
             let color = seen(color);
-            color::readable_on(color, &with_cards)
-                .or_else(|| color::readable_on(color, &bare))
-                .unwrap_or_else(|| color::readable(color, ground.color))
+            color::readable_on(color, &with_cards).or_else(|| color::readable_on(color, &bare)).unwrap_or(color)
         };
         let [text, text_dim, text_weak, accent] = [self.text, self.text_dim, self.text_weak, self.accent].map(legible);
         let on_accent = accent.blend(self.on_accent);
@@ -195,6 +225,18 @@ impl Look {
         let all = [text, text_dim, text_weak, accent];
         let main = [text, accent];
         let glare = seen(self.glare);
+
+        let is_light = |ground, text| color::luminance(ground) > color::luminance(text);
+        let is_turned = is_light(ground.color, text) != is_light(self.background, self.background.blend(self.text));
+        let visible = |line: Color32| {
+            if line == Color32::TRANSPARENT {
+                return line;
+            }
+            let needed = if is_turned { SEEN } else { color::contrast(self.background.blend(line), self.background).min(SEEN) };
+            let can_be_seen = |line: &Color32| bare.iter().all(|ground| color::contrast(ground.blend(*line), *ground) >= needed);
+            let own = color::denser(line, f32::from(line.a()) / 255.0);
+            std::iter::once(line).chain(own).chain(color::denser(text, 0.0)).find(can_be_seen).unwrap_or(text)
+        };
         Self {
             background: ground.color,
             panel_solid: ground.color,
@@ -211,6 +253,9 @@ impl Look {
             card_hover: thinned(self.card_hover, &all),
             code_ground: thinned(self.code_ground, &all),
             accent_dim: thinned(self.accent_dim, &main),
+            line: visible(self.line),
+            edge: visible(self.edge),
+            menu_edge: visible(self.menu_edge),
             glare: color::lerp_color(ground.color, glare, share(glare.gamma_multiply(RAISED), &main)),
             ..self
         }
@@ -219,15 +264,19 @@ impl Look {
     /// The look for an element on `ground` that has a `color` of its own.
     pub fn element(self, color: Option<ColorRef>, ground: Ground) -> Self {
         let Some(color) = color else { return self.on(ground) };
-        let text = ground.color.blend(self.color(color));
-        let [darkest, lightest] = ground.range;
         let is_role_of_glass = self.duo.is_none() && matches!(color.base, ColorName::Role(_)) && color.opacity >= 1.0;
-        let text = if is_role_of_glass {
-            text
-        } else {
-            color::readable_on(text, &[ground.color, darkest, lightest]).unwrap_or_else(|| color::readable(text, ground.color))
-        };
-        Self { text, text_dim: ground.color.blend(text.gamma_multiply(0.7)), ..self }.on(ground)
+        let legible = |text| if is_role_of_glass { text } else { color::readable_on(text, &ground.all()).unwrap_or(text) };
+        let text = legible(ground.color.blend(self.color(color)));
+        let text_dim = legible(ground.color.blend(text.gamma_multiply(0.7)));
+        Self { text, text_dim, ..self }.on(ground)
+    }
+
+    /// `background` as opaque as the text on it needs, and what there is with it.
+    fn fill_on(&self, background: ColorRef, ground: Ground) -> (Color32, Ground) {
+        let fill = self.color(background);
+        let fills = std::iter::once(fill).chain(color::denser(fill, f32::from(fill.a()) / 255.0));
+        let mut grounds = fills.map(|fill| (fill, ground.under(fill)));
+        grounds.find(|(_, ground)| ground.can_carry_text()).unwrap_or((fill, ground.under(fill)))
     }
 
     /// A strong fill under the pointer: lighter by `share`, or in a duo closer to the ground, because
@@ -238,42 +287,43 @@ impl Look {
 
     /// `color` where it can be read on `fill`.
     pub fn ink(&self, color: Color32, fill: Color32) -> Color32 {
-        if self.duo.is_some() { color::readable(color, fill) } else { color }
+        if self.duo.is_some() { kept(|kept| &mut kept.inks, [color, fill], || color::readable(color, fill)) } else { color }
     }
 
     /// The window behind everything else.
-    pub fn ground(&self, background: Background) -> Ground {
+    fn ground(&self, background: Background) -> Ground {
         match background {
             Background::Color(color) => Ground::flat(self.background.blend(self.color(color))),
             Background::Cover | Background::Fluid if self.duo.is_some() => {
-                let veil = self.veil();
-                Ground { color: self.background, range: [Color32::BLACK, Color32::WHITE].map(|wall| wall.blend(veil)) }
+                self.veiled(self.veil())
             }
             Background::Cover | Background::Fluid => Ground::flat(self.background),
         }
     }
 
-    /// What lies over the wallpaper of a duo: as thin as text on it allows, whatever the wallpaper is.
-    pub fn veil(&self) -> Color32 {
-        let can_be_read = |veil: &Color32| {
-            let grounds = [Color32::BLACK, Color32::WHITE].map(|wall| wall.blend(*veil));
-            color::readable_on(self.text, &grounds).is_some()
-        };
-        let veils = [0.8, 0.85, 0.9, 0.95].map(|opacity| self.background.gamma_multiply(opacity));
-        veils.into_iter().find(can_be_read).unwrap_or(self.background)
+    fn veiled(&self, veil: Color32) -> Ground {
+        Ground { color: self.background, range: [Color32::BLACK, Color32::WHITE].map(|wall| wall.blend(veil)) }
     }
 
-    /// How strong the large cover is mirrored and glows below itself, where its title is.
-    pub fn reflection(&self) -> f32 {
-        let Some(duo) = self.duo else { return 1.0 };
-        let can_be_read = |strength: &f32| {
-            let glowing = self.background.blend(duo.mid.gamma_multiply(GLOWING / 255.0 * strength));
-            [Color32::BLACK, Color32::WHITE].into_iter().all(|cover| {
-                let seen = glowing.blend(cover.gamma_multiply(REFLECTED * strength));
-                color::contrast(self.text_dim, seen) >= color::READABLE
-            })
-        };
-        (1..=20_u8).rev().map(|step| f32::from(step) / 20.0).find(can_be_read).unwrap_or(0.0)
+    /// What lies over the wallpaper of a duo: as thin as text on it allows, whatever the wallpaper is.
+    fn veil(&self) -> Color32 {
+        let veils = [0.8, 0.85, 0.9, 0.95].map(|opacity| self.background.gamma_multiply(opacity));
+        veils.into_iter().find(|veil| self.veiled(*veil).can_carry_text()).unwrap_or(self.background)
+    }
+
+    /// The reflection below a cover with these darkest and lightest colours: as strong as in Glass
+    /// looks, but no stronger than the words on it allow.
+    fn mirror(&self, ground: Ground, ends: [Color32; 2]) -> Mirror {
+        let Some(duo) = self.duo else { return Mirror { strength: 1.0, ground } };
+        let mirror = (1..=20_u8).rev().map(|step| f32::from(step) / 20.0).find_map(|strength| {
+            let seen = ground.mirroring(duo.mid, ends, strength);
+            let stands_out = seen.iter().any(|seen| color::contrast(seen[0], ground.color) > MIRRORED);
+            let by_lightness = |a: &Color32, b: &Color32| color::luminance(*a).total_cmp(&color::luminance(*b));
+            let seen = seen.as_flattened().iter().copied();
+            let range = [seen.clone().min_by(by_lightness)?, seen.max_by(by_lightness)?];
+            Some(Mirror { strength, ground: Ground { range, ..ground } }).filter(|mirror| !stands_out && mirror.ground.can_carry_text())
+        });
+        mirror.unwrap_or(Mirror { strength: 0.0, ground })
     }
 
     pub fn shaped(self, shape: Shape) -> Self {
@@ -354,6 +404,7 @@ impl Look {
 thread_local! {
     static CURRENT: Cell<Look> = Cell::new(Look::glass(Song::default()));
     static FILE: Cell<Look> = Cell::new(Look::glass(Song::default()));
+    static KEPT: RefCell<Kept> = RefCell::default();
 }
 
 /// The look to draw with now. It changes with the song, so it is not kept between frames.
@@ -366,14 +417,68 @@ pub fn file_look() -> Look {
     FILE.get()
 }
 
+/// What was worked out for the look of the file, so that a frame like the one before has nothing to do.
+#[derive(Default)]
+struct Kept {
+    elements: Vec<((Option<ColorRef>, Ground), Look)>,
+    fills: Vec<((ColorRef, Ground), (Color32, Ground))>,
+    windows: Vec<(Background, Ground)>,
+    veils: Vec<((), Color32)>,
+    mirrors: Vec<((Ground, [Color32; 2]), Mirror)>,
+    inks: Vec<([Color32; 2], Color32)>,
+}
+
+/// Of each kind. Only what changes in every frame, such as a control under the pointer, gets there.
+const KEPT_AT_MOST: usize = 128;
+
+fn kept<K: PartialEq, V: Copy>(list: impl Fn(&mut Kept) -> &mut Vec<(K, V)>, key: K, work_out: impl FnOnce() -> V) -> V {
+    let known = KEPT.with_borrow_mut(|kept| list(kept).iter().find(|(known, _)| *known == key).map(|(_, value)| *value));
+    known.unwrap_or_else(|| {
+        let value = work_out();
+        KEPT.with_borrow_mut(|kept| {
+            let list = list(kept);
+            if list.len() == KEPT_AT_MOST {
+                list.clear();
+            }
+            list.push((key, value));
+        });
+        value
+    })
+}
+
+/// The look for an element on `ground`, with a `color` of its own or without.
+pub fn element_look(color: Option<ColorRef>, ground: Ground) -> Look {
+    kept(|kept| &mut kept.elements, (color, ground), || file_look().element(color, ground))
+}
+
 /// The look for menus and dialogs.
 pub fn popup_look() -> Look {
-    let look = file_look();
-    look.on(Ground::flat(look.panel_solid))
+    element_look(None, Ground::flat(file_look().panel_solid))
+}
+
+/// What a background is painted with on `ground`, and what there is then.
+pub fn fill_on(background: ColorRef, ground: Ground) -> (Color32, Ground) {
+    kept(|kept| &mut kept.fills, (background, ground), || file_look().fill_on(background, ground))
+}
+
+/// What the window behind everything else can look like.
+pub fn window_ground(background: Background) -> Ground {
+    kept(|kept| &mut kept.windows, background, || file_look().ground(background))
+}
+
+/// What lies over the wallpaper of a duo.
+pub fn veil() -> Color32 {
+    kept(|kept| &mut kept.veils, (), || file_look().veil())
+}
+
+/// The reflection on `ground` of a cover with these darkest and lightest colours.
+pub fn mirror(ground: Ground, ends: [Color32; 2]) -> Mirror {
+    kept(|kept| &mut kept.mirrors, (ground, ends), || file_look().mirror(ground, ends))
 }
 
 pub fn set_look(look: Look) {
     FILE.set(look);
+    KEPT.take();
     CURRENT.set(popup_look());
 }
 
@@ -534,18 +639,110 @@ mod tests {
         assert_ne!(dark.range[0], dark.range[1], "the wallpaper can be seen");
     }
 
+    /// With `look` as the look of the file.
+    fn with_file<R>(look: Look, f: impl FnOnce() -> R) -> R {
+        set_look(look);
+        let result = f();
+        set_look(Look::glass(Song::default()));
+        result
+    }
+
     #[test]
-    fn the_reflection_of_a_cover_leaves_text_readable() {
-        assert_eq!(Look::glass(Song::default()).reflection(), 1.0);
-        for grey in 0..=255 {
-            let duo = Duo { dark: Color32::from_gray(grey), ..VIOLET };
-            let l = Look::duo(duo, &vec![], &SHAPE).on(Ground::flat(duo.dark));
-            for cover in [Color32::BLACK, Color32::WHITE] {
-                let seen = l.background.blend(cover.gamma_multiply(REFLECTED * l.reflection()));
-                assert!(color::contrast(l.text_dim, seen) >= 4.4, "{grey}: {:?} on {seen:?}", l.text_dim);
-            }
+    fn a_background_gets_as_opaque_as_text_needs() {
+        let fill = |color, opacity| ColorRef { base: ColorName::Hex(color), opacity };
+        let fills = [
+            (VIOLET, fill(Color32::WHITE, 0.3)), (VIOLET, fill(Color32::WHITE, 0.4)), (VIOLET, fill(Color32::from_gray(0x88), 0.8)),
+            (PAPER, fill(Color32::BLACK, 0.4)), (PAPER, fill(Color32::BLACK, 0.5)),
+        ];
+        for (duo, fill) in fills {
+            with_file(Look::duo(duo, &vec![], &SHAPE), || {
+                let window = window_ground(Background::Cover);
+                let (painted, ground) = fill_on(fill, window);
+                assert_eq!(ground, window.under(painted), "what is painted is what is judged");
+                for color in [None, Some(hex(Color32::from_rgb(200, 60, 60)))] {
+                    for (name, text) in texts(&element_look(color, ground)) {
+                        for seen in [ground.color, ground.range[0], ground.range[1]] {
+                            assert!(color::contrast(text, seen) >= 4.5, "{name} {text:?} on {seen:?}, {fill:?}");
+                        }
+                    }
+                }
+            });
         }
-        assert!(Look::duo(VIOLET, &vec![], &SHAPE).on(Ground::flat(VIOLET.dark)).reflection() > 0.2, "it can still be seen");
+        with_file(Look::duo(VIOLET, &vec![], &SHAPE), || {
+            let thin = fill(VIOLET.dark, 0.6);
+            assert_eq!(fill_on(thin, window_ground(Background::Cover)).0, VIOLET.dark.gamma_multiply(0.6), "no more than it needs");
+        });
+    }
+
+    #[test]
+    fn lines_can_be_seen_on_every_ground() {
+        let on_its_own = |look: &Look| color::contrast(look.background.blend(look.line), look.background);
+        for (duo, other) in [(VIOLET, PAPER.dark), (PAPER, VIOLET.dark)] {
+            let file = Look::duo(duo, &vec![], &SHAPE);
+            for (ground, needed) in [(other, SEEN), (Color32::from_gray(if duo == VIOLET { 80 } else { 170 }), on_its_own(&file))] {
+                let l = file.on(Ground::flat(ground));
+                for (name, line) in [("line", l.line), ("edge", l.edge), ("menu edge", l.menu_edge)] {
+                    let contrast = color::contrast(ground.blend(line), ground);
+                    assert!(contrast >= needed, "{name} {line:?} on {ground:?}: {contrast} of {needed}");
+                }
+            }
+            let own = file.on(Ground::flat(duo.dark));
+            assert_eq!([own.line, own.edge, own.menu_edge], [file.line, file.edge, file.menu_edge], "on the file's own ground");
+        }
+        let hidden = Look::duo(VIOLET, &vec![(Role::Edge, shade(Shade::Light, 0.0))], &SHAPE);
+        assert_eq!(hidden.on(Ground::flat(PAPER.dark)).edge, Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn words_can_be_read_on_the_reflection_of_a_cover() {
+        let covers = [color::ANY_COVER, [Color32::from_gray(20), Color32::from_rgb(190, 150, 90)], [Color32::from_rgb(200, 190, 60), Color32::WHITE], [Color32::BLACK; 2]];
+        let duos = (0..=255).step_by(5).map(|grey| Duo { dark: Color32::from_gray(grey), ..VIOLET }).chain([PAPER]);
+        for duo in duos {
+            with_file(Look::duo(duo, &vec![], &SHAPE), || {
+                for (ground, cover) in [Ground::flat(duo.dark), window_ground(Background::Cover)].into_iter().flat_map(|ground| covers.map(|cover| (ground, cover))) {
+                    let Mirror { strength, ground: below } = mirror(ground, cover);
+                    for color in [None, Some(hex(Color32::from_rgb(200, 60, 60)))] {
+                        for (name, text) in texts(&element_look(color, below)) {
+                            for seen in ground.mirroring(duo.mid, cover, strength).concat() {
+                                assert!(color::contrast(text, seen) >= 4.5, "{name} {text:?} on {seen:?}, {strength} of {cover:?} on {ground:?}");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_dark_duo_mirrors_the_cover_about_as_much_as_glass() {
+        let cover = [Color32::from_gray(20), Color32::from_rgb(190, 150, 90)];
+        with_file(Look::duo(VIOLET, &vec![], &SHAPE), || {
+            for ground in [Ground::flat(VIOLET.dark), window_ground(Background::Cover)] {
+                let lightest = ground.mirroring(VIOLET.mid, cover, mirror(ground, cover).strength)[3][0];
+                assert!(color::contrast(lightest, ground.color) >= 2.0, "{lightest:?} on {ground:?} is {}", color::contrast(lightest, ground.color));
+            }
+        });
+        let glass = Ground::flat(Look::glass(Song::default()).background);
+        assert_eq!(mirror(glass, color::ANY_COVER), Mirror { strength: 1.0, ground: glass });
+    }
+
+    #[test]
+    fn what_is_kept_stays_small_and_goes_with_the_look() {
+        let count = || KEPT.with_borrow(|kept| kept.elements.len() + kept.fills.len() + kept.windows.len() + kept.veils.len() + kept.mirrors.len() + kept.inks.len());
+        let file = |step: u8| Look::duo(Duo { mid: Color32::from_gray(step), ..VIOLET }, &vec![], &SHAPE);
+        for step in 0..=255 {
+            set_look(file(step));
+            let (_, ground) = fill_on(shade(Shade::Mid, 0.5), window_ground(Background::Cover));
+            element_look(None, ground);
+        }
+        assert!(count() < 10, "{} while the colours glide", count());
+        assert_eq!(fill_on(shade(Shade::Mid, 1.0), window_ground(Background::Cover)).0, Color32::from_gray(255), "of the look that is set now");
+        for (r, g) in (0..=255).flat_map(|r| (0..4).map(move |g| (r, g))) {
+            element_look(None, Ground::flat(Color32::from_rgb(r, g, 0)));
+            look().ink(Color32::from_rgb(r, g, 0), Color32::BLACK);
+        }
+        assert!(count() <= 6 * KEPT_AT_MOST, "{}", count());
+        set_look(Look::glass(Song::default()));
     }
 
     #[test]
@@ -562,18 +759,20 @@ mod tests {
     fn an_elements_colour_can_be_read_too() {
         for look in [Look::glass(Song::default()), Look::duo(VIOLET, &vec![], &SHAPE)] {
             let ground = Ground::flat(look.background);
-            let l = look.element(Some(hex(Color32::from_rgb(40, 0, 0))), ground);
-            assert!(color::contrast(l.text, look.background) >= 4.5, "{:?}", l.text);
+            for color in [(40, 0, 0), (0x66, 0, 0), (0xaa, 0x33, 0x33), (0, 0, 255)] {
+                let l = look.element(Some(hex(Color32::from_rgb(color.0, color.1, color.2))), ground);
+                for text in [l.text, l.text_dim] {
+                    assert!(color::contrast(text, look.background) >= 4.5, "{text:?} of {color:?}, {:?}", look.duo);
+                }
+            }
             let red = Color32::from_rgb(255, 120, 120);
             let l = look.element(Some(hex(red)), ground);
             assert_eq!(l.text, red);
-            let dim = look.background.blend(red.gamma_multiply(0.7));
-            if look.duo.is_some() {
-                assert!(color::contrast(l.text_dim, look.background) >= 4.5 && l.text_dim.r() > l.text_dim.b(), "{:?}", l.text_dim);
-            } else {
-                assert_eq!(l.text_dim, dim);
-            }
+            assert!(color::contrast(l.text_dim, look.background) >= 4.5 && l.text_dim.r() > l.text_dim.b(), "{:?}", l.text_dim);
         }
+        let glass = Look::glass(Song::default());
+        let l = glass.element(Some(hex(Color32::WHITE)), Ground::flat(glass.background));
+        assert_eq!(l.text_dim, glass.background.blend(Color32::WHITE.gamma_multiply(0.7)), "what can be read stays");
     }
 
     #[test]
