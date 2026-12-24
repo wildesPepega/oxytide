@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Write `bytes` to `path` so that it is either the old or the new file, never half of one, and
 /// (on Unix) readable only by this user. The folder is created (private, too) if needed.
@@ -66,23 +67,12 @@ fn write_beside(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<std::p
     let name = path.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    // two threads can write the same file
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     let tmp = dir.join(tmp_name);
     let result: std::io::Result<()> = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        // an old temp file of the same name may have had other permissions
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
+        let mut file = temporary_file(&tmp)?;
         file.write_all(bytes)?;
         if sync {
             file.sync_all()?;
@@ -93,6 +83,19 @@ fn write_beside(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<std::p
         let _ = std::fs::remove_file(&tmp);
     }
     result.map(|()| tmp)
+}
+
+/// Always a new file: one that was left behind can be a second name of a finished file.
+fn temporary_file(tmp: &Path) -> std::io::Result<std::fs::File> {
+    let _ = std::fs::remove_file(tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(tmp)
 }
 
 /// Create a folder (and its parents); the folder itself is private to this user on Unix.
@@ -200,6 +203,39 @@ mod tests {
         })
         .unwrap();
         assert!(is_linked.get() && std::fs::read(&path).unwrap() == b"whole");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_of_a_copy_is_no_way_into_a_theme() {
+        let dir = std::env::temp_dir().join(format!("oxytide-leftover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [tmp, mine] = ["tmp", "mine.toml"].map(|name| dir.join(name));
+        std::fs::write(&mine, "my work").unwrap();
+        std::fs::hard_link(&mine, &tmp).unwrap();
+        temporary_file(&tmp).unwrap().write_all(b"second").unwrap();
+        assert_eq!(std::fs::read(&mine).unwrap(), b"my work");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"second");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writes_at_the_same_time_do_not_meet() {
+        let dir = std::env::temp_dir().join(format!("oxytide-same-time-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        std::thread::scope(|scope| {
+            for letter in *b"abcd" {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        write_cache(path, &[letter; 100_000]).unwrap();
+                        let read = std::fs::read(path).unwrap();
+                        assert!(read.len() == 100_000 && read.iter().all(|other| *other == read[0]));
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

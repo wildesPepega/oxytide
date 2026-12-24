@@ -38,6 +38,8 @@ pub struct Themes {
     worker: Option<(Sender<Job>, Receiver<News>)>,
     watched: Option<(PathBuf, String)>,
     looked: Option<Instant>,
+    /// The first search has not ended. Clicks are carried out after it.
+    is_starting: bool,
     is_looking: bool,
     /// With something that was clicked.
     is_busy: bool,
@@ -45,16 +47,19 @@ pub struct Themes {
 
 impl Themes {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, found: Vec::new(), own: None, worker: None, watched: None, looked: None, is_looking: false, is_busy: false }
+        Self { dir, found: Vec::new(), own: None, worker: None, watched: None, looked: None, is_starting: false, is_looking: false, is_busy: false }
     }
 
     /// With all that is in the folder, if it answers soon.
     pub fn load(chosen: &str) -> Self {
-        const PATIENCE: Duration = Duration::from_secs(2);
-        let mut themes = Self::new(themes_dir());
-        themes.read(chosen);
-        match themes.worker.as_ref().map(|(_, news)| news.recv_timeout(PATIENCE)) {
-            Some(Ok(News::Read(found))) => (themes.found, themes.is_busy) = (found, false),
+        Self::load_from(themes_dir(), chosen, Duration::from_secs(2))
+    }
+
+    fn load_from(dir: PathBuf, chosen: &str, patience: Duration) -> Self {
+        let mut themes = Self::new(dir);
+        themes.is_starting = themes.send(Job::Read { dir: themes.dir.clone(), chosen: chosen.to_owned() });
+        match themes.worker.as_ref().map(|(_, news)| news.recv_timeout(patience)) {
+            Some(Ok(News::Read(found))) => (themes.found, themes.is_starting) = (found, false),
             Some(Err(RecvTimeoutError::Timeout)) => log::warn!("the themes folder does not answer"),
             _ => {}
         }
@@ -102,12 +107,14 @@ impl Themes {
             Ok(news) => news,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => {
-                (self.worker, self.watched, self.is_looking, self.is_busy) = (None, None, false, false);
+                (self.worker, self.watched) = (None, None);
+                (self.is_starting, self.is_looking, self.is_busy) = (false, false, false);
                 return None;
             }
         };
         match news {
             News::Looked(_) => self.is_looking = false,
+            News::Read(_) if self.is_starting => self.is_starting = false,
             _ => self.is_busy = false,
         }
         Some(news)
@@ -126,8 +133,9 @@ impl Themes {
             self.watched = None;
             return;
         }
-        // A search that is still under way can find something else than what is known now.
-        if !self.is_busy && self.watched.as_ref().is_none_or(|(dir, other)| *dir != self.dir || other != id) {
+        // An answer that is still under way can bring something else than what is known now.
+        let is_waiting = self.is_starting || self.is_busy || self.is_looking;
+        if !is_waiting && self.watched.as_ref().is_none_or(|(dir, other)| *dir != self.dir || other != id) {
             let known = self.found.iter().find(|(other, _)| other == id).map(|(_, found)| found.clone());
             if self.send(Job::Watch { dir: self.dir.clone(), id: id.to_owned(), known }) {
                 self.watched = Some((self.dir.clone(), id.to_owned()));
@@ -187,35 +195,9 @@ impl Themes {
 }
 
 fn work(jobs: &Receiver<Job>, send: &Sender<News>) {
-    let mut watch: Option<Watch> = None;
+    let mut watch = None;
     for job in jobs {
-        let news = match job {
-            Job::Read { dir, chosen } => {
-                let mut found = discover(&dir);
-                if files::is_valid(&chosen) && files::path_of(&dir, &chosen).is_file() {
-                    if let Err(at) = found.binary_search_by(|(id, _)| id.cmp(&chosen)) {
-                        let theme = find(&dir, &chosen);
-                        found.insert(at, (chosen, theme));
-                    }
-                }
-                if let Some(watch) = watch.as_mut().filter(|watch| watch.dir() == dir) {
-                    if let Some((_, theme)) = found.iter().find(|(id, _)| id == watch.id()) {
-                        watch.reread(theme);
-                    }
-                }
-                News::Read(found)
-            }
-            Job::Watch { dir, id, known } => {
-                watch = Some(Watch::new(&dir, &id, known.as_ref()));
-                continue;
-            }
-            Job::Look(now) => {
-                let version = watch.as_mut().and_then(|watch| Some((watch.id().to_owned(), watch.check(now)?)));
-                News::Looked(version)
-            }
-            Job::Copy { dir, id } => News::Copied(copy(&dir, id.as_deref(), watch.as_ref())),
-            Job::Create(dir) => News::Created(fsx::create_private_dir(&dir).map_err(|error| error.to_string())),
-        };
+        let Some(news) = work_on(job, &mut watch) else { continue };
         let is_nothing = matches!(news, News::Looked(None));
         if send.send(news).is_err() {
             return;
@@ -224,6 +206,34 @@ fn work(jobs: &Receiver<Job>, send: &Sender<News>) {
             crate::wake::wake();
         }
     }
+}
+
+fn work_on(job: Job, watch: &mut Option<Watch>) -> Option<News> {
+    Some(match job {
+        Job::Read { dir, chosen } => {
+            let mut found = discover(&dir);
+            if files::is_valid(&chosen) && files::path_of(&dir, &chosen).is_file() {
+                if let Err(at) = found.binary_search_by(|(id, _)| id.cmp(&chosen)) {
+                    let theme = find(&dir, &chosen);
+                    found.insert(at, (chosen, theme));
+                }
+            }
+            if let Some(watch) = watch.as_mut().filter(|watch| watch.dir() == dir) {
+                match found.iter().find(|(id, _)| id == watch.id()) {
+                    Some((_, theme)) => watch.reread(theme),
+                    None => watch.is_gone(),
+                }
+            }
+            News::Read(found)
+        }
+        Job::Watch { dir, id, known } => {
+            *watch = Some(Watch::new(&dir, &id, known.as_ref()));
+            return None;
+        }
+        Job::Look(now) => News::Looked(watch.as_mut().and_then(|watch| Some((watch.id().to_owned(), watch.check(now)?)))),
+        Job::Copy { dir, id } => News::Copied(copy(&dir, id.as_deref(), watch.as_ref())),
+        Job::Create(dir) => News::Created(fsx::create_private_dir(&dir).map_err(|error| error.to_string())),
+    })
 }
 
 fn copy(dir: &std::path::Path, id: Option<&str>, watch: Option<&Watch>) -> Result<(String, Arc<Design>), String> {
@@ -249,7 +259,7 @@ fn copy(dir: &std::path::Path, id: Option<&str>, watch: Option<&Watch>) -> Resul
 #[cfg(test)]
 impl Themes {
     pub fn is_waiting(&self) -> bool {
-        self.is_looking || self.is_busy
+        self.is_starting || self.is_looking || self.is_busy
     }
 
     /// As if it were this late already.
@@ -258,7 +268,8 @@ impl Themes {
     }
 
     pub fn come_back(&mut self) {
-        (self.worker, self.watched, self.is_looking, self.is_busy) = (None, None, false, false);
+        (self.worker, self.watched) = (None, None);
+        (self.is_starting, self.is_looking, self.is_busy) = (false, false, false);
     }
 
     /// The folder never answers. What the app asks of it can be counted.
@@ -270,5 +281,198 @@ impl Themes {
             let _keep_open = &send;
             new_jobs.try_iter().count()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::SystemTime;
+
+    use eframe::egui::vec2;
+
+    use super::super::test_app::TestApp;
+    use super::super::OPENED;
+    use super::*;
+    use crate::theme::files::tests::Folder;
+    use crate::theme::files::GLASS;
+
+    const OWN: &str = "format = 2\nname = \"Own\"\n[shape]\ngap = 20\n";
+
+    #[test]
+    fn a_click_before_the_folder_has_answered_is_carried_out_later() {
+        let folder = Folder::new::<&str>("slow-start", &[]);
+        for i in 0..100 {
+            fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
+        }
+        let mut test = TestApp::new(vec2(960.0, 600.0));
+        test.app.themes = Themes::load_from(folder.0.clone(), "", Duration::ZERO);
+        assert!(test.app.themes.is_waiting() && test.app.themes.found.is_empty());
+        assert!(test.app.themes.copy(), "nobody has clicked before");
+        assert!(!test.app.themes.read(""), "one is enough");
+        test.wait_for_themes();
+        assert_eq!((test.app.cfg.theme.as_str(), test.app.themes.found.len()), ("glass-copy", 101));
+        OPENED.with_borrow_mut(std::mem::take);
+    }
+
+    /// The worker, one job at a time.
+    struct ByHand {
+        jobs: Receiver<Job>,
+        send: Sender<News>,
+        watch: Option<Watch>,
+    }
+
+    impl ByHand {
+        fn new(themes: &mut Themes) -> Self {
+            let (jobs, new_jobs) = channel();
+            let (send, news) = channel();
+            themes.worker = Some((jobs, news));
+            Self { jobs: new_jobs, send, watch: None }
+        }
+
+        fn work(&mut self) -> bool {
+            let Ok(job) = self.jobs.try_recv() else { return false };
+            if let Some(news) = work_on(job, &mut self.watch) {
+                self.send.send(news).unwrap();
+            }
+            true
+        }
+    }
+
+    fn save(file: &std::path::Path, text: &str, time: u64) {
+        fs::write(file, text).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(time);
+        fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
+    }
+
+    /// The random orders below come across this only once in many thousands.
+    #[test]
+    fn a_theme_picked_again_during_a_look_does_not_keep_what_that_look_brings() {
+        let folder = Folder::new("picked-again", &[("own.toml", OWN)]);
+        let file = folder.0.join("own.toml");
+        let mut test = TestApp::new(vec2(960.0, 600.0));
+        test.app.themes = Themes::new(folder.0.clone());
+        test.app.themes.found = discover(&folder.0);
+        let mut worker = ByHand::new(&mut test.app.themes);
+        let mut now = Instant::now() + Duration::from_secs(3600);
+        let draw = |test: &mut TestApp, theme: &str| {
+            test.app.cfg.theme = theme.into();
+            test.app.follow_chosen_theme(&test.ctx);
+        };
+        let mut look = |test: &mut TestApp| {
+            now += Watch::EVERY;
+            test.app.themes.look_at(now);
+        };
+        draw(&mut test, "own");
+        while worker.work() {}
+        draw(&mut test, "own");
+        save(&file, &OWN.replace("20", "40"), 1);
+        look(&mut test);
+        while worker.work() {}
+        draw(&mut test, "own");
+
+        look(&mut test);
+        draw(&mut test, GLASS);
+        draw(&mut test, "own");
+        assert!(worker.work());
+        save(&file, OWN, 2);
+        while worker.work() {}
+        for _ in 0..4 {
+            draw(&mut test, "own");
+            look(&mut test);
+            while worker.work() {}
+        }
+        draw(&mut test, "own");
+        assert_eq!(test.app.design.shape.gap, 20.0);
+    }
+
+    /// Saves, moves, clicks and answers in any order. In the end the app draws and lists what is in the file.
+    #[test]
+    fn the_app_follows_the_file_in_any_order_of_events() {
+        const ORDERS: u64 = 3000;
+        let folder = Folder::new::<&str>("orders", &[]);
+        let file = folder.0.join("own.toml");
+        let mut test = TestApp::new(vec2(960.0, 600.0));
+        for order in 0..ORDERS {
+            let mut state = order.wrapping_mul(0x9e37_79b9_7f4a_7c15) + 1;
+            let mut any = |below: usize| {
+                // xorshift
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as usize % below
+            };
+            for old in fs::read_dir(&folder.0).unwrap().flatten() {
+                fs::remove_file(old.path()).unwrap();
+            }
+            // Each version has a time of its own and keeps it when it comes back.
+            let mut versions = vec![OWN.to_owned()];
+            let put = |versions: &[String], at: usize| save(&file, &versions[at], at as u64 + 1);
+            put(&versions, 0);
+            let mut now = Instant::now() + Duration::from_secs(3600);
+            test.app.themes = Themes::new(folder.0.clone());
+            test.app.themes.found = discover(&folder.0);
+            test.app.cfg.theme = "own".into();
+            let mut worker = ByHand::new(&mut test.app.themes);
+            let mut steps = Vec::new();
+            for _ in 0..4 + any(28) {
+                let step = match any(16) {
+                    0 | 1 => {
+                        versions.push(OWN.replace("20", ["20", "30", "40", "99"][any(4)]));
+                        put(&versions, versions.len() - 1);
+                        format!("save {}", versions.last().unwrap().lines().last().unwrap())
+                    }
+                    2 => {
+                        let at = any(versions.len());
+                        put(&versions, at);
+                        format!("bring back version {at}: {}", versions[at].lines().last().unwrap())
+                    }
+                    3 => format!("remove: {}", fs::remove_file(&file).is_ok()),
+                    4 => format!("reload: {}", test.app.themes.read(&test.app.cfg.theme.clone())),
+                    5 if any(4) == 0 => format!("copy: {}", test.app.themes.copy()),
+                    5 | 6 => {
+                        test.app.cfg.theme = ["own", GLASS][any(2)].into();
+                        format!("pick {}", test.app.cfg.theme)
+                    }
+                    7 | 8 => {
+                        now += Watch::EVERY;
+                        test.app.themes.look_at(now);
+                        "look".into()
+                    }
+                    9..=11 => {
+                        test.app.follow_chosen_theme(&test.ctx);
+                        "draw".into()
+                    }
+                    _ => format!("work: {}", worker.work()),
+                };
+                steps.push(step);
+            }
+            for _ in 0..5 {
+                test.app.follow_chosen_theme(&test.ctx);
+                while worker.work() {}
+                test.app.follow_chosen_theme(&test.ctx);
+                now += Watch::EVERY;
+                test.app.themes.look_at(now);
+                while worker.work() {}
+            }
+            test.app.follow_chosen_theme(&test.ctx);
+            OPENED.with_borrow_mut(std::mem::take);
+
+            let chosen = test.app.cfg.theme.clone();
+            if !files::path_of(&folder.0, &chosen).exists() {
+                continue;
+            }
+            let listed = test.app.themes.found.iter().find(|(id, _)| *id == chosen).map(|(_, found)| found);
+            let say = |found: &Found| match found {
+                Found::Design(design) => format!("gap {}", design.shape.gap),
+                Found::Problem(why) => why.clone(),
+            };
+            let there = find(&folder.0, &chosen);
+            assert_eq!(listed.map(say), Some(say(&there)), "what is listed after order {order}: {steps:#?}");
+            if let Found::Design(there) = there {
+                assert_eq!(test.app.design.shape.gap, there.shape.gap, "what is drawn after order {order}: {steps:#?}");
+                assert_eq!(test.app.design, there);
+            }
+        }
     }
 }

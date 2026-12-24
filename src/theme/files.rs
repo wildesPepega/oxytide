@@ -175,6 +175,12 @@ impl Watch {
         }
     }
 
+    /// Another search has not found it. If it comes back, that is to be reported, even with its old time.
+    pub fn is_gone(&mut self) {
+        self.file.seen = None;
+        self.problem = Some("there is no such file".to_owned());
+    }
+
     /// From now on, a version is another one if it differs from `known`.
     fn compare_with(&mut self, known: &Found) {
         let now = Stamp::of(&self.file.path);
