@@ -4,8 +4,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
+use super::{first, piece_id};
 use crate::app::{App, REWIND_CALL_AFTER, REWIND_CALL_FOR, SEARCH_HINTS};
 use crate::link;
+use crate::theme::parts::Element;
 use crate::theme::{color, look};
 use crate::ui::{self, icons, pointer_on_hover};
 
@@ -14,11 +16,12 @@ pub const HEADER_HEIGHT: f32 = 44.0;
 pub const SEARCH_ICON: f32 = 17.0;
 /// The house and the gear.
 pub const TOP_ICON: f32 = 21.0;
+const FIELD: &str = "field";
 
 impl App {
     pub(super) fn piece_home(&mut self, ui: &mut egui::Ui) {
         let home_tile = ui.max_rect();
-        let home = ui.interact(home_tile, egui::Id::new("home_button"), egui::Sense::click());
+        let home = ui.interact(home_tile, ui.id().with("button"), egui::Sense::click());
         pointer_on_hover(&home);
         top_tile(ui, home_tile, home.hovered(), false, icons::HOUSE, TOP_ICON, look().text, egui::FontFamily::Proportional);
         if home.on_hover_text("Home").clicked() {
@@ -26,11 +29,22 @@ impl App {
         }
     }
 
+    /// Puts the cursor into the search field, the first if the view has several.
+    pub fn focus_search(&self, ctx: &egui::Context) {
+        let drawing = self.shown_view(&self.design).drawing(ctx.screen_rect().width());
+        let Some(name) = first(drawing, Element::Search) else { return };
+        let id = piece_id(name).with(FIELD);
+        if !ctx.memory(|m| m.has_focus(id)) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
     pub(super) fn piece_search(&mut self, ui: &mut egui::Ui) {
         let l = look();
         // One field drawn by hand: egui's own frame is switched off, so the
         // field never shows a second outline when it gets focus.
-        let search_id = egui::Id::new("search_field");
+        let search_id = ui.id().with(FIELD);
+        let in_detail = self.shows_detail();
         let field = ui.max_rect();
         let focused = ui.ctx().memory(|m| m.has_focus(search_id));
         let hovered = ui.rect_contains_pointer(field);
@@ -95,8 +109,7 @@ impl App {
                 resp.request_focus();
             }
         }
-        self.rects.search = Some(field);
-        self.recent_dropdown(ui.ctx(), &resp);
+        self.recent_dropdown(ui.ctx(), field, &resp);
         if resp.changed() {
             if link::parse(&self.search_query).is_some() {
                 // a pasted link is looked up right away instead of waiting for a pause
@@ -112,15 +125,21 @@ impl App {
             self.perform_search(true);
             resp.request_focus();
         }
+        if in_detail && !self.shows_detail() && ui.memory(|m| m.has_focus(search_id)) {
+            // The search has closed the detail view, and the main view's field can be another one.
+            self.focus_search(ui.ctx());
+        }
     }
 
     pub(super) fn piece_settings(&mut self, ui: &mut egui::Ui) {
         let l = look();
         let settings_tile = ui.max_rect();
-        let resp = ui.interact(settings_tile, egui::Id::new("settings_button"), egui::Sense::click());
+        let id = ui.id().with("button");
+        let resp = ui.interact(settings_tile, id, egui::Sense::click());
         pointer_on_hover(&resp);
-        let color = if self.profile_menu_open { l.accent } else { l.text };
-        top_tile(ui, settings_tile, resp.hovered(), self.profile_menu_open, icons::GEAR, TOP_ICON, color, egui::FontFamily::Proportional);
+        let open = self.profile_menu_open && self.profile_menu_button.is_none_or(|button| button == id);
+        let color = if open { l.accent } else { l.text };
+        top_tile(ui, settings_tile, resp.hovered(), open, icons::GEAR, TOP_ICON, color, egui::FontFamily::Proportional);
         if self.update.available.is_some() || self.rewind_waiting() {
             // a new version is waiting, or the year's Rewind
             let dot = settings_tile.right_top() + egui::vec2(-8.0, 8.0);
@@ -142,9 +161,13 @@ impl App {
             }
         }
         if resp.on_hover_text("Settings").clicked() {
-            self.profile_menu_open = !self.profile_menu_open;
+            self.profile_menu_open = !open;
+            self.profile_menu_button = Some(id);
         }
-        self.rects.settings = Some(settings_tile);
+        self.rects.settings.get_or_insert(settings_tile);
+        if self.profile_menu_button == Some(id) {
+            self.rects.profile_menu_button = Some(settings_tile);
+        }
     }
 }
 

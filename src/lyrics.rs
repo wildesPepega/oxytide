@@ -183,7 +183,7 @@ impl View {
             let hit = line_rect.expand2(egui::vec2(8.0, LINE_GAP * 0.5)).intersect(rect);
             let hovered = hit.is_positive() && pointer.is_some_and(|p| hit.contains(p));
             if hit.is_positive() {
-                let resp = ui.interact(hit, egui::Id::new(("lyric", i)), egui::Sense::click());
+                let resp = ui.interact(hit, ui.id().with(("lyric", i)), egui::Sense::click());
                 if resp.hovered() {
                     ui::pointer_on_hover(&resp);
                 }

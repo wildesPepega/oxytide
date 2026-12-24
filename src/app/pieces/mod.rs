@@ -25,8 +25,10 @@ const QUEUE_WIDTH: f32 = 330.0;
 
 #[derive(Default)]
 pub struct PieceRects {
+    /// The first settings button.
     pub settings: Option<Rect>,
-    pub search: Option<Rect>,
+    /// The settings button that was clicked last.
+    pub profile_menu_button: Option<Rect>,
     /// The outermost group with the play button in it.
     pub controls: Option<Rect>,
     /// A cover has the effects.
@@ -84,6 +86,10 @@ impl App {
         self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, card: ui.clip_rect() });
         for want in std::mem::take(&mut self.wants) {
             self.carry_out(want);
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            // The seek bar may be gone before the mouse button is let go.
+            self.scrubbing = false;
         }
     }
 
@@ -310,9 +316,21 @@ fn section(ui: &Ui, name: &str, style: &Style, rect: Rect, content: Rect, layout
         .max_rect(content)
         .layout(layout)
         .style(ui.style().clone());
-    let mut child = Ui::new(ui.ctx().clone(), Id::new(("piece", name)), builder);
+    let mut child = Ui::new(ui.ctx().clone(), piece_id(name), builder);
     child.set_clip_rect(clip.intersect(ui.clip_rect()));
     child
+}
+
+/// The same in both views, so that a control stays one when the detail view opens around it.
+fn piece_id(name: &str) -> Id {
+    Id::new(("piece", name))
+}
+
+fn first(drawing: &Drawing, element: Element) -> Option<&str> {
+    drawing.cells.iter().find_map(|cell| match &cell.what {
+        What::Group(inner, _) => first(inner, element),
+        What::Piece(piece) => (piece.element == element).then_some(cell.name.as_str()),
+    })
 }
 
 fn corner(radius: Option<f32>) -> CornerRadius {
@@ -401,7 +419,7 @@ mod tests {
 
     use super::super::settings_view::SCALES;
     use super::super::test_app::{Drawn, TestApp};
-    use super::super::View as Page;
+    use super::super::{App, View as Page};
     use crate::theme::look;
     use crate::theme::old::CustomTheme;
     use crate::theme::read::{read, Design};
@@ -727,6 +745,110 @@ mod tests {
         let item = only(&test.frame(vec![]), "Sign out");
         assert!(item.bottom() < button.top() && item.top() > WINDOW.y / 2.0, "{item:?}");
         assert!(item.left() > 0.0 && item.right() < 250.0, "{item:?}");
+    }
+
+    const TWICE: &str = "rows = [\"44\", \"1fr\", \"88\"]\ncolumns = [\"300\", \"1fr\", \"300\"]\nlayout = \"\"\"\n\
+        search settings search-2\nnav content nav-2\nsettings-2 controls .\n\"\"\"";
+
+    #[test]
+    fn each_of_two_settings_buttons_opens_the_menu_beside_itself() {
+        let mut test = themed(TWICE);
+        for (button, below) in [(pos2(334.0, 22.0), true), (pos2(22.0, 856.0), false), (pos2(334.0, 22.0), true)] {
+            test.click(button);
+            assert!(test.app.profile_menu_open, "{button:?}");
+            let item = only(&test.frame(vec![]), "Sign out");
+            assert!(item.left() - button.x < 100.0 && (item.top() < WINDOW.y / 2.0) == below, "{button:?}: {item:?}");
+        }
+        test.click(pos2(334.0, 22.0));
+        assert!(!test.app.profile_menu_open);
+    }
+
+    #[test]
+    fn the_offline_note_stays_at_the_first_of_two_settings_buttons() {
+        let mut test = themed(TWICE);
+        test.app.offline = true;
+        test.click(pos2(22.0, 856.0));
+        test.frame(vec![]);
+        let note = only(&test.frame(vec![]), "Offline · downloads play");
+        assert!(note.top() < 44.0, "{note:?}");
+    }
+
+    #[test]
+    fn each_of_two_libraries_folds_out() {
+        for i in [0, 1] {
+            let mut test = themed(TWICE);
+            let chevrons = test.frame(vec![]).texts(crate::ui::icons::CARET_DOUBLE_RIGHT);
+            assert_eq!(chevrons.len(), 2);
+            test.click(chevrons[i].center());
+            assert!(test.app.cfg.sidebar_expanded, "{i}");
+        }
+    }
+
+    #[test]
+    fn each_of_two_search_fields_takes_a_letter_once() {
+        let type_in = |test: &mut TestApp| {
+            for letter in ["a", "b"] {
+                test.frame(vec![Event::Text(letter.into())]);
+            }
+            std::mem::take(&mut test.app.search_query)
+        };
+        for field in [pos2(150.0, 22.0), pos2(1290.0, 22.0)] {
+            let mut test = themed(TWICE);
+            test.app.cfg.recent_searches = vec!["neon".into()];
+            test.click(field);
+            let recent = only(&test.frame(vec![]), "neon");
+            assert!((recent.center().x - field.x).abs() < 150.0, "{field:?}: {recent:?}");
+            assert_eq!(type_in(&mut test), "ab", "{field:?}");
+        }
+        let mut test = themed(TWICE);
+        let find = Event::Key { key: egui::Key::F, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        test.app.cfg.recent_searches = vec!["neon".into()];
+        test.frame(vec![find]);
+        test.frame(vec![]);
+        assert!(only(&test.frame(vec![]), "neon").right() < 300.0);
+        assert_eq!(type_in(&mut test), "ab");
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn a_drag_on_the_seek_bar_goes_on_while_the_view_changes() {
+        let [from, to] = [pos2(720.0, 866.0), pos2(800.0, 866.0)];
+        let sought = |change: fn(&mut App)| {
+            let mut test = glass();
+            test.frame(vec![Event::PointerMoved(from)]);
+            test.frame(vec![button(from, true)]);
+            test.frame(vec![Event::PointerMoved(from + vec2(20.0, 0.0))]);
+            assert!(test.app.scrubbing);
+            change(&mut test.app);
+            test.frame(vec![]);
+            assert!(test.app.scrubbing);
+            test.frame(vec![Event::PointerMoved(to)]);
+            test.frame(vec![button(to, false)]);
+            assert!(!test.app.scrubbing);
+            test.app.position
+        };
+        let still = sought(|_| {});
+        assert!(still > 110.0, "{still}");
+        assert_eq!(sought(|app| app.now_open = true), still);
+        assert_eq!(sought(|app| app.queue_open = true), still);
+    }
+
+    #[test]
+    fn a_drag_ends_without_the_seek_bar() {
+        let mut test = glass();
+        test.app.design = Arc::new(read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"title\"").unwrap());
+        let seek = pos2(720.0, 866.0);
+        test.frame(vec![Event::PointerMoved(seek)]);
+        test.frame(vec![button(seek, true)]);
+        test.frame(vec![Event::PointerMoved(seek + vec2(50.0, 0.0))]);
+        test.app.now_open = true;
+        test.frame(vec![]);
+        assert!(test.app.scrubbing, "the button is still down");
+        test.frame(vec![button(seek, false)]);
+        assert_eq!((test.app.scrubbing, test.app.position), (false, 100.0));
     }
 
     #[test]

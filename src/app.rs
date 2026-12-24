@@ -389,8 +389,8 @@ pub struct App {
     queue_open: bool,
     /// Sidebar animation: 0 = covers only, 1 = with names.
     sidebar_t: f32,
-    /// Recent-searches dropdown under the search field.
-    search_popup: bool,
+    /// The search field that has the recent searches open.
+    search_popup: Option<egui::Id>,
     search_popup_rect: egui::Rect,
     /// Volume to return to when unmuting.
     unmuted_volume: f32,
@@ -456,6 +456,8 @@ pub struct App {
     /// The theme files.
     themes: themes_ui::Themes,
     profile_menu_open: bool,
+    /// The settings button that was clicked last: the menu opens there.
+    profile_menu_button: Option<egui::Id>,
     liked_count: Option<usize>,
 
     eq_shared: Arc<EqShared>,
@@ -651,7 +653,7 @@ impl App {
             import_job: 0,
             queue_open: false,
             sidebar_t: 0.0,
-            search_popup: false,
+            search_popup: None,
             search_popup_rect: egui::Rect::NOTHING,
             unmuted_volume: 0.8,
             preload: None,
@@ -693,6 +695,7 @@ impl App {
             sys_sent: None,
             sys_dirty: false,
             profile_menu_open: false,
+            profile_menu_button: None,
             liked_count: None,
             eq_shared,
             eq_selected: 0,
@@ -1895,7 +1898,7 @@ impl App {
             self.previous();
         }
         if pressed(Modifiers::COMMAND, Key::F) || pressed(Modifiers::NONE, Key::Slash) {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("search_field")));
+            self.focus_search(ctx);
         }
         if pressed(Modifiers::NONE, Key::ArrowRight) {
             self.seek_by(10.0);
@@ -2759,7 +2762,11 @@ impl App {
         self.now_open && self.current.is_some() && self.user.is_some()
     }
 
-    /// Where the settings button is, or, where there is none (while signing in), would be in Glass.
+    fn shown_view<'a>(&self, design: &'a Design) -> &'a theme::read::View {
+        if self.shows_detail() { &design.detail } else { &design.main }
+    }
+
+    /// Where the first settings button is, or, where there is none (while signing in), would be in Glass.
     fn settings_place(&self, ctx: &egui::Context) -> egui::Rect {
         self.rects.settings.unwrap_or_else(|| {
             let size = egui::vec2(HEADER_HEIGHT, HEADER_HEIGHT);
@@ -2782,7 +2789,7 @@ impl App {
         let mut logout = false;
         let (mut open_jam, mut start_jam, mut join_jam) = (false, false, false);
         let (in_jam, connecting) = (self.in_jam(), self.jam_connecting());
-        let button = self.settings_place(ctx);
+        let button = self.rects.profile_menu_button.unwrap_or_else(|| self.settings_place(ctx));
         let (pos, corner) = beside(button, ctx.screen_rect());
         let area = egui::Area::new(egui::Id::new("profile_menu"))
             .order(egui::Order::Foreground)
@@ -2877,11 +2884,13 @@ impl App {
 
     /// Recent searches open at the search field while it is focused
     /// and empty. It stays open while the pointer moves into it.
-    fn recent_dropdown(&mut self, ctx: &egui::Context, field_resp: &egui::Response) {
-        let Some(field) = self.rects.search else { return };
+    fn recent_dropdown(&mut self, ctx: &egui::Context, field: egui::Rect, field_resp: &egui::Response) {
         let l = look();
         if field_resp.has_focus() && self.search_query.is_empty() {
-            self.search_popup = true;
+            self.search_popup = Some(field_resp.id);
+        }
+        if self.search_popup != Some(field_resp.id) {
+            return;
         }
         let pressed_outside = ctx.input(|i| {
             i.pointer.any_pressed()
@@ -2890,9 +2899,9 @@ impl App {
                     .is_some_and(|p| !field.contains(p) && !self.search_popup_rect.contains(p))
         });
         if !self.search_query.is_empty() || pressed_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.search_popup = false;
+            self.search_popup = None;
         }
-        if !self.search_popup || self.cfg.recent_searches.is_empty() {
+        if self.search_popup.is_none() || self.cfg.recent_searches.is_empty() {
             self.search_popup_rect = egui::Rect::NOTHING;
             return;
         }
@@ -2902,7 +2911,7 @@ impl App {
         let mut remove: Option<String> = None;
         let mut clear = false;
         let (pos, corner) = beside(field, ctx.screen_rect());
-        let area = egui::Area::new(egui::Id::new("recent_searches"))
+        let area = egui::Area::new(field_resp.id.with("recent"))
             .order(egui::Order::Foreground)
             .pivot(corner)
             .fixed_pos(pos)
@@ -2972,7 +2981,7 @@ impl App {
 
         if clear {
             self.cfg.recent_searches.clear();
-            self.search_popup = false;
+            self.search_popup = None;
             self.touch();
         }
         if let Some(q) = remove {
@@ -2980,7 +2989,7 @@ impl App {
             self.touch();
         }
         if let Some(q) = pick {
-            self.search_popup = false;
+            self.search_popup = None;
             self.search_query = q;
             self.perform_search(true);
         }
@@ -4640,7 +4649,7 @@ impl eframe::App for App {
         }
         let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(eframe::egui::TextureHandle::id);
         let backdrop = use_cover_backdrop;
-        let view = if self.shows_detail() { &design.detail } else { &design.main };
+        let view = self.shown_view(&design);
         if let Background::Color(color) = view.background {
             ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, look().color(color));
         } else {
@@ -5990,7 +5999,7 @@ mod debug_shot {
                 if let Some(q) = self.shot.search.clone() {
                     self.search_query = q;
                     self.perform_search(false);
-                    ctx.memory_mut(|m| m.request_focus(egui::Id::new("search_field")));
+                    self.focus_search(ctx);
                 }
                 if let Ok(mode) = std::env::var("OXYTIDE_SHOT_LOGIN") {
                     // the sign-in screen (`code`: with a device code, `busy`: preparing)

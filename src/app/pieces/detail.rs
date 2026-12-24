@@ -35,7 +35,7 @@ impl App {
 
     pub(super) fn piece_tabs(&mut self, ui: &mut egui::Ui) {
         let selected = usize::from(self.now_tab != NowTab::Lyrics);
-        if let Some(i) = ui::segmented(ui, egui::Id::new("now_tabs"), &TABS.map(|(label, _)| label), selected) {
+        if let Some(i) = ui::segmented(ui, ui.id().with("tabs"), &TABS.map(|(label, _)| label), selected) {
             self.now_tab = TABS[i].1;
         }
     }
@@ -383,6 +383,30 @@ mod tests {
         assert!(drawn.contains("Clara") && !drawn.contains("Beta"));
         test.click(close.center());
         assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn each_of_two_tabs_and_lyrics_takes_clicks() {
+        const TWICE: &str = "rows = [\"44\", \"1fr\"]\ncolumns = [\"1fr\", \"1fr\"]\nlayout = \"tabs tabs-2\\nlyrics lyrics-2\"";
+        for i in [0, 1] {
+            let mut test = detailed(TWICE);
+            let line = test.frame(vec![]).texts("Gamma")[i];
+            test.click(line.center());
+            assert_eq!(test.app.position, 150.0, "{i}");
+            let tab = test.frame(vec![]).texts("Credits")[i];
+            test.click(tab.center());
+            assert_eq!(test.frame(vec![]).texts("Clara").len(), 2, "{i}");
+        }
+    }
+
+    #[test]
+    fn typing_goes_on_when_the_search_leaves_the_detail_view() {
+        let mut test = detailed("rows = [\"44\", \"1fr\"]\nlayout = \"search-2\\ntitle\"");
+        test.click(pos2(WINDOW.x / 2.0, 22.0));
+        for letter in ["a", "b"] {
+            test.frame(vec![Event::Text(letter.into())]);
+        }
+        assert_eq!((test.app.now_open, test.app.search_query.as_str()), (false, "ab"));
     }
 
     #[test]

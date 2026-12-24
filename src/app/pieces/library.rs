@@ -44,7 +44,7 @@ impl App {
             (icons::CARET_DOUBLE_RIGHT, "Expand library")
         };
         let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + (LIBRARY_COLLAPSED - 16.0) / 2.0, row.center().y), button);
-        let toggle = ui::round_icon_button(ui, egui::Id::new("library_toggle"), chevron, icon).on_hover_text(tip).clicked();
+        let toggle = ui::round_icon_button(ui, ui.id().with("toggle"), chevron, icon).on_hover_text(tip).clicked();
         if t > 0.3 {
             let fade = |c: Color32| color::with_alpha(c, (((t - 0.3) / 0.7).clamp(0.0, 1.0) * 255.0) as u8);
             ui.painter().text(
@@ -55,13 +55,13 @@ impl App {
                 fade(l.text),
             );
             let plus = egui::Rect::from_center_size(egui::pos2(row.right() - 18.0, row.center().y), button);
-            want_create = ui::round_icon_button(ui, egui::Id::new("library_add"), plus, icons::PLUS)
+            want_create = ui::round_icon_button(ui, ui.id().with("add"), plus, icons::PLUS)
                 .on_hover_text("New playlist")
                 .clicked();
             if self.downloads.signed_in() {
                 let filter = egui::Rect::from_center_size(egui::pos2(row.right() - 58.0, row.center().y), button);
                 let (icon, tip) = if self.library_downloads { (icons::X, "Show the whole library") } else { (icons::DOWNLOAD_SIMPLE, "Show only downloads") };
-                if ui::round_icon_button(ui, egui::Id::new("library_downloads"), filter, icon).on_hover_text(tip).clicked() {
+                if ui::round_icon_button(ui, ui.id().with("downloads"), filter, icon).on_hover_text(tip).clicked() {
                     self.library_downloads = !self.library_downloads;
                 }
             }
