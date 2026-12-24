@@ -30,6 +30,14 @@ pub fn boxes(letters: &str) -> Vec<u8> {
     true_type(&letters, &[outline(&[[20, -180, 980, 780]])])
 }
 
+/// Boxes for all of ASCII, `wide` and with lines as high as this, in thousandths of the font size.
+pub fn sized_boxes(wide: u16, high: i16) -> Vec<u8> {
+    let font = edited(&boxes(&(' '..='~').collect::<String>()), b"hhea", |hhea| {
+        hhea[4..6].copy_from_slice(&(high - 200).to_be_bytes());
+    });
+    edited(&font, b"hmtx", |hmtx| hmtx.chunks_mut(4).for_each(|glyph| glyph[..2].copy_from_slice(&wide.to_be_bytes())))
+}
+
 pub fn true_type(letters: &[(char, u16)], glyphs: &[Vec<u8>]) -> Vec<u8> {
     let mut glyf = Vec::new();
     // The first glyph stands for missing letters, and is empty here.

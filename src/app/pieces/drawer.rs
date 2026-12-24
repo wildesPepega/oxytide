@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, pos2, vec2, CornerRadius, Id, Rect, RichText, Sense, Ui, UiBuilder};
 
-use super::queue::close_button;
+use super::queue::{close_button, title_before, CLOSE};
 use crate::app::{App, NowTab};
 use crate::theme::{look, popup_look, with_look};
 use crate::ui;
@@ -99,7 +99,7 @@ impl App {
 fn drawer_header(ui: &mut Ui, title: &str) -> bool {
     let row = ui.horizontal(|ui| {
         ui.add_space(8.0);
-        ui.label(ui::display(RichText::new(title).size(18.0)));
+        title_before(ui, ui::display(RichText::new(title).size(18.0)), CLOSE);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), close_button).inner
     });
     ui.add_space(8.0);
@@ -108,7 +108,9 @@ fn drawer_header(ui: &mut Ui, title: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, Shape, Vec2};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::tests::{glass, only, themed, WINDOW};
     use super::Drawer;
@@ -116,7 +118,10 @@ mod tests {
     use crate::app::{Dialog, NowTab, View as Page};
     use crate::config::RepeatMode;
     use crate::model::{CreditGroup, Lyrics, SearchResults};
-    use crate::theme::read::read;
+    use crate::theme::files::tests::Folder;
+    use crate::theme::fonts::{are_of_a_theme, Family, FontChoice, Fonts, WIDEST};
+    use crate::theme::read::{read, Design};
+    use crate::theme::test_fonts::sized_boxes;
     use crate::ui::icons;
 
     const BOARD: &str = include_str!("../../theme/testdata/board.toml");
@@ -133,6 +138,22 @@ mod tests {
 
     fn smallest() -> TestApp {
         with(SMALLEST, WINDOW)
+    }
+
+    /// With `font` for all of its texts.
+    #[track_caller]
+    fn in_font(mut test: TestApp, font: Vec<u8>) -> TestApp {
+        static FOLDERS: AtomicUsize = AtomicUsize::new(0);
+        let folder = Folder::new(&format!("drawer-{}", FOLDERS.fetch_add(1, Ordering::Relaxed)), &[("a.ttf", font)]);
+        test.app.themes.dir = folder.0.clone();
+        let choice = FontChoice { family: Family::File("a.ttf".into()), ..Default::default() };
+        let fonts = Fonts { text: choice.clone(), strong: choice.clone(), display: choice };
+        // The app follows what was picked only now.
+        test.frame(vec![]);
+        test.pick(Design { fonts, ..Design::clone(&test.app.design) });
+        test.wait_for_fonts();
+        assert!(are_of_a_theme(&test.ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone())));
+        test
     }
 
     /// Its page would be 0 points high without smaller rows.
@@ -384,7 +405,13 @@ mod tests {
 
     #[test]
     fn the_smallest_theme_reaches_everything() {
-        for (theme, start) in [("smallest", smallest as fn() -> TestApp), ("squeezed", || squeezed(WINDOW))] {
+        let themes: [(&str, fn() -> TestApp); 4] = [
+            ("smallest", smallest),
+            ("squeezed", || squeezed(WINDOW)),
+            ("high lines", || in_font(smallest(), sized_boxes(500, 2000))),
+            ("wide letters", || in_font(smallest(), sized_boxes(1000, 1200))),
+        ];
+        for (theme, start) in themes {
             let reached = |function: &Function| {
                 let mut test = start();
                 test.app.cfg.repeat = RepeatMode::Off;
@@ -392,6 +419,99 @@ mod tests {
             };
             let missed: Vec<&str> = FUNCTIONS.iter().filter(|function| !reached(function)).map(|(name, _)| *name).collect();
             assert!(missed.is_empty(), "{theme}: {} of {} cannot be reached: {missed:?}", missed.len(), FUNCTIONS.len());
+        }
+    }
+
+    /// The widest letters and the highest lines that a theme font can have.
+    fn largest_letters() -> Vec<u8> {
+        sized_boxes((WIDEST * 1000.0) as u16, 3000)
+    }
+
+    #[test]
+    fn the_drawer_can_be_closed_with_the_widest_letters() {
+        let mut test = in_font(smallest(), largest_letters());
+        open_detail(&mut test);
+        for what in [Drawer::Queue, Drawer::Jam, Drawer::Text, Drawer::Credits, Drawer::Library] {
+            if what == Drawer::Jam {
+                test.app.join_silent_jam();
+            }
+            test.app.open_drawer(what);
+            let drawn = settled(&mut test);
+            let left = panel(&drawn).left();
+            let close = drawn.texts(icons::X).into_iter().filter(|close| close.top() < 60.0).max_by(|a, b| a.left().total_cmp(&b.left()));
+            let close = close.unwrap_or_else(|| panic!("{what:?} has no button to close it"));
+            assert!(close.left() > left && close.right() < WINDOW.x, "{what:?}: {close:?}");
+            test.click(close.center());
+            assert_eq!(test.app.drawer, None, "{what:?}");
+        }
+
+        let mut test = in_font(smallest(), largest_letters());
+        test.app.open_drawer(Drawer::Queue);
+        settled(&mut test);
+        assert_eq!(test.app.upcoming().len(), 2);
+        let heading = only(&settled(&mut test), "Next up");
+        test.click(pos2(WINDOW.x - 40.0, heading.center().y));
+        assert!(test.app.upcoming().is_empty(), "\"Clear\" is not beside {heading:?}");
+    }
+
+    #[test]
+    fn what_is_left_out_stays_in_the_window_with_the_widest_letters() {
+        for window in [WINDOW, vec2(480.0, 300.0)] {
+            let mut test = in_font(detailed(SMALLEST, "layout = \"title\""), largest_letters());
+            test.window = window;
+            let drawn = settled(&mut test);
+            let [more, close] = [MORE, icons::ARROWS_IN_SIMPLE].map(|icon| only(&drawn, icon));
+            let all = Rect::from_min_size(Pos2::ZERO, window);
+            assert!(all.contains_rect(more) && all.contains_rect(close) && more.right() < close.left(), "{more:?}, {close:?}");
+            // egui puts a tooltip in its place only after it was there for a frame.
+            test.frame(vec![Event::PointerMoved(more.center())]);
+            settled(&mut test);
+            test.click(more.center());
+            assert!(test.app.rects.menu_open, "{window:?}");
+            settled(&mut test);
+            test.frame(vec![Event::PointerMoved(more.center() + vec2(-60.0, 90.0))]);
+            for _ in 0..60 {
+                if settled(&mut test).contains("Credits") {
+                    break;
+                }
+                test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -60.0), modifiers: Modifiers::NONE }]);
+            }
+            let entry = settled(&mut test).containing("Credits")[0];
+            assert!(entry.left() > 0.0 && entry.left() + 20.0 < window.x, "{entry:?}");
+            test.click(pos2(entry.left() + 8.0, entry.center().y));
+            assert_eq!(test.app.drawer, Some(Drawer::Credits));
+            test.app.drawer = None;
+            settled(&mut test);
+            test.click(close.center());
+            assert!(!test.app.now_open);
+        }
+    }
+
+    #[test]
+    fn a_page_beside_the_highest_lines_has_its_room_as_soon_as_the_font_is_there() {
+        let rows = "rows = [\"1fr\", \"auto\", \"auto\", \"60\", \"44\"]\nlayout = \"content\\ntitle\\nartist\\ncontrols\\nsettings\"\n\
+                    [main.title]\nsize = 100\n[main.artist]\nsize = 60";
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(480.0, 300.0)] {
+            let design = read(&format!("format = 2\nname = \"High\"\n[main]\n{rows}")).unwrap();
+            let start = || {
+                let mut test = TestApp::new(window);
+                test.pick(design.clone());
+                test
+            };
+            let mut before = start();
+            settled(&mut before);
+            let low = before.app.rects.places.clone();
+            let mut changed = in_font(before, largest_letters());
+            let new = in_font(start(), largest_letters());
+            assert_ne!(changed.app.rects.places, low, "the lines are higher now");
+            assert_eq!(changed.app.rects.places, new.app.rects.places, "{window:?}: something kept its old size");
+            settled(&mut changed);
+            assert_eq!(changed.app.rects.places, new.app.rects.places, "{window:?}: it still moves");
+
+            let least = [(window / 2.0).min(Vec2::splat(240.0)), vec2(42.0, 30.0)];
+            for (room, least) in rooms(&changed).into_iter().zip(least) {
+                assert!(room.x > least.x - 0.1 && room.y > least.y - 0.1, "{window:?}: {room:?} instead of {least:?}");
+            }
         }
     }
 

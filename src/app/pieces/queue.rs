@@ -1,11 +1,13 @@
 //! The queue, or the jam in its place.
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, RichText, TextStyle, TextWrapMode, WidgetText};
 
 use crate::app::{paint_cover, want_cover_ahead, App, Textures, COVER_ROW};
 use crate::model::Track;
 use crate::theme::look;
 use crate::ui::{self, icons, pointer_on_hover};
+
+pub const CLOSE: f32 = 28.0;
 
 impl App {
     pub(super) fn piece_queue(&mut self, ui: &mut egui::Ui) {
@@ -37,7 +39,7 @@ impl App {
                     tab = Some(true);
                 }
             } else {
-                ui.label(ui::display(RichText::new("Queue").size(18.0)));
+                title_before(ui, ui::display(RichText::new("Queue").size(18.0)), CLOSE);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close = close_button(ui);
@@ -101,8 +103,16 @@ impl App {
     }
 }
 
+/// At the start of a row whose end belongs to a button this wide. The fonts of a theme can have letters several
+/// times as wide as today's.
+pub fn title_before(ui: &mut egui::Ui, title: RichText, button: f32) {
+    let room = (ui.available_width() - ui.spacing().item_spacing.x - button).max(0.0);
+    let title = WidgetText::from(title).into_galley(ui, Some(TextWrapMode::Truncate), room, TextStyle::Body);
+    ui.label(title);
+}
+
 pub fn close_button(ui: &mut egui::Ui) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(CLOSE), egui::Sense::click());
     pointer_on_hover(&resp);
     let color = if resp.hovered() { look().text } else { look().text_dim };
     ui::paint_icon(ui.painter(), rect.center(), icons::X, 17.0, color, egui::FontFamily::Proportional);
@@ -121,7 +131,7 @@ fn queue_heading(ui: &mut egui::Ui, title: &str, action: Option<&str>) -> bool {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(8.0);
-        ui.label(ui::strong(RichText::new(title).size(13.5).color(look().text_dim)));
+        title_before(ui, ui::strong(RichText::new(title).size(13.5).color(look().text_dim)), if action.is_some() { 60.0 } else { 0.0 });
         if let Some(label) = action {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
