@@ -55,7 +55,9 @@ fn reach(test: &mut TestApp, over: Pos2, area: Rect, text: &str, place: &str) ->
 fn sides(test: &TestApp) -> [Rect; 2] {
     let window = test.ctx.memory(|memory| memory.area_rect(Id::new("settings_modal"))).unwrap().intersect(all(test));
     let line = window.left() + (window.width() * 0.4).min(216.0);
-    [Rect::from_min_max(window.min, pos2(line, window.bottom())), Rect::from_min_max(pos2(line, window.top() + 14.0), window.max - vec2(0.0, 14.0))]
+    // The bar for scrolling sideways lies on the last points inside the margin and takes the clicks there.
+    let below = if test.window.x < 760.0 { 12.0 } else { 24.0 } + 14.0;
+    [Rect::from_min_max(window.min, pos2(line, window.bottom())), Rect::from_min_max(pos2(line, window.top() + 14.0), window.max - vec2(0.0, below))]
 }
 
 #[test]
