@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
+use super::more::usable_search;
 use super::piece_id;
 use crate::app::{App, REWIND_CALL_AFTER, REWIND_CALL_FOR, SEARCH_HINTS};
 use crate::link;
-use crate::theme::layout::{Placed, What};
-use crate::theme::parts::Element;
+use crate::theme::layout::Placed;
 use crate::theme::{color, look, popup_look, with_look};
 use crate::ui::{self, icons, pointer_on_hover};
 
@@ -45,17 +45,16 @@ impl App {
             return;
         }
         self.drawer = None;
-        let id = if !self.rects.missing.search {
-            let is_search = |placed: &&Placed| matches!(&placed.cell.what, What::Piece(piece) if piece.element == Element::Search);
-            placed.iter().find(is_search).map(|field| piece_id(&field.cell.name).with(FIELD))
+        let id = if let Some(name) = usable_search(placed, ctx.screen_rect().size()) {
+            piece_id(name).with(FIELD)
         } else if self.shows_detail() {
             self.go_search();
             return self.focus_search(ctx);
         } else {
             self.go_search();
-            Some(egui::Id::new(PAGE_FIELD))
+            egui::Id::new(PAGE_FIELD)
         };
-        if let Some(id) = id.filter(|id| !ctx.memory(|m| m.has_focus(*id))) {
+        if !ctx.memory(|m| m.has_focus(id)) {
             ctx.memory_mut(|m| m.request_focus(id));
         }
     }

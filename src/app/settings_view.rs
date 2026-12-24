@@ -1143,7 +1143,15 @@ fn shortcuts_page(ui: &mut Ui) {
                 ("M".to_string(), "Mute"),
             ],
         ),
-        ("Window", vec![("Ctrl+F / /".to_string(), "Search"), ("Esc".to_string(), "Leave the full-screen player")]),
+        (
+            "Window",
+            vec![
+                ("Ctrl+F / /".to_string(), "Search"),
+                ("Ctrl+,".to_string(), "Settings"),
+                ("F".to_string(), "Open or leave the full-screen player"),
+                ("Esc".to_string(), "Close what is on top"),
+            ],
+        ),
     ];
     for (caption, entries) in groups {
         section(ui, caption, |ui| {

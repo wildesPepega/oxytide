@@ -570,9 +570,9 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_opens_where_the_shown_drawing_has_room_for_it() {
+    fn the_queue_opens_in_the_main_view_if_that_has_room_for_it() {
         // The view, the window's height, and whether the queue has a place there.
-        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, false), (false, 250.0, false)] {
+        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, true), (false, 250.0, false), (true, 250.0, false)] {
             let mut test = with(BOARD, vec2(1440.0, height));
             test.app.now_open = detail;
             choose(&mut test, icons::QUEUE);
@@ -586,6 +586,77 @@ mod tests {
         test.app.now_open = true;
         choose(&mut test, icons::QUEUE);
         assert_eq!((test.app.queue_open, test.app.drawer), (true, None));
+    }
+
+    #[test]
+    fn what_the_main_view_has_is_not_missing_in_the_detail_view() {
+        for (width, has_library) in [(1440.0, true), (860.0, false)] {
+            let mut test = detailed(BOARD, "layout = \"controls settings\"");
+            test.window.x = width;
+            for detail in [true, false] {
+                test.app.now_open = detail;
+                let menu = choose(&mut test, icons::GEAR);
+                assert_eq!(menu.texts("Playlists").is_empty(), has_library, "{width}, {detail}");
+                assert!(!menu.contains("Search"), "{width}, {detail}");
+                key(&mut test, Key::Escape, Modifiers::NONE);
+                test.app.profile_menu_open = false;
+            }
+        }
+    }
+
+    #[test]
+    fn lyrics_are_missing_if_the_detail_view_does_not_have_them() {
+        let main = BOARD
+            .replacen("rows = [\"184\", \"1fr\"]", "rows = [\"184\", \"1fr\", \"160\"]", 1)
+            .replacen("page   queue  nav\n", "page   queue  nav\nlyrics-2 lyrics-2 lyrics-2\n", 1)
+            .replacen("page   queue\n", "page   queue\nlyrics-2 lyrics-2\n", 1)
+            .replacen("[main.status]", "[main.lyrics-2]\nstyle = \"column\"\n[main.status]", 1);
+        for in_detail in [true, false] {
+            let shown = |detail: &str| {
+                let mut test = detailed(&main, detail);
+                test.app.now_open = in_detail;
+                assert_eq!(settled(&mut test).contains("Beta"), !in_detail || detail.contains("lyrics"));
+                test
+            };
+            let mut test = shown("layout = \"controls\"");
+            assert!(more(&mut test, "Lyrics").contains("Beta"));
+            assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Text), in_detail));
+
+            let test = shown("rows = [\"40\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntabs\nlyrics\ncontrols\n\"\"\"");
+            assert_eq!(test.app.rects.missing.of_the_views(), [false; 4], "{in_detail}");
+        }
+    }
+
+    #[test]
+    fn a_view_is_judged_alike_whether_it_is_shown_or_not() {
+        let glass = include_str!("../../theme/glass.toml");
+        let wide_title = BOARD.replacen("columns = [\"184\", \"1fr\"]", "columns = [\"184\", \"auto\"]", 1).replacen("size = \"fit\"", "size = 90", 1);
+        for design in [glass, BOARD, SMALLEST, &wide_title] {
+            for (width, height) in [(1440.0, 900.0), (960.0, 600.0), (860.0, 640.0), (640.0, 420.0), (480.0, 300.0), (300.0, 200.0)] {
+                let judged = [false, true].map(|detail| {
+                    let mut test = with(design, vec2(width, height));
+                    test.app.now_open = detail;
+                    settled(&mut test);
+                    test.app.rects.missing.of_the_views()
+                });
+                assert_eq!(judged[0], judged[1], "{width} x {height} in\n{design}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_that_is_not_shown_takes_no_room_in_the_font_texture() {
+        let used = |size: u32| {
+            let title = format!("[main.title]\nsize = {size}\n");
+            let design = SMALLEST.replacen("columns = [\"1fr\"]", "columns = [\"1fr\", \"auto\"]", 1);
+            let design = design.replacen("content\ncontrols\nsettings\n", "content title\ncontrols controls\nsettings settings\n", 1).replacen("[detail]", &format!("{title}[detail]"), 1);
+            let mut test = TestApp::new(WINDOW);
+            test.app.now_open = true;
+            test.pick(read(&design).unwrap());
+            settled(&mut test);
+            super::super::font_texture::used_rows(&test.ctx)
+        };
+        assert_eq!(used(90), used(12));
     }
 
     #[test]

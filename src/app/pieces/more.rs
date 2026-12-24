@@ -5,12 +5,12 @@ use eframe::egui::{self, pos2, vec2, Button as Entry, Rect, RichText, Ui, UiBuil
 
 use super::header::top_tile;
 use super::player::gap;
-use super::{beside, content_rect, detail, Drawer, Want};
+use super::{beside, content_rect, detail, family, points, Drawer, Want};
 use crate::app::{track_menu, App, TrackCtx};
 use crate::config::RepeatMode;
-use crate::theme::layout::{inside, Drawing, Placed, Size, What};
+use crate::theme::layout::{arrange, inside, Drawing, Placed, Size, What};
 use crate::theme::parts::{Button, Click, Element, GroupStyle, LyricsStyle, Options, Piece, TabsStyle};
-use crate::theme::read::{glass, has};
+use crate::theme::read::has;
 use crate::theme::reader::Word;
 use crate::theme::{look, popup_look, with_look};
 use crate::ui::{self, icons, pointer_on_hover, Icon};
@@ -29,12 +29,14 @@ pub const LEAST_SLIDER: f32 = 50.0;
 const HAIR: f32 = 0.5;
 const TILE_GAP: f32 = 8.0;
 
-/// What has to be somewhere else as long as the drawing on the screen stays like this.
+/// What has to be somewhere else as long as the drawings for this window stay like this. Search, queue and
+/// library belong to the main view, also while the detail view is open.
 #[derive(Default)]
 pub struct Missing {
     pub search: bool,
     pub queue: bool,
     pub nav: bool,
+    /// In the view that is shown.
     pub settings: bool,
     close: bool,
     /// Lyrics or credits, in the detail view.
@@ -51,6 +53,12 @@ pub struct Missing {
 impl Missing {
     fn needs_menu(&self) -> bool {
         self.text || self.detail || self.song || self.settings_menu || !self.buttons.is_empty()
+    }
+
+    /// What does not depend on which of the two is shown.
+    #[cfg(test)]
+    pub fn of_the_views(&self) -> [bool; 4] {
+        [self.search, self.queue, self.nav, self.text]
     }
 }
 
@@ -150,30 +158,29 @@ impl App {
 
     fn find_missing(&mut self, ui: &Ui, drawing: &Drawing, placed: &[Placed]) -> Missing {
         let window = ui.ctx().screen_rect().size();
-        let has_room = |placed: &[Placed], least: Vec2, test: &dyn Fn(&Piece) -> bool| {
-            placed.iter().any(|Placed { cell, rect }| match &cell.what {
-                What::Piece(piece) => test(piece) && is_enough(inside(*rect, &piece.style.padding, window).size(), least),
-                What::Group(..) => false,
-            })
-        };
-        let element = |element: Element| move |piece: &Piece| piece.element == element;
         let in_detail = self.shows_detail();
-        // What Glass has in its main view is one click away from its detail view.
-        let is_glass = in_detail && self.design.main == glass().main && self.design.detail == glass().detail;
+        let design = self.design.clone();
+        let hidden = if in_detail { &design.main } else { &design.detail }.drawing(ui.max_rect().width());
+        let outline = self.outline(ui, hidden);
+        let (main, in_main, in_detail_view) = if in_detail { (hidden, &outline[..], placed) } else { (drawing, placed, &outline[..]) };
+        let has_room = |placed: &[Placed], least: Vec2, test: &dyn Fn(&Piece) -> bool| with_room(placed, window, least, test).is_some();
+        let element = |element: Element| move |piece: &Piece| piece.element == element;
 
-        let mut queue = is_glass || has_room(placed, LEAST_QUEUE, &element(Element::Queue));
-        if !queue && !self.queue_open && has(drawing, &element(Element::Queue)) {
+        // What the main view has is there as soon as the detail view is closed.
+        let mut queue = has_room(in_main, LEAST_QUEUE, &element(Element::Queue));
+        if !queue && !self.queue_open && has(main, &element(Element::Queue)) {
             self.queue_open = true;
-            queue = has_room(&self.arranged(ui, drawing), LEAST_QUEUE, &element(Element::Queue));
+            let opened = if in_detail { self.outline(ui, main) } else { self.arranged(ui, main) };
+            queue = has_room(&opened, LEAST_QUEUE, &element(Element::Queue));
             self.queue_open = false;
         }
-        let nav = is_glass || has_room(placed, LEAST_NAV, &element(Element::Nav));
+        let nav = has_room(in_main, LEAST_NAV, &element(Element::Nav));
         let settings = has_room(placed, LEAST, &element(Element::Settings));
 
         let tabs = detail::tabs_size(ui) * vec2(LEAST_TABS, 0.5);
-        let tabs = |style: TabsStyle| has_room(placed, tabs, &|piece| piece.options == Options::Tabs(style));
-        let column = has_room(placed, LEAST_QUEUE, &|piece| piece.options == Options::Lyrics(LyricsStyle::Column));
-        let text = !in_detail || tabs(TabsStyle::Drawer) || column && tabs(TabsStyle::Switch);
+        let tabs = |style: TabsStyle| has_room(in_detail_view, tabs, &|piece| piece.options == Options::Tabs(style));
+        let column = has_room(in_detail_view, LEAST_QUEUE, &|piece| piece.options == Options::Lyrics(LyricsStyle::Column));
+        let text = tabs(TabsStyle::Drawer) || column && tabs(TabsStyle::Switch);
         let song = super::song_group(drawing);
         let song = placed.iter().any(|Placed { cell, rect }| Some(cell.name.as_str()) == song && is_enough(rect.size(), LEAST));
         let offered: Vec<Button> = self
@@ -182,7 +189,7 @@ impl App {
             .collect();
         let buttons = Button::WORDS.iter().map(|(_, button)| *button);
         Missing {
-            search: !has_room(placed, LEAST_SEARCH, &element(Element::Search)),
+            search: !has_room(in_main, LEAST_SEARCH, &element(Element::Search)),
             queue: !queue,
             nav: !nav,
             settings: !settings,
@@ -193,6 +200,35 @@ impl App {
             settings_menu: !in_detail && !settings && !nav,
             buttons: buttons.filter(|button| *button != Button::Play && !offered.contains(button)).collect(),
         }
+    }
+
+    /// About where everything would be in a view that is not shown. Its texts are not laid out: egui would
+    /// draw them into its font texture, and the first size of a font that it meets sets the line height of
+    /// others.
+    fn outline<'d>(&mut self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
+        let area = ui.max_rect();
+        let window = ui.ctx().screen_rect().size();
+        // The names in it are those of another view.
+        let extras = std::mem::take(&mut self.rects.extras);
+        let placed = arrange(drawing, area, area.size(), &mut |cell, room| {
+            let What::Piece(piece) = &cell.what else { return Vec2::ZERO };
+            let size = match (piece.element, &piece.options) {
+                (Element::Tabs, _) => detail::tabs_size(ui),
+                (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => {
+                    let line = self.sung_line().into_iter().collect();
+                    self.large_text.estimate(ui.ctx(), &family(piece.font()), points(piece), &[line])
+                }
+                (Element::Title | Element::Artist | Element::Time | Element::Status, _) => {
+                    let texts = self.widest_texts(piece);
+                    self.large_text.estimate(ui.ctx(), &family(piece.font()), points(piece), &texts)
+                }
+                _ => return self.measure(ui, &cell.name, piece, room),
+            };
+            let inner = inside(Rect::from_min_size(egui::Pos2::ZERO, room), &piece.style.padding, window).size();
+            if size == Vec2::ZERO { size } else { size.min(inner) + room - inner }
+        });
+        self.rects.extras = extras;
+        placed
     }
 
     /// `row` belongs to the `controls` with this name.
@@ -380,6 +416,19 @@ fn entry(ui: &mut Ui, enabled: bool, icon: &str, label: &str) -> bool {
         ui.close_menu();
     }
     clicked
+}
+
+/// The first element that passes the `test` and has at least this much room.
+fn with_room<'a, 'd>(placed: &'a [Placed<'d>], window: Vec2, least: Vec2, test: &dyn Fn(&Piece) -> bool) -> Option<&'a Placed<'d>> {
+    placed.iter().find(|Placed { cell, rect }| match &cell.what {
+        What::Piece(piece) => test(piece) && is_enough(inside(*rect, &piece.style.padding, window).size(), least),
+        What::Group(..) => false,
+    })
+}
+
+/// The name of the first search field that can be used.
+pub fn usable_search<'d>(placed: &[Placed<'d>], window: Vec2) -> Option<&'d str> {
+    with_room(placed, window, LEAST_SEARCH, &|piece| piece.element == Element::Search).map(|field| field.cell.name.as_str())
 }
 
 fn is_enough(size: Vec2, least: Vec2) -> bool {

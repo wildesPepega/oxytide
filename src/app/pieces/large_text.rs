@@ -13,6 +13,8 @@ const SMALLEST: f32 = 12.0;
 const STEP: f32 = 4.0;
 /// Kerning can make a text narrower than all its letters, but no font comes close to this.
 const KERNED: f32 = 0.8;
+/// The height of a line in font sizes, about the same in all fonts.
+const LINE: f32 = 1.2;
 
 #[cfg(test)]
 thread_local! {
@@ -222,6 +224,15 @@ impl LargeText {
             let last_step = ((alone.largest(ctx, &mut self.shapes) - SMALLEST) / STEP).max(0.0) as usize;
             self.fitted.insert(name.to_owned(), Fitted::new(ctx, texts, family, texture, room, last_step));
         }
+    }
+
+    /// About how large the widest of `texts` is, without a letter of it in the font texture.
+    pub fn estimate(&mut self, ctx: &egui::Context, family: &FontFamily, size: f32, texts: &[Parts]) -> Vec2 {
+        let letters = |parts: &Parts| parts.iter().flat_map(|part| part.chars()).collect::<Vec<char>>();
+        self.shapes.learn(ctx, texts.iter().flat_map(letters).map(|letter| (family, letter)));
+        let width = |parts: &Parts| letters(parts).into_iter().map(|letter| self.shapes.advance(family, letter)).sum::<f32>();
+        let widest = texts.iter().map(width).fold(0.0, f32::max);
+        if widest == 0.0 { Vec2::ZERO } else { size * vec2(widest, LINE) }
     }
 
     /// The size at which the text of an element fills its area.
