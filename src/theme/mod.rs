@@ -3,6 +3,7 @@
 pub mod color;
 pub mod files;
 mod font_file;
+mod font_steps;
 pub mod fonts;
 pub mod layout;
 pub mod old;
