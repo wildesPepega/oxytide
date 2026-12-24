@@ -508,6 +508,20 @@ name must not contain a path, and the file may be at most 5 MB. If it is missing
 or broken, the default font is used and the theme picker says so. Characters a
 font does not have come from the default font.
 
+The file is checked before egui sees it, because egui panics over broken fonts
+and a small file can hold letters that take hours to draw. These are refused:
+
+- a link that leads out of the themes folder; the file has to be copied there
+- a collection of fonts (`.ttc`) with another ending
+- a letter more than 7 font sizes wide or 3.5 high, and lines that are less than
+  half a font size or more than three high
+- a letter with more than 10,000 points and calls, or 10 million in all letters
+
+The weights of a variable font are ignored. So are letters in the range where the
+app has its icons (U+E000 to U+F8FF). If the letters do not fit into the font
+texture of the graphics card, the default font is used on that screen, and the
+theme picker says that too.
+
 ### Problems in a file
 
 - The size limit is 64 KB.

@@ -15,8 +15,8 @@ pub const WIDEST: f32 = 7.0;
 pub const HIGHEST: f32 = 3.5;
 /// The height of a line in font sizes.
 const LINE: RangeInclusive<f32> = 0.5..=3.0;
-/// Points and calls in one letter. Chinese letters have up to a thousand.
-const LETTER_STEPS: usize = 20_000;
+/// Points and calls in one letter. No letter in 370 common fonts has more than 4,005.
+const LETTER_STEPS: usize = 10_000;
 /// The same for all letters. A file of 5 MB has about two million.
 const FONT_STEPS: usize = 10_000_000;
 const MAX_LETTERS: usize = 200_000;
@@ -667,21 +667,21 @@ mod tests {
 
     #[test]
     fn one_letter_cannot_have_any_number_of_points() {
-        assert!(clean(&true_type(&letters(1), &[outline(&[BOX; 3900])])).is_ok());
-        assert_eq!(refused(&true_type(&letters(1), &[outline(&[BOX; 4100])])), TOO_COMPLICATED);
+        assert!(clean(&true_type(&letters(1), &[outline(&[BOX; 1900])])).is_ok());
+        assert_eq!(refused(&true_type(&letters(1), &[outline(&[BOX; 2100])])), TOO_COMPLICATED);
         // Moves start where the box before has ended.
         let same = [short(0), short(-960), vec![21], short(960), short(960), short(-960), vec![6]].concat();
         let font = |boxes: usize| cff(&letters(1), &[[drawn_box(), same.repeat(boxes), vec![14]].concat()], &[], &[], false);
-        assert!(clean(&font(2700)).is_ok());
-        assert_eq!(refused(&font(3000)), TOO_COMPLICATED);
+        assert!(clean(&font(1400)).is_ok());
+        assert_eq!(refused(&font(1500)), TOO_COMPLICATED);
     }
 
     #[test]
     fn many_letters_cannot_take_forever() {
-        let large = outline(&[BOX; 3000]);
-        let glyphs = vec![made_of(&[1000]); 999].into_iter().chain([large]).collect::<Vec<_>>();
-        assert_eq!(refused(&true_type(&letters(1000), &glyphs)), TOO_COMPLICATED);
-        assert!(clean(&true_type(&letters(500), &[vec![outline(&[BOX; 3000])], vec![made_of(&[1]); 499]].concat())).is_ok());
+        let large = outline(&[BOX; 1900]);
+        let glyphs = vec![made_of(&[1200]); 1199].into_iter().chain([large]).collect::<Vec<_>>();
+        assert_eq!(refused(&true_type(&letters(1200), &glyphs)), TOO_COMPLICATED);
+        assert!(clean(&true_type(&letters(500), &[vec![outline(&[BOX; 1900])], vec![made_of(&[1]); 499]].concat())).is_ok());
 
         let every: Vec<(char, u16)> = ('\0'..='\u{3ffff}').map(|letter| (letter, 1)).collect();
         assert_eq!(refused(&true_type(&every, &[outline(&[BOX])])), TOO_COMPLICATED);
