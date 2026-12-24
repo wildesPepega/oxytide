@@ -26,6 +26,9 @@ pub fn backdrop(painter: &egui::Painter, rect: Rect, time: f32) {
         let center = Pos2::new(rect.left() + rect.width() * x, rect.top() + rect.height() * y);
         orb(painter, center, size * (0.42 + 0.05 * (time * 0.2 + k).sin()), with_alpha(*color, 62));
     }
+    if look().duo.is_some() {
+        painter.rect_filled(rect, 0.0, look().veil());
+    }
 }
 
 /// The app icon, loaded once.
@@ -52,7 +55,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     }
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.15);
     let base = if enabled { l.accent } else { color::lerp_color(l.panel_solid, l.accent, 0.35) };
-    let fill = color::lerp_color(base, l.glare, 0.16 * hover);
+    let fill = l.lit(base, 0.16 * hover);
     let p = ui.painter();
     if enabled {
         // a halo that grows when hovered
@@ -60,8 +63,8 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
         p.rect_filled(halo, l.pill(halo.height()), with_alpha(l.accent, (12.0 + 26.0 * hover) as u8));
     }
     p.rect_filled(rect, l.pill(rect.height()), fill);
-    let dark = if color::luminance(fill) > 0.5 { l.sign_in_text } else { Color32::WHITE };
-    p.text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(16.0), dark);
+    let ink = if l.duo.is_some() || color::luminance(fill) > 0.5 { l.sign_in_text } else { Color32::WHITE };
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(16.0), l.ink(ink, fill));
     resp
 }
 
@@ -75,7 +78,7 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     let (fill, edge) = ui::glass_colors(resp.hovered(), false);
     ui.painter().rect_filled(rect, l.pill(rect.height()), fill);
     ui.painter().rect_stroke(rect, l.pill(rect.height()), egui::Stroke::new(l.border, edge), egui::StrokeKind::Inside);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, l.text);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, l.ink(l.text, l.background.blend(fill)));
     resp
 }
 
@@ -96,12 +99,13 @@ pub fn code_tiles(ui: &mut Ui, code: &str) {
     let total = chars.len() as f32 * tile.x + (chars.len().saturating_sub(1)) as f32 * gap;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, tile.y), Sense::hover());
     let p = ui.painter();
+    let fill = color::lerp_color(l.panel_solid, l.accent, 0.10);
     for (i, c) in chars.iter().enumerate() {
         let min = rect.min + egui::vec2(i as f32 * (tile.x + gap), 0.0);
         let r = Rect::from_min_size(min, tile);
-        p.rect_filled(r, l.round(11.0), color::lerp_color(l.panel_solid, l.accent, 0.10));
+        p.rect_filled(r, l.round(11.0), fill);
         p.rect_stroke(r, l.round(11.0), egui::Stroke::new(l.border, with_alpha(l.accent, 110)), egui::StrokeKind::Inside);
-        p.text(r.center(), egui::Align2::CENTER_CENTER, c, FontId::monospace(30.0), l.accent);
+        p.text(r.center(), egui::Align2::CENTER_CENTER, c, FontId::monospace(30.0), l.ink(l.accent, fill));
     }
 }
 
@@ -110,12 +114,17 @@ pub fn hint(text: &str) -> RichText {
     RichText::new(text).size(12.5).color(look().text_dim)
 }
 
-/// Centred text that stays readable on any background: light, with a soft dark shadow.
+/// Centred text that stays readable on the clouds: light, with a soft dark shadow. A duo has a veil
+/// over them instead.
 pub fn title(ui: &mut Ui, text: &str, size: f32) {
     let font = FontId::new(size, if size >= 18.0 { ui::display_family() } else { egui::FontFamily::Proportional });
     let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), look().text);
     let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(0.0, 2.0), Sense::hover());
     let at = rect.center_top();
+    if look().duo.is_some() {
+        ui.painter().galley(rect.min, galley, look().text);
+        return;
+    }
     for (dx, dy, a) in [(0.0, 1.5, 120u8), (0.0, 0.0, 70)] {
         ui.painter().text(at + egui::vec2(dx, dy), egui::Align2::CENTER_TOP, text, font.clone(), Color32::from_black_alpha(a));
     }

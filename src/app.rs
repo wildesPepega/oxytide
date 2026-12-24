@@ -31,7 +31,7 @@ use crate::nav::shuffle_with;
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, SearchResults, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
 use crate::theme::read::{glass, Background, Colors, Design};
-use crate::theme::{self, color, look, set_look, Look};
+use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 use pieces::{beside, HEADER_HEIGHT};
 
@@ -475,6 +475,8 @@ pub struct App {
     /// The interface colours currently shown (eased the same way).
     theme_glide: ui::Glide<theme::Song>,
     bg_glide: ui::Glide<[Color32; 3]>,
+    /// Only while a theme with three colours is in use.
+    duo_glide: Option<ui::Glide<color::Duo>>,
     /// The last song colours found; kept while the next cover is still loading, so the colours
     /// do not flash to the defaults and back at every song change.
     last_palette: Option<[Color32; 3]>,
@@ -707,6 +709,7 @@ impl App {
             bg_colors: color::DEFAULT_PALETTE,
             theme_glide: ui::Glide::new(theme::Song::default()),
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
+            duo_glide: None,
             last_palette: None,
             shown_covers: HashMap::new(),
             wall_url: None,
@@ -4362,7 +4365,7 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let p = ui.painter();
                 let round = l.pill(size.y);
-                p.rect_filled(rect, round, color::with_alpha(l.panel_solid, 220));
+                p.rect_filled(rect, round, color::with_alpha(l.panel_solid, if l.duo.is_some() { 255 } else { 220 }));
                 p.rect_stroke(rect, round, l.outline(), egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 17.0, rect.center().y), icons::WIFI_SLASH, 14.0, l.text_dim, egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, l.text_dim);
@@ -4412,7 +4415,7 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let p = ui.painter();
                 let round = l.round(14.0);
-                p.rect_filled(rect, round, fade(l.panel_solid, 240.0));
+                p.rect_filled(rect, round, fade(l.panel_solid, if l.duo.is_some() { 255.0 } else { 240.0 }));
                 p.rect_stroke(rect, round, egui::Stroke::new(l.border, fade(l.text, 26.0)), egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
@@ -4573,9 +4576,15 @@ impl eframe::App for App {
         self.follow_chosen_theme();
         let design = self.design.clone();
         // a theme file sets the colours itself (and with `from_cover` still follows the cover)
-        let Colors::Glass { from_cover, fixed } = &design.colors;
-        let (target, target_theme) = match fixed {
-            Some(c) => {
+        let mut duo = None;
+        let (from_cover, target, target_theme) = match &design.colors {
+            Colors::Duo { from_cover, fixed, roles } => {
+                let cover = palette.filter(|_| *from_cover && self.cfg.theme_from_cover);
+                let own = color::duo_like(*fixed, cover);
+                duo = Some((own, roles));
+                (*from_cover, own.wallpaper(), theme::Song::default())
+            }
+            Colors::Glass { from_cover, fixed: Some(c) } => {
                 let cover = if *from_cover { palette } else { None };
                 let theme = match cover {
                     Some(p) => {
@@ -4585,9 +4594,10 @@ impl eframe::App for App {
                     }
                     None => c.theme(),
                 };
-                (cover.unwrap_or(c.wallpaper), theme)
+                (*from_cover, cover.unwrap_or(c.wallpaper), theme)
             }
-            None => (
+            Colors::Glass { from_cover, fixed: None } => (
+                *from_cover,
                 if self.cfg.cover_backdrop { palette.unwrap_or(color::DEFAULT_PALETTE) } else { color::DEFAULT_PALETTE },
                 match palette {
                     Some(p) if self.cfg.theme_from_cover => color::theme_for(p),
@@ -4596,7 +4606,7 @@ impl eframe::App for App {
             ),
         };
         // a theme with fixed colours has no blurred cover behind it
-        let use_cover_backdrop = self.cfg.cover_backdrop && *from_cover;
+        let use_cover_backdrop = self.cfg.cover_backdrop && from_cover;
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         // The colours glide to the next song's over as long as its cover transition (the
         // crossfade, if there is one) and start with the song, not when the cover arrives.
@@ -4607,9 +4617,15 @@ impl eframe::App for App {
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
-        let moving = !self.bg_glide.done(now) || !self.theme_glide.done(now);
-        let new_look = Look::glass(theme).shaped(design.shape);
-        if new_look != look() {
+        let new_look = if let Some((goal, roles)) = duo {
+            let glide = self.duo_glide.get_or_insert_with(|| ui::Glide::new(goal));
+            Look::duo(glide.at(now, goal, secs, head, color::lerp_duo), roles, &design.shape)
+        } else {
+            self.duo_glide = None;
+            Look::glass(theme).shaped(design.shape)
+        };
+        let moving = !self.bg_glide.done(now) || !self.theme_glide.done(now) || self.duo_glide.as_ref().is_some_and(|glide| !glide.done(now));
+        if new_look != file_look() {
             set_look(new_look);
             ui::apply_visuals(ctx);
         }
@@ -4650,8 +4666,9 @@ impl eframe::App for App {
         let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(eframe::egui::TextureHandle::id);
         let backdrop = use_cover_backdrop;
         let view = self.shown_view(&design);
-        if let Background::Color(color) = view.background {
-            ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, look().color(color));
+        if let Background::Color(_) = view.background {
+            let ground = file_look().ground(view.background);
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, ground.color);
         } else {
             let fluid = self.cfg.fluid_backdrop || view.background == Background::Fluid;
             ui::paint_song_wallpaper(
@@ -4674,7 +4691,11 @@ impl eframe::App for App {
                 if self.user.is_some() {
                     self.draw_view(ui, view);
                 } else {
-                    self.login_view(ui, ui.max_rect());
+                    let l = file_look();
+                    with_look(l.on(l.ground(Background::Cover)), || {
+                        ui::use_look(ui);
+                        self.login_view(ui, ui.max_rect());
+                    });
                 }
             });
         if !self.rects.effects {
@@ -5246,7 +5267,7 @@ fn track_row(
 
     download_mark(ui, egui::pos2(rect.right() - 64.0, mid), ctx.downloads.status(track.id));
 
-    resp.context_menu(|ui| track_menu(ui, track, liked, ctx, action));
+    resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, ctx, action)));
 
     if let Some(url) = url {
         want.push(url);
@@ -5461,7 +5482,7 @@ fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: egui::Corn
     // the tile wears the colours of the wallpaper, so it follows the song like everything else
     let [a, mid, b] = ui::liked_colors();
     // colour at a point: bilinear blend of the four corner colours
-    let color_at = |p: egui::Pos2| {
+    let color_at = |p: egui::Pos2, dim: u8| {
         let u = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
         let v = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
         let lerp = |x: Color32, y: Color32, t: f32| {
@@ -5491,16 +5512,17 @@ fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: egui::Corn
         }
     }
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.center(), color_at(rect.center()));
+    mesh.colored_vertex(rect.center(), color_at(rect.center(), dim));
     for p in &outline {
-        mesh.colored_vertex(*p, color_at(*p));
+        mesh.colored_vertex(*p, color_at(*p, dim));
     }
     let n = outline.len() as u32;
     for i in 0..n {
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
     }
     painter.add(egui::Shape::mesh(mesh));
-    ui::paint_icon(painter, rect.center(), icons::HEART, rect.width() * 0.46, look().on_accent, ui::fill_family());
+    let heart = look().ink(look().on_accent, color_at(rect.center(), 0));
+    ui::paint_icon(painter, rect.center(), icons::HEART, rect.width() * 0.46, heart, ui::fill_family());
 }
 
 /// Round play/pause button drawn over covers.
@@ -5657,7 +5679,7 @@ fn media_card(
     child.add(egui::Label::new(if st.playing_here { t.color(l.accent) } else { t }).truncate());
     child.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(l.text_dim)).truncate());
 
-    resp.context_menu(|ui| playlist_menu(ui, st, &mut action));
+    resp.context_menu(|ui| with_look(popup_look(), || playlist_menu(ui, st, &mut action)));
     if action.is_none() && resp.clicked() {
         action = Some(PlAction::Open);
     }

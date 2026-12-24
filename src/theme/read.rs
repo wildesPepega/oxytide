@@ -4,12 +4,14 @@ use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock};
 
+use eframe::egui::Color32;
 use toml::de::DeTable;
 
+use super::color::{lerp_color, Duo};
 use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What};
 use super::old::{self, CustomTheme};
 use super::parts::{
-    Click, ColorRef, Element, GroupStyle, Piece, Role, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
+    Click, ColorRef, Element, GroupStyle, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
 };
 use super::reader::{
     closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
@@ -31,6 +33,8 @@ pub struct Design {
 pub enum Colors {
     /// `fixed` is also what a song without a cover gets.
     Glass { from_cover: bool, fixed: Option<CustomTheme> },
+    /// `fixed` is also what a grey cover and a song without one get.
+    Duo { from_cover: bool, fixed: Duo, roles: Roles },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -91,6 +95,12 @@ const FILE_KEYS: &[&str] =
 const COLOR_KEYS: &[&str] = &["source", "recipe", "accent", "panel", "wallpaper", "light"];
 const SHAPE_KEYS: &[&str] = &["radius", "gap", "border"];
 const NARROW_KEYS: &[&str] = &["below", "layout", "columns", "rows"];
+/// Used where a file leaves all to the cover, and there is none.
+const DEFAULT_DUO: Duo = Duo {
+    dark: Color32::from_rgb(0x1b, 0x10, 0x30),
+    mid: Color32::from_rgb(0x5b, 0x3f, 0x9e),
+    light: Color32::from_rgb(0xd9, 0xc8, 0xff),
+};
 const LATER_ELEMENTS: &[&str] = &["relief", "timeline", "levels"];
 
 pub fn read(text: &str) -> Result<Design, Problem> {
@@ -154,16 +164,27 @@ impl<'a> Reader<'a> {
 
     fn colors(&mut self, file: &Section<'a>, [name, author, description]: [&str; 3]) -> Read<Colors> {
         words!(Source { Cover = "cover", Fixed = "fixed" });
+        words!(Recipe { Glass = "glass", Duo = "duo" });
 
         let Some(section) = self.section(file, "colors", "[colors]")? else {
             return Ok(glass().colors.clone());
         };
-        self.only(&section, "recipe", "glass", &["duo"])?;
+        self.duo = section.get("recipe").map_or(Ok(Recipe::Glass), |entry| self.word(entry, &[]))? == Recipe::Duo;
         let source = section.get("source");
         let from_cover = source.map_or(Ok(Source::Cover), |entry| self.word(entry, &[]))? == Source::Cover;
-        let is_color = |key| LATER_COLORS.contains(&key) || find::<Role>(key).is_some();
-        if let Some(entry) = section.entries().find(|e| is_color(e.key) && !COLOR_KEYS.contains(&e.key)) {
+        if let Some(entry) = section.entries().find(|entry| LATER_COLORS.contains(&entry.key)) {
             return Err(self.later(entry.key_at, entry.key));
+        }
+        if self.duo {
+            return self.duo(&section, source.filter(|_| !from_cover));
+        }
+        let is_color = |entry: &Entry| match entry.key {
+            // For Glass, how light the backdrop is.
+            "light" => entry.value.get_ref().is_str(),
+            key => find::<Shade>(key).is_some() || (find::<Role>(key).is_some() && !COLOR_KEYS.contains(&key)),
+        };
+        if let Some(entry) = section.entries().find(is_color) {
+            return Err(self.needs_duo(entry.key_at, entry.key));
         }
         self.check_keys(&section, COLOR_KEYS)?;
 
@@ -196,6 +217,31 @@ impl<'a> Reader<'a> {
             wallpaper,
         };
         Ok(Colors::Glass { from_cover, fixed: Some(fixed) })
+    }
+
+    /// `fixed` is the entry that says the cover does not count.
+    fn duo(&mut self, section: &Section<'a>, fixed: Option<Entry<'a>>) -> Read<Colors> {
+        let keys: Vec<&str> = ["source", "recipe"].into_iter().chain(words_of::<Shade>()).chain(words_of::<Role>()).collect();
+        self.check_keys(section, &keys)?;
+        let shade = |key| section.get(key).map(|entry| self.hex(entry)).transpose();
+        let (dark, mid, light) = (shade("dark")?, shade("mid")?, shade("light")?);
+        if let Some(entry) = fixed {
+            for (key, color) in [("dark", dark), ("light", light)] {
+                if color.is_none() {
+                    return Err(self.problem(entry.key_at, format!("[colors] needs a \"{key}\"")));
+                }
+            }
+        }
+        let default_mid = (dark.is_none() && light.is_none()).then_some(DEFAULT_DUO.mid);
+        let (dark, light) = (dark.unwrap_or(DEFAULT_DUO.dark), light.unwrap_or(DEFAULT_DUO.light));
+        let mid = mid.or(default_mid).unwrap_or_else(|| lerp_color(dark, light, 0.5));
+        let mut roles = Roles::new();
+        for (key, role) in Role::WORDS {
+            if let Some(entry) = section.get(key) {
+                roles.push((*role, self.role(entry)?));
+            }
+        }
+        Ok(Colors::Duo { from_cover: fixed.is_none(), fixed: Duo { dark, mid, light }, roles })
     }
 
     fn shape(&mut self, file: &Section<'a>) -> Read<Shape> {
@@ -484,7 +530,7 @@ fn default_clicks(drawing: &mut Drawing) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use eframe::egui::{pos2, vec2, Color32, Rect, Vec2};
+    use eframe::egui::{pos2, vec2, Rect, Vec2};
 
     use super::super::layout::{arrange, Align, Cell, Length, Size, What};
     use super::super::old;
@@ -937,10 +983,9 @@ settings
             ("background = \"flood\"".to_owned(), 10, "flood".to_owned()),
             key("main.content", "rows = \"covers\"", "covers"),
             key("main.settings", "follow = \"flood\"", "follow"),
-            key("main.settings", "color = \"light 80%\"", "light"),
-            key("colors", "recipe = \"duo\"", "duo"),
-            key("colors", "dark = \"#123\"", "dark"),
-            key("colors", "text = \"#123\"", "text"),
+            key("main.settings", "color = \"flood\"", "flood"),
+            key("colors", "flood = \"#123\"", "flood"),
+            ("[colors]\nrecipe = \"duo\"\ntext = \"flood\"".to_owned(), 12, "flood".to_owned()),
             ("[detail]\nlayout = \"tabs\"\n[detail.tabs]\nstyle = \"drawer\"".to_owned(), 13, "drawer".to_owned()),
             ("[detail]\nlayout = \"lyrics\"\n[detail.lyrics]\nstyle = \"line\"".to_owned(), 13, "line".to_owned()),
             ("[detail]\nlayout = \"title\"\n[detail.title]\nsize = \"fit\"".to_owned(), 13, "fit".to_owned()),
@@ -1007,6 +1052,92 @@ settings
         assert_eq!(refused("accent = \"#fff\"\nwallpaper = []"), "line 12: \"wallpaper\" takes one to three colours");
         assert_eq!(refused("accent = \"#fff\"\nlight = 2"), "line 12: \"light\" must be a number from 0 to 1");
         assert_eq!(refused("source = \"moon\""), "line 11: \"moon\" is not a value of \"source\", use \"cover\" or \"fixed\"");
+    }
+
+    const EXAMPLE: Duo = Duo {
+        dark: Color32::from_rgb(0x1b, 0x10, 0x30),
+        mid: Color32::from_rgb(0x5b, 0x3f, 0x9e),
+        light: Color32::from_rgb(0xd9, 0xc8, 0xff),
+    };
+
+    fn duo(more: &str) -> (bool, Duo, Roles) {
+        match accepted(&format!("[colors]\nrecipe = \"duo\"\n{more}")).colors {
+            Colors::Duo { from_cover, fixed, roles } => (from_cover, fixed, roles),
+            Colors::Glass { .. } => panic!("not a duo: {more}"),
+        }
+    }
+
+    #[test]
+    fn a_duo_has_three_colours() {
+        assert_eq!(duo(""), (true, EXAMPLE, vec![]));
+        let [ink, paper] = ["#1b1a18", "#f4efe6"].map(|hex| old::parse_hex(hex).unwrap());
+        let halfway = lerp_color(paper, ink, 0.5);
+        let both = "dark = \"#f4efe6\"\nlight = \"#1b1a18\"\n";
+        assert_eq!(duo(both), (true, Duo { dark: paper, mid: halfway, light: ink }, vec![]));
+        assert_eq!(duo(&format!("source = \"fixed\"\n{both}mid = \"#fff\"")), (false, Duo { dark: paper, mid: Color32::WHITE, light: ink }, vec![]));
+        let dark = duo("dark = \"#000\"").1;
+        assert_eq!(dark, Duo { dark: Color32::BLACK, mid: lerp_color(Color32::BLACK, EXAMPLE.light, 0.5), light: EXAMPLE.light });
+
+        let refused = |more: &str| small_refused(&format!("[colors]\nrecipe = \"duo\"\n{more}"));
+        assert_eq!(refused("source = \"fixed\""), "line 12: [colors] needs a \"dark\"");
+        assert_eq!(refused("source = \"fixed\"\ndark = \"#000\""), "line 12: [colors] needs a \"light\"");
+        assert_eq!(refused("mid = \"dark\""), "line 12: \"dark\" is not a colour, write it like \"#a6e3a1\"");
+        assert_eq!(refused("light = 0.5"), "line 12: \"light\" must be text in quotes");
+    }
+
+    #[test]
+    fn a_duo_can_set_every_role() {
+        let color = |base, opacity| ColorRef { base, opacity };
+        let roles = duo("panel = \"mid 40%\"\ntext = \"#fff\"\naccent = \"light\"").2;
+        let get = |role| roles.iter().find(|(other, _)| *other == role).map(|(_, color)| *color);
+        assert_eq!(roles.len(), 3);
+        assert_eq!(get(Role::Panel), Some(color(ColorName::Shade(Shade::Mid), 0.4)));
+        assert_eq!(get(Role::Text), Some(color(ColorName::Hex(Color32::WHITE), 1.0)));
+        assert_eq!(get(Role::Accent), Some(color(ColorName::Shade(Shade::Light), 1.0)));
+        for (role, _) in Role::WORDS {
+            assert_eq!(duo(&format!("{role} = \"dark\"")).2.len(), 1, "{role}");
+        }
+
+        let refused = |more: &str| small_refused(&format!("[colors]\nrecipe = \"duo\"\n{more}"));
+        let bad = "is not a colour, write it like \"#a6e3a1\" or \"light 80%\"";
+        assert_eq!(refused("text = \"accent\""), format!("line 12: \"accent\" {bad}"));
+        assert_eq!(refused("text = \"light 180%\""), format!("line 12: \"light 180%\" {bad}"));
+        let design = accepted("[colors]\nrecipe = \"duo\"\nwallpaper = [\"#fff\"]\ntextt = \"#fff\"");
+        assert_eq!(warnings(&design), [
+            "line 12: \"wallpaper\" is not a key of [colors]",
+            "line 13: \"textt\" is not a key of [colors], did you mean \"text\"?",
+        ]);
+    }
+
+    #[test]
+    fn colours_of_a_duo_need_the_recipe() {
+        let needs = |line: usize, word: &str| format!("line {line}: \"{word}\" needs recipe = \"duo\" in [colors]");
+        for key in ["dark", "mid", "light", "text", "background", "ok"] {
+            assert_eq!(small_refused(&format!("[colors]\n{key} = \"#123\"")), needs(11, key));
+            assert_eq!(small_refused(&format!("[colors]\nrecipe = \"glass\"\naccent = \"#fff\"\n{key} = \"#123\"")), needs(13, key));
+        }
+        for word in ["dark", "mid", "light"] {
+            assert_eq!(small_refused(&format!("background = \"{word} 50%\"")), needs(10, word));
+            assert_eq!(small_refused(&format!("[main.settings]\ncolor = \"{word}\"")), needs(11, word));
+        }
+    }
+
+    #[test]
+    fn colours_take_an_opacity() {
+        let duo = |color: &str| small(&format!("background = \"{color}\"\n[main.settings]\ncolor = \"{color}\"\n[colors]\nrecipe = \"duo\""));
+        for (text, base, opacity) in [
+            ("light 80%", ColorName::Shade(Shade::Light), 0.8),
+            ("mid", ColorName::Shade(Shade::Mid), 1.0),
+            ("#fff 50%", ColorName::Hex(Color32::WHITE), 0.5),
+            ("panel 0%", ColorName::Role(Role::Panel), 0.0),
+        ] {
+            let main = duo(text).unwrap().main;
+            let color = ColorRef { base, opacity };
+            assert_eq!(main.background, Background::Color(color));
+            let Some(Cell { what: What::Piece(settings), .. }) = cell(&main.wide, "settings") else { panic!("no settings") };
+            assert_eq!(settings.style.color, Some(color));
+        }
+        assert_eq!(duo("light 180%").unwrap_err().to_string(), "line 10: \"light 180%\" is not a colour, write it like \"#a6e3a1\" or \"accent 80%\"");
     }
 
     #[test]

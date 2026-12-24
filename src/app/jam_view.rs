@@ -259,16 +259,18 @@ impl App {
         egui::ScrollArea::vertical().id_salt("jam_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             if reconnecting {
+                let fill = color::with_alpha(l.warn, 28);
+                let ink = l.ink(l.warn, l.background.blend(fill));
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     egui::Frame::new()
-                        .fill(color::with_alpha(l.warn, 28))
+                        .fill(fill)
                         .corner_radius(l.round(12.0))
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new().size(12.0).color(l.warn));
-                                ui.label(RichText::new("Reconnecting…").size(12.5).color(l.warn));
+                                ui.add(egui::Spinner::new().size(12.0).color(ink));
+                                ui.label(RichText::new("Reconnecting…").size(12.5).color(ink));
                             });
                         });
                 });

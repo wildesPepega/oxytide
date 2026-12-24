@@ -6,13 +6,12 @@ use eframe::egui::Color32;
 
 use super::layout::{Align, Length, Size};
 use super::old::parse_hex;
-use super::reader::{find, words, Entry, Read, Reader, Section, Word, STYLE_KEYS};
+use super::reader::{find, words, Entry, Problem, Read, Reader, Section, Word, STYLE_KEYS};
 
 pub const RADIUS: RangeInclusive<f32> = 0.0..=64.0;
 pub const BORDER: RangeInclusive<f32> = 0.0..=8.0;
 const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
-/// The colours of the recipe "duo", and the background that needs it.
-pub const LATER_COLORS: &[&str] = &["dark", "mid", "light", "flood"];
+pub const LATER_COLORS: &[&str] = &["flood"];
 
 words!(Element {
     Content = "content",
@@ -79,6 +78,14 @@ words!(
     }
 );
 
+words!(
+    /// The colours of a [`Duo`](super::color::Duo).
+    Shade { Dark = "dark", Mid = "mid", Light = "light" }
+);
+
+/// What a file says about the roles in `[colors]`.
+pub type Roles = Vec<(Role, ColorRef)>;
+
 /// What a file says once for all backgrounds and gaps.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Shape {
@@ -91,6 +98,8 @@ pub struct Shape {
 pub enum ColorName {
     Hex(Color32),
     Role(Role),
+    /// Only with the recipe "duo".
+    Shade(Shade),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -288,6 +297,19 @@ impl<'a> Reader<'a> {
     }
 
     pub fn color(&self, entry: Entry<'a>) -> Read<ColorRef> {
+        self.color_of(entry, |name| find(name).map(ColorName::Role), "accent")
+    }
+
+    /// A colour in `[colors]`, where the roles are only being made.
+    pub fn role(&self, entry: Entry<'a>) -> Read<ColorRef> {
+        self.color_of(entry, |_| None, "light")
+    }
+
+    pub fn needs_duo(&self, at: usize, word: &str) -> Problem {
+        self.problem(at, format!("\"{word}\" needs recipe = \"duo\" in [colors]"))
+    }
+
+    fn color_of(&self, entry: Entry<'a>, role: impl Fn(&str) -> Option<ColorName>, example: &str) -> Read<ColorRef> {
         let text = self.string(entry)?;
         let (name, opacity) = match text.trim().split_once(char::is_whitespace) {
             Some((name, opacity)) => (name, percent(opacity.trim())),
@@ -296,11 +318,15 @@ impl<'a> Reader<'a> {
         if LATER_COLORS.contains(&name) {
             return Err(self.later(entry.value_at(), name));
         }
+        let shade = find(name).map(ColorName::Shade);
+        if shade.is_some() && !self.duo {
+            return Err(self.needs_duo(entry.value_at(), name));
+        }
         let hex = || parse_hex(name).ok().map(ColorName::Hex);
-        match (find(name).map(ColorName::Role).or_else(hex), opacity) {
+        match (shade.or_else(|| role(name)).or_else(hex), opacity) {
             (Some(base), Some(opacity)) => Ok(ColorRef { base, opacity }),
             _ => {
-                let example = "write it like \"#a6e3a1\" or \"accent 80%\"";
+                let example = format!("write it like \"#a6e3a1\" or \"{example} 80%\"");
                 Err(self.problem(entry.value_at(), format!("\"{text}\" is not a colour, {example}")))
             }
         }

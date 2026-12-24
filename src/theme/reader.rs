@@ -73,6 +73,8 @@ pub struct Reader<'a> {
     lines: Vec<usize>,
     /// Drawings can share a section, and its warnings with it.
     pub warnings: BTreeSet<Problem>,
+    /// The file has the recipe "duo".
+    pub duo: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -125,7 +127,7 @@ impl<'a> Section<'a> {
 impl<'a> Reader<'a> {
     pub fn new(text: &'a str) -> Self {
         let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
-        Self { text, lines, warnings: BTreeSet::new() }
+        Self { text, lines, warnings: BTreeSet::new(), duo: false }
     }
 
     pub fn problem(&self, at: usize, text: impl AsRef<str>) -> Problem {

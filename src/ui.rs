@@ -7,8 +7,8 @@ use eframe::egui::{
 };
 pub use egui_phosphor::regular as icons;
 
-use crate::theme::color::{from_hsl, lerp_color, to_hsl, with_alpha, DEFAULT_PALETTE};
-use crate::theme::look;
+use crate::theme::color::{from_hsl, lerp_color, luminance, to_hsl, with_alpha, DEFAULT_PALETTE};
+use crate::theme::{file_look, look, popup_look, Look};
 
 /// The three colours of the song's wallpaper (as they glide from song to song).
 static WALL_BITS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
@@ -227,7 +227,8 @@ pub fn paint_song_wallpaper(
 ) {
     let rect = ctx.screen_rect();
     let painter = ctx.layer_painter(egui::LayerId::background());
-    painter.rect_filled(rect, 0.0, look().background);
+    let l = file_look();
+    painter.rect_filled(rect, 0.0, l.background);
 
     // a square cover filling a wide window: crop top and bottom
     let aspect = rect.height() / rect.width().max(1.0);
@@ -252,6 +253,10 @@ pub fn paint_song_wallpaper(
         (None, _) => paint_palette_glow(&painter, rect, colors),
     }
 
+    if l.duo.is_some() {
+        painter.rect_filled(rect, 0.0, l.veil());
+        return;
+    }
     // dim evenly, a little more towards the edges and the bottom
     painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(9, 10, 16, 105));
     let mut shade = egui::Mesh::default();
@@ -373,8 +378,58 @@ pub fn apply_theme(ctx: &egui::Context) {
 
 /// Set egui's colours and spacing from the current theme (cheap; again whenever the accent moves).
 pub fn apply_visuals(ctx: &egui::Context) {
-    let l = look();
-    let mut v = egui::Visuals::dark();
+    ctx.set_visuals(visuals(look()));
+
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(9.0, 7.0);
+        style.spacing.button_padding = egui::vec2(14.0, 7.0);
+        style.spacing.interact_size.y = 30.0;
+        // thin floating scrollbars that only show while scrolling or hovered
+        style.spacing.scroll = egui::style::ScrollStyle {
+            bar_width: 6.0,
+            floating_width: 2.0,
+            bar_inner_margin: 4.0,
+            bar_outer_margin: 2.0,
+            dormant_background_opacity: 0.0,
+            dormant_handle_opacity: 0.0,
+            active_background_opacity: 0.0,
+            interact_background_opacity: 0.0,
+            active_handle_opacity: 0.45,
+            interact_handle_opacity: 0.7,
+            ..egui::style::ScrollStyle::floating()
+        };
+        style.interaction.selectable_labels = false;
+        style.text_styles = [
+            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(25.0, display_family())),
+            (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+        ]
+        .into();
+    });
+}
+
+/// Gives egui's own controls in `ui` the colours of the look that is set now.
+pub fn use_look(ui: &mut Ui) {
+    let (l, popup) = (look(), popup_look());
+    if l == popup {
+        return;
+    }
+    let mut v = visuals(l);
+    v.widgets.active.fg_stroke.color = l.text;
+    // egui takes the frame of a popup from where it opens, and its content from the context.
+    let popup = visuals(popup);
+    v.window_fill = popup.window_fill;
+    v.window_stroke = popup.window_stroke;
+    v.popup_shadow = popup.popup_shadow;
+    ui.style_mut().visuals = v;
+}
+
+fn visuals(l: Look) -> egui::Visuals {
+    let is_duo = l.duo.is_some();
+    let is_light = is_duo && luminance(l.background) > luminance(l.text);
+    let mut v = if is_light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = l.background;
     v.window_fill = l.panel_solid;
     v.extreme_bg_color = lerp_color(l.panel_solid, l.glare, 0.055);
@@ -388,8 +443,9 @@ pub fn apply_visuals(ctx: &egui::Context) {
     v.error_fg_color = l.danger;
     v.selection.bg_fill = l.accent_dim;
     v.selection.stroke = Stroke::new(1.0_f32, l.accent);
-    v.window_shadow = egui::Shadow { offset: [0, 10], blur: 34, spread: 0, color: Color32::from_black_alpha(130) };
-    v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 26, spread: 0, color: Color32::from_black_alpha(120) };
+    let shadow = |alpha: u8| Color32::from_black_alpha(if is_light { alpha / 3 } else { alpha });
+    v.window_shadow = egui::Shadow { offset: [0, 10], blur: 34, spread: 0, color: shadow(130) };
+    v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 26, spread: 0, color: shadow(120) };
 
     let radius = l.round(10.0);
     let w = &mut v.widgets;
@@ -423,36 +479,15 @@ pub fn apply_visuals(ctx: &egui::Context) {
     w.open.bg_stroke = Stroke::new(l.border, l.menu_edge);
     w.open.corner_radius = radius;
     w.open.fg_stroke = Stroke::new(1.0_f32, l.text);
-    ctx.set_visuals(v);
 
-    ctx.style_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(9.0, 7.0);
-        style.spacing.button_padding = egui::vec2(14.0, 7.0);
-        style.spacing.interact_size.y = 30.0;
-        // thin floating scrollbars that only show while scrolling or hovered
-        style.spacing.scroll = egui::style::ScrollStyle {
-            bar_width: 6.0,
-            floating_width: 2.0,
-            bar_inner_margin: 4.0,
-            bar_outer_margin: 2.0,
-            dormant_background_opacity: 0.0,
-            dormant_handle_opacity: 0.0,
-            active_background_opacity: 0.0,
-            interact_background_opacity: 0.0,
-            active_handle_opacity: 0.45,
-            interact_handle_opacity: 0.7,
-            ..egui::style::ScrollStyle::floating()
-        };
-        style.interaction.selectable_labels = false;
-        style.text_styles = [
-            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
-            (TextStyle::Heading, FontId::new(25.0, display_family())),
-            (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
-        ]
-        .into();
-    });
+    if is_duo {
+        // egui fades what is disabled towards this one.
+        w.noninteractive.weak_bg_fill = l.background.blend(l.card);
+        w.active.fg_stroke.color = l.text;
+        v.text_cursor.stroke.color = l.text;
+        v.code_bg_color = l.code_ground;
+    }
+    v
 }
 
 /// Selected entries in lists and dropdowns: bright green with dark text.
@@ -565,14 +600,14 @@ pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
     let (fill, ink) = if resp.is_pointer_button_down_on() {
         (l.accent, l.on_accent)
     } else if resp.hovered() {
-        (l.glare, l.background)
+        (if l.duo.is_some() { l.lit(l.text, 0.15) } else { l.glare }, l.background)
     } else {
         (l.text, l.background)
     };
     let p = ui.painter();
     p.circle_filled(rect.center(), size * 0.5, fill);
     let glyph = if playing { icons::PAUSE } else { icons::PLAY };
-    paint_icon(p, rect.center(), glyph, PLAY_ICON, ink, fill_family());
+    paint_icon(p, rect.center(), glyph, PLAY_ICON, l.ink(ink, fill), fill_family());
     resp
 }
 
@@ -594,10 +629,11 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
     let (fill, ink) = match (enabled, primary, resp.hovered()) {
         (false, _, _) => (l.card, l.text_dim),
         (true, true, false) => (l.accent, l.on_accent),
-        (true, true, true) => (lerp_color(l.accent, l.glare, 0.25), l.on_accent),
+        (true, true, true) => (l.lit(l.accent, 0.25), l.on_accent),
         (true, false, false) => (l.card, l.text),
         (true, false, true) => (l.card_hover, l.text),
     };
+    let ink = if fill.is_opaque() { l.ink(ink, fill) } else { ink };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(14.0), ink);
@@ -654,6 +690,7 @@ fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: 
     // a little lighter than the glass around it, with the accent seeping in while typing
     let base = lerp_color(l.panel_solid, l.glare, 0.055);
     let fill = with_alpha(lerp_color(base, l.accent, if focused { 0.09 } else { 0.0 }), 250);
+    let under = l.background.blend(fill);
     let (stroke, edge) = if focused {
         (1.5_f32, with_alpha(l.accent, 210))
     } else if hovered {
@@ -673,7 +710,8 @@ fn glass_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: 
         edit.id(id)
             .password(password)
             .frame(false)
-            .hint_text(RichText::new(hint).color(l.text_dim))
+            .text_color(l.ink(l.text, under))
+            .hint_text(RichText::new(hint).color(l.ink(l.text_dim, under)))
             .font(FontId::proportional(font_size))
             .margin(egui::vec2(0.0, 0.0))
             .vertical_align(if single { egui::Align::Center } else { egui::Align::Min })
@@ -703,7 +741,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.14);
     let off = lerp_color(l.panel_solid, l.glare, if resp.hovered() { 0.17 } else { 0.11 });
     let mut fill = lerp_color(off, l.accent, t);
-    let mut knob = lerp_color(l.text_dim, l.glare, 0.35 + 0.65 * t);
+    let mut knob = if l.duo.is_some() { lerp_color(l.text_dim, l.on_accent, t) } else { lerp_color(l.text_dim, l.glare, 0.35 + 0.65 * t) };
     if !enabled {
         fill = with_alpha(fill, 110);
         knob = with_alpha(knob, 140);
@@ -732,7 +770,7 @@ pub fn glass_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
     let radius = l.pill(rect.height());
     p.rect_filled(rect, radius, fill);
     p.rect_stroke(rect, radius, Stroke::new(l.border, edge), egui::StrokeKind::Inside);
-    let ink = lerp_color(l.text, l.accent, if resp.hovered() { 0.5 } else { 0.3 });
+    let ink = l.ink(lerp_color(l.text, l.accent, if resp.hovered() { 0.5 } else { 0.3 }), l.background.blend(fill));
     let mut x = rect.left() + 17.0;
     if !icon.is_empty() {
         paint_icon(p, egui::pos2(x + 8.0, rect.center().y), icon, 17.0, ink, FontFamily::Proportional);
@@ -797,7 +835,8 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
         _ => rect,
     };
     let p = ui.painter();
-    p.rect_filled(mark, l.pill(mark.height()), with_alpha(lerp_color(l.panel_solid, l.accent, 0.34), 255));
+    let mark_fill = with_alpha(lerp_color(l.panel_solid, l.accent, 0.34), 255);
+    p.rect_filled(mark, l.pill(mark.height()), mark_fill);
     p.rect_stroke(mark, l.pill(mark.height()), Stroke::new(l.border, with_alpha(l.accent, 150)), egui::StrokeKind::Inside);
 
     let mut clicked = None;
@@ -807,6 +846,7 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
         if resp.clicked() {
             clicked = Some(i);
         }
+        let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
         let ink = if i == selected {
             l.accent
         } else if resp.hovered() {
@@ -814,6 +854,7 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
         } else {
             l.text_dim
         };
+        let ink = l.ink(ink, under);
         ui.painter().text(slot.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
     }
     clicked

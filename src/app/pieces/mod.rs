@@ -5,6 +5,8 @@ mod header;
 mod library;
 #[cfg(test)]
 mod odd_designs;
+#[cfg(test)]
+mod own_colors;
 mod player;
 mod queue;
 
@@ -15,7 +17,7 @@ use eframe::egui::{
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
-use crate::theme::look;
+use crate::theme::{file_look, look, popup_look, with_look, Ground};
 use crate::theme::parts::{Click, Element, Font, GroupStyle, Options, Piece, Style, TextSize};
 use crate::theme::read::{cell_has, has, View};
 use crate::ui;
@@ -68,6 +70,14 @@ struct Around<'a> {
     hovered: bool,
     /// Inside the edges of the innermost group with a background.
     card: Rect,
+    ground: Ground,
+}
+
+impl Around<'_> {
+    fn on(self, style: &Style) -> Self {
+        let ground = style.background.map_or(self.ground, |fill| self.ground.under(file_look().color(fill)));
+        Self { ground, ..self }
+    }
 }
 
 impl App {
@@ -88,7 +98,8 @@ impl App {
         });
         let player = drawing.cells.iter().find(|cell| cell_has(cell, &Piece::has_play));
         self.rects.controls = player.and_then(|cell| place_of(&placed, cell));
-        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, card: ui.clip_rect() });
+        let ground = file_look().ground(view.background);
+        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, card: ui.clip_rect(), ground });
         for want in std::mem::take(&mut self.wants) {
             self.carry_out(want);
         }
@@ -135,7 +146,7 @@ impl App {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
-                    let around = self.click_area(ui, &cell.name, style, rect, around);
+                    let around = self.click_area(ui, &cell.name, style, rect, around).on(style);
                     let mut child = section(ui, &cell.name, style, rect, inside(rect, &style.padding, window), downwards);
                     let card = if style.background.is_some() { child.clip_rect() } else { around.card };
                     self.draw_cells(&mut child, inner, Around { card, ..around });
@@ -145,7 +156,7 @@ impl App {
                     if size == Vec2::ZERO {
                         continue;
                     }
-                    let around = self.click_area(ui, &cell.name, &piece.style, rect, around);
+                    let around = self.click_area(ui, &cell.name, &piece.style, rect, around).on(&piece.style);
                     let room = inside(rect, &piece.style.padding, window);
                     let content = aligned(room, size - (rect.size() - room.size()), piece);
                     let layout = match piece.element {
@@ -163,7 +174,11 @@ impl App {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
                         child.set_clip_rect(around.card);
                     }
-                    self.draw_piece(&mut child, piece, rect, around.click == Some(Click::Detail) && around.hovered);
+                    let opens = around.click == Some(Click::Detail) && around.hovered;
+                    with_look(file_look().element(piece.style.color, around.ground), || {
+                        ui::use_look(&mut child);
+                        self.draw_piece(&mut child, piece, rect, opens);
+                    });
                 }
             }
         }
@@ -250,7 +265,7 @@ impl App {
             let mut action = None;
             let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None };
             let liked = self.liked_ids.contains(&track.id);
-            resp.context_menu(|ui| track_menu(ui, track, liked, &ctx, &mut action));
+            resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
             self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
         }
         Around { click, hovered, ..around }
@@ -302,7 +317,7 @@ impl App {
 /// Paints the background of a cell and gives the [`Ui`] for its `content`, clipped so that
 /// nothing can spill over the edges of the background.
 fn section(ui: &Ui, name: &str, style: &Style, rect: Rect, content: Rect, layout: Layout) -> Ui {
-    let l = look();
+    let l = file_look();
     let clip = if let Some(fill) = style.background {
         let radius = corner(style.radius);
         let edge = style.border_color.map_or(l.edge, |color| l.color(color));
@@ -388,7 +403,8 @@ fn song_group(drawing: &Drawing) -> Option<&str> {
     with_cover.or(around.last()).map(|(name, _)| *name)
 }
 
-/// The text of an element as its file wants it, or else in this font, size and colour.
+/// The text of an element as its file wants it, or else in this font, size and colour. A `color` in the
+/// file is the text colour of the look already.
 fn styled(text: impl Into<String>, style: &Style, font: Font, size: f32, color: Option<Color32>) -> RichText {
     let TextSize::Points(size) = style.size.unwrap_or(TextSize::Points(size));
     let text = RichText::new(text).size(size);
@@ -397,7 +413,7 @@ fn styled(text: impl Into<String>, style: &Style, font: Font, size: f32, color: 
         Font::Strong => ui::strong(text),
         Font::Display => ui::display(text),
     };
-    match style.color.map(|color| look().color(color)).or(color) {
+    match style.color.map(|_| look().text).or(color) {
         Some(color) => text.color(color),
         None => text,
     }

@@ -28,8 +28,13 @@ const FADER_HEIGHT: f32 = 160.0;
 /// turned a little from band to band so that neighbours stay apart.
 fn band_color(index: usize) -> Color32 {
     let at = index as f32 / (NUM_BANDS - 1).max(1) as f32;
-    let (hue, sat, light) = to_hsl(look().accent);
-    from_hsl(hue + (at - 0.5) * 0.16, sat.clamp(0.45, 0.85), light.clamp(0.6, 0.76))
+    let l = look();
+    let (hue, sat, light) = to_hsl(l.accent);
+    let hue = hue + (at - 0.5) * 0.16;
+    if l.duo.is_some() {
+        return l.ink(from_hsl(hue, sat, light), plot_background());
+    }
+    from_hsl(hue, sat.clamp(0.45, 0.85), light.clamp(0.6, 0.76))
 }
 
 fn freq_label(freq: f32) -> String {
@@ -291,7 +296,7 @@ impl App {
             }
             painter.circle_filled(pos, radius, color);
             painter.circle_stroke(pos, radius, Stroke::new(if is_sel { 2.0_f32 } else { 1.5_f32 }, if is_sel { l.text } else { l.background }));
-            painter.text(pos, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(if is_sel { 11.0 } else { 10.0 }), l.on_accent);
+            painter.text(pos, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(if is_sel { 11.0 } else { 10.0 }), l.ink(l.on_accent, color));
         }
         if let Some((i, node)) = hovered_info {
             let b = self.cfg.eq.bands[i];
@@ -317,7 +322,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (dot, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 12.0, color);
-            ui.painter().text(dot.center(), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(12.0), look().on_accent);
+            ui.painter().text(dot.center(), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(12.0), look().ink(look().on_accent, color));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(ui::strong(RichText::new(format!("Band {}", i + 1)).size(15.0)));

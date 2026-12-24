@@ -1,0 +1,463 @@
+//! Draws the whole app in colours of a file and looks at every letter: what does it lie on, and can
+//! it be read there?
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{pos2, vec2, Color32, Event, Mesh, PointerButton, Pos2, Rect, Shape, TextureId, Vec2};
+
+use super::super::test_app::{song, Drawn, TestApp};
+use super::super::{DeviceCode, Dialog, NowTab, SettingsTab, View as Page};
+use crate::jam::seal::SenderId;
+use crate::model::{ActivityMonth, CreditGroup, Lyrics, Rewind, SearchResults};
+use crate::theme::color::{contrast, Duo, DEFAULT_PALETTE};
+use crate::theme::parts::Role;
+use crate::theme::read::{glass, read, Background, Design};
+use crate::theme::{file_look, look, Look, Song};
+
+const WINDOW: Vec2 = vec2(1440.0, 900.0);
+const PAPER: &str = "dark = \"#f4efe6\"\nlight = \"#1b1a18\"\n";
+const BLUES: [Color32; 3] = [Color32::from_rgb(60, 90, 185), Color32::from_rgb(100, 80, 185), Color32::from_rgb(185, 120, 40)];
+
+/// Glass's drawings in the colours of a duo.
+fn duo(colors: &str, background: Background) -> Design {
+    let text = format!("format = 2\nname = \"Test\"\n[colors]\nrecipe = \"duo\"\n{colors}");
+    let mut design = read(&text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
+    design.main.background = background;
+    design.detail.background = background;
+    design
+}
+
+/// The song's cover has these colours, and they have arrived in the window.
+fn with_cover(design: Design, palette: [Color32; 3]) -> TestApp {
+    let mut test = TestApp::new(WINDOW);
+    let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
+    test.app.palettes.insert(cover, palette, 1);
+    test.pick(design);
+    settle(&mut test);
+    test
+}
+
+fn settle(test: &mut TestApp) -> Drawn {
+    for _ in 0..30 {
+        test.frame(vec![]);
+    }
+    test.frame(vec![])
+}
+
+fn colours(test: &mut TestApp) -> Duo {
+    settle(test);
+    file_look().duo.expect("the look of a duo")
+}
+
+fn hsl(color: Color32) -> (f32, f32, f32) {
+    crate::theme::color::to_hsl(color)
+}
+
+#[test]
+fn a_grey_cover_uses_the_files_colours() {
+    let file = "dark = \"#101820\"\nmid = \"#406080\"\nlight = \"#a0d0ff\"\n";
+    let own = Duo { dark: Color32::from_rgb(0x10, 0x18, 0x20), mid: Color32::from_rgb(0x40, 0x60, 0x80), light: Color32::from_rgb(0xa0, 0xd0, 0xff) };
+    let mut test = with_cover(duo(file, Background::Cover), DEFAULT_PALETTE);
+    assert_eq!(colours(&mut test), own);
+
+    let mut test = with_cover(duo(file, Background::Cover), BLUES);
+    assert_eq!(colours(&mut test), crate::theme::color::duo_for(BLUES).unwrap());
+    test.app.current = None;
+    assert_eq!(colours(&mut test), own, "without a song");
+
+    let mut test = with_cover(duo(&format!("source = \"fixed\"\n{file}"), Background::Cover), BLUES);
+    assert_eq!(colours(&mut test), own);
+}
+
+#[test]
+fn matching_the_cover_can_be_switched_off() {
+    let mut test = with_cover(duo(PAPER, Background::Cover), BLUES);
+    let of_the_cover = colours(&mut test);
+    test.app.cfg.theme_from_cover = false;
+    let own = colours(&mut test);
+    assert_eq!((own.dark, own.light), (Color32::from_rgb(0xf4, 0xef, 0xe6), Color32::from_rgb(0x1b, 0x1a, 0x18)));
+    test.app.cfg.theme_from_cover = true;
+    assert_eq!(colours(&mut test), of_the_cover);
+}
+
+#[test]
+fn a_light_theme_stays_light() {
+    let mut test = with_cover(duo(PAPER, Background::Cover), BLUES);
+    let own = colours(&mut test);
+    assert!(hsl(own.dark).2 > 0.5 && hsl(own.light).2 < 0.2, "{own:?}");
+    assert!(contrast(own.dark, own.light) >= 7.0);
+    let mut test = with_cover(duo("", Background::Cover), BLUES);
+    let own = colours(&mut test);
+    assert!(hsl(own.dark).2 < 0.2 && hsl(own.light).2 > 0.5, "{own:?}");
+}
+
+#[test]
+fn the_three_colours_glide_to_the_next_song() {
+    let mut test = with_cover(duo("", Background::Cover), BLUES);
+    let before = colours(&mut test);
+    test.app.current = Some(song(3));
+    let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
+    test.app.palettes.insert(cover, [Color32::from_rgb(185, 60, 60), Color32::from_rgb(60, 185, 100), Color32::from_rgb(60, 90, 185)], 1);
+    let mut seen = vec![];
+    for _ in 0..40 {
+        test.frame(vec![]);
+        seen.push(file_look().duo.unwrap());
+    }
+    let after = *seen.last().unwrap();
+    assert_ne!(after, before);
+    let between = seen.iter().filter(|duo| **duo != before && **duo != after).count();
+    assert!(between > 5, "{between} steps");
+}
+
+#[test]
+fn a_theme_with_a_duo_starts_in_its_own_colours() {
+    let mut test = TestApp::new(WINDOW);
+    test.pick(duo(PAPER, Background::Cover));
+    test.frame(vec![]);
+    assert_eq!(file_look().duo.unwrap().dark, Color32::from_rgb(0xf4, 0xef, 0xe6), "no flash of another colour");
+}
+
+#[test]
+fn glass_looks_the_same_after_a_duo() {
+    let mut test = with_cover(duo(PAPER, Background::Cover), BLUES);
+    test.app.cfg.theme.clear();
+    settle(&mut test);
+    let after = (look(), test.ctx.style().visuals.clone());
+    let mut fresh = with_cover(Design::clone(glass()), BLUES);
+    settle(&mut fresh);
+    assert_eq!(after, (look(), fresh.ctx.style().visuals.clone()));
+}
+
+/// Everything painted, in order, with what it is clipped to.
+fn flat(drawn: &Drawn) -> Vec<(Rect, &Shape)> {
+    fn add<'a>(clip: Rect, shape: &'a Shape, all: &mut Vec<(Rect, &'a Shape)>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| add(clip, shape, all)),
+            _ => all.push((clip, shape)),
+        }
+    }
+    let mut all = vec![];
+    drawn.shapes.iter().for_each(|clipped| add(clipped.clip_rect, &clipped.shape, &mut all));
+    all
+}
+
+/// The colour of a mesh at a point, or `Err` if it is a picture.
+fn mesh_at(mesh: &Mesh, at: Pos2) -> Result<Option<Color32>, ()> {
+    if !mesh.calc_bounds().contains(at) {
+        return Ok(None);
+    }
+    for corners in mesh.indices.chunks(3) {
+        let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[corners[i] as usize]);
+        let cross = |a: Pos2, b: Pos2, c: Pos2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        let area = cross(a.pos, b.pos, c.pos);
+        let shares = [cross(b.pos, c.pos, at), cross(c.pos, a.pos, at), cross(a.pos, b.pos, at)].map(|part| part / area);
+        if area != 0.0 && shares.iter().all(|share| *share >= -1e-4) {
+            if mesh.texture_id != TextureId::default() {
+                return Err(());
+            }
+            let channel = |i: usize| (0..3).map(|k| shares[k] * f32::from([a, b, c][k].color[i])).sum::<f32>().round() as u8;
+            return Ok(Some(Color32::from_rgba_premultiplied(channel(0), channel(1), channel(2), channel(3))));
+        }
+    }
+    Ok(None)
+}
+
+/// What is painted below a point, or `None` where that is a picture.
+fn ground_at(below: &[(Rect, &Shape)], at: Pos2) -> Option<Color32> {
+    let mut ground = Some(Color32::BLACK);
+    for (clip, shape) in below.iter().filter(|(clip, _)| clip.contains(at)) {
+        let fill = match shape {
+            Shape::Rect(shape) if shape.rect.intersect(*clip).contains(at) && shape.blur_width == 0.0 => {
+                if shape.brush.is_some() { Err(()) } else { Ok(Some(shape.fill)) }
+            }
+            Shape::Circle(shape) if shape.center.distance(at) < shape.radius => Ok(Some(shape.fill)),
+            Shape::Mesh(mesh) => mesh_at(mesh, at),
+            _ => Ok(None),
+        };
+        ground = match fill {
+            Err(()) => None,
+            Ok(Some(fill)) if fill.is_opaque() => Some(fill),
+            Ok(Some(fill)) => ground.map(|ground| ground.blend(fill)),
+            Ok(None) => ground,
+        };
+    }
+    ground
+}
+
+/// Every text that has less contrast to what it lies on.
+fn unreadable(drawn: &Drawn, needed: f32) -> BTreeSet<String> {
+    let all = flat(drawn);
+    let mut found = BTreeSet::new();
+    for (index, (clip, shape)) in all.iter().enumerate() {
+        let Shape::Text(text) = shape else { continue };
+        for row in &text.galley.rows {
+            let mut last = None;
+            for glyph in row.glyphs.iter().filter(|glyph| !glyph.chr.is_whitespace()) {
+                if last.replace(glyph.section_index) == Some(glyph.section_index) {
+                    continue;
+                }
+                let at = text.pos + glyph.logical_rect().center().to_vec2();
+                if !clip.contains(at) {
+                    continue;
+                }
+                let format = &text.galley.job.sections[glyph.section_index as usize].format;
+                let color = text.override_text_color.unwrap_or(format.color);
+                let color = if color == Color32::PLACEHOLDER { text.fallback_color } else { color };
+                let color = color.gamma_multiply(text.opacity_factor);
+                if color == Color32::TRANSPARENT {
+                    continue;
+                }
+                let is_covered = all[index + 1..].iter().any(|(clip, shape)| clip.contains(at) && match shape {
+                    Shape::Circle(over) => over.fill.is_opaque() && over.center.distance(at) < over.radius,
+                    Shape::Rect(over) => over.fill.is_opaque() && over.rect.contains(at),
+                    _ => false,
+                });
+                let Some(ground) = ground_at(&all[..index], at).filter(|_| !is_covered) else { continue };
+                let ground = ground.blend(format.background);
+                let contrast = contrast(ground.blend(color), ground);
+                if contrast < needed {
+                    found.insert(format!("{:?} at {at:?}: {:?} on {ground:?} is {contrast:.1}", text.galley.text(), ground.blend(color)));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The app in one of its states.
+type Scene = (&'static str, fn(&mut TestApp));
+
+const SCENES: &[Scene] = &[
+    ("home", |_| {}),
+    ("songs", |test| test.open_songs(40)),
+    ("library", |test| {
+        test.app.cfg.sidebar_expanded = true;
+        test.open_songs(3);
+    }),
+    ("queue", |test| test.app.queue_open = true),
+    ("empty playlist", |test| test.open_songs(0)),
+    ("search", |test| {
+        test.app.view = Page::Search;
+        test.app.search_query = "neon".into();
+        test.app.last_query = "neon".into();
+        test.app.results = Some(SearchResults { tracks: vec![song(2), song(8)], ..Default::default() });
+    }),
+    ("recent searches", |test| {
+        test.app.cfg.recent_searches = vec!["neon".into(), "blue".into()];
+        test.app.focus_search(&test.ctx);
+    }),
+    ("lyrics", |test| {
+        test.app.now_open = true;
+        settle(test);
+        test.app.lyrics = Some(Lyrics { plain: "First line\nSecond line".into(), synced: vec![] });
+    }),
+    ("credits", |test| {
+        test.app.now_open = true;
+        test.app.now_tab = NowTab::Credits;
+        settle(test);
+        test.app.credits = Some(vec![CreditGroup { role: "Producer".into(), people: vec![("Ann".into(), Some(1)), ("Bo".into(), None)] }]);
+    }),
+    ("rewind", |test| {
+        let months = (1..=12).map(|month| ActivityMonth { year: 2026, month, title: "May".into(), streams: u64::from(month) * 40, artists: vec![(Default::default(), 9)] });
+        test.app.view = Page::Rewind;
+        test.app.rewind = Some(Rewind { year: 2026, years: vec![2026, 2025], months: months.collect(), playlists: vec![] });
+    }),
+    ("settings menu", |test| test.app.profile_menu_open = true),
+    ("song menu", |test| {
+        test.open_songs(5);
+        let place = settle(test).texts("Song 4").last().unwrap().center();
+        test.press(place, PointerButton::Secondary);
+    }),
+    ("offline and a toast", |test| {
+        test.app.offline = true;
+        test.app.toast = Some(("Playing next".into(), Instant::now() - Duration::from_secs(1)));
+    }),
+    ("an error", |test| test.app.toast = Some(("Could not load it".into(), Instant::now() - Duration::from_secs(1)))),
+    ("create", |test| test.app.dialog = Some(Dialog::Create { text: "Name".into() })),
+    ("delete", |test| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() })),
+    ("edit", |test| {
+        test.app.dialog = Some(Dialog::Edit { uuid: "Morning".into(), title: "Morning".into(), description: "Quiet".into(), cover: None, current: None, remove: true });
+    }),
+    ("join a jam", |test| test.app.dialog = Some(Dialog::JamJoin { code: "K7QM-4XRT-9HCB-2WPN".into(), server: String::new(), error: Some("No jam has this code".into()) })),
+    ("start a jam", |test| test.app.dialog = Some(Dialog::JamStart { name: "Alex".into(), server: String::new(), direct: true })),
+    ("kick", |test| test.app.dialog = Some(Dialog::JamKick { sender: SenderId::default(), name: "Bo".into() })),
+    ("playback", |test| settings(test, SettingsTab::Playback)),
+    ("equalizer", |test| settings(test, SettingsTab::Equalizer)),
+    ("equalizer on", |test| {
+        test.app.cfg.eq.enabled = true;
+        settings(test, SettingsTab::Equalizer);
+    }),
+    ("downloads", |test| settings(test, SettingsTab::Downloads)),
+    ("appearance", |test| settings(test, SettingsTab::Appearance)),
+    ("discord", |test| settings(test, SettingsTab::Discord)),
+    ("jam", |test| settings(test, SettingsTab::Jam)),
+    ("scrobbling", |test| settings(test, SettingsTab::Scrobbling)),
+    ("overlay", |test| settings(test, SettingsTab::Overlay)),
+    ("system", |test| {
+        let notes = "## New\n- **Ink** and `code`, a [link](https://example.com)\n\n> Quote\n\n```\noxytide --version\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
+        test.app.update.available = Some(crate::update::Release { version: "9.9.9".into(), notes: notes.into(), page: "https://example.com".into(), asset: None });
+        settings(test, SettingsTab::System);
+    }),
+    ("shortcuts", |test| settings(test, SettingsTab::Shortcuts)),
+    ("account", |test| settings(test, SettingsTab::Account)),
+    ("sign in", |test| test.app.user = None),
+    ("signing in", |test| {
+        test.app.user = None;
+        test.app.login_busy = true;
+    }),
+    ("sign-in code", |test| {
+        test.app.user = None;
+        test.app.device_code = Some(DeviceCode { user_code: "ABCDE".into(), uri: "https://link.tidal.com/ABCDE".into(), uri_complete: None });
+    }),
+];
+
+fn settings(test: &mut TestApp, tab: SettingsTab) {
+    test.app.settings_open = true;
+    test.app.settings_tab = tab;
+}
+
+/// Light, dark, coloured, and files that nobody would write.
+fn themes() -> Vec<(&'static str, Design)> {
+    let color = |text: &str| Background::Color(crate::theme::parts::ColorRef { base: crate::theme::parts::ColorName::Hex(crate::theme::old::parse_hex(text).unwrap()), opacity: 1.0 });
+    let role = |role| Background::Color(crate::theme::parts::ColorRef { base: crate::theme::parts::ColorName::Role(role), opacity: 1.0 });
+    let fixed = |more: &str| format!("source = \"fixed\"\n{more}");
+    vec![
+        ("paper", duo(&fixed(PAPER), role(Role::Background))),
+        ("paper on a wallpaper", duo(&fixed(PAPER), Background::Fluid)),
+        ("example", duo(&fixed("dark = \"#1b1030\"\nlight = \"#d9c8ff\""), role(Role::Background))),
+        ("grey on grey", duo(&fixed("dark = \"#777\"\nlight = \"#808080\""), role(Role::Background))),
+        ("white panels", duo(&fixed("dark = \"#1b1030\"\nlight = \"#d9c8ff\"\npanel = \"#fff\"\npanel_clear = \"#fff 80%\""), role(Role::Background))),
+        ("white menus", duo(&fixed("dark = \"#1b1030\"\nlight = \"#d9c8ff\"\npanel_solid = \"#fff\""), Background::Cover)),
+        ("every role the same", duo(&fixed("dark = \"#246\"\nlight = \"#246\"\ncard = \"light\"\ncard_hover = \"light\"\nglare = \"dark\"\naccent_dim = \"light\"\ncode_ground = \"light\""), color("#abc"))),
+    ]
+}
+
+fn report(theme: &str, scene: &str, found: &BTreeSet<String>) -> Vec<String> {
+    found.iter().map(|text| format!("{theme}, {scene}: {text}")).collect()
+}
+
+#[test]
+fn every_text_can_be_read_in_every_theme() {
+    let mut wrong = vec![];
+    for (theme, design) in themes() {
+        for (scene, set) in SCENES {
+            let mut test = TestApp::new(WINDOW);
+            test.pick(design.clone());
+            settle(&mut test);
+            set(&mut test);
+            test.frame(vec![]);
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            wrong.extend(report(theme, scene, &unreadable(&drawn, 4.4)));
+        }
+    }
+    assert!(wrong.is_empty(), "{} texts:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn every_text_can_be_read_under_the_pointer() {
+    let mut wrong = BTreeSet::new();
+    for (theme, design) in themes().into_iter().take(3) {
+        for (scene, set) in SCENES.iter().filter(|(name, _)| ["songs", "library", "settings menu", "song menu", "equalizer on", "create", "sign-in code"].contains(name)) {
+            let mut test = TestApp::new(WINDOW);
+            test.pick(design.clone());
+            settle(&mut test);
+            set(&mut test);
+            test.frame(vec![]);
+            let places: BTreeSet<_> = flat(&test.frame(vec![]))
+                .iter()
+                .filter_map(|(clip, shape)| match shape {
+                    Shape::Text(text) => Some(text.visual_bounding_rect().center()).filter(|at| clip.contains(*at)),
+                    _ => None,
+                })
+                .map(|at| (at.x as i32, at.y as i32))
+                .collect();
+            for (x, y) in places {
+                test.frame(vec![Event::PointerMoved(pos2(x as f32, y as f32))]);
+                for _ in 0..3 {
+                    test.frame(vec![]);
+                }
+                let mut found = unreadable(&test.frame(vec![]), 4.4);
+                // The heart of the liked songs steps back with its tile, as in Glass.
+                found.retain(|text| !text.starts_with(&format!("{:?}", crate::ui::icons::HEART)));
+                wrong.extend(report(theme, scene, &found));
+            }
+        }
+    }
+    let wrong: Vec<_> = wrong.into_iter().collect();
+    assert!(wrong.is_empty(), "{} texts:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn an_elements_colour_is_for_all_its_text() {
+    let elements = "[main]\nlayout = \"\"\"\ncontent queue\ncontrols settings\n\"\"\"\ncolumns = [\"1fr\", \"auto\"]\n[main.queue]\nbackground = \"panel\"\ncolor = \"#ffd000\"\n";
+    for colors in ["", "[colors]\nrecipe = \"duo\"\nsource = \"fixed\"\ndark = \"#1b1030\"\nlight = \"#d9c8ff\"\n"] {
+        let mut test = TestApp::new(WINDOW);
+        test.app.queue_open = true;
+        test.pick(read(&format!("format = 2\nname = \"Test\"\n{colors}{elements}")).unwrap());
+        let drawn = settle(&mut test);
+        let color_of = |wanted: &str| {
+            flat(&drawn).iter().find_map(|(_, shape)| match shape {
+                Shape::Text(text) if text.galley.text() == wanted => {
+                    let color = text.galley.job.sections[0].format.color;
+                    Some(if color == Color32::PLACEHOLDER { text.fallback_color } else { color })
+                }
+                _ => None,
+            })
+        };
+        let yellow = Color32::from_rgb(255, 208, 0);
+        assert_eq!(color_of("Queue"), Some(yellow), "a heading");
+        assert_eq!(color_of("Song 3"), Some(yellow));
+        let dim = color_of("Artist 3").unwrap();
+        assert!(dim.r() > dim.b() && dim.r() < 255 && dim.is_opaque(), "{dim:?}");
+        assert_eq!(color_of("Your playlists"), color_of("Morning"), "the page next to it keeps its own");
+        assert_ne!(color_of("Morning"), Some(yellow));
+        assert_ne!(look().text, yellow);
+    }
+}
+
+#[test]
+fn a_menu_of_an_element_has_the_colours_of_menus() {
+    let mut test = TestApp::new(WINDOW);
+    let text = "format = 2\nname = \"Test\"\n[colors]\nrecipe = \"duo\"\nsource = \"fixed\"\ndark = \"#1b1030\"\nlight = \"#d9c8ff\"\n\
+        [main]\nlayout = \"\"\"\nsearch\ncontent\ncontrols\nsettings\n\"\"\"\nrows = [\"44\", \"1fr\", \"60\", \"44\"]\n\
+        [main.content]\nbackground = \"#fff\"\ncolor = \"#700\"\n[main.search]\nbackground = \"#fff\"\ncolor = \"#700\"\n";
+    test.pick(read(text).unwrap());
+    test.open_songs(5);
+    let place = settle(&mut test).texts("Song 4").last().unwrap().center();
+    let menu = test.press(place, PointerButton::Secondary);
+    assert!(menu.contains("Add to queue"), "the menu is open");
+    assert_eq!(unreadable(&menu, 4.4), BTreeSet::new());
+    let colors = |drawn: &Drawn, wanted: &str| -> Vec<Color32> {
+        flat(drawn).iter().filter_map(|(_, shape)| match shape {
+            Shape::Text(text) if text.galley.text().contains(wanted) => {
+                let color = text.galley.job.sections[0].format.color;
+                Some(if color == Color32::PLACEHOLDER { text.fallback_color } else { color })
+            }
+            _ => None,
+        }).collect()
+    };
+    assert_eq!(colors(&menu, "Add to queue"), [look().text]);
+
+    let mut test = TestApp::new(WINDOW);
+    test.pick(read(text).unwrap());
+    settle(&mut test);
+    test.app.cfg.recent_searches = vec!["neon".into()];
+    test.app.focus_search(&test.ctx);
+    test.frame(vec![]);
+    let list = settle(&mut test);
+    assert_eq!(colors(&list, "neon"), [look().text]);
+    assert_eq!(unreadable(&list, 4.4), BTreeSet::new());
+}
+
+#[test]
+fn a_hovered_artist_in_glass_is_underlined_as_before() {
+    let mut test = TestApp::new(WINDOW);
+    let place = test.frame(vec![]).texts("Artist 2")[0].center();
+    test.frame(vec![Event::PointerMoved(place)]);
+    let drawn = test.frame(vec![]);
+    let text = Look::glass(Song::default()).text;
+    let lines = flat(&drawn).into_iter().filter(|(_, shape)| matches!(shape, Shape::LineSegment { points, stroke } if stroke.color == text && (points[0].y - place.y).abs() < 14.0));
+    assert_eq!(lines.count(), 1);
+}

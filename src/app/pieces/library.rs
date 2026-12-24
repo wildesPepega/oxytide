@@ -9,7 +9,7 @@ use crate::app::{
     View, LIKED_UUID,
 };
 use crate::model::Playlist;
-use crate::theme::{color, look};
+use crate::theme::{color, look, popup_look, with_look};
 use crate::ui::{self, icons, pointer_on_hover};
 
 /// Library width with covers only, and with names, both without its padding.
@@ -163,11 +163,13 @@ fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
         ui.painter().rect_filled(rect, l.round(10.0), l.card);
     }
     let art = art_rect(rect);
-    let fill = if active { color::with_alpha(l.accent, 46) } else { l.card_hover };
+    let marked = if l.duo.is_some() { l.accent_dim } else { color::with_alpha(l.accent, 46) };
+    let fill = if active { marked } else { l.card_hover };
+    let under = l.background.blend(if active { l.card_hover } else { l.card }).blend(fill);
     ui.painter().rect_filled(art, l.round(8.0), fill);
     ui.painter().rect_stroke(art, l.round(8.0), egui::Stroke::new(l.border, if active { color::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
     let (color, family) = if active { (l.accent, ui::fill_family()) } else { (l.text, egui::FontFamily::Proportional) };
-    ui::paint_icon(ui.painter(), art.center(), icons::HOUSE, 24.0, color, family);
+    ui::paint_icon(ui.painter(), art.center(), icons::HOUSE, 24.0, l.ink(color, under), family);
     if reveal > 0.05 {
         let fade = color::with_alpha(if active { l.accent } else { l.text }, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
         ui.painter().text(
@@ -226,6 +228,8 @@ fn library_row(
         }
     }
 
+    // The bars lie on a cover under a black veil.
+    let bars = l.ink(l.accent, Color32::from_gray(70));
     let mut action = None;
     if over_art {
         // collapsed: a click opens the playlist (a quick second click plays
@@ -236,10 +240,10 @@ fn library_row(
                 action = Some(PlAction::Play);
             }
         } else if st.playing_here {
-            playing_bars(ui, art.center(), 22.0, l.accent, &st.bars, st.playing);
+            playing_bars(ui, art.center(), 22.0, bars, &st.bars, st.playing);
         }
     } else if st.playing_here {
-        playing_bars(ui, art.center(), 22.0, l.accent, &st.bars, st.playing);
+        playing_bars(ui, art.center(), 22.0, bars, &st.bars, st.playing);
     }
 
     let text_rect = egui::Rect::from_min_max(
@@ -259,7 +263,7 @@ fn library_row(
     child.add(egui::Label::new(if highlight { ui::strong(t) } else { t }).truncate());
     child.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(fade(l.text_dim))).truncate());
 
-    resp.context_menu(|ui| playlist_menu(ui, st, &mut action));
+    resp.context_menu(|ui| with_look(popup_look(), || playlist_menu(ui, st, &mut action)));
     if action.is_none()
         && resp.clicked() {
             action = Some(PlAction::Open);

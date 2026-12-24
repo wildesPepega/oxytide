@@ -8,7 +8,7 @@ use super::{first, piece_id};
 use crate::app::{App, REWIND_CALL_AFTER, REWIND_CALL_FOR, SEARCH_HINTS};
 use crate::link;
 use crate::theme::parts::Element;
-use crate::theme::{color, look};
+use crate::theme::{color, look, popup_look, with_look};
 use crate::ui::{self, icons, pointer_on_hover};
 
 /// Height of the search field and the header buttons.
@@ -109,7 +109,7 @@ impl App {
                 resp.request_focus();
             }
         }
-        self.recent_dropdown(ui.ctx(), field, &resp);
+        with_look(popup_look(), || self.recent_dropdown(ui.ctx(), field, &resp));
         if resp.changed() {
             if link::parse(&self.search_query).is_some() {
                 // a pasted link is looked up right away instead of waiting for a pause
@@ -191,5 +191,5 @@ pub fn top_tile(
     painter.rect_stroke(tile, radius, egui::Stroke::new(l.border, edge), egui::StrokeKind::Inside);
     // the icon takes a little of the accent too
     let ink = if active { color } else { color::lerp_color(color, l.accent, if hovered { 0.5 } else { 0.3 }) };
-    ui::paint_icon(painter, tile.center(), icon, size, ink, family);
+    ui::paint_icon(painter, tile.center(), icon, size, l.ink(ink, l.background.blend(fill)), family);
 }

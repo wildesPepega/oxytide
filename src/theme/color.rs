@@ -4,6 +4,8 @@ use super::Song;
 
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(166, 227, 161); // green
 pub(super) const DEFAULT_TINT: Color32 = Color32::from_rgb(17, 18, 28);
+/// Below this saturation a colour is a grey.
+const GREY: f32 = 0.22;
 
 /// Translucent colour, usable in `const` (premultiplies by hand).
 pub const fn glass(alpha: u8, r: u8, g: u8, b: u8) -> Color32 {
@@ -80,7 +82,7 @@ pub fn theme_for(palette: [Color32; 3]) -> Song {
     // brightness of the backdrop the palette would give
     let mean = palette.iter().map(|c| luminance(*c)).sum::<f32>() / 3.0;
     let light = ((mean - 0.18) / 0.45).clamp(0.0, 1.0);
-    if s < 0.22 {
+    if s < GREY {
         // a grey or washed-out cover: nothing to follow
         return Song { light, ..default };
     }
@@ -108,6 +110,97 @@ pub fn lerp_song(from: Song, to: Song, t: f32) -> Song {
         tint: lerp_color(from.tint, to.tint, t),
         light: from.light + (to.light - from.light) * t,
     }
+}
+
+/// The three colours of the recipe "duo". In a light theme `dark` is the lighter one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Duo {
+    pub dark: Color32,
+    pub mid: Color32,
+    pub light: Color32,
+}
+
+/// The colours for a cover, or `None` if it is grey.
+pub fn duo_for(palette: [Color32; 3]) -> Option<Duo> {
+    // A palette with fewer than three colours is filled up with the default ones.
+    let is_filler = |color: &Color32| DEFAULT_PALETTE.contains(color);
+    let (hue, saturation, lightness) = to_hsl(palette[0]);
+    if is_filler(&palette[0]) || saturation < GREY {
+        return None;
+    }
+    let distance = |other: f32| {
+        let apart = (other - hue).abs();
+        apart.min(1.0 - apart)
+    };
+    let other = palette
+        .into_iter()
+        .filter(|color| !is_filler(color))
+        .map(to_hsl)
+        .max_by(|a, b| (a.1 * distance(a.0)).total_cmp(&(b.1 * distance(b.0))));
+    let (light_hue, light_saturation, mut light_lightness) = other.filter(|own| distance(own.0) > 0.0).unwrap_or((hue, saturation, lightness));
+
+    let dark_lightness = (lightness * 0.25).clamp(0.08, 0.16);
+    let dark = from_hsl(hue, saturation, dark_lightness);
+    let mut light = from_hsl(light_hue, light_saturation, light_lightness);
+    while contrast(light, dark) < 7.0 && light_lightness < 1.0 {
+        light_lightness = (light_lightness + 0.01).min(1.0);
+        light = from_hsl(light_hue, light_saturation, light_lightness);
+    }
+    Some(Duo { dark, mid: from_hsl(hue, saturation, f32::midpoint(dark_lightness, light_lightness)), light })
+}
+
+impl Duo {
+    /// Three colours for the wallpaper.
+    pub fn wallpaper(self) -> [Color32; 3] {
+        [self.mid, lerp_color(self.mid, self.light, 0.35), lerp_color(self.mid, self.dark, 0.5)]
+    }
+}
+
+/// The colours of the cover if it has any, as light or dark a theme as the file's `fixed` ones.
+pub fn duo_like(fixed: Duo, cover: Option<[Color32; 3]>) -> Duo {
+    let Some(own) = cover.and_then(duo_for) else { return fixed };
+    if luminance(fixed.dark) > luminance(fixed.light) {
+        Duo { dark: own.light, light: own.dark, ..own }
+    } else {
+        own
+    }
+}
+
+pub fn lerp_duo(from: Duo, to: Duo, t: f32) -> Duo {
+    Duo {
+        dark: lerp_color(from.dark, to.dark, t),
+        mid: lerp_color(from.mid, to.mid, t),
+        light: lerp_color(from.light, to.light, t),
+    }
+}
+
+/// The contrast text needs.
+pub const READABLE: f32 = 4.5;
+
+/// `text`, moved as little as possible towards black or white until it can be read on `ground`.
+pub fn readable(text: Color32, ground: Color32) -> Color32 {
+    readable_on(text, &[ground]).unwrap_or(text)
+}
+
+/// The same for several grounds at once, if there is such a colour.
+pub fn readable_on(text: Color32, grounds: &[Color32]) -> Option<Color32> {
+    let can_be_read = |text: Color32| grounds.iter().all(|ground| contrast(text, *ground) >= READABLE);
+    if can_be_read(text) {
+        return Some(text);
+    }
+    let moved = [Color32::BLACK, Color32::WHITE].into_iter().filter(|end| can_be_read(*end)).map(|end| {
+        let (mut too_near, mut far_enough) = (0.0, 1.0);
+        for _ in 0..8 {
+            let between = f32::midpoint(too_near, far_enough);
+            if can_be_read(lerp_color(text, end, between)) {
+                far_enough = between;
+            } else {
+                too_near = between;
+            }
+        }
+        lerp_color(text, end, far_enough)
+    });
+    moved.min_by(|a, b| color_dist(text, *a).total_cmp(&color_dist(text, *b)))
 }
 
 /// Wallpaper colours used while nothing is playing.
@@ -258,6 +351,85 @@ mod tests {
         let a_dark = Look::glass(dark).panel.a();
         let a_bright = Look::glass(bright).panel.a();
         assert!(a_bright > a_dark + 30, "{a_bright} vs {a_dark}");
+    }
+
+    /// Always the same colours, for any `seed` but zero.
+    fn colours(mut seed: u64) -> impl FnMut() -> Color32 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let [r, g, b, ..] = seed.to_be_bytes();
+            Color32::from_rgb(r, g, b)
+        }
+    }
+
+    #[test]
+    fn light_can_be_read_on_dark() {
+        let mut next = colours(7);
+        let palettes: Vec<_> = (0..2000).map(|_| [next(), next(), next()]).collect();
+        let duos: Vec<_> = palettes.iter().filter_map(|palette| Some((palette, duo_for(*palette)?))).collect();
+        assert!(duos.len() > 1500, "only {} are not grey", duos.len());
+        for (palette, duo) in duos {
+            assert!(contrast(duo.light, duo.dark) >= 7.0, "{palette:?} {duo:?}");
+            let [dark, mid, light] = [duo.dark, duo.mid, duo.light].map(|c| to_hsl(c).2);
+            assert!((0.075..=0.165).contains(&dark), "{palette:?} {duo:?}");
+            assert!((mid - (dark + light) / 2.0).abs() < 0.01, "{palette:?} {duo:?}");
+        }
+    }
+
+    #[test]
+    fn a_duo_has_the_hues_of_the_cover() {
+        let hue = |c| to_hsl(c).0;
+        let near = |a: f32, b: f32| { let d = (a - b).abs(); d.min(1.0 - d) < 0.02 };
+        let [blue, violet, orange] = [(60, 90, 185), (100, 80, 185), (185, 120, 40)].map(|(r, g, b)| Color32::from_rgb(r, g, b));
+        let duo = duo_for([blue, violet, orange]).unwrap();
+        assert!(near(hue(duo.dark), hue(blue)) && near(hue(duo.mid), hue(blue)) && near(hue(duo.light), hue(orange)), "{duo:?}");
+        assert!((to_hsl(duo.mid).1 - to_hsl(blue).1).abs() < 0.02, "the main colour's saturation");
+
+        // The palette of a cover with one colour is filled up with colours that are not in it.
+        let duo = duo_for([orange, DEFAULT_PALETTE[0], DEFAULT_PALETTE[1]]).unwrap();
+        assert!(near(hue(duo.light), hue(orange)), "{duo:?}");
+    }
+
+    #[test]
+    fn a_grey_cover_has_no_duo() {
+        let grey: Vec<u8> = (0..64 * 64_u32).flat_map(|i| [(i % 200) as u8, (i % 200) as u8, (i % 200) as u8, 255]).collect();
+        assert_eq!(duo_for(palette_from_rgba(&grey, 64, 64)), None);
+        assert_eq!(duo_for(flat(Color32::from_rgb(120, 124, 122))), None);
+    }
+
+    #[test]
+    fn unreadable_text_is_moved_until_it_can_be_read() {
+        let mut next = colours(11);
+        for _ in 0..2000 {
+            let (text, ground) = (next(), next());
+            let moved = readable(text, ground);
+            assert!(contrast(moved, ground) >= READABLE, "{text:?} on {ground:?} became {moved:?}");
+            if contrast(text, ground) >= READABLE {
+                assert_eq!(moved, text);
+            } else {
+                assert!(contrast(moved, ground) < READABLE + 0.5, "{text:?} on {ground:?} went too far: {moved:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_goes_where_the_step_is_smaller() {
+        let yellow = Color32::from_rgb(249, 226, 175);
+        assert!(luminance(readable(yellow, Color32::from_rgb(244, 239, 230))) < luminance(yellow));
+        assert!(luminance(readable(Color32::from_gray(60), Color32::from_gray(20))) > luminance(Color32::from_gray(60)));
+        let grey = Color32::from_gray(118);
+        assert!(luminance(readable(Color32::from_gray(130), grey)) > luminance(grey));
+        assert!(luminance(readable(Color32::from_gray(100), grey)) < luminance(grey));
+    }
+
+    #[test]
+    fn no_text_can_be_read_on_black_and_white() {
+        let grey = Color32::from_gray(70);
+        assert_eq!(readable_on(grey, &[Color32::BLACK, Color32::WHITE]), None);
+        let moved = readable_on(grey, &[Color32::BLACK, Color32::from_gray(60)]).unwrap();
+        assert!(contrast(moved, Color32::BLACK) >= READABLE && contrast(moved, Color32::from_gray(60)) >= READABLE);
     }
 
     #[test]
