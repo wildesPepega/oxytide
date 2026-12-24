@@ -327,7 +327,7 @@ impl App {
                 }
                 if creator && m.sender != me {
                     let k = egui::Rect::from_center_size(egui::pos2(rect.right() - 20.0, y), egui::vec2(28.0, 28.0));
-                    let kr = ui.interact(k, egui::Id::new(("jam_kick", m.sender)), egui::Sense::click());
+                    let kr = ui.interact(k, ui.id().with(("jam_kick", m.sender)), egui::Sense::click());
                     pointer_on_hover(&kr);
                     let color = if kr.hovered() { l.danger } else { l.text_dim };
                     ui::paint_icon(ui.painter(), k.center(), icons::USER_MINUS, 16.0, color, egui::FontFamily::Proportional);

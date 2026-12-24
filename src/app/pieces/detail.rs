@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn a_low_window_keeps_the_large_cover_inside() {
-        // The window, the cover, and the room for the words.
+        // The window, the cover if it is larger than 60, and the room for the words.
         let windows = [
             ((960.0, 600.0), Some(223.0), 223.0),
             ((700.0, 500.0), Some(123.0), 180.0),
