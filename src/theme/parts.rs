@@ -207,12 +207,20 @@ impl Piece {
 
     /// Whether it gets as high (`is_row`) or as wide as its area, whatever that is.
     pub fn fills(&self, is_row: bool) -> bool {
+        self.is_large(is_row)
+            || match (self.element, &self.options) {
+                (Element::Cover, Options::Cover { size, .. }) => size.is_share(),
+                (Element::Search | Element::Seek, _) => !is_row,
+                _ => self.style.size == Some(TextSize::Fit),
+            }
+    }
+
+    /// Whether it should get all the room there is, because it is a list or a page.
+    pub fn is_large(&self, is_row: bool) -> bool {
         match (self.element, &self.options) {
             (Element::Content, _) | (Element::Lyrics, Options::Lyrics(LyricsStyle::Column)) => true,
-            (Element::Cover, Options::Cover { size, .. }) => size.is_share(),
-            (Element::Search | Element::Seek, _) => !is_row,
             (Element::Nav | Element::Queue, _) => is_row,
-            _ => self.style.size == Some(TextSize::Fit),
+            _ => false,
         }
     }
 

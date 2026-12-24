@@ -156,9 +156,29 @@ pub mod tests {
         if let Some(line) = advice.strip_prefix("write ") {
             return text.replace(&format!("[{group}]\n"), &format!("[{group}]\n{line}\n"));
         }
-        let size = if advice.contains("\"1fr\"") { Some("\"1fr\"") } else { advice.split_once("such as ").map(|(_, size)| size) };
-        let size = size.unwrap_or_else(|| panic!("what to write? {warning}"));
+        let size = match advice {
+            _ if advice.contains("\"1fr\"") => "\"1fr\"",
+            _ if advice.contains("column a size in points") => "600",
+            _ if advice.contains("row a size in points") => "400",
+            _ => panic!("what to write? {warning}"),
+        };
         text.replacen("\"auto\"", size, 1)
+    }
+
+    fn warned(text: &str) -> Vec<String> {
+        let design = read(text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
+        design.warnings.iter().map(ToString::to_string).collect()
+    }
+
+    /// Where everything would be without more room for the page.
+    fn unscaled(text: &str, now_open: bool) -> Vec<(String, Rect)> {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.pick(read(text).unwrap());
+        (test.app.now_open, test.app.queue_open) = (now_open, true);
+        for _ in 0..10 {
+            test.frame(vec![]);
+        }
+        test.app.rects.unscaled.clone()
     }
 
     #[test]
@@ -177,6 +197,8 @@ pub mod tests {
             ("inner", "layout = \"title artist\"\ncolumns = [\"auto\", \"auto\"]\nrows = [\"auto\"]"),
             ("inner", "layout = \"title seek\"\ncolumns = [\"auto\", \"auto\"]\nrows = [\"auto\"]"),
             ("inner", "layout = \"title artist\"\ncolumns = [\"50%\", \"50%\"]\nrows = [\"50%\"]"),
+            ("inner", "layout = \"\"\"\ntitle\nartist\ntime\nstatus\nseek\nhome\ntitle-y\nartist-y\n\"\"\""),
+            ("inner", "padding = 12\nrow_gap = 20\ncolumn_gap = 20\nlayout = \"cover title\""),
         ];
         let cases: Vec<(String, String)> = elements.chain(more.map(|(name, keys)| (name.to_owned(), keys.to_owned()))).collect();
         let mut wrong = vec![];
@@ -191,30 +213,16 @@ pub mod tests {
                 let text = format!(
                     "format = 2\nname = \"Test\"\n[{view}]\n{key} = [\"1fr\", \"auto\"]\nlayout = \"\"\"\n{outer}\n\"\"\"\n[{view}.bar]\nlayout = \"\"\"\n{inner}\n\"\"\"\n[{view}.{name}]\n{keys}\n"
                 );
-                let warned = |text: &str| -> Vec<String> {
-                    let design = read(text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
-                    design.warnings.iter().map(ToString::to_string).collect()
-                };
                 let warnings = warned(&text);
                 assert_eq!(warnings.len(), 1, "{warnings:?}\n{text}");
                 let group = format!("{view}.bar");
                 let changed = advised(&text, &group, &warnings[0]);
                 assert_eq!(warned(&changed), Vec::<String>::new(), "{changed}");
-                let places = |text: &str| {
-                    let mut test = TestApp::new(vec2(1440.0, 900.0));
-                    test.pick(read(text).unwrap());
-                    test.app.now_open = of_detail;
-                    test.app.queue_open = true;
-                    for _ in 0..10 {
-                        test.frame(vec![]);
-                    }
-                    test.app.rects.unscaled.clone()
-                };
                 let size = |places: &[(String, Rect)], name: &str| {
                     let size = places.iter().find(|(other, _)| other == name).map_or(Vec2::ZERO, |(_, rect)| rect.size());
                     if is_wide { size.x } else { size.y }
                 };
-                let [before, after] = [&text, &changed].map(|text| places(text));
+                let [before, after] = [&text, &changed].map(|text| unscaled(text, of_detail));
                 let full = if is_wide { 1440.0 } else { 900.0 };
                 if size(&before, "bar") < full * 0.95 {
                     wrong.push(format!("{name} {keys:?} {key}: warned of without a reason, {}", size(&before, "bar")));
@@ -222,6 +230,19 @@ pub mod tests {
                 if size(&after, "bar") > full * 0.6 || ["controls", "settings"].iter().any(|name| size(&after, name) < 20.0) {
                     wrong.push(format!("{name} {keys:?} {key}: {after:?} after {}", warnings[0]));
                 }
+            }
+        }
+
+        // A group alone in its view fills the window, and still does so afterwards.
+        for (key, between) in [("columns", " "), ("rows", "\n")] {
+            let inner = ["cover", "title", "controls"].join(between);
+            let text = format!("format = 2\nname = \"Test\"\n[detail]\n{key} = [\"auto\"]\nlayout = \"bar\"\n[detail.bar]\nlayout = \"\"\"\n{inner}\n\"\"\"\n");
+            let warnings = warned(&text);
+            assert_eq!(warnings.len(), 1, "{warnings:?}\n{text}");
+            let changed = advised(&text, "detail.bar", &warnings[0]);
+            assert_eq!(warned(&changed), Vec::<String>::new(), "{changed}");
+            if unscaled(&text, true) != unscaled(&changed, true) {
+                wrong.push(format!("alone, {key}: {:?} after {}", unscaled(&changed, true), warnings[0]));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

@@ -168,7 +168,7 @@ A length is a number of points, `vw`, `vh` or `%`. Columns and rows can have all
 - In an `auto` row, a group with an `fr` row takes all the room that is left, and everything else has to shrink. Rows that you leave out are `"1fr"`, so a group in an `auto` row needs `rows` of its own, such as `rows = ["auto", "auto"]`. The same goes for columns. Oxytide warns you if they are missing.
 - `auto` columns get their room from left to right. With `columns = ["auto", "1fr", "auto"]`, a long title in the first column leaves almost nothing for the other two. Put the title into the `fr` column.
 
-`content`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width. Give their column or row `fr` or a fixed size. The same goes for a group with one of them in it, or with a text that has `size = "fit"`.
+`content`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width, `nav` and `queue` in height. Give their column or row `fr` or a fixed size. The same goes for a group with one of them in it, or with a text that has `size = "fit"`.
 
 ### Small windows
 

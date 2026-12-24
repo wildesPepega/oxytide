@@ -529,7 +529,7 @@ impl<'a> Reader<'a> {
             cells.push(Cell { name, columns, rows, what });
         }
         self.check_fitted(walk, &cells, &columns, &rows)?;
-        self.warn_of_shares(walk, &cells, &columns, &rows);
+        self.warn_of_shares(walk, depth, &cells, &columns, &rows);
         Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells, fitted: [None, None] })
     }
 
@@ -634,7 +634,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Sizes that are left out are `1fr`, and an `auto` track gives those all there is.
-    fn warn_of_shares(&mut self, walk: &Walk<'a>, cells: &[Cell], columns: &[Size], rows: &[Size]) {
+    fn warn_of_shares(&mut self, walk: &Walk<'a>, depth: usize, cells: &[Cell], columns: &[Size], rows: &[Size]) {
         for cell in cells {
             let What::Group(inner, _) = &cell.what else { continue };
             let Ok(Some(section)) = self.section(&walk.section, &cell.name, &format!("[{}.{}]", walk.name, cell.name)) else { continue };
@@ -643,14 +643,14 @@ impl<'a> Reader<'a> {
                 if section.get(key).is_some() || !is_measured {
                     continue;
                 }
-                let count = inner.tracks(is_row).len();
+                // In a group, a share would only move the question to the track around it.
+                let is_alone = depth == 0 && sizes.len() == 1;
                 let advice = if inner.can_be_auto(is_row) {
-                    format!("write {key} = [{}]", vec!["\"auto\""; count].join(", "))
-                } else if has(inner, &|piece| piece.element == Element::Content) {
+                    format!("write {key} = [{}]", vec!["\"auto\""; inner.tracks(is_row).len()].join(", "))
+                } else if is_alone || has(inner, &|piece| piece.is_large(is_row)) {
                     format!("give the {kind} \"1fr\" instead")
                 } else {
-                    let points = if is_row { (50 * count).max(100) } else { (100 * count).max(300) };
-                    format!("give the {kind} a size in points instead, such as {points}")
+                    format!("give the {kind} a size in points instead, enough for all that is in the group")
                 };
                 let text = format!("{} has no \"{key}\", so it takes all the room of its \"auto\" {kind}; {advice}", section.path);
                 self.warn(section.at, text);
@@ -1968,11 +1968,23 @@ settings
         let advice = |text: &str| -> Vec<String> { found(text).iter().filter_map(|text| Some(text.split_once("; ")?.1.to_owned())).collect() };
         let column = "columns = [\"auto\"]\nrows = [\"1fr\", 90]";
         let wide = main(column, "layout = \"\"\"\nsearch search\ncontrols settings\n\"\"\"");
-        assert_eq!(advice(&wide), ["give the column a size in points instead, such as 300"], "two \"auto\" would be narrow for the search");
-        let page = "format = 2\nname = \"Test\"\n[main]\ncolumns = [\"auto\"]\nlayout = \"bar\"\n[main.bar]\nlayout = \"\"\"\ncontent content\ncontrols settings\n\"\"\"";
+        const POINTS: &str = "a size in points instead, enough for all that is in the group";
+        assert_eq!(advice(&wide), ["give the column \"1fr\" instead"], "it is the only column");
+        let wide = wide.replace("columns = [\"auto\"]", "columns = [\"auto\", \"1fr\"]").replace("content\nbar", "content content\nbar title");
+        assert_eq!(advice(&wide), [format!("give the column {POINTS}")], "two \"auto\" would be narrow for the search");
+        let page = "format = 2\nname = \"Test\"\n[main]\ncolumns = [\"auto\", 90]\nlayout = \"bar title\"\n[main.bar]\nlayout = \"\"\"\ncontent content\ncontrols settings\n\"\"\"";
         assert_eq!(advice(page), ["give the column \"1fr\" instead"]);
-        let rows = main(auto, "layout = \"\"\"\ncover\ntitle\nartist\ntime\nseek\nstatus\ncontrols\nsettings\n\"\"\"");
-        assert_eq!(advice(&rows), ["give the row a size in points instead, such as 400"], "100 would be 12.5 for each");
+        let rows = |first: &str| main(auto, &format!("layout = \"\"\"\n{first}\ncontrols\nsettings\n\"\"\""));
+        assert_eq!(advice(&rows("cover")), [format!("give the row {POINTS}")]);
+        for filling in ["nav", "queue", "lyrics"] {
+            assert_eq!(advice(&rows(filling)), ["give the row \"1fr\" instead"], "{filling}");
+        }
+
+        let detail = |outer: &str, more: &str| format!("format = 2\nname = \"Test\"\n[detail]\n{outer}\n[detail.bar]\nlayout = \"\"\"\ncover\ntitle\ncontrols\n\"\"\"\n{more}");
+        assert_eq!(advice(&detail("rows = [\"auto\"]\nlayout = \"bar\"", "")), ["give the row \"1fr\" instead"], "it fills the window, as it should");
+        // Around this one is another "auto", which would then take everything.
+        let deeper = detail("rows = [\"auto\", \"1fr\"]\nlayout = \"\"\"\nouter\nlyrics\n\"\"\"", "[detail.outer]\nrows = [\"auto\"]\nlayout = \"bar\"");
+        assert_eq!(advice(&deeper), [format!("give the row {POINTS}")]);
     }
 
     const DOCUMENTATION: &str = include_str!("../../API.md");
