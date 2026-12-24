@@ -360,14 +360,21 @@ playhead = "34%"
   elements share one card. Groups can be nested three deep.
 - Every name may appear once per view. To show an element twice, add a word after
   a hyphen: `cover-large` is a second `cover` with its own section
-  `[detail.cover-large]`.
+  `[detail.cover-large]`. Only `content` cannot be drawn twice.
+- A drawing with its groups has at most 64 elements and 64 groups. Each narrow
+  drawing counts on its own.
 - `columns` and `rows` give one size per column and row: a number (points), `vw`,
   `vh`, `%` of the surrounding drawing, `auto` (as large as the element needs),
   `auto(cover-large)` (as large as that one element needs, whatever else is there),
   `fr` (a share of what is left), or `clamp(280, 42%, 560)` with a smallest,
   a wanted and a largest size.
+- `auto` measures what lies in that column or row alone. An element that covers
+  several is not measured. An empty group with a column of 180 therefore means
+  "at least 180 wide".
 - A column or row that is `auto` and empty takes no room, and neither does the gap
   next to it. A closed queue panel disappears this way.
+- A cover is never larger than its area. In a low window Glass's large cover
+  shrinks, but the words below it keep 180 points of width, or the room there is.
 - An element is clipped to its area. Only `relief` may paint beyond it, below the
   other elements. Text that does not fit ends in "…".
 - `[[main.narrow]]` and `[[detail.narrow]]` give another drawing below a width:
@@ -416,7 +423,9 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | `close` | | yes | Closes the detail view |
 
 Every element takes the common keys `font`, `size`, `color`, `background`,
-`radius`, `border`, `padding`, `align` and `valign`. `background` in `[main]` and
+`radius`, `border`, `padding`, `align` and `valign`. A text `size` is at most 400
+points, and a view with its narrow drawings has at most two different sizes above
+100, because every large size costs a lot of memory. `background` in `[main]` and
 `[detail]` is a colour, `flood` (main only), `cover` (the blurred cover) or
 `fluid` (today's drifting gradient).
 

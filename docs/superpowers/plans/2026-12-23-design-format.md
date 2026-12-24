@@ -1,7 +1,5 @@
 # Theme Format Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** One TOML file describes the arrangement, colours, fonts and shapes of the window. Today's look becomes such a file, and users can copy it, change it and see the change when they save.
 
 **Architecture:** `src/theme/` reads a file into a `Design`: colours plus one drawing per view. `src/theme/layout.rs` turns a drawing and a window size into rectangles without touching egui's `Ui`. `src/app/pieces/` has one function per element, and `App::update` draws whatever the drawing names. The shipped `glass.toml` goes through the same reader as a user's file.
@@ -40,7 +38,7 @@ Part A moves about 2,000 lines out of `src/app.rs`. It can be checked pixel by p
 2. **Things from later steps.** `flood`, `relief`, `timeline`, `levels`, `follow`, `[motion]` and `nav` with `style = "text"` are known names. A file that uses one is refused with `line 12: "relief" needs a newer version of Oxytide`. `[motion]` is only a warning, because nothing breaks without it.
 3. **The drawer moves here from step 5.** Without it, a theme with no `queue`, `tabs` or `nav` would lose functions.
 4. **No `nav`.** "Playlists" in the settings menu opens the library in the drawer. Step 4 replaces that with the wall of covers.
-5. **`auto(name)`** is a new size: as large as that one element needs. Glass needs it for the large cover, whose size depends on width and height, with the title below exactly as wide.
+5. **`auto(name)`** is a new size: as large as that one element needs. It was meant for Glass's large cover, but there the title below became unreadable in low windows. Glass uses `auto` with an empty group of 180 points instead.
 6. **Colour names.** `background`, `color` and `border_color` take every role of `[colors]` by name, not just `dark`, `mid` and `light`.
 7. **Fonts.** Unbounded and Onest are added with Flood in step 4, the first theme that uses them. Until then `family` is `"Default"` or a file in the themes folder.
 8. **`API.md`** describes the format in Part B, not in step 6, because users can write such files from then on.
@@ -50,8 +48,8 @@ Part A moves about 2,000 lines out of `src/app.rs`. It can be checked pixel by p
 1. A font file is damaged but has the right ending: egui panics on it, so Oxytide must check it first and use the default font (Task 10, `a_broken_font_never_reaches_egui`).
 2. An editor saves in two steps, so the file is empty or half written for a moment: the last good theme stays and no toast flashes (Task 11, `a_half_written_file_is_not_a_problem_yet`).
 3. The user deletes or renames the theme in use while the app runs: the look stays until the next start, then the default is used (Task 11, `a_deleted_theme_stays_until_the_next_start`).
-4. The window is very low or narrow: no rectangle has a negative size or lies outside, and play stays clickable (Task 2, `nothing_ends_up_outside_the_window`; Task 9, `play_is_the_last_button_to_go`).
-5. The queue opens or the detail view opens while a slider is dragged: the drag ends cleanly, because every element keeps its egui id in both views (Task 5, `controls_have_the_same_ids_in_both_views`).
+4. The window is very low or narrow: no rectangle has a negative size or lies outside, and play stays clickable (Task 2, `nothing_ends_up_outside_the_window`; Task 6, `play_can_be_clicked_in_every_window`; Task 9, `play_is_the_last_button_to_go`).
+5. The queue opens or the detail view opens while a slider is dragged: the drag ends cleanly, because every element keeps its egui id in both views (Task 5, `controls_have_the_same_ids_in_both_views`; Task 6, `a_drag_on_the_seek_bar_goes_on_while_the_view_changes`).
 
 ## Files
 
@@ -261,7 +259,7 @@ padding = [12, 8]
 
 [main.content]
 background = "panel"
-padding = [18, 8]
+padding = [18, 26]
 
 [main.queue]
 background = "panel"
@@ -367,16 +365,20 @@ style = "switch"
 [detail.art]
 valign = "center"
 padding = [7, 20, 11, 20]
-row_gap = 16
-columns = ["1fr", "auto(cover-large)", "1fr"]
-rows = ["auto", "76"]
+columns = ["1fr", "auto", "0", "1fr"]
+rows = ["auto", "16", "76"]
 layout = """
-. cover-large .
-. words-large .
+. cover-large .           .
+. at-least    .           .
+. words-large words-large .
 """
 
+[detail.at-least]
+columns = ["180"]
+layout = "."
+
 [detail.cover-large]
-size = "clamp(180, 100%, 620)"
+size = 620
 radius = 14
 effects = true
 
@@ -541,9 +543,9 @@ Expected: everything moved, nothing overlaps, menus and toast are next to their 
 - [ ] **Step 2: Tray.** With `OXYTIDE_DEMO_TRAY` and `close_to_tray` on, close the window and open it through the test instance's own tray icon. Expected: the same picture as before.
 - [ ] **Step 3: CPU.** Measure `today-main` and the full-screen player in release builds of `feat/design-roles` and this branch, in the order old, new, new, old, about a minute each. Use `probe/measure.sh` from the branch `probe/flood`, and cherry-pick commit `2fe8bbe` into two throwaway worktrees for it.
 Expected: at most 5 % above the old value, or within its spread. If it is more, keep the result of `arrange` until the window's size, `sidebar_t`, the queue panel, the song or the design changes.
-- [ ] **Step 4: Review.** One fresh reviewer (Opus) over the whole part, with this plan's Review Focus.
+- [ ] **Step 4: Review.** Someone who did not write the code reviews the whole part, with this plan's Review Focus.
 - [ ] **Step 5: All checks**, `nix flake check -L` included. Expected: pass.
-- [ ] **Step 6: Open the pull request** against `wildesPepega/oxytide` once #7 is merged. It says that nothing looks different yet and how that was checked. It is not merged by us.
+- [ ] **Step 6: Open the pull request** against `wildesPepega/oxytide` once #7 is merged. It says that nothing looks different yet and how that was checked.
 
 ---
 
@@ -584,7 +586,7 @@ Default of each role under `recipe = "duo"`, where a percentage is an opacity: `
 
 **Files:** Modify `src/app/pieces/*.rs`, `src/theme/read.rs`. Create `src/theme/testdata/board.toml`.
 
-- `title` and `artist`: `size = "fit"` is the largest size at which the text fills at most the area's width and height, in steps of 4 points, at least 12.
+- `title` and `artist`: `size = "fit"` is the largest size at which the text fills at most the area's width and height, in steps of 4 points, at least 12. Sizes above 100 cost memory in every font they are drawn with, so one view keeps to the limit of two of them, fitted ones included, also while the window is resized.
 - `time`: `1:23 / 3:46`. `status`: `show` picks from `quality`, `crossfade`, `jam`.
 - `controls`: any order and choice of `buttons`, including all eight in one row.
 - `content`: `rows = "covers"` gives song rows of 46 points with a cover of 36. `"text"` is today's list and the default.
@@ -730,11 +732,11 @@ pub fn copy(dir: &Path, name: &str, text: &str) -> io::Result<String>; // the ne
 
 **Files:** Modify `API.md`, `README.md`. Create `examples/themes/board.toml` (from the test data; the tests read it from there afterwards).
 
-- [ ] **Step 1: Write the format's section in `API.md`:** an example, the drawing, all sizes, a table of the elements with their options and defaults, the common keys, all colour roles with their defaults, fonts, limits, what is refused and what only warned about. The colour themes keep their section. The text goes through the `humanizer` skill.
+- [ ] **Step 1: Write the format's section in `API.md`:** an example, the drawing, all sizes, a table of the elements with their options and defaults, the common keys, all colour roles with their defaults, fonts, limits, what is refused and what only warned about. The colour themes keep their section.
 - [ ] **Step 2: Write the test `the_documentation_knows_every_key`.** It reads `API.md` and looks for every element, option, common key and role that the reader accepts. Run it, watch it fail with one name taken out of the table, put the name back.
 - [ ] **Step 3: Compare the pictures** of Glass and the three colour themes with those from before Part A. Expected: within their limits, apart from `settings-appearance`, which has the new picker.
 - [ ] **Step 4: CPU**, as in Task 6, for Glass and Board. Expected: Glass as in Task 6; Board at most 10 % above it.
-- [ ] **Step 5: Review** by a fresh reviewer (Opus) with this plan's Review Focus and the anti-goals of the spec, and `gemini-review` as a second one.
+- [ ] **Step 5: Review** by two people who did not write the code, with this plan's Review Focus and the anti-goals of the spec.
 - [ ] **Step 6: All checks**, `nix flake check -L` included. Expected: pass.
 - [ ] **Step 7: Open the pull request** with two pictures, Glass and Board. It is not merged by us.
 - [ ] **Step 8: Clean up.** Switch the Hyprland rule off, stop the test instances by PID, remove `~/.cache/scratch/format` and the throwaway worktrees.
