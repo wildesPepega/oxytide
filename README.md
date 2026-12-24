@@ -41,7 +41,7 @@
 **Looks**
 
 - **Full-screen player:** the cover is a 3D plate that tilts towards your mouse and is mirrored on the floor below. A new song takes over the cover with one of a dozen effects, from a gentle wave to an explosion. Synced lyrics and credits sit beside it.
-- **Colours from the cover:** accent, panels and menus take the colours of the playing cover. You can also use a theme file of your own.
+- **Colours from the cover:** accent, panels and menus take the colours of the playing cover. You can also use a [theme of your own](API.md#themes), from a few colours to a whole design.
 - **Animated covers** play in the full-screen player when TIDAL has a video for the album.
 
 **On your desktop**
@@ -76,6 +76,25 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 **Nix** (NixOS, nix-darwin or Nix with flakes anywhere): `nix run github:wildesPepega/oxytide` starts it. On NixOS, add the flake to your inputs, import `oxytide.nixosModules.default` and set `programs.oxytide.enable = true;`. The NixOS firewall blocks jams on the local network; `programs.oxytide.openFirewall = true;` lets them through. With nix-darwin or home-manager, put `oxytide.packages.${pkgs.stdenv.hostPlatform.system}.default` into `environment.systemPackages` or `home.packages`, or apply `oxytide.overlays.default`, which adds `pkgs.oxytide`. The flake follows the main branch; a tag such as `github:wildesPepega/oxytide/v1.5.0` pins a release (the first with the flake is the one after 1.4.0). Nix builds Oxytide from source, and that copy doesn't update itself: `nix flake update` brings the new version. On macOS the package contains `Oxytide.app`. On Linux outside NixOS, OpenGL programs from Nix need [nixGL](https://github.com/nix-community/nixGL) to find the graphics driver. The flake also builds the jam server (`.#jam-server`).
 
 **Signing in:** Oxytide shows a code and opens TIDAL's login page in your browser; confirm there, and you are in. Your password never touches Oxytide, and your login stays on your computer (`settings.json` in `~/.config/oxytide/`, `%APPDATA%\oxytide\` or `~/Library/Application Support/oxytide/`).
+
+<details>
+<summary><b>Keyboard</b></summary>
+
+| | |
+| --- | --- |
+| Space | Play / pause |
+| Ctrl + → / Ctrl + ← | Next / previous song |
+| → / ← | Seek 10 seconds forward / back |
+| ↑ / ↓ | Volume up / down |
+| M | Mute |
+| Ctrl + F or / | Search |
+| Ctrl + , | Settings |
+| F | Open or leave the full-screen player |
+| Esc | Close what is on top: a menu, the drawer, the full-screen player |
+
+The keys work anywhere in the window, except while you type in a field.
+
+</details>
 
 <details>
 <summary><b>Command line</b></summary>
@@ -115,7 +134,11 @@ Debug builds have a demo mode with made-up music: `OXYTIDE_DEMO=1`. Use throwawa
 
 ## Themes and API
 
-Oxytide can be restyled with **themes**: colour files, no code. [API.md](API.md) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has themes to start from. Pick one in *Settings → Appearance*.
+Oxytide can be restyled with **themes**: small text files, no code. A theme can change a few colours, or be a whole design with its own arrangement, fonts and corners. *Copy this theme* in *Settings → Appearance* gives you one to start from, and changes show up when you save the file. [API.md](API.md#whole-designs) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has more themes.
+
+<p align="center">
+  <img src="docs/screenshots/board.jpg" width="70%" alt="Board, a theme file from the examples: light and square, with the player bar at the top and the playlists on the right">
+</p>
 
 Release notes, with what changed in each version, are on the [releases page](https://github.com/wildesPepega/oxytide/releases).
 

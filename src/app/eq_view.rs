@@ -28,8 +28,13 @@ const FADER_HEIGHT: f32 = 160.0;
 /// turned a little from band to band so that neighbours stay apart.
 fn band_color(index: usize) -> Color32 {
     let at = index as f32 / (NUM_BANDS - 1).max(1) as f32;
-    let (hue, sat, light) = to_hsl(look().accent);
-    from_hsl(hue + (at - 0.5) * 0.16, sat.clamp(0.45, 0.85), light.clamp(0.6, 0.76))
+    let l = look();
+    let (hue, sat, light) = to_hsl(l.accent);
+    let hue = hue + (at - 0.5) * 0.16;
+    if l.duo.is_some() {
+        return l.ink(from_hsl(hue, sat, light), plot_background());
+    }
+    from_hsl(hue, sat.clamp(0.45, 0.85), light.clamp(0.6, 0.76))
 }
 
 fn freq_label(freq: f32) -> String {
@@ -185,16 +190,17 @@ impl App {
         let clipped = painter.with_clip_rect(plot);
 
         // grid: a line every 6 dB, the zero line brighter; the round frequencies
+        let line = |alpha| Stroke::new(1.0_f32, if l.duo.is_some() { l.line } else { with_alpha(l.line, alpha) });
         for db in [-12, -6, 0, 6, 12] {
             let y = y_of(db as f32);
-            let stroke = if db == 0 { Stroke::new(1.0_f32, with_alpha(l.text, 60)) } else { Stroke::new(1.0_f32, with_alpha(l.line, 90)) };
+            let stroke = if db == 0 { Stroke::new(1.0_f32, with_alpha(l.text, 60)) } else { line(90) };
             painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], stroke);
             let text = if db == 0 { "0".to_string() } else { format!("{db:+}") };
             painter.text(pos2(plot.left() - 10.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(10.5), l.text_dim);
         }
         for f in [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0] {
             let x = x_of(f);
-            painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0_f32, with_alpha(l.line, 60)));
+            painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], line(60));
             painter.text(pos2(x, plot.bottom() + 8.0), Align2::CENTER_TOP, freq_label(f), FontId::proportional(10.5), l.text_dim);
         }
 
@@ -291,7 +297,7 @@ impl App {
             }
             painter.circle_filled(pos, radius, color);
             painter.circle_stroke(pos, radius, Stroke::new(if is_sel { 2.0_f32 } else { 1.5_f32 }, if is_sel { l.text } else { l.background }));
-            painter.text(pos, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(if is_sel { 11.0 } else { 10.0 }), l.on_accent);
+            painter.text(pos, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(if is_sel { 11.0 } else { 10.0 }), l.ink(l.on_accent, color));
         }
         if let Some((i, node)) = hovered_info {
             let b = self.cfg.eq.bands[i];
@@ -317,7 +323,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (dot, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 12.0, color);
-            ui.painter().text(dot.center(), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(12.0), look().on_accent);
+            ui.painter().text(dot.center(), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(12.0), look().ink(look().on_accent, color));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(ui::strong(RichText::new(format!("Band {}", i + 1)).size(15.0)));

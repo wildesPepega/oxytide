@@ -13,6 +13,8 @@ use eframe::egui::{self, TextureId};
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 
+use crate::theme::{GLOWING, MIRROR_CURVE, MIRROR_DEPTH, REFLECTED};
+
 /// The shader's number of the explosion, and the least time it takes (seconds).
 const EXPLODE: i32 = 9;
 const EXPLODE_SECS: f32 = 3.6;
@@ -241,14 +243,21 @@ pub struct Cover3d {
     pub reflection: bool,
     /// A rainbow foil sheen that follows the mouse.
     pub holo: bool,
+    /// How strong that image and the light around it are, 0‥1.
+    pub mirrored: f32,
     /// The corner radius a theme gives the cover.
     pub radius: f32,
 }
 
 impl Default for Cover3d {
     fn default() -> Self {
-        Self { gpu: Arc::new(Mutex::new(GpuState::Idle)), anim: Anim::default(), tilt: egui::Vec2::ZERO, hover: 0.0, light: egui::vec2(0.3, 0.25), #[cfg(debug_assertions)] debug_pointer: None, reflection: false, holo: false, radius: 0.0 }
+        Self { gpu: Arc::new(Mutex::new(GpuState::Idle)), anim: Anim::default(), tilt: egui::Vec2::ZERO, hover: 0.0, light: egui::vec2(0.3, 0.25), #[cfg(debug_assertions)] debug_pointer: None, reflection: false, holo: false, mirrored: 1.0, radius: 0.0 }
     }
+}
+
+/// Where the reflection of a cover in `rect` can be seen.
+pub fn floor_below(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(rect.left_bottom(), rect.size() * egui::vec2(1.0, 0.5))
 }
 
 impl Cover3d {
@@ -334,15 +343,17 @@ impl Cover3d {
             1.0
         };
 
+        let l = crate::theme::look();
+        let mirrored = self.mirrored;
         // light spilling onto the floor under the cover, in the colour of the theme
         if self.reflection {
-            let lit = (0.55 + 0.45 * self.hover) * blown * flip.cos().abs();
+            let lit = mirrored * (0.55 + 0.45 * self.hover) * blown * flip.cos().abs();
             // flatter where the panel ends close below the cover, so it is not cut off there
             let middle = rect.bottom() + rect.height() * 0.07;
             let reach = (rect.height() * 0.22).min((ui.clip_rect().bottom() - middle) * 0.95);
             if lit > 0.02 && reach > 1.0 {
-                let a = crate::theme::look().accent;
-                let glow = egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), (78.0 * lit) as u8);
+                let a = l.duo.map_or(l.accent, |duo| duo.mid);
+                let glow = crate::theme::color::with_alpha(a, (GLOWING * lit) as u8);
                 crate::ui::soft_ellipse(
                     &ui.painter().with_clip_rect(ui.clip_rect()),
                     egui::pos2(rect.center().x, middle),
@@ -399,6 +410,9 @@ impl Cover3d {
             raw: false,
             floor_px: 0.0,
             cut_ramp,
+            mirrored,
+            // the words of a duo are only made readable on the reflection without it
+            streak: if l.duo.is_some() { 0.0 } else { 0.30 },
             holo: if self.holo { 1.0 } else { 0.0 },
             corner: self.corner(),
         };
@@ -458,6 +472,10 @@ struct Params {
     floor_px: f32,
     /// Over how many pixels the reflection fades out above `floor_px` (0: it is not cut off).
     cut_ramp: f32,
+    /// How strong the reflection is, 1 at most.
+    mirrored: f32,
+    /// How much lighter the reflection is where a streak of light slides across it.
+    streak: f32,
     /// Foil sheen strength.
     holo: f32,
     /// How round the cover's corners are, as a fraction of its edge.
@@ -534,6 +552,8 @@ uniform int u_bake;
 // where the floor is cut off (window pixels from the bottom) and over how many pixels it fades
 // out before that edge; no fading when the second is 0
 uniform vec2 u_floor;
+uniform float u_mirrored;
+uniform float u_streak;
 
 const float PI = 3.14159265;
 
@@ -818,13 +838,13 @@ void main() {
         }
         vec3 rc = acc / wsum;
         // fades out from the plate downwards, quicker at the sides, with a faint shimmer
-        float fade = pow(smoothstep(0.55, 1.0, uv.y), 1.25) * 0.62;
+        float fade = pow(1.0 - smoothstep(0.0, MIRROR_DEPTH, far), MIRROR_CURVE) * REFLECTED * u_mirrored;
         fade *= 0.9 + 0.1 * sin(uv.y * 60.0 - u_time * 2.0);
         fade *= smoothstep(0.0, 0.10, uv.x) * smoothstep(1.0, 0.90, uv.x);
         fade *= floor_cut();
         // a slow light streak sliding across the floor
         float streak = smoothstep(0.16, 0.0, abs(fract(uv.x * 0.8 + far * 0.5 - u_time * 0.07) - 0.5) - 0.05);
-        float lit = streak * 0.30;
+        float lit = streak * u_streak;
         rc = mix(rc, vec3(dot(rc, vec3(0.3, 0.6, 0.1))), 0.25) * 0.95 + vec3(0.02, 0.025, 0.04) * (1.0 - far);
         rc += vec3(lit) * (1.0 - far);
         o = vec4(clamp(rc, 0.0, 1.0) * alpha * fade, alpha * fade);
@@ -1012,6 +1032,8 @@ uniform vec2 u_light;
 uniform int u_reflect;
 uniform float u_time;
 uniform vec2 u_floor;
+uniform float u_mirrored;
+uniform float u_streak;
 
 vec3 gamma(vec3 c) {
     bvec3 low = lessThan(c, vec3(0.0031308));
@@ -1051,13 +1073,13 @@ void main() {
         vec3 rc = acc / wsum * shade;
         rc += vec3(1.0, 0.45, 0.12) * heat * (0.15 + 2.2 * edge) + vec3(1.0, 0.62, 0.25) * hot * (0.30 + 1.6 * edge)
             + vec3(1.0, 0.95, 0.85) * landing * (0.35 + 1.2 * edge);
-        float fade = pow(1.0 - smoothstep(0.0, 0.45, far), 1.25) * 0.62;
+        float fade = pow(1.0 - smoothstep(0.0, MIRROR_DEPTH, far), MIRROR_CURVE) * REFLECTED * u_mirrored;
         fade *= 0.9 + 0.1 * sin(near * 60.0 - u_time * 2.0);
         fade *= smoothstep(0.0, 0.10, uv.x) * (1.0 - smoothstep(0.90, 1.0, uv.x));
         fade *= u_floor.y > 0.0 ? smoothstep(u_floor.x, u_floor.x + u_floor.y, gl_FragCoord.y) : 1.0;
         float streak = 1.0 - smoothstep(0.0, 0.16, abs(fract(uv.x * 0.8 + far * 0.5 - u_time * 0.07) - 0.5) - 0.05);
         rc = mix(rc, vec3(dot(rc, vec3(0.3, 0.6, 0.1))), 0.25) * 0.95 + vec3(0.02, 0.025, 0.04) * near;
-        rc += vec3(streak * 0.30) * near;
+        rc += vec3(streak * u_streak) * near;
         o = vec4(clamp(rc, 0.0, 1.0) * alpha * fade, alpha * fade);
         return;
     }
@@ -1083,6 +1105,7 @@ uniform float u_size;
 uniform float u_p;
 uniform vec2 u_origin;
 uniform int u_reflect;
+uniform float u_mirrored;
 out vec2 cover;
 out vec4 spark;
 out vec2 quad;
@@ -1122,7 +1145,7 @@ void main() {
         float floor_y = u_center.y - 0.54 * u_size;
         if (pos.y < floor_y) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
         pos.y = 2.0 * floor_y - pos.y;
-        dim = (1.0 - smoothstep(0.0, 0.45, (floor_y - pos.y) / u_size)) * 0.62;
+        dim = (1.0 - smoothstep(0.0, MIRROR_DEPTH, (floor_y - pos.y) / u_size)) * REFLECTED * u_mirrored;
     }
     float size = (2.0 + 5.0 * h5) * (1.0 - age * 0.8);
     pos += corner * size;
@@ -1179,6 +1202,9 @@ impl Gpu {
             }
             HEADER_DESKTOP
         };
+        let header = &format!(
+            "{header}const float REFLECTED = {REFLECTED:?};\nconst float MIRROR_DEPTH = {MIRROR_DEPTH:?};\nconst float MIRROR_CURVE = {MIRROR_CURVE:?};\n"
+        );
         // the same test egui uses to decide how it stores textures
         let srgb_textures = version.is_embedded || gl.supported_extensions().iter().any(|e| e.contains("sRGB"));
         unsafe {
@@ -1226,6 +1252,8 @@ impl Gpu {
             i1("u_reflect", i32::from(p.reflecting));
             i1("u_bake", i32::from(p.baking));
             f2("u_floor", [p.floor_px, p.cut_ramp]);
+            f1("u_mirrored", p.mirrored);
+            f1("u_streak", p.streak);
             f1("u_holo", p.holo);
             f1("u_corner", p.corner);
             f1("u_flip", p.flip);

@@ -6,6 +6,8 @@ lib.fileset.toSource {
     ../Cargo.toml
     ../Cargo.lock
     ../build.rs
+    # its examples and tables are tested
+    ../API.md
     ../src
     ../assets
     ../examples

@@ -1,0 +1,202 @@
+format = 2
+name = "Board"
+author = "oxytide"
+description = "Ink on paper: square, dense, the song on top."
+
+[colors]
+source = "fixed"
+recipe = "duo"
+# In a light theme "dark" is the paper and "light" the ink. One red marks everything that is active.
+dark = "#f3eee2"
+mid = "#b8321a"
+light = "#17150f"
+accent = "mid"
+panel = "dark"
+
+# The borders keep things apart, so there are no gaps.
+[shape]
+radius = 0
+gap = 0
+border = 2
+
+# The song has the whole width, so that even a long title is large. The queue and the library are on the
+# right, only as wide as they need to be, and the page gets the rest.
+[main]
+background = "dark"
+columns = ["1fr", "auto", "auto"]
+rows = ["184", "1fr"]
+layout = """
+player player player
+page   queue  nav
+"""
+
+# The seek bar is small, so a drag anywhere up here moves through the song as well.
+[main.player]
+background = "panel"
+click = "detail"
+drag = "seek"
+columns = ["184", "1fr"]
+rows = ["1fr"]
+layout = "cover words"
+
+[main.cover]
+padding = 2
+
+[main.words]
+padding = [8, 20, 10, 18]
+rows = ["1fr", "24", "46"]
+columns = ["1fr"]
+layout = """
+title
+facts
+transport
+"""
+
+[main.title]
+font = "display"
+size = "fit"
+valign = "center"
+
+# The artist and the status take the room of their texts. The sung line gets what is between them.
+[main.facts]
+columns = ["auto", "1fr", "auto"]
+column_gap = 18
+rows = ["1fr"]
+layout = "artist lyrics status"
+
+[main.artist]
+font = "strong"
+size = 15
+valign = "center"
+
+[main.lyrics]
+style = "line"
+size = 13
+font = "text"
+color = "text_dim"
+valign = "center"
+
+[main.status]
+show = ["quality", "crossfade", "jam"]
+valign = "center"
+
+[main.transport]
+columns = ["auto", "1fr"]
+column_gap = 14
+rows = ["1fr"]
+layout = "controls seek"
+
+# In a narrow window the last buttons move into the "…" menu, so the volume, which also has keys, is last.
+[main.controls]
+buttons = ["previous", "play", "next", "shuffle", "repeat", "like", "queue", "volume"]
+valign = "center"
+
+[main.seek]
+valign = "center"
+
+[main.page]
+columns = ["1fr"]
+rows = ["56", "1fr"]
+layout = """
+tools
+content
+"""
+
+[main.tools]
+padding = [0, 20]
+columns = ["44", "1fr", "44"]
+column_gap = 8
+rows = ["1fr"]
+layout = "home search settings"
+
+[main.home]
+valign = "center"
+
+[main.search]
+valign = "center"
+
+[main.settings]
+valign = "center"
+
+[main.content]
+rows = "covers"
+padding = [4, 20, 0, 20]
+
+# Tinted instead of framed: two borders side by side would make a line of double width.
+[main.queue]
+background = "card"
+border = 0
+padding = [12, 10]
+
+[main.nav]
+background = "card_hover"
+border = 0
+padding = [12, 8]
+
+# Here the page needs the room of the library. The settings menu has the playlists then.
+[[main.narrow]]
+below = 900
+columns = ["1fr", "auto"]
+layout = """
+player player
+page   queue
+"""
+
+# The words are on the left where the eye starts, and the cover is as large as the window allows.
+[detail]
+background = "dark"
+padding = 24
+columns = ["1fr", "clamp(200, 42%, 76vh)"]
+column_gap = 28
+rows = ["40", "16vh", "28", "1fr", "46"]
+row_gap = 10
+layout = """
+head      cover
+title     cover
+facts     cover
+lyrics    cover
+transport transport
+"""
+
+[detail.head]
+columns = ["38", "1fr", "auto"]
+rows = ["1fr"]
+layout = "close . tabs"
+
+[detail.cover]
+align = "end"
+valign = "start"
+
+[detail.title]
+font = "display"
+size = "fit"
+valign = "center"
+
+[detail.facts]
+columns = ["auto", "1fr", "auto"]
+column_gap = 18
+rows = ["1fr"]
+layout = "artist . time"
+
+[detail.artist]
+font = "strong"
+size = 18
+valign = "center"
+
+[detail.time]
+size = 15
+valign = "center"
+
+[detail.transport]
+drag = "seek"
+columns = ["auto", "1fr"]
+column_gap = 14
+rows = ["1fr"]
+layout = "controls seek"
+
+[detail.controls]
+buttons = ["previous", "play", "next", "shuffle", "repeat", "like", "queue", "volume"]
+valign = "center"
+
+[detail.seek]
+valign = "center"

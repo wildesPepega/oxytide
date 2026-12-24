@@ -5,25 +5,25 @@
 //! The panels are always dark glass; a theme picks the accent, the tint of the glass and the colours
 //! of the wallpaper. Colours that would be hard to read are corrected.
 
-use std::path::{Path, PathBuf};
-
 use eframe::egui::Color32;
 use serde::Deserialize;
+use toml::Spanned;
 
 use super::color;
+use super::reader::{Problem, Reader};
 use super::Song;
 
 #[derive(Debug, Deserialize)]
 struct RawColors {
-    accent: String,
-    panel: Option<String>,
-    wallpaper: Option<Vec<String>>,
+    accent: Spanned<String>,
+    panel: Option<Spanned<String>>,
+    wallpaper: Option<Spanned<Vec<Spanned<String>>>>,
     light: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Raw {
-    name: String,
+    name: Spanned<String>,
     #[serde(default)]
     author: String,
     #[serde(default)]
@@ -55,10 +55,6 @@ impl CustomTheme {
     }
 }
 
-pub fn themes_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("oxytide").join("themes")
-}
-
 /// `#rgb` or `#rrggbb`.
 pub fn parse_hex(text: &str) -> Result<Color32, String> {
     let t = text.trim().strip_prefix('#').ok_or_else(|| format!("“{text}” is not a colour (write it like #a6e3a1)"))?;
@@ -76,27 +72,30 @@ pub(super) fn clip(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
 }
 
-pub fn parse(id: &str, text: &str) -> Result<CustomTheme, String> {
+pub fn parse(id: &str, text: &str) -> Result<CustomTheme, Problem> {
     if text.len() > 16 * 1024 {
-        return Err("the file is too big".into());
+        return Err(Problem::of_file("the file is too big"));
     }
-    let raw: Raw = toml::from_str(text).map_err(|e| e.message().to_string())?;
-    if raw.name.trim().is_empty() {
-        return Err("name is empty".into());
+    let reader = Reader::new(text);
+    let raw: Raw = toml::from_str(text).map_err(|e| reader.problem(e.span().map_or(0, |span| span.start), e.message()))?;
+    if raw.name.get_ref().trim().is_empty() {
+        return Err(reader.problem(raw.name.span().start, "name is empty"));
     }
-    let accent = parse_hex(&raw.colors.accent)?;
-    let panel = raw.colors.panel.as_deref().map(parse_hex).transpose()?;
+    let hex = |color: &Spanned<String>| parse_hex(color.get_ref()).map_err(|why| reader.problem(color.span().start, why));
+    let accent = hex(&raw.colors.accent)?;
+    let panel = raw.colors.panel.as_ref().map(hex).transpose()?;
     let wallpaper = match &raw.colors.wallpaper {
         Some(list) => {
-            let colors = list.iter().map(|c| parse_hex(c)).collect::<Result<Vec<_>, _>>()?;
-            Some(three_colors(&colors).ok_or("wallpaper takes one to three colours")?)
+            let colors = list.get_ref().iter().map(hex).collect::<Result<Vec<_>, _>>()?;
+            let wrong = || reader.problem(list.span().start, "wallpaper takes one to three colours");
+            Some(three_colors(&colors).ok_or_else(wrong)?)
         }
         None => None,
     };
     let (song, wallpaper) = readable(accent, panel, wallpaper, raw.colors.light);
     Ok(CustomTheme {
         id: id.to_string(),
-        name: clip(&raw.name, 40),
+        name: clip(raw.name.get_ref(), 40),
         author: clip(&raw.author, 60),
         description: clip(&raw.description, 200),
         follow_cover: raw.follow_cover,
@@ -145,35 +144,8 @@ pub(super) fn readable(
         ]
     });
     let mean = wallpaper.iter().map(|c| color::luminance(*c)).sum::<f32>() / 3.0;
-    let light = light.unwrap_or(((mean - 0.18) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let light = light.filter(|light| !light.is_nan()).unwrap_or(((mean - 0.18) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
     (Song { accent, tint, light }, wallpaper)
-}
-
-/// A theme's id (its file name): small letters, digits, `-` and `_`, at most 40 characters.
-fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 40 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
-/// All themes in a folder, and what is wrong with the ones that cannot be used.
-pub fn discover(dir: &Path) -> (Vec<CustomTheme>, Vec<(String, String)>) {
-    let mut themes = Vec::new();
-    let mut problems = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else { return (themes, problems) };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml") && p.is_file()).collect();
-    files.sort();
-    for path in files.into_iter().take(100) {
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
-        let result = if valid_id(&stem) {
-            std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse(&stem, &t))
-        } else {
-            Err("the file name may only have small letters, digits, - and _".to_string())
-        };
-        match result {
-            Ok(t) => themes.push(t),
-            Err(e) => problems.push((stem, e)),
-        }
-    }
-    (themes, problems)
 }
 
 #[cfg(test)]
@@ -220,6 +192,18 @@ mod tests {
     }
 
     #[test]
+    fn the_light_of_a_theme_is_always_a_share() {
+        let light = |value: &str| parse("light", &format!("{MINIMAL}light = {value}\n")).unwrap().light;
+        let worked_out = parse("mini", MINIMAL).unwrap().light;
+        for (value, expected) in
+            [("nan", worked_out), ("-nan", worked_out), ("inf", 1.0), ("-inf", 0.0), ("1e300", 1.0), ("7", 1.0), ("-2", 0.0), ("0.3", 0.3)]
+        {
+            let light = light(value);
+            assert!((light - expected).abs() < 1e-6, "{value}: {light}");
+        }
+    }
+
+    #[test]
     fn unreadable_colours_are_corrected() {
         // a near-black accent on dark glass would be invisible
         let t = parse("dark", "name = \"d\"\n[colors]\naccent = \"#202020\"\n").unwrap();
@@ -227,19 +211,5 @@ mod tests {
         // light glass is not possible: the panel is cut down to dark
         let t = parse("bright", "name = \"b\"\n[colors]\naccent = \"#8ab4f8\"\npanel = \"#ffffff\"\n").unwrap();
         assert!(color::to_hsl(t.tint).2 <= 0.2 + 1e-3);
-    }
-
-    #[test]
-    fn finds_themes_and_names_the_broken_ones() {
-        let dir = std::env::temp_dir().join(format!("oxytide-themes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("good.toml"), MINIMAL).unwrap();
-        std::fs::write(dir.join("bad.toml"), "name = \"x\"\n[colors]\naccent = \"nope\"\n").unwrap();
-        std::fs::write(dir.join("Bad Name.toml"), MINIMAL).unwrap();
-        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
-        let (themes, problems) = discover(&dir);
-        assert_eq!(themes.len(), 1);
-        assert_eq!(themes[0].id, "good");
-        assert_eq!(problems.len(), 2);
     }
 }

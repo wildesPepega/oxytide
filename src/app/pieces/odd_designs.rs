@@ -1,10 +1,12 @@
 //! Draws themes that nobody would write but the reader accepts, always the same hundred.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use eframe::egui::{pos2, vec2, Event, PointerButton, Rect, Shape, Vec2};
 
+use super::font_texture::TEXTURE_LIMIT;
+use super::page_room::tests::{changes, Change};
+use super::Drawer;
 use crate::app::settings_view::SCALES;
 use crate::app::test_app::{Drawn, TestApp};
 use crate::model::Lyrics;
@@ -15,12 +17,17 @@ use crate::transition::TransitionMode;
 
 const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 const SIZES: &[&str] = &[
-    "0", "0.4", "7.5", "44", "190", "3000", "1e30", "0.001fr", "1fr", "1fr", "1000fr", "auto", "auto", "30vh", "250vw", "50%",
+    "0", "0.4", "7.5", "44", "190", "3000", "99999", "0.001fr", "1fr", "1fr", "99999fr", "auto", "auto", "30vh", "9999vw", "50%",
     "300%", "clamp(40, 50%, 10vw)", "clamp(90vw, 5, 3vh)", "clamp(0, 300%, 620)",
 ];
-const LENGTHS: &[&str] = &["0", "0.3", "3", "12.5", "40", "900", "5vh", "3vw", "60%", "1e30"];
+const LENGTHS: &[&str] = &["0", "0.3", "3", "12.5", "40", "900", "5vh", "3vw", "60%", "99999"];
+/// Instead of [`SIZES`] and [`LENGTHS`] in a file that is refused.
+const TOO_LARGE: &[&str] = &["100001", "3e38", "1e39", "inf", "10001vw", "3e38vh", "3e38%"];
 const COVERS: &[&str] = &["0", "1", "56", "620", "9999", "80%", "clamp(180, 5%, 620)", "clamp(90vw, 5, 3vh)"];
+const FONTS: &[&str] = &["text", "strong", "display"];
 const BUTTONS: &[&str] = &["shuffle", "previous", "next", "repeat", "like", "volume", "queue"];
+const DRAWERS: &[Option<Drawer>] =
+    &[None, None, Some(Drawer::Queue), Some(Drawer::Jam), Some(Drawer::Text), Some(Drawer::Credits), Some(Drawer::Library)];
 const WINDOWS: &[Vec2] = &[
     vec2(1440.0, 900.0), vec2(960.0, 600.0), vec2(3840.0, 500.0), vec2(480.0, 1400.0), vec2(300.0, 200.0), vec2(90.0, 60.0), vec2(1.0, 1.0),
 ];
@@ -60,6 +67,7 @@ impl Random {
         maybe(self, "align", &["\"start\"", "\"center\"", "\"end\""]);
         maybe(self, "valign", &["\"start\"", "\"center\"", "\"end\""]);
         maybe(self, "click", &["\"detail\"", "\"play\"", "\"none\""]);
+        maybe(self, "drag", &["\"seek\"", "\"seek\"", "\"none\""]);
         maybe(self, "background", &["\"panel\"", "\"accent 30%\"", "\"#f0f\""]);
         maybe(self, "radius", &["0", "64"]);
         maybe(self, "border", &["0", "8"]);
@@ -70,8 +78,9 @@ impl Random {
         lines
     }
 
-    /// `layout`, `columns`, `rows` and the gaps of a grid that holds all of `names`.
-    fn grid(&mut self, names: &[String]) -> String {
+    /// `layout`, `columns` and `rows` of a grid that holds all of `names`. Nothing may measure the `fitted` ones,
+    /// and the `needed` ones must have some room.
+    fn grid(&mut self, names: &[String], fitted: &[String], needed: &[String]) -> String {
         let columns = 1 + self.below(4);
         let rows = names.len().div_ceil(columns) + self.below(3);
         let mut cells = vec![vec!["."; columns]; rows];
@@ -94,9 +103,13 @@ impl Random {
         }
         let layout: Vec<String> = cells.iter().map(|row| row.join(" ")).collect();
         let mut text = format!("layout = \"\"\"\n{}\n\"\"\"\n", layout.join("\n"));
+        let measured: Vec<&String> = names.iter().filter(|name| !fitted.contains(name)).collect();
+        let is_needed = names.iter().any(|name| needed.contains(name));
+        let mut allowed = SIZES.to_vec();
+        allowed.retain(|size| (*size != "auto" || measured.len() == names.len()) && (*size != "0" || !is_needed));
         for (key, count) in [("columns", columns), ("rows", rows)] {
             let sizes: Vec<String> = (0..count)
-                .map(|_| if self.one_in(6) { format!("\"auto({})\"", names[self.below(names.len())]) } else { format!("\"{}\"", self.pick(SIZES)) })
+                .map(|_| if !measured.is_empty() && self.one_in(6) { format!("\"auto({})\"", self.pick(&measured)) } else { format!("\"{}\"", self.pick(&allowed)) })
                 .collect();
             text += &format!("{key} = [{}]\n", sizes.join(", "));
         }
@@ -107,8 +120,10 @@ impl Random {
         ["column_gap", "row_gap"].map(|key| format!("{key} = \"{}\"\n", self.pick(LENGTHS))).concat()
     }
 
-    /// Puts some of `names` into groups. The sections of the groups go to `sections`.
-    fn group(&mut self, view: &str, names: Vec<String>, depth: usize, groups: &mut usize, sections: &mut String) -> Vec<String> {
+    /// Puts some of `names` into groups. The sections of the groups go to `sections`, and a group with something
+    /// `needed` is needed as well.
+    #[allow(clippy::too_many_arguments)]
+    fn group(&mut self, view: &str, names: Vec<String>, fitted: &[String], needed: &mut Vec<String>, depth: usize, groups: &mut usize, sections: &mut String) -> Vec<String> {
         let mut top = Vec::new();
         let mut rest = names;
         while !rest.is_empty() {
@@ -119,19 +134,33 @@ impl Random {
             }
             *groups += 1;
             let name = format!("group-{groups}");
-            let inner = self.group(view, taken, depth + 1, groups, sections);
-            *sections += &format!("[{view}.{name}]\n{}{}{}", self.grid(&inner), self.gaps(), self.style());
+            let inner = self.group(view, taken, fitted, needed, depth + 1, groups, sections);
+            if inner.iter().any(|name| needed.contains(name)) {
+                needed.push(name.clone());
+            }
+            *sections += &format!("[{view}.{name}]\n{}{}{}", self.grid(&inner, fitted, needed), self.gaps(), self.style());
             top.push(name);
         }
         top
     }
 
-    fn element(&mut self, view: &str, name: &str, texts: &[f32]) -> String {
+    fn element(&mut self, view: &str, name: &str, texts: &[(f32, &str)], fitted: &[String]) -> String {
+        let is_fitted = fitted.iter().any(|fitted| fitted == name);
+        let (size, font) = self.pick(texts);
+        let font = if is_fitted || size <= 100.0 { self.pick(FONTS) } else { font };
+        let size = if is_fitted { "\"fit\"".to_owned() } else { size.to_string() };
+        let text = format!("size = {size}\nfont = \"{font}\"\ncolor = \"text 50%\"\n");
         let own = match name.split('-').next().unwrap() {
             "cover" => format!("size = \"{}\"\neffects = {}\n", self.pick(COVERS), self.one_in(2)),
-            "title" | "artist" | "time" | "status" => {
-                format!("size = {}\nfont = \"{}\"\ncolor = \"text 50%\"\n", self.pick(texts), self.pick(&["text", "strong", "display"]))
+            "title" | "artist" | "time" => text,
+            "status" => {
+                let mut notes = ["quality", "crossfade", "jam"];
+                self.shuffle(&mut notes);
+                format!("{text}show = {:?}\n", &notes[..self.below(4)])
             }
+            "lyrics" if self.one_in(2) => format!("{text}style = \"line\"\n"),
+            "tabs" => format!("style = \"{}\"\n", self.pick(&["switch", "drawer"])),
+            "content" => format!("rows = \"{}\"\n", self.pick(&["text", "covers"])),
             "controls" => {
                 let mut buttons = BUTTONS.to_vec();
                 self.shuffle(&mut buttons);
@@ -164,16 +193,33 @@ impl Random {
             names.push("title".into());
         }
         self.shuffle(&mut names);
-        let texts = [1.0, 10.5, 28.0, 100.0, self.pick(&[101.0, 250.0]), 400.0];
-        let mut sections: String = names.iter().map(|name| self.element(view, name, &texts)).collect();
-        let top = self.group(view, names, 0, &mut 0, &mut sections);
+        let can_fit = |name: &&String| ["title", "artist", "time"].contains(&name.split('-').next().unwrap());
+        let fitted: Vec<String> = names.iter().filter(can_fit).take(self.below(3)).cloned().collect();
+        let large = self.pick(&[101.0, 250.0, 400.0]);
+        // Large letters may come in two pairs of size and font.
+        let mut texts: Vec<(f32, &str)> = [1.0, 10.5, 28.0, 100.0, large, 400.0].map(|size| (size, self.pick(FONTS))).into();
+        texts.truncate(6 - fitted.len());
+        let mut sections: String = names.iter().map(|name| self.element(view, name, &texts, &fitted)).collect();
+        let mut needed = ["content", "controls", "settings"].map(str::to_owned).to_vec();
+        let top = self.group(view, names, &fitted, &mut needed, 0, &mut 0, &mut sections);
         let background = self.pick(&["cover", "fluid", "accent 20%"]);
         let padding = self.pick(LENGTHS);
-        let mut text = format!("[{view}]\nbackground = \"{background}\"\npadding = \"{padding}\"\n{}{}", self.grid(&top), self.gaps());
+        let mut text = format!("[{view}]\nbackground = \"{background}\"\npadding = \"{padding}\"\n{}{}", self.grid(&top, &fitted, &needed), self.gaps());
         if self.one_in(2) {
-            text += &format!("[[{view}.narrow]]\nbelow = 700\n{}", self.grid(&top));
+            text += &format!("[[{view}.narrow]]\nbelow = 700\n{}", self.grid(&top, &fitted, &needed));
         }
         text + &sections
+    }
+
+    /// `None` if the page or the play button could never get its room.
+    fn design(&mut self, number: usize, used: &mut BTreeSet<&'static str>) -> Option<(String, Design)> {
+        let shape = format!("[shape]\nradius = {}\ngap = {}\nborder = {}\n", self.pick(&[0, 16, 64]), self.pick(&[0, 12, 64]), self.pick(&[0, 1, 8]));
+        let text = format!("format = 2\nname = \"{number}\"\n{shape}{}{}", self.view("main", used), self.view("detail", used));
+        match read(&text) {
+            Ok(design) => Some((text, design)),
+            Err(problem) if problem.to_string().contains(" points, ") => None,
+            Err(problem) => panic!("{problem} in\n{text}"),
+        }
     }
 }
 
@@ -192,14 +238,21 @@ fn a_hundred_odd_designs_can_be_drawn() {
     let mut random = Random(SEED);
     let mut used = BTreeSet::new();
     let mut deep = 0;
-    for number in 0..100 {
-        let shape = format!("[shape]\nradius = {}\ngap = {}\nborder = {}\n", random.pick(&[0, 16, 64]), random.pick(&[0, 12, 64]), random.pick(&[0, 1, 8]));
-        let text = format!("format = 2\nname = \"{number}\"\n{shape}{}{}", random.view("main", &mut used), random.view("detail", &mut used));
-        let design: Design = read(&text).unwrap_or_else(|problem| panic!("{problem} in\n{text}"));
+    let mut squeezed = 0;
+    let mut accepted = 0;
+    for number in 0..1000 {
+        if accepted == 100 {
+            break;
+        }
+        let Some((text, design)) = random.design(number, &mut used) else { continue };
+        accepted += 1;
         deep += usize::from(text.contains("[main.group-3]"));
 
         let mut test = TestApp::new(WINDOWS[0]);
-        test.app.design = Arc::new(design);
+        test.pick(design);
+        test.texture_side = random.pick(&[2048, 8192, 16384]);
+        test.pixels_per_point = random.pick(&[1.0, 1.5, 2.0]);
+        test.app.current.as_mut().unwrap().title = random.pick(&["Song 2", "The quick brown fox jumps over 1,234,567,890 LAZY DOGS & Ünïcödé 夜に駆ける"]).into();
         test.app.cfg.transition = TransitionMode::Crossfade;
         test.app.cfg.recent_searches = vec!["neon".into()];
         test.open_songs(40);
@@ -209,19 +262,81 @@ fn a_hundred_odd_designs_can_be_drawn() {
             test.app.queue_open = random.one_in(2);
             test.app.now_open = random.one_in(2);
             test.app.cfg.sidebar_expanded = random.one_in(2);
+            test.app.profile_menu_open = false;
+            test.app.drawer = random.pick(DRAWERS);
             if round == 5 {
                 test.app.current = None;
             }
             test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, "Alpha".into()), (99.0, "Beta".into())] });
             let pointer = pos2(random.below(1 + test.window.x as usize) as f32, random.below(1 + test.window.y as usize) as f32);
             check(&test.press(pointer, PointerButton::Primary), &text);
+            // Only now, or the click could sign out or change to the WinAMP look.
+            test.app.profile_menu_open = random.one_in(3);
             check(&test.frame(vec![Event::PointerMoved(pointer)]), &text);
             let window = test.ctx.screen_rect().expand(0.01);
-            let places = [test.app.rects.settings, test.app.rects.controls];
+            let [page, play] = test.app.rects.needed;
+            let places = [test.app.rects.settings, test.app.rects.controls, page];
             assert!(places.iter().flatten().all(|rect: &Rect| window.contains_rect(*rect)), "{places:?} not in {window:?} in\n{text}");
+            assert_eq!(page.is_none(), test.app.shows_detail());
+            if let (Some(page), Some(play)) = (page, play) {
+                let size = test.ctx.screen_rect().size();
+                let (least_page, least_play) = ((size / 2.0).min(Vec2::splat(240.0)), (size / 4.0).min(vec2(42.0, 30.0)));
+                let is_enough = |rect: Rect, least: Vec2| rect.width() > least.x - 1.0 && rect.height() > least.y - 1.0;
+                assert!(is_enough(page, least_page), "round {round}: the page has {page:?} in {size:?} in\n{text}");
+                assert!(is_enough(play, least_play), "round {round}: play has {play:?} in {size:?} in\n{text}");
+                squeezed += usize::from(test.app.rects.places != test.app.rects.unscaled);
+            }
+            let (full, [width, height]) = test.ctx.fonts(|fonts| (fonts.font_atlas_fill_ratio(), fonts.font_image_size()));
+            assert!(full < 1.0 && width * height <= TEXTURE_LIMIT, "{full} of {width} x {height} in\n{text}");
         }
     }
     let all: BTreeSet<&str> = words_of::<Element>().filter(|word| *word != "content").collect();
     assert_eq!(used, all);
+    assert_eq!(accepted, 100);
     assert!(deep > 20, "only {deep} designs have several groups");
+    assert!(squeezed > 20, "only {squeezed} drawings were made smaller");
+}
+
+#[test]
+fn odd_designs_with_one_number_too_large_are_refused() {
+    let mut random = Random(SEED);
+    let mut refused = 0;
+    for number in 0..400 {
+        let Some((text, _)) = random.design(number, &mut BTreeSet::new()) else { continue };
+        let sizes: Vec<(usize, &str)> = text.match_indices("\"99999\"").collect();
+        if sizes.is_empty() {
+            continue;
+        }
+        let (at, old) = random.pick(&sizes);
+        let value = random.pick(TOO_LARGE);
+        let changed = format!("{}\"{value}\"{}", &text[..at], &text[at + old.len()..]);
+        let line = text[..at].lines().count();
+        let problem = read(&changed).unwrap_err().to_string();
+        assert!(problem.starts_with(&format!("line {line}: \"{value}\" is too large, ")), "{problem} in\n{changed}");
+        refused += 1;
+    }
+    assert!(refused > 50, "only {refused} designs had a number to change");
+}
+
+#[test]
+fn odd_designs_do_not_jump_while_the_window_gets_smaller() {
+    let mut random = Random(SEED);
+    let mut squeezed = 0;
+    for number in 0..400 {
+        let Some((text, design)) = random.design(number, &mut BTreeSet::new()) else { continue };
+        for state in 0..4 {
+            let mut test = TestApp::new(WINDOWS[0]);
+            test.pick(design.clone());
+            [test.app.queue_open, test.app.cfg.sidebar_expanded] = [1, 2].map(|bit| state & bit != 0);
+            let (from, other) = (random.pick(&[420, 640, 860, 1100]), random.pick(&[300.0, 480.0, 650.0]));
+            let is_width = random.one_in(2);
+            let windows = (0..40).map(|step| (from - step) as f32).map(|length| if is_width { vec2(length, other) } else { vec2(other, length) });
+            for Change { window, name, size, unscaled, buttons } in changes(&mut test, windows) {
+                let most = Vec2::splat(6.0) + unscaled + vec2(buttons, 0.0);
+                assert!(size.x.abs() <= most.x && size.y.abs() <= most.y, "{name} by {size:?} in {window:?}, state {state}, in\n{text}");
+            }
+            squeezed += usize::from(test.app.rects.needed[0].is_some_and(|page| page.width() < 241.0 || page.height() < 241.0));
+        }
+    }
+    assert!(squeezed > 100, "only {squeezed} drawings were made smaller");
 }

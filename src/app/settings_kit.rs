@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, vec2, Align, Label, Layout, Margin, RichText, Sense, Ui};
 
+use super::pieces::title_before;
 use crate::theme::color;
 use crate::theme::look;
 use crate::ui;
@@ -29,7 +30,7 @@ pub(super) fn section<R>(ui: &mut Ui, caption: &str, add: impl FnOnce(&mut Ui) -
     if !caption.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.label(ui::strong(RichText::new(caption.to_uppercase()).size(11.5).color(l.text_dim)));
+            title_before(ui, ui::strong(RichText::new(caption.to_uppercase()).size(11.5).color(l.text_dim)), 0.0);
         });
     }
     let inner = egui::Frame::new()

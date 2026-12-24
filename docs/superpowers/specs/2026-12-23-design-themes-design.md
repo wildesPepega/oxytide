@@ -367,7 +367,8 @@ playhead = "34%"
   `vh`, `%` of the surrounding drawing, `auto` (as large as the element needs),
   `auto(cover-large)` (as large as that one element needs, whatever else is there),
   `fr` (a share of what is left), or `clamp(280, 42%, 560)` with a smallest,
-  a wanted and a largest size.
+  a wanted and a largest size. A size can be at most 100,000 points, 100,000 `fr`,
+  or 10,000 `vw`, `vh` or `%`. A file with a larger one is refused.
 - `auto` measures what lies in that column or row alone. An element that covers
   several is not measured. An empty group with a column of 180 therefore means
   "at least 180 wide".
@@ -385,6 +386,14 @@ playhead = "34%"
 - If the fixed sizes do not fit the window, they shrink in proportion, so nothing
   ever ends up outside. If `controls` still gets too little room, it moves its
   last buttons into a "…" menu.
+- `content` always gets 240 × 240 points, or half the window if that is less, and
+  `controls` with `play` gets room for that button. If a drawing would leave them
+  less, its fixed sizes, gaps and padding shrink together until they have it, and
+  what `auto` measures shrinks last. Columns and rows are judged separately: a
+  lack of width never makes a row lower. Nothing jumps while a window is resized,
+  except at `below` and where a button moves into the "…" menu.
+- This applies to every file of format 2. Glass, the built-in theme, and the old
+  colour themes keep their sizes in every window.
 
 ### What a click does
 
@@ -395,6 +404,10 @@ the main view have `click = "detail"`: the outermost group around `controls`, an
 `cover`. Neither gets it inside a group that already has a `click`. A theme in
 which nothing opens the detail view is allowed; the "…" menu and the key F open
 it in every theme. F is a new shortcut.
+
+Dragging the width of the window goes through the whole song. The song jumps when
+the mouse button is let go, and the time shows the new place until then. If the
+song changes during a drag, the drag is over.
 
 ### What a file may leave out
 
@@ -416,7 +429,7 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | `status` | yes | yes | Quality, crossfade, jam; `show` picks the parts |
 | `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue |
 | `seek` | yes | yes | The classic seek bar with times |
-| `lyrics` | yes | yes | `style` is `line` (the sung line) or `column` (today's view) |
+| `lyrics` | yes | yes | `style` is `line` (the sung line in up to two rows, no room while nobody sings) or `column` (today's view) |
 | `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
 | `relief`, `timeline`, `levels` | | yes | As described above |
 | `tabs` | | yes | Lyrics text and credits. `style` is `switch` (as today, for a `lyrics` column beside it) or `drawer` |
@@ -424,10 +437,23 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 
 Every element takes the common keys `font`, `size`, `color`, `background`,
 `radius`, `border`, `padding`, `align` and `valign`. A text `size` is at most 400
-points, and a view with its narrow drawings has at most two different sizes above
-100, because every large size costs a lot of memory. `background` in `[main]` and
-`[detail]` is a colour, `flood` (main only), `cover` (the blurred cover) or
-`fluid` (today's drifting gradient).
+points. A view with its narrow drawings has at most two pairs of font and size
+above 100, because egui keeps the letters of every font and size in one texture.
+`background` in `[main]` and `[detail]` is a colour, `flood` (main only), `cover`
+(the blurred cover) or `fluid` (today's drifting gradient).
+
+A theme can make that texture at most 4096 × 4096 pixels large, and some graphics
+cards allow less. Before Oxytide draws a view, it works out how much room the
+visible letters need. If the letters need too much room, it lowers the largest
+text sizes until they fit. This mostly happens at 3 or 4 pixels per point, or with
+several long texts at 400 points. For the sung line it counts the letters of all
+lines, so that large text keeps its size from line to line. It can shrink once
+during a song, when the lyrics arrive.
+
+`size = "fit"` is the largest size, in steps of 4 points from 12 up to 400, at
+which the text fills at most its area. It counts as one of the two pairs above
+100, however often the element is drawn. Its column and row cannot be `auto`: the
+text asks the area for its size, so the area cannot ask the text.
 
 ### Functions without a place
 
@@ -444,9 +470,22 @@ A theme may leave elements out. Their functions stay reachable:
 - No `nav`: the settings menu has an entry "Playlists" that opens the wall. In a
   theme without a `flood` background the wall fades in instead of flowing.
 
+An element is left out if it is not in the drawing for the present window, which
+can be a narrow one, or if its area is too small to use. `search`, `queue`,
+`status` and `nav` are looked for in the main view, also while the detail view is
+open, because closing it leads to them. `close` and `tabs` are looked for in the
+detail view, and `settings` in the view that is shown.
+
+If no `controls` have room for the "…" button, its entries are in the settings
+menu. In a view without `settings` they are under a "…" button in the top right
+corner.
+
 A theme is refused if it has no `content`, no `controls` with `play`, or neither
-`nav` with settings nor `settings`. In addition, Ctrl + , opens the settings in
-every theme. This is a new shortcut.
+`nav` with settings nor `settings`. It is also refused if one of these, or a
+group with one of them, is in a column or row of size 0, in a narrow drawing as
+well. The same goes for `content` and `controls` with `play` in a column or row
+that is too small for them in every window, such as 40 points for the page. In
+addition, Ctrl + , opens the settings in every theme. This is a new shortcut.
 
 ### Colours and readability
 
@@ -465,6 +504,8 @@ its colours are exactly the current ones. `flood` as a background needs `duo`.
 
 Text colours are moved towards black or white until their contrast to the ground
 below them is at least 4.5. For Flood this is checked on both sides of the front.
+A translucent background over the wallpaper gets more opaque where no text colour
+could be read on it otherwise.
 
 ### Fonts
 
@@ -477,6 +518,31 @@ A theme can also name a `.ttf` or `.otf` file that lies in the themes folder. Th
 name must not contain a path, and the file may be at most 5 MB. If it is missing
 or broken, the default font is used and the theme picker says so. Characters a
 font does not have come from the default font.
+
+The file is checked before egui sees it, because egui panics over broken fonts
+and a small file can hold letters that take hours to draw. These are refused:
+
+- a link that leads out of the themes folder; the file has to be copied there
+- a collection of fonts (`.ttc`) with another ending
+- a letter more than 7 font sizes wide or 3.5 high, and lines that are less than
+  half a font size or more than three high
+- a letter with more than 4,500 points and calls or an outline longer than 100
+  font sizes, or 10 million points and calls in all letters
+- letters that are too much for a screen: the 200 heaviest may have 200,000 points
+  and calls, outlines of 7,500 font sizes and boxes of 600 squares of the font
+  size, about twice what 419 real fonts need
+
+Up to 16 letters that are too large or too complicated on their own are left out
+and come from the default font, unless the app itself writes them, and the theme
+picker says so.
+
+The weights of a variable font are ignored. So are letters in the range where the
+app has its icons (U+E000 to U+F8FF).
+
+While a theme has its own fonts, the font texture is at most 8,192 pixels wide and
+high, and what a frame needs of it has to fit into 16.8 million pixels. If the
+letters do not fit, the default font is used on that screen, and the theme picker
+says that too.
 
 ### Problems in a file
 

@@ -284,7 +284,7 @@ impl App {
     }
 
     /// The room's current entry and where it is now.
-    fn jam_current(&self) -> Option<(EntryId, f64)> {
+    pub(super) fn jam_current(&self) -> Option<(EntryId, f64)> {
         let state = self.jam.as_ref()?;
         let entry = state.room.current()?.id;
         Some((entry, room_position(&state.room, &state.clock, Instant::now())))
@@ -613,6 +613,12 @@ impl App {
         let party = now.map(|(code, people)| crate::discord::JamParty { id: code.party_id(), people });
         self.discord_party = now.map(|(code, people)| (code.clone(), people));
         self.discord.send(crate::discord::DiscordCmd::Party(party));
+    }
+
+    /// Joins a jam in which nothing plays.
+    #[cfg(test)]
+    pub(super) fn join_silent_jam(&mut self) {
+        self.jam_opened(Jam::silent(), Code::from_bytes([7; 10]), None, SenderId::default(), false);
     }
 
     fn jam_opened(&mut self, jam: Jam, code: Code, server: Option<String>, me: SenderId, opening: bool) {

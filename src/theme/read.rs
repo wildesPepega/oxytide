@@ -1,18 +1,21 @@
 //! Reads a theme file of format 2. Every problem names its line.
 
 use std::collections::BTreeSet;
-use std::ops::RangeInclusive;
-use std::sync::OnceLock;
+use std::ops::{Range, RangeInclusive};
+use std::sync::{Arc, OnceLock};
 
-use toml::de::DeTable;
+use eframe::egui::{vec2, Color32, Vec2};
 
+use super::color::{lerp_color, Duo};
+use super::fonts::{self, Family, FontChoice, Fonts};
 use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What};
+use super::room;
 use super::old::{self, CustomTheme};
 use super::parts::{
-    Click, ColorRef, Element, GroupStyle, Piece, Role, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
+    Click, ColorRef, Element, Font, GroupStyle, LyricsStyle, Options, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
 };
 use super::reader::{
-    closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
+    self, closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
 };
 
 #[derive(Clone, PartialEq, Debug)]
@@ -21,9 +24,12 @@ pub struct Design {
     pub author: String,
     pub description: String,
     pub colors: Colors,
+    pub fonts: Fonts,
     pub shape: Shape,
     pub main: View,
     pub detail: View,
+    /// For the page and the play button in small windows. Glass and the themes of format 1 keep their sizes.
+    pub makes_room: bool,
     pub warnings: Vec<Problem>,
 }
 
@@ -31,6 +37,8 @@ pub struct Design {
 pub enum Colors {
     /// `fixed` is also what a song without a cover gets.
     Glass { from_cover: bool, fixed: Option<CustomTheme> },
+    /// `fixed` is also what a grey cover and a song without one get.
+    Duo { from_cover: bool, fixed: Duo, roles: Roles },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -56,38 +64,74 @@ impl Design {
             author: theme.author.clone(),
             description: theme.description.clone(),
             colors: Colors::Glass { from_cover: theme.follow_cover, fixed: Some(theme) },
-            ..glass().clone()
+            ..Design::clone(glass())
         }
     }
 }
 
+impl Design {
+    pub fn shows_blurred_cover(&self) -> bool {
+        [&self.main, &self.detail].iter().any(|view| view.background == Background::Cover)
+    }
+
+    pub fn has_cover_effects(&self) -> bool {
+        self.detail.has(&|piece| matches!(piece.options, Options::Cover { effects: true, .. }))
+    }
+
+    pub fn has_lyrics_column(&self) -> bool {
+        self.detail.has(&|piece| matches!(piece.options, Options::Lyrics(LyricsStyle::Column)))
+    }
+}
+
 impl View {
+    /// In any window.
+    fn has(&self, test: &dyn Fn(&Piece) -> bool) -> bool {
+        std::iter::once(&self.wide).chain(self.narrow.iter().map(|(_, drawing)| drawing)).any(|drawing| has(drawing, test))
+    }
+
     pub fn drawing(&self, width: f32) -> &Drawing {
         self.narrow.iter().find(|(below, _)| width < *below).map_or(&self.wide, |(_, drawing)| drawing)
     }
 }
 
-pub fn glass() -> &'static Design {
-    static GLASS: OnceLock<Design> = OnceLock::new();
-    GLASS.get_or_init(|| read(include_str!("glass.toml")).unwrap_or_else(|problem| panic!("glass.toml, {problem}")))
+pub const GLASS_TEXT: &str = include_str!("glass.toml");
+
+pub fn glass() -> &'static Arc<Design> {
+    static GLASS: OnceLock<Arc<Design>> = OnceLock::new();
+    GLASS.get_or_init(|| match read(GLASS_TEXT) {
+        Ok(design) => Arc::new(Design { makes_room: false, ..design }),
+        Err(problem) => panic!("glass.toml, {problem}"),
+    })
 }
 
-const MAX_BYTES: usize = 64 * 1024;
+pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 3;
 /// Each one reads and keeps all groups of the view again.
 const MAX_NARROW: usize = 8;
 /// Elements, and groups as well, in one drawing with its groups.
 const MAX_CELLS: usize = 64;
 /// egui keeps the letters of every size it has drawn in one texture, and large ones fill it quickly.
-const LARGE_TEXT: f32 = 100.0;
-const MAX_LARGE_SIZES: usize = 2;
+pub const LARGE_TEXT: f32 = 100.0;
+pub const MAX_LARGE_SIZES: usize = 2;
 const GAP: RangeInclusive<f32> = 0.0..=64.0;
 
 const FILE_KEYS: &[&str] =
     &["format", "name", "author", "description", "colors", "fonts", "shape", "motion", "main", "detail"];
 const COLOR_KEYS: &[&str] = &["source", "recipe", "accent", "panel", "wallpaper", "light"];
+const FONT_KEYS: &[&str] = &["text", "strong", "display"];
+const FACE_KEYS: &[&str] = &["family", "weight"];
+/// As in CSS.
+const FONT_WEIGHT: RangeInclusive<f32> = 1.0..=1000.0;
+const LATER_FAMILIES: &[&str] = &["Unbounded", "Onest"];
 const SHAPE_KEYS: &[&str] = &["radius", "gap", "border"];
+const VIEW_KEYS: &[&str] = &["narrow", "background", "padding", "align", "valign"];
 const NARROW_KEYS: &[&str] = &["below", "layout", "columns", "rows"];
+/// Used where a file leaves all to the cover, and there is none.
+const DEFAULT_DUO: Duo = Duo {
+    dark: Color32::from_rgb(0x1b, 0x10, 0x30),
+    mid: Color32::from_rgb(0x5b, 0x3f, 0x9e),
+    light: Color32::from_rgb(0xd9, 0xc8, 0xff),
+};
 const LATER_ELEMENTS: &[&str] = &["relief", "timeline", "levels"];
 
 pub fn read(text: &str) -> Result<Design, Problem> {
@@ -95,10 +139,18 @@ pub fn read(text: &str) -> Result<Design, Problem> {
         return Err(Problem { line: 1, text: "the file is larger than 64 KB".to_owned() });
     }
     let reader = Reader::new(text);
-    let table = DeTable::parse(text)
-        .map_err(|error| reader.problem(error.span().map_or(0, |span| span.start), error.message()))?;
-    reader.design(&Section { path: "a theme".to_owned(), table: Some(table.get_ref()), at: 0 })
+    let (table, mistake) = reader::parse(text)?;
+    if let Some(error) = mistake {
+        return Err(reader.problem(error.span().map_or(0, |span| span.start), error.message()));
+    }
+    reader.design(&Section { path: "a theme".to_owned(), table: Some(&table), at: 0 })
 }
+
+words!(Source { Cover = "cover", Fixed = "fixed" });
+
+words!(Recipe { Glass = "glass", Duo = "duo" });
+
+words!(Wallpaper { Cover = "cover", Fluid = "fluid" });
 
 /// One view on its way through the drawings in it.
 struct Walk<'a> {
@@ -112,8 +164,16 @@ struct Walk<'a> {
     groups: usize,
     /// In any drawing of the view.
     drawn: BTreeSet<String>,
-    /// Those above [`LARGE_TEXT`], also in any drawing of the view.
-    large_sizes: Vec<TextSize>,
+    /// Also in any drawing of the view.
+    large_sizes: Vec<LargeSize>,
+}
+
+/// A text size that is above [`LARGE_TEXT`], or can be, in its font.
+#[derive(PartialEq)]
+enum LargeSize {
+    Points(f32, Font),
+    /// Of the element with this name, which has only one font.
+    Fit(String),
 }
 
 impl<'a> Reader<'a> {
@@ -135,32 +195,74 @@ impl<'a> Reader<'a> {
         let description = old::clip(description, 200);
 
         self.check_keys(file, FILE_KEYS)?;
-        for later in ["fonts", "motion"] {
-            if let Some(entry) = file.get(later) {
-                self.warnings.insert(self.later(entry.key_at, later));
-            }
+        if let Some(entry) = file.get("motion") {
+            self.warnings.insert(self.later(entry.key_at, entry.key));
         }
         let colors = self.colors(file, [&name, &author, &description])?;
+        let fonts = self.fonts(file)?;
         let shape = self.shape(file)?;
         let main = self.view(file, "main", shape)?.unwrap_or_else(|| glass().main.clone());
         let detail = self.view(file, "detail", shape)?.unwrap_or_else(|| glass().detail.clone());
 
         let warnings = self.warnings.into_iter().collect();
-        Ok(Design { name, author, description, colors, shape, main, detail, warnings })
+        Ok(Design { name, author, description, colors, fonts, shape, main, detail, makes_room: true, warnings })
+    }
+
+    fn fonts(&mut self, file: &Section<'a>) -> Read<Fonts> {
+        let mut fonts = Fonts::default();
+        let Some(section) = self.section(file, "fonts", "[fonts]")? else { return Ok(fonts) };
+        self.check_keys(&section, FONT_KEYS)?;
+        for (key, font) in FONT_KEYS.iter().zip([&mut fonts.text, &mut fonts.strong, &mut fonts.display]) {
+            if let Some(entry) = section.get(key) {
+                *font = self.font(entry)?;
+            }
+        }
+        Ok(fonts)
+    }
+
+    fn font(&mut self, entry: Entry<'a>) -> Read<FontChoice> {
+        let key = entry.key;
+        let section = Section { path: format!("[fonts.{key}]"), table: entry.table(), at: entry.key_at };
+        let family = section.get("family").ok_or_else(|| {
+            self.problem(entry.key_at, format!("write \"{key}\" like {{ family = \"Default\", weight = 400 }}"))
+        })?;
+        self.check_keys(&section, FACE_KEYS)?;
+        let weight = section.get("weight").map(|entry| self.number(entry, FONT_WEIGHT)).transpose()?;
+        let weight = weight.map_or(FontChoice::default().weight, |weight| weight as u16);
+        let family = match self.string(family)? {
+            "Default" => Family::Default,
+            later if LATER_FAMILIES.contains(&later) => {
+                self.warnings.insert(self.later(family.value_at(), later));
+                Family::Default
+            }
+            name => {
+                fonts::check_name(name).map_err(|why| self.problem(family.value_at(), why))?;
+                Family::File(name.to_owned())
+            }
+        };
+        Ok(FontChoice { family, weight })
     }
 
     fn colors(&mut self, file: &Section<'a>, [name, author, description]: [&str; 3]) -> Read<Colors> {
-        words!(Source { Cover = "cover", Fixed = "fixed" });
-
         let Some(section) = self.section(file, "colors", "[colors]")? else {
             return Ok(glass().colors.clone());
         };
-        self.only(&section, "recipe", "glass", &["duo"])?;
+        self.duo = section.get("recipe").map_or(Ok(Recipe::Glass), |entry| self.word(entry, &[]))? == Recipe::Duo;
         let source = section.get("source");
         let from_cover = source.map_or(Ok(Source::Cover), |entry| self.word(entry, &[]))? == Source::Cover;
-        let is_color = |key| LATER_COLORS.contains(&key) || find::<Role>(key).is_some();
-        if let Some(entry) = section.entries().find(|e| is_color(e.key) && !COLOR_KEYS.contains(&e.key)) {
+        if let Some(entry) = section.entries().find(|entry| LATER_COLORS.contains(&entry.key)) {
             return Err(self.later(entry.key_at, entry.key));
+        }
+        if self.duo {
+            return self.duo(&section, source.filter(|_| !from_cover));
+        }
+        let is_color = |entry: &Entry| match entry.key {
+            // For Glass, how light the backdrop is.
+            "light" => entry.value.get_ref().is_str(),
+            key => find::<Shade>(key).is_some() || (find::<Role>(key).is_some() && !COLOR_KEYS.contains(&key)),
+        };
+        if let Some(entry) = section.entries().find(is_color) {
+            return Err(self.needs_duo(entry.key_at, entry.key));
         }
         self.check_keys(&section, COLOR_KEYS)?;
 
@@ -195,6 +297,31 @@ impl<'a> Reader<'a> {
         Ok(Colors::Glass { from_cover, fixed: Some(fixed) })
     }
 
+    /// `fixed` is the entry that says the cover does not count.
+    fn duo(&mut self, section: &Section<'a>, fixed: Option<Entry<'a>>) -> Read<Colors> {
+        let keys: Vec<&str> = ["source", "recipe"].into_iter().chain(words_of::<Shade>()).chain(words_of::<Role>()).collect();
+        self.check_keys(section, &keys)?;
+        let shade = |key| section.get(key).map(|entry| self.hex(entry)).transpose();
+        let (dark, mid, light) = (shade("dark")?, shade("mid")?, shade("light")?);
+        if let Some(entry) = fixed {
+            for (key, color) in [("dark", dark), ("light", light)] {
+                if color.is_none() {
+                    return Err(self.problem(entry.key_at, format!("[colors] needs a \"{key}\"")));
+                }
+            }
+        }
+        let default_mid = (dark.is_none() && light.is_none()).then_some(DEFAULT_DUO.mid);
+        let (dark, light) = (dark.unwrap_or(DEFAULT_DUO.dark), light.unwrap_or(DEFAULT_DUO.light));
+        let mid = mid.or(default_mid).unwrap_or_else(|| lerp_color(dark, light, 0.5));
+        let mut roles = Roles::new();
+        for (key, role) in Role::WORDS {
+            if let Some(entry) = section.get(key) {
+                roles.push((*role, self.role(entry)?));
+            }
+        }
+        Ok(Colors::Duo { from_cover: fixed.is_none(), fixed: Duo { dark, mid, light }, roles })
+    }
+
     fn shape(&mut self, file: &Section<'a>) -> Read<Shape> {
         let Some(section) = self.section(file, "shape", "[shape]")? else { return Ok(glass().shape) };
         self.check_keys(&section, SHAPE_KEYS)?;
@@ -212,10 +339,10 @@ impl<'a> Reader<'a> {
     fn view(&mut self, file: &Section<'a>, name: &'static str, shape: Shape) -> Read<Option<View>> {
         let Some(section) = self.section(file, name, &format!("[{name}]"))? else { return Ok(None) };
         let background = match section.get("background") {
-            Some(entry) => match self.string(entry)? {
-                "cover" => Background::Cover,
-                "fluid" => Background::Fluid,
-                _ => Background::Color(self.color(entry)?),
+            Some(entry) => match find(self.string(entry)?) {
+                Some(Wallpaper::Cover) => Background::Cover,
+                Some(Wallpaper::Fluid) => Background::Fluid,
+                None => Background::Color(self.color(entry)?),
             },
             None => Background::Cover,
         };
@@ -230,7 +357,7 @@ impl<'a> Reader<'a> {
             large_sizes: Vec::new(),
         };
         let mut wide = self.drawing(&mut walk, &section, None, 0)?;
-        self.check_required(&walk, &section, &wide)?;
+        self.check_required(&walk, &section, None, &wide, f32::INFINITY)?;
         let mut narrow = self.narrow(&mut walk)?;
         if name == "main" {
             default_clicks(&mut wide);
@@ -240,7 +367,7 @@ impl<'a> Reader<'a> {
         for entry in section.entries().filter(|e| e.table().is_some() && !walk.drawn.contains(e.key)) {
             self.warn(entry.key_at, format!("nothing in {} draws \"{}\"", section.path, entry.key));
         }
-        let own_keys = [GRID_KEYS, &["narrow", "background", "padding", "align", "valign"]].concat();
+        let own_keys = [GRID_KEYS, VIEW_KEYS].concat();
         for entry in section.entries().filter(|e| e.table().is_none()) {
             self.check_key(&section, entry, &own_keys)?;
         }
@@ -270,31 +397,104 @@ impl<'a> Reader<'a> {
             }
             let wide = walk.section.clone();
             let drawing = self.drawing(walk, &wide, Some(&section), 0)?;
-            if section.get("layout").is_some() {
-                self.check_required(walk, &section, &drawing)?;
-            }
+            self.check_required(walk, &wide, Some(&section), &drawing, below)?;
             narrow.push((below, drawing));
         }
         narrow.sort_by(|(a, _), (b, _)| a.total_cmp(b));
         Ok(narrow)
     }
 
-    /// Without these a theme could lock the user out.
-    fn check_required(&self, walk: &Walk<'a>, section: &Section<'a>, drawing: &Drawing) -> Read<()> {
+    /// Without these a theme could lock the user out. The windows for this `drawing` are narrower than `below`.
+    fn check_required(
+        &self,
+        walk: &Walk<'a>,
+        section: &Section<'a>,
+        narrow: Option<&Section<'a>>,
+        drawing: &Drawing,
+        below: f32,
+    ) -> Read<()> {
         if walk.name != "main" {
             return Ok(());
         }
-        let missing = if !has(drawing, &|piece| piece.element == Element::Content) {
-            "no \"content\""
-        } else if !has(drawing, &Piece::has_play) {
-            "no \"controls\" with a \"play\" button"
-        } else if !has(drawing, &|piece| matches!(piece.element, Element::Nav | Element::Settings)) {
-            "neither \"nav\" nor \"settings\""
-        } else {
-            return Ok(());
-        };
-        let at = section.get("layout").map_or(section.at, |layout| layout.key_at);
-        Err(self.problem(at, format!("{} has {missing}", section.path)))
+        type Test<'t> = &'t dyn Fn(&Piece) -> bool;
+        let [(is_page, page), (has_play, play)] = room::needed(vec2(below, f32::INFINITY));
+        let required: [(&str, Test, Vec2); 3] = [
+            ("no \"content\"", &is_page, page),
+            ("no \"controls\" with a \"play\" button", &has_play, play),
+            ("neither \"nav\" nor \"settings\"", &|piece| matches!(piece.element, Element::Nav | Element::Settings), Vec2::ZERO),
+        ];
+        for (missing, test, _) in required {
+            if !has(drawing, test) {
+                let section = narrow.unwrap_or(section);
+                let at = section.get("layout").map_or(section.at, |layout| layout.key_at);
+                return Err(self.problem(at, format!("{} has {missing}", section.path)));
+            }
+        }
+        for (_, test, least) in required {
+            self.check_room(walk, section, narrow, drawing, &Needs { test, least, full: Vec2::INFINITY })?;
+        }
+        Ok(())
+    }
+
+    /// One of the pieces must be where it can get the room that it needs.
+    fn check_room(
+        &self,
+        walk: &Walk<'a>,
+        section: &Section<'a>,
+        narrow: Option<&Section<'a>>,
+        drawing: &Drawing,
+        needs: &Needs,
+    ) -> Read<()> {
+        let Needs { test, least, full } = *needs;
+        let mut result = Ok(());
+        for cell in drawing.cells.iter().filter(|cell| cell_has(cell, test)) {
+            let most = |sizes: &[Size], own: &Range<usize>, gap: Length, full: f32| {
+                let tracks: f32 = sizes[own.clone()].iter().map(|size| size.most(full)).sum();
+                // Otherwise `inf * 0`.
+                let gaps = if own.len() > 1 && tracks > 0.0 { gap.most(full) * (own.len() - 1) as f32 } else { 0.0 };
+                (tracks + gaps).min(full)
+            };
+            let room = vec2(
+                most(&drawing.columns, &cell.columns, drawing.column_gap, full.x),
+                most(&drawing.rows, &cell.rows, drawing.row_gap, full.y),
+            );
+            let tracks = [("column", "columns", &cell.columns, room.x, least.x), ("row", "rows", &cell.rows, room.y, least.y)];
+            let too_little = tracks.into_iter().find(|(.., room, least)| *room == 0.0 || room < least);
+            let found = match (too_little, &cell.what) {
+                (Some((kind, key, own, room, least)), what) => {
+                    let own_entry = narrow.and_then(|narrow| narrow.get(key));
+                    let at = match (own_entry.or_else(|| section.get(key)), narrow.and_then(|narrow| narrow.get("layout"))) {
+                        (_, Some(layout)) if own_entry.is_none() => layout.key_at,
+                        (Some(entry), _) => self.items(entry)?[own.start].value_at(),
+                        (None, _) => section.at,
+                    };
+                    let it = match what {
+                        What::Piece(_) => "it".to_owned(),
+                        What::Group(inner, _) => format!("the \"{}\" in it", name_of(inner, test).unwrap_or_default()),
+                    };
+                    let name = &cell.name;
+                    let text = if room == 0.0 {
+                        format!("\"{name}\" is in a {kind} of size 0, nobody could reach {it}")
+                    } else {
+                        let [room, least] = [room, least].map(|length| (length * 10.0).round());
+                        let [room, least] = [room.min(least - 1.0), least].map(|tenths| tenths / 10.0);
+                        format!("\"{name}\" is in a {kind} of at most {room} points, {it} needs {least}")
+                    };
+                    Err(self.problem(at, text))
+                }
+                (None, What::Group(inner, _)) => {
+                    let table = walk.section.get(&cell.name).and_then(Entry::table);
+                    let section = Section { path: String::new(), table, at: walk.section.at };
+                    self.check_room(walk, &section, None, inner, &Needs { full: room, ..*needs })
+                }
+                (None, What::Piece(_)) => Ok(()),
+            };
+            if found.is_ok() {
+                return found;
+            }
+            result = result.and(found);
+        }
+        result
     }
 
     /// `section` holds the drawing; what `narrow` says goes first.
@@ -328,7 +528,9 @@ impl<'a> Reader<'a> {
             let what = self.what(walk, &name, at, depth)?;
             cells.push(Cell { name, columns, rows, what });
         }
-        Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells })
+        self.check_fitted(walk, &cells, &columns, &rows)?;
+        self.warn_of_shares(walk, depth, &cells, &columns, &rows);
+        Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells, fitted: [None, None] })
     }
 
     fn tracks(
@@ -398,7 +600,7 @@ impl<'a> Reader<'a> {
             self.check_count(at, name, "element", walk.elements.len())?;
             let section = section.unwrap_or(Section { path, table: None, at });
             let piece = self.piece(element, &section, walk.shape)?;
-            self.check_large_text(walk, &section, &piece)?;
+            self.check_large_text(walk, name, &section, &piece)?;
             return Ok(What::Piece(piece));
         }
 
@@ -431,20 +633,72 @@ impl<'a> Reader<'a> {
         Err(self.problem(at, format!("\"{name}\" is {kind} {count} of this drawing, {MAX_CELLS} are allowed")))
     }
 
-    fn check_large_text(&self, walk: &mut Walk<'a>, section: &Section<'a>, piece: &Piece) -> Read<()> {
-        let (Some(size @ TextSize::Points(points)), Some(entry)) = (piece.style.size, section.get("size")) else {
-            return Ok(());
+    /// Sizes that are left out are `1fr`, and an `auto` track gives those all there is.
+    fn warn_of_shares(&mut self, walk: &Walk<'a>, depth: usize, cells: &[Cell], columns: &[Size], rows: &[Size]) {
+        for cell in cells {
+            let What::Group(inner, _) = &cell.what else { continue };
+            let Ok(Some(section)) = self.section(&walk.section, &cell.name, &format!("[{}.{}]", walk.name, cell.name)) else { continue };
+            for (is_row, kind, key, sizes) in [(true, "row", "rows", rows), (false, "column", "columns", columns)] {
+                let is_measured = sizes.iter().enumerate().any(|(track, size)| size.is_measured_by(track, &cell.name, cell.tracks(is_row)));
+                if section.get(key).is_some() || !is_measured {
+                    continue;
+                }
+                // In a group, a share would only move the question to the track around it.
+                let is_alone = depth == 0 && sizes.len() == 1;
+                let advice = if inner.can_be_auto(is_row) {
+                    format!("write {key} = [{}]", vec!["\"auto\""; inner.tracks(is_row).len()].join(", "))
+                } else if is_alone || has(inner, &|piece| piece.is_large(is_row) && (depth == 0 || piece.element == Element::Content)) {
+                    format!("give the {kind} \"1fr\" instead")
+                } else {
+                    format!("give the {kind} a size in points instead, enough for all that is in the group")
+                };
+                let text = format!("{} has no \"{key}\", so it takes all the room of its \"auto\" {kind}; {advice}", section.path);
+                self.warn(section.at, text);
+            }
+        }
+    }
+
+    /// An `auto` track is as large as what is in it, and a fitted text as large as its track.
+    fn check_fitted(&self, walk: &Walk<'a>, cells: &[Cell], columns: &[Size], rows: &[Size]) -> Read<()> {
+        let is_fitted = |cell: &&Cell| matches!(&cell.what, What::Piece(piece) if piece.style.size == Some(TextSize::Fit));
+        for cell in cells.iter().filter(is_fitted) {
+            for (kind, sizes, own) in [("column", columns, &cell.columns), ("row", rows, &cell.rows)] {
+                if sizes.iter().enumerate().any(|(track, size)| size.is_measured_by(track, &cell.name, own)) {
+                    let section = walk.section.get(&cell.name).and_then(Entry::table);
+                    let entry = Section { path: String::new(), table: section, at: 0 }.get("size");
+                    let text = format!("\"fit\" fills the area, so the {kind} of \"{}\" cannot be as large as the text", cell.name);
+                    return Err(self.problem(entry.map_or(walk.section.at, Entry::value_at), text));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_large_text(&self, walk: &mut Walk<'a>, name: &str, section: &Section<'a>, piece: &Piece) -> Read<()> {
+        let Some(entry) = section.get("size") else { return Ok(()) };
+        let size = match piece.style.size {
+            Some(TextSize::Points(points)) if points > LARGE_TEXT => LargeSize::Points(points, piece.font()),
+            Some(TextSize::Fit) => LargeSize::Fit(name.to_owned()),
+            _ => return Ok(()),
         };
-        if points <= LARGE_TEXT || walk.large_sizes.contains(&size) {
+        if walk.large_sizes.contains(&size) {
             return Ok(());
         }
         walk.large_sizes.push(size);
         if walk.large_sizes.len() <= MAX_LARGE_SIZES {
             return Ok(());
         }
-        let text = format!("\"size\" is the third text size above {LARGE_TEXT} in this view, two are allowed");
+        let text = format!("\"size\" is the third pair of font and size above {LARGE_TEXT} in this view, two are allowed");
         Err(self.problem(entry.value_at(), text))
     }
+}
+
+/// The room that one of the pieces that pass the `test` needs, in an area that is never larger than `full`.
+#[derive(Clone, Copy)]
+struct Needs<'t> {
+    test: &'t dyn Fn(&Piece) -> bool,
+    least: Vec2,
+    full: Vec2,
 }
 
 pub fn has(drawing: &Drawing, test: &dyn Fn(&Piece) -> bool) -> bool {
@@ -456,6 +710,13 @@ pub fn cell_has(cell: &Cell, test: &dyn Fn(&Piece) -> bool) -> bool {
         What::Group(inner, _) => has(inner, test),
         What::Piece(piece) => test(piece),
     }
+}
+
+fn name_of<'d>(drawing: &'d Drawing, test: &dyn Fn(&Piece) -> bool) -> Option<&'d str> {
+    drawing.cells.iter().find_map(|cell| match &cell.what {
+        What::Group(inner, _) => name_of(inner, test),
+        What::Piece(piece) => test(piece).then_some(cell.name.as_str()),
+    })
 }
 
 /// A click on a free spot of the player, or on a cover, opens the detail view if the file does not say otherwise.
@@ -481,11 +742,13 @@ fn default_clicks(drawing: &mut Drawing) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use eframe::egui::{pos2, vec2, Color32, Rect, Vec2};
+    use eframe::egui::{pos2, vec2, Rect, Vec2};
 
     use super::super::layout::{arrange, Align, Cell, Length, Size, What};
     use super::super::old;
-    use super::super::parts::{Button, Click, ColorName, Drag, Element, Font, Note, Options, Piece, Role, Style, TextSize};
+    use super::super::parts::{
+        Button, Click, ColorName, Drag, Element, Font, LyricsStyle, NavStyle, Note, Options, Piece, Role, Rows, Style, TabsStyle, TextSize,
+    };
     use super::*;
 
     const GLASS: &str = include_str!("glass.toml");
@@ -802,6 +1065,86 @@ settings
     }
 
     #[test]
+    fn what_a_theme_needs_must_have_room() {
+        let rows = |rows: &str| refused(&format!("{SMALL}rows = [{rows}]"));
+        assert_eq!(rows("\"0\", \"60\", \"44\""), "line 10: \"content\" is in a row of size 0, nobody could reach it");
+        assert_eq!(rows("\"1fr\",\n0,\n\"44\""), "line 11: \"controls\" is in a row of size 0, nobody could reach it");
+        for zero in ["\"0%\"", "\"0vh\"", "0.0", "\"clamp(0, 50%, 0)\"", "\"clamp(0, 0, 90)\""] {
+            assert_eq!(rows(&format!("\"1fr\", \"60\", {zero}")), "line 10: \"settings\" is in a row of size 0, nobody could reach it", "{zero}");
+        }
+        accepted("rows = [\"1fr\", \"auto\", \"clamp(10, 0, 90)\"]");
+        assert_eq!(refused(&format!("{SMALL}columns = [\"0vw\"]")), "line 10: \"content\" is in a column of size 0, nobody could reach it");
+
+        let bar = |more: &str| refused(&format!("{}{more}", SMALL.replace("controls", "bar")));
+        assert_eq!(
+            bar("rows = [\"1fr\", 0, 44]\n[main.bar]\nlayout = \"controls\""),
+            "line 10: \"bar\" is in a row of size 0, nobody could reach the \"controls\" in it"
+        );
+        assert_eq!(
+            bar("[main.bar]\nlayout = \"title controls\"\ncolumns = [\"1fr\", 0]"),
+            "line 12: \"controls\" is in a column of size 0, nobody could reach it"
+        );
+
+        let both = |more: &str| format!("{}{more}", SMALL.replace("settings", "settings\nsettings-2"));
+        read(&both("rows = [\"1fr\", 60, 0, 44]")).unwrap();
+        assert_eq!(refused(&both("rows = [\"1fr\", 60, 0, 0]")), "line 11: \"settings\" is in a row of size 0, nobody could reach it");
+        read(&SMALL.replace("settings", ".\nsettings").replace("controls", "controls\ncontrols")).unwrap();
+        accepted("[detail]\nlayout = \"controls\"\nrows = [0]");
+    }
+
+    #[test]
+    fn the_page_and_play_must_be_able_to_get_enough_room() {
+        let rows = |rows: &str| format!("rows = [{rows}]");
+        let page = |size: &str| format!("line 10: \"content\" is in a row of at most {size} points, it needs 240");
+        for (size, most) in [("40", "40"), ("\"clamp(0, 50%, 200)\"", "200"), ("\"clamp(9, 99, 200)\"", "99")] {
+            assert_eq!(small_refused(&rows(&format!("{size}, 60, 44"))), page(most), "{size}");
+        }
+        for size in ["240", "\"1vh\"", "\"50%\"", "\"clamp(240, 5, 300)\"", "\"clamp(0, 50%, 240)\"", "\"auto\""] {
+            accepted(&rows(&format!("{size}, 30, 1")));
+        }
+        assert_eq!(small_refused(&rows("\"1fr\",\n29, 44")), "line 11: \"controls\" is in a row of at most 29 points, it needs 30");
+        assert_eq!(small_refused("columns = [239]"), "line 10: \"content\" is in a column of at most 239 points, it needs 240");
+        for (size, most) in [("239.44", "239.4"), ("239.98", "239.9")] {
+            assert_eq!(small_refused(&rows(&format!("{size}, 60, 44"))), page(most), "{size}");
+        }
+        let play = format!("{}rows = [\"1fr\", 88, 44]\n[main.bar]\nlayout = \"controls\"\nrows = [\"30%\"]", SMALL.replace("controls\n", "bar\n"));
+        assert_eq!(refused(&play), "line 13: \"controls\" is in a row of at most 26.4 points, it needs 30");
+
+        let two_rows = SMALL.replace("content\n", "content\ncontent\n");
+        read(&format!("{two_rows}rows = [114, 114, 60, 44]\nrow_gap = 12")).unwrap();
+        assert_eq!(
+            refused(&format!("{two_rows}rows = [114, 114, 60, 44]\nrow_gap = 11")),
+            "line 11: \"content\" is in a row of at most 239 points, it needs 240"
+        );
+
+        let groups = |outer: &str, inner: &str| {
+            let text = SMALL.replace("content\n", "body\n");
+            format!("{text}rows = [{outer}, 60, 44]\n[main.body]\nlayout = \"content\"\nrows = [{inner}]")
+        };
+        read(&groups("480", "\"50%\"")).unwrap();
+        assert_eq!(refused(&groups("239", "\"1fr\"")), "line 10: \"body\" is in a row of at most 239 points, the \"content\" in it needs 240");
+        assert_eq!(refused(&groups("400", "\"50%\"")), "line 13: \"content\" is in a row of at most 200 points, it needs 240");
+        accepted("[detail]\nlayout = \"controls\"\nrows = [9]");
+    }
+
+    #[test]
+    fn a_narrow_drawing_needs_less_width_for_the_page() {
+        let narrow = |width: u32| format!("[[main.narrow]]\nbelow = 300\ncolumns = [{width}]");
+        accepted(&narrow(150));
+        assert_eq!(small_refused(&narrow(149)), "line 12: \"content\" is in a column of at most 149 points, it needs 150");
+    }
+
+    #[test]
+    fn a_narrow_drawing_must_give_them_room_too() {
+        let own = "[[main.narrow]]\nbelow = 900\nrows = [\"1fr\", \"60\", \"0\"]";
+        assert_eq!(small_refused(own), "line 12: \"settings\" is in a row of size 0, nobody could reach it");
+        let wide = format!("{}rows = [\"1fr\", \"0\", \"44\", 60]\n", SMALL.replace("content\n", "content\ntitle\n"));
+        read(&wide).unwrap();
+        let layout = "[[main.narrow]]\nbelow = 900\nlayout = \"\"\"\ncontent\nsettings\ntitle\ncontrols\n\"\"\"";
+        assert_eq!(refused(&format!("{wide}{layout}")), "line 14: \"settings\" is in a row of size 0, nobody could reach it");
+    }
+
+    #[test]
     fn a_view_needs_the_page() {
         assert_eq!(refused(&SMALL.replace("content\n", "")), "line 5: [main] has no \"content\"");
         assert_eq!(refused("format = 2\nname = \"x\"\n[main]\npadding = 3"), "line 3: [main] needs a \"layout\"");
@@ -826,12 +1169,80 @@ settings
                 "line 20: \"blur\" is not a key of [shape]",
                 "line 22: \"hue\" is not a key of [colors]",
                 "line 23: \"motion\" needs a newer version of Oxytide",
-                "line 25: \"fonts\" needs a newer version of Oxytide",
                 "line 26: \"extra\" is not a key of a theme",
             ]
         );
         assert_eq!(design.shape, Shape { gap: 3.0, ..glass().shape });
         assert_eq!(piece(&design.main.wide, "settings").style.border, None);
+    }
+
+    #[test]
+    fn a_section_in_the_wrong_place_is_shown_the_right_one() {
+        let group = "[main]\nlayout = \"\"\"\ncontent\nbar\n\"\"\"\n[main.bar]\nlayout = \"controls settings\"\nrows = [30]\n";
+        let found = |more: &str| warnings(&read(&format!("format = 2\nname = \"x\"\n{group}{more}")).unwrap());
+        for (section, warning) in [
+            ("[main.bar.title]", "\"title\" is not a key of [main.bar], write it as [main.title]"),
+            ("[main.bar.inner]", "\"inner\" is not a key of [main.bar], write it as [main.inner]"),
+            ("[main.controls.rows]", "\"rows\" does nothing in [main.controls]"),
+            ("[main.bar.narrow]", "\"narrow\" is not a key of [main.bar]"),
+            ("[main.controls.time]", "\"time\" is not a key of [main.controls], write it as [main.time]"),
+            ("[color]", "\"color\" is not a key of a theme, did you mean \"colors\"?"),
+            ("[font]", "\"font\" is not a key of a theme, did you mean \"fonts\"?"),
+            ("[colours]", "\"colours\" is not a key of a theme, did you mean \"colors\"?"),
+            ("[columns]", "\"columns\" does nothing in a theme"),
+            ("[colors.title]", "\"title\" is not a key of [colors]"),
+        ] {
+            assert_eq!(found(section), [format!("line 11: {warning}")]);
+        }
+        assert_eq!(found("title.size = 20"), ["line 11: \"title\" is not a key of [main.bar], write it as [main.title]"]);
+        assert_eq!(warnings(&read("format = 2\nname = \"x\"\ncolor = \"#ffffff\"").unwrap()), ["line 3: \"color\" does nothing in a theme"]);
+        let narrow = "[[main.narrow]]\nbelow = 900\n[main.narrow.title]\nsize = 9";
+        assert_eq!(found(narrow), ["line 13: \"title\" is not a key of [[main.narrow]], write it as [main.title]"]);
+    }
+
+    #[test]
+    fn fonts_are_files_or_the_default() {
+        let design = accepted(
+            "[fonts]\ntext = { family = \"Hack.ttf\" }\nstrong = { family = \"Bold Face.OTF\", weight = 700 }\n",
+        );
+        let file = |name: &str, weight| FontChoice { family: Family::File(name.into()), weight };
+        let fonts = Fonts { text: file("Hack.ttf", 400), strong: file("Bold Face.OTF", 700), ..Fonts::default() };
+        assert_eq!(design.fonts, fonts);
+        assert!(design.warnings.is_empty());
+        for nothing in ["", "[fonts]", "[fonts.text]\nfamily = \"Default\""] {
+            let design = accepted(nothing);
+            assert_eq!(design.fonts, glass().fonts);
+            assert!(!design.fonts.has_files() && design.warnings.is_empty());
+        }
+
+        let later = accepted("[fonts]\ndisplay = { family = \"Unbounded\", weight = 900 }\ntxt = 3\n[fonts.text]\nfamily = \"a.ttf\"\nsize = 3");
+        assert_eq!(later.fonts.display, FontChoice { family: Family::Default, weight: 900 });
+        assert_eq!(
+            warnings(&later),
+            [
+                "line 11: \"Unbounded\" needs a newer version of Oxytide",
+                "line 12: \"txt\" is not a key of [fonts], did you mean \"text\"?",
+                "line 15: \"size\" does nothing in [fonts.text]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_font_that_cannot_be_one_is_refused() {
+        for (font, problem) in [
+            ("\"Hack.ttf\"", "write \"text\" like { family = \"Default\", weight = 400 }"),
+            ("{ weight = 400 }", "write \"text\" like { family = \"Default\", weight = 400 }"),
+            ("{ family = 3 }", "\"family\" must be text in quotes"),
+            ("{ family = \"a.ttf\", weight = 0 }", "\"weight\" must be a number from 1 to 1000"),
+            ("{ family = \"a.ttf\", weight = \"bold\" }", "\"weight\" must be a number from 1 to 1000"),
+        ] {
+            assert_eq!(small_refused(&format!("[fonts]\ntext = {font}")), format!("line 11: {problem}"));
+        }
+        for name in ["../a.ttf", "/etc/a.ttf", "C:a.ttf", ".a.ttf", "Arial", ""] {
+            let problem = format!("line 13: \"{name}\" is not a font, use \"Default\" or the name of a .ttf or .otf file in the themes folder");
+            assert_eq!(small_refused(&format!("\n[fonts]\n[fonts.strong]\nfamily = \"{name}\"")), problem);
+        }
+        assert_eq!(small_refused("[[fonts]]"), "line 10: \"fonts\" must be a section");
     }
 
     #[test]
@@ -890,12 +1301,12 @@ settings
     fn a_narrow_drawing_takes_what_it_leaves_out_from_the_wide_one() {
         let text = SMALL.replace("content\ncontrols\nsettings", "settings content title\nsettings controls controls");
         let more = "columns = [\"40\", \"1fr\", \"90\"]\nrows = [\"1fr\", \"60\"]\npadding = 5\ncolumn_gap = 7\n\
-             [[main.narrow]]\nbelow = 900\nlayout = \"content controls settings\\ntitle title title\"\n\
+             [[main.narrow]]\nbelow = 900\nlayout = \"settings content controls\\ntitle title title\"\n\
              [[main.narrow]]\nbelow = 640\ncolumns = [\"30\", \"1fr\", \"50\"]\n";
         let main = read(&format!("{text}{more}")).unwrap().main;
         let [(_, small), (_, medium)] = &main.narrow[..] else { panic!("{:?}", main.narrow) };
 
-        assert_eq!(names(medium), ["content", "controls", "settings", "title"]);
+        assert_eq!(names(medium), ["settings", "content", "controls", "title"]);
         assert_eq!((&medium.columns, &medium.rows), (&main.wide.columns, &main.wide.rows));
 
         assert_eq!(small.columns, [Size::Fixed(Length::Points(30.0)), Size::Fr(1.0), Size::Fixed(Length::Points(50.0))]);
@@ -932,17 +1343,10 @@ settings
             detail("timeline"),
             detail("levels"),
             ("background = \"flood\"".to_owned(), 10, "flood".to_owned()),
-            key("main.content", "rows = \"covers\"", "covers"),
             key("main.settings", "follow = \"flood\"", "follow"),
-            key("main.settings", "color = \"light 80%\"", "light"),
-            key("colors", "recipe = \"duo\"", "duo"),
-            key("colors", "dark = \"#123\"", "dark"),
-            key("colors", "text = \"#123\"", "text"),
-            ("[detail]\nlayout = \"tabs\"\n[detail.tabs]\nstyle = \"drawer\"".to_owned(), 13, "drawer".to_owned()),
-            ("[detail]\nlayout = \"lyrics\"\n[detail.lyrics]\nstyle = \"line\"".to_owned(), 13, "line".to_owned()),
-            ("[detail]\nlayout = \"title\"\n[detail.title]\nsize = \"fit\"".to_owned(), 13, "fit".to_owned()),
-            ("[detail]\nlayout = \"cover\"\n[detail.cover]\nsize = \"fit\"".to_owned(), 13, "fit".to_owned()),
-            ("[detail]\nlayout = \"status\"\n[detail.status]\nshow = [\"quality\"]".to_owned(), 13, "quality".to_owned()),
+            key("main.settings", "color = \"flood\"", "flood"),
+            key("colors", "flood = \"#123\"", "flood"),
+            ("[colors]\nrecipe = \"duo\"\ntext = \"flood\"".to_owned(), 12, "flood".to_owned()),
         ];
         for (more, line, word) in cases {
             assert_eq!(small_refused(&more), format!("line {line}: \"{word}\" needs a newer version of Oxytide"), "{more}");
@@ -957,7 +1361,8 @@ settings
     #[test]
     fn a_missing_view_comes_from_the_default_theme() {
         let nothing = read("format = 2\nname = \"Nothing\"").unwrap();
-        assert_eq!(nothing, Design { name: "Nothing".into(), author: String::new(), description: String::new(), ..glass().clone() });
+        let expected = Design { name: "Nothing".into(), author: String::new(), description: String::new(), makes_room: true, ..Design::clone(glass()) };
+        assert_eq!(nothing, expected);
 
         let own_main = accepted("[shape]\nradius = 0\ngap = 0\nborder = 0");
         assert_eq!(own_main.detail, glass().detail);
@@ -1006,6 +1411,92 @@ settings
         assert_eq!(refused("source = \"moon\""), "line 11: \"moon\" is not a value of \"source\", use \"cover\" or \"fixed\"");
     }
 
+    const EXAMPLE: Duo = Duo {
+        dark: Color32::from_rgb(0x1b, 0x10, 0x30),
+        mid: Color32::from_rgb(0x5b, 0x3f, 0x9e),
+        light: Color32::from_rgb(0xd9, 0xc8, 0xff),
+    };
+
+    fn duo(more: &str) -> (bool, Duo, Roles) {
+        match accepted(&format!("[colors]\nrecipe = \"duo\"\n{more}")).colors {
+            Colors::Duo { from_cover, fixed, roles } => (from_cover, fixed, roles),
+            Colors::Glass { .. } => panic!("not a duo: {more}"),
+        }
+    }
+
+    #[test]
+    fn a_duo_has_three_colours() {
+        assert_eq!(duo(""), (true, EXAMPLE, vec![]));
+        let [ink, paper] = ["#1b1a18", "#f4efe6"].map(|hex| old::parse_hex(hex).unwrap());
+        let halfway = lerp_color(paper, ink, 0.5);
+        let both = "dark = \"#f4efe6\"\nlight = \"#1b1a18\"\n";
+        assert_eq!(duo(both), (true, Duo { dark: paper, mid: halfway, light: ink }, vec![]));
+        assert_eq!(duo(&format!("source = \"fixed\"\n{both}mid = \"#fff\"")), (false, Duo { dark: paper, mid: Color32::WHITE, light: ink }, vec![]));
+        let dark = duo("dark = \"#000\"").1;
+        assert_eq!(dark, Duo { dark: Color32::BLACK, mid: lerp_color(Color32::BLACK, EXAMPLE.light, 0.5), light: EXAMPLE.light });
+
+        let refused = |more: &str| small_refused(&format!("[colors]\nrecipe = \"duo\"\n{more}"));
+        assert_eq!(refused("source = \"fixed\""), "line 12: [colors] needs a \"dark\"");
+        assert_eq!(refused("source = \"fixed\"\ndark = \"#000\""), "line 12: [colors] needs a \"light\"");
+        assert_eq!(refused("mid = \"dark\""), "line 12: \"dark\" is not a colour, write it like \"#a6e3a1\"");
+        assert_eq!(refused("light = 0.5"), "line 12: \"light\" must be text in quotes");
+    }
+
+    #[test]
+    fn a_duo_can_set_every_role() {
+        let color = |base, opacity| ColorRef { base, opacity };
+        let roles = duo("panel = \"mid 40%\"\ntext = \"#fff\"\naccent = \"light\"").2;
+        let get = |role| roles.iter().find(|(other, _)| *other == role).map(|(_, color)| *color);
+        assert_eq!(roles.len(), 3);
+        assert_eq!(get(Role::Panel), Some(color(ColorName::Shade(Shade::Mid), 0.4)));
+        assert_eq!(get(Role::Text), Some(color(ColorName::Hex(Color32::WHITE), 1.0)));
+        assert_eq!(get(Role::Accent), Some(color(ColorName::Shade(Shade::Light), 1.0)));
+        for (role, _) in Role::WORDS {
+            assert_eq!(duo(&format!("{role} = \"dark\"")).2.len(), 1, "{role}");
+        }
+
+        let refused = |more: &str| small_refused(&format!("[colors]\nrecipe = \"duo\"\n{more}"));
+        let bad = "is not a colour, write it like \"#a6e3a1\" or \"light 80%\"";
+        assert_eq!(refused("text = \"accent\""), format!("line 12: \"accent\" {bad}"));
+        assert_eq!(refused("text = \"light 180%\""), format!("line 12: \"light 180%\" {bad}"));
+        let design = accepted("[colors]\nrecipe = \"duo\"\nwallpaper = [\"#fff\"]\ntextt = \"#fff\"");
+        assert_eq!(warnings(&design), [
+            "line 12: \"wallpaper\" is not a key of [colors]",
+            "line 13: \"textt\" is not a key of [colors], did you mean \"text\"?",
+        ]);
+    }
+
+    #[test]
+    fn colours_of_a_duo_need_the_recipe() {
+        let needs = |line: usize, word: &str| format!("line {line}: \"{word}\" needs recipe = \"duo\" in [colors]");
+        for key in ["dark", "mid", "light", "text", "background", "ok"] {
+            assert_eq!(small_refused(&format!("[colors]\n{key} = \"#123\"")), needs(11, key));
+            assert_eq!(small_refused(&format!("[colors]\nrecipe = \"glass\"\naccent = \"#fff\"\n{key} = \"#123\"")), needs(13, key));
+        }
+        for word in ["dark", "mid", "light"] {
+            assert_eq!(small_refused(&format!("background = \"{word} 50%\"")), needs(10, word));
+            assert_eq!(small_refused(&format!("[main.settings]\ncolor = \"{word}\"")), needs(11, word));
+        }
+    }
+
+    #[test]
+    fn colours_take_an_opacity() {
+        let duo = |color: &str| small(&format!("background = \"{color}\"\n[main.settings]\ncolor = \"{color}\"\n[colors]\nrecipe = \"duo\""));
+        for (text, base, opacity) in [
+            ("light 80%", ColorName::Shade(Shade::Light), 0.8),
+            ("mid", ColorName::Shade(Shade::Mid), 1.0),
+            ("#fff 50%", ColorName::Hex(Color32::WHITE), 0.5),
+            ("panel 0%", ColorName::Role(Role::Panel), 0.0),
+        ] {
+            let main = duo(text).unwrap().main;
+            let color = ColorRef { base, opacity };
+            assert_eq!(main.background, Background::Color(color));
+            let Some(Cell { what: What::Piece(settings), .. }) = cell(&main.wide, "settings") else { panic!("no settings") };
+            assert_eq!(settings.style.color, Some(color));
+        }
+        assert_eq!(duo("light 180%").unwrap_err().to_string(), "line 10: \"light 180%\" is not a colour, write it like \"#a6e3a1\" or \"accent 80%\"");
+    }
+
     #[test]
     fn colours_are_names_or_hex_with_an_opacity() {
         let background = |value: &str| small(&format!("background = \"{value}\"")).map(|design| design.main.background);
@@ -1033,7 +1524,7 @@ settings
         assert_eq!(small_refused(&format!("{narrow}columns = [9, 9]")), format!("line 12: {columns}"));
         let layout = "layout = \"content controls settings\"";
         assert_eq!(
-            small_refused(&format!("rows = [9, 9, 9]\n{narrow}{layout}")),
+            small_refused(&format!("rows = [300, 60, 9]\n{narrow}{layout}")),
             "line 13: \"rows\" has 3 entries, the layout has 1 rows"
         );
         let sizes = accepted(&format!("{narrow}{layout}")).main;
@@ -1046,7 +1537,7 @@ settings
 
     #[test]
     fn auto_of_a_name_must_find_it_in_the_same_drawing() {
-        accepted("rows = [\"auto(controls)\", 9, 9]");
+        accepted("rows = [\"1fr\", \"auto(controls)\", 9]");
         let problem = "\"auto(title)\" names nothing in this layout";
         let foot = "[main.foot]\nlayout = \"title\"";
         let text = SMALL.replace("settings\n", "settings\nfoot\n");
@@ -1054,7 +1545,7 @@ settings
 
         let text = SMALL.replace("settings\n", "settings\ntitle\n");
         let narrow = "[[main.narrow]]\nbelow = 900\nlayout = \"content\\ncontrols\\nsettings\\ncover\"";
-        assert_eq!(refused(&format!("{text}rows = [9, 9, 9, \"auto(title)\"]\n{narrow}")), format!("line 14: {problem}"));
+        assert_eq!(refused(&format!("{text}rows = [300, 60, 9, \"auto(title)\"]\n{narrow}")), format!("line 14: {problem}"));
     }
 
     #[test]
@@ -1117,6 +1608,46 @@ settings
         assert_eq!(accepted("[shape]\nradius = 0x10\ngap = 1_0.5").shape, Shape { radius: 16.0, gap: 10.5, border: 1.0 });
     }
 
+    /// Every key that takes a number, as `key = ` after the sections before it, with a value just within its limit.
+    const NUMBERS: &[(&str, &[&str])] = &[
+        ("[shape]\nradius = ", &["64"]),
+        ("[shape]\ngap = ", &["64"]),
+        ("[shape]\nborder = ", &["8"]),
+        ("column_gap = ", LENGTHS),
+        ("row_gap = ", LENGTHS),
+        ("padding = ", LENGTHS),
+        ("[main.controls]\npadding = ", LENGTHS),
+        ("[main.controls]\nradius = ", &["64"]),
+        ("[main.controls]\nborder = ", &["8"]),
+        ("[detail]\nlayout = \"title\"\n[detail.title]\nsize = ", &["400"]),
+        ("[detail]\nlayout = \"cover\"\n[detail.cover]\nsize = ", LENGTHS),
+        ("[[main.narrow]]\nbelow = ", &["10000"]),
+    ];
+    const LENGTHS: &[&str] = &["99999", "\"99999\"", "\"9999vw\"", "\"9999vh\"", "\"9999%\""];
+
+    #[test]
+    fn a_number_that_no_window_can_use_is_refused_with_its_line() {
+        for (before, within) in NUMBERS {
+            let line = 9 + before.lines().count();
+            for value in *within {
+                small(&format!("{before}{value}")).unwrap_or_else(|problem| panic!("{before}{value}: {problem}"));
+            }
+            for value in ["100001", "3e38", "1e39", "1e999", "inf", "nan", "-1", "99999999999999999999"] {
+                let problem = small_refused(&format!("{before}{value}"));
+                assert!(problem.starts_with(&format!("line {line}: \"")), "{before}{value}: {problem}");
+            }
+            for value in ["\"100001\"", "\"3e38\"", "\"10001vw\"", "\"3e38vh\"", "\"1e39%\"", "\"inf\"", "\"nan\"", "\"nan%\""] {
+                let problem = small_refused(&format!("{before}{value}"));
+                assert!(problem.starts_with(&format!("line {line}: \"")), "{before}{value}: {problem}");
+            }
+        }
+        let limit = "is too large, the most is 100000, 100000fr, or 10000 for vw, vh and %";
+        assert_eq!(small_refused("padding = 3e38"), format!("line 10: \"3e38\" {limit}"));
+        assert_eq!(small_refused("padding = [1,\n100_001]"), format!("line 11: \"100001\" {limit}"));
+        assert_eq!(small_refused("rows = [\"1fr\", 60,\n\"3e38fr\"]"), format!("line 11: \"3e38fr\" {limit}"));
+        assert_eq!(small_refused("columns = [\"clamp(1, 1e39, 5)\"]"), format!("line 10: \"clamp(1, 1e39, 5)\" {limit}"));
+    }
+
     #[test]
     fn a_view_has_two_text_sizes_above_100() {
         let sizes = |view: &str, sizes: &[f32]| -> String {
@@ -1125,7 +1656,7 @@ settings
         };
         let detail = |layout: &str, all: &[f32]| small(&format!("[detail]\nlayout = \"{layout}\"\n{}", sizes("detail", all)));
         let three = "title-0 title-1 title-2";
-        let problem = |line: usize| format!("line {line}: \"size\" is the third text size above 100 in this view, two are allowed");
+        let problem = |line: usize| format!("line {line}: {THIRD}");
 
         assert_eq!(detail(three, &[400.0, 101.0, 100.5]).unwrap_err().to_string(), problem(17));
         // They count in the order of the layout.
@@ -1290,8 +1821,266 @@ settings
             detail("title", "size = 0").unwrap_err().to_string(),
             "line 13: \"size\" must be a number from 1 to 400"
         );
-        detail("tabs", "style = \"switch\"").unwrap();
-        detail("lyrics", "style = \"column\"").unwrap();
+        assert_eq!(
+            cover("size = \"fit\"").unwrap_err().to_string(),
+            "line 13: \"fit\" is not the size of a cover, leave \"size\" out and it fills its area"
+        );
+        let tabs = |line: &str| piece(&detail("tabs", line).unwrap().detail.wide, "tabs").options.clone();
+        assert_eq!(tabs(""), Options::Tabs(TabsStyle::Switch));
+        assert_eq!(tabs("style = \"switch\""), Options::Tabs(TabsStyle::Switch));
+        assert_eq!(tabs("style = \"drawer\""), Options::Tabs(TabsStyle::Drawer));
+
+        let lyrics = |line: &str| piece(&detail("lyrics", line).unwrap().detail.wide, "lyrics").options.clone();
+        assert_eq!(lyrics(""), Options::Lyrics(LyricsStyle::Column));
+        assert_eq!(lyrics("style = \"column\""), Options::Lyrics(LyricsStyle::Column));
+        assert_eq!(lyrics("style = \"line\""), Options::Lyrics(LyricsStyle::Line));
+
+        let content = |line: &str| piece(&accepted(&format!("[main.content]\n{line}")).main.wide, "content").options.clone();
+        assert_eq!(content(""), Options::Content(Rows::Text));
+        assert_eq!(content("rows = \"text\""), Options::Content(Rows::Text));
+        assert_eq!(content("rows = \"covers\""), Options::Content(Rows::Covers));
+
+        let all = ["jam", "quality", "crossfade"];
+        let status = detail("status", &format!("show = {all:?}")).unwrap();
+        assert_eq!(piece(&status.detail.wide, "status").options, Options::Status(vec![Note::Jam, Note::Quality, Note::Crossfade]));
+    }
+
+    #[test]
+    fn title_artist_and_time_can_fill_their_area() {
+        let detail = |name: &str, line: &str| small(&format!("[detail]\nlayout = \"{name}\"\n[detail.{name}]\n{line}"));
+        for name in ["title", "artist", "time"] {
+            let design = detail(name, "size = \"fit\"").unwrap();
+            assert_eq!(piece(&design.detail.wide, name).style.size, Some(TextSize::Fit), "{name}");
+        }
+        for (name, line) in [("status", "size = \"fit\""), ("lyrics", "size = \"fit\"\nstyle = \"line\"")] {
+            assert_eq!(
+                detail(name, line).unwrap_err().to_string(),
+                "line 13: \"fit\" is only for \"title\", \"artist\" and \"time\", write a number from 1 to 400"
+            );
+        }
+    }
+
+    #[test]
+    fn a_track_cannot_ask_a_fitted_text_for_its_size() {
+        let detail = |rest: &str| small(&format!("[detail]\nlayout = \"title cover\"\n{rest}\n[detail.title]\nsize = \"fit\"")).map(drop).map_err(|problem| problem.to_string());
+        let problem = |track: &str| Err(format!("line 14: \"fit\" fills the area, so the {track} of \"title\" cannot be as large as the text"));
+        assert_eq!(detail("columns = [\"auto\", \"1fr\"]"), problem("column"));
+        assert_eq!(detail("columns = [\"1fr\", \"auto(title)\"]"), problem("column"));
+        assert_eq!(detail("rows = [\"auto\"]"), problem("row"));
+        assert_eq!(detail("rows = [\"auto(title)\"]"), problem("row"));
+        assert_eq!(detail("columns = [\"40%\", \"auto\"]"), Ok(()));
+        assert_eq!(detail("rows = [\"auto(cover)\"]"), Ok(()));
+
+        // Over several tracks nothing is measured, and a group does not ask for more than it is given.
+        accepted("[detail]\nlayout = \"title title\"\ncolumns = [\"auto\", \"1fr\"]\n[detail.title]\nsize = \"fit\"");
+        accepted("[detail]\nlayout = \"foot\"\ncolumns = [\"auto\"]\n[detail.foot]\nlayout = \"title\"\n[detail.title]\nsize = \"fit\"");
+
+        let narrow = "[detail]\nlayout = \"title cover\"\ncolumns = [\"1fr\", \"auto\"]\n[[detail.narrow]]\nbelow = 900\nlayout = \"cover title\"\n[detail.title]\nsize = \"fit\"";
+        assert_eq!(small_refused(narrow), "line 17: \"fit\" fills the area, so the column of \"title\" cannot be as large as the text");
+    }
+
+    const THIRD: &str = "\"size\" is the third pair of font and size above 100 in this view, two are allowed";
+
+    #[test]
+    fn a_large_size_counts_once_for_every_font() {
+        let detail = |layout: &str, sections: &str| small(&format!("[detail]\nlayout = \"{layout}\"\n{sections}")).map(drop).map_err(|problem| problem.to_string());
+        let text = |name: &str, font: &str| format!("[detail.{name}]\nsize = 200\nfont = \"{font}\"\n");
+        let [one, two, three] = [("title", "text"), ("title-2", "strong"), ("title-3", "display")].map(|(name, font)| text(name, font));
+        assert_eq!(detail("title title-2", &[&*one, &two].concat()), Ok(()));
+        assert_eq!(detail("title title-2 title-3", &[&*one, &two, &three].concat()), Err(format!("line 19: {THIRD}")));
+        assert_eq!(detail("title title-2 title-3", &[&*one, &two, &text("title-3", "strong")].concat()), Ok(()));
+        // Without one in the file, a title is "strong" and an artist "text".
+        let plain = "[detail.title]\nsize = 200\n[detail.artist]\nsize = 200\n";
+        assert_eq!(detail("title artist title-2", &[plain, &two].concat()), Ok(()));
+        assert_eq!(detail("title artist title-3", &[plain, &three].concat()), Err(format!("line 17: {THIRD}")));
+    }
+
+    #[test]
+    fn a_fitted_text_is_one_of_the_two_large_sizes() {
+        let detail = |layout: &str, sections: &str| small(&format!("[detail]\nlayout = \"{layout}\"\n{sections}")).map(drop).map_err(|problem| problem.to_string());
+        let size = |name: &str, size: &str| format!("[detail.{name}]\nsize = {size}\n");
+        let fit = |name: &str| size(name, "\"fit\"");
+        let third = |line: usize| Err(format!("line {line}: {THIRD}"));
+        let narrow = "[[detail.narrow]]\nbelow = 900\nlayout = \"title\"\n[[detail.narrow]]\nbelow = 700\nlayout = \"artist title\"\n";
+
+        assert_eq!(detail("title artist time", &[fit("title"), fit("artist"), size("time", "100")].concat()), Ok(()));
+        assert_eq!(detail("title artist", &format!("{narrow}{}{}", fit("title"), fit("artist"))), Ok(()));
+        assert_eq!(detail("title artist time", &[fit("title"), fit("artist"), fit("time")].concat()), third(17));
+        assert_eq!(detail("title artist time", &[fit("title"), size("artist", "200"), size("time", "300")].concat()), third(17));
+        assert_eq!(detail("title title-2 artist", &[fit("title"), fit("title-2"), size("artist", "101")].concat()), third(17));
+        // The text of the lyrics counts as well.
+        assert_eq!(
+            detail("title artist lyrics", &[fit("title"), fit("artist"), size("lyrics", "101"), "style = \"line\"".into()].concat()),
+            third(17)
+        );
+    }
+
+    #[test]
+    fn keys_that_do_nothing_here_are_warnings() {
+        let text = SMALL.replace("settings", "nav queue").replace("content\ncontrols", "content content\ncontrols controls");
+        let design = read(&format!(
+            "{text}[main.nav]\nfont = \"strong\"\n[main.queue]\nsize = 20\n[main.content]\nstyle = \"line\"\n\
+             [detail]\nlayout = \"lyrics lyrics-2 cover\"\n[detail.lyrics]\nsize = 30\nfont = \"display\"\n\
+             [detail.lyrics-2]\nstyle = \"line\"\nsize = 30\nfont = \"display\"\n[detail.cover]\nrows = \"covers\"\n"
+        ));
+        assert_eq!(
+            warnings(&design.unwrap_or_else(|problem| panic!("{problem}"))),
+            [
+                "line 11: \"font\" does nothing in [main.nav]",
+                "line 13: \"size\" does nothing in [main.queue]",
+                "line 15: \"style\" does nothing in [main.content]",
+                "line 19: \"size\" does nothing in [detail.lyrics] without style = \"line\"",
+                "line 20: \"font\" does nothing in [detail.lyrics] without style = \"line\"",
+                "line 26: \"rows\" does nothing in [detail.cover]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_in_an_auto_track_needs_sizes_of_its_own() {
+        let main = |tracks: &str, bar: &str| {
+            format!("format = 2\nname = \"Test\"\n[main]\n{tracks}\nlayout = \"\"\"\ncontent\nbar\n\"\"\"\n[main.bar]\n{bar}\n")
+        };
+        let found = |text: &str| warnings(&read(text).unwrap_or_else(|problem| panic!("{problem}\n{text}")));
+        let two = "layout = \"\"\"\ncontrols\nsettings\n\"\"\"";
+        let line = |text: &str| text.lines().position(|line| line == "[main.bar]").unwrap() + 1;
+
+        let text = main("rows = [\"1fr\", \"auto\"]", two);
+        let expected = format!("line {}: [main.bar] has no \"rows\", so it takes all the room of its \"auto\" row; write rows = [\"auto\", \"auto\"]", line(&text));
+        for text in [text.replace("\"auto\"]", "\"auto(bar)\"]"), text] {
+            assert_eq!(found(&text), [expected.as_str()]);
+        }
+
+        let text = main("columns = [\"auto\"]\nrows = [\"1fr\", \"60\"]", "layout = \"controls settings\"");
+        let expected = format!("line {}: [main.bar] has no \"columns\", so it takes all the room of its \"auto\" column; write columns = [\"auto\", \"auto\"]", line(&text));
+        assert_eq!(found(&text), [expected]);
+
+        let auto = "rows = [\"1fr\", \"auto\"]";
+        for fine in [
+            main(auto, &format!("rows = [\"auto\", \"auto\"]\n{two}")),
+            main(auto, &format!("rows = [\"1fr\", \"1fr\"]\n{two}")),
+            main("rows = [\"1fr\", \"100\"]", two),
+            main("", two),
+        ] {
+            assert_eq!(found(&fine), Vec::<String>::new(), "{fine}");
+        }
+        let narrow = format!("{}[[main.narrow]]\nbelow = 700\n{auto}\n", main("rows = [\"1fr\", \"100\"]", two));
+        assert_eq!(found(&narrow).len(), 1, "only the narrow drawing has the \"auto\"");
+
+        let advice = |text: &str| -> Vec<String> { found(text).iter().filter_map(|text| Some(text.split_once("; ")?.1.to_owned())).collect() };
+        let column = "columns = [\"auto\"]\nrows = [\"1fr\", 90]";
+        let wide = main(column, "layout = \"\"\"\nsearch search\ncontrols settings\n\"\"\"");
+        const POINTS: &str = "a size in points instead, enough for all that is in the group";
+        assert_eq!(advice(&wide), ["give the column \"1fr\" instead"], "it is the only column");
+        let wide = wide.replace("columns = [\"auto\"]", "columns = [\"auto\", \"1fr\"]").replace("content\nbar", "content content\nbar title");
+        assert_eq!(advice(&wide), [format!("give the column {POINTS}")], "two \"auto\" would be narrow for the search");
+        let page = "format = 2\nname = \"Test\"\n[main]\ncolumns = [\"auto\", 90]\nlayout = \"bar title\"\n[main.bar]\nlayout = \"\"\"\ncontent content\ncontrols settings\n\"\"\"";
+        assert_eq!(advice(page), ["give the column \"1fr\" instead"]);
+        let rows = |first: &str| main(auto, &format!("layout = \"\"\"\n{first}\ncontrols\nsettings\n\"\"\""));
+        assert_eq!(advice(&rows("cover")), [format!("give the row {POINTS}")]);
+        for filling in ["nav", "queue", "lyrics"] {
+            assert_eq!(advice(&rows(filling)), ["give the row \"1fr\" instead"], "{filling}");
+        }
+
+        let detail = |outer: &str, more: &str| format!("format = 2\nname = \"Test\"\n[detail]\n{outer}\n[detail.bar]\nlayout = \"\"\"\ncover\ntitle\ncontrols\n\"\"\"\n{more}");
+        assert_eq!(advice(&detail("rows = [\"auto\"]\nlayout = \"bar\"", "")), ["give the row \"1fr\" instead"], "it fills the window, as it should");
+        let nested = |filling: &str, page: &str| {
+            let text = format!("format = 2\nname = \"Test\"\n[main]\n{auto}\nlayout = \"\"\"\n{page}\nouter\n\"\"\"\n[main.outer]\nrows = [\"auto\"]\nlayout = \"bar\"\n");
+            advice(&format!("{text}[main.bar]\nlayout = \"\"\"\n{filling}\ncontrols\nsettings\n\"\"\""))
+        };
+        for filling in ["nav", "queue", "lyrics"] {
+            assert_eq!(nested(filling, "content"), [format!("give the row {POINTS}")], "{filling}");
+        }
+        assert_eq!(nested("content", "title"), ["give the row \"1fr\" instead"]);
+        // Around this one is another "auto", which would then take everything.
+        let deeper = detail("rows = [\"auto\", \"1fr\"]\nlayout = \"\"\"\nouter\nlyrics\n\"\"\"", "[detail.outer]\nrows = [\"auto\"]\nlayout = \"bar\"");
+        assert_eq!(advice(&deeper), [format!("give the row {POINTS}")]);
+    }
+
+    const DOCUMENTATION: &str = include_str!("../../API.md");
+
+    /// Up to the next heading.
+    #[track_caller]
+    fn chapter(heading: &str) -> &'static str {
+        let (_, rest) = DOCUMENTATION.split_once(&format!("\n{heading}\n")).unwrap_or_else(|| panic!("no \"{heading}\""));
+        rest.split("\n#").next().unwrap_or(rest)
+    }
+
+    #[test]
+    fn the_documentation_knows_every_key() {
+        let mut missing = Vec::new();
+        // The first cells say what a row is about, and the one after them has its values.
+        let mut look_for = |heading: &str, about: &[&str], names: Vec<&str>, quote: &str| {
+            let is_about = |row: &&str| {
+                let mut cells = row.split('|').skip(1);
+                about.iter().all(|word| cells.next().is_some_and(|cell| cell.split('`').any(|name| name == *word)))
+            };
+            let rows: Vec<&str> = chapter(heading).lines().filter(|line| line.starts_with('|')).filter(is_about).collect();
+            for name in names {
+                let cell = |row: &&str| row.split('|').nth(about.len() + 1).unwrap_or_default().to_owned();
+                if !rows.iter().any(|row| cell(row).split('`').any(|word| word == format!("{quote}{name}{quote}"))) {
+                    missing.push(format!("{heading} {about:?}: {name}"));
+                }
+            }
+        };
+        fn all<T: Word>() -> Vec<&'static str> {
+            words_of::<T>().collect()
+        }
+
+        let elements = "### Elements";
+        let everywhere = "### Keys for every element and group";
+        let duo = "#### The recipe `duo`";
+        for (heading, names) in [
+            ("## Whole designs", FILE_KEYS.to_vec()),
+            ("### The drawing", GRID_KEYS.to_vec()),
+            ("### The drawing", VIEW_KEYS.to_vec()),
+            ("### Small windows", NARROW_KEYS.to_vec()),
+            (elements, all::<Element>()),
+            (everywhere, STYLE_KEYS.to_vec()),
+            (everywhere, TEXT_KEYS.to_vec()),
+            ("### Shape", SHAPE_KEYS.to_vec()),
+            ("### Colours", vec!["source", "recipe"]),
+            (duo, all::<Shade>()),
+            (duo, all::<Role>()),
+            ("#### The recipe `glass`", COLOR_KEYS.iter().copied().filter(|key| !["source", "recipe"].contains(key)).collect()),
+            ("### Fonts", [FONT_KEYS, FACE_KEYS].concat()),
+        ] {
+            look_for(heading, &[], names, "");
+        }
+        for (name, element) in Element::WORDS {
+            look_for(elements, &[name], element.own_keys().to_vec(), "");
+        }
+        for (heading, about, words) in [
+            ("### The drawing", &["background"][..], all::<Wallpaper>()),
+            ("### Colours", &["source"], all::<Source>()),
+            ("### Colours", &["recipe"], all::<Recipe>()),
+            (everywhere, &["align"], all::<Align>()),
+            (everywhere, &["valign"], all::<Align>()),
+            (everywhere, &["click"], all::<Click>()),
+            (everywhere, &["drag"], all::<Drag>()),
+            (everywhere, &["font"], all::<Font>()),
+            (elements, &["content", "rows"], all::<Rows>()),
+            (elements, &["nav", "style"], all::<NavStyle>()),
+            (elements, &["status", "show"], all::<Note>()),
+            (elements, &["controls", "buttons"], all::<Button>()),
+            (elements, &["lyrics", "style"], all::<LyricsStyle>()),
+            (elements, &["tabs", "style"], all::<TabsStyle>()),
+        ] {
+            look_for(heading, about, words, "\"");
+        }
+        assert_eq!(missing, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_examples_in_the_documentation_have_no_problems_and_no_warnings() {
+        let blocks = DOCUMENTATION.split("\n```toml\n").skip(1).map(|rest| rest.split("\n```").next().unwrap_or(rest));
+        let complete: Vec<&str> = blocks.filter(|text| text.lines().any(|line| line.starts_with("name = "))).collect();
+        let formats: Vec<bool> = complete.iter().map(|text| text.starts_with("format = 2\n")).collect();
+        assert_eq!(formats, [true, false], "a whole design and a colour theme");
+        for text in complete {
+            let design = super::super::files::parse("example", text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
+            assert_eq!(warnings(&design), Vec::<String>::new(), "{text}");
+        }
     }
 
     #[test]

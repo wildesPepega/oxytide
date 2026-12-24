@@ -2,6 +2,8 @@
 //! rest fades with the distance and the whole column glides instead of jumping.
 //! TIDAL times whole lines, and so does this view.
 
+use std::collections::BTreeSet;
+
 use eframe::egui::{self, Color32, FontId, Pos2, Rect};
 
 use crate::theme::color;
@@ -18,8 +20,12 @@ pub struct Line {
     pub words: Vec<String>,
 }
 
-/// Turn the timed lines of an LRC file into lines with an end.
+/// Longer than any song. An LRC file can say "inf" and "nan" too, and a `Duration` cannot hold them.
+const LATEST: f64 = 24.0 * 60.0 * 60.0;
+
+/// Turn the timed lines of an LRC file into lines with an end. One that never comes is left out.
 pub fn build(synced: &[(f64, String)], duration: f64) -> Vec<Line> {
+    let synced: Vec<(f64, &str)> = synced.iter().filter(|(at, _)| *at < LATEST).map(|(at, text)| (at.max(0.0), text.as_str())).collect();
     synced
         .iter()
         .enumerate()
@@ -64,6 +70,10 @@ pub struct View {
     /// The song these lines belong to.
     pub track: Option<u64>,
     pub lines: Vec<Line>,
+    /// Each letter in them once.
+    pub letters: String,
+    /// The line that is sung in this frame, for the view with one line.
+    pub sung: Option<usize>,
     layout: Vec<LineLayout>,
     layout_width: f32,
     /// Content coordinate shown at the top of the column.
@@ -78,6 +88,8 @@ impl View {
     pub fn set(&mut self, track: u64, synced: &[(f64, String)], duration: f64) {
         self.track = Some(track);
         self.lines = build(synced, duration);
+        let words = self.lines.iter().flat_map(|line| &line.words);
+        self.letters = words.flat_map(|word| word.chars()).chain([' ']).collect::<BTreeSet<char>>().into_iter().collect();
         self.layout.clear();
         self.layout_width = 0.0;
         self.started = false;
@@ -85,6 +97,12 @@ impl View {
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// When the words have other widths.
+    pub fn forget_layout(&mut self) {
+        self.layout.clear();
+        self.layout_width = 0.0;
     }
 
     fn lay_out(&mut self, ui: &egui::Ui, width: f32) {
@@ -261,6 +279,15 @@ mod tests {
         assert!((lines[0].end - 14.0).abs() < 1e-9);
         assert!(lines[1].words.is_empty(), "an empty line is a break");
         assert!((lines[2].end - 200.0).abs() < 1e-9, "the last one lasts until the song ends");
+    }
+
+    #[test]
+    fn times_that_no_song_has_do_not_get_into_the_lines() {
+        let odd = [(f64::NEG_INFINITY, "a"), (-3.0, "b"), (f64::NAN, "c"), (5.0, "d"), (1e21, "e"), (f64::INFINITY, "f"), (LATEST, "g")];
+        let lines = build(&odd.map(|(at, text)| (at, text.to_string())), 200.0);
+        let shown: Vec<(f64, &str)> = lines.iter().map(|line| (line.start, line.words[0].as_str())).collect();
+        assert_eq!(shown, [(0.0, "a"), (0.0, "b"), (5.0, "d")]);
+        assert!((lines[2].end - 200.0).abs() < 1e-9);
     }
 
     #[test]

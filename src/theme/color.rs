@@ -1,9 +1,13 @@
+use std::sync::LazyLock;
+
 use eframe::egui::Color32;
 
-use super::Song;
+use super::{Song, MIRROR_CURVE, MIRROR_DEPTH};
 
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(166, 227, 161); // green
 pub(super) const DEFAULT_TINT: Color32 = Color32::from_rgb(17, 18, 28);
+/// Below this saturation a colour is a grey.
+const GREY: f32 = 0.22;
 
 /// Translucent colour, usable in `const` (premultiplies by hand).
 pub const fn glass(alpha: u8, r: u8, g: u8, b: u8) -> Color32 {
@@ -52,15 +56,32 @@ pub fn from_hsl(h: f32, s: f32, l: f32) -> Color32 {
 
 /// WCAG relative luminance.
 pub fn luminance(c: Color32) -> f32 {
-    let lin = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
+    static LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|v| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        })
+    });
+    let lin = |v: u8| LINEAR[usize::from(v)];
     0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// The lower or the higher value of each channel, by `pick`.
+pub fn each_channel(a: Color32, b: Color32, pick: fn(u8, u8) -> u8) -> Color32 {
+    let ([r, g, b, a], [r2, g2, b2, a2]) = (a.to_array(), b.to_array());
+    Color32::from_rgba_premultiplied(pick(r, r2), pick(g, g2), pick(b, b2), pick(a, a2))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has compared two colours.
+    pub static COMPARED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// WCAG contrast ratio of two colours.
 pub fn contrast(a: Color32, b: Color32) -> f32 {
+    #[cfg(test)]
+    COMPARED.set(COMPARED.get() + 1);
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
@@ -80,7 +101,7 @@ pub fn theme_for(palette: [Color32; 3]) -> Song {
     // brightness of the backdrop the palette would give
     let mean = palette.iter().map(|c| luminance(*c)).sum::<f32>() / 3.0;
     let light = ((mean - 0.18) / 0.45).clamp(0.0, 1.0);
-    if s < 0.22 {
+    if s < GREY {
         // a grey or washed-out cover: nothing to follow
         return Song { light, ..default };
     }
@@ -110,6 +131,97 @@ pub fn lerp_song(from: Song, to: Song, t: f32) -> Song {
     }
 }
 
+/// The three colours of the recipe "duo". In a light theme `dark` is the lighter one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Duo {
+    pub dark: Color32,
+    pub mid: Color32,
+    pub light: Color32,
+}
+
+/// The colours for a cover, or `None` if it is grey.
+pub fn duo_for(palette: [Color32; 3]) -> Option<Duo> {
+    // A palette with fewer than three colours is filled up with the default ones.
+    let is_filler = |color: &Color32| DEFAULT_PALETTE.contains(color);
+    let (hue, saturation, lightness) = to_hsl(palette[0]);
+    if is_filler(&palette[0]) || saturation < GREY {
+        return None;
+    }
+    let distance = |other: f32| {
+        let apart = (other - hue).abs();
+        apart.min(1.0 - apart)
+    };
+    let other = palette
+        .into_iter()
+        .filter(|color| !is_filler(color))
+        .map(to_hsl)
+        .max_by(|a, b| (a.1 * distance(a.0)).total_cmp(&(b.1 * distance(b.0))));
+    let (light_hue, light_saturation, mut light_lightness) = other.filter(|own| distance(own.0) > 0.0).unwrap_or((hue, saturation, lightness));
+
+    let dark_lightness = (lightness * 0.25).clamp(0.08, 0.16);
+    let dark = from_hsl(hue, saturation, dark_lightness);
+    let mut light = from_hsl(light_hue, light_saturation, light_lightness);
+    while contrast(light, dark) < 7.0 && light_lightness < 1.0 {
+        light_lightness = (light_lightness + 0.01).min(1.0);
+        light = from_hsl(light_hue, light_saturation, light_lightness);
+    }
+    Some(Duo { dark, mid: from_hsl(hue, saturation, f32::midpoint(dark_lightness, light_lightness)), light })
+}
+
+impl Duo {
+    /// Three colours for the wallpaper.
+    pub fn wallpaper(self) -> [Color32; 3] {
+        [self.mid, lerp_color(self.mid, self.light, 0.35), lerp_color(self.mid, self.dark, 0.5)]
+    }
+}
+
+/// The colours of the cover if it has any, as light or dark a theme as the file's `fixed` ones.
+pub fn duo_like(fixed: Duo, cover: Option<[Color32; 3]>) -> Duo {
+    let Some(own) = cover.and_then(duo_for) else { return fixed };
+    if luminance(fixed.dark) > luminance(fixed.light) {
+        Duo { dark: own.light, light: own.dark, ..own }
+    } else {
+        own
+    }
+}
+
+pub fn lerp_duo(from: Duo, to: Duo, t: f32) -> Duo {
+    Duo {
+        dark: lerp_color(from.dark, to.dark, t),
+        mid: lerp_color(from.mid, to.mid, t),
+        light: lerp_color(from.light, to.light, t),
+    }
+}
+
+/// The contrast text needs.
+pub const READABLE: f32 = 4.5;
+
+/// `text`, moved as little as possible towards black or white until it can be read on `ground`.
+pub fn readable(text: Color32, ground: Color32) -> Color32 {
+    readable_on(text, &[ground]).unwrap_or(text)
+}
+
+/// The same for several grounds at once, if there is such a colour.
+pub fn readable_on(text: Color32, grounds: &[Color32]) -> Option<Color32> {
+    let can_be_read = |text: Color32| grounds.iter().all(|ground| contrast(text, *ground) >= READABLE);
+    if can_be_read(text) {
+        return Some(text);
+    }
+    let moved = [Color32::BLACK, Color32::WHITE].into_iter().filter(|end| can_be_read(*end)).map(|end| {
+        let (mut too_near, mut far_enough) = (0.0, 1.0);
+        for _ in 0..8 {
+            let between = f32::midpoint(too_near, far_enough);
+            if can_be_read(lerp_color(text, end, between)) {
+                far_enough = between;
+            } else {
+                too_near = between;
+            }
+        }
+        lerp_color(text, end, far_enough)
+    });
+    moved.min_by(|a, b| color_dist(text, *a).total_cmp(&color_dist(text, *b)))
+}
+
 /// Wallpaper colours used while nothing is playing.
 pub const DEFAULT_PALETTE: [Color32; 3] = [
     Color32::from_rgb(86, 150, 104),
@@ -123,6 +235,82 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 // ------------------------------------------------------------- song colours
+
+/// The colours of a cover that the window needs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CoverColors {
+    pub palette: [Color32; 3],
+    pub ends: Ends,
+}
+
+/// The cover is looked at in this many spots along each edge. They are about as large as a letter in
+/// front of its reflection, and the reflection is never blurred further than to the next one.
+const SPOTS: usize = 32;
+const DEPTHS: usize = (MIRROR_DEPTH * SPOTS as f32) as usize + 1;
+
+/// Two colours for each depth of the reflection, as opaque as it is there. Every channel of every spot
+/// in that depth lies between them, so its lightness does too, whatever the reflection lies on.
+pub type Ends = [[Color32; 2]; DEPTHS];
+
+/// The reflection of a cover that has nothing darker or lighter than these two.
+pub fn ends_between(colors: [Color32; 2]) -> Ends {
+    std::array::from_fn(|depth| colors.map(|color| color.gamma_multiply(mirror_fade(depth as f32 / SPOTS as f32))))
+}
+
+/// That of a cover nobody has looked at.
+pub fn any_cover() -> Ends {
+    ends_between([Color32::BLACK, Color32::WHITE])
+}
+
+impl CoverColors {
+    pub fn from_rgba(rgba: &[u8], width: usize, height: usize) -> Self {
+        Self { palette: palette_from_rgba(rgba, width, height), ends: ends_from_rgba(rgba, width, height) }
+    }
+}
+
+/// How much is left of the reflection `far` below the cover, as in `cover3d`'s shaders.
+pub(super) fn mirror_fade(far: f32) -> f32 {
+    let t = (far / MIRROR_DEPTH).clamp(0.0, 1.0);
+    (1.0 - t * t * (3.0 - 2.0 * t)).powf(MIRROR_CURVE)
+}
+
+/// The tone the shaders give a colour `far` below the cover.
+fn mirror_tone(color: Color32, far: f32) -> Color32 {
+    let [r, g, b] = [color.r(), color.g(), color.b()].map(|v| f32::from(v) / 255.0);
+    let grey = 0.3 * r + 0.6 * g + 0.1 * b;
+    let toned = |v: f32, tint: f32| (((v * 0.75 + grey * 0.25) * 0.95 + tint * (1.0 - far)).min(1.0) * 255.0).round() as u8;
+    Color32::from_rgb(toned(r, 0.02), toned(g, 0.025), toned(b, 0.04))
+}
+
+fn ends_from_rgba(rgba: &[u8], width: usize, height: usize) -> Ends {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return any_cover();
+    }
+    let pixels = |at: usize, length: usize| {
+        let from = at * length / SPOTS;
+        from..((at + 1) * length / SPOTS).max(from + 1)
+    };
+    let spot = |x: usize, depth: usize| {
+        let (mut sum, mut count) = ([0_u32; 3], 0);
+        for y in pixels(SPOTS - 1 - depth, height) {
+            for x in pixels(x, width) {
+                let at = (y * width + x) * 4;
+                (0..3).for_each(|channel| sum[channel] += u32::from(rgba[at + channel]));
+                count += 1;
+            }
+        }
+        let [r, g, b] = sum.map(|sum| (sum / count) as u8);
+        Color32::from_rgb(r, g, b)
+    };
+    let between = |[dark, light]: [Color32; 2], [darker, lighter]: [Color32; 2]| [each_channel(dark, darker, u8::min), each_channel(light, lighter, u8::max)];
+    let nothing = [Color32::WHITE, Color32::BLACK];
+    let rows: [_; DEPTHS + 1] = std::array::from_fn(|depth| (0..SPOTS).map(|x| [spot(x, depth); 2]).fold(nothing, between));
+    std::array::from_fn(|depth| {
+        let far = depth as f32 / SPOTS as f32;
+        let blurred = rows[depth.saturating_sub(1)..=depth + 1].iter().copied().fold(nothing, between);
+        blurred.map(|color| mirror_tone(color, far).gamma_multiply(mirror_fade(far)))
+    })
+}
 
 /// Pick up to three vivid colours from cover art (RGBA8).
 pub fn palette_from_rgba(rgba: &[u8], width: usize, height: usize) -> [Color32; 3] {
@@ -206,8 +394,20 @@ fn color_dist(a: Color32, b: Color32) -> f32 {
     (d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())).sqrt()
 }
 
+/// `color` at `alpha` of 255. egui mixes in linear light here, which Glass is made for. Over a light
+/// ground that is lighter than both colours, so a duo gets the plain share.
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    if super::look().duo.is_some() {
+        return color.gamma_multiply_u8(alpha);
+    }
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// `color` more and more opaque than `opacity`, up to fully.
+pub fn denser(color: Color32, opacity: f32) -> impl Iterator<Item = Color32> {
+    let full = |channel: u8| (u32::from(channel) * 255 / u32::from(color.a()).max(1)).min(255) as u8;
+    let solid = Color32::from_rgb(full(color.r()), full(color.g()), full(color.b()));
+    (1..=20_u8).map(move |step| solid.gamma_multiply(opacity + (1.0 - opacity) * f32::from(step) / 20.0))
 }
 
 #[cfg(test)]
@@ -258,6 +458,110 @@ mod tests {
         let a_dark = Look::glass(dark).panel.a();
         let a_bright = Look::glass(bright).panel.a();
         assert!(a_bright > a_dark + 30, "{a_bright} vs {a_dark}");
+    }
+
+    /// Always the same colours, for any `seed` but zero.
+    fn colours(mut seed: u64) -> impl FnMut() -> Color32 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let [r, g, b, ..] = seed.to_be_bytes();
+            Color32::from_rgb(r, g, b)
+        }
+    }
+
+    #[test]
+    fn light_can_be_read_on_dark() {
+        let mut next = colours(7);
+        let palettes: Vec<_> = (0..2000).map(|_| [next(), next(), next()]).collect();
+        let duos: Vec<_> = palettes.iter().filter_map(|palette| Some((palette, duo_for(*palette)?))).collect();
+        assert!(duos.len() > 1500, "only {} are not grey", duos.len());
+        for (palette, duo) in duos {
+            assert!(contrast(duo.light, duo.dark) >= 7.0, "{palette:?} {duo:?}");
+            let [dark, mid, light] = [duo.dark, duo.mid, duo.light].map(|c| to_hsl(c).2);
+            assert!((0.075..=0.165).contains(&dark), "{palette:?} {duo:?}");
+            assert!((mid - (dark + light) / 2.0).abs() < 0.01, "{palette:?} {duo:?}");
+        }
+    }
+
+    #[test]
+    fn a_duo_has_the_hues_of_the_cover() {
+        let hue = |c| to_hsl(c).0;
+        let near = |a: f32, b: f32| { let d = (a - b).abs(); d.min(1.0 - d) < 0.02 };
+        let [blue, violet, orange] = [(60, 90, 185), (100, 80, 185), (185, 120, 40)].map(|(r, g, b)| Color32::from_rgb(r, g, b));
+        let duo = duo_for([blue, violet, orange]).unwrap();
+        assert!(near(hue(duo.dark), hue(blue)) && near(hue(duo.mid), hue(blue)) && near(hue(duo.light), hue(orange)), "{duo:?}");
+        assert!((to_hsl(duo.mid).1 - to_hsl(blue).1).abs() < 0.02, "the main colour's saturation");
+
+        // The palette of a cover with one colour is filled up with colours that are not in it.
+        let duo = duo_for([orange, DEFAULT_PALETTE[0], DEFAULT_PALETTE[1]]).unwrap();
+        assert!(near(hue(duo.light), hue(orange)), "{duo:?}");
+    }
+
+    #[test]
+    fn a_grey_cover_has_no_duo() {
+        let grey: Vec<u8> = (0..64 * 64_u32).flat_map(|i| [(i % 200) as u8, (i % 200) as u8, (i % 200) as u8, 255]).collect();
+        assert_eq!(duo_for(palette_from_rgba(&grey, 64, 64)), None);
+        assert_eq!(duo_for(flat(Color32::from_rgb(120, 124, 122))), None);
+    }
+
+    #[test]
+    fn the_ends_lie_around_the_spots_of_each_depth() {
+        let mut cover = [70, 90, 110, 255].repeat(320 * 320);
+        let mut paint = |x: usize, y: usize, size: usize, color: [u8; 4]| {
+            for at in (0..size * size).map(|i| ((y + i / size) * 320 + x + i % size) * 4) {
+                cover[at..at + 4].copy_from_slice(&color);
+            }
+        };
+        paint(5, 315, 1, [255; 4]);
+        paint(100, 20, 100, [255; 4]);
+        paint(200, 280, 40, [220, 180, 90, 255]);
+        paint(40, 280, 40, [4, 2, 1, 255]);
+        let colors = CoverColors::from_rgba(&cover, 320, 320);
+        let seen = |depth: usize, colors: [(u8, u8, u8); 2]| {
+            let far = depth as f32 / 32.0;
+            colors.map(|(r, g, b)| mirror_tone(Color32::from_rgb(r, g, b), far).gamma_multiply(mirror_fade(far)))
+        };
+        // The one white pixel is only a hundredth of its spot; the highest blue is that of the ground.
+        assert_eq!(colors.ends[0], seen(0, [(4, 2, 1), (220, 180, 111)]));
+        assert_eq!(colors.ends[8], seen(8, [(70, 90, 110); 2]), "above the squares");
+        assert_eq!(colors.palette, palette_from_rgba(&cover, 320, 320));
+        assert_eq!(CoverColors::from_rgba(&cover[..40], 320, 320).ends, any_cover());
+        assert_eq!(CoverColors::from_rgba(&[200, 200, 200, 255], 1, 1).ends[3], seen(3, [(200, 200, 200); 2]));
+    }
+
+    #[test]
+    fn unreadable_text_is_moved_until_it_can_be_read() {
+        let mut next = colours(11);
+        for _ in 0..2000 {
+            let (text, ground) = (next(), next());
+            let moved = readable(text, ground);
+            assert!(contrast(moved, ground) >= READABLE, "{text:?} on {ground:?} became {moved:?}");
+            if contrast(text, ground) >= READABLE {
+                assert_eq!(moved, text);
+            } else {
+                assert!(contrast(moved, ground) < READABLE + 0.5, "{text:?} on {ground:?} went too far: {moved:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_goes_where_the_step_is_smaller() {
+        let yellow = Color32::from_rgb(249, 226, 175);
+        assert!(luminance(readable(yellow, Color32::from_rgb(244, 239, 230))) < luminance(yellow));
+        assert!(luminance(readable(Color32::from_gray(60), Color32::from_gray(20))) > luminance(Color32::from_gray(60)));
+        let grey = Color32::from_gray(118);
+        assert!(luminance(readable(Color32::from_gray(130), grey)) > luminance(grey));
+        assert!(luminance(readable(Color32::from_gray(100), grey)) < luminance(grey));
+    }
+
+    #[test]
+    fn no_text_can_be_read_on_black_and_white() {
+        let grey = Color32::from_gray(70);
+        assert_eq!(readable_on(grey, &[Color32::BLACK, Color32::WHITE]), None);
+        let moved = readable_on(grey, &[Color32::BLACK, Color32::from_gray(60)]).unwrap();
+        assert!(contrast(moved, Color32::BLACK) >= READABLE && contrast(moved, Color32::from_gray(60)) >= READABLE);
     }
 
     #[test]

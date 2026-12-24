@@ -7,6 +7,11 @@ use eframe::egui::{Rangef, Rect, Vec2, pos2, vec2};
 use super::parts::{GroupStyle, Piece};
 
 const MAX_TRACKS: usize = 32;
+/// More than any window can use, and small enough that no sum or product comes near the end of `f32`.
+const MOST_POINTS: f32 = 100_000.0;
+const MOST_FR: f32 = 100_000.0;
+/// Of `vw`, `vh` and `%`: a hundred windows.
+const MOST_SHARE: f32 = 10_000.0;
 
 /// A name with its columns and rows.
 pub type Area = (String, Range<usize>, Range<usize>);
@@ -48,6 +53,19 @@ pub struct Drawing {
     pub align: Align,
     pub valign: Align,
     pub cells: Vec<Cell>,
+    /// Where columns and rows lie, if not where their sizes would put them. Never from the file.
+    pub fitted: [Option<Spans>; 2],
+}
+
+/// From the left or the top of the drawing. `None` for an `auto` track that is not there now.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Spans(pub Vec<Option<Span>>);
+
+/// Not a `Rangef`: `max - min` is not exactly the length that went in, and text could be cut off.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Span {
+    pub start: f32,
+    pub length: f32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -64,6 +82,38 @@ pub enum What {
     Piece(Piece),
 }
 
+impl Drawing {
+    pub fn tracks(&self, is_row: bool) -> &[Size] {
+        if is_row { &self.rows } else { &self.columns }
+    }
+
+    /// Like [`Piece::fills`].
+    fn fills(&self, is_row: bool) -> bool {
+        let sizes = self.tracks(is_row);
+        let is_measured = |cell: &Cell| sizes.iter().enumerate().any(|(track, size)| size.is_measured_by(track, &cell.name, cell.tracks(is_row)));
+        sizes.iter().any(Size::is_share) || self.cells.iter().any(|cell| is_measured(cell) && cell.fills(is_row))
+    }
+
+    /// Whether everything would have the room it needs, and no more, if all tracks were `auto`.
+    pub fn can_be_auto(&self, is_row: bool) -> bool {
+        let has_own_cell = |track: usize| self.cells.iter().any(|cell| *cell.tracks(is_row) == (track..track + 1));
+        (0..self.tracks(is_row).len()).all(has_own_cell) && !self.cells.iter().any(|cell| cell.fills(is_row))
+    }
+}
+
+impl Cell {
+    pub fn tracks(&self, is_row: bool) -> &Range<usize> {
+        if is_row { &self.rows } else { &self.columns }
+    }
+
+    fn fills(&self, is_row: bool) -> bool {
+        match &self.what {
+            What::Group(inner, _) => inner.fills(is_row),
+            What::Piece(piece) => piece.fills(is_row),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Placed<'a> {
     pub cell: &'a Cell,
@@ -71,19 +121,54 @@ pub struct Placed<'a> {
 }
 
 impl Length {
+    fn is_too_large(self) -> bool {
+        match self {
+            Length::Points(points) => points > MOST_POINTS,
+            Length::Vw(share) | Length::Vh(share) | Length::Percent(share) => share > MOST_SHARE,
+        }
+    }
+
     /// `full` is what `%` refers to.
-    fn points(self, full: f32, window: Vec2) -> f32 {
-        let points = match self {
+    pub fn points(self, full: f32, window: Vec2) -> f32 {
+        match self {
             Length::Points(points) => points,
             Length::Vw(share) => share / 100.0 * window.x,
             Length::Vh(share) => share / 100.0 * window.y,
             Length::Percent(share) => share / 100.0 * full,
-        };
-        points.min(f32::MAX)
+        }
+    }
+
+    /// See [`Size::most`].
+    pub fn most(self, full: f32) -> f32 {
+        match self {
+            Length::Points(points) => points,
+            Length::Vw(share) | Length::Vh(share) | Length::Percent(share) if share == 0.0 => 0.0,
+            Length::Vw(_) | Length::Vh(_) => f32::INFINITY,
+            Length::Percent(share) => share / 100.0 * full,
+        }
     }
 }
 
 impl Size {
+    fn is_too_large(&self) -> bool {
+        match self {
+            Size::Fixed(length) => length.is_too_large(),
+            Size::Clamp(smallest, wanted, largest) => [smallest, wanted, largest].iter().any(|length| length.is_too_large()),
+            Size::Fr(weight) => *weight > MOST_FR,
+            Size::Auto | Size::AutoOf(_) => false,
+        }
+    }
+
+    /// The most that it can be in any window, in an area that is never larger than `full`.
+    pub fn most(&self, full: f32) -> f32 {
+        let most = match self {
+            Size::Fixed(length) => length.most(full),
+            Size::Clamp(smallest, wanted, largest) => wanted.most(full).min(largest.most(full)).max(smallest.most(full)),
+            Size::Fr(_) | Size::Auto | Size::AutoOf(_) => full,
+        };
+        most.min(full)
+    }
+
     /// `None` for `fr` and `auto`, which depend on the other tracks.
     pub fn fixed(&self, full: f32, window: Vec2) -> Option<f32> {
         match self {
@@ -97,7 +182,12 @@ impl Size {
         }
     }
 
-    fn is_measured_by(&self, track: usize, name: &str, tracks: &Range<usize>) -> bool {
+    /// Whether it grows with the room around it without an end.
+    pub fn is_share(&self) -> bool {
+        matches!(self, Size::Fr(_)) || self.fixed(f32::MAX, Vec2::ZERO).is_some_and(|size| size > MOST_POINTS)
+    }
+
+    pub fn is_measured_by(&self, track: usize, name: &str, tracks: &Range<usize>) -> bool {
         match self {
             Size::Auto => *tracks == (track..track + 1),
             Size::AutoOf(of) => of == name,
@@ -107,6 +197,15 @@ impl Size {
 }
 
 pub fn parse_size(text: &str) -> Result<Size, String> {
+    let size = parse_any_size(text)?;
+    if size.is_too_large() {
+        let most = format!("{MOST_POINTS}, {MOST_FR}fr, or {MOST_SHARE} for vw, vh and %");
+        return Err(format!("\"{text}\" is too large, the most is {most}"));
+    }
+    Ok(size)
+}
+
+fn parse_any_size(text: &str) -> Result<Size, String> {
     let bad = || format!("\"{text}\" is not a size");
     let size = text.trim();
     if size == "auto" {
@@ -150,7 +249,7 @@ fn parse_length(text: &str) -> Option<Length> {
 }
 
 fn parse_number(text: &str) -> Option<f32> {
-    text.parse().ok().filter(|number: &f32| number.is_finite() && *number >= 0.0)
+    text.parse().ok().filter(|number: &f32| *number >= 0.0)
 }
 
 /// Lengths of different units only compare once the window is known.
@@ -218,10 +317,7 @@ fn place<'a>(
 ) {
     let grid = solve(drawing, area, window, measure);
     for cell in &drawing.cells {
-        let (Some(x), Some(y)) = (grid.columns.extent(&cell.columns), grid.rows.extent(&cell.rows)) else {
-            continue;
-        };
-        let rect = Rect::from_min_size(pos2(x.start, y.start), vec2(x.length, y.length));
+        let Some(rect) = grid.rect_of(cell) else { continue };
         placed.push(Placed { cell, rect });
         if let What::Group(inner, _) = &cell.what {
             place(inner, rect, window, measure, placed);
@@ -229,36 +325,47 @@ fn place<'a>(
     }
 }
 
-struct Grid {
-    columns: Tracks,
-    rows: Tracks,
+pub(super) struct Grid {
+    pub columns: Tracks,
+    pub rows: Tracks,
     /// What the whole drawing needs with its padding, before anything shrinks.
     needed: Vec2,
 }
 
-/// Not a `Rangef`: `max - min` is not exactly the length that went in, and text could be cut off.
-#[derive(Clone, Copy)]
-struct Span {
-    start: f32,
-    length: f32,
+impl Grid {
+    pub fn rect_of(&self, cell: &Cell) -> Option<Rect> {
+        let (x, y) = (self.columns.spans.extent(&cell.columns)?, self.rows.spans.extent(&cell.rows)?);
+        Some(Rect::from_min_size(pos2(x.start, y.start), vec2(x.length, y.length)))
+    }
 }
 
-struct Tracks {
-    /// `None` for an `auto` track that is not there now.
-    spans: Vec<Option<Span>>,
+/// The columns or rows of a drawing.
+pub(super) struct Tracks {
+    spans: Spans,
+    /// Of every track, before they shrink together.
+    pub lengths: Vec<Option<f32>>,
+    pub gap: f32,
     needed: f32,
 }
 
 impl Tracks {
-    fn extent(&self, tracks: &Range<usize>) -> Option<Span> {
-        let mut there = self.spans[tracks.clone()].iter().flatten();
+    fn fitted(spans: &Spans, area: Rangef) -> Self {
+        let moved = |span: &Option<Span>| span.map(|span| Span { start: area.min + span.start, ..span });
+        let lengths = spans.0.iter().map(|span| span.map(|span| span.length)).collect();
+        Self { spans: Spans(spans.0.iter().map(moved).collect()), lengths, gap: 0.0, needed: area.span() }
+    }
+}
+
+impl Spans {
+    pub fn extent(&self, tracks: &Range<usize>) -> Option<Span> {
+        let mut there = self.0[tracks.clone()].iter().flatten();
         let first = there.next()?;
         let last = there.last().unwrap_or(first);
         Some(Span { start: first.start, length: last.start - first.start + last.length })
     }
 }
 
-fn solve(drawing: &Drawing, area: Rect, window: Vec2, measure: &mut dyn FnMut(&Cell, Vec2) -> Vec2) -> Grid {
+pub(super) fn solve(drawing: &Drawing, area: Rect, window: Vec2, measure: &mut dyn FnMut(&Cell, Vec2) -> Vec2) -> Grid {
     let [top, right, bottom, left] = drawing.padding;
     let (x, padding_x) = without_padding(area.x_range(), left, right, window);
     let (y, padding_y) = without_padding(area.y_range(), top, bottom, window);
@@ -267,7 +374,7 @@ fn solve(drawing: &Drawing, area: Rect, window: Vec2, measure: &mut dyn FnMut(&C
 
     // Any number of tracks can name the same cell, and measuring a group measures all that is in it.
     let mut widths: Vec<Option<f32>> = vec![None; drawing.cells.len()];
-    let columns = solve_tracks(&drawing.columns, column_gap, x, drawing.align, window, |track, width| {
+    let measured_width = |track: usize, width: f32| {
         let size = &drawing.columns[track];
         let cells = drawing.cells.iter().zip(&mut widths);
         cells
@@ -279,25 +386,33 @@ fn solve(drawing: &Drawing, area: Rect, window: Vec2, measure: &mut dyn FnMut(&C
                 })
             })
             .fold(0.0, f32::max)
-    });
+    };
+    let columns = match &drawing.fitted[0] {
+        Some(spans) => Tracks::fitted(spans, area.x_range()),
+        None => solve_tracks(&drawing.columns, column_gap, x, drawing.align, window, measured_width),
+    };
     let mut heights: Vec<Option<f32>> = vec![None; drawing.cells.len()];
-    let rows = solve_tracks(&drawing.rows, row_gap, y, drawing.valign, window, |track, height| {
+    let measured_height = |track: usize, height: f32| {
         let size = &drawing.rows[track];
         let cells = drawing.cells.iter().zip(&mut heights);
         cells
             .filter(|(cell, _)| size.is_measured_by(track, &cell.name, &cell.rows))
             .filter_map(|(cell, known)| {
-                let width = columns.extent(&cell.columns)?.length;
+                let width = columns.spans.extent(&cell.columns)?.length;
                 Some(*known.get_or_insert_with(|| size_of(cell, vec2(width, height), window, measure).y))
             })
             .fold(0.0, f32::max)
-    });
+    };
+    let rows = match &drawing.fitted[1] {
+        Some(spans) => Tracks::fitted(spans, area.y_range()),
+        None => solve_tracks(&drawing.rows, row_gap, y, drawing.valign, window, measured_height),
+    };
 
-    let nothing_there = [&columns, &rows].iter().any(|tracks| tracks.spans.iter().all(Option::is_none));
+    let nothing_there = [&columns, &rows].iter().any(|tracks| tracks.lengths.iter().all(Option::is_none));
     let needed = if nothing_there {
         Vec2::ZERO
     } else {
-        vec2(columns.needed + padding_x, rows.needed + padding_y).min(Vec2::splat(f32::MAX))
+        vec2(columns.needed + padding_x, rows.needed + padding_y)
     };
     Grid { columns, rows, needed }
 }
@@ -374,22 +489,24 @@ fn solve_tracks(
     let left_over = (total - needed).max(0.0);
     let weights: f32 = sizes.iter().map(|size| if let Size::Fr(weight) = size { *weight } else { 0.0 }).sum();
     let (shared, unused) = if weights > 0.0 { (left_over, 0.0) } else { (0.0, left_over) };
+    for (size, length) in sizes.iter().zip(&mut lengths) {
+        if let Size::Fr(weight) = size {
+            *length = Some(shared * (weight / weights));
+        }
+    }
     let mut position = range.min
         + match align {
             Align::Start => 0.0,
             Align::Center => unused / 2.0,
             Align::End => unused,
         };
-    let spans = sizes.iter().zip(lengths).map(|(size, length)| {
-        let length = match size {
-            Size::Fr(weight) => shared * (weight / weights),
-            _ => length? * scale,
-        };
+    let spans = lengths.iter().map(|length| {
+        let length = (*length)? * scale;
         let start = position;
         position += length + gap * scale;
         Some(Span { start, length })
     });
-    Tracks { spans: spans.collect(), needed: needed + shared }
+    Tracks { spans: Spans(spans.collect()), lengths, gap, needed: needed + shared }
 }
 
 #[cfg(test)]
@@ -403,7 +520,7 @@ mod tests {
 
     /// No gaps and no padding; a name in `groups` is a group, every other one an element.
     fn drawing(columns: &[&str], rows: &[&str], layout: &str, groups: &[(&str, Drawing)]) -> Drawing {
-        let sizes = |texts: &[&str]| texts.iter().map(|t| parse_size(t).unwrap()).collect::<Vec<_>>();
+        let sizes = |texts: &[&str]| texts.iter().map(|t| parse_any_size(t).unwrap()).collect::<Vec<_>>();
         let (width, height, areas) = parse_layout(layout).unwrap();
         assert_eq!((width, height), (columns.len(), rows.len()));
         let style = Style::plain(Align::Start);
@@ -427,6 +544,7 @@ mod tests {
             align: Align::Start,
             valign: Align::Start,
             cells: cells.collect(),
+            fitted: [None, None],
         }
     }
 
@@ -478,6 +596,22 @@ mod tests {
         ] {
             let problem = parse_size(text).expect_err(text);
             assert!(problem.contains(&format!("\"{text}\"")), "{text}: {problem}");
+        }
+    }
+
+    #[test]
+    fn sizes_have_a_limit() {
+        for text in [
+            "100000", "99999.9", "100000fr", "10000vw", "10000vh", "10000%", "clamp(100000, 10000vw, 100000)", "0.001fr",
+        ] {
+            parse_size(text).unwrap();
+        }
+        for text in [
+            "100001", "3e38", "1e39", "inf", "100001fr", "3e38fr", "1e39fr", "10001vw", "3e38vw", "10001vh", "3e38vh", "10001%",
+            "3e38%", "clamp(3e38, 3e38, 3e38)", "clamp(0, 100001, 9)", "clamp(0, 9, 3e38)", "clamp(0, 1e39%, 9)",
+        ] {
+            let problem = format!("\"{text}\" is too large, the most is 100000, 100000fr, or 10000 for vw, vh and %");
+            assert_eq!(parse_size(text), Err(problem));
         }
     }
 
@@ -774,11 +908,21 @@ mod tests {
     }
 
     #[test]
-    fn absurd_numbers_stay_inside_too() {
-        let inner = drawing(&["3e38", "3e38vw"], &["3e38%"], "x y", &[]);
-        let view = gaps(3e38, drawing(&["auto", "3e38", "3e38fr", "3e38fr"], &["auto"], "g a b c", &[("g", inner)]));
-        for p in arrange(&view, window(900.0, 900.0), vec2(900.0, 900.0), &mut |_, _| Vec2::splat(f32::MAX)) {
-            assert!(window(900.0, 900.0).expand(0.01).contains_rect(p.rect), "{} {:?}", p.cell.name, p.rect);
+    fn the_greatest_numbers_stay_inside_too() {
+        let greatest = |drawing: Drawing| Drawing {
+            padding: [Length::Points(MOST_POINTS), Length::Vw(MOST_SHARE), Length::Percent(MOST_SHARE), Length::Vh(MOST_SHARE)],
+            ..gaps(MOST_POINTS, drawing)
+        };
+        let mut view = greatest(drawing(&["100000", "10000vw", "auto"], &["10000%", "auto"], "x y z\nx y w", &[]));
+        for _ in 0..3 {
+            view = greatest(drawing(&["auto", "100000", "10000%", "100000fr", "0.001fr"], &["auto", "10000vh"], "g a b c d\ng a b c d", &[("g", view)]));
+        }
+        for side in [1.0, 900.0, 100_000.0] {
+            let placed = arrange(&view, window(side, side), Vec2::splat(side), &mut |_, _| Vec2::splat(1e9));
+            assert_eq!(placed.len(), 19);
+            for p in placed {
+                assert!(window(side, side).expand(side * 1e-5).contains_rect(p.rect), "{side}: {} {:?}", p.cell.name, p.rect);
+            }
         }
     }
 }

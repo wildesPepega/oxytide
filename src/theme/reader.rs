@@ -23,13 +23,70 @@ pub type Read<T> = Result<T, Problem>;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Problem {
+    /// 0 for the whole file.
     pub line: usize,
     pub text: String,
 }
 
+impl Problem {
+    pub fn of_file(text: impl AsRef<str>) -> Self {
+        Self { line: 0, text: old::clip(text.as_ref(), 200) }
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}", self.line, self.text)
+        match self.line {
+            0 => f.write_str(&self.text),
+            line => write!(f, "line {line}: {}", self.text),
+        }
+    }
+}
+
+/// Sections and lists inside each other. Everything that walks through a file afterwards goes one step down
+/// its stack for each.
+const MAX_NESTING: usize = 16;
+
+/// The sections of a file, and the first mistake in its TOML.
+pub fn parse(text: &str) -> Read<(DeTable<'_>, Option<toml::de::Error>)> {
+    let (file, mistakes) = DeTable::parse_recoverable(text);
+    let file = file.into_inner();
+    if let Some(at) = too_deep(&file) {
+        take_apart(file);
+        let why = format!("sections and lists are nested too deeply here, {MAX_NESTING} levels are allowed");
+        return Err(Reader::new(text).problem(at, why));
+    }
+    Ok((file, mistakes.into_iter().next()))
+}
+
+/// Where the first section or list is that is nested too deeply.
+fn too_deep(file: &DeTable) -> Option<usize> {
+    let mut level: Vec<&Spanned<DeValue>> = file.values().collect();
+    for _ in 0..MAX_NESTING {
+        level = level
+            .into_iter()
+            .flat_map(|value| match value.get_ref() {
+                DeValue::Table(table) => table.values().collect(),
+                DeValue::Array(list) => list.iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+    }
+    level.into_iter().filter(|value| value.get_ref().is_table() || value.get_ref().is_array()).map(|value| value.span().start).min()
+}
+
+/// Level by level: `toml` allows thousands, and dropping them as a whole can overflow the stack.
+fn take_apart(file: DeTable) {
+    let mut level: Vec<Spanned<DeValue>> = file.into_iter().map(|(_, value)| value).collect();
+    while !level.is_empty() {
+        level = level
+            .into_iter()
+            .flat_map(|value| match value.into_inner() {
+                DeValue::Table(table) => table.into_iter().map(|(_, value)| value).collect(),
+                DeValue::Array(list) => list.into_iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect();
     }
 }
 
@@ -73,6 +130,8 @@ pub struct Reader<'a> {
     lines: Vec<usize>,
     /// Drawings can share a section, and its warnings with it.
     pub warnings: BTreeSet<Problem>,
+    /// The file has the recipe "duo".
+    pub duo: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +175,12 @@ impl<'a> Section<'a> {
         self.table.into_iter().flatten().map(|(key, value)| Entry { key: key.get_ref(), key_at: key.span().start, value })
     }
 
+    /// The view that this is one of the parts of. All of them are written side by side, whatever is in what.
+    fn view(&self) -> Option<&str> {
+        let (view, _) = self.path.trim_start_matches('[').split_once('.')?;
+        ["main", "detail"].contains(&view).then_some(view)
+    }
+
     pub fn get(&self, key: &str) -> Option<Entry<'a>> {
         let (key, value) = self.table?.get_key_value(key)?;
         Some(Entry { key: key.get_ref(), key_at: key.span().start, value })
@@ -125,7 +190,7 @@ impl<'a> Section<'a> {
 impl<'a> Reader<'a> {
     pub fn new(text: &'a str) -> Self {
         let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
-        Self { text, lines, warnings: BTreeSet::new() }
+        Self { text, lines, warnings: BTreeSet::new(), duo: false }
     }
 
     pub fn problem(&self, at: usize, text: impl AsRef<str>) -> Problem {
@@ -164,10 +229,14 @@ impl<'a> Reader<'a> {
             return Err(self.later(entry.key_at, key));
         }
         let elsewhere = [GRID_KEYS, STYLE_KEYS, TEXT_KEYS, OPTION_KEYS].concat();
-        let text = if elsewhere.contains(&key) {
+        let is_section = entry.table().is_some();
+        let can_be_named = is_section && key != "narrow" && !elsewhere.contains(&key);
+        let place = section.view().filter(|_| can_be_named).map(|view| format!(", write it as [{view}.{key}]"));
+        let similar = || closest(key, known.iter().copied()).map(|word| format!(", did you mean \"{word}\"?"));
+        let hint = place.or_else(similar);
+        let text = if elsewhere.contains(&key) && !(is_section && hint.is_some()) {
             format!("\"{key}\" does nothing in {}", section.path)
         } else {
-            let hint = closest(key, known.iter().copied()).map(|word| format!(", did you mean \"{word}\"?"));
             format!("\"{key}\" is not a key of {}{}", section.path, hint.unwrap_or_default())
         };
         self.warn(entry.key_at, text);
@@ -240,14 +309,10 @@ impl<'a> Reader<'a> {
         Ok(list)
     }
 
-    /// For a key that has one value so far.
-    pub fn only(&self, section: &Section<'a>, key: &str, now: &str, later: &[&str]) -> Read<()> {
-        section.get(key).map_or(Ok(()), |entry| self.pick(entry, &[now], later).map(drop))
-    }
-
     pub fn size(&self, entry: Entry<'a>) -> Read<Size> {
         let text = match (entry.value.get_ref(), entry.number()) {
             (DeValue::String(text), _) => text.to_string(),
+            (DeValue::Float(number), _) => number.as_str().to_owned(),
             (_, Some(number)) => number.to_string(),
             _ => {
                 let text = format!("\"{}\" must be a size such as 12 or \"5vh\"", entry.key);

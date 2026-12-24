@@ -1,13 +1,15 @@
 //! The song that plays, and the buttons for it.
 
-use eframe::egui::{self, Color32, Rect, RichText, Vec2};
+use eframe::egui::{self, Color32, Rect, RichText, Vec2, WidgetText};
 
-use super::{corner, styled, text_size, Want};
+use super::more::{ButtonRow, LEAST_SLIDER};
+use super::{corner, text_size, Drawer, Want};
 use crate::app::{artist_links, paint_cover_r, title_link, App, COVER_NOW};
 use crate::config::RepeatMode;
 use crate::model::format_duration;
+use crate::presence::quality_label;
 use crate::theme::look;
-use crate::theme::parts::{Button, Font, Note, Piece};
+use crate::theme::parts::{Button, Note, Piece, TextSize};
 use crate::transition::TransitionMode;
 use crate::ui::{self, icon_button, icons, play_button, pointer_on_hover, thin_slider, Icon};
 
@@ -19,10 +21,20 @@ pub const SPEAKER: f32 = 18.0;
 pub const HEART: f32 = 18.0;
 const SPEAKER_GAP: f32 = 6.0;
 
+/// The mouse button went down on an area with `drag = "seek"`.
+pub struct SeekDrag {
+    area: egui::Id,
+    /// Where, from the left.
+    grabbed: f32,
+    /// The place in the song when the mouse began to move.
+    from: Option<f64>,
+}
+
 impl App {
     /// `opens`: the pointer is where a click opens the detail view.
     pub(super) fn piece_cover(&mut self, ui: &mut egui::Ui, piece: &Piece, effects: bool, opens: bool) {
         let cover_rect = ui.max_rect();
+        self.main_has_large_cover |= !self.shows_detail() && picture_size(cover_rect) != COVER_NOW;
         // there is one plate in space: of several covers with effects the first gets it
         match self.current.as_ref().filter(|_| effects && !self.rects.effects).cloned() {
             Some(track) => {
@@ -61,60 +73,99 @@ impl App {
         paint_cover_r(ui, &self.textures, shown, cover_rect, corner(piece.style.radius));
     }
 
-    pub(super) fn title_text(&self, piece: &Piece) -> RichText {
-        let title = self
-            .current
-            .as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone());
-        styled(title, &piece.style, Font::Strong, TITLE, None)
+    pub(super) fn title(&self) -> String {
+        self.current.as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone())
+    }
+
+    pub(super) fn title_text(&self, ui: &egui::Ui, piece: &Piece) -> WidgetText {
+        self.styled(ui, self.title(), piece, None)
     }
 
     pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece) {
-        self.wants.extend(title_link(ui, self.title_text(piece), self.current.as_ref()).map(Want::Album));
+        let title = self.title_text(ui, piece);
+        self.wants.extend(title_link(ui, title, self.current.as_ref()).map(Want::Album));
+    }
+
+    fn artist_text(&self, ui: &egui::Ui, piece: &Piece, name: &str) -> WidgetText {
+        self.styled(ui, name.to_owned(), piece, Some(look().text_dim))
+    }
+
+    /// The names, and the commas between them.
+    pub(super) fn artist_parts(&self) -> Vec<String> {
+        let artists = self.current.as_ref().map(crate::model::Track::artist_list).unwrap_or_default();
+        let commas = artists.iter().skip(1).map(|_| ", ".to_string());
+        artists.iter().map(|artist| artist.name.clone()).chain(commas).collect()
     }
 
     pub(super) fn artist_size(&self, ui: &egui::Ui, piece: &Piece) -> Vec2 {
-        let Some(track) = &self.current else { return Vec2::ZERO };
-        let artists = track.artist_list();
-        let names = artists.iter().map(|a| a.name.as_str());
-        let commas = artists.iter().skip(1).map(|_| ", ");
-        names.chain(commas).map(|text| text_size(ui, artist_text(piece, text), f32::INFINITY)).fold(
-            egui::vec2(0.0, 30.0),
+        if self.current.is_none() {
+            return Vec2::ZERO;
+        }
+        self.artist_parts().iter().map(|text| text_size(ui, self.artist_text(ui, piece, text), f32::INFINITY)).fold(
+            egui::vec2(0.0, if is_fitted(piece) { 0.0 } else { 30.0 }),
             |all, one| egui::vec2(all.x + one.x, all.y.max(one.y)),
         )
     }
 
     pub(super) fn piece_artist(&mut self, ui: &mut egui::Ui, piece: &Piece) {
+        ui.spacing_mut().interact_size.y = self.artist_size(ui, piece).y.min(ui.max_rect().height());
         if let Some(track) = &self.current {
-            self.wants.extend(artist_links(ui, &track.artist_list(), |name| artist_text(piece, name)).map(Want::Artist));
+            let artist = artist_links(ui, &track.artist_list(), |ui, name| self.artist_text(ui, piece, name));
+            self.wants.extend(artist.map(Want::Artist));
         }
     }
 
-    /// The jam takes the place of the crossfade, because it plays without one.
-    pub(super) fn status_text(&self, piece: &Piece, show: &[Note]) -> Option<(Note, RichText)> {
+    /// Whether the jam is in it, and what `show` picks, in that order.
+    pub(super) fn status(&self, show: &[Note]) -> Option<(bool, String)> {
         let jam = self.jam_people().filter(|_| show.contains(&Note::Jam));
-        let (note, text) = if let Some(n) = jam {
-            (Note::Jam, format!("{}  JAM · {n} LISTENING", icons::USERS_THREE))
-        } else if show.contains(&Note::Crossfade) && self.cfg.transition == TransitionMode::Crossfade && !self.in_jam() {
-            (Note::Crossfade, format!("CROSSFADE {:.1} s", self.cfg.crossfade_secs))
-        } else {
-            return None;
-        };
-        Some((note, styled(text, &piece.style, Font::Text, STATUS, Some(look().accent))))
+        let notes = show.iter().filter_map(|note| match note {
+            Note::Quality => {
+                let quality = quality_label(&self.now_quality);
+                (self.current.is_some() && !quality.is_empty()).then(|| quality.to_uppercase())
+            }
+            // A jam plays without one.
+            Note::Crossfade => (self.cfg.transition == TransitionMode::Crossfade && !self.in_jam())
+                .then(|| format!("CROSSFADE {:.1} s", self.cfg.crossfade_secs)),
+            Note::Jam => jam.map(|n| format!("{}  JAM · {n} LISTENING", icons::USERS_THREE)),
+        });
+        let notes: Vec<String> = notes.collect();
+        (!notes.is_empty()).then(|| (jam.is_some(), notes.join("  ·  ")))
+    }
+
+    pub(super) fn status_text(&self, ui: &egui::Ui, piece: &Piece, show: &[Note]) -> Option<(bool, WidgetText)> {
+        self.status(show).map(|(jam, text)| (jam, self.styled(ui, text, piece, Some(look().accent))))
     }
 
     pub(super) fn piece_status(&mut self, ui: &mut egui::Ui, piece: &Piece, show: &[Note]) {
-        match self.status_text(piece, show) {
-            Some((Note::Jam, text)) => {
+        match self.status_text(ui, piece, show) {
+            Some((true, text)) => {
                 let jam = ui.add(egui::Label::new(text).sense(egui::Sense::click()).truncate());
                 pointer_on_hover(&jam);
                 if jam.on_hover_text("Open the jam").clicked() {
                     self.wants.push(Want::Jam);
                 }
             }
-            Some((Note::Crossfade, text)) => {
+            Some((false, text)) => {
                 ui.add(egui::Label::new(text).truncate());
             }
             None => {}
+        }
+    }
+
+    /// The place in the song, and how long it is if that is known.
+    pub(super) fn time(&self) -> Option<String> {
+        self.current.as_ref()?;
+        let at = format_duration(self.shown_position());
+        Some(if self.duration > 0.0 { format!("{at} / {}", format_duration(self.duration)) } else { at })
+    }
+
+    pub(super) fn time_text(&self, ui: &egui::Ui, piece: &Piece) -> Option<WidgetText> {
+        self.time().map(|time| self.styled(ui, time, piece, Some(look().text_dim)))
+    }
+
+    pub(super) fn piece_time(&mut self, ui: &mut egui::Ui, piece: &Piece) {
+        if let Some(text) = self.time_text(ui, piece) {
+            ui.add(egui::Label::new(text).truncate());
         }
     }
 
@@ -128,7 +179,7 @@ impl App {
     }
 
     fn speaker_width(&self, ui: &egui::Ui) -> f32 {
-        text_size(ui, self.speaker(), f32::INFINITY).x
+        text_size(ui, self.speaker().into(), f32::INFINITY).x
     }
 
     pub(super) fn plays_liked(&self) -> bool {
@@ -146,25 +197,36 @@ impl App {
         own.sum::<f32>() + buttons.windows(2).map(|pair| gap(pair[0], pair[1])).sum::<f32>()
     }
 
-    pub(super) fn controls_size(&self, ui: &egui::Ui, buttons: &[Button], room: f32) -> Vec2 {
-        let width = self.buttons_width(ui, buttons);
-        if !buttons.contains(&Button::Volume) {
+    /// The same with the "…" button.
+    pub(super) fn row_width(&self, ui: &egui::Ui, row: &ButtonRow) -> f32 {
+        self.buttons_width(ui, &row.shown) + if row.has_menu { row.menu_gap() + ui::ICON_BUTTON } else { 0.0 }
+    }
+
+    pub(super) fn controls_size(&self, ui: &egui::Ui, name: &str, buttons: &[Button], room: f32) -> Vec2 {
+        let row = self.button_row(ui, name, buttons, room);
+        let width = self.row_width(ui, &row);
+        if !row.shown.contains(&Button::Volume) {
             return egui::vec2(width, ui::PLAY_BUTTON);
         }
         // How wide the speaker is depends on the interface size, how long the slider is does not.
         let others = width - self.speaker_width(ui) + SPEAKER;
         // 18 points stay free, so that the buttons do not reach the ones beside them.
-        let slider = (room - others - 18.0).clamp(50.0, 120.0);
+        let slider = (room - others - 18.0).clamp(LEAST_SLIDER, 120.0);
         egui::vec2(width + slider, ui::PLAY_BUTTON)
     }
 
-    pub(super) fn piece_controls(&mut self, ui: &mut egui::Ui, buttons: &[Button]) {
-        let slider_w = (ui.max_rect().width() - self.buttons_width(ui, buttons)).max(50.0);
+    pub(super) fn piece_controls(&mut self, ui: &mut egui::Ui, name: &str, buttons: &[Button]) {
+        let row = self.button_row(ui, name, buttons, ui.max_rect().width());
+        let slider_w = (ui.max_rect().width() - self.row_width(ui, &row)).max(LEAST_SLIDER);
         let from_right = ui.layout().prefer_right_to_left();
         ui.spacing_mut().item_spacing.x = 0.0;
-        let mut buttons = buttons.to_vec();
+        let mut buttons = row.shown.clone();
         if from_right {
             buttons.reverse();
+            if row.has_menu {
+                self.more_button(ui, name, &row);
+                ui.add_space(row.menu_gap());
+            }
         }
         for (i, button) in buttons.iter().enumerate() {
             if i > 0 {
@@ -173,8 +235,7 @@ impl App {
             match button {
                 Button::Shuffle => {
                     let shuffle_on = self.shuffle_on();
-                    let shuffle_tip = if shuffle_on { "Shuffle off" } else { "Shuffle on" };
-                    if icon_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(shuffle_tip).clicked() {
+                    if icon_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(shuffle_tip(shuffle_on)).clicked() {
                         self.wants.push(Want::Shuffle);
                     }
                 }
@@ -202,17 +263,12 @@ impl App {
                 }
                 Button::Repeat => {
                     let repeat = self.repeat_mode();
-                    let repeat_tip = match repeat {
-                        RepeatMode::Off => "Repeat: off",
-                        RepeatMode::All => "Repeat: all",
-                        RepeatMode::One => "Repeat: this track",
-                    };
                     if icon_button(
                         ui,
                         Icon::Repeat(repeat == RepeatMode::One),
                         repeat != RepeatMode::Off,
                     )
-                    .on_hover_text(repeat_tip)
+                    .on_hover_text(repeat_tip(repeat))
                     .clicked()
                     {
                         self.wants.push(Want::Repeat);
@@ -226,25 +282,30 @@ impl App {
                     }
                 }
                 Button::Volume if from_right => {
-                    self.volume_slider(ui, slider_w);
+                    self.volume_slider(ui, slider_w, true);
                     ui.add_space(SPEAKER_GAP);
                     self.mute_button(ui);
                 }
                 Button::Volume => {
                     self.mute_button(ui);
                     ui.add_space(SPEAKER_GAP);
-                    self.volume_slider(ui, slider_w);
+                    self.volume_slider(ui, slider_w, true);
                 }
                 Button::Queue => {
-                    if icon_button(ui, Icon::Queue, self.queue_open).on_hover_text("Queue").clicked() {
+                    let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) } else { self.queue_open };
+                    if icon_button(ui, Icon::Queue, is_open).on_hover_text("Queue").clicked() {
                         self.wants.push(Want::Queue);
                     }
                 }
             }
         }
+        if row.has_menu && !from_right {
+            ui.add_space(row.menu_gap());
+            self.more_button(ui, name, &row);
+        }
     }
 
-    fn mute_button(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn mute_button(&mut self, ui: &mut egui::Ui) {
         let mute_tip = if self.cfg.volume <= 0.0 { "Unmute (M)" } else { "Mute (M)" };
         let speaker = ui
             .add(egui::Label::new(self.speaker()).sense(egui::Sense::click()))
@@ -255,15 +316,15 @@ impl App {
         }
     }
 
-    fn volume_slider(&mut self, ui: &mut egui::Ui, slider_w: f32) {
+    /// `takes_wheel`: the mouse wheel over the slider changes the volume too.
+    pub(super) fn volume_slider(&mut self, ui: &mut egui::Ui, slider_w: f32, takes_wheel: bool) {
         let mut vol = self.cfg.volume;
         let slider = thin_slider(ui, &mut vol, slider_w)
             .on_hover_text(format!("{} %", (self.cfg.volume * 100.0).round() as i32));
         if slider.changed() {
             self.wants.push(Want::Volume(vol));
         }
-        // mouse wheel over the slider changes the volume too
-        if slider.hovered() {
+        if takes_wheel && slider.hovered() {
             let dy = ui.input(|i| i.raw_scroll_delta.y);
             if dy != 0.0 {
                 self.wants.push(Want::Volume((vol + dy.signum() * 0.03).clamp(0.0, 1.0)));
@@ -271,10 +332,71 @@ impl App {
         }
     }
 
+    /// Where a drag would let the song go on, or else where it is.
+    fn shown_position(&self) -> f64 {
+        if self.scrubbing { self.scrub } else { self.position }
+    }
+
+    fn start_scrub(&mut self) {
+        self.scrubbing = true;
+        self.scrub_song = self.current.as_ref().map(|track| track.id);
+    }
+
+    fn seek_to_scrub(&mut self) {
+        self.scrubbing = false;
+        self.seek(self.scrub.clamp(0.0, self.duration.max(0.0)));
+    }
+
+    /// A place in the song before means nothing in the next one.
+    pub(super) fn forget_scrub_of_another_song(&mut self) {
+        let is_over = self.scrub_song != self.current.as_ref().map(|track| track.id);
+        if self.scrubbing && is_over || self.seek_drag.is_some() && !self.can_seek() {
+            self.scrubbing = false;
+            self.seek_drag = None;
+        }
+    }
+
+    fn can_seek(&self) -> bool {
+        let has_song = if self.in_jam() { self.jam_current().is_some() } else { self.current.is_some() };
+        has_song && !self.finished && self.duration > 0.0
+    }
+
+    /// Dragging the whole width of the window goes through the whole song.
+    pub(super) fn drag_seek(&mut self, ui: &egui::Ui, area: &egui::Response) {
+        let (pressed, let_go, pointer) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
+        let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
+        // egui would drag the area even if the mouse button went down on a button or link in it.
+        let hits_nothing_else = || ui.ctx().viewport(|view| [&view.hits.click, &view.hits.drag].iter().all(|hit| hit.is_some_and(|hit| hit.id == area.id)));
+        if pressed && self.can_seek() && hits_nothing_else() {
+            self.seek_drag = pointer.map(|pos| SeekDrag { area: area.id, grabbed: pos.x, from: None });
+        }
+        let Some(drag) = self.seek_drag.as_mut().filter(|drag| drag.area == area.id) else { return };
+        let moved = pointer.map_or(0.0, |pos| pos.x - drag.grabbed);
+        let starts = drag.from.is_none() && area.dragged_by(egui::PointerButton::Primary) && moved.abs() > slack;
+        if starts {
+            drag.from = Some(self.position);
+        }
+        if let Some(from) = drag.from {
+            let share = f64::from(moved / ui.ctx().screen_rect().width());
+            self.scrub = (from + share * self.duration).clamp(0.0, self.duration);
+        }
+        if starts {
+            self.start_scrub();
+        }
+        if area.drag_stopped() {
+            self.seek_drag = None;
+            // Escape ends a drag as well.
+            if self.scrubbing && let_go {
+                self.seek_to_scrub();
+            }
+            self.scrubbing = false;
+        }
+    }
+
     pub(super) fn piece_seek(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 8.0;
         let time_w = 40.0;
-        let shown = if self.scrubbing { self.scrub } else { self.position };
+        let shown = self.shown_position();
         let time = |ui: &mut egui::Ui, secs: f64, align: egui::Align| {
             ui.allocate_ui_with_layout(egui::vec2(time_w, 20.0), egui::Layout::left_to_right(egui::Align::Center).with_main_align(align), |ui| {
                 ui.label(RichText::new(format_duration(secs)).size(TIME).color(look().text_dim));
@@ -285,16 +407,13 @@ impl App {
         let mut t = if self.duration > 0.0 { (shown / self.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let resp = thin_slider(ui, &mut t, width);
         if resp.drag_started() {
-            self.scrubbing = true;
+            self.start_scrub();
         }
         if resp.changed() {
             self.scrub = f64::from(t) * self.duration;
         }
-        if resp.drag_stopped() {
-            self.scrubbing = false;
-            self.seek(self.scrub.clamp(0.0, self.duration.max(0.0)));
-        } else if resp.clicked() {
-            self.seek(self.scrub.clamp(0.0, self.duration.max(0.0)));
+        if resp.drag_stopped() && self.scrubbing || resp.clicked() {
+            self.seek_to_scrub();
         }
         time(ui, self.duration, egui::Align::Min);
     }
@@ -305,15 +424,407 @@ pub fn picture_size(cover: Rect) -> u32 {
     if cover.width().round() <= 160.0 { COVER_NOW } else { 750 }
 }
 
-fn artist_text(piece: &Piece, text: &str) -> RichText {
-    styled(text, &piece.style, Font::Text, ARTIST, Some(look().text_dim))
+fn is_fitted(piece: &Piece) -> bool {
+    matches!(piece.style.size, Some(TextSize::Fitted(_)))
+}
+
+pub fn shuffle_tip(is_on: bool) -> &'static str {
+    if is_on { "Shuffle off" } else { "Shuffle on" }
+}
+
+pub fn repeat_tip(repeat: RepeatMode) -> &'static str {
+    match repeat {
+        RepeatMode::Off => "Repeat: off",
+        RepeatMode::All => "Repeat: all",
+        RepeatMode::One => "Repeat: this track",
+    }
 }
 
 /// The room between two neighbours.
-fn gap(left: Button, right: Button) -> f32 {
+pub fn gap(left: Button, right: Button) -> f32 {
     match (left, right) {
         (Button::Like, _) | (_, Button::Like) => 12.0,
         (Button::Volume, _) | (_, Button::Volume) => 8.0,
         _ => 10.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
+
+    use super::super::tests::{glass, only, themed, WINDOW};
+    use super::Note;
+    use crate::app::test_app::{song, TestApp};
+    use crate::app::App;
+    use crate::net::Cmd;
+    use crate::theme::read::read;
+    use crate::transition::TransitionMode;
+    use crate::ui::icons;
+
+    /// What it is called, and how the app gets there.
+    type State = (&'static str, fn(&mut App));
+
+    /// In the bar of [`dragged`], where nothing else is.
+    const EMPTY: Pos2 = pos2(1100.0, 840.0);
+    /// A tenth of the window, and so of the song: 20 seconds.
+    const TENTH: f32 = 144.0;
+
+    fn dragged(keys: &str) -> TestApp {
+        themed(&format!(
+            "columns = [\"1fr\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n\
+             [main.bar]\ncolumns = [\"300\", \"600\", \"1fr\"]\nrows = [\"1fr\"]\nlayout = \"title controls time\"\n{keys}\n\
+             [main.controls]\nbuttons = [\"play\", \"volume\"]"
+        ))
+    }
+
+    fn seeking() -> TestApp {
+        dragged("drag = \"seek\"\nclick = \"detail\"")
+    }
+
+    fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+        Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
+    }
+
+    fn press(test: &mut TestApp, pos: Pos2) {
+        test.frame(vec![Event::PointerMoved(pos)]);
+        test.frame(vec![button(pos, PointerButton::Primary, true)]);
+    }
+
+    fn move_to(test: &mut TestApp, pos: Pos2) {
+        test.frame(vec![Event::PointerMoved(pos)]);
+        test.frame(vec![]);
+    }
+
+    fn let_go(test: &mut TestApp, pos: Pos2) {
+        test.frame(vec![button(pos, PointerButton::Primary, false)]);
+        test.frame(vec![]);
+    }
+
+    /// Drags from `from` to the right and says where the song is then.
+    fn after_drag(test: &mut TestApp, from: Pos2, by: f32) -> f64 {
+        press(test, from);
+        move_to(test, from + vec2(by / 2.0, 0.0));
+        move_to(test, from + vec2(by, 0.0));
+        let_go(test, from + vec2(by, 0.0));
+        assert!(!test.app.scrubbing);
+        test.app.position.round()
+    }
+
+    #[test]
+    fn dragging_seeks_when_the_mouse_is_let_go() {
+        let mut test = seeking();
+        press(&mut test, EMPTY);
+        move_to(&mut test, EMPTY + vec2(TENTH, 0.0));
+        only(&test.frame(vec![]), "2:00 / 3:20");
+        assert_eq!(test.app.position, 100.0, "the button is still down");
+        let back = EMPTY - vec2(TENTH - 1.0, 0.0);
+        move_to(&mut test, back);
+        only(&test.frame(vec![]), "1:20 / 3:20");
+        let_go(&mut test, back);
+        assert_eq!(test.app.position.round(), 80.0);
+        assert!(!test.app.now_open, "a drag is not a click");
+        only(&test.frame(vec![]), "1:20 / 3:20");
+    }
+
+    #[test]
+    fn the_artist_is_in_the_middle_of_a_low_row_and_never_cut_off_in_a_high_one() {
+        for (height, size) in [(20.0, 13), (24.0, 15), (60.0, 15), (100.0, 70)] {
+            let mut test = themed(&format!("columns = [\"1fr\"]\nrows = [\"{height}\", \"44\", \"1fr\", \"88\"]\nrow_gap = 0\nlayout = \"\"\"\nartist\nsettings\ncontent\ncontrols\n\"\"\"\n[main.artist]\nsize = {size}\nvalign = \"center\""));
+            let drawn = test.frame(vec![]);
+            let middle = only(&drawn, "Artist 2").center().y;
+            assert!((middle - height / 2.0).abs() <= 1.0, "{middle} in {height}");
+            let clip = drawn.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Artist 2" => Some((s.clip_rect, t.visual_bounding_rect())),
+                _ => None,
+            });
+            let (clip, letters) = clip.unwrap();
+            assert!(clip.y_range().contains(letters.top()) && clip.y_range().contains(letters.bottom()), "{letters:?} is cut off by {clip:?}");
+        }
+    }
+
+    #[test]
+    fn a_dragged_element_seeks_like_a_dragged_group() {
+        let mut test = themed("columns = [\"1fr\"]\nrows = [\"1fr\", \"88\", \"100\", \"44\"]\nrow_gap = 0\nlayout = \"\"\"\ncontent\ncontrols\ntime\nsettings\n\"\"\"\n[main.time]\ndrag = \"seek\"");
+        assert_eq!(after_drag(&mut test, pos2(400.0, 810.0), TENTH), 120.0);
+        assert_eq!(after_drag(&mut test, pos2(400.0, 740.0), TENTH), 120.0, "only in its own area");
+    }
+
+    #[test]
+    fn a_drag_ends_at_the_ends_of_the_song() {
+        assert_eq!(after_drag(&mut seeking(), pos2(1300.0, 840.0), -1290.0), 0.0);
+        assert_eq!(after_drag(&mut seeking(), pos2(950.0, 840.0), 480.0), 167.0);
+        let mut test = seeking();
+        test.app.position = 190.0;
+        assert_eq!(after_drag(&mut test, pos2(950.0, 840.0), 480.0), 200.0);
+
+        let mut test = seeking();
+        test.app.position = 190.0;
+        press(&mut test, EMPTY);
+        move_to(&mut test, EMPTY + vec2(2.0 * TENTH, 0.0));
+        only(&test.frame(vec![]), "3:20 / 3:20");
+    }
+
+    #[test]
+    fn a_press_without_a_movement_does_not_seek() {
+        let mut test = seeking();
+        press(&mut test, EMPTY);
+        move_to(&mut test, EMPTY + vec2(3.0, 0.0));
+        let_go(&mut test, EMPTY + vec2(3.0, 0.0));
+        assert_eq!((test.app.position, test.app.now_open), (100.0, true), "a click");
+
+        // Held for longer than a click, egui calls it a drag.
+        let mut test = seeking();
+        press(&mut test, EMPTY);
+        for _ in 0..20 {
+            test.frame(vec![]);
+        }
+        test.app.position = 103.0;
+        assert!(!test.app.scrubbing);
+        let_go(&mut test, EMPTY);
+        assert_eq!((test.app.position, test.app.now_open), (103.0, false));
+    }
+
+    #[test]
+    fn only_the_left_button_seeks_and_escape_ends_it() {
+        let mut test = seeking();
+        test.frame(vec![Event::PointerMoved(EMPTY)]);
+        test.frame(vec![button(EMPTY, PointerButton::Secondary, true)]);
+        move_to(&mut test, EMPTY + vec2(TENTH, 0.0));
+        assert!(!test.app.scrubbing);
+        test.frame(vec![button(EMPTY + vec2(TENTH, 0.0), PointerButton::Secondary, false)]);
+        assert_eq!(test.app.position, 100.0);
+
+        let mut test = seeking();
+        press(&mut test, EMPTY);
+        move_to(&mut test, EMPTY + vec2(TENTH, 0.0));
+        assert!(test.app.scrubbing);
+        test.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        test.frame(vec![]);
+        assert!(!test.app.scrubbing);
+        move_to(&mut test, EMPTY + vec2(2.0 * TENTH, 0.0));
+        let_go(&mut test, EMPTY + vec2(2.0 * TENTH, 0.0));
+        assert_eq!(test.app.position, 100.0);
+    }
+
+    #[test]
+    fn a_link_inside_a_dragged_group_still_works() {
+        let mut test = seeking();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        test.click(title);
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("Album 2"));
+        assert!(!test.app.now_open);
+
+        let drawn = seeking().frame(vec![]);
+        let [play, speaker] = [icons::PAUSE, icons::SPEAKER_HIGH].map(|icon| only(&drawn, icon).center());
+        for from in [title, play, speaker] {
+            assert_eq!(after_drag(&mut seeking(), from, TENTH), 100.0, "from {from:?}");
+        }
+
+        let mut test = seeking();
+        test.app.cfg.volume = 0.2;
+        let slider = speaker + vec2(30.0, 0.0);
+        assert_eq!(after_drag(&mut test, slider, 60.0), 100.0);
+        assert!(test.app.cfg.volume > 0.4, "{}", test.app.cfg.volume);
+        assert_eq!(after_drag(&mut test, EMPTY, TENTH), 120.0, "and beside them it is dragged");
+    }
+
+    #[test]
+    fn an_element_can_keep_drags_to_itself() {
+        let quiet = "drag = \"seek\"\n[main.time]\ndrag = \"none\"";
+        assert_eq!(after_drag(&mut dragged(quiet), EMPTY, TENTH), 100.0);
+        let clicked = "drag = \"seek\"\n[main.time]\nclick = \"play\"";
+        assert_eq!(after_drag(&mut dragged(clicked), EMPTY, TENTH), 120.0, "a click of its own is no drag of its own");
+        assert_eq!(after_drag(&mut dragged("click = \"detail\""), EMPTY, TENTH), 100.0);
+    }
+
+    #[test]
+    fn a_click_does_what_the_file_says() {
+        let clicked = |keys: &str| {
+            let mut test = dragged(keys);
+            // While a song loads, the app itself remembers whether it is to play.
+            test.app.loading = Some(2);
+            test.app.autoplay = true;
+            test.click(EMPTY);
+            (test.app.now_open, !test.app.playing)
+        };
+        let [nothing, detail, play] = [(false, false), (true, false), (false, true)];
+        for (word, does) in [("detail", detail), ("play", play), ("none", nothing)] {
+            assert_eq!(clicked(&format!("click = \"{word}\"")), does, "the group: {word}");
+            assert_eq!(clicked(&format!("click = \"detail\"\n[main.time]\nclick = \"{word}\"")), does, "the element: {word}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_ends_during_a_drag_takes_the_drag_with_it() {
+        let ends: [State; 4] = [
+            ("the next song", |app| app.current = Some(song(3))),
+            ("the last song is over", |app| app.finished = true),
+            ("no song", |app| app.current = None),
+            ("no length", |app| app.duration = 0.0),
+        ];
+        for (what, end) in ends {
+            let mut test = seeking();
+            press(&mut test, EMPTY);
+            move_to(&mut test, EMPTY + vec2(TENTH, 0.0));
+            assert!(test.app.scrubbing);
+            end(&mut test.app);
+            test.app.position = 1.0;
+            test.frame(vec![]);
+            assert!(!test.app.scrubbing, "{what}");
+            move_to(&mut test, EMPTY + vec2(2.0 * TENTH, 0.0));
+            let_go(&mut test, EMPTY + vec2(2.0 * TENTH, 0.0));
+            assert_eq!(test.app.position, 1.0, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_drag_on_the_seek_bar_does_not_reach_into_the_next_song() {
+        let from = pos2(720.0, 866.0);
+        let mut test = glass();
+        press(&mut test, from);
+        move_to(&mut test, from + vec2(50.0, 0.0));
+        assert!(test.app.scrubbing);
+        test.app.current = Some(song(3));
+        test.app.position = 1.0;
+        move_to(&mut test, from + vec2(80.0, 0.0));
+        let_go(&mut test, from + vec2(80.0, 0.0));
+        assert_eq!(test.app.position, 1.0);
+    }
+
+    #[test]
+    fn nothing_is_dragged_without_a_place_to_go_to() {
+        let states: [State; 4] = [
+            ("no song", |app| app.current = None),
+            ("no length", |app| app.duration = 0.0),
+            ("the song is over", |app| app.finished = true),
+            ("a jam in which nothing plays", |app| app.join_silent_jam()),
+        ];
+        for (what, set) in states {
+            let mut test = seeking();
+            set(&mut test.app);
+            press(&mut test, EMPTY);
+            move_to(&mut test, EMPTY + vec2(TENTH, 0.0));
+            assert!(!test.app.scrubbing, "{what}");
+            let_go(&mut test, EMPTY + vec2(TENTH, 0.0));
+            assert_eq!(test.app.position, 100.0, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_time_has_a_length_only_if_it_is_known() {
+        let mut test = seeking();
+        only(&test.frame(vec![]), "1:40 / 3:20");
+        test.app.duration = 0.0;
+        only(&test.frame(vec![]), "1:40");
+        test.app.current = None;
+        let drawn = test.frame(vec![]);
+        assert!(!drawn.contains("1:40") && !drawn.contains("0:00"));
+    }
+
+    #[test]
+    fn the_status_shows_what_the_file_picks_in_its_order() {
+        let status = |show: &[Note], set: fn(&mut App)| {
+            let mut test = TestApp::new(WINDOW);
+            test.app.now_quality = "HI_RES_LOSSLESS".into();
+            test.app.cfg.transition = TransitionMode::Crossfade;
+            test.app.cfg.crossfade_secs = 6.0;
+            set(&mut test.app);
+            test.app.status(show)
+        };
+        let text = |text: &str| Some((false, text.to_string()));
+        assert_eq!(status(&[Note::Quality], |_| {}), text("HI-RES LOSSLESS"));
+        assert_eq!(status(&[Note::Quality, Note::Crossfade, Note::Jam], |_| {}), text("HI-RES LOSSLESS  ·  CROSSFADE 6.0 s"));
+        assert_eq!(status(&[Note::Crossfade, Note::Quality], |_| {}), text("CROSSFADE 6.0 s  ·  HI-RES LOSSLESS"));
+        assert_eq!(status(&[Note::Crossfade, Note::Jam], |_| {}), text("CROSSFADE 6.0 s"));
+        assert_eq!(status(&[Note::Quality], |app| app.current = None), None);
+        assert_eq!(status(&[Note::Quality], |app| app.now_quality.clear()), None);
+        let (jam, shown) = status(&[Note::Quality, Note::Crossfade, Note::Jam], App::join_silent_jam).unwrap();
+        assert!(jam && shown.starts_with("HI-RES LOSSLESS  ·  ") && shown.contains("LISTENING") && !shown.contains("CROSSFADE"), "{shown}");
+    }
+
+    /// The speaker after the wheel was turned by a notch over the slider beside it.
+    fn wheel_beside_the_speaker(test: &mut TestApp) -> [Rect; 2] {
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        test.app.cfg.volume = 0.8;
+        let before = only(&test.frame(vec![]), icons::SPEAKER_HIGH);
+        test.frame(vec![Event::PointerMoved(before.center() + vec2(60.0, 0.0))]);
+        test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, -1.0), modifiers: Modifiers::NONE }]);
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        [before, only(&test.frame(vec![]), icons::SPEAKER_HIGH)]
+    }
+
+    #[test]
+    fn the_wheel_changes_the_volume_in_the_bar() {
+        let mut test = glass();
+        wheel_beside_the_speaker(&mut test);
+        assert_eq!(test.app.cfg.volume, 0.8 - 0.03);
+    }
+
+    #[test]
+    fn scrolling_a_menu_leaves_the_volume_alone() {
+        let mut test = TestApp::new(vec2(480.0, 300.0));
+        test.pick(read(include_str!("../../../examples/themes/board.toml")).unwrap());
+        test.frame(vec![]);
+        let more = only(&test.frame(vec![]), icons::DOTS_THREE);
+        test.click(more.center());
+        let [before, after] = wheel_beside_the_speaker(&mut test);
+        assert!(after.top() < before.top(), "the menu did not scroll: {before:?}, {after:?}");
+        assert_eq!(test.app.cfg.volume, 0.8);
+    }
+
+    fn asks_for(test: &mut TestApp, id: u64, size: u32) -> bool {
+        test.frame(vec![]);
+        test.frame(vec![]);
+        let wanted = song(id).cover_url(size).unwrap();
+        std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::Image(url) if *url == wanted)).count() == 1
+    }
+
+    #[test]
+    fn a_large_cover_in_the_main_view_has_the_next_one_fetched_early() {
+        for (cover, is_large) in [("size = 300", true), ("size = 300\neffects = true", true), ("size = 100", false)] {
+            let mut test = themed(&format!("columns = [\"1fr\", \"300\"]\nrows = [\"300\", \"44\"]\nlayout = \"\"\"\ncontent cover\ncontrols settings\n\"\"\"\n[main.cover]\n{cover}"));
+            assert_eq!(asks_for(&mut test, 3, 750), is_large, "{cover}");
+        }
+    }
+
+    #[test]
+    fn glass_fetches_the_next_large_cover_only_in_the_detail_view() {
+        for (window, scale) in [(WINDOW, 1.0), (vec2(960.0, 600.0), 1.25)] {
+            let mut test = TestApp::new(window / scale);
+            assert!(!asks_for(&mut test, 3, 750), "{window:?}");
+            test.app.now_open = true;
+            assert!(asks_for(&mut test, 3, 750), "{window:?}");
+            test.app.now_open = false;
+            test.app.queue_index = 2;
+            assert!(!asks_for(&mut test, 4, 750), "{window:?}, closed again");
+        }
+    }
+
+    #[test]
+    fn all_eight_buttons_fit_into_one_row() {
+        let all = "[\"previous\", \"play\", \"next\", \"shuffle\", \"repeat\", \"like\", \"queue\", \"volume\"]";
+        for width in [480.0, 860.0, 1440.0] {
+            let mut test = themed(&format!("columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\ncontrols\nsettings\n\"\"\"\n[main.controls]\nbuttons = {all}"));
+            test.window = vec2(width, 900.0);
+            test.frame(vec![]);
+            test.app.wants.clear();
+            let drawn = test.frame(vec![]);
+            // The card of the liked songs has one too.
+            let heart = *drawn.texts(icons::HEART).last().unwrap();
+            let speaker = only(&drawn, icons::SPEAKER_HIGH);
+            let play = only(&drawn, icons::PAUSE);
+            assert!(play.right() < heart.left() && heart.right() < speaker.left(), "{width}");
+            assert!(speaker.right() + 50.0 < width, "{width}: no room for the slider beside {speaker:?}");
+            test.app.cfg.volume = 0.2;
+            test.click(speaker.center() + vec2(60.0, 0.0));
+            assert!(test.app.cfg.volume > 0.3, "{width}: {}", test.app.cfg.volume);
+            test.click(heart.center());
+            assert!(test.app.liked_ids.contains(&2), "{width}");
+        }
     }
 }

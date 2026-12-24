@@ -1,27 +1,45 @@
 //! Draws a view of a theme: the grid says where, and one function per element says what.
 
 mod detail;
+mod drawer;
+mod font_texture;
 mod header;
+mod large_text;
 mod library;
+mod more;
 #[cfg(test)]
 mod odd_designs;
+#[cfg(test)]
+mod own_colors;
+mod page_room;
 mod player;
 mod queue;
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rangef, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Pos2, Rangef, Rect, RichText, Sense, Ui, UiBuilder,
+    Vec2, WidgetText,
 };
 
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
-use crate::theme::look;
-use crate::theme::parts::{Click, Element, Font, GroupStyle, Options, Piece, Style, TextSize};
+use crate::theme::{element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
+use crate::theme::parts::{Click, Drag, Element, Font, GroupStyle, LyricsStyle, Options, Piece, Rows, Style, TextSize};
 use crate::theme::read::{cell_has, has, View};
 use crate::ui;
 
+pub use drawer::Drawer;
+pub use font_texture::{empty as empty_texture, used_rows, FULL, TEXTURE_LIMIT};
 pub use header::HEADER_HEIGHT;
+pub use large_text::LargeText;
+pub use more::{menu_scroll, shows_context_menu};
+pub use player::SeekDrag;
+pub use queue::{close_button, title_before, CLOSE};
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
+use more::{Extras, Missing};
 
 /// Without its padding.
 const QUEUE_WIDTH: f32 = 310.0;
@@ -30,14 +48,29 @@ const SCROLL_BAR_REACH: f32 = 18.0;
 
 #[derive(Default)]
 pub struct PieceRects {
-    /// The first settings button.
+    /// What can be seen of the first settings button.
     pub settings: Option<Rect>,
+    /// The grounds that have a colour of the file although its recipe is "glass".
+    pub own_grounds: Vec<Rect>,
     /// The settings button that was clicked last.
     pub profile_menu_button: Option<Rect>,
     /// The outermost group with the play button in it.
     pub controls: Option<Rect>,
     /// A cover has the effects.
     pub effects: bool,
+    pub missing: Missing,
+    extras: Extras,
+    /// A "…" menu is open.
+    pub menu_open: bool,
+    /// The page and the play button, inside their padding.
+    #[cfg(test)]
+    pub needed: [Option<Rect>; 2],
+    /// Everything in the view, by its name.
+    #[cfg(test)]
+    pub places: Vec<(String, Rect)>,
+    /// Where it would be if nothing made room.
+    #[cfg(test)]
+    pub unscaled: Vec<(String, Rect)>,
 }
 
 pub enum Want {
@@ -52,9 +85,14 @@ pub enum Want {
     Queue,
     Detail,
     Jam,
+    Open(Drawer),
+    Settings,
     Track(Box<(Track, TrackAction)>),
     Artist(Artist),
     Album(Album),
+    /// Loads the current song of the queue, and plays it if this is true.
+    Load(bool),
+    LeaveJam,
 }
 
 /// What the cells of a drawing need to know of the view around them.
@@ -66,8 +104,27 @@ struct Around<'a> {
     /// What a click does that nothing takes, and whether the pointer is where it would.
     click: Option<Click>,
     hovered: bool,
+    /// The same for a drag.
+    drag: Option<Drag>,
     /// Inside the edges of the innermost group with a background.
     card: Rect,
+    ground: Ground,
+    /// Where the large cover is mirrored on that card.
+    mirror: Option<(Rect, Mirror)>,
+}
+
+impl Around<'_> {
+    /// What lies under a cell in `rect`.
+    fn ground_at(&self, rect: Rect) -> Ground {
+        self.mirror.filter(|(area, _)| area.intersects(rect)).map_or(self.ground, |(_, mirror)| mirror.ground)
+    }
+
+    /// Inside a cell in `rect`, and what its background is painted with.
+    fn on(self, style: &Style, rect: Rect) -> (Self, Option<Color32>) {
+        let Some(background) = style.background else { return (self, None) };
+        let (fill, ground) = fill_on(background, self.ground_at(rect));
+        (Self { ground, mirror: None, ..self }, Some(fill))
+    }
 }
 
 impl App {
@@ -75,26 +132,147 @@ impl App {
     pub(super) fn draw_view(&mut self, ui: &mut Ui, view: &View) {
         let area = ui.max_rect();
         let drawing = view.drawing(area.width());
+        self.forget_scrub_of_another_song();
+        if has(drawing, &|piece| piece.options == Options::Lyrics(LyricsStyle::Line)) {
+            self.time_lyrics(ui.ctx());
+        }
         self.settle_fonts(ui.ctx(), drawing);
+        let (texts, fitted) = (self.texts_with_a_size(drawing), has(drawing, &is_fit));
+        if self.large_text.limit(ui.ctx(), texts, fitted) {
+            self.start_texture_anew(ui.ctx(), drawing);
+        }
         self.sidebar_t = ui.ctx().animate_bool_with_time_and_easing(
             Id::new("library_open"),
             self.cfg.sidebar_expanded,
             0.24,
             egui::emath::easing::cubic_in_out,
         );
-        let placed = arrange(drawing, area, area.size(), &mut |cell, room| match &cell.what {
-            What::Piece(piece) => self.measure(ui, piece, room),
-            What::Group(..) => Vec2::ZERO,
-        });
+        let mut placed = self.arrange_with_menu(ui, drawing);
+        #[cfg(test)]
+        {
+            self.rects.unscaled = page_room::places(&placed);
+        }
+        let made = self.with_room_for_page(ui, drawing, &placed, true);
+        let drawing = made.as_ref().unwrap_or(drawing);
+        if made.is_some() {
+            placed = self.arrange_with_menu(ui, drawing);
+        }
+        #[cfg(test)]
+        {
+            self.rects.needed = page_room::found(&placed, ui.ctx().screen_rect().size());
+            self.rects.places = page_room::places(&placed);
+        }
+        self.find_search(ui.ctx(), &placed);
+        if self.fit_texts(ui.ctx(), &placed) {
+            self.start_texture_anew(ui.ctx(), drawing);
+        }
         let player = drawing.cells.iter().find(|cell| cell_has(cell, &Piece::has_play));
         self.rects.controls = player.and_then(|cell| place_of(&placed, cell));
-        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, card: ui.clip_rect() });
-        for want in std::mem::take(&mut self.wants) {
-            self.carry_out(want);
-        }
+        let ground = window_ground(view.background);
+        self.rects.own_grounds.extend(ground.breaks_glass.then(|| ui.ctx().screen_rect()));
+        let mirror = self.mirror_on(ui, drawing, &placed, ground);
+        self.draws_view = true;
+        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
+        self.corner_tiles(ui, &placed);
+        self.draws_view = false;
+        self.carry_out_wants();
         if !ui.input(|i| i.pointer.any_down()) {
             // The seek bar may be gone before the mouse button is let go.
             self.scrubbing = false;
+            self.seek_drag = None;
+        }
+    }
+
+    fn arranged<'d>(&self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
+        let area = ui.max_rect();
+        arrange(drawing, area, area.size(), &mut |cell, room| self.measure_shown(ui, cell, room))
+    }
+
+    fn measure_shown(&self, ui: &Ui, cell: &Cell, room: Vec2) -> Vec2 {
+        match &cell.what {
+            // The size of the frame before would only cost room in the font texture.
+            What::Piece(piece) if is_fit(piece) => self.measure(ui, &cell.name, piece, room),
+            What::Piece(piece) => self.measure(ui, &cell.name, &self.sized(&cell.name, piece), room),
+            What::Group(..) => Vec2::ZERO,
+        }
+    }
+
+    /// Whether the font texture was emptied for them.
+    fn fit_texts(&mut self, ctx: &egui::Context, placed: &[Placed]) -> bool {
+        let window = ctx.screen_rect().size();
+        let mut names = BTreeSet::new();
+        let mut texts = Vec::new();
+        for Placed { cell, rect } in placed {
+            let What::Piece(piece) = &cell.what else { continue };
+            if is_fit(piece) {
+                let room = inside(*rect, &piece.style.padding, window).size();
+                self.large_text.fit(ctx, &cell.name, self.widest_texts(piece), family(piece.font()), room);
+                texts.extend(self.texts(piece, self.large_text.fitted_size(&cell.name)));
+                names.insert(cell.name.as_str());
+            }
+        }
+        self.large_text.keep(&names);
+        self.large_text.limit_fitted(ctx, texts)
+    }
+
+    /// `piece` with the size that its text is drawn in.
+    fn sized<'p>(&self, name: &str, piece: &'p Piece) -> Cow<'p, Piece> {
+        let size = if is_fit(piece) {
+            TextSize::Fitted(self.large_text.limited_fitted_size(name))
+        } else {
+            let wanted = points(piece);
+            let size = self.large_text.limited(wanted);
+            if size == wanted {
+                return Cow::Borrowed(piece);
+            }
+            TextSize::Points(size)
+        };
+        let mut piece = piece.clone();
+        piece.style.size = Some(size);
+        Cow::Owned(piece)
+    }
+
+    fn texts_with_a_size(&self, drawing: &Drawing) -> Vec<large_text::Text> {
+        let texts = |cell: &Cell| match &cell.what {
+            What::Group(inner, _) => self.texts_with_a_size(inner),
+            What::Piece(piece) if is_fit(piece) => Vec::new(),
+            What::Piece(piece) => self.texts(piece, points(piece)),
+        };
+        drawing.cells.iter().flat_map(texts).collect()
+    }
+
+    /// Everything that `piece` shows during the song.
+    fn texts(&self, piece: &Piece, size: f32) -> Vec<large_text::Text> {
+        let text = |parts, windows| large_text::Text { family: family(piece.font()), size, parts, windows };
+        let widest = self.widest_texts(piece);
+        match piece.element {
+            // The commas come last in the parts, and between the names on the screen.
+            Element::Artist => widest.into_iter().map(|parts| text(parts, 1.0)).chain([text(vec![", ".into()], f32::INFINITY)]).collect(),
+            Element::Time | Element::Lyrics => widest.into_iter().map(|parts| text(parts, f32::INFINITY)).collect(),
+            _ => widest.into_iter().map(|parts| text(parts, 1.0)).collect(),
+        }
+    }
+
+    fn start_texture_anew(&self, ctx: &egui::Context, drawing: &Drawing) {
+        self.settle_fonts(ctx, drawing);
+        self.large_text.draw_letters(ctx);
+    }
+
+    /// The texts of an element that its size must be right for, each as parts side by side.
+    fn widest_texts(&self, piece: &Piece) -> Vec<large_text::Parts> {
+        match (piece.element, &piece.options) {
+            (Element::Title, _) => vec![vec![self.title()]],
+            (Element::Artist, _) => vec![self.artist_parts()],
+            // The digits change every second, and in some fonts they differ in width.
+            (Element::Time, _) => {
+                let time = self.time().unwrap_or_default();
+                let digits = ('0'..='9').map(|digit| time.chars().map(|c| if c.is_ascii_digit() { digit } else { c }).collect());
+                digits.map(|time| vec![time]).collect()
+            }
+            (Element::Status, Options::Status(show)) => vec![vec![self.status(show).map_or_else(String::new, |(_, text)| text)]],
+            // With the letters of one line, all large text would change its size from line to line.
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => vec![vec![self.lyrics_view.letters.clone()]],
+            _ => Vec::new(),
         }
     }
 
@@ -104,7 +282,7 @@ impl App {
     /// theme puts them.
     fn settle_fonts(&self, ctx: &egui::Context, drawing: &Drawing) {
         let full = self.shows_detail();
-        let has_status = has(drawing, &|piece| matches!(&piece.options, Options::Status(show) if self.status_text(piece, show).is_some()));
+        let has_status = has(drawing, &|piece| matches!(&piece.options, Options::Status(show) if self.status(show).is_some()));
         let fonts = [
             Some(FontId::proportional(header::SEARCH_ICON)),
             Some(FontId::proportional(header::TOP_ICON)),
@@ -135,44 +313,69 @@ impl App {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
-                    let around = self.click_area(ui, &cell.name, style, rect, around);
-                    let mut child = section(ui, &cell.name, style, rect, inside(rect, &style.padding, window), downwards);
-                    let card = if style.background.is_some() { child.clip_rect() } else { around.card };
-                    self.draw_cells(&mut child, inner, Around { card, ..around });
+                    let (mut around, fill) = self.click_area(ui, &cell.name, style, rect, around).on(style, rect);
+                    let mut child = section(ui, &cell.name, style, fill, around.ground, rect, inside(rect, &style.padding, window), downwards);
+                    if fill.is_some() {
+                        self.rects.own_grounds.extend(around.ground.breaks_glass.then_some(rect));
+                        around.card = child.clip_rect();
+                        around.mirror = self.mirror_on(ui, inner, around.placed, around.ground);
+                    }
+                    self.draw_cells(&mut child, inner, around);
                 }
                 What::Piece(piece) => {
-                    let size = self.measure(ui, piece, rect.size());
+                    let piece = &*self.sized(&cell.name, piece);
+                    let size = self.measure(ui, &cell.name, piece, rect.size());
                     if size == Vec2::ZERO {
                         continue;
                     }
-                    let around = self.click_area(ui, &cell.name, &piece.style, rect, around);
-                    let room = inside(rect, &piece.style.padding, window);
-                    let content = aligned(room, size - (rect.size() - room.size()), piece);
+                    let (around, fill) = self.click_area(ui, &cell.name, &piece.style, rect, around).on(&piece.style, rect);
+                    if fill.is_some() {
+                        self.rects.own_grounds.extend(around.ground.breaks_glass.then_some(rect));
+                    }
+                    let content = content_rect(rect, size, piece, window);
                     let layout = match piece.element {
                         // Added up from the left, their places are a hair off. At 125 % that moves the speaker by a pixel.
                         Element::Controls if piece.style.align == Align::End => Layout::right_to_left(egui::Align::Center),
                         Element::Controls | Element::Seek => Layout::left_to_right(egui::Align::Center),
                         _ => downwards,
                     };
-                    let mut child = section(ui, &cell.name, &piece.style, rect, content, layout);
+                    let mut child = section(ui, &cell.name, &piece.style, fill, around.ground, rect, content, layout);
                     if piece.element == Element::Settings {
                         // The rings around it when the Rewind is there reach beyond it.
                         child.set_clip_rect(ui.clip_rect());
                     }
-                    if matches!(piece.options, Options::Cover { effects: true, .. }) && piece.style.background.is_none() {
+                    if reaches_beyond_itself(piece) {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
                         child.set_clip_rect(around.card);
                     }
-                    self.draw_piece(&mut child, piece, rect, around.click == Some(Click::Detail) && around.hovered);
+                    if matches!(piece.options, Options::Cover { effects: true, .. }) {
+                        self.cover3d.mirrored = mirror(around.ground, self.cover_ends).strength;
+                    }
+                    let opens = around.click == Some(Click::Detail) && around.hovered;
+                    with_look(element_look(piece.style.color, around.ground_at(rect)), || {
+                        ui::use_look(&mut child);
+                        self.draw_piece(&mut child, &cell.name, piece, rect, opens);
+                    });
                 }
             }
         }
     }
 
+    /// Where the large cover is mirrored on the card with this drawing, if it lies there.
+    fn mirror_on(&self, ui: &Ui, drawing: &Drawing, placed: &[Placed], ground: Ground) -> Option<(Rect, Mirror)> {
+        if !self.cfg.cover_reflection || self.current.is_none() || (file_look().duo.is_none() && !ground.breaks_glass) {
+            return None;
+        }
+        let (cell, piece) = mirrored_cover(drawing)?;
+        let rect = place_of(placed, cell)?;
+        let cover = content_rect(rect, self.measure(ui, &cell.name, piece, rect.size()), piece, ui.ctx().screen_rect().size());
+        Some((crate::cover3d::floor_below(cover), mirror(ground, self.cover_ends)))
+    }
+
     /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
-    fn draw_piece(&mut self, ui: &mut Ui, piece: &Piece, cell: Rect, opens: bool) {
+    fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool) {
         match (&piece.element, &piece.options) {
-            (Element::Content, _) => self.piece_content(ui, cell),
+            (Element::Content, Options::Content(rows)) => self.piece_content(ui, cell, *rows),
             (Element::Nav, _) => self.piece_nav(ui),
             (Element::Home, _) => self.piece_home(ui),
             (Element::Search, _) => self.piece_search(ui),
@@ -180,22 +383,27 @@ impl App {
             (Element::Cover, Options::Cover { effects, .. }) => self.piece_cover(ui, piece, *effects, opens),
             (Element::Title, _) => self.piece_title(ui, piece),
             (Element::Artist, _) => self.piece_artist(ui, piece),
+            (Element::Time, _) => self.piece_time(ui, piece),
             (Element::Status, Options::Status(show)) => self.piece_status(ui, piece, show),
-            (Element::Controls, Options::Controls(buttons)) => self.piece_controls(ui, buttons),
+            (Element::Controls, Options::Controls(buttons)) => self.piece_controls(ui, name, buttons),
             (Element::Seek, _) => self.piece_seek(ui),
             (Element::Queue, _) => self.piece_queue(ui),
-            (Element::Lyrics, _) => self.piece_lyrics(ui),
-            (Element::Tabs, _) => self.piece_tabs(ui),
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Column)) => self.piece_lyrics(ui),
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => {
+                let room = inside(cell, &piece.style.padding, ui.ctx().screen_rect().size()).size();
+                self.piece_sung_line(ui, piece, room);
+            }
+            (Element::Tabs, Options::Tabs(style)) => self.piece_tabs(ui, *style),
             (Element::Close, _) => self.piece_close(ui),
-            (Element::Cover | Element::Status | Element::Controls | Element::Time, _) => {}
+            (Element::Content | Element::Cover | Element::Status | Element::Controls | Element::Lyrics | Element::Tabs, _) => {}
         }
     }
 
     /// What an element needs with its padding; zero if there is nothing of it now.
-    fn measure(&self, ui: &Ui, piece: &Piece, room: Vec2) -> Vec2 {
+    fn measure(&self, ui: &Ui, name: &str, piece: &Piece, room: Vec2) -> Vec2 {
         let window = ui.ctx().screen_rect().size();
         let inner = inside(Rect::from_min_size(Pos2::ZERO, room), &piece.style.padding, window).size();
-        let text = |text: RichText| {
+        let text = |text: WidgetText| {
             let size = text_size(ui, text, inner.x);
             // Tracks add up to a hair less than asked for, and the text would end in "…".
             vec2((size.x + 0.01).min(inner.x), size.y)
@@ -213,13 +421,15 @@ impl App {
                 let side = inner.min_elem();
                 Vec2::splat(size.fixed(side, window).map_or(side, |size| size.min(side)))
             }
-            (Element::Title, _) => text(self.title_text(piece)),
+            (Element::Title, _) => text(self.title_text(ui, piece)),
             (Element::Artist, _) => self.artist_size(ui, piece).min(vec2(inner.x, f32::INFINITY)),
+            (Element::Time, _) => self.time_text(ui, piece).map_or(Vec2::ZERO, text),
             (Element::Status, Options::Status(show)) => {
-                self.status_text(piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
+                self.status_text(ui, piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
             }
-            (Element::Controls, Options::Controls(buttons)) => self.controls_size(ui, buttons, inner.x),
+            (Element::Controls, Options::Controls(buttons)) => self.controls_size(ui, name, buttons, inner.x),
             (Element::Seek, _) => vec2(inner.x, 20.0),
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner),
             (Element::Lyrics, _) if self.current.is_some() => inner,
             (Element::Tabs, _) if self.current.is_some() => detail::tabs_size(ui),
             (Element::Close, _) => Vec2::splat(detail::CLOSE),
@@ -231,10 +441,18 @@ impl App {
     /// Comes before what lies in the area, so that the buttons and links there win.
     fn click_area<'a>(&mut self, ui: &Ui, name: &str, style: &Style, rect: Rect, around: Around<'a>) -> Around<'a> {
         let menu = around.menu == Some(name);
-        let Some(track) = self.current.as_ref().filter(|_| menu || style.click.is_some()) else { return around };
-        let resp = ui.interact(rect, Id::new(("click", name)), Sense::click());
-        let hovered = resp.hovered() || (style.click.is_none() && around.hovered);
+        if self.current.is_none() || !(menu || style.click.is_some() || style.drag.is_some()) {
+            return around;
+        }
         let click = style.click.or(around.click);
+        let drag = style.drag.or(around.drag);
+        // An area takes the drags of the one around it along, or it could not keep them from it.
+        let sense = if drag.is_some() { Sense::click_and_drag() } else { Sense::click() };
+        let resp = ui.interact(rect, Id::new(("click", name)), sense);
+        if drag == Some(Drag::Seek) {
+            self.drag_seek(ui, &resp);
+        }
+        let hovered = resp.hovered() || (style.click.is_none() && around.hovered);
         let want = match click {
             Some(Click::Detail) => Some(Want::Detail),
             Some(Click::Play) => Some(Want::Play),
@@ -246,14 +464,28 @@ impl App {
         if resp.clicked() {
             self.wants.extend(want);
         }
-        if menu {
+        if let Some(track) = self.current.as_ref().filter(|_| menu) {
             let mut action = None;
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
             let liked = self.liked_ids.contains(&track.id);
-            resp.context_menu(|ui| track_menu(ui, track, liked, &ctx, &mut action));
+            resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
             self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
         }
-        Around { click, hovered, ..around }
+        Around { click, hovered, drag, ..around }
+    }
+
+    pub(super) fn carry_out_wants(&mut self) {
+        for want in std::mem::take(&mut self.wants) {
+            self.carry_out(want);
+        }
+    }
+
+    pub(super) fn open_jam(&mut self) {
+        if self.rects.missing.queue {
+            return self.open_drawer(Drawer::Jam);
+        }
+        self.queue_open = true;
+        self.jam_tab = true;
     }
 
     fn carry_out(&mut self, want: Want) {
@@ -266,19 +498,25 @@ impl App {
             Want::Volume(vol) => self.set_volume(vol),
             Want::Mute => self.toggle_mute(),
             Want::Like(id, liked) => self.set_liked(id, liked),
+            Want::Queue if self.rects.missing.queue => self.open_drawer(Drawer::Queue),
             Want::Queue => self.queue_open = !self.queue_open,
             Want::Detail => self.now_open = !self.now_open,
-            Want::Jam => {
-                self.queue_open = true;
-                self.jam_tab = true;
+            Want::Jam => self.open_jam(),
+            Want::Open(what) => self.open_drawer(what),
+            Want::Settings => {
+                self.profile_menu_open = true;
+                self.profile_menu_button = None;
             }
             Want::Track(chosen) => self.apply_track_action(chosen.0, chosen.1),
             Want::Artist(artist) => self.open_artist(artist.id, Some(artist)),
             Want::Album(album) => self.open_playlist_from(&album.as_playlist()),
+            Want::Load(play) => self.load_current(play),
+            Want::LeaveJam => self.jam_leave(Some("You left the jam".into())),
         }
     }
 
-    fn piece_content(&mut self, ui: &mut Ui, cell: Rect) {
+    fn piece_content(&mut self, ui: &mut Ui, cell: Rect, rows: Rows) {
+        self.rows = rows;
         let page = ui.max_rect();
         let reach = |padding: f32| padding.clamp(0.0, SCROLL_BAR_REACH) as i8;
         let pad = egui::Margin { left: reach(page.left() - cell.left()), right: reach(cell.right() - page.right()), top: 0, bottom: 0 };
@@ -299,14 +537,15 @@ impl App {
     }
 }
 
-/// Paints the background of a cell and gives the [`Ui`] for its `content`, clipped so that
-/// nothing can spill over the edges of the background.
-fn section(ui: &Ui, name: &str, style: &Style, rect: Rect, content: Rect, layout: Layout) -> Ui {
-    let l = look();
-    let clip = if let Some(fill) = style.background {
+/// Paints the background of a cell with `fill` and gives the [`Ui`] for its `content`, clipped so that
+/// nothing can spill over the edges of the background. `ground` is what there is with the background.
+#[allow(clippy::too_many_arguments)]
+fn section(ui: &Ui, name: &str, style: &Style, fill: Option<Color32>, ground: Ground, rect: Rect, content: Rect, layout: Layout) -> Ui {
+    let l = file_look();
+    let clip = if let Some(fill) = fill {
         let radius = corner(style.radius);
-        let edge = style.border_color.map_or(l.edge, |color| l.color(color));
-        ui.painter().rect_filled(rect, radius, l.color(fill));
+        let edge = style.border_color.map_or_else(|| element_look(None, ground).edge, |color| l.color(color));
+        ui.painter().rect_filled(rect, radius, fill);
         ui.painter().rect_stroke(rect, radius, egui::Stroke::new(style.border.unwrap_or(l.border), edge), egui::StrokeKind::Inside);
         // clip at the vertical padding, so scrolled content never runs into the
         // rounded corners; sideways only the border is kept free
@@ -333,15 +572,28 @@ fn piece_id(name: &str) -> Id {
     Id::new(("piece", name))
 }
 
-fn first(drawing: &Drawing, element: Element) -> Option<&str> {
+fn corner(radius: Option<f32>) -> CornerRadius {
+    CornerRadius::same(radius.unwrap_or(look().radius).round() as u8)
+}
+
+/// The cover with a reflection and a shadow, which spill over what surrounds it.
+fn reaches_beyond_itself(piece: &Piece) -> bool {
+    matches!(piece.options, Options::Cover { effects: true, .. }) && piece.style.background.is_none()
+}
+
+/// The first cover that is mirrored on the same card as this drawing.
+fn mirrored_cover(drawing: &Drawing) -> Option<(&Cell, &Piece)> {
     drawing.cells.iter().find_map(|cell| match &cell.what {
-        What::Group(inner, _) => first(inner, element),
-        What::Piece(piece) => (piece.element == element).then_some(cell.name.as_str()),
+        What::Group(inner, GroupStyle(style)) if style.background.is_none() => mirrored_cover(inner),
+        What::Group(..) => None,
+        What::Piece(piece) => reaches_beyond_itself(piece).then_some((cell, piece)),
     })
 }
 
-fn corner(radius: Option<f32>) -> CornerRadius {
-    CornerRadius::same(radius.unwrap_or(look().radius).round() as u8)
+/// Where an element that needs `size` with its padding lies in its cell.
+fn content_rect(cell: Rect, size: Vec2, piece: &Piece, window: Vec2) -> Rect {
+    let room = inside(cell, &piece.style.padding, window);
+    aligned(room, size - (cell.size() - room.size()), piece)
 }
 
 /// Where an element of `size` lies in its room.
@@ -388,23 +640,59 @@ fn song_group(drawing: &Drawing) -> Option<&str> {
     with_cover.or(around.last()).map(|(name, _)| *name)
 }
 
-/// The text of an element as its file wants it, or else in this font, size and colour.
-fn styled(text: impl Into<String>, style: &Style, font: Font, size: f32, color: Option<Color32>) -> RichText {
-    let TextSize::Points(size) = style.size.unwrap_or(TextSize::Points(size));
-    let text = RichText::new(text).size(size);
-    let text = match style.font.unwrap_or(font) {
-        Font::Text => text,
-        Font::Strong => ui::strong(text),
-        Font::Display => ui::display(text),
-    };
-    match style.color.map(|color| look().color(color)).or(color) {
-        Some(color) => text.color(color),
-        None => text,
+fn family(font: Font) -> FontFamily {
+    match font {
+        Font::Text => FontFamily::Proportional,
+        Font::Strong => ui::strong_family(),
+        Font::Display => ui::display_family(),
     }
 }
 
-fn text_size(ui: &Ui, text: RichText, width: f32) -> Vec2 {
-    egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body).size()
+impl App {
+    /// The text of an element as its file wants it, or else in its own size and this colour. A `color` in
+    /// the file is the text colour of the look already.
+    fn styled(&self, ui: &Ui, text: String, piece: &Piece, color: Option<Color32>) -> WidgetText {
+        let size = points(piece);
+        let seen = self.large_text.seen(&family(piece.font()), size, &text);
+        let is_whole = seen == text.len();
+        let text = RichText::new(text).size(size);
+        let text = match piece.font() {
+            Font::Text => text,
+            Font::Strong => ui::strong(text),
+            Font::Display => ui::display(text),
+        };
+        let text = match piece.style.color.map(|_| look().text).or(color) {
+            Some(color) => text.color(color),
+            None => text,
+        };
+        if is_whole {
+            return text.into();
+        }
+        let mut job = WidgetText::from(text).into_layout_job(ui.style(), egui::FontSelection::Default, ui.text_valign());
+        // The rest stays in the text for the tooltip, but egui does not lay it out.
+        job.sections[0].byte_range.end = seen;
+        job.into()
+    }
+}
+
+fn is_fit(piece: &Piece) -> bool {
+    piece.style.size == Some(TextSize::Fit)
+}
+
+fn points(piece: &Piece) -> f32 {
+    match (piece.style.size, piece.element) {
+        (Some(TextSize::Points(size) | TextSize::Fitted(size)), _) => size,
+        (_, Element::Title) => player::TITLE,
+        (_, Element::Artist) => player::ARTIST,
+        (_, Element::Status) => player::STATUS,
+        (_, Element::Time) => player::TIME,
+        (_, Element::Lyrics) => detail::LINE,
+        _ => 0.0,
+    }
+}
+
+fn text_size(ui: &Ui, text: WidgetText, width: f32) -> Vec2 {
+    text.into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body).size()
 }
 
 /// Where something opens that belongs to `rect`, and which of its corners lies there: below it,
@@ -425,8 +713,11 @@ mod tests {
     use eframe::egui::{self, pos2, vec2, Color32, Event, PointerButton, Pos2, Rect};
 
     use super::super::settings_view::SCALES;
-    use super::super::test_app::{Drawn, TestApp};
+    use super::super::test_app::{song, Drawn, TestApp};
     use super::super::{App, View as Page};
+    use crate::model::{ArtistPage, SearchResults};
+    use crate::net::Cmd;
+    use crate::theme::files::Found;
     use crate::theme::look;
     use crate::theme::old::CustomTheme;
     use crate::theme::read::{read, Design};
@@ -448,7 +739,7 @@ mod tests {
     pub fn themed(main: &str) -> TestApp {
         let text = format!("format = 2\nname = \"Test\"\n[main]\n{main}");
         let mut test = TestApp::new(WINDOW);
-        test.app.design = Arc::new(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
+        test.pick(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
         test.frame(vec![]);
         test
     }
@@ -573,6 +864,14 @@ mod tests {
         let open = test.app.rects.settings.unwrap();
         // The button starts its column, and only the queue makes that one wider.
         assert_eq!((closed.right(), open.left()), (WINDOW.x, WINDOW.x - 310.0));
+    }
+
+    #[test]
+    fn a_settings_button_without_room_is_not_the_first() {
+        let mut test = themed("columns = [\"1fr\", \"240\"]\nrows = [0, \"1fr\", \"88\"]\nlayout = \"\"\"\nnav nav\ncontent nav-2\ncontrols nav-2\n\"\"\"");
+        test.frame(vec![]);
+        let settings = test.app.rects.settings.unwrap();
+        assert!(settings.left() >= WINDOW.x - 252.0, "{settings:?} belongs to the library that nobody can see");
     }
 
     #[test]
@@ -781,7 +1080,7 @@ mod tests {
             wallpaper: [Color32::BLACK; 3],
         };
         let mut test = glass();
-        test.app.themes.list.push(blue.clone());
+        test.app.themes.found.push(("blue".into(), Found::Design(Arc::new(Design::with_old_colors(blue.clone())))));
         let accent = |test: &mut TestApp| {
             for _ in 0..30 {
                 test.frame(vec![]);
@@ -798,7 +1097,7 @@ mod tests {
 
         test.app.cfg.theme.clear();
         assert_eq!(accent(&mut test), own);
-        assert_eq!(*test.app.design, *crate::theme::read::glass());
+        assert_eq!(test.app.design, *crate::theme::read::glass());
     }
 
     const BUTTON_BELOW: &str = "rows = [\"1fr\", \"88\"]\ncolumns = [\"88\", \"1fr\"]\nlayout = \"\"\"\ncontent content\nsettings controls\n\"\"\"";
@@ -912,7 +1211,7 @@ mod tests {
     #[test]
     fn a_drag_ends_without_the_seek_bar() {
         let mut test = glass();
-        test.app.design = Arc::new(read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"title\"").unwrap());
+        test.pick(read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"title\"").unwrap());
         let seek = pos2(720.0, 866.0);
         test.frame(vec![Event::PointerMoved(seek)]);
         test.frame(vec![button(seek, true)]);
@@ -922,6 +1221,126 @@ mod tests {
         assert!(test.app.scrubbing, "the button is still down");
         test.frame(vec![button(seek, false)]);
         assert_eq!((test.app.scrubbing, test.app.position), (false, 100.0));
+    }
+
+    const ROWS_WITH_COVERS: &str = "columns = [\"1fr\", \"auto\"]\nrows = [\"1fr\", \"88\"]\nlayout = \"\"\"\ncontent queue\ncontrols settings\n\"\"\"\n[main.content]\nrows = \"covers\"";
+
+    /// The pictures of songs that were asked for since the last call.
+    fn covers_asked(test: &mut TestApp) -> std::collections::BTreeSet<String> {
+        std::iter::from_fn(|| test.commands.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                Cmd::Image(url) if url.ends_with("160x160.jpg") => Some(url),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_with_covers_draw_only_what_is_in_view() {
+        let mut test = themed(ROWS_WITH_COVERS);
+        test.open_songs(500);
+        covers_asked(&mut test);
+        let drawn = test.frame(vec![]);
+        let shown = (1..=500).filter(|id| !drawn.texts(&format!("Artist {id}")).is_empty()).count();
+        assert!((5..=18).contains(&shown), "{shown} songs");
+        let asked = covers_asked(&mut test);
+        assert!((shown..=shown + 1).contains(&asked.len()), "{} covers for {shown} songs", asked.len());
+
+        // Down by 200 songs of 46 points and the 7 between two of them
+        let middle = pos2(700.0, 400.0);
+        test.frame(vec![Event::PointerMoved(middle)]);
+        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -200.0 * 53.0), modifiers: Default::default() };
+        test.frame(vec![Event::PointerMoved(middle), wheel]);
+        for _ in 0..60 {
+            test.frame(vec![]);
+        }
+        let passed = covers_asked(&mut test).len();
+        assert!((shown..5 * shown).contains(&passed), "{passed} covers on the way past 200 songs");
+        let drawn = test.frame(vec![]);
+        let first = (1..=500).find(|id| !drawn.texts(&format!("Song {id}")).is_empty() && *id != 2).unwrap();
+        assert!((190..=200).contains(&first), "{first}");
+    }
+
+    #[test]
+    fn rows_with_covers_are_lower_on_every_page() {
+        let rows = |main: &str, set: fn(&mut TestApp)| {
+            let mut test = themed(main);
+            set(&mut test);
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            let covers: Vec<f32> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if [36.0, 40.0].contains(&shape.rect.width()) && shape.rect.is_finite() && shape.rect.width() == shape.rect.height() => Some(shape.rect.width()),
+                _ => None,
+            }).collect();
+            let artists = [3, 4].map(|id| only(&drawn, &format!("Artist {id}")));
+            let title = only(&drawn, "Song 3");
+            assert!(title.bottom() <= artists[0].top() + 2.0, "{title:?} {artists:?}");
+            ((artists[1].top() - artists[0].top()).round(), covers.first().copied())
+        };
+        type Open = (&'static str, fn(&mut TestApp));
+        let pages: [Open; 3] = [
+            ("playlist", |test| test.open_songs(4)),
+            ("search", |test| {
+                test.app.view = Page::Search;
+                test.app.search_query = "neon".into();
+                test.app.last_query = "neon".into();
+                test.app.results = Some(SearchResults { tracks: (1..=4).map(song).collect(), ..Default::default() });
+            }),
+            ("artist", |test| {
+                test.app.view = Page::Artist;
+                test.app.current_artist = Some(7);
+                let page = ArtistPage { top_tracks: (1..=4).map(song).collect(), done: true, ..Default::default() };
+                test.app.artist_pages.insert(7, page, 1);
+            }),
+        ];
+        // 7 points are free between two rows.
+        for (page, set) in pages {
+            assert_eq!(rows(ROWS_WITH_COVERS, set), (46.0 + 7.0, Some(36.0)), "{page}");
+            assert_eq!(rows(&ROWS_WITH_COVERS.replace("covers", "text"), set), (54.0 + 7.0, Some(40.0)), "{page}");
+        }
+    }
+
+    #[test]
+    fn the_queue_looks_the_same_beside_rows_with_covers() {
+        let queue = |main: &str| {
+            let mut test = themed(main);
+            test.app.queue_open = true;
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            ["Song 3", "Artist 3", "Song 4", "Artist 4"].map(|text| only(&drawn, text))
+        };
+        assert_eq!(queue(ROWS_WITH_COVERS), queue(&ROWS_WITH_COVERS.replace("covers", "text")));
+    }
+
+    #[test]
+    fn a_row_with_a_cover_can_do_what_a_text_row_can() {
+        let shown = |set: &dyn Fn(&mut TestApp)| {
+            let mut test = themed(ROWS_WITH_COVERS);
+            test.open_songs(4);
+            set(&mut test);
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            (test, drawn)
+        };
+        let (mut test, drawn) = shown(&|_| {});
+        test.click(only(&drawn, "Artist 4").center());
+        assert!(test.app.view == Page::Artist, "the artist is a link");
+
+        let (mut test, drawn) = shown(&|_| {});
+        let row = only(&drawn, "Song 4").center();
+        assert!(test.press(row, PointerButton::Secondary).contains("Add to queue"));
+
+        let (mut test, drawn) = shown(&|_| {});
+        let row = only(&drawn, "Song 4").center();
+        test.click(row);
+        assert_eq!(test.app.current.as_ref().map(|track| track.id), Some(4));
+
+        let (mut test, drawn) = shown(&|test| test.app.liked_ids.extend([4]));
+        let heart = pos2(WINDOW.x - 44.0 - 92.0, only(&drawn, "Song 4").bottom());
+        let hearts = drawn.texts(crate::ui::icons::HEART);
+        let heart = hearts.iter().min_by(|a, b| a.center().distance(heart).total_cmp(&b.center().distance(heart))).unwrap().center();
+        test.click(heart);
+        assert!(!test.app.liked_ids.contains(&4), "the heart at {heart:?}");
     }
 
     #[test]
@@ -934,8 +1353,11 @@ mod tests {
         // 124 points above the edge, and half of its own height
         let above_the_bar = toast(glass());
         assert!((750.0..776.0).contains(&above_the_bar), "{above_the_bar}");
-        let at_the_edge = toast(themed("rows = [\"88\", \"1fr\"]\ncolumns = [\"1fr\", \"44\"]\nlayout = \"\"\"\ncontrols settings\ncontent content\n\"\"\""));
+        const CONTROLS_ON_TOP: &str = "rows = [\"88\", \"1fr\"]\ncolumns = [\"1fr\", \"44\"]\nlayout = \"\"\"\ncontrols settings\ncontent content\n\"\"\"";
+        let at_the_edge = toast(themed(CONTROLS_ON_TOP));
         assert!((838.0..864.0).contains(&at_the_edge), "{at_the_edge}");
+        let without_gaps = toast(themed(&format!("{CONTROLS_ON_TOP}\n[shape]\ngap = 0")));
+        assert!((850.0..870.0).contains(&without_gaps), "{without_gaps}");
     }
 
     #[test]

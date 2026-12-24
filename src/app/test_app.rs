@@ -1,12 +1,14 @@
 //! The whole app for tests, drawn without a window. Nobody listens to its channels, and nothing of
 //! the person who runs the tests is read or written.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2};
 use tokio::sync::mpsc::Receiver;
 
-use super::themes_ui::Themes;
+use super::theme_folder::Themes;
 use super::{App, OpenPlaylist, Parts, User};
 use crate::audio::Audio;
 use crate::config::Settings;
@@ -16,6 +18,10 @@ use crate::eq::EqShared;
 use crate::model::{Playlist, Track};
 use crate::net::{Cmd, Net};
 use crate::scrobble::Scrobbler;
+use crate::theme::files::tests::Folder;
+use crate::theme::files::{Found, Watch};
+use crate::theme::fonts::{are_of_a_theme, Family, FontChoice, Fonts};
+use crate::theme::read::Design;
 
 pub struct TestApp {
     pub app: App,
@@ -23,7 +29,14 @@ pub struct TestApp {
     pub commands: Receiver<Cmd>,
     pub ctx: egui::Context,
     pub window: Vec2,
+    pub pixels_per_point: f32,
+    /// What the graphics card can do.
+    pub texture_side: usize,
+    /// Told to egui when it is another one, like at the start of the app.
+    told_side: usize,
     time: f64,
+    /// Far enough ahead that nothing the app does by itself comes later.
+    looked: Instant,
 }
 
 impl TestApp {
@@ -39,7 +52,7 @@ impl TestApp {
             scrobbler: Scrobbler::silent(),
             downloads: Downloads::new(Some(std::env::temp_dir().join("oxytide-no-downloads"))),
             link_rx: std::sync::mpsc::channel().1,
-            themes: Themes { list: Vec::new(), problems: Vec::new() },
+            themes: Themes::new(std::env::temp_dir().join("oxytide-no-themes")),
         };
         let user = User { name: "Alex".into(), country: "US".into() };
         let mut app = App::from_parts(cfg, Some(user), parts);
@@ -55,7 +68,17 @@ impl TestApp {
         let ctx = egui::Context::default();
         crate::ui::apply_theme(&ctx);
         app.egui_ctx = Some(ctx.clone());
-        Self { app, commands, ctx, window, time: 0.0 }
+        Self {
+            app,
+            commands,
+            ctx,
+            window,
+            pixels_per_point: 1.0,
+            texture_side: 2048,
+            told_side: 0,
+            time: 0.0,
+            looked: Instant::now() + Duration::from_secs(3600),
+        }
     }
 
     /// Shows a playlist with the songs up to `count`.
@@ -71,16 +94,84 @@ impl TestApp {
         });
     }
 
+    /// Picks a design as if it came from the themes folder.
+    pub fn pick(&mut self, design: Design) {
+        self.app.themes.found = vec![("test".into(), Found::Design(Arc::new(design)))];
+        self.app.cfg.theme = "test".into();
+    }
+
+    /// Draws until the fonts of the picked design are in use.
+    #[track_caller]
+    pub fn wait_for_fonts(&mut self) {
+        let start = Instant::now();
+        self.frame(vec![]);
+        while self.app.fonts.are_loading() {
+            assert!(start.elapsed() < Duration::from_secs(60), "the fonts are still not there");
+            std::thread::sleep(Duration::from_millis(1));
+            self.frame(vec![]);
+        }
+        self.frame(vec![]);
+    }
+
+    /// With `font` for all texts of the design in use.
+    #[track_caller]
+    pub fn in_font(mut self, font: Vec<u8>) -> Self {
+        static FOLDERS: AtomicUsize = AtomicUsize::new(0);
+        let folder = Folder::new(&format!("in-font-{}", FOLDERS.fetch_add(1, Ordering::Relaxed)), &[("a.ttf", font)]);
+        self.app.themes.dir = folder.0.clone();
+        let choice = FontChoice { family: Family::File("a.ttf".into()), ..Default::default() };
+        let fonts = Fonts { text: choice.clone(), strong: choice.clone(), display: choice, versions: Vec::new() };
+        // The app follows what was picked only now.
+        self.frame(vec![]);
+        self.pick(Design { fonts, ..Design::clone(&self.app.design) });
+        self.wait_for_fonts();
+        assert!(are_of_a_theme(&self.ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone())));
+        self
+    }
+
+    /// Draws until the themes folder has answered.
+    #[track_caller]
+    pub fn wait_for_themes(&mut self) -> Drawn {
+        let start = Instant::now();
+        let mut drawn = self.frame(vec![]);
+        while self.app.themes.is_waiting() {
+            assert!(start.elapsed() < Duration::from_secs(60), "the themes folder still does not answer");
+            std::thread::sleep(Duration::from_millis(1));
+            drawn = self.frame(vec![]);
+        }
+        drawn
+    }
+
+    /// The app has looked at the theme in use as often as in this many seconds.
+    #[track_caller]
+    pub fn after_seconds(&mut self, seconds: u32) -> Drawn {
+        self.wait_for_themes();
+        for _ in 0..seconds {
+            self.looked += Watch::EVERY;
+            self.app.themes.look_at(self.looked);
+            self.wait_for_themes();
+        }
+        self.frame(vec![])
+    }
+
     /// One frame, a tenth of a second after the last one.
     pub fn frame(&mut self, events: Vec<Event>) -> Drawn {
         self.time += 0.1;
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.window));
-        let mut input = egui::RawInput { screen_rect, events, time: Some(self.time), focused: true, ..Default::default() };
+        let max_texture_side = (std::mem::replace(&mut self.told_side, self.texture_side) != self.texture_side).then_some(self.texture_side);
+        let mut input = egui::RawInput { screen_rect, max_texture_side, events, time: Some(self.time), focused: true, ..Default::default() };
+        input.viewports.entry(input.viewport_id).or_default().native_pixels_per_point = Some(self.pixels_per_point);
         // On Wayland, the app would sleep until a screen is ready for the next frame.
         self.app.frame_at = Instant::now() - Duration::from_secs(1);
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
-        Drawn { shapes: output.shapes, repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay }
+        let sent = output.textures_delta.set.iter().map(|(_, delta)| &delta.image).filter(|image| matches!(image, egui::ImageData::Font(_)));
+        Drawn {
+            window: self.window,
+            font_images: sent.map(|image| image.size()).collect(),
+            shapes: output.shapes,
+            repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        }
     }
 
     pub fn click(&mut self, pos: Pos2) -> Drawn {
@@ -111,7 +202,10 @@ pub fn song(id: u64) -> Track {
 
 /// What a frame has painted.
 pub struct Drawn {
+    pub window: Vec2,
     pub shapes: Vec<egui::epaint::ClippedShape>,
+    /// Width and height of what the graphics card gets of the font texture, of all passes.
+    pub font_images: Vec<[usize; 2]>,
     /// How soon the app wants to draw again.
     pub repaint: Duration,
 }
@@ -122,8 +216,13 @@ impl Drawn {
         self.find(|painted| painted == text)
     }
 
+    /// The same for every text with `part` in it.
+    pub fn containing(&self, part: &str) -> Vec<Rect> {
+        self.find(|painted| painted.contains(part))
+    }
+
     pub fn contains(&self, text: &str) -> bool {
-        !self.find(|painted| painted.contains(text)).is_empty()
+        !self.containing(text).is_empty()
     }
 
     fn find(&self, wanted: impl Fn(&str) -> bool) -> Vec<Rect> {

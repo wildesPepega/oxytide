@@ -1,0 +1,1213 @@
+//! The drawer at the right edge: panels that the theme has no place for.
+
+use eframe::egui::{self, pos2, vec2, CornerRadius, Id, Rect, RichText, Sense, Ui, UiBuilder};
+
+use super::queue::{close_button, title_before, CLOSE};
+use crate::app::{App, NowTab};
+use crate::theme::{look, popup_look, with_look};
+use crate::ui;
+
+const WIDTH: f32 = 360.0;
+const SECONDS: f32 = 0.24;
+const PADDING: egui::Vec2 = vec2(16.0, 14.0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Drawer {
+    Queue,
+    Jam,
+    Text,
+    Credits,
+    Library,
+}
+
+impl App {
+    pub fn open_drawer(&mut self, what: Drawer) {
+        if matches!(what, Drawer::Queue | Drawer::Jam) {
+            self.jam_tab = what == Drawer::Jam;
+        }
+        self.drawer = Some(what);
+    }
+
+    /// Lies above both views and below dialogs and menus.
+    pub(in crate::app) fn drawer_ui(&mut self, ctx: &egui::Context) {
+        let (has_user, has_song) = (self.user.is_some(), self.current.is_some());
+        let has_content = |what: &Drawer| has_user && (has_song || !matches!(what, Drawer::Text | Drawer::Credits));
+        self.drawer = self.drawer.filter(has_content);
+        let t = ctx.animate_bool_with_time_and_easing(Id::new("drawer"), self.drawer.is_some(), SECONDS, egui::emath::easing::cubic_in_out);
+        // Sliding out, it still shows what it did.
+        self.drawer_content = self.drawer.or(self.drawer_content.filter(|what| t > 0.0 && has_content(what)));
+        let Some(what) = self.drawer_content else { return };
+
+        let is_open = self.drawer.is_some();
+        let window = ctx.screen_rect();
+        let width = WIDTH.min(window.width());
+        let panel = Rect::from_min_size(pos2(window.right() - width * t, window.top()), vec2(width, window.height()));
+        let area = egui::Area::new(Id::new("drawer_area"))
+            .order(egui::Order::Middle)
+            .fixed_pos(window.min)
+            .constrain(false)
+            .sense(Sense::hover())
+            .interactable(is_open);
+        if is_open {
+            ctx.memory_mut(|memory| memory.set_modal_layer(area.layer()));
+        }
+        let close = area.show(ctx, |ui| {
+            ui.allocate_rect(window, Sense::hover());
+            let all = Sense::click_and_drag();
+            let beside = is_open && ui.interact(window, ui.id().with("beside"), all).clicked();
+            if is_open {
+                ui.interact(panel, ui.id().with("panel"), all);
+            }
+            with_look(popup_look(), || self.drawer_panel(ui, panel, what)) || beside
+        });
+        if close.inner && is_open {
+            self.drawer = None;
+        }
+        self.carry_out_wants();
+    }
+
+    /// The answer is whether the button to close it was clicked.
+    fn drawer_panel(&mut self, ui: &mut Ui, panel: Rect, what: Drawer) -> bool {
+        let l = look();
+        let round = l.round(14.0);
+        let round = CornerRadius { ne: 0, se: 0, ..round };
+        ui.painter().add(ui.visuals().popup_shadow.as_shape(panel, round));
+        ui.painter().rect_filled(panel, round, l.panel_solid);
+        ui.painter().rect_stroke(panel, round, l.outline(), egui::StrokeKind::Inside);
+        // Of its own for each content, or they would share their scroll position.
+        let builder = UiBuilder::new().id_salt(("drawer", what as u8)).max_rect(panel.shrink2(PADDING));
+        let mut ui = ui.new_child(builder);
+        ui::use_look(&mut ui);
+        ui.set_clip_rect(panel.shrink2(vec2(2.0, PADDING.y)).intersect(ui.clip_rect()));
+        let ui = &mut ui;
+        let title = match what {
+            Drawer::Queue | Drawer::Jam => return self.queue_panel(ui),
+            Drawer::Text => "Lyrics",
+            Drawer::Credits => "Credits",
+            Drawer::Library => "Your library",
+        };
+        let close = drawer_header(ui, title);
+        match what {
+            Drawer::Text => self.drawer_info(ui, NowTab::Lyrics),
+            Drawer::Credits => self.drawer_info(ui, NowTab::Credits),
+            Drawer::Queue | Drawer::Jam | Drawer::Library => self.library_panel(ui, 1.0, true),
+        }
+        close
+    }
+}
+
+fn drawer_header(ui: &mut Ui, title: &str) -> bool {
+    let row = ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        title_before(ui, ui::display(RichText::new(title).size(18.0)), CLOSE);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), close_button).inner
+    });
+    ui.add_space(8.0);
+    row.inner
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, Order, PointerButton, Pos2, Rect, Shape, Vec2};
+
+    use super::super::tests::{glass, only, themed, WINDOW};
+    use super::Drawer;
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::app::{Dialog, NowTab, View as Page};
+    use crate::config::RepeatMode;
+    use crate::model::{CreditGroup, Lyrics, SearchResults};
+    use crate::theme::read::read;
+    use crate::theme::test_fonts::{largest, sized_boxes};
+    use crate::ui::icons;
+
+    const BOARD: &str = include_str!("../../../examples/themes/board.toml");
+    const SMALLEST: &str = include_str!("../../theme/testdata/smallest.toml");
+    const MORE: &str = icons::DOTS_THREE;
+    const ALL_BUTTONS: &str = "[\"previous\", \"play\", \"next\", \"shuffle\", \"repeat\", \"like\", \"queue\", \"volume\"]";
+
+    fn with(design: &str, window: Vec2) -> TestApp {
+        let mut test = TestApp::new(window);
+        test.pick(read(design).unwrap_or_else(|problem| panic!("{problem} in\n{design}")));
+        settled(&mut test);
+        test
+    }
+
+    fn smallest() -> TestApp {
+        with(SMALLEST, WINDOW)
+    }
+
+    /// Its page would be 0 points high without smaller rows.
+    fn squeezed(window: Vec2) -> TestApp {
+        let row = window.y / 2.0;
+        with(&SMALLEST.replace("rows = [\"1fr\", \"60\", \"44\"]", &format!("rows = [\"1fr\", {row}, {row}]")), window)
+    }
+
+    /// Whether all of a text that is exactly `label` can be seen on the page.
+    fn on_page(test: &mut TestApp, label: &str) -> bool {
+        let drawn = settled(test);
+        let window = Rect::from_min_size(Pos2::ZERO, test.window);
+        let page = test.app.rects.needed[0].unwrap().intersect(window).expand(1.0);
+        drawn.texts(label).iter().any(|text| page.contains_rect(*text))
+    }
+
+    fn detailed(design: &str, detail: &str) -> TestApp {
+        let start = design.find("[detail]").unwrap();
+        let mut test = with(&format!("{}[detail]\n{detail}", &design[..start]), WINDOW);
+        open_detail(&mut test);
+        test
+    }
+
+    fn open_detail(test: &mut TestApp) {
+        test.app.now_open = true;
+        settled(test);
+        test.app.info_for = Some(2);
+        test.app.lyrics = Some(Lyrics { plain: "Alpha\nBeta".into(), synced: vec![] });
+        test.app.credits = Some(vec![CreditGroup { role: "Composer".into(), people: vec![("Clara".into(), Some(7))] }]);
+        settled(test);
+    }
+
+    /// Once everything that slides has arrived.
+    fn settled(test: &mut TestApp) -> Drawn {
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    /// Clicks the topmost text with `label` in it.
+    #[track_caller]
+    fn choose(test: &mut TestApp, label: &str) -> Drawn {
+        let place = settled(test).containing(label).last().map(|text| text.center());
+        test.click(place.unwrap_or_else(|| panic!("there is no \"{label}\"")));
+        settled(test)
+    }
+
+    fn key(test: &mut TestApp, key: Key, modifiers: Modifiers) -> Drawn {
+        test.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        settled(test)
+    }
+
+    fn press(test: &mut TestApp, pos: Pos2, pressed: bool) {
+        test.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+
+    #[track_caller]
+    fn from_menu(test: &mut TestApp, button: &str, entries: &[&str]) -> Drawn {
+        let mut drawn = choose(test, button);
+        for entry in entries {
+            drawn = choose(test, entry);
+        }
+        drawn
+    }
+
+    fn settings_menu(test: &mut TestApp, entry: &str) -> Drawn {
+        from_menu(test, icons::GEAR, &[entry])
+    }
+
+    fn more(test: &mut TestApp, entry: &str) -> Drawn {
+        from_menu(test, MORE, &[entry])
+    }
+
+    /// What it is, and how the app gets there. The answer is whether it did.
+    type Function = (&'static str, fn(&mut TestApp) -> bool);
+
+    /// Every function of today's app, and how to get to it in a theme that has only
+    /// `content`, `controls` with `play`, and `settings`.
+    const FUNCTIONS: &[Function] = &[
+        ("home", |test| {
+            test.app.view = Page::Search;
+            settings_menu(test, "Home");
+            test.app.view == Page::Playlists && test.app.open_playlist.is_none() && on_page(test, "Home") && on_page(test, "Your playlists")
+        }),
+        ("search", |test| {
+            settings_menu(test, "Search");
+            test.frame(vec![Event::Text("neon".into())]);
+            test.app.view == Page::Search && test.app.search_query == "neon" && on_page(test, "neon")
+        }),
+        ("search with the keyboard", |test| {
+            key(test, Key::F, Modifiers::COMMAND);
+            test.frame(vec![Event::Text("neon".into())]);
+            test.app.view == Page::Search && test.app.search_query == "neon" && on_page(test, "neon")
+        }),
+        ("the results of a search", |test| {
+            settings_menu(test, "Search");
+            test.frame(vec![Event::Text("neon".into())]);
+            test.app.results = Some(SearchResults { tracks: vec![song(41), song(42)], ..Default::default() });
+            on_page(test, "neon") && on_page(test, "Song 41")
+        }),
+        ("a playlist", |test| {
+            settings_menu(test, "Playlists");
+            choose(test, "Evening");
+            test.app.open_playlist.as_ref().is_some_and(|open| open.title == "Evening")
+                && test.app.drawer.is_none()
+                && on_page(test, "Evening")
+        }),
+        ("a new playlist", |test| {
+            settings_menu(test, "Playlists");
+            choose(test, icons::PLUS);
+            matches!(test.app.dialog, Some(Dialog::Create { .. }))
+        }),
+        ("import", |test| {
+            settings_menu(test, "Search");
+            test.frame(vec![Event::Text("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into())]);
+            settled(test);
+            test.app.import.is_some()
+        }),
+        ("the filter for downloads", |test| {
+            test.app.downloads.sign_in(1);
+            settings_menu(test, "Playlists");
+            choose(test, icons::DOWNLOAD_SIMPLE);
+            test.app.library_downloads
+        }),
+        ("settings", |test| {
+            settings_menu(test, "Settings");
+            test.app.settings_open
+        }),
+        ("settings with the keyboard", |test| {
+            key(test, Key::Comma, Modifiers::COMMAND);
+            test.app.settings_open
+        }),
+        ("the rewind", |test| {
+            test.app.today = || (2026, 12);
+            settings_menu(test, "Your 2026 Rewind");
+            test.app.view == Page::Rewind
+        }),
+        ("signing out", |test| {
+            settings_menu(test, "Sign out");
+            test.app.user.is_none()
+        }),
+        ("the WinAMP look", |test| {
+            settings_menu(test, "WinAMP look");
+            test.app.winamp.is_some()
+        }),
+        ("starting a jam", |test| {
+            settings_menu(test, "Start a jam");
+            matches!(test.app.dialog, Some(Dialog::JamStart { .. }))
+        }),
+        ("joining a jam", |test| {
+            settings_menu(test, "Join a jam");
+            matches!(test.app.dialog, Some(Dialog::JamJoin { .. }))
+        }),
+        ("the jam", |test| {
+            test.app.join_silent_jam();
+            settings_menu(test, "Open the jam");
+            test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
+        }),
+        ("the detail view", |test| {
+            more(test, "Full-screen player");
+            test.app.shows_detail()
+        }),
+        ("the detail view with the keyboard", |test| {
+            key(test, Key::F, Modifiers::NONE);
+            test.app.shows_detail()
+        }),
+        ("back from the detail view", |test| {
+            open_detail(test);
+            choose(test, icons::ARROWS_IN_SIMPLE);
+            !test.app.now_open
+        }),
+        ("lyrics", |test| {
+            open_detail(test);
+            more(test, "Lyrics").contains("Beta")
+        }),
+        ("credits", |test| {
+            open_detail(test);
+            more(test, "Credits").contains("Clara")
+        }),
+        ("a song in the queue", |test| {
+            more(test, "Queue");
+            choose(test, "Song 4");
+            test.app.queue_index == 3
+        }),
+        ("a song less in the queue", |test| {
+            let row = only(&more(test, "Queue"), "Song 3").center();
+            test.frame(vec![Event::PointerMoved(row)]);
+            choose(test, icons::X);
+            test.app.queue.iter().all(|track| track.id != 3) && test.app.queue.len() == 3
+        }),
+        ("an empty queue", |test| {
+            more(test, "Queue");
+            choose(test, "Clear");
+            test.app.upcoming().is_empty()
+        }),
+        ("like", |test| {
+            more(test, "Add to Liked Songs");
+            test.app.liked_ids.contains(&2)
+        }),
+        ("volume", |test| {
+            test.app.cfg.volume = 0.5;
+            key(test, Key::ArrowUp, Modifiers::NONE);
+            test.app.cfg.volume > 0.5
+        }),
+        ("mute", |test| {
+            more(test, icons::SPEAKER_HIGH);
+            test.app.cfg.volume == 0.0
+        }),
+        ("shuffle", |test| {
+            more(test, "Shuffle");
+            test.app.cfg.shuffle
+        }),
+        ("repeat", |test| {
+            more(test, "Repeat");
+            test.app.cfg.repeat != RepeatMode::Off
+        }),
+        ("pause", |test| {
+            // While a song loads, the app itself remembers whether it is to play.
+            test.app.loading = Some(2);
+            test.app.autoplay = true;
+            choose(test, icons::PAUSE);
+            !test.app.autoplay
+        }),
+        ("pause with the keyboard", |test| {
+            test.app.loading = Some(2);
+            test.app.autoplay = true;
+            key(test, Key::Space, Modifiers::NONE);
+            !test.app.autoplay
+        }),
+        ("the previous song", |test| {
+            test.app.position = 0.0;
+            more(test, "Previous");
+            test.app.queue_index == 0
+        }),
+        ("the next song", |test| {
+            more(test, "Next");
+            test.app.queue_index == 2
+        }),
+        ("a place in the song", |test| {
+            key(test, Key::ArrowRight, Modifiers::NONE);
+            test.app.position == 110.0
+        }),
+        ("the song's menu", |test| {
+            from_menu(test, MORE, &["Song", "Go to album"]);
+            test.app.open_playlist.as_ref().is_some_and(|open| open.title == "Album 2")
+        }),
+    ];
+
+    #[test]
+    fn the_smallest_theme_reaches_everything() {
+        type Start = fn() -> TestApp;
+        let themes: [(&str, Start); 4] = [
+            ("smallest", smallest),
+            ("squeezed", || squeezed(WINDOW)),
+            ("high lines", || smallest().in_font(sized_boxes(500, 2000))),
+            ("wide letters", || smallest().in_font(sized_boxes(1000, 1200))),
+        ];
+        for (theme, start) in themes {
+            let reached = |function: &Function| {
+                let mut test = start();
+                test.app.cfg.repeat = RepeatMode::Off;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| function.1(&mut test))).unwrap_or(false)
+            };
+            let missed: Vec<&str> = FUNCTIONS.iter().filter(|function| !reached(function)).map(|(name, _)| *name).collect();
+            assert!(missed.is_empty(), "{theme}: {} of {} cannot be reached: {missed:?}", missed.len(), FUNCTIONS.len());
+        }
+    }
+
+    #[test]
+    fn the_drawer_can_be_closed_with_the_widest_letters() {
+        let mut test = smallest().in_font(largest());
+        open_detail(&mut test);
+        for what in [Drawer::Queue, Drawer::Jam, Drawer::Text, Drawer::Credits, Drawer::Library] {
+            if what == Drawer::Jam {
+                test.app.join_silent_jam();
+            }
+            test.app.open_drawer(what);
+            let drawn = settled(&mut test);
+            let left = panel(&drawn).left();
+            let close = drawn.texts(icons::X).into_iter().filter(|close| close.top() < 60.0).max_by(|a, b| a.left().total_cmp(&b.left()));
+            let close = close.unwrap_or_else(|| panic!("{what:?} has no button to close it"));
+            assert!(close.left() > left && close.right() < WINDOW.x, "{what:?}: {close:?}");
+            test.click(close.center());
+            assert_eq!(test.app.drawer, None, "{what:?}");
+        }
+
+        let mut test = smallest().in_font(largest());
+        test.app.open_drawer(Drawer::Queue);
+        settled(&mut test);
+        assert_eq!(test.app.upcoming().len(), 2);
+        let heading = only(&settled(&mut test), "Next up");
+        test.click(pos2(WINDOW.x - 40.0, heading.center().y));
+        assert!(test.app.upcoming().is_empty(), "\"Clear\" is not beside {heading:?}");
+    }
+
+    #[test]
+    fn what_is_left_out_stays_in_the_window_with_the_widest_letters() {
+        for window in [WINDOW, vec2(480.0, 300.0)] {
+            let mut test = detailed(SMALLEST, "layout = \"title\"").in_font(largest());
+            test.window = window;
+            let drawn = settled(&mut test);
+            let [more, close] = [MORE, icons::ARROWS_IN_SIMPLE].map(|icon| only(&drawn, icon));
+            let all = Rect::from_min_size(Pos2::ZERO, window);
+            assert!(all.contains_rect(more) && all.contains_rect(close) && more.right() < close.left(), "{more:?}, {close:?}");
+            // egui puts a tooltip in its place only after it was there for a frame.
+            test.frame(vec![Event::PointerMoved(more.center())]);
+            settled(&mut test);
+            test.click(more.center());
+            assert!(test.app.rects.menu_open, "{window:?}");
+            settled(&mut test);
+            test.frame(vec![Event::PointerMoved(more.center() + vec2(-60.0, 90.0))]);
+            for _ in 0..60 {
+                if settled(&mut test).contains("Credits") {
+                    break;
+                }
+                test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -60.0), modifiers: Modifiers::NONE }]);
+            }
+            let entry = settled(&mut test).containing("Credits")[0];
+            assert!(entry.left() > 0.0 && entry.left() + 20.0 < window.x, "{entry:?}");
+            test.click(pos2(entry.left() + 8.0, entry.center().y));
+            assert_eq!(test.app.drawer, Some(Drawer::Credits));
+            test.app.drawer = None;
+            settled(&mut test);
+            test.click(close.center());
+            assert!(!test.app.now_open);
+        }
+    }
+
+    #[test]
+    fn a_page_beside_the_highest_lines_has_its_room_as_soon_as_the_font_is_there() {
+        let rows = "rows = [\"1fr\", \"auto\", \"auto\", \"60\", \"44\"]\nlayout = \"content\\ntitle\\nartist\\ncontrols\\nsettings\"\n\
+                    [main.title]\nsize = 100\n[main.artist]\nsize = 60";
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(480.0, 300.0)] {
+            let design = read(&format!("format = 2\nname = \"High\"\n[main]\n{rows}")).unwrap();
+            let start = || {
+                let mut test = TestApp::new(window);
+                test.pick(design.clone());
+                test
+            };
+            let mut before = start();
+            settled(&mut before);
+            let low = before.app.rects.places.clone();
+            let mut changed = before.in_font(largest());
+            let new = start().in_font(largest());
+            assert_ne!(changed.app.rects.places, low, "the lines are higher now");
+            assert_eq!(changed.app.rects.places, new.app.rects.places, "{window:?}: something kept its old size");
+            settled(&mut changed);
+            assert_eq!(changed.app.rects.places, new.app.rects.places, "{window:?}: it still moves");
+
+            let least = [(window / 2.0).min(Vec2::splat(240.0)), vec2(42.0, 30.0)];
+            for (room, least) in rooms(&changed).into_iter().zip(least) {
+                assert!(room.x > least.x - 0.1 && room.y > least.y - 0.1, "{window:?}: {room:?} instead of {least:?}");
+            }
+        }
+    }
+
+    /// The size of the page, and of the play button's `controls`.
+    fn rooms(test: &TestApp) -> [Vec2; 2] {
+        test.app.rects.needed.map(|rect| rect.unwrap().size())
+    }
+
+    #[test]
+    fn the_page_gets_its_room_from_rows_that_shrink_together() {
+        let mut test = squeezed(vec2(960.0, 600.0));
+        settled(&mut test);
+        let [page, play] = rooms(&test);
+        assert!((240.0..250.0).contains(&page.y), "enough, but not much more: {page:?}");
+        let settings = test.app.rects.settings.unwrap();
+        assert!((150.0..175.0).contains(&play.y), "both rows gave the same: {play:?}, {settings:?}");
+
+        test.window = vec2(960.0, 900.0);
+        settled(&mut test);
+        assert_eq!(rooms(&test).map(|room| room.y), [252.0, 300.0], "nothing is smaller than in the file");
+        test.window = vec2(300.0, 200.0);
+        settled(&mut test);
+        assert!((100.0..110.0).contains(&rooms(&test)[0].y), "half of a small window: {:?}", rooms(&test));
+    }
+
+    #[test]
+    fn sizes_that_a_text_measures_shrink_last() {
+        // The size of the title, the height of the bar, and what the title keeps of its own height.
+        for (size, bar, keeps_all) in [(100, 60, true), (100, 200, true), (250, 200, false)] {
+            let mut test = themed(&format!(
+                "rows = [\"1fr\", {bar}, \"auto\"]\npadding = 0\nrow_gap = 0\nlayout = \"content\\nbar\\ntitle\"\n\
+                 [main.title]\nsize = {size}\n[main.bar]\nlayout = \"controls settings\""
+            ));
+            let title = |test: &mut TestApp| settled(test).texts("Song 2").last().map_or(0.0, |text| test.window.y - text.top());
+            let own = title(&mut test);
+            test.window = vec2(960.0, 400.0);
+            let now = title(&mut test);
+            let [page, play] = rooms(&test);
+            assert!(page.y >= 199.0 && play.y >= 29.0, "{size}, {bar}: {page:?}, {play:?}");
+            assert_eq!((now - own).abs() < 1.0, keeps_all, "{size}, {bar}: {now} of {own}");
+        }
+    }
+
+    #[test]
+    fn the_queue_opens_where_a_smaller_drawing_has_room_for_it() {
+        for detail in [false, true] {
+            let mut test = with(
+                &SMALLEST
+                    .replace("columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]", "columns = [\"1fr\", \"auto\"]\nrows = [\"1fr\", 450, 450]")
+                    .replace("content\ncontrols\nsettings", "content queue\ncontrols controls\nsettings settings"),
+                WINDOW,
+            );
+            test.app.now_open = detail;
+            more(&mut test, "Queue");
+            assert_eq!((test.app.queue_open, test.app.drawer), (true, None), "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_page_in_a_group_gets_its_room_too() {
+        let mut test = themed(
+            "rows = [\"300\", \"1fr\"]\npadding = 0\nrow_gap = 0\nlayout = \"title\\nbody\"\n\
+             [main.body]\nlayout = \"content\\nbar\"\nrows = [\"1fr\", \"200\"]\nrow_gap = 0\npadding = 40\n[main.bar]\nlayout = \"controls settings\"",
+        );
+        test.window = vec2(960.0, 600.0);
+        settled(&mut test);
+        let [page, play] = rooms(&test);
+        assert!((page.y - 240.0).abs() < 0.1, "{page:?}");
+        assert!(play.y < 150.0, "the rows in the group shrink as well: {play:?}");
+        assert_eq!(page.x, 880.0, "there is enough width, so the padding at the sides stays");
+    }
+
+    #[test]
+    fn a_drawing_with_enough_room_stays_as_it_is() {
+        let mut checked = 0;
+        let glass_windows = [(960.0, 600.0), (1080.0, 720.0), (1440.0, 900.0), (1920.0, 1080.0)];
+        let board_windows = [(860.0, 640.0), (960.0, 600.0), (1080.0, 720.0), (1440.0, 900.0), (1920.0, 1080.0)];
+        for (design, windows) in [(include_str!("../../theme/glass.toml"), &glass_windows[..]), (BOARD, &board_windows[..])] {
+            for window in windows {
+                for state in 0..8 {
+                    let mut test = TestApp::new((*window).into());
+                    test.pick(read(design).unwrap());
+                    [test.app.now_open, test.app.queue_open, test.app.cfg.sidebar_expanded] = [1, 2, 4].map(|bit| state & bit != 0);
+                    settled(&mut test);
+                    assert_eq!(test.app.rects.places, test.app.rects.unscaled, "{window:?}, {state}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 72);
+    }
+
+    #[test]
+    fn the_menu_has_play_if_nothing_else_has() {
+        let mut test = detailed(SMALLEST, "layout = \"cover\\nclose\"");
+        test.app.loading = Some(2);
+        test.app.autoplay = true;
+        let drawn = choose(&mut test, MORE);
+        assert!(drawn.contains("Pause"), "the detail view has no play button");
+        choose(&mut test, "Pause");
+        assert!(!test.app.autoplay);
+
+        let mut test = smallest();
+        assert!(!choose(&mut test, MORE).contains("Pause"), "the bar has it");
+    }
+
+    #[test]
+    fn a_button_that_would_be_cut_off_is_offered_elsewhere() {
+        for (height, has_close) in [(29, false), (30, true)] {
+            let mut test = detailed(SMALLEST, &format!("rows = [\"1fr\", {height}]\npadding = 0\nlayout = \"cover\\nclose\""));
+            settled(&mut test);
+            assert_eq!(test.app.rects.missing.close, !has_close, "{height}");
+        }
+    }
+
+    #[test]
+    fn play_is_the_last_button_to_go() {
+        // The width, and how many of the eight buttons are still beside "…".
+        for (width, shown) in [(480.0, 8), (200.0, 3), (90.0, 1), (42.0, 1)] {
+            let mut test = themed(&format!(
+                "columns = [\"{width}\", \"300\", \"1fr\"]\nrows = [\"1fr\", \"60\"]\ncolumn_gap = 0\nlayout = \"\"\"\ncontent content content\ncontrols song settings\n\"\"\"\n\
+                 [main.controls]\nbuttons = {ALL_BUTTONS}\n[main.song]\nlayout = \"cover title\""
+            ));
+            let drawn = settled(&mut test);
+            let play = only(&drawn, icons::PAUSE);
+            assert!(play.left() >= 0.0 && play.right() <= width, "{width}: {play:?}");
+            let bar = |icon: &str| drawn.texts(icon).into_iter().filter(|place| place.top() > 800.0 && place.right() <= width).count();
+            let row = [icons::SKIP_BACK, icons::PAUSE, icons::SKIP_FORWARD, icons::SHUFFLE, icons::REPEAT, icons::HEART, icons::QUEUE, icons::SPEAKER_HIGH];
+            assert_eq!(row.map(bar), std::array::from_fn(|i| usize::from(i < shown || shown == 1 && i == 1) - usize::from(shown == 1 && i == 0)), "{width}");
+            assert_eq!(drawn.contains(MORE), width == 200.0 || width == 90.0, "{width}");
+            if shown == 8 {
+                assert!(!choose(&mut test, icons::GEAR).contains("Repeat"));
+                continue;
+            }
+            let menu = if drawn.contains(MORE) {
+                let dots = only(&drawn, MORE);
+                assert!(dots.left() > play.right() && dots.right() <= width, "{width}: {dots:?}");
+                choose(&mut test, MORE)
+            } else {
+                choose(&mut test, icons::GEAR)
+            };
+            assert!(["Queue", "Repeat", "Add to Liked Songs"].iter().all(|entry| menu.contains(entry)), "{width}: the last ones are in the menu");
+            assert_eq!(menu.contains("Previous"), shown == 1, "{width}: the first one is not, if there is room");
+        }
+    }
+
+    #[test]
+    fn glass_needs_no_extra_menu() {
+        for window in [(960.0, 600.0), (1080.0, 720.0), WINDOW.into(), (1920.0, 1080.0)] {
+            for state in 0..8 {
+                let mut test = TestApp::new(window.into());
+                [test.app.now_open, test.app.queue_open, test.app.cfg.sidebar_expanded] = [1, 2, 4].map(|bit| state & bit != 0);
+                let drawn = settled(&mut test);
+                assert!(!drawn.contains(MORE), "{window:?}, {state}");
+                let menu = choose(&mut test, icons::GEAR);
+                assert!(!menu.contains("Search") && menu.texts("Playlists").is_empty(), "{window:?}, {state}: more in the settings menu");
+            }
+        }
+    }
+
+    #[test]
+    fn escape_closes_the_drawer_before_the_detail_view() {
+        let mut test = smallest();
+        open_detail(&mut test);
+        more(&mut test, "Lyrics");
+        assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Text), true));
+
+        test.app.settings_open = true;
+        settled(&mut test);
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!((test.app.settings_open, test.app.drawer), (false, Some(Drawer::Text)), "the settings lie above");
+        assert!(test.app.now_open);
+
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!((test.app.drawer, test.app.now_open), (None, true));
+
+        choose(&mut test, MORE);
+        let drawn = key(&mut test, Key::Escape, Modifiers::NONE);
+        assert!(!drawn.contains("Credits") && test.app.now_open, "the menu goes first");
+
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn escape_closes_the_settings_menu_before_what_is_under_it() {
+        let mut test = detailed(SMALLEST, "layout = \"controls settings\"");
+        test.app.open_drawer(Drawer::Queue);
+        settled(&mut test);
+        test.app.profile_menu_open = true;
+        assert!(settled(&mut test).contains("Sign out"));
+
+        let drawn = key(&mut test, Key::Escape, Modifiers::NONE);
+        assert!(!drawn.contains("Sign out"));
+        assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Queue), true));
+
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!((test.app.drawer, test.app.now_open), (None, true));
+        choose(&mut test, icons::GEAR);
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert!(test.app.now_open && !test.app.profile_menu_open);
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn escape_closes_only_the_dialog_over_the_detail_view() {
+        for set in [|test: &mut TestApp| test.app.settings_open = true, |test: &mut TestApp| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() })] {
+            let mut test = glass();
+            test.app.now_open = true;
+            set(&mut test);
+            settled(&mut test);
+            key(&mut test, Key::Escape, Modifiers::NONE);
+            assert!(!test.app.settings_open && test.app.dialog.is_none());
+            assert!(test.app.now_open);
+        }
+    }
+
+    /// The layer of what has the keyboard after another press of Tab.
+    fn tab(test: &mut TestApp) -> Option<LayerId> {
+        key(test, Key::Tab, Modifiers::NONE);
+        let id = test.ctx.memory(|memory| memory.focused())?;
+        Some(test.ctx.read_response(id).unwrap().layer_id)
+    }
+
+    #[test]
+    fn the_keyboard_stays_in_the_open_drawer() {
+        let drawer = LayerId::new(Order::Middle, Id::new("drawer_area"));
+        for what in [Drawer::Queue, Drawer::Library, Drawer::Credits, Drawer::Text] {
+            let mut test = with(BOARD, WINDOW);
+            assert_eq!(tab(&mut test).map(|layer| layer.order), Some(Order::Background), "{what:?}");
+            test.app.open_drawer(what);
+            settled(&mut test);
+            let before = (test.app.now_open, test.app.view, test.app.queue_open);
+            key(&mut test, Key::Enter, Modifiers::NONE);
+            assert_eq!(test.app.drawer, Some(what), "what had the keyboard lies under the drawer");
+            for press in 0..12 {
+                assert_eq!(tab(&mut test), Some(drawer), "{what:?}, {press}");
+            }
+            assert!(before == (test.app.now_open, test.app.view, test.app.queue_open), "{what:?}");
+
+            key(&mut test, Key::Escape, Modifiers::NONE);
+            assert_eq!(test.app.drawer, None);
+            assert_eq!(tab(&mut test).map(|layer| layer.order), Some(Order::Background), "{what:?}: closed");
+        }
+    }
+
+    #[test]
+    fn what_lies_above_the_drawer_has_the_keyboard() {
+        type Open = fn(&mut TestApp);
+        let above: [(&str, Open, bool); 4] = [
+            ("settings", |test| test.app.settings_open = true, true),
+            ("dialog", |test| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() }), true),
+            ("settings menu", |test| test.app.profile_menu_open = true, false),
+            (
+                "menu of a playlist",
+                |test| {
+                    let row = settled(test).texts("Evening").last().unwrap().center();
+                    test.press(row, PointerButton::Secondary);
+                },
+                false,
+            ),
+        ];
+        for (name, open, is_alone) in above {
+            let mut test = smallest();
+            test.app.open_drawer(Drawer::Library);
+            settled(&mut test);
+            open(&mut test);
+            settled(&mut test);
+            let layers: Vec<Order> = (0..30).filter_map(|_| tab(&mut test)).map(|layer| layer.order).collect();
+            assert!(layers.contains(&Order::Foreground), "{name}: {layers:?}");
+            assert_eq!(!layers.contains(&Order::Middle), is_alone, "{name}: {layers:?}");
+            assert!(!layers.contains(&Order::Background), "{name}: {layers:?}");
+            assert_eq!(test.app.drawer, Some(Drawer::Library), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_search_can_be_typed_at_once_with_the_drawer_open() {
+        type Find = fn(&mut TestApp);
+        let ways: [(&str, Find); 3] = [
+            ("Ctrl + F", |test| {
+                key(test, Key::F, Modifiers::COMMAND);
+            }),
+            ("/", |test| {
+                key(test, Key::Slash, Modifiers::NONE);
+            }),
+            ("the settings menu", |test| {
+                test.app.profile_menu_open = true;
+                choose(test, "Search");
+            }),
+        ];
+        let mut tried = 0;
+        for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Board", || with(BOARD, WINDOW)), ("smallest", smallest)] {
+            for what in [Drawer::Library, Drawer::Queue] {
+                for detail in [false, true] {
+                    // Only a theme without a field has the entry.
+                    for (way, find) in &ways[..if theme == "smallest" { 3 } else { 2 }] {
+                        let case = format!("{way} in {theme} over {what:?}, detail view: {detail}");
+                        let mut test = start();
+                        test.app.now_open = detail;
+                        test.app.open_drawer(what);
+                        settled(&mut test);
+                        assert_eq!(test.app.drawer, Some(what), "{case}");
+                        find(&mut test);
+                        test.frame(vec![Event::Text("neon".into())]);
+                        assert_eq!((test.app.search_query.as_str(), test.app.drawer), ("neon", None), "{case}");
+                        tried += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(tried, 28);
+    }
+
+    #[test]
+    fn escape_closes_a_context_menu_and_nothing_under_it() {
+        let mut test = smallest();
+        test.app.open_drawer(Drawer::Library);
+        let row = settled(&mut test).texts("Evening").last().unwrap().center();
+        test.press(row, PointerButton::Secondary);
+        assert!(settled(&mut test).contains("Edit details"));
+        let drawn = key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!((drawn.contains("Edit details"), test.app.drawer), (false, Some(Drawer::Library)));
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!(test.app.drawer, None);
+
+        test.app.open_drawer(Drawer::Library);
+        settled(&mut test);
+        test.press(row, PointerButton::Secondary);
+        settled(&mut test);
+        test.app.drawer = None;
+        settled(&mut test);
+        test.app.open_drawer(Drawer::Queue);
+        settled(&mut test);
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!(test.app.drawer, None, "a menu that went away with its playlist closes nothing");
+    }
+
+    #[test]
+    fn tooltips_show_above_the_drawer() {
+        let mut test = smallest();
+        test.app.library_downloads = false;
+        test.app.open_drawer(Drawer::Library);
+        let plus = settled(&mut test).texts(icons::PLUS)[0].center();
+        test.frame(vec![Event::PointerMoved(plus)]);
+        let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
+        let tooltip = only(&drawn, "New playlist");
+        assert_eq!(drawn.containing("").last(), Some(&tooltip), "nothing is painted over it");
+    }
+
+    #[test]
+    fn the_drawer_is_gone_after_the_winamp_look() {
+        let mut test = smallest();
+        test.app.open_drawer(Drawer::Queue);
+        assert!(settled(&mut test).contains("Next up"));
+        test.app.enter_winamp(&test.ctx);
+        settled(&mut test);
+        test.app.leave_winamp(&test.ctx, false);
+        for frame in 0..4 {
+            assert!(!test.frame(vec![]).contains("Next up"), "{frame}");
+        }
+    }
+
+    #[test]
+    fn keys_do_nothing_while_typing() {
+        let mut test = smallest();
+        settings_menu(&mut test, "Search");
+        test.frame(vec![
+            Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            Event::Text("f".into()),
+        ]);
+        settled(&mut test);
+        assert_eq!((test.app.search_query.as_str(), test.app.now_open), ("f", false));
+        key(&mut test, Key::Comma, Modifiers::COMMAND);
+        assert!(!test.app.settings_open);
+
+        let mut test = glass();
+        key(&mut test, Key::F, Modifiers::NONE);
+        assert!(test.app.now_open, "nobody types");
+        key(&mut test, Key::F, Modifiers::NONE);
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn a_song_is_needed_for_the_detail_view() {
+        let mut test = glass();
+        test.app.current = None;
+        key(&mut test, Key::F, Modifiers::NONE);
+        assert!(!test.app.now_open, "it would open with the next song");
+    }
+
+    #[test]
+    fn keys_leave_what_is_under_a_dialog_alone() {
+        for set in [|test: &mut TestApp| test.app.settings_open = true, |test: &mut TestApp| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() })] {
+            let mut test = glass();
+            set(&mut test);
+            settled(&mut test);
+            key(&mut test, Key::F, Modifiers::NONE);
+            assert!(!test.app.now_open);
+
+            for (find, modifiers) in [(Key::F, Modifiers::COMMAND), (Key::Slash, Modifiers::NONE)] {
+                let mut test = smallest();
+                test.app.now_open = true;
+                set(&mut test);
+                settled(&mut test);
+                key(&mut test, find, modifiers);
+                assert!(test.app.now_open && test.app.view != Page::Search, "{find:?}");
+                (test.app.settings_open, test.app.dialog) = (false, None);
+                settled(&mut test);
+                assert!(test.app.now_open && test.app.view != Page::Search, "{find:?}, once it is closed");
+            }
+        }
+        let mut test = glass();
+        test.app.enter_winamp(&test.ctx);
+        key(&mut test, Key::F, Modifiers::NONE);
+        key(&mut test, Key::Comma, Modifiers::COMMAND);
+        assert!(!test.app.now_open && !test.app.settings_open);
+    }
+
+    fn panel(drawn: &Drawn) -> Rect {
+        let height = |shape: &Shape| if let Shape::Rect(shape) = shape { Some(shape.rect).filter(|rect| rect.left() > 0.0 || rect.width() <= 360.0) } else { None };
+        drawn.shapes.iter().filter_map(|clipped| height(&clipped.shape)).rfind(|rect| rect.height() >= drawn.window.y).unwrap()
+    }
+
+    #[test]
+    fn the_drawer_slides_in_from_the_right() {
+        for (window, width) in [(WINDOW, 360.0), (vec2(300.0, 400.0), 300.0)] {
+            let mut test = with(SMALLEST, window);
+            test.app.open_drawer(Drawer::Queue);
+            let places: Vec<Rect> = (0..5).map(|_| test.frame(vec![])).filter(|drawn| drawn.contains("Next up")).map(|drawn| panel(&drawn)).collect();
+            assert!(places[0].left() > window.x - width && places[0].left() < window.x, "{places:?}");
+            assert_eq!(*places.last().unwrap(), Rect::from_min_size(pos2(window.x - width, 0.0), vec2(width, window.y)));
+        }
+    }
+
+    #[test]
+    fn the_drawer_closes_with_its_button_and_a_click_beside_it() {
+        for what in [Drawer::Queue, Drawer::Jam, Drawer::Text, Drawer::Credits, Drawer::Library] {
+            let mut test = smallest();
+            test.app.open_drawer(what);
+            let close = settled(&mut test).texts(icons::X)[0].center();
+            assert!(close.x > WINDOW.x - 60.0 && close.y < 60.0, "{what:?}: {close:?}");
+            test.click(pos2(WINDOW.x - 180.0, 890.0));
+            assert_eq!(test.app.drawer, Some(what), "a click inside");
+            test.click(close);
+            assert_eq!(test.app.drawer, None, "{what:?}");
+            assert!(!test.app.queue_open);
+
+            test.app.open_drawer(what);
+            settled(&mut test);
+            test.click(pos2(WINDOW.x - 380.0, 400.0));
+            assert_eq!(test.app.drawer, None, "{what:?}, beside");
+        }
+    }
+
+    #[test]
+    fn nothing_under_the_drawer_takes_the_mouse() {
+        let bar = "columns = [\"1fr\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n\
+                   [main.bar]\nclick = \"detail\"\ndrag = \"seek\"\ncolumns = [\"300\", \"1fr\"]\nlayout = \"controls time\"";
+        let empty = pos2(700.0, 800.0);
+        for (from, stays) in [(empty, false), (pos2(1300.0, 800.0), true)] {
+            let mut test = themed(bar);
+            test.app.open_drawer(Drawer::Library);
+            settled(&mut test);
+            test.frame(vec![Event::PointerMoved(from)]);
+            press(&mut test, from, true);
+            for step in 1..4 {
+                test.frame(vec![Event::PointerMoved(from - vec2(50.0 * step as f32, 0.0))]);
+                assert!(!test.app.scrubbing, "{from:?}");
+            }
+            press(&mut test, from - vec2(150.0, 0.0), false);
+            settled(&mut test);
+            assert_eq!((test.app.position, test.app.now_open), (100.0, false), "{from:?}");
+
+            test.app.open_drawer(Drawer::Library);
+            settled(&mut test);
+            test.click(from);
+            assert_eq!((test.app.position, test.app.now_open), (100.0, false), "{from:?}");
+            assert_eq!(test.app.drawer.is_some(), stays, "{from:?}");
+        }
+        let mut test = themed(bar);
+        test.click(empty);
+        assert!(test.app.now_open, "without the drawer it is a click on the bar");
+    }
+
+    #[test]
+    fn what_is_opened_in_the_drawer_can_be_seen() {
+        let mut test = smallest();
+        open_detail(&mut test);
+        test.app.open_drawer(Drawer::Credits);
+        choose(&mut test, "Clara");
+        assert!(test.app.view == Page::Artist && !test.app.now_open);
+        assert_eq!(test.app.drawer, None);
+    }
+
+    #[test]
+    fn the_drawer_with_lyrics_goes_with_the_song() {
+        for (what, stays) in [(Drawer::Text, false), (Drawer::Credits, false), (Drawer::Queue, true), (Drawer::Library, true)] {
+            let mut test = smallest();
+            test.app.open_drawer(what);
+            settled(&mut test);
+            test.app.current = None;
+            settled(&mut test);
+            assert_eq!(test.app.drawer.is_some(), stays, "{what:?}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_board_keeps_its_library_in_the_drawer() {
+        let mut test = with(BOARD, vec2(860.0, 640.0));
+        settings_menu(&mut test, "Playlists");
+        assert_eq!(test.app.drawer, Some(Drawer::Library));
+        let drawn = settled(&mut test);
+        assert!(!drawn.contains(icons::CARET_DOUBLE_LEFT) && !drawn.contains(icons::CARET_DOUBLE_RIGHT), "nothing to fold there");
+
+        let mut test = with(BOARD, vec2(960.0, 640.0));
+        assert!(choose(&mut test, icons::GEAR).texts("Playlists").is_empty(), "it is in the theme there");
+    }
+
+    #[test]
+    fn the_queue_opens_in_the_main_view_if_that_has_room_for_it() {
+        // The view, the window's height, and whether the queue has a place there.
+        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, true), (false, 200.0, false), (true, 200.0, false)] {
+            let mut test = with(BOARD, vec2(1440.0, height));
+            test.app.now_open = detail;
+            choose(&mut test, icons::QUEUE);
+            assert_eq!((test.app.queue_open, test.app.drawer), if has_place { (true, None) } else { (false, Some(Drawer::Queue)) }, "{detail}, {height}");
+        }
+    }
+
+    #[test]
+    fn the_queue_button_of_glass_does_what_it_did() {
+        let mut test = glass();
+        test.app.now_open = true;
+        choose(&mut test, icons::QUEUE);
+        assert_eq!((test.app.queue_open, test.app.drawer), (true, None));
+    }
+
+    #[test]
+    fn what_the_main_view_has_is_not_missing_in_the_detail_view() {
+        for (width, has_library) in [(1440.0, true), (860.0, false)] {
+            let mut test = detailed(BOARD, "layout = \"controls settings\"");
+            test.window.x = width;
+            for detail in [true, false] {
+                test.app.now_open = detail;
+                let menu = choose(&mut test, icons::GEAR);
+                assert_eq!(menu.texts("Playlists").is_empty(), has_library, "{width}, {detail}");
+                assert!(!menu.contains("Search"), "{width}, {detail}");
+                key(&mut test, Key::Escape, Modifiers::NONE);
+                test.app.profile_menu_open = false;
+            }
+        }
+    }
+
+    #[test]
+    fn lyrics_are_missing_if_the_detail_view_does_not_have_them() {
+        let main = BOARD
+            .replacen("rows = [\"184\", \"1fr\"]", "rows = [\"184\", \"1fr\", \"160\"]", 1)
+            .replacen("page   queue  nav\n", "page   queue  nav\nlyrics-2 lyrics-2 lyrics-2\n", 1)
+            .replacen("page   queue\n", "page   queue\nlyrics-2 lyrics-2\n", 1)
+            .replacen("[main.status]", "[main.lyrics-2]\nstyle = \"column\"\n[main.status]", 1);
+        for in_detail in [true, false] {
+            let shown = |detail: &str| {
+                let mut test = detailed(&main, detail);
+                test.app.now_open = in_detail;
+                assert_eq!(settled(&mut test).contains("Beta"), !in_detail || detail.contains("lyrics"));
+                test
+            };
+            let mut test = shown("layout = \"controls\"");
+            assert!(more(&mut test, "Lyrics").contains("Beta"));
+            assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Text), in_detail));
+
+            let test = shown("rows = [\"40\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntabs\nlyrics\ncontrols\n\"\"\"");
+            assert_eq!(test.app.rects.missing.of_the_views(), [false; 4], "{in_detail}");
+        }
+    }
+
+    #[test]
+    fn a_view_is_judged_alike_whether_it_is_shown_or_not() {
+        let glass = include_str!("../../theme/glass.toml");
+        let wide_title = BOARD.replacen("columns = [\"184\", \"1fr\"]", "columns = [\"184\", \"auto\"]", 1).replacen("size = \"fit\"", "size = 90", 1);
+        for design in [glass, BOARD, SMALLEST, &wide_title] {
+            for (width, height) in [(1440.0, 900.0), (960.0, 600.0), (860.0, 640.0), (640.0, 420.0), (480.0, 300.0), (300.0, 200.0)] {
+                let judged = [false, true].map(|detail| {
+                    let mut test = with(design, vec2(width, height));
+                    test.app.now_open = detail;
+                    settled(&mut test);
+                    test.app.rects.missing.of_the_views()
+                });
+                assert_eq!(judged[0], judged[1], "{width} x {height} in\n{design}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_that_is_not_shown_takes_no_room_in_the_font_texture() {
+        let used = |size: u32| {
+            let title = format!("[main.title]\nsize = {size}\n");
+            let design = SMALLEST.replacen("columns = [\"1fr\"]", "columns = [\"1fr\", \"auto\"]", 1);
+            let design = design.replacen("content\ncontrols\nsettings\n", "content title\ncontrols controls\nsettings settings\n", 1).replacen("[detail]", &format!("{title}[detail]"), 1);
+            let mut test = TestApp::new(WINDOW);
+            test.app.now_open = true;
+            test.pick(read(&design).unwrap());
+            settled(&mut test);
+            super::super::font_texture::used_rows(&test.ctx)
+        };
+        assert_eq!(used(90), used(12));
+    }
+
+    #[test]
+    fn tabs_can_open_the_drawer() {
+        let mut test = detailed(BOARD, "rows = [\"40\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntabs\nlyrics\ncontrols\n\"\"\"\n[detail.tabs]\nstyle = \"drawer\"");
+        assert!(settled(&mut test).contains("Beta") && !settled(&mut test).contains("Clara"));
+        let drawn = choose(&mut test, "Credits");
+        assert_eq!(test.app.drawer, Some(Drawer::Credits));
+        assert!(drawn.contains("Clara") && drawn.contains("Beta"), "the column stays");
+        assert!(test.app.now_tab == NowTab::Lyrics);
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        choose(&mut test, "Lyrics");
+        assert_eq!(test.app.drawer, Some(Drawer::Text));
+    }
+
+    #[test]
+    fn a_theme_without_a_switch_shows_lyrics_whatever_was_chosen_before() {
+        let mut test = detailed(BOARD, "layout = \"lyrics\"");
+        test.app.now_tab = NowTab::Credits;
+        assert!(settled(&mut test).contains("Beta"));
+        let mut test = detailed(BOARD, "rows = [\"40\", \"1fr\"]\nlayout = \"\"\"\ntabs\nlyrics\n\"\"\"");
+        test.app.now_tab = NowTab::Credits;
+        assert!(settled(&mut test).contains("Clara"));
+    }
+
+    #[test]
+    fn a_detail_view_without_controls_has_the_menu_in_its_corner() {
+        let mut test = detailed(SMALLEST, "layout = \"title\"");
+        let drawn = settled(&mut test);
+        assert!(only(&drawn, MORE).right() < only(&drawn, icons::ARROWS_IN_SIMPLE).left());
+        assert!(more(&mut test, "Credits").contains("Clara"));
+
+        let mut test = detailed(SMALLEST, "layout = \"title settings\"");
+        assert!(!settled(&mut test).contains(MORE));
+        assert!(settings_menu(&mut test, "Credits").contains("Clara"), "the settings menu can have it as well");
+        assert!(!test.app.profile_menu_open);
+    }
+
+    #[test]
+    fn the_button_to_close_makes_way_for_what_is_in_the_corner() {
+        let mut test = detailed(SMALLEST, "columns = [\"1fr\", \"44\"]\nrows = [\"44\", \"1fr\"]\nlayout = \"\"\"\n. settings\ncontrols controls\n\"\"\"");
+        let drawn = settled(&mut test);
+        let (close, settings) = (only(&drawn, icons::ARROWS_IN_SIMPLE), only(&drawn, icons::GEAR));
+        assert!(close.right() < settings.left() && close.top() < 60.0, "{close:?}, {settings:?}");
+        test.click(settings.center());
+        assert!(test.app.profile_menu_open);
+        test.click(close.center());
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn the_search_page_has_a_field_only_if_the_view_has_none() {
+        for (design, fields) in [(SMALLEST, 1), (BOARD, 1)] {
+            let mut test = with(design, WINDOW);
+            test.app.view = Page::Search;
+            assert_eq!(settled(&mut test).texts(icons::MAGNIFYING_GLASS).len(), fields);
+        }
+        let mut test = detailed(BOARD, "layout = \"controls\"");
+        key(&mut test, Key::F, Modifiers::COMMAND);
+        test.frame(vec![Event::Text("neon".into())]);
+        assert!(!test.app.now_open);
+        assert_eq!(test.app.search_query, "neon", "it goes to the field of the main view");
+    }
+
+    #[test]
+    fn a_library_without_a_settings_button_beside_it_has_one() {
+        let design = SMALLEST.replacen("\nsettings\n", "\nnav\n", 1).replace("\"60\", \"44\"", "\"60\", \"300\"");
+        for is_open in [false, true] {
+            let mut test = with(&design, WINDOW);
+            test.app.cfg.sidebar_expanded = is_open;
+            settings_menu(&mut test, "Join a jam");
+            assert!(matches!(test.app.dialog, Some(Dialog::JamJoin { .. })), "{is_open}");
+        }
+    }
+
+    #[test]
+    fn a_small_window_scrolls_the_menus() {
+        for window in [vec2(480.0, 300.0), vec2(300.0, 200.0)] {
+            for button in [MORE, icons::GEAR] {
+                let mut test = with(SMALLEST, window);
+                let drawn = choose(&mut test, button);
+                let last = if button == MORE { "Song" } else { "Sign out" };
+                assert!(!drawn.contains(last), "{window:?}: it does not fit");
+                test.frame(vec![Event::PointerMoved((window / 2.0).to_pos2())]);
+                let place = settled(&mut test).containing(if button == MORE { "Previous" } else { "Playlists" })[0].center();
+                test.frame(vec![Event::PointerMoved(place)]);
+                test.frame(vec![Event::MouseWheel { unit: eframe::egui::MouseWheelUnit::Point, delta: vec2(0.0, -2000.0), modifiers: Modifiers::NONE }]);
+                for _ in 0..10 {
+                    settled(&mut test);
+                }
+                let drawn = settled(&mut test);
+                let end = drawn.containing(last)[0];
+                assert!(Rect::from_min_size(Pos2::ZERO, window).contains_rect(end), "{window:?}: {end:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_that_is_there_anyway_has_all_entries() {
+        let mut test = TestApp::new(vec2(480.0, 300.0));
+        open_detail(&mut test);
+        assert!(only(&settled(&mut test), MORE).left() > 400.0, "beside the buttons that do not fit");
+        let menu = choose(&mut test, MORE);
+        assert!(["Lyrics", "Queue"].iter().all(|entry| menu.contains(entry)));
+    }
+
+    #[test]
+    fn the_menu_goes_on_with_the_next_song() {
+        let mut test = smallest();
+        choose(&mut test, MORE);
+        test.app.current = Some(song(3));
+        choose(&mut test, "Add to Liked Songs");
+        assert!(test.app.liked_ids.contains(&3) && !test.app.liked_ids.contains(&2));
+    }
+}

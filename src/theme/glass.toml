@@ -75,7 +75,6 @@ size = 15
 
 [main.artist]
 size = 13
-color = "text_dim"
 
 [main.status]
 size = 10.5
@@ -174,7 +173,6 @@ size = 28
 
 [detail.artist-large]
 size = 17
-color = "text_dim"
 
 [detail.lyrics]
 style = "column"
@@ -214,7 +212,6 @@ size = 15
 
 [detail.artist]
 size = 13
-color = "text_dim"
 
 [detail.status]
 size = 10.5

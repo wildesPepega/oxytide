@@ -35,6 +35,7 @@ eframe = { version = "0.31", default-features = false, features = [
 ] }
 egui = "0.31"
 egui-phosphor = { version = "0.9", features = ["regular", "bold", "fill"] }
+ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 
 cpal = "0.17"

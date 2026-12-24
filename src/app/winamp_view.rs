@@ -532,7 +532,8 @@ impl App {
         self.eq_shared.set_balance(self.cfg.winamp.balance);
         self.settings_open = false;
         self.profile_menu_open = false;
-        self.now_open = false;
+        self.show_page();
+        self.drawer_content = None;
         self.winamp = Some(Box::new(view));
         if !self.cfg.winamp.enabled {
             self.cfg.winamp.enabled = true;
