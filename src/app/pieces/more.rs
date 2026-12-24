@@ -382,6 +382,10 @@ impl App {
         self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
     }
 
+    pub(in crate::app) fn close_context_menu(ctx: &egui::Context) {
+        BarState::default().store(ctx, egui::Id::new(CONTEXT_MENU));
+    }
+
     /// Whether the settings menu has the entries that no `controls` have room for.
     pub(in crate::app) fn extras_in_settings(&self) -> bool {
         self.rects.extras == Extras::Homeless && !self.rects.missing.settings
@@ -429,9 +433,12 @@ impl App {
     }
 }
 
+/// Where egui keeps the one context menu that can be open.
+const CONTEXT_MENU: &str = "__egui::context_menu";
+
 /// `Context::is_context_menu_open` stays true if what the menu belongs to is gone.
 pub fn shows_context_menu(ctx: &egui::Context) -> bool {
-    let bar = BarState::load(ctx, egui::Id::new("__egui::context_menu"));
+    let bar = BarState::load(ctx, egui::Id::new(CONTEXT_MENU));
     let layer = |menu: &MenuRoot| egui::LayerId::new(egui::Order::Foreground, menu.id.with("__menu"));
     bar.as_ref().is_some_and(|menu| ctx.memory(|memory| memory.areas().visible_last_frame(&layer(menu))))
 }

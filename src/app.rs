@@ -1977,7 +1977,6 @@ impl App {
             let opens = !self.now_open;
             self.show_page();
             self.now_open = opens;
-            self.profile_menu_open = false;
         }
     }
 
@@ -2036,9 +2035,12 @@ impl App {
     fn show_page(&mut self) {
         self.now_open = false;
         self.drawer = None;
+        self.profile_menu_open = false;
+        self.search_popup = None;
         if let Some(ctx) = &self.egui_ctx {
-            // egui counts a popup as open until something closes it, and Esc then closes no dialog.
+            // On a page of the same kind, both would stay open.
             ctx.memory_mut(|memory| memory.close_popup());
+            Self::close_context_menu(ctx);
         }
     }
 
@@ -6502,6 +6504,44 @@ mod tests {
             }
         }
         assert!(stuck.is_empty(), "Esc does not close the settings: {stuck:?}");
+    }
+
+    #[test]
+    fn nothing_that_was_open_lies_over_the_page_one_goes_back_to() {
+        let open = |test: &mut test_app::TestApp, what: &str| match what {
+            "Length" => {
+                let sort = test.frame(vec![]).texts("Sort")[0];
+                test.click(sort.center());
+            }
+            "Add to queue" => {
+                let song = test.frame(vec![]).texts("Song 3")[0];
+                test.press(song.center(), egui::PointerButton::Secondary);
+            }
+            "neon" => {
+                test.click(egui::pos2(720.0, 40.0));
+                press_key(test, egui::Key::Tab, egui::Modifiers::NONE);
+            }
+            _ => test.app.profile_menu_open = true,
+        };
+        let mut left = Vec::new();
+        for what in ["Length", "Add to queue", "neon", "Sign out"] {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.app.cfg.recent_searches = vec!["neon".into()];
+            test.open_songs(4);
+            let list = test.app.open_playlist.clone().unwrap();
+            test.frame(vec![]);
+            open(&mut test, what);
+            test.frame(vec![]);
+            assert!(test.frame(vec![]).contains(what), "{what}: not open");
+
+            test.app.history = vec![Loc::Playlist(OpenPlaylist { uuid: "Evening".into(), title: "Evening".into(), ..list })];
+            press_button(&mut test, egui::PointerButton::Extra1);
+            test.frame(vec![]);
+            if test.frame(vec![]).contains(what) {
+                left.push(what);
+            }
+        }
+        assert!(left.is_empty(), "still there: {left:?}");
     }
 
     #[test]
