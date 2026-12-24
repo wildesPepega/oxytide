@@ -479,9 +479,9 @@ pub struct App {
     duo_glide: Option<ui::Glide<color::Duo>>,
     /// The three colours of the file and the palette of the cover, and what came of them.
     own_duo: Option<(color::Duo, Option<[Color32; 3]>, color::Duo)>,
-    /// The darkest and the lightest colour of the large cover's reflection, eased like the others.
-    cover_ends: [Color32; 2],
-    ends_glide: ui::Glide<[Color32; 2]>,
+    /// What the large cover's reflection consists of, eased like the others.
+    cover_ends: color::Ends,
+    ends_glide: ui::Glide<color::Ends>,
     /// The last song colours found; kept while the next cover is still loading, so the colours
     /// do not flash to the defaults and back at every song change.
     last_cover_colors: Option<color::CoverColors>,
@@ -716,8 +716,8 @@ impl App {
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             duo_glide: None,
             own_duo: None,
-            cover_ends: color::ANY_COVER,
-            ends_glide: ui::Glide::new(color::ANY_COVER),
+            cover_ends: color::any_cover(),
+            ends_glide: ui::Glide::new(color::any_cover()),
             last_cover_colors: None,
             shown_covers: HashMap::new(),
             wall_url: None,
@@ -4628,9 +4628,9 @@ impl eframe::App for App {
         let (secs, head) = if age < 2.5 { (self.cover_flood_secs.clamp(1.4, 10.0), age) } else { (1.0, 0.0) };
         let lerp3 = |a: [Color32; 3], b: [Color32; 3], t: f32| [color::lerp_color(a[0], b[0], t), color::lerp_color(a[1], b[1], t), color::lerp_color(a[2], b[2], t)];
         let is_animated = self.current.as_ref().is_some_and(|track| self.animated.texture(track.id).is_some());
-        let ends = cover_colors.filter(|_| !is_animated).map_or(color::ANY_COVER, |colors| colors.ends);
-        let lerp2 = |a: [Color32; 2], b: [Color32; 2], t: f32| [a[0].lerp_to_gamma(b[0], t), a[1].lerp_to_gamma(b[1], t)];
-        self.cover_ends = self.ends_glide.at(now, ends, secs, head, lerp2);
+        let ends = cover_colors.filter(|_| !is_animated).map_or_else(color::any_cover, |colors| colors.ends);
+        let lerp_ends = |a: color::Ends, b: color::Ends, t: f32| std::array::from_fn(|depth| std::array::from_fn(|end| a[depth][end].lerp_to_gamma(b[depth][end], t)));
+        self.cover_ends = self.ends_glide.at(now, ends, secs, head, lerp_ends);
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);

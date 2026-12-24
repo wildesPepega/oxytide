@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 
 use eframe::egui::{Color32, CornerRadius, Stroke};
 
-use color::Duo;
+use color::{Duo, Ends};
 use parts::{ColorName, ColorRef, Role, Roles, Shade, Shape};
 use read::Background;
 
@@ -111,11 +111,13 @@ impl Ground {
         color::readable_on(Color32::BLACK, &self.all()).is_some()
     }
 
-    /// What there can be where a cover with these `ends` is mirrored in a glow of `mid`.
-    pub fn mirroring(self, mid: Color32, [dark, light]: [Color32; 2], strength: f32) -> [[Color32; 3]; 4] {
-        let glowing = self.all().map(|ground| ground.blend(mid.gamma_multiply(GLOWING / 255.0 * strength)));
-        let mirrored = |color: Color32| glowing.map(|ground| ground.blend(color.gamma_multiply(REFLECTED * strength)));
-        [self.all(), glowing, mirrored(dark), mirrored(light)]
+    /// The darkest and the lightest there can be in each depth where a cover with these `ends` is
+    /// mirrored in a glow of `mid`, which is nowhere stronger than counted here.
+    pub fn mirroring(self, mid: Color32, ends: &Ends, strength: f32) -> impl Iterator<Item = [Color32; 3]> + '_ {
+        let glow = mid.gamma_multiply(GLOWING / 255.0 * strength);
+        let [low, high] = [u8::min, u8::max].map(|pick| self.all().map(|ground| color::each_channel(ground, ground.blend(glow), pick)));
+        let mirrored = move |ground: [Color32; 3], color: Color32| ground.map(|ground| ground.blend(color.gamma_multiply(REFLECTED * strength)));
+        [low, high].into_iter().chain(ends.iter().flat_map(move |[dark, light]| [mirrored(low, *dark), mirrored(high, *light)]))
     }
 }
 
@@ -311,17 +313,19 @@ impl Look {
         veils.into_iter().find(|veil| self.veiled(*veil).can_carry_text()).unwrap_or(self.background)
     }
 
-    /// The reflection below a cover with these darkest and lightest colours: as strong as in Glass
-    /// looks, but no stronger than the words on it allow.
-    fn mirror(&self, ground: Ground, ends: [Color32; 2]) -> Mirror {
+    /// The reflection of a cover with these `ends`: as strong as in Glass looks, but no stronger than
+    /// the words on it allow.
+    fn mirror(&self, ground: Ground, ends: &Ends) -> Mirror {
         let Some(duo) = self.duo else { return Mirror { strength: 1.0, ground } };
         let mirror = (1..=20_u8).rev().map(|step| f32::from(step) / 20.0).find_map(|strength| {
-            let seen = ground.mirroring(duo.mid, ends, strength);
-            let stands_out = seen.iter().any(|seen| color::contrast(seen[0], ground.color) > MIRRORED);
-            let by_lightness = |a: &Color32, b: &Color32| color::luminance(*a).total_cmp(&color::luminance(*b));
-            let seen = seen.as_flattened().iter().copied();
-            let range = [seen.clone().min_by(by_lightness)?, seen.max_by(by_lightness)?];
-            Some(Mirror { strength, ground: Ground { range, ..ground } }).filter(|mirror| !stands_out && mirror.ground.can_carry_text())
+            let seen: Vec<_> = ground.mirroring(duo.mid, ends, strength).collect();
+            if seen.iter().any(|seen| color::contrast(seen[0], ground.color) > MIRRORED) {
+                return None;
+            }
+            let mut by_lightness: Vec<_> = seen.concat().into_iter().map(|seen| (color::luminance(seen), seen)).collect();
+            by_lightness.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let range = [by_lightness.first()?.1, by_lightness.last()?.1];
+            Some(Mirror { strength, ground: Ground { range, ..ground } }).filter(|mirror| mirror.ground.can_carry_text())
         });
         mirror.unwrap_or(Mirror { strength: 0.0, ground })
     }
@@ -424,7 +428,7 @@ struct Kept {
     fills: Vec<((ColorRef, Ground), (Color32, Ground))>,
     windows: Vec<(Background, Ground)>,
     veils: Vec<((), Color32)>,
-    mirrors: Vec<((Ground, [Color32; 2]), Mirror)>,
+    mirrors: Vec<((Ground, Ends), Mirror)>,
     inks: Vec<([Color32; 2], Color32)>,
 }
 
@@ -471,9 +475,9 @@ pub fn veil() -> Color32 {
     kept(|kept| &mut kept.veils, (), || file_look().veil())
 }
 
-/// The reflection on `ground` of a cover with these darkest and lightest colours.
-pub fn mirror(ground: Ground, ends: [Color32; 2]) -> Mirror {
-    kept(|kept| &mut kept.mirrors, (ground, ends), || file_look().mirror(ground, ends))
+/// The reflection on `ground` of a cover with these `ends`.
+pub fn mirror(ground: Ground, ends: Ends) -> Mirror {
+    kept(|kept| &mut kept.mirrors, (ground, ends), || file_look().mirror(ground, &ends))
 }
 
 pub fn set_look(look: Look) {
@@ -496,6 +500,7 @@ pub fn with_look<R>(look: Look, f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 mod tests {
+    use super::color::CoverColors;
     use super::reader::Word;
     use super::*;
     use eframe::egui;
@@ -695,15 +700,16 @@ mod tests {
 
     #[test]
     fn words_can_be_read_on_the_reflection_of_a_cover() {
-        let covers = [color::ANY_COVER, [Color32::from_gray(20), Color32::from_rgb(190, 150, 90)], [Color32::from_rgb(200, 190, 60), Color32::WHITE], [Color32::BLACK; 2]];
+        let covers = [[Color32::BLACK, Color32::WHITE], [Color32::from_gray(20), Color32::from_rgb(190, 150, 90)], [Color32::from_rgb(200, 190, 60), Color32::WHITE], [Color32::BLACK; 2]];
         let duos = (0..=255).step_by(5).map(|grey| Duo { dark: Color32::from_gray(grey), ..VIOLET }).chain([PAPER]);
         for duo in duos {
             with_file(Look::duo(duo, &vec![], &SHAPE), || {
                 for (ground, cover) in [Ground::flat(duo.dark), window_ground(Background::Cover)].into_iter().flat_map(|ground| covers.map(|cover| (ground, cover))) {
-                    let Mirror { strength, ground: below } = mirror(ground, cover);
+                    let ends = color::ends_between(cover);
+                    let Mirror { strength, ground: below } = mirror(ground, ends);
                     for color in [None, Some(hex(Color32::from_rgb(200, 60, 60)))] {
                         for (name, text) in texts(&element_look(color, below)) {
-                            for seen in ground.mirroring(duo.mid, cover, strength).concat() {
+                            for seen in ground.mirroring(duo.mid, &ends, strength).flatten() {
                                 assert!(color::contrast(text, seen) >= 4.5, "{name} {text:?} on {seen:?}, {strength} of {cover:?} on {ground:?}");
                             }
                         }
@@ -713,17 +719,72 @@ mod tests {
         }
     }
 
+    /// A colour of the cover as the shaders in `cover3d` show it `far` below the cover.
+    fn mirrored(color: [f32; 3], far: f32, strength: f32) -> Color32 {
+        let grey = color[0] * 0.3 + color[1] * 0.6 + color[2] * 0.1;
+        let tint = [0.02, 0.025, 0.04].map(|tint| tint * (1.0 - far) * 255.0);
+        let [r, g, b] = [0, 1, 2].map(|i| ((color[i] * 0.75 + grey * 0.25) * 0.95 + tint[i]).min(255.0) as u8);
+        Color32::from_rgb(r, g, b).gamma_multiply(color::mirror_fade(far) * REFLECTED * strength)
+    }
+
+    /// Covers of two flat colours, one above the other.
+    #[test]
+    fn words_can_be_read_on_every_spot_of_a_reflection() {
+        const SIZE: usize = 64;
+        let levels = [20, 130, 240];
+        let colors: Vec<[u8; 3]> = levels.iter().flat_map(|r| levels.iter().flat_map(move |g| levels.map(|b| [*r, *g, b]))).collect();
+        let (mut covers, mut wrong, mut worst) = (0, 0, (f32::MAX, String::new()));
+        let pairs = colors.iter().flat_map(|bottom| colors.iter().map(move |top| (*bottom, *top))).filter(|(bottom, top)| bottom != top);
+        for ((bottom, top), height) in pairs.flat_map(|pair| [4, 9, 13, 20].map(|height| (pair, height))) {
+            let row = |y: usize| if SIZE - y <= height { bottom } else { top };
+            let pixels: Vec<u8> = (0..SIZE * SIZE).flat_map(|at| { let [r, g, b] = row(at / SIZE); [r, g, b, 255] }).collect();
+            let cover = CoverColors::from_rgba(&pixels, SIZE, SIZE);
+            covers += 1;
+            let blurred = |far: f32| {
+                let blur = 0.003 + far * 0.05;
+                let rows = [-blur, 0.0, blur].map(|by| row((((1.0 - far - by) * SIZE as f32) as usize).min(SIZE - 1)));
+                [0, 1, 2].map(|i| rows.iter().map(|row| f32::from(row[i])).sum::<f32>() / 3.0)
+            };
+            for duo in color::duo_for(cover.palette).into_iter().chain([VIOLET, PAPER]) {
+                let lowest = with_file(Look::duo(duo, &vec![], &SHAPE), || {
+                    let mut lowest = (f32::MAX, String::new());
+                    for ground in [Ground::flat(duo.dark), window_ground(Background::Cover)] {
+                        let Mirror { strength, ground: below } = mirror(ground, cover.ends);
+                        let look = element_look(None, below);
+                        let glow = duo.mid.gamma_multiply(GLOWING / 255.0 * strength);
+                        for far in (0..18).map(|step| step as f32 / 40.0) {
+                            let spot = mirrored(blurred(far), far, strength);
+                            for seen in ground.all().iter().flat_map(|bare| [*bare, bare.blend(glow)]).map(|under| under.blend(spot)) {
+                                let contrast = color::contrast(look.text, seen).min(color::contrast(look.text_dim, seen));
+                                if contrast < lowest.0 {
+                                    lowest = (contrast, format!("{bottom:?} below {top:?} from {height}: {seen:?} at {far} of {ground:?}, strength {strength}"));
+                                }
+                            }
+                        }
+                    }
+                    lowest
+                });
+                wrong += usize::from(lowest.0 < 4.4);
+                if lowest.0 < worst.0 {
+                    worst = lowest;
+                }
+            }
+        }
+        assert_eq!(wrong, 0, "of {covers} covers in three themes; the worst is {worst:?}");
+    }
+
     #[test]
     fn a_dark_duo_mirrors_the_cover_about_as_much_as_glass() {
-        let cover = [Color32::from_gray(20), Color32::from_rgb(190, 150, 90)];
+        let ends = color::ends_between([Color32::from_gray(20), Color32::from_rgb(190, 150, 90)]);
         with_file(Look::duo(VIOLET, &vec![], &SHAPE), || {
             for ground in [Ground::flat(VIOLET.dark), window_ground(Background::Cover)] {
-                let lightest = ground.mirroring(VIOLET.mid, cover, mirror(ground, cover).strength)[3][0];
-                assert!(color::contrast(lightest, ground.color) >= 2.0, "{lightest:?} on {ground:?} is {}", color::contrast(lightest, ground.color));
+                let seen = ground.mirroring(VIOLET.mid, &ends, mirror(ground, ends).strength);
+                let most = seen.map(|seen| color::contrast(seen[0], ground.color)).fold(0.0, f32::max);
+                assert!(most >= 2.0, "{most} on {ground:?}");
             }
         });
         let glass = Ground::flat(Look::glass(Song::default()).background);
-        assert_eq!(mirror(glass, color::ANY_COVER), Mirror { strength: 1.0, ground: glass });
+        assert_eq!(mirror(glass, color::any_cover()), Mirror { strength: 1.0, ground: glass });
     }
 
     #[test]

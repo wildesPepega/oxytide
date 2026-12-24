@@ -10,10 +10,10 @@ use super::super::test_app::{song, Drawn, TestApp};
 use super::super::{DeviceCode, Dialog, NowTab, SettingsTab, View as Page};
 use crate::jam::seal::SenderId;
 use crate::model::{ActivityMonth, CreditGroup, Lyrics, Rewind, SearchResults};
-use crate::theme::color::{contrast, CoverColors, Duo, COMPARED, DEFAULT_PALETTE};
+use crate::theme::color::{contrast, ends_between, CoverColors, Duo, COMPARED, DEFAULT_PALETTE};
 use crate::theme::parts::Role;
 use crate::theme::read::{glass, read, Background, Design};
-use crate::theme::{file_look, look, window_ground, Look, Song};
+use crate::theme::{file_look, look, mirror, window_ground, Ground, Look, Song};
 
 const WINDOW: Vec2 = vec2(1440.0, 900.0);
 const PAPER: &str = "dark = \"#f4efe6\"\nlight = \"#1b1a18\"\n";
@@ -42,7 +42,7 @@ fn with_cover(design: Design, palette: [Color32; 3]) -> TestApp {
 
 fn cover_arrives(test: &mut TestApp, palette: [Color32; 3]) {
     let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
-    test.app.cover_colors.insert(cover, CoverColors { palette, ends: ENDS }, 1);
+    test.app.cover_colors.insert(cover, CoverColors { palette, ends: ends_between(ENDS) }, 1);
 }
 
 fn settle(test: &mut TestApp) -> Drawn {
@@ -406,11 +406,27 @@ fn the_words_below_the_large_cover_can_be_read_on_its_reflection() {
                 Shape::Text(shape) if shape.galley.text() == wanted => Some(shape.galley.job.sections[0].format.color).filter(|color| *color != Color32::PLACEHOLDER).or(Some(shape.fallback_color)),
                 _ => None,
             });
-            for seen in below.mirroring(file_look().duo.unwrap().mid, ENDS, strength).concat() {
+            for seen in below.mirroring(file_look().duo.unwrap().mid, &ends_between(ENDS), strength).flatten() {
                 let contrast = contrast(color.unwrap(), seen);
                 assert!(contrast >= READABLE_AS_PAINTED, "{text} {color:?} on {seen:?} is {contrast}");
             }
         }
+    }
+}
+
+#[test]
+fn a_cover_on_a_background_of_its_own_forgets_the_reflection_of_the_theme_before() {
+    let view = "[detail]\nbackground = \"cover\"\nlayout = \"\"\"\ncover\ncontrols\n\"\"\"\nrows = [\"400\", \"60\"]\ncolumns = [\"400\"]\n[detail.cover]\neffects = true\n";
+    let theme = |more: &str| read(&format!("format = 2\nname = \"Test\"\n[colors]\nrecipe = \"duo\"\n{view}{more}")).unwrap();
+    let mut test = with_cover(theme(""), BLUES);
+    test.app.now_open = true;
+    for (color, own) in [("#808080", Color32::from_gray(0x80)), ("#101010", Color32::from_gray(0x10))] {
+        test.app.cover3d.mirrored = 0.0;
+        test.pick(theme(&format!("background = \"{color}\"\n")));
+        settle(&mut test);
+        let wanted = mirror(Ground::flat(own), test.app.cover_ends).strength;
+        assert!(wanted > 0.0);
+        assert_eq!(test.app.cover3d.mirrored, wanted, "{color}");
     }
 }
 

@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use eframe::egui::Color32;
 
 use super::{Song, MIRROR_CURVE, MIRROR_DEPTH};
@@ -54,11 +56,20 @@ pub fn from_hsl(h: f32, s: f32, l: f32) -> Color32 {
 
 /// WCAG relative luminance.
 pub fn luminance(c: Color32) -> f32 {
-    let lin = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
+    static LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|v| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        })
+    });
+    let lin = |v: u8| LINEAR[usize::from(v)];
     0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// The lower or the higher value of each channel, by `pick`.
+pub fn each_channel(a: Color32, b: Color32, pick: fn(u8, u8) -> u8) -> Color32 {
+    let ([r, g, b, a], [r2, g2, b2, a2]) = (a.to_array(), b.to_array());
+    Color32::from_rgba_premultiplied(pick(r, r2), pick(g, g2), pick(b, b2), pick(a, a2))
 }
 
 #[cfg(test)]
@@ -229,12 +240,27 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct CoverColors {
     pub palette: [Color32; 3],
-    /// The darkest and the lightest colour of its reflection, as opaque as they are in there.
-    pub ends: [Color32; 2],
+    pub ends: Ends,
 }
 
-/// These two of a cover nobody has looked at.
-pub const ANY_COVER: [Color32; 2] = [Color32::BLACK, Color32::WHITE];
+/// The cover is looked at in this many spots along each edge. They are about as large as a letter in
+/// front of its reflection, and the reflection is never blurred further than to the next one.
+const SPOTS: usize = 32;
+const DEPTHS: usize = (MIRROR_DEPTH * SPOTS as f32) as usize + 1;
+
+/// Two colours for each depth of the reflection, as opaque as it is there. Every channel of every spot
+/// in that depth lies between them, so its lightness does too, whatever the reflection lies on.
+pub type Ends = [[Color32; 2]; DEPTHS];
+
+/// The reflection of a cover that has nothing darker or lighter than these two.
+pub fn ends_between(colors: [Color32; 2]) -> Ends {
+    std::array::from_fn(|depth| colors.map(|color| color.gamma_multiply(mirror_fade(depth as f32 / SPOTS as f32))))
+}
+
+/// That of a cover nobody has looked at.
+pub fn any_cover() -> Ends {
+    ends_between([Color32::BLACK, Color32::WHITE])
+}
 
 impl CoverColors {
     pub fn from_rgba(rgba: &[u8], width: usize, height: usize) -> Self {
@@ -243,39 +269,46 @@ impl CoverColors {
 }
 
 /// How much is left of the reflection `far` below the cover, as in `cover3d`'s shaders.
-fn mirror_fade(far: f32) -> f32 {
+pub(super) fn mirror_fade(far: f32) -> f32 {
     let t = (far / MIRROR_DEPTH).clamp(0.0, 1.0);
     (1.0 - t * t * (3.0 - 2.0 * t)).powf(MIRROR_CURVE)
 }
 
-/// [`CoverColors::ends`] of cover art (RGBA8), in spots about as large as a letter in front of the
-/// reflection: a single pixel does not count.
-fn ends_from_rgba(rgba: &[u8], width: usize, height: usize) -> [Color32; 2] {
-    const SPOTS: usize = 32;
+/// The tone the shaders give a colour `far` below the cover.
+fn mirror_tone(color: Color32, far: f32) -> Color32 {
+    let [r, g, b] = [color.r(), color.g(), color.b()].map(|v| f32::from(v) / 255.0);
+    let grey = 0.3 * r + 0.6 * g + 0.1 * b;
+    let toned = |v: f32, tint: f32| (((v * 0.75 + grey * 0.25) * 0.95 + tint * (1.0 - far)).min(1.0) * 255.0).round() as u8;
+    Color32::from_rgb(toned(r, 0.02), toned(g, 0.025), toned(b, 0.04))
+}
+
+fn ends_from_rgba(rgba: &[u8], width: usize, height: usize) -> Ends {
     if width == 0 || height == 0 || rgba.len() < width * height * 4 {
-        return ANY_COVER;
+        return any_cover();
     }
     let pixels = |at: usize, length: usize| {
         let from = at * length / SPOTS;
         from..((at + 1) * length / SPOTS).max(from + 1)
     };
-    let spots = (0..SPOTS * SPOTS).map(|spot| {
+    let spot = |x: usize, depth: usize| {
         let (mut sum, mut count) = ([0_u32; 3], 0);
-        for y in pixels(spot / SPOTS, height) {
-            for x in pixels(spot % SPOTS, width) {
+        for y in pixels(SPOTS - 1 - depth, height) {
+            for x in pixels(x, width) {
                 let at = (y * width + x) * 4;
                 (0..3).for_each(|channel| sum[channel] += u32::from(rgba[at + channel]));
                 count += 1;
             }
         }
         let [r, g, b] = sum.map(|sum| (sum / count) as u8);
-        let far = 1.0 - ((spot / SPOTS) as f32 + 0.5) / SPOTS as f32;
-        Color32::from_rgb(r, g, b).gamma_multiply(mirror_fade(far))
-    });
-    let on = |ground: Color32| move |spot: Color32| luminance(ground.blend(spot));
-    let (on_white, on_black) = (on(Color32::WHITE), on(Color32::BLACK));
-    spots.fold([Color32::TRANSPARENT; 2], |[dark, light], spot| {
-        [if on_white(spot) < on_white(dark) { spot } else { dark }, if on_black(spot) > on_black(light) { spot } else { light }]
+        Color32::from_rgb(r, g, b)
+    };
+    let between = |[dark, light]: [Color32; 2], [darker, lighter]: [Color32; 2]| [each_channel(dark, darker, u8::min), each_channel(light, lighter, u8::max)];
+    let nothing = [Color32::WHITE, Color32::BLACK];
+    let rows: [_; DEPTHS + 1] = std::array::from_fn(|depth| (0..SPOTS).map(|x| [spot(x, depth); 2]).fold(nothing, between));
+    std::array::from_fn(|depth| {
+        let far = depth as f32 / SPOTS as f32;
+        let blurred = rows[depth.saturating_sub(1)..=depth + 1].iter().copied().fold(nothing, between);
+        blurred.map(|color| mirror_tone(color, far).gamma_multiply(mirror_fade(far)))
     })
 }
 
@@ -469,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ends_are_spots_of_the_mirrored_part_of_a_cover() {
+    fn the_ends_lie_around_the_spots_of_each_depth() {
         let mut cover = [70, 90, 110, 255].repeat(320 * 320);
         let mut paint = |x: usize, y: usize, size: usize, color: [u8; 4]| {
             for at in (0..size * size).map(|i| ((y + i / size) * 320 + x + i % size) * 4) {
@@ -481,12 +514,16 @@ mod tests {
         paint(200, 280, 40, [220, 180, 90, 255]);
         paint(40, 280, 40, [4, 2, 1, 255]);
         let colors = CoverColors::from_rgba(&cover, 320, 320);
-        let nearest = mirror_fade(0.5 / 32.0);
-        assert!(nearest > 0.98);
-        assert_eq!(colors.ends, [Color32::from_rgb(4, 2, 1), Color32::from_rgb(220, 180, 90)].map(|color| color.gamma_multiply(nearest)));
+        let seen = |depth: usize, colors: [(u8, u8, u8); 2]| {
+            let far = depth as f32 / 32.0;
+            colors.map(|(r, g, b)| mirror_tone(Color32::from_rgb(r, g, b), far).gamma_multiply(mirror_fade(far)))
+        };
+        // The one white pixel is only a hundredth of its spot; the highest blue is that of the ground.
+        assert_eq!(colors.ends[0], seen(0, [(4, 2, 1), (220, 180, 111)]));
+        assert_eq!(colors.ends[8], seen(8, [(70, 90, 110); 2]), "above the squares");
         assert_eq!(colors.palette, palette_from_rgba(&cover, 320, 320));
-        assert_eq!(CoverColors::from_rgba(&cover[..40], 320, 320).ends, ANY_COVER);
-        assert_eq!(CoverColors::from_rgba(&[200, 200, 200, 255], 1, 1).ends[1], Color32::from_gray(200).gamma_multiply(nearest));
+        assert_eq!(CoverColors::from_rgba(&cover[..40], 320, 320).ends, any_cover());
+        assert_eq!(CoverColors::from_rgba(&[200, 200, 200, 255], 1, 1).ends[3], seen(3, [(200, 200, 200); 2]));
     }
 
     #[test]

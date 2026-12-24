@@ -185,7 +185,9 @@ impl App {
                     if reaches_beyond_itself(piece) {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
                         child.set_clip_rect(around.card);
-                        self.cover3d.mirrored = around.mirror.map_or(1.0, |(_, mirror)| mirror.strength);
+                    }
+                    if matches!(piece.options, Options::Cover { effects: true, .. }) {
+                        self.cover3d.mirrored = mirror(around.ground, self.cover_ends).strength;
                     }
                     let opens = around.click == Some(Click::Detail) && around.hovered;
                     with_look(element_look(piece.style.color, around.ground_at(rect)), || {
