@@ -5,7 +5,6 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, OnceLock};
 
 use eframe::egui::{vec2, Color32, Vec2};
-use toml::de::DeTable;
 
 use super::color::{lerp_color, Duo};
 use super::fonts::{self, Family, FontChoice, Fonts};
@@ -16,7 +15,7 @@ use super::parts::{
     Click, ColorRef, Element, Font, GroupStyle, LyricsStyle, Options, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
 };
 use super::reader::{
-    closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
+    self, closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
 };
 
 #[derive(Clone, PartialEq, Debug)]
@@ -140,9 +139,11 @@ pub fn read(text: &str) -> Result<Design, Problem> {
         return Err(Problem { line: 1, text: "the file is larger than 64 KB".to_owned() });
     }
     let reader = Reader::new(text);
-    let table = DeTable::parse(text)
-        .map_err(|error| reader.problem(error.span().map_or(0, |span| span.start), error.message()))?;
-    reader.design(&Section { path: "a theme".to_owned(), table: Some(table.get_ref()), at: 0 })
+    let (table, mistake) = reader::parse(text)?;
+    if let Some(error) = mistake {
+        return Err(reader.problem(error.span().map_or(0, |span| span.start), error.message()));
+    }
+    reader.design(&Section { path: "a theme".to_owned(), table: Some(&table), at: 0 })
 }
 
 words!(Source { Cover = "cover", Fixed = "fixed" });

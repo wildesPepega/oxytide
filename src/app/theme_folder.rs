@@ -97,7 +97,8 @@ impl Themes {
             let (jobs, new_jobs) = channel();
             let (send, news) = channel();
             let work = move || work(&new_jobs, &send);
-            match std::thread::Builder::new().name("themes-folder".into()).spawn(work) {
+            // `toml` itself drops what a broken file says twice, in thousands of steps inside each other.
+            match std::thread::Builder::new().name("themes-folder".into()).stack_size(16 << 20).spawn(work) {
                 Ok(_) => self.worker = Some((jobs, news)),
                 Err(error) => log::warn!("themes folder: {error}"),
             }
@@ -297,7 +298,7 @@ mod tests {
     use super::super::test_app::TestApp;
     use super::super::OPENED;
     use super::*;
-    use crate::theme::files::tests::Folder;
+    use crate::theme::files::tests::{nested, Folder};
     use crate::theme::files::GLASS;
 
     const OWN: &str = "format = 2\nname = \"Own\"\n[shape]\ngap = 20\n";
@@ -316,6 +317,29 @@ mod tests {
         test.wait_for_themes();
         assert_eq!((test.app.cfg.theme.as_str(), test.app.themes.found.len()), ("glass-copy", 101));
         OPENED.with_borrow_mut(std::mem::take);
+    }
+
+    #[test]
+    fn a_deeply_nested_file_does_not_end_the_app() {
+        for head in ["name = \"Old\"\n[colors]\naccent = \"#8ab4f8\"\n", OWN] {
+            let deep = nested(80, 79);
+            let again = deep.trim_start_matches("[extra]\n");
+            // `toml` itself drops the second value of a key, one level inside the other.
+            let folder = Folder::new("deep", &[("deep.toml", format!("{head}{deep}")), ("twice.toml", format!("{head}{deep}{again}")), ("own.toml", OWN.into())]);
+            let mut themes = Themes::load_from(folder.0.clone(), "deep", Duration::from_secs(60));
+            for round in 0..3 {
+                assert_eq!(themes.problems().map(|(id, _)| id).collect::<Vec<_>>(), ["deep", "twice"]);
+                assert!(themes.problems().all(|(_, why)| why.contains("nested too deeply")));
+                assert_eq!(themes.usable().len(), 1);
+                assert!(if round == 0 { themes.read("deep") } else { themes.copy("deep") });
+                match themes.worker.as_ref().unwrap().1.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    News::Read(found) => themes.found = found,
+                    News::Copied { copy, .. } => assert!(copy.is_ok(), "the built-in design is in use"),
+                    _ => panic!("nobody asked for this"),
+                }
+                themes.is_busy = false;
+            }
+        }
     }
 
     #[test]

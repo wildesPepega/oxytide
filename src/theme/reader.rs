@@ -43,6 +43,53 @@ impl fmt::Display for Problem {
     }
 }
 
+/// Sections and lists inside each other. Everything that walks through a file afterwards goes one step down
+/// its stack for each.
+const MAX_NESTING: usize = 16;
+
+/// The sections of a file, and the first mistake in its TOML.
+pub fn parse(text: &str) -> Read<(DeTable<'_>, Option<toml::de::Error>)> {
+    let (file, mistakes) = DeTable::parse_recoverable(text);
+    let file = file.into_inner();
+    if let Some(at) = too_deep(&file) {
+        take_apart(file);
+        let why = format!("sections and lists are nested too deeply here, {MAX_NESTING} levels are allowed");
+        return Err(Reader::new(text).problem(at, why));
+    }
+    Ok((file, mistakes.into_iter().next()))
+}
+
+/// Where the first section or list is that is nested too deeply.
+fn too_deep(file: &DeTable) -> Option<usize> {
+    let mut level: Vec<&Spanned<DeValue>> = file.values().collect();
+    for _ in 0..MAX_NESTING {
+        level = level
+            .into_iter()
+            .flat_map(|value| match value.get_ref() {
+                DeValue::Table(table) => table.values().collect(),
+                DeValue::Array(list) => list.iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+    }
+    level.into_iter().filter(|value| value.get_ref().is_table() || value.get_ref().is_array()).map(|value| value.span().start).min()
+}
+
+/// Level by level: `toml` allows thousands, and dropping them as a whole can overflow the stack.
+fn take_apart(file: DeTable) {
+    let mut level: Vec<Spanned<DeValue>> = file.into_iter().map(|(_, value)| value).collect();
+    while !level.is_empty() {
+        level = level
+            .into_iter()
+            .flat_map(|value| match value.into_inner() {
+                DeValue::Table(table) => table.into_iter().map(|(_, value)| value).collect(),
+                DeValue::Array(list) => list.into_iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+    }
+}
+
 /// A closed set of words that a theme file picks from.
 pub trait Word: Copy + 'static {
     const WORDS: &'static [(&'static str, Self)];

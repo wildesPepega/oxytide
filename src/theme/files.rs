@@ -6,11 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use toml::de::DeTable;
-
 use super::old;
 use super::read::{glass, read, Design, MAX_BYTES};
-use super::reader::Problem;
+use super::reader::{self, Problem};
 use crate::fsx;
 
 pub const MAX_FILES: usize = 100;
@@ -67,8 +65,8 @@ pub(super) fn parse(id: &str, text: &str) -> Result<Design, Problem> {
     if text.len() > MAX_BYTES {
         return Err(Problem::of_file(TOO_LARGE));
     }
-    let (file, _) = DeTable::parse_recoverable(text);
-    if file.get_ref().contains_key("format") { read(text) } else { old::parse(id, text).map(Design::with_old_colors) }
+    let (file, _) = reader::parse(text)?;
+    if file.contains_key("format") { read(text) } else { old::parse(id, text).map(Design::with_old_colors) }
 }
 
 pub fn path_of(dir: &Path, id: &str) -> PathBuf {
@@ -281,8 +279,8 @@ pub fn copy(dir: &Path, name: &str, text: &str) -> io::Result<String> {
 }
 
 fn renamed(text: &str, name: &str) -> Result<String, String> {
-    let file = DeTable::parse(text).map_err(|error| error.message().to_owned())?;
-    let old = file.get_ref().get("name").ok_or("it has no name")?.span();
+    let (file, _) = reader::parse(text).map_err(|problem| problem.to_string())?;
+    let old = file.get("name").ok_or("it has no name")?.span();
     Ok(format!("{}{}{}", &text[..old.start], toml::Value::from(name), &text[old.end..]))
 }
 
@@ -372,6 +370,36 @@ pub mod tests {
         assert!(matches!(&found[2], (id, Err(why)) if id == "latin" && why.contains("UTF-8")), "{:?}", found[2]);
         assert_eq!(found[3], problem("line", "line 4: \"gap\" must be a number from 0 to 64"));
         assert_eq!(found[4], problem("old", "line 3: “nope” is not a colour (write it like #a6e3a1)"));
+    }
+
+    /// Braces in braces, with a key of `parts` before each: that many times `parts` levels.
+    pub fn nested(parts: usize, braces: usize) -> String {
+        format!("[extra]\nq = {}1{}\n", format!("{{{} = ", vec!["a"; parts].join(".")).repeat(braces), "}".repeat(braces))
+    }
+
+    #[test]
+    fn a_deeply_nested_file_is_refused() {
+        const WHY: &str = "sections and lists are nested too deeply here, 16 levels are allowed";
+        let deepest = nested(80, 79);
+        let (file, mistakes) = toml::de::DeTable::parse_recoverable(&deepest);
+        assert!(mistakes.is_empty(), "`toml` allows it");
+        // Dropping it would overflow the stack.
+        std::mem::forget(file);
+        for head in [OLD, NEW] {
+            let line = head.lines().count() + 2;
+            // With 81, `toml` finds a mistake as well.
+            for (parts, braces) in [(80, 79), (80, 81), (1, 79), (16, 1), (1, 16)] {
+                assert_eq!(parse("deep", &format!("{head}{}", nested(parts, braces))).unwrap_err().to_string(), format!("line {line}: {WHY}"), "{parts} {braces}");
+            }
+            let lists = |count: usize| format!("{head}[extra]\nq = {}1{}", "[".repeat(count), "]".repeat(count));
+            let sections = |count: usize| format!("{head}\n[{}]\na = 1", vec!["a"; count].join("."));
+            for fits in [nested(15, 1), nested(1, 15)].map(|end| format!("{head}{end}")).into_iter().chain([lists(15), sections(16)]) {
+                assert!(parse("deep", &fits).is_ok(), "{fits}");
+            }
+            for deep in [lists(16), sections(17)] {
+                assert_eq!(parse("deep", &deep).unwrap_err().line, line, "{deep}");
+            }
+        }
     }
 
     #[test]

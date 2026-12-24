@@ -387,6 +387,7 @@ A file with a mistake is listed below the theme picker with the line and the rea
 **Refused:**
 
 - Mistakes in the TOML, wrong values, and names that are neither an element nor a group
+- Sections and lists that are nested more than 16 levels deep
 - A `format` other than `2`, or no `name`
 - An element in a view that it is not for, or a second `content`
 - A group four deep, a ninth narrow drawing, or two narrow drawings with the same `below`
