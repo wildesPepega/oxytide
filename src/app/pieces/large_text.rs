@@ -331,6 +331,7 @@ mod tests {
 
     use super::super::font_texture::TEXTURE_LIMIT;
     use super::super::tests::{only, themed};
+    use super::super::Drawer;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{App, View};
     use crate::model::{Artist, ArtistPage, Lyrics, SearchResults, Track};
@@ -573,9 +574,13 @@ mod tests {
             let drawn = test.frame(events);
             // The new song shows in the frame after the click.
             assert!(!has_events || drawn.repaint.is_zero(), "{:?}: {case}", drawn.repaint);
-            let full = test.ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
-            assert!(full <= 0.8 && pixels(test) <= TEXTURE_LIMIT, "{full} of {} pixels are full: {case}", pixels(test));
+            assert_room(test, case);
         }
+    }
+
+    fn assert_room(test: &TestApp, case: &str) {
+        let full = test.ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+        assert!(full <= 0.8 && pixels(test) <= TEXTURE_LIMIT, "{full} of {} pixels are full: {case}", pixels(test));
     }
 
     #[test]
@@ -630,6 +635,76 @@ mod tests {
             assert!(!test.app.in_jam());
             assert_eq!(test.app.title(), TITLES[1]);
         }
+    }
+
+    #[test]
+    fn a_click_in_the_drawer_does_not_fill_the_font_texture() {
+        for (side, pixels_per_point) in [(2048, 2.0), (8192, 4.0), (16384, 2.0), (16384, 4.0)] {
+            for title in ["Bohemian Rhapsody", TITLES[1]] {
+                let case = format!("{side} wide, {pixels_per_point} pixels per point, {title}");
+                let open = |what: Drawer| {
+                    let mut test = without_queue();
+                    (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
+                    if what == Drawer::Jam {
+                        test.app.current = titled(title);
+                        test.app.join_silent_jam();
+                        test.app.current = titled("Song 2");
+                    } else {
+                        test.app.queue[2] = Track { id: 7, ..titled(title).unwrap() };
+                    }
+                    test.app.open_drawer(what);
+                    for _ in 0..20 {
+                        test.frame(vec![]);
+                        assert_room(&test, &case);
+                    }
+                    test
+                };
+                let mut test = open(Drawer::Queue);
+                click_under_watch(&mut test, title, &case);
+                assert_eq!(test.app.current.as_ref().unwrap().id, 7, "{case}");
+
+                let mut test = open(Drawer::Jam);
+                click_under_watch(&mut test, &format!("{}  Leave jam", ui::icons::SIGN_OUT), &case);
+                assert!(!test.app.in_jam());
+                assert_eq!(test.app.title(), title);
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_drawer_shows_fits_into_the_font_texture_beside_large_text() {
+        let latin = format!("{} {}", TITLES[0], TITLES[1]);
+        for (side, pixels_per_point) in [(2048, 1.0), (2048, 2.0), (8192, 4.0), (16384, 2.0), (16384, 4.0)] {
+            for what in [Drawer::Queue, Drawer::Text, Drawer::Credits, Drawer::Library] {
+                for is_timed in [true, false] {
+                    let case = format!("{what:?}, {side} wide, {pixels_per_point} pixels per point, {is_timed}");
+                    let mut test = without_queue();
+                    (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
+                    test.app.open_drawer(what);
+                    for title in [TITLES[1], "Bohemian Rhapsody", TITLES[0]] {
+                        say(&mut test, title);
+                        let synced = if is_timed { vec![(0.0, latin.clone())] } else { Vec::new() };
+                        test.app.lyrics = Some(Lyrics { plain: latin.clone(), synced });
+                        test.app.drawer_lyrics.clear();
+                        for _ in 0..20 {
+                            test.frame(vec![]);
+                            assert_room(&test, &case);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Title and artist in 400 points. The queue is in the drawer.
+    fn without_queue() -> TestApp {
+        let mut test = themed(
+            "columns = [\"1fr\"]\nrows = [\"1fr\", \"600\", \"600\", \"88\", \"44\"]\n\
+             layout = \"\"\"\ncontent\ntitle\nartist\ncontrols\nsettings\n\"\"\"\n\
+             [main.title]\nsize = 400\n[main.artist]\nsize = 400",
+        );
+        test.window = vec2(2560.0, 2400.0);
+        test
     }
 
     /// Title and artist in 400 points, drawn after everything that can start a song.
