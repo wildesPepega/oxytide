@@ -48,6 +48,9 @@ impl App {
             .constrain(false)
             .sense(Sense::hover())
             .interactable(is_open);
+        if is_open {
+            ctx.memory_mut(|memory| memory.set_modal_layer(area.layer()));
+        }
         let close = area.show(ctx, |ui| {
             ui.allocate_rect(window, Sense::hover());
             let all = Sense::click_and_drag();
@@ -105,7 +108,7 @@ fn drawer_header(ui: &mut Ui, title: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2};
+    use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::tests::{glass, only, themed, WINDOW};
     use super::Drawer;
@@ -242,10 +245,9 @@ mod tests {
             test.app.settings_open
         }),
         ("the rewind", |test| {
-            crate::app::today().1 != 12 || {
-                settings_menu(test, "Rewind");
-                test.app.view == Page::Rewind
-            }
+            test.app.today = || (2026, 12);
+            settings_menu(test, "Your 2026 Rewind");
+            test.app.view == Page::Rewind
         }),
         ("signing out", |test| {
             settings_menu(test, "Sign out");
@@ -325,6 +327,19 @@ mod tests {
         ("repeat", |test| {
             more(test, "Repeat");
             test.app.cfg.repeat != RepeatMode::Off
+        }),
+        ("pause", |test| {
+            // While a song loads, the app itself remembers whether it is to play.
+            test.app.loading = Some(2);
+            test.app.autoplay = true;
+            choose(test, icons::PAUSE);
+            !test.app.autoplay
+        }),
+        ("pause with the keyboard", |test| {
+            test.app.loading = Some(2);
+            test.app.autoplay = true;
+            key(test, Key::Space, Modifiers::NONE);
+            !test.app.autoplay
         }),
         ("the previous song", |test| {
             test.app.position = 0.0;
@@ -426,6 +441,123 @@ mod tests {
     }
 
     #[test]
+    fn escape_closes_the_settings_menu_before_what_is_under_it() {
+        let mut test = detailed(SMALLEST, "layout = \"controls settings\"");
+        test.app.open_drawer(Drawer::Queue);
+        settled(&mut test);
+        test.app.profile_menu_open = true;
+        assert!(settled(&mut test).contains("Sign out"));
+
+        let drawn = key(&mut test, Key::Escape, Modifiers::NONE);
+        assert!(!drawn.contains("Sign out"));
+        assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Queue), true));
+
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!((test.app.drawer, test.app.now_open), (None, true));
+        choose(&mut test, icons::GEAR);
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert!(test.app.now_open && !test.app.profile_menu_open);
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn escape_closes_only_the_dialog_over_the_detail_view() {
+        for set in [|test: &mut TestApp| test.app.settings_open = true, |test: &mut TestApp| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() })] {
+            let mut test = glass();
+            test.app.now_open = true;
+            set(&mut test);
+            settled(&mut test);
+            key(&mut test, Key::Escape, Modifiers::NONE);
+            assert!(!test.app.settings_open && test.app.dialog.is_none());
+            assert!(test.app.now_open);
+        }
+    }
+
+    /// The layer of what has the keyboard after another press of Tab.
+    fn tab(test: &mut TestApp) -> Option<LayerId> {
+        key(test, Key::Tab, Modifiers::NONE);
+        let id = test.ctx.memory(|memory| memory.focused())?;
+        Some(test.ctx.read_response(id).unwrap().layer_id)
+    }
+
+    #[test]
+    fn the_keyboard_stays_in_the_open_drawer() {
+        let drawer = LayerId::new(Order::Middle, Id::new("drawer_area"));
+        for what in [Drawer::Queue, Drawer::Library, Drawer::Credits, Drawer::Text] {
+            let mut test = with(BOARD, WINDOW);
+            assert_eq!(tab(&mut test).map(|layer| layer.order), Some(Order::Background), "{what:?}");
+            test.app.open_drawer(what);
+            settled(&mut test);
+            let before = (test.app.now_open, test.app.view, test.app.queue_open);
+            key(&mut test, Key::Enter, Modifiers::NONE);
+            assert_eq!(test.app.drawer, Some(what), "what had the keyboard lies under the drawer");
+            for press in 0..12 {
+                assert_eq!(tab(&mut test), Some(drawer), "{what:?}, {press}");
+            }
+            assert!(before == (test.app.now_open, test.app.view, test.app.queue_open), "{what:?}");
+
+            key(&mut test, Key::Escape, Modifiers::NONE);
+            assert_eq!(test.app.drawer, None);
+            assert_eq!(tab(&mut test).map(|layer| layer.order), Some(Order::Background), "{what:?}: closed");
+        }
+    }
+
+    #[test]
+    fn what_lies_above_the_drawer_has_the_keyboard() {
+        type Open = fn(&mut TestApp);
+        let above: [(&str, Open, bool); 4] = [
+            ("settings", |test| test.app.settings_open = true, true),
+            ("dialog", |test| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() }), true),
+            ("settings menu", |test| test.app.profile_menu_open = true, false),
+            (
+                "menu of a playlist",
+                |test| {
+                    let row = settled(test).texts("Evening").last().unwrap().center();
+                    test.press(row, PointerButton::Secondary);
+                },
+                false,
+            ),
+        ];
+        for (name, open, is_alone) in above {
+            let mut test = smallest();
+            test.app.open_drawer(Drawer::Library);
+            settled(&mut test);
+            open(&mut test);
+            settled(&mut test);
+            let layers: Vec<Order> = (0..30).filter_map(|_| tab(&mut test)).map(|layer| layer.order).collect();
+            assert!(layers.contains(&Order::Foreground), "{name}: {layers:?}");
+            assert_eq!(!layers.contains(&Order::Middle), is_alone, "{name}: {layers:?}");
+            assert!(!layers.contains(&Order::Background), "{name}: {layers:?}");
+            assert_eq!(test.app.drawer, Some(Drawer::Library), "{name}");
+        }
+    }
+
+    #[test]
+    fn tooltips_show_above_the_drawer() {
+        let mut test = smallest();
+        test.app.library_downloads = false;
+        test.app.open_drawer(Drawer::Library);
+        let plus = settled(&mut test).texts(icons::PLUS)[0].center();
+        test.frame(vec![Event::PointerMoved(plus)]);
+        let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
+        assert!(drawn.contains("New playlist"));
+    }
+
+    #[test]
+    fn the_drawer_is_gone_after_the_winamp_look() {
+        let mut test = smallest();
+        test.app.open_drawer(Drawer::Queue);
+        assert!(settled(&mut test).contains("Next up"));
+        test.app.enter_winamp(&test.ctx);
+        settled(&mut test);
+        test.app.leave_winamp(&test.ctx, false);
+        for frame in 0..4 {
+            assert!(!test.frame(vec![]).contains("Next up"), "{frame}");
+        }
+    }
+
+    #[test]
     fn keys_do_nothing_while_typing() {
         let mut test = smallest();
         settings_menu(&mut test, "Search");
@@ -461,6 +593,18 @@ mod tests {
             settled(&mut test);
             key(&mut test, Key::F, Modifiers::NONE);
             assert!(!test.app.now_open);
+
+            for (find, modifiers) in [(Key::F, Modifiers::COMMAND), (Key::Slash, Modifiers::NONE)] {
+                let mut test = smallest();
+                test.app.now_open = true;
+                set(&mut test);
+                settled(&mut test);
+                key(&mut test, find, modifiers);
+                assert!(test.app.now_open && test.app.view != Page::Search, "{find:?}");
+                (test.app.settings_open, test.app.dialog) = (false, None);
+                settled(&mut test);
+                assert!(test.app.now_open && test.app.view != Page::Search, "{find:?}, once it is closed");
+            }
         }
         let mut test = glass();
         test.app.enter_winamp(&test.ctx);

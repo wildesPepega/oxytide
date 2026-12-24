@@ -472,6 +472,8 @@ pub struct App {
     settings_tab: SettingsTab,
     /// The theme files.
     themes: themes_ui::Themes,
+    /// The year and the month.
+    today: fn() -> (i32, u32),
     profile_menu_open: bool,
     /// The settings button that was clicked last: the menu opens there.
     profile_menu_button: Option<egui::Id>,
@@ -728,6 +730,7 @@ impl App {
             quitting: false,
             sys_sent: None,
             sys_dirty: false,
+            today,
             profile_menu_open: false,
             profile_menu_button: None,
             liked_count: None,
@@ -1938,8 +1941,9 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
             self.previous();
         }
+        let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
         let find = pressed(Modifiers::COMMAND, Key::F) || pressed(Modifiers::NONE, Key::Slash);
-        if find && self.user.is_some() && self.winamp.is_none() {
+        if find && shows_view {
             self.focus_search(ctx);
         }
         if pressed(Modifiers::NONE, Key::ArrowRight) {
@@ -1957,7 +1961,7 @@ impl App {
         if pressed(Modifiers::NONE, Key::M) {
             self.toggle_mute();
         }
-        if self.user.is_none() || self.winamp.is_some() || self.dialog.is_some() || self.settings_open {
+        if !shows_view {
             return;
         }
         if pressed(Modifiers::COMMAND, Key::Comma) {
@@ -2895,7 +2899,7 @@ impl App {
                                 search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
                             }
                             // the year in review: in December only
-                            let (year, month) = today();
+                            let (year, month) = (self.today)();
                             if month == 12 {
                                 let label = format!("Your {year} Rewind");
                                 let item = menu_item(ui, icons::SPARKLE, &label);
@@ -3907,7 +3911,7 @@ impl App {
 
     /// It is December and this year's Rewind has not been opened yet.
     fn rewind_waiting(&self) -> bool {
-        let (year, month) = today();
+        let (year, month) = (self.today)();
         month == 12 && self.user.is_some() && self.cfg.rewind_seen != year
     }
 
@@ -3915,14 +3919,14 @@ impl App {
         if self.view != View::Rewind {
             self.push_history();
         }
-        let (now, month) = today();
+        let (now, month) = (self.today)();
         if month == 12 && self.cfg.rewind_seen != now {
             self.cfg.rewind_seen = now;
             self.touch();
         }
         self.view = View::Rewind;
         self.open_playlist = None;
-        let wanted = year.unwrap_or_else(|| today().0);
+        let wanted = year.unwrap_or(now);
         if self.rewind.as_ref().is_none_or(|r| r.year != wanted) {
             // what was loaded before shows at once, also offline
             if let Some(cached) = crate::cache::read::<crate::model::Rewind>(&format!("rewind-{wanted}")) {
@@ -4641,11 +4645,14 @@ impl App {
         self.tick();
         self.prepare_hovered(ctx);
         self.prefetch_covers();
-        // an open "…" menu closes by itself
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !self.rects.menu_open {
-            if self.drawer.is_none() {
+        // dialogs and an open "…" menu close by themselves
+        let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !closes_itself {
+            if self.profile_menu_open {
+                self.profile_menu_open = false;
+            } else if self.drawer.is_none() {
                 self.now_open &= !self.shows_detail();
-            } else if !self.settings_open && self.dialog.is_none() {
+            } else {
                 self.drawer = None;
             }
         }
