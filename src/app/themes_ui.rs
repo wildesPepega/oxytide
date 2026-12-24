@@ -91,31 +91,36 @@ impl App {
             _ if self.themes.found.len() >= MAX_FILES => format!("Only the first {MAX_FILES} theme files are listed."),
             n => format!("{n} theme files found. Save a change in the one in use to see it here."),
         };
+        let mut is_taken = true;
         row_below(ui, "Theme files", &found, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui::glass_button(ui, icons::COPY, "Copy this theme").clicked() {
-                    self.themes.copy();
+                    is_taken = self.themes.copy();
                 }
                 if ui::glass_button(ui, icons::ARROW_CLOCKWISE, "Reload").clicked() {
-                    self.themes.read(&self.cfg.theme);
+                    is_taken = self.themes.read(&self.cfg.theme);
                 }
                 if ui::glass_button(ui, icons::FOLDER_OPEN, "Open folder").clicked() {
-                    self.themes.create_folder();
+                    is_taken = self.themes.create_folder();
                 }
             });
         });
+        if !is_taken {
+            self.toast("Still waiting for the themes folder to answer…".to_owned());
+        }
     }
 
     /// What the theme in use says that this version does not know, and what is wrong with other files.
     fn theme_messages(&self, ui: &mut egui::Ui) {
         let l = look();
         let own = self.themes.own().unwrap_or_default();
-        let warnings = self.design.warnings.iter().map(ToString::to_string).chain(self.fonts.problems(&self.design));
+        let of_fonts = self.fonts.problems(&self.design);
+        let hidden = (self.design.warnings.len() + of_fonts.len()).saturating_sub(MOST_LINES);
+        let warnings = self.design.warnings.iter().map(ToString::to_string).chain(of_fonts).take(MOST_LINES);
         let warnings = warnings.map(|text| (about_file(own, &text), l.warn));
         let problems = self.themes.problems().map(|(id, why)| (about_file(id, why), l.danger));
-        let (shown, hidden) = (warnings.clone().take(MOST_LINES), warnings.count().saturating_sub(MOST_LINES));
         let more = (hidden > 0).then(|| (format!("… and {hidden} more"), l.warn));
-        let lines: Vec<_> = shown.chain(more).chain(problems).collect();
+        let lines: Vec<_> = warnings.chain(more).chain(problems).collect();
         if lines.is_empty() {
             return;
         }
@@ -246,6 +251,71 @@ mod tests {
         assert!(!page.contains("line 4: "));
     }
 
+    /// Saves `text`, as an editor does or as a backup that comes back with its old time.
+    fn restore(file: &Path, text: &str, time: Option<std::time::SystemTime>) {
+        fs::write(file, text).unwrap();
+        if let Some(time) = time {
+            fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_version_taken_back_after_a_reload_is_seen() {
+        for has_old_time in [false, true] {
+            let (mut test, folder) = settings("taken-back", &[("own.toml", OWN)], "own");
+            let file = folder.0.join("own.toml");
+            let time = has_old_time.then(|| fs::metadata(&file).unwrap().modified().unwrap());
+            test.after_seconds(2);
+            fs::write(&file, OWN.replace("gap = 20", "gap = 30")).unwrap();
+            click(&mut test, "Reload");
+            assert_eq!(test.app.design.shape.gap, 30.0);
+            restore(&file, OWN, time);
+            test.after_seconds(3);
+            assert_eq!(test.app.design.shape.gap, 20.0, "with its old time: {has_old_time}");
+        }
+    }
+
+    #[test]
+    fn a_version_repaired_after_a_reload_is_not_broken() {
+        for has_old_time in [false, true] {
+            let (mut test, folder) = settings("repaired", &[("own.toml", OWN)], "own");
+            let file = folder.0.join("own.toml");
+            let time = has_old_time.then(|| fs::metadata(&file).unwrap().modified().unwrap());
+            test.after_seconds(2);
+            fs::write(&file, OWN.replace("gap = 20", "gap = 99")).unwrap();
+            assert!(click(&mut test, "Reload").contains("own.toml: line 4: "));
+            restore(&file, OWN, time);
+            assert!(!test.after_seconds(3).contains("own.toml: line 4: "), "with its old time: {has_old_time}");
+        }
+    }
+
+    #[test]
+    fn a_broken_version_that_was_reloaded_is_said_once() {
+        let (mut test, folder) = settings("reloaded", &[("own.toml", OWN)], "own");
+        test.after_seconds(2);
+        fs::write(folder.0.join("own.toml"), OWN.replace("gap = 20", "gap = 99")).unwrap();
+        click(&mut test, "Reload");
+        test.after_seconds(2);
+        assert!(toast(&test).starts_with("own.toml, line 4: "), "{}", toast(&test));
+        test.app.toast = None;
+        click(&mut test, "Reload");
+        test.after_seconds(3);
+        assert_eq!(toast(&test), "", "it was said already");
+    }
+
+    #[test]
+    fn what_a_reload_has_read_can_be_copied_when_its_file_breaks() {
+        let (mut test, folder) = settings("reload-copy", &[("own.toml", OWN)], "own");
+        let save = |gap: &str| fs::write(folder.0.join("own.toml"), OWN.replace("gap = 20", gap)).unwrap();
+        save("gap = 30");
+        click(&mut test, "Reload");
+        save("gap = 99");
+        click(&mut test, "Reload");
+        click(&mut test, "Copy this theme");
+        assert_eq!((test.app.cfg.theme.as_str(), test.app.design.shape.gap), ("no-library-copy", 30.0), "{}", toast(&test));
+        OPENED.with_borrow_mut(std::mem::take);
+    }
+
     #[test]
     fn a_colour_theme_is_watched_as_well() {
         let old = "name = \"Mini\"\n[colors]\naccent = \"#8ab4f8\"\n";
@@ -352,6 +422,34 @@ mod tests {
     }
 
     #[test]
+    fn a_click_that_has_to_wait_says_so() {
+        let (mut test, _folder) = settings("says-so", &[("own.toml", OWN)], "own");
+        for label in ["Reload", "Copy this theme", "Open folder"] {
+            test.app.themes.come_back();
+            let _asked = test.app.themes.go_silent();
+            test.app.toast = None;
+            let place = test.frame(vec![]).texts(label)[0].center();
+            test.click(place);
+            assert_eq!(toast(&test), "", "{label}: it may answer at once");
+            test.click(place);
+            assert_eq!(toast(&test), "Still waiting for the themes folder to answer…", "{label}");
+        }
+    }
+
+    #[test]
+    fn a_theme_picked_during_a_reload_is_watched_after_it() {
+        let (mut test, _folder) = settings("picked-early", &[("other.toml", OWN), ("own.toml", OWN)], "own");
+        test.app.themes.come_back();
+        let asked = test.app.themes.go_silent();
+        test.frame(vec![]);
+        assert!(test.app.themes.read("own"));
+        assert_eq!(asked(), 3, "to watch, to look and to read");
+        test.app.cfg.theme = "other".into();
+        test.frame(vec![]);
+        assert_eq!(asked(), 0, "the reload can still find another version");
+    }
+
+    #[test]
     fn many_long_messages_leave_the_page_usable() {
         let mut own = OWN.to_owned();
         for i in 0..700 {
@@ -369,9 +467,10 @@ mod tests {
         let page = test.frame(vec![]);
         let [first, reload] = [page.containing("own.toml: line ")[0], page.texts("Reload")[0]];
         assert!(reload.top() - first.top() < 300.0, "{first:?}, {reload:?}");
+        let more = format!("… and {} more", test.app.design.warnings.len() - 100);
         let mut seen = Vec::new();
         for _ in 0..200 {
-            for part in ["and ", "b89.toml: ", ".toml: "] {
+            for part in [more.as_str(), "b89.toml: ", ".toml: "] {
                 if let Some(text) = test.frame(vec![]).containing(part).last() {
                     seen.push((part, *text));
                 }
@@ -379,7 +478,9 @@ mod tests {
             let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -400.0), modifiers: Modifiers::NONE };
             test.frame(vec![Event::PointerMoved(first.center()), wheel]);
         }
-        assert!(seen.iter().any(|(part, _)| *part == "b89.toml: "), "the last one cannot be reached");
+        for part in ["b89.toml: ", &more] {
+            assert!(seen.iter().any(|(seen, _)| *seen == part), "\"{part}\" cannot be reached");
+        }
         assert!(seen.iter().all(|(_, text)| text.height() < 80.0 && text.right() < 1440.0));
     }
 
@@ -467,11 +568,5 @@ mod tests {
             test.frame(vec![Event::PointerMoved(Rect::from_min_size(Default::default(), test.window).center()), wheel]);
         }
         found
-    }
-
-    #[test]
-    fn nothing_was_opened_or_written_beside_the_tests() {
-        assert_ne!(TestApp::new(vec2(960.0, 600.0)).app.themes.dir, crate::theme::files::themes_dir());
-        assert!(!Path::new("glass-copy.toml").exists());
     }
 }

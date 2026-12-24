@@ -18,13 +18,21 @@ pub fn write_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// As `write_private`, but never over a file that is there already.
 pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = write_beside(path, bytes, true)?;
-    // renaming replaces what is there, so the name is taken first
-    let result = std::fs::File::create_new(path)
-        .and_then(|_| std::fs::rename(&tmp, path).inspect_err(|_| drop(std::fs::remove_file(path))));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let result = put_new(&tmp, path, |tmp, path| std::fs::hard_link(tmp, path));
+    let _ = std::fs::remove_file(&tmp);
     result
+}
+
+fn put_new(tmp: &Path, path: &Path, link: impl Fn(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    match link(tmp, path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            // Not every file system has hard links. Renaming replaces what is there, so the name is taken first;
+            // an app that ends between the two leaves an empty file.
+            std::fs::File::create_new(path)?;
+            std::fs::rename(tmp, path).inspect_err(|_| drop(std::fs::remove_file(path)))
+        }
+        result => result,
+    }
 }
 
 /// Read a file of at most `max` bytes; a bigger one is not ours to read.
@@ -175,6 +183,41 @@ mod tests {
         assert_eq!(write_new(&path, b"second").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_is_whole_as_soon_as_it_has_its_name() {
+        let dir = std::env::temp_dir().join(format!("oxytide-put-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [tmp, path] = ["tmp", "theme.toml"].map(|name| dir.join(name));
+        std::fs::write(&tmp, "whole").unwrap();
+        let is_linked = std::cell::Cell::new(false);
+        put_new(&tmp, &path, |tmp, path| {
+            assert!(!path.exists());
+            is_linked.set(true);
+            std::fs::hard_link(tmp, path)
+        })
+        .unwrap();
+        assert!(is_linked.get() && std::fs::read(&path).unwrap() == b"whole");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_needs_no_hard_links() {
+        let dir = std::env::temp_dir().join(format!("oxytide-no-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [tmp, path] = ["tmp", "theme.toml"].map(|name| dir.join(name));
+        for kind in [std::io::ErrorKind::Unsupported, std::io::ErrorKind::PermissionDenied] {
+            let put = |text: &str| {
+                std::fs::write(&tmp, text).unwrap();
+                put_new(&tmp, &path, |_, _| Err(kind.into()))
+            };
+            put("first").unwrap();
+            assert_eq!(put("second").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+            std::fs::remove_file(&path).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

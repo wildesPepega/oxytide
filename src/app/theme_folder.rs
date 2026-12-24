@@ -14,7 +14,7 @@ use crate::theme::reader::Problem;
 enum Job {
     /// The theme `chosen` is read even if the folder has more files than are listed.
     Read { dir: PathBuf, chosen: String },
-    Watch { dir: PathBuf, id: String, known: Option<Result<Arc<Design>, String>> },
+    Watch { dir: PathBuf, id: String, known: Option<Found> },
     Look(Instant),
     /// Without an id, the built-in design.
     Copy { dir: PathBuf, id: Option<String> },
@@ -61,23 +61,27 @@ impl Themes {
         themes
     }
 
-    pub fn read(&mut self, chosen: &str) {
-        self.start(Job::Read { dir: self.dir.clone(), chosen: chosen.to_owned() });
+    pub fn read(&mut self, chosen: &str) -> bool {
+        self.start(Job::Read { dir: self.dir.clone(), chosen: chosen.to_owned() })
     }
 
     /// Of the theme in use.
-    pub fn copy(&mut self) {
+    pub fn copy(&mut self) -> bool {
         let id = self.own.as_ref().map(|(id, _)| id.clone());
-        self.start(Job::Copy { dir: self.dir.clone(), id });
+        self.start(Job::Copy { dir: self.dir.clone(), id })
     }
 
-    pub fn create_folder(&mut self) {
-        self.start(Job::Create(self.dir.clone()));
+    pub fn create_folder(&mut self) -> bool {
+        self.start(Job::Create(self.dir.clone()))
     }
 
-    /// One at a time: clicks do not pile up before a folder that does not answer.
-    fn start(&mut self, job: Job) {
-        self.is_busy = self.is_busy || self.send(job);
+    /// One at a time: clicks do not pile up before a folder that does not answer. False if one is still waiting.
+    fn start(&mut self, job: Job) -> bool {
+        if self.is_busy {
+            return false;
+        }
+        self.is_busy = self.send(job);
+        true
     }
 
     fn send(&mut self, job: Job) -> bool {
@@ -122,11 +126,9 @@ impl Themes {
             self.watched = None;
             return;
         }
-        if self.watched.as_ref().is_none_or(|(dir, other)| *dir != self.dir || other != id) {
-            let known = self.found.iter().find(|(other, _)| other == id).map(|(_, found)| match found {
-                Found::Design(design) => Ok(design.clone()),
-                Found::Problem(why) => Err(why.clone()),
-            });
+        // A search that is still under way can find something else than what is known now.
+        if !self.is_busy && self.watched.as_ref().is_none_or(|(dir, other)| *dir != self.dir || other != id) {
+            let known = self.found.iter().find(|(other, _)| other == id).map(|(_, found)| found.clone());
             if self.send(Job::Watch { dir: self.dir.clone(), id: id.to_owned(), known }) {
                 self.watched = Some((self.dir.clone(), id.to_owned()));
                 self.looked = None;
@@ -196,10 +198,15 @@ fn work(jobs: &Receiver<Job>, send: &Sender<News>) {
                         found.insert(at, (chosen, theme));
                     }
                 }
+                if let Some(watch) = watch.as_mut().filter(|watch| watch.dir() == dir) {
+                    if let Some((_, theme)) = found.iter().find(|(id, _)| id == watch.id()) {
+                        watch.reread(theme);
+                    }
+                }
                 News::Read(found)
             }
             Job::Watch { dir, id, known } => {
-                watch = Some(Watch::new(&dir, &id, known));
+                watch = Some(Watch::new(&dir, &id, known.as_ref()));
                 continue;
             }
             Job::Look(now) => {

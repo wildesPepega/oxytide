@@ -705,7 +705,6 @@ pub fn above_buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
-/// Around what is in a dialog.
 pub const DIALOG_MARGIN: f32 = 20.0;
 
 /// Fill and edge of the glass controls (header buttons, tabs): the panel glass with a breath of

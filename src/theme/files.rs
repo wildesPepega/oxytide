@@ -20,7 +20,7 @@ const TOO_LARGE: &str = "the file is larger than 64 KB";
 /// A file's id has no colon, so the two never clash.
 pub const GLASS: &str = "builtin:glass";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Found {
     Design(Arc<Design>),
     Problem(String),
@@ -53,7 +53,6 @@ pub fn find(dir: &Path, id: &str) -> Found {
     }
 }
 
-/// With its text.
 pub fn load(dir: &Path, id: &str) -> Result<(Design, String), Problem> {
     if !is_valid(id) {
         return Err(Problem::of_file("the file name may only have small letters, digits, - and _"));
@@ -148,7 +147,6 @@ pub struct Watch {
     fonts: Vec<Watched>,
     /// The last version that can be used.
     design: Option<Arc<Design>>,
-    /// Its text.
     text: Option<String>,
     /// Why the present version cannot be used.
     problem: Option<String>,
@@ -159,34 +157,51 @@ impl Watch {
     pub const EVERY: Duration = Duration::from_secs(1);
 
     /// `known` is what the search in the folder has found, which can be long ago.
-    pub fn new(dir: &Path, id: &str, known: Option<Result<Arc<Design>, String>>) -> Self {
-        let mut file = Watched { path: path_of(dir, id), seen: None, last: None };
-        let mut text = None;
-        let now = Stamp::of(&file.path);
-        let is_known = match (load(dir, id), &known) {
-            (Ok((design, its_text)), Some(Ok(known))) if design == **known => {
-                text = Some(its_text);
-                true
-            }
-            (Err(problem), Some(Err(known))) => problem.to_string() == *known,
+    pub fn new(dir: &Path, id: &str, known: Option<&Found>) -> Self {
+        let file = Watched { path: path_of(dir, id), seen: None, last: None };
+        let mut watch = Self { dir: dir.to_owned(), id: id.to_owned(), file, fonts: Vec::new(), design: None, text: None, problem: None, next: None };
+        if let Some(known) = known {
+            watch.compare_with(known);
+        }
+        watch
+    }
+
+    /// Another search has found this. A broken version is still to be reported if no check has done so.
+    pub fn reread(&mut self, found: &Found) {
+        let reported = self.file.seen.clone();
+        self.compare_with(found);
+        if self.problem.is_some() && self.file.seen != reported {
+            self.file.seen = None;
+        }
+    }
+
+    /// From now on, a version is another one if it differs from `known`.
+    fn compare_with(&mut self, known: &Found) {
+        let now = Stamp::of(&self.file.path);
+        let now_there = load(&self.dir, &self.id);
+        let is_known = match (&now_there, known) {
+            (Ok((design, _)), Found::Design(known)) => *design == **known,
+            (Err(problem), Found::Problem(known)) => problem.to_string() == *known,
             _ => false,
         };
-        if is_known {
-            (file.seen, file.last) = (now.clone(), now);
+        (self.file.seen, self.file.last) = if is_known { (now.clone(), now) } else { (None, None) };
+        match known {
+            Found::Design(design) => {
+                (self.design, self.problem) = (Some(design.clone()), None);
+                self.text = now_there.ok().filter(|_| is_known).map(|(_, text)| text);
+            }
+            Found::Problem(why) => self.problem = Some(why.clone()),
         }
-        let (design, problem) = match known {
-            Some(Ok(design)) => (Some(design), None),
-            Some(Err(why)) => (None, Some(why)),
-            None => (None, None),
-        };
-        let mut watch = Self { dir: dir.to_owned(), id: id.to_owned(), file, fonts: Vec::new(), design, text, problem, next: None };
-        watch.watch_fonts();
-        watch
+        self.watch_fonts();
     }
 
     fn watch_fonts(&mut self) {
         let names = self.design.iter().flat_map(|design| design.fonts.file_names());
         self.fonts = names.map(|name| Watched::new(self.dir.join(name))).collect();
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn id(&self) -> &str {
@@ -405,11 +420,7 @@ pub mod tests {
     impl Used {
         fn new(name: &str, files: &[(&str, &[u8])]) -> Self {
             let folder = Folder::new(name, files);
-            let known = discover(&folder.0).into_iter().find(|(id, _)| id == "used").map(|(_, found)| match found {
-                Found::Design(design) => Ok(design),
-                Found::Problem(why) => Err(why),
-            });
-            let mut watch = Watch::new(&folder.0, "used", known);
+            let mut watch = Watch::new(&folder.0, "used", Some(&find(&folder.0, "used")));
             let now = Instant::now();
             for second in 0..3 {
                 assert!(watch.check(now + SECOND * second).is_none(), "nothing has changed");
@@ -490,12 +501,26 @@ pub mod tests {
     #[test]
     fn a_change_between_the_search_and_the_choice_is_seen() {
         let folder = Folder::new("between", &[("used.toml", NEW)]);
-        let Some((_, Found::Design(old))) = discover(&folder.0).pop() else { panic!("it is valid") };
+        let old = find(&folder.0, "used");
         fs::write(folder.0.join("used.toml"), OLD).unwrap();
-        let mut watch = Watch::new(&folder.0, "used", Some(Ok(old)));
+        let mut watch = Watch::new(&folder.0, "used", Some(&old));
         let now = Instant::now();
         assert!(watch.check(now).is_none());
         assert_eq!(watch.check(now + SECOND).expect("nothing has changed").unwrap().name, "Mini");
+    }
+
+    #[test]
+    fn the_last_good_text_is_that_of_the_last_good_design() {
+        let mut used = Used::new("good-text", &[("used.toml", NEW.as_bytes())]);
+        assert_eq!(used.watch.good().unwrap().1, NEW);
+        used.save("used.toml", OLD);
+        let found = find(&used.folder.0, "used");
+        used.save("used.toml", BROKEN);
+        used.watch.reread(&found);
+        assert_eq!(used.watch.good(), None, "nobody has the text of that design any more");
+        used.save("used.toml", OLD);
+        used.stays();
+        assert_eq!(used.watch.good().unwrap().1, OLD);
     }
 
     #[test]
