@@ -47,7 +47,8 @@ pub fn clean(file: &[u8]) -> Checked<(Vec<u8>, Option<String>)> {
     let font = assemble(&tables);
     let font = FontRef::try_from_slice(&font).map_err(|_| UNREADABLE)?;
     let mut letters = Letters::of(&tables, &font)?;
-    let left_out = letters.leave_out()?;
+    let left_out = [letters.leave_out()?, letters.leave_out_empty()].into_iter().flatten().collect::<Vec<_>>();
+    let left_out = (!left_out.is_empty()).then(|| format!("left out {}", left_out.join(" and ")));
 
     // egui takes a letter that is not in the list from the next font.
     let letters = letter_list(&letters.all);
@@ -157,23 +158,45 @@ impl Letters {
             return Err(fault.of(*letter));
         }
         self.all.retain(|(letter, _)| !faults.iter().any(|(left_out, _)| left_out == letter));
-        Ok(Some(about_left_out(&faults)))
+        let has = |fault| faults.iter().any(|(_, other)| *other == fault);
+        let why = match (has(Fault::TooLarge), has(Fault::TooComplicated)) {
+            (true, true) => "far too large or complicated",
+            (true, false) => "far too large",
+            _ => "too complicated",
+        };
+        let letters: Vec<char> = faults.into_iter().map(|(letter, _)| letter).collect();
+        Ok(Some(count_and_name(&letters, why)))
+    }
+
+    /// The same for those of which nothing can be seen, any number of them. Text would be gone without a word.
+    /// Good fonts have a few empty ones too, in scripts that hardly anyone writes. Nobody has to know of these.
+    fn leave_out_empty(&mut self) -> Option<String> {
+        let mut empty = Vec::new();
+        self.all.retain(|(letter, glyph)| {
+            let stays = self.work[glyph].length > 0.0 || !should_be_visible(*letter);
+            if !stays {
+                empty.push(*letter);
+            }
+            stays
+        });
+        let matters = empty.len() > MOST_LEFT_OUT || empty.iter().any(|letter| is_written_by_the_app(*letter));
+        matters.then(|| count_and_name(&empty, "empty"))
     }
 }
 
-fn about_left_out(faults: &[(char, Fault)]) -> String {
+fn should_be_visible(letter: char) -> bool {
+    // Unicode counts these as letters, but they only fill a place.
+    let is_filler = matches!(letter as u32, 0x115f | 0x1160 | 0x3164 | 0xffa0);
+    (letter.is_alphanumeric() || letter.is_ascii_punctuation()) && !is_filler
+}
+
+fn count_and_name(letters: &[char], why: &str) -> String {
     const NAMED: usize = 4;
-    let has = |fault| faults.iter().any(|(_, other)| *other == fault);
-    let why = match (has(Fault::TooLarge), has(Fault::TooComplicated)) {
-        (true, true) => "far too large or complicated",
-        (true, false) => "far too large",
-        _ => "too complicated",
-    };
-    let count = faults.len();
-    let letters = if count == 1 { "1 letter that is".to_owned() } else { format!("{count} letters that are") };
-    let names: Vec<String> = faults.iter().take(NAMED).map(|(letter, _)| code(*letter)).collect();
+    let count = letters.len();
+    let what = if count == 1 { "1 letter that is".to_owned() } else { format!("{count} letters that are") };
+    let names: Vec<String> = letters.iter().take(NAMED).map(|letter| code(*letter)).collect();
     let more = if count > NAMED { format!(" and {} more", count - NAMED) } else { String::new() };
-    format!("left out {letters} {why} ({}{more})", names.join(", "))
+    format!("{what} {why} ({}{more})", names.join(", "))
 }
 
 /// Returns the font size.
@@ -533,6 +556,55 @@ mod tests {
         for letter in "a ~\u{a0}Äÿ…→".chars() {
             assert!(refused(&font(&['\u{3400}', letter])).contains(&code(letter)), "{letter}");
         }
+    }
+
+    #[test]
+    fn letters_without_an_outline_are_left_out() {
+        // Glyph 1 is a box, and nothing can be seen of the others.
+        let font = |drawn: &str, letters: &str| {
+            let letters: BTreeMap<char, u16> = letters.chars().map(|letter| (letter, 2)).chain(drawn.chars().map(|letter| (letter, 1))).collect();
+            let glyphs = |empty: Vec<u8>| true_type(&letters.clone().into_iter().collect::<Vec<_>>(), &[outline(&[BOX]), empty]);
+            [glyphs(vec![]), glyphs(made_of(&[2])), glyphs(outline(&[[0, 0, 900, 0]]))]
+        };
+        let ascii: String = (' '..='~').collect();
+        for font in font("|", &ascii) {
+            let (clean, left_out) = clean(&font).unwrap();
+            assert_eq!(left_out.unwrap(), "left out 93 letters that are empty (U+0021, U+0022, U+0023, U+0024 and 89 more)");
+            assert_eq!(has(&clean, " Aa0!|"), [true, false, false, false, false, true]);
+            assert_eq!(super::clean(&clean).unwrap(), (clean, None));
+        }
+        for font in font("a", "7é夜") {
+            assert_eq!(clean(&font).unwrap().1.unwrap(), "left out 3 letters that are empty (U+0037, U+00E9, U+591C)");
+        }
+        for font in font("a", "ʗᴽ夜") {
+            let (clean, left_out) = clean(&font).unwrap();
+            assert_eq!((has(&clean, "aʗᴽ夜"), left_out), (vec![true, false, false, false], None));
+        }
+        let of_nature = "\0\t \u{a0}\u{ad}\u{301}\u{115f}\u{1160}\u{2003}\u{200b}\u{200d}\u{2800}\u{3000}\u{3164}\u{fe0f}\u{feff}\u{ffa0}";
+        for font in font("a", of_nature) {
+            let (clean, left_out) = clean(&font).unwrap();
+            assert_eq!(left_out, None);
+            assert!(has(&clean, of_nature).into_iter().all(|is_there| is_there));
+        }
+        for font in font("", &ascii) {
+            assert_eq!(refused(&font), "it has no letters");
+        }
+
+        let program = [vec![14], [drawn_box(), vec![14]].concat()];
+        assert_eq!(clean(&cff(&[('a', 1), ('b', 2)], &program, &[], &[], false)).unwrap().1.unwrap(), "left out 1 letter that is empty (U+0061)");
+        let of_both = true_type(&[('a', 1), ('b', 2), ('夜', 3)], &[outline(&[BOX]), vec![], outline(&[[0, 0, 7001, 900]])]);
+        assert_eq!(clean(&of_both).unwrap().1.unwrap(), "left out 1 letter that is far too large (U+591C) and 1 letter that is empty (U+0062)");
+    }
+
+    #[test]
+    fn any_number_of_letters_can_be_empty() {
+        let letters: Vec<(char, u16)> = std::iter::once(('a', 1)).chain(('\u{20000}'..='\u{2ffff}').chain('\u{4e00}'..='\u{9fff}').map(|letter| (letter, 2))).collect();
+        let mut letters = letters;
+        letters.sort_unstable();
+        let start = Instant::now();
+        let left_out = clean(&true_type(&letters, &[outline(&[BOX]), vec![]])).unwrap().1.unwrap();
+        assert!(left_out.starts_with("left out ") && left_out.contains(" letters that are empty (U+4E00, "), "{left_out}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
     }
 
     #[test]

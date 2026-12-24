@@ -357,7 +357,7 @@ display = { family = "Default" }
 
 The file itself has to be in the themes folder. A link that leads out of it is refused, so that a theme cannot make Oxytide read other files.
 
-If a font cannot be used, Oxytide takes the default font and the theme picker says why. This is the case for files over 5 MB, damaged files, collections (`.ttc`), and fonts with extremely large, high or complicated letters. If at most 16 letters are the problem, Oxytide uses the font without them, and the picker names the first four. It never leaves out letters that it writes itself, such as A to Z: if one of those is far too large, it refuses the whole font. Letters that a font does not have come from the default font, and so do the icons. If the letters do not fit into the memory that the graphics card has for them, that screen gets the default font as well.
+If a font cannot be used, Oxytide takes the default font and the theme picker says why. This is the case for files over 5 MB, damaged files, collections (`.ttc`), and fonts with extremely large, high or complicated letters. If at most 16 letters are the problem, Oxytide uses the font without them, and the picker names the first four. It never leaves out letters that it writes itself, such as A to Z: if one of those is far too large, it refuses the whole font. Letters that a font does not have come from the default font, and so do the icons. The same goes for letters, digits and ASCII signs that are empty in the font, so that nothing of them can be seen. The picker names them if Oxytide writes one of them itself, or if there are more than 16. If the letters do not fit into the memory that the graphics card has for them, that screen gets the default font as well.
 
 ### What a design leaves out
 

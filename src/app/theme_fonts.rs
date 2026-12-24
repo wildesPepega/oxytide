@@ -363,6 +363,20 @@ size = 40
     }
 
     #[test]
+    fn letters_that_a_font_leaves_empty_are_drawn_in_the_default_font() {
+        let letters: Vec<(char, u16)> = (' '..='~').map(|letter| (letter, if letter == '|' { 1 } else { 2 })).collect();
+        let (mut test, _folder) = with_fonts("empty-letters", &[("a.ttf", true_type(&letters, &[outline(&[[20, -180, 980, 780]]), vec![]]))], VIEWS);
+        test.wait_for_fonts();
+        let drawn = |test: &TestApp, text: &str| {
+            let galley = test.ctx.fonts(|fonts| fonts.layout_no_wrap(text.into(), FontId::new(14.0, FontFamily::Proportional), Color32::WHITE));
+            galley.rows.iter().map(|row| row.visuals.mesh.vertices.len() / 4).sum::<usize>()
+        };
+        assert!(has_own(&test));
+        assert_eq!((drawn(&test, "Reload"), drawn(&test, "1:40"), drawn(&test, "|")), (6, 4, 1));
+        assert!(problems(&mut test).contains("a.ttf: left out 93 letters that are empty"));
+    }
+
+    #[test]
     fn other_fonts_make_everything_be_measured_again() {
         let fit = VIEWS.replace("size = 40", "size = \"fit\"") + "[main.controls]\n";
         let (mut test, folder) = with_fonts("measured-again", &[("text.ttf", real()), ("strong.ttf", real())], &fit);
