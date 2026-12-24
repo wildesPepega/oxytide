@@ -17,6 +17,9 @@ const LARGEST: f32 = 64.0;
 /// The font texture with the fonts of a theme is at most this wide and high. One frame can fill it before
 /// anyone can look, so its square is what a theme can take in memory.
 const LARGEST_SIDE: usize = 8192;
+/// If this many frames in a row fill the texture, the second pass of each can hold the letters and the first
+/// one of the next cannot. Nothing would end that. Fast scrolling fills it a few times as well.
+const MOST_FILLED: usize = 8;
 
 pub(super) struct ThemeFonts {
     design: Arc<Design>,
@@ -34,6 +37,8 @@ pub(super) struct ThemeFonts {
     /// The font texture of this screen is too small for them.
     no_room: bool,
     was_full: bool,
+    /// Frames in a row whose first pass has filled the texture.
+    filled: usize,
 }
 
 impl ThemeFonts {
@@ -48,6 +53,7 @@ impl ThemeFonts {
             screen: (1.0, 2048),
             no_room: false,
             was_full: false,
+            filled: 0,
         }
     }
 
@@ -126,8 +132,10 @@ impl ThemeFonts {
             return true;
         }
         if !self.must_check && (Arc::ptr_eq(&self.design, design) || design.fonts.are_known(&self.design.fonts)) {
+            // There can be room for the same fonts in another design.
+            let is_new = !Arc::ptr_eq(&self.design, design);
             self.design = design.clone();
-            return false;
+            return is_new;
         }
         if self.check.is_none() {
             self.must_check = false;
@@ -138,7 +146,7 @@ impl ThemeFonts {
                 crate::wake::wake();
             };
             if let Err(error) = std::thread::Builder::new().name("theme-fonts".into()).spawn(check) {
-                eprintln!("Theme fonts: {error}");
+                log::warn!("theme fonts: {error}");
             }
             self.check = Some((design.clone(), files));
         }
@@ -172,7 +180,7 @@ impl App {
     /// Before anything is drawn. If this returns false, nothing can be drawn in this pass.
     pub(super) fn follow_theme_fonts(&mut self, ctx: &egui::Context) -> bool {
         if std::mem::take(&mut self.fonts.are_new) {
-            self.fonts.was_full = false;
+            (self.fonts.was_full, self.fonts.filled) = (false, 0);
             self.large_text = LargeText::default();
             self.lyrics_view.forget_layout();
             self.drawer_lyrics.forget_layout();
@@ -202,6 +210,9 @@ impl App {
         let (rows, side) = (used_rows(ctx), ctx.fonts(|fonts| fonts.max_texture_side()));
         // egui draws everything again in every frame that starts with more than its own limit.
         let is_full = rows as f32 > FULL * side as f32 || rows * side > TEXTURE_LIMIT;
+        if ctx.output(|output| output.num_completed_passes) == 0 {
+            self.fonts.filled = if is_full { self.fonts.filled + 1 } else { 0 };
+        }
         if !is_full {
             self.fonts.was_full = false;
             return;
@@ -210,7 +221,7 @@ impl App {
         empty_texture(ctx);
         self.large_text.texture_is_empty();
         ctx.request_discard("the font texture was full");
-        if std::mem::replace(&mut self.fonts.was_full, true) {
+        if std::mem::replace(&mut self.fonts.was_full, true) || self.fonts.filled == MOST_FILLED {
             self.fonts.no_room = true;
             self.fonts.set(ctx);
         }
@@ -234,7 +245,7 @@ mod tests {
     use crate::model::{Lyrics, Track};
     use crate::theme::files::tests::Folder;
     use crate::theme::read::read;
-    use crate::theme::test_fonts::{boxes, outline, outlined, real, sized_boxes, true_type};
+    use crate::theme::test_fonts::{boxes, edited, outline, outlined, real, sized_boxes, true_type};
     use crate::ui::{self, icons};
 
     const VIEWS: &str = r#"[main]
@@ -584,6 +595,86 @@ size = 40
             }
         }
         assert!((40..88).contains(&own), "{own} of 88 have their own fonts");
+    }
+
+    /// Boxes that are `size` thousandths of the font size wide and high, each this far from the last one.
+    fn overlapping(size: i16, advance: u16) -> Vec<u8> {
+        let letters: Vec<(char, u16)> = ('!'..='\u{24f}').chain('\u{4e00}'..='\u{9fff}').map(|letter| (letter, 1)).collect();
+        edited(&true_type(&letters, &[outline(&[[0, 0, size, size]])]), b"hmtx", |hmtx| {
+            hmtx.chunks_mut(4).for_each(|glyph| glyph[..2].copy_from_slice(&advance.to_be_bytes()));
+        })
+    }
+
+    #[test]
+    fn letters_that_nearly_fit_are_not_drawn_twice_in_every_frame() {
+        // On this screen, only the second pass of a frame can hold them.
+        const LARGE: &str = r#"[main]
+columns = ["1fr", "300"]
+rows = ["1fr", "250", "250", "60", "60", "60", "44"]
+layout = """
+content queue
+title title
+artist artist
+time time
+lyrics lyrics
+controls controls
+settings settings
+"""
+[main.title]
+font = "strong"
+size = "fit"
+[main.artist]
+font = "display"
+size = "fit"
+[main.time]
+font = "display"
+size = 100
+[main.lyrics]
+style = "line"
+font = "text"
+size = 100
+"#;
+        let font = overlapping(1700, 50);
+        let (mut test, _folder) = with_fonts("nearly", &[("a.ttf", font.clone()), ("b.ttf", font.clone()), ("c.ttf", font)], LARGE);
+        (test.texture_side, test.pixels_per_point) = (16384, 3.3);
+        test.wait_for_fonts();
+        test.open_songs(40);
+        (test.app.cfg.sidebar_expanded, test.app.queue_open) = (true, true);
+        test.app.open_playlist.as_mut().unwrap().tracks = (300..340).map(chinese_song).collect();
+        test.app.queue = (400..440).map(chinese_song).collect();
+        test.app.current = Some(chinese_song(200));
+        let again = (0..MOST_FILLED + 6).map(|_| !test.frame(vec![]).font_images.is_empty()).collect::<Vec<_>>();
+        assert_eq!(again[MOST_FILLED + 3..], [false; 3], "{again:?}");
+        assert!(again[..MOST_FILLED - 1].iter().all(|again| *again), "another scene is needed here: {again:?}");
+        assert!(!has_own(&test) && problems(&mut test).contains("do not fit into the font texture"));
+    }
+
+    #[test]
+    fn a_change_of_the_theme_can_make_room_for_its_fonts() {
+        let theme = |main: &str| format!("format = 2\nname = \"Own\"\n[fonts]\ntext = {{ family = \"a.ttf\" }}\n{main}");
+        let large = theme(VIEWS);
+        let small = theme(&VIEWS.replace("content queue", "content content"));
+        let folder = Folder::new("makes-room", &[("own.toml", large.as_bytes()), ("a.ttf", &overlapping(1600, 300))]);
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        (test.texture_side, test.pixels_per_point) = (2048, 3.0);
+        test.app.themes.dir = folder.0.clone();
+        test.app.cfg.theme = "own".into();
+        test.app.themes.read("own");
+        test.wait_for_themes();
+        test.wait_for_fonts();
+        test.open_songs(40);
+        test.app.open_playlist.as_mut().unwrap().tracks = (100..140).map(chinese_song).collect();
+        test.app.queue = (1..40).map(chinese_song).collect();
+        test.app.queue_open = true;
+        test.after_seconds(2);
+        test.frame(vec![]);
+        assert!(!has_own(&test), "another scene is needed here");
+        std::fs::write(folder.0.join("own.toml"), small).unwrap();
+        test.after_seconds(2);
+        for _ in 0..4 {
+            test.frame(vec![]);
+        }
+        assert!(has_own(&test) && test.app.fonts.problems(&test.app.design).is_empty());
     }
 
     #[test]
