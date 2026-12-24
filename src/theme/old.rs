@@ -144,7 +144,7 @@ pub(super) fn readable(
         ]
     });
     let mean = wallpaper.iter().map(|c| color::luminance(*c)).sum::<f32>() / 3.0;
-    let light = light.unwrap_or(((mean - 0.18) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let light = light.filter(|light| !light.is_nan()).unwrap_or(((mean - 0.18) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
     (Song { accent, tint, light }, wallpaper)
 }
 
@@ -189,6 +189,18 @@ mod tests {
         assert_eq!(t.wallpaper[2], Color32::from_rgb(0xb2, 0x1f, 0x1f));
         assert!((t.light - 0.3).abs() < 1e-6);
         assert!(parse("x", &MINIMAL.replace("]\n", "]\nwallpaper = []\n").replace("[colors]\naccent", "[colors]\nwallpaper = []\naccent")).is_err());
+    }
+
+    #[test]
+    fn the_light_of_a_theme_is_always_a_share() {
+        let light = |value: &str| parse("light", &format!("{MINIMAL}light = {value}\n")).unwrap().light;
+        let worked_out = parse("mini", MINIMAL).unwrap().light;
+        for (value, expected) in
+            [("nan", worked_out), ("-nan", worked_out), ("inf", 1.0), ("-inf", 0.0), ("1e300", 1.0), ("7", 1.0), ("-2", 0.0), ("0.3", 0.3)]
+        {
+            let light = light(value);
+            assert!((light - expected).abs() < 1e-6, "{value}: {light}");
+        }
     }
 
     #[test]
