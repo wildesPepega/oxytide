@@ -5,7 +5,7 @@ pub mod layout;
 pub mod old;
 pub mod parts;
 pub mod read;
-mod reader;
+pub mod reader;
 
 use std::cell::Cell;
 

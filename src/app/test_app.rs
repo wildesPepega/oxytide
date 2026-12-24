@@ -1,6 +1,8 @@
 //! The whole app for tests, drawn without a window. Nobody listens to its channels, and nothing of
 //! the person who runs the tests is read or written.
 
+use std::time::{Duration, Instant};
+
 use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2};
 use tokio::sync::mpsc::Receiver;
 
@@ -74,6 +76,8 @@ impl TestApp {
         self.time += 0.1;
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.window));
         let mut input = egui::RawInput { screen_rect, events, time: Some(self.time), focused: true, ..Default::default() };
+        // On Wayland, the app would sleep until a screen is ready for the next frame.
+        self.app.frame_at = Instant::now() - Duration::from_secs(1);
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
         Drawn { shapes: output.shapes, repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay }
@@ -109,7 +113,7 @@ pub fn song(id: u64) -> Track {
 pub struct Drawn {
     pub shapes: Vec<egui::epaint::ClippedShape>,
     /// How soon the app wants to draw again.
-    pub repaint: std::time::Duration,
+    pub repaint: Duration,
 }
 
 impl Drawn {

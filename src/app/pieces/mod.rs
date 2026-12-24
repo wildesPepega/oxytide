@@ -3,6 +3,8 @@
 mod detail;
 mod header;
 mod library;
+#[cfg(test)]
+mod odd_designs;
 mod player;
 mod queue;
 
@@ -486,6 +488,26 @@ mod tests {
         test.click(PLAY);
         assert!(!test.app.playing, "the play button was missed");
         assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn play_can_be_clicked_in_every_window() {
+        for window in [(960.0, 600.0), (480.0, 300.0), (400.0, 240.0), (300.0, 200.0), (200.0, 160.0)] {
+            for detail in [false, true] {
+                let mut test = TestApp::new(window.into());
+                test.app.now_open = detail;
+                // While a song loads, the app itself remembers whether it is to play.
+                test.app.loading = Some(2);
+                test.app.autoplay = true;
+                test.frame(vec![]);
+                let drawn = test.frame(vec![]);
+                let play = only(&drawn, crate::ui::icons::PAUSE).center();
+                assert!(Rect::from_min_size(Pos2::ZERO, window.into()).contains(play), "{window:?}: {play:?}");
+                test.click(play);
+                assert!(!test.app.playing, "{window:?}, detail view {detail}: missed at {play:?}");
+                assert_eq!(test.app.now_open, detail, "{window:?}");
+            }
+        }
     }
 
     #[test]

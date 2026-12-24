@@ -2923,7 +2923,7 @@ impl App {
                     .inner_margin(egui::Margin::same(8))
                     .shadow(ui.visuals().popup_shadow)
                     .show(ui, |ui| {
-                        ui.set_width(field.width() - 16.0);
+                        ui.set_width((field.width() - 16.0).max(0.0));
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
                             ui.add_space(8.0);
