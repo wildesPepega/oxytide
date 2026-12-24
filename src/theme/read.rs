@@ -560,7 +560,8 @@ settings
             What::Piece(Piece { element: Element::Nav, .. }) => vec2(72.0 + 164.0 * open, 0.0),
             What::Piece(Piece { element: Element::Queue, .. }) => vec2(if queue { 330.0 } else { 0.0 }, 0.0),
             What::Piece(Piece { options: Options::Cover { size, .. }, .. }) => {
-                Vec2::splat(size.fixed(room.min_elem(), window).expect("a cover has a size"))
+                let side = room.min_elem();
+                Vec2::splat(size.fixed(side, window).expect("a cover has a size").min(side))
             }
             _ => vec2(50.0, 18.0),
         };
@@ -680,7 +681,7 @@ settings
         area.min.y += 38.0 + 13.0;
 
         let left_w = area.width() * 0.5;
-        let size = (left_w - 40.0).min(area.height() - 110.0).clamp(180.0, 620.0);
+        let size = (left_w - 40.0).min(area.height() - 110.0).min(620.0);
         let block_h = size + 96.0;
         let top = area.top() + ((area.height() - block_h) * 0.5).max(0.0);
         let cover_rect = Rect::from_min_size(pos2(area.left() + (left_w - size) * 0.5, top), vec2(size, size));
@@ -736,7 +737,7 @@ settings
 
         let detail = &glass.detail.wide;
         assert_eq!(group(detail, "card").1.background, role(Role::PanelClear));
-        let size = Size::Clamp(Length::Points(180.0), Length::Percent(100.0), Length::Points(620.0));
+        let size = Size::Fixed(Length::Points(620.0));
         assert_eq!(piece(detail, "cover-large").options, Options::Cover { size, effects: true });
     }
 
@@ -1282,7 +1283,7 @@ settings
         assert_eq!(cover("").unwrap().style.radius, Some(16.0));
         assert_eq!(
             cover("size = \"1fr\"").unwrap_err().to_string(),
-            "line 13: \"1fr\" is not the size of a cover, write it like 56, \"80%\" or \"clamp(180, 100%, 620)\""
+            "line 13: \"1fr\" is not the size of a cover, write it like 56, \"80%\" or \"clamp(180, 50%, 620)\""
         );
         assert_eq!(cover("effects = 1").unwrap_err().to_string(), "line 13: \"effects\" must be true or false");
         assert_eq!(

@@ -21,7 +21,10 @@ use crate::ui;
 pub use header::HEADER_HEIGHT;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 
-const QUEUE_WIDTH: f32 = 330.0;
+/// Without its padding.
+const QUEUE_WIDTH: f32 = 310.0;
+/// How far the scroll bar of the page lies out in the padding, if there is that much.
+const SCROLL_BAR_REACH: f32 = 18.0;
 
 #[derive(Default)]
 pub struct PieceRects {
@@ -158,16 +161,16 @@ impl App {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
                         child.set_clip_rect(around.card);
                     }
-                    self.draw_piece(&mut child, piece, around.click == Some(Click::Detail) && around.hovered);
+                    self.draw_piece(&mut child, piece, rect, around.click == Some(Click::Detail) && around.hovered);
                 }
             }
         }
     }
 
-    /// `opens`: the pointer is where a click opens the detail view.
-    fn draw_piece(&mut self, ui: &mut Ui, piece: &Piece, opens: bool) {
+    /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
+    fn draw_piece(&mut self, ui: &mut Ui, piece: &Piece, cell: Rect, opens: bool) {
         match (&piece.element, &piece.options) {
-            (Element::Content, _) => self.piece_content(ui),
+            (Element::Content, _) => self.piece_content(ui, cell),
             (Element::Nav, _) => self.piece_nav(ui),
             (Element::Home, _) => self.piece_home(ui),
             (Element::Search, _) => self.piece_search(ui),
@@ -195,12 +198,13 @@ impl App {
             // Tracks add up to a hair less than asked for, and the text would end in "…".
             vec2((size.x + 0.01).min(inner.x), size.y)
         };
+        let as_high_as_the_room = |width: f32| vec2(width + (room.x - inner.x), room.y);
         let size = match (&piece.element, &piece.options) {
             (Element::Nav, _) => {
-                return vec2(LIBRARY_COLLAPSED + (LIBRARY_EXPANDED - LIBRARY_COLLAPSED) * self.sidebar_t, room.y);
+                return as_high_as_the_room(LIBRARY_COLLAPSED + (LIBRARY_EXPANDED - LIBRARY_COLLAPSED) * self.sidebar_t);
             }
-            (Element::Queue, _) if self.queue_open => return vec2(QUEUE_WIDTH, room.y),
-            (Element::Content, _) => inner,
+            (Element::Queue, _) if self.queue_open => return as_high_as_the_room(QUEUE_WIDTH),
+            (Element::Content, _) => return room,
             (Element::Home | Element::Settings, _) => Vec2::splat(HEADER_HEIGHT),
             (Element::Search, _) => vec2(inner.x, HEADER_HEIGHT),
             (Element::Cover, Options::Cover { size, .. }) => {
@@ -272,14 +276,15 @@ impl App {
         }
     }
 
-    fn piece_content(&mut self, ui: &mut Ui) {
-        // little side padding here: the scrollbar sits near the card edge,
-        // the content gets its own margin inside the scroll area
-        let pad = egui::Margin::symmetric(18, 0);
+    fn piece_content(&mut self, ui: &mut Ui, cell: Rect) {
+        let page = ui.max_rect();
+        let reach = |padding: f32| padding.clamp(0.0, SCROLL_BAR_REACH) as i8;
+        let pad = egui::Margin { left: reach(page.left() - cell.left()), right: reach(cell.right() - page.right()), top: 0, bottom: 0 };
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(page + pad));
         egui::ScrollArea::vertical()
             .id_salt(("main_scroll", self.view as u8))
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show(&mut ui, |ui| {
                 egui::Frame::new().inner_margin(pad).show(ui, |ui| match self.view {
                     Page::Search => self.search_view(ui),
                     Page::Playlists => self.playlists_view(ui),
@@ -545,7 +550,53 @@ mod tests {
         assert!(test.frame(vec![]).contains("Next up"));
         let open = test.app.rects.settings.unwrap();
         // The button starts its column, and only the queue makes that one wider.
-        assert_eq!((closed.right(), open.left()), (WINDOW.x, WINDOW.x - 330.0));
+        assert_eq!((closed.right(), open.left()), (WINDOW.x, WINDOW.x - 310.0));
+    }
+
+    #[test]
+    fn library_and_queue_are_wider_with_more_padding() {
+        // Where the column between them starts and ends.
+        let between = |nav: f32, queue: f32| {
+            let ends = ["start", "end"].map(|align| {
+                let mut test = themed(&format!(
+                    "columns = [\"auto\", \"1fr\", \"auto\"]\nrows = [\"44\", \"1fr\", \"88\"]\n\
+                     layout = \"\"\"\nnav settings queue\nnav content queue\nnav controls queue\n\"\"\"\n\
+                     [main.settings]\nalign = \"{align}\"\n[main.nav]\npadding = [12, {nav}]\n[main.queue]\npadding = [12, {queue}]"
+                ));
+                test.app.queue_open = true;
+                let drawn = test.frame(vec![]);
+                let chevron = only(&drawn, crate::ui::icons::CARET_DOUBLE_RIGHT);
+                assert!((chevron.center().x - (56.0 + 2.0 * nav) / 2.0).abs() < 1.0, "{chevron:?} is not in the middle");
+                test.app.rects.settings.unwrap()
+            });
+            (ends[0].left(), WINDOW.x - ends[1].right())
+        };
+        assert_eq!(between(8.0, 10.0), (72.0 + 12.0, 330.0 + 12.0));
+        assert_eq!(between(30.0, 40.0), (116.0 + 12.0, 390.0 + 12.0));
+        assert_eq!(between(0.0, 0.0), (56.0 + 12.0, 310.0 + 12.0));
+    }
+
+    #[test]
+    fn the_padding_of_the_page_is_what_the_file_says() {
+        // How far the page and the scroll bar are from the edge; Glass has 26 and 10.
+        for (padding, bar) in [(26.0, 10.0), (40.0, 24.0), (10.0, 2.0), (0.0, 2.0)] {
+            let mut test = themed(&format!(
+                "rows = [\"1fr\", \"88\"]\ncolumns = [\"1fr\", \"44\"]\nlayout = \"content content\\ncontrols settings\"\n\
+                 [main.content]\npadding = [18, {padding}]"
+            ));
+            test.open_songs(100);
+            test.frame(vec![]);
+            let drawn = test.frame(vec![Event::PointerMoved(pos2(700.0, 400.0))]);
+            let rects = || drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) => Some(shape.rect),
+                _ => None,
+            });
+            // The song that plays is marked over the whole width.
+            let row = rects().find(|rect| rect.height() == 54.0).unwrap();
+            assert_eq!((row.left(), WINDOW.x - row.right()), (padding, padding));
+            let right = rects().filter(|rect| rect.width() < 12.0 && rect.height() > 200.0).map(|rect| rect.right()).fold(0.0, f32::max);
+            assert_eq!(WINDOW.x - right, bar, "{padding}");
+        }
     }
 
     #[test]

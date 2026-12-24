@@ -12,9 +12,9 @@ use crate::model::Playlist;
 use crate::theme::{color, look};
 use crate::ui::{self, icons, pointer_on_hover};
 
-/// Library width with covers only, and with names.
-pub const LIBRARY_COLLAPSED: f32 = 72.0;
-pub const LIBRARY_EXPANDED: f32 = 236.0;
+/// Library width with covers only, and with names, both without its padding.
+pub const LIBRARY_COLLAPSED: f32 = 56.0;
+pub const LIBRARY_EXPANDED: f32 = 220.0;
 
 impl App {
     /// Liked songs first, then the user's own playlists. Collapsed
@@ -43,7 +43,7 @@ impl App {
         } else {
             (icons::CARET_DOUBLE_RIGHT, "Expand library")
         };
-        let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + (LIBRARY_COLLAPSED - 16.0) / 2.0, row.center().y), button);
+        let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + LIBRARY_COLLAPSED / 2.0, row.center().y), button);
         let toggle = ui::round_icon_button(ui, ui.id().with("toggle"), chevron, icon).on_hover_text(tip).clicked();
         if t > 0.3 {
             let fade = |c: Color32| color::with_alpha(c, (((t - 0.3) / 0.7).clamp(0.0, 1.0) * 255.0) as u8);
@@ -144,6 +144,12 @@ impl App {
     }
 }
 
+/// The cover in a row, in the middle of the collapsed library.
+fn art_rect(row: egui::Rect) -> egui::Rect {
+    let side = 46.0;
+    egui::Rect::from_min_size(row.min + egui::vec2((LIBRARY_COLLAPSED - side) / 2.0, 6.0), egui::Vec2::splat(side))
+}
+
 /// The home entry at the top of the library: a tile like the covers below it, with its name when open.
 fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
     let l = look();
@@ -156,8 +162,7 @@ fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
     } else if hovered {
         ui.painter().rect_filled(rect, l.round(10.0), l.card);
     }
-    let art_x = ((LIBRARY_COLLAPSED - 16.0 - 46.0) * 0.5).floor();
-    let art = egui::Rect::from_min_size(rect.min + egui::vec2(art_x, 6.0), egui::vec2(46.0, 46.0));
+    let art = art_rect(rect);
     let fill = if active { color::with_alpha(l.accent, 46) } else { l.card_hover };
     ui.painter().rect_filled(art, l.round(8.0), fill);
     ui.painter().rect_stroke(art, l.round(8.0), egui::Stroke::new(l.border, if active { color::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
@@ -201,9 +206,7 @@ fn library_row(
     } else if hovered {
         ui.painter().rect_filled(rect, l.round(10.0), l.card);
     }
-    // centred in the collapsed sidebar: (72 − 2 × 8 padding − 46) / 2
-    let art_x = ((LIBRARY_COLLAPSED - 16.0 - 46.0) * 0.5).floor();
-    let art = egui::Rect::from_min_size(rect.min + egui::vec2(art_x, 6.0), egui::vec2(46.0, 46.0));
+    let art = art_rect(rect);
     let collapsed = reveal < 0.5;
     // the dimming and the play button belong to the cover alone
     let over_art = ui.rect_contains_pointer(art);

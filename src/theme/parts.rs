@@ -140,7 +140,8 @@ pub struct Piece {
 pub enum Options {
     None,
     Cover {
-        /// The longest side, never `auto` or `fr`; `%` is of the smaller side of the room.
+        /// The longest side, never `auto` or `fr`; `%` is of the smaller side of the room, and a cover
+        /// does not get larger than that.
         size: Size,
         effects: bool,
     },
@@ -279,7 +280,7 @@ impl<'a> Reader<'a> {
         match self.size(entry)? {
             size @ (Size::Fixed(_) | Size::Clamp(..)) => Ok(size),
             _ => {
-                let example = "write it like 56, \"80%\" or \"clamp(180, 100%, 620)\"";
+                let example = "write it like 56, \"80%\" or \"clamp(180, 50%, 620)\"";
                 let text = format!("\"{}\" is not the size of a cover, {example}", self.string(entry)?);
                 Err(self.problem(entry.value_at(), text))
             }

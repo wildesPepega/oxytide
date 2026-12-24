@@ -34,7 +34,7 @@ padding = [12, 8]
 
 [main.content]
 background = "panel"
-padding = [18, 8]
+padding = [18, 26]
 
 [main.queue]
 background = "panel"
@@ -140,16 +140,22 @@ style = "switch"
 [detail.art]
 valign = "center"
 padding = [7, 20, 11, 20]
-row_gap = 16
-columns = ["1fr", "auto(cover-large)", "1fr"]
-rows = ["auto", "76"]
+# The second column is as wide as the widest thing that is in it alone: the cover, or the empty
+# group below it in a low window. The words also cover a column without width, so they do not count.
+columns = ["1fr", "auto", "0", "1fr"]
+rows = ["auto", "16", "76"]
 layout = """
-. cover-large .
-. words-large .
+. cover-large .           .
+. at-least    .           .
+. words-large words-large .
 """
 
+[detail.at-least]
+columns = ["180"]
+layout = "."
+
 [detail.cover-large]
-size = "clamp(180, 100%, 620)"
+size = 620
 radius = 14
 effects = true
 

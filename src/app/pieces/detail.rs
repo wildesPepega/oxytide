@@ -351,9 +351,31 @@ mod tests {
 
     #[test]
     fn a_low_window_keeps_the_large_cover_inside() {
-        for (window, size) in [((960.0, 600.0), Some(223.0)), ((700.0, 500.0), Some(123.0)), ((480.0, 300.0), None)] {
-            let mut test = open(TestApp::new(window.into()));
+        // The window, the cover, and the room for the words.
+        let windows = [
+            ((960.0, 600.0), Some(223.0), 223.0),
+            ((700.0, 500.0), Some(123.0), 180.0),
+            // 960 × 600 and 1080 × 720 at an interface size of 125 and 150 %
+            ((768.0, 480.0), Some(103.0), 180.0),
+            ((640.0, 400.0), None, 180.0),
+            ((720.0, 480.0), Some(103.0), 180.0),
+            // Half of the card without its padding: 180 do not fit there.
+            ((480.0, 300.0), None, 162.0),
+        ];
+        for (window, size, words) in windows {
+            let mut test = TestApp::new(window.into());
+            test.app.current.as_mut().unwrap().title = "Bohemian Rhapsody and more".into();
+            let mut test = open(test);
             let drawn = test.frame(vec![]);
+            let titles: Vec<(Rect, Rect)> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.job.sections[0].format.font_id.size == super::TITLE => {
+                    Some((Rect::from_min_size(text.pos, text.galley.size()), clipped.clip_rect))
+                }
+                _ => None,
+            }).collect();
+            let [(title, clip)] = titles[..] else { panic!("{window:?}: {titles:?}") };
+            // It ends in "…", at most two letters before the edge.
+            assert!(title.width() <= words + 0.1 && title.width() > words - 40.0, "{window:?}: {title:?}, not {words} wide");
             // Without a picture a cover is a plain square, larger than everything else that is one.
             let covers: Vec<Rect> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
                 Shape::Rect(shape) if (shape.rect.width() - shape.rect.height()).abs() < 0.1 && shape.rect.width() > 60.0 => Some(shape.rect),
@@ -362,6 +384,9 @@ mod tests {
             let inner = Rect::from_min_max(pos2(38.0, 86.0), pos2(window.0 - 38.0, window.1 - 130.0));
             assert!(covers.iter().all(|cover| inner.contains_rect(*cover)), "{window:?}: {covers:?}, not in {inner:?}");
             assert_eq!(covers.first().map(|cover| cover.width().round()), size, "{window:?}");
+            assert!(covers.iter().all(|cover| (cover.left() - title.left()).abs() < 0.1), "{window:?}: {covers:?} and {title:?}");
+            let seen = title.intersect(clip);
+            assert!(seen.is_positive() && inner.expand(4.0).contains_rect(seen), "{window:?}: {seen:?}, not in {inner:?}");
         }
     }
 
