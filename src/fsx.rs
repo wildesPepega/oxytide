@@ -168,6 +168,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_file_never_replaces_another() {
+        let dir = std::env::temp_dir().join(format!("oxytide-new-{}", std::process::id()));
+        let path = dir.join("theme.toml");
+        write_new(&path, b"first").unwrap();
+        assert_eq!(write_new(&path, b"second").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn writes_whole_and_private_files() {
         let dir = std::env::temp_dir().join(format!("oxytide-fsx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

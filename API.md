@@ -21,7 +21,7 @@ A theme is one `.toml` file. It cannot run anything; it only changes colours.
 | Windows | `%APPDATA%\oxytide\themes\`                       |
 | macOS   | `~/Library/Application Support/oxytide/themes/`   |
 
-*Settings → Appearance → Theme → Open themes folder* opens it. After adding or editing a file press *Reload* there, then pick the theme. The file name (without `.toml`) is the theme's id: small letters, digits, `-` and `_` only.
+*Settings → Appearance → Open folder* opens it. *Copy this theme* there puts a copy of the theme in use into the folder and picks it. When you save a change to the theme in use, Oxytide shows it within about two seconds. After adding a file yourself, press *Reload*, then pick the theme. The file name (without `.toml`) is the theme's id: small letters, digits, `-` and `_` only.
 
 ### Format
 

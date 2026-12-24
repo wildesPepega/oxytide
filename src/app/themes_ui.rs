@@ -269,12 +269,15 @@ mod tests {
         fs::write(folder.0.join("other.toml"), "broken").unwrap();
         test.after_seconds(4);
         assert_eq!(toast(&test), "");
+
+        test.app.themes.come_back();
+        let asked = test.app.themes.go_silent();
         test.app.window_hidden = true;
-        fs::write(folder.0.join("own.toml"), OWN.replace("gap = 20", "gap = 30")).unwrap();
-        for _ in 0..30 {
-            test.frame(vec![]);
-        }
-        assert!(!test.app.themes.is_waiting(), "nobody looks while the window is hidden");
+        test.frame(vec![]);
+        assert_eq!(asked(), 0, "nobody looks while the window is hidden");
+        test.app.window_hidden = false;
+        test.frame(vec![]);
+        assert!(asked() > 0);
     }
 
     #[test]
