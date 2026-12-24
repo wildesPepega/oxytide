@@ -175,6 +175,11 @@ impl Piece {
     pub fn has_play(&self) -> bool {
         matches!(&self.options, Options::Controls(buttons) if buttons.contains(&Button::Play))
     }
+
+    pub fn font(&self) -> Font {
+        let default = if matches!(self.element, Element::Title | Element::Lyrics) { Font::Strong } else { Font::Text };
+        self.style.font.unwrap_or(default)
+    }
 }
 
 impl Style {

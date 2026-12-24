@@ -11,7 +11,7 @@ use super::color::{lerp_color, Duo};
 use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What};
 use super::old::{self, CustomTheme};
 use super::parts::{
-    Click, ColorRef, Element, GroupStyle, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
+    Click, ColorRef, Element, Font, GroupStyle, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
 };
 use super::reader::{
     closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
@@ -129,11 +129,11 @@ struct Walk<'a> {
     large_sizes: Vec<LargeSize>,
 }
 
-/// A text size that is above [`LARGE_TEXT`], or can be.
+/// A text size that is above [`LARGE_TEXT`], or can be, in its font.
 #[derive(PartialEq)]
 enum LargeSize {
-    Points(f32),
-    /// Of the element with this name.
+    Points(f32, Font),
+    /// Of the element with this name, which has only one font.
     Fit(String),
 }
 
@@ -508,7 +508,7 @@ impl<'a> Reader<'a> {
     fn check_large_text(&self, walk: &mut Walk<'a>, name: &str, section: &Section<'a>, piece: &Piece) -> Read<()> {
         let Some(entry) = section.get("size") else { return Ok(()) };
         let size = match piece.style.size {
-            Some(TextSize::Points(points)) if points > LARGE_TEXT => LargeSize::Points(points),
+            Some(TextSize::Points(points)) if points > LARGE_TEXT => LargeSize::Points(points, piece.font()),
             Some(TextSize::Fit) => LargeSize::Fit(name.to_owned()),
             _ => return Ok(()),
         };
@@ -519,7 +519,7 @@ impl<'a> Reader<'a> {
         if walk.large_sizes.len() <= MAX_LARGE_SIZES {
             return Ok(());
         }
-        let text = format!("\"size\" is the third text size above {LARGE_TEXT} in this view, two are allowed");
+        let text = format!("\"size\" is the third pair of font and size above {LARGE_TEXT} in this view, two are allowed");
         Err(self.problem(entry.value_at(), text))
     }
 }
@@ -1284,7 +1284,7 @@ settings
         };
         let detail = |layout: &str, all: &[f32]| small(&format!("[detail]\nlayout = \"{layout}\"\n{}", sizes("detail", all)));
         let three = "title-0 title-1 title-2";
-        let problem = |line: usize| format!("line {line}: \"size\" is the third text size above 100 in this view, two are allowed");
+        let problem = |line: usize| format!("line {line}: {THIRD}");
 
         assert_eq!(detail(three, &[400.0, 101.0, 100.5]).unwrap_err().to_string(), problem(17));
         // They count in the order of the layout.
@@ -1504,12 +1504,28 @@ settings
         assert_eq!(small_refused(narrow), "line 17: \"fit\" fills the area, so the column of \"title\" cannot be as large as the text");
     }
 
+    const THIRD: &str = "\"size\" is the third pair of font and size above 100 in this view, two are allowed";
+
+    #[test]
+    fn a_large_size_counts_once_for_every_font() {
+        let detail = |layout: &str, sections: &str| small(&format!("[detail]\nlayout = \"{layout}\"\n{sections}")).map(drop).map_err(|problem| problem.to_string());
+        let text = |name: &str, font: &str| format!("[detail.{name}]\nsize = 200\nfont = \"{font}\"\n");
+        let [one, two, three] = [("title", "text"), ("title-2", "strong"), ("title-3", "display")].map(|(name, font)| text(name, font));
+        assert_eq!(detail("title title-2", &[&*one, &two].concat()), Ok(()));
+        assert_eq!(detail("title title-2 title-3", &[&*one, &two, &three].concat()), Err(format!("line 19: {THIRD}")));
+        assert_eq!(detail("title title-2 title-3", &[&*one, &two, &text("title-3", "strong")].concat()), Ok(()));
+        // Without one in the file, a title is "strong" and an artist "text".
+        let plain = "[detail.title]\nsize = 200\n[detail.artist]\nsize = 200\n";
+        assert_eq!(detail("title artist title-2", &[plain, &two].concat()), Ok(()));
+        assert_eq!(detail("title artist title-3", &[plain, &three].concat()), Err(format!("line 17: {THIRD}")));
+    }
+
     #[test]
     fn a_fitted_text_is_one_of_the_two_large_sizes() {
         let detail = |layout: &str, sections: &str| small(&format!("[detail]\nlayout = \"{layout}\"\n{sections}")).map(drop).map_err(|problem| problem.to_string());
         let size = |name: &str, size: &str| format!("[detail.{name}]\nsize = {size}\n");
         let fit = |name: &str| size(name, "\"fit\"");
-        let third = |line: usize| Err(format!("line {line}: \"size\" is the third text size above 100 in this view, two are allowed"));
+        let third = |line: usize| Err(format!("line {line}: {THIRD}"));
         let narrow = "[[detail.narrow]]\nbelow = 900\nlayout = \"title\"\n[[detail.narrow]]\nbelow = 700\nlayout = \"artist title\"\n";
 
         assert_eq!(detail("title artist time", &[fit("title"), fit("artist"), size("time", "100")].concat()), Ok(()));

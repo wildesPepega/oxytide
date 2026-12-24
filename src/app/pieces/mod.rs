@@ -1,6 +1,7 @@
 //! Draws a view of a theme: the grid says where, and one function per element says what.
 
 mod detail;
+mod font_texture;
 mod header;
 mod large_text;
 mod library;
@@ -16,7 +17,7 @@ use std::collections::BTreeSet;
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Pos2, Rangef, Rect, RichText, Sense, Ui, UiBuilder,
-    Vec2,
+    Vec2, WidgetText,
 };
 
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
@@ -24,7 +25,7 @@ use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::{element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
 use crate::theme::parts::{Click, Drag, Element, Font, GroupStyle, LyricsStyle, Options, Piece, Rows, Style, TextSize};
-use crate::theme::read::{cell_has, has, View, LARGE_TEXT};
+use crate::theme::read::{cell_has, has, View};
 use crate::ui;
 
 pub use header::HEADER_HEIGHT;
@@ -108,6 +109,10 @@ impl App {
             self.time_lyrics(ui.ctx());
         }
         self.settle_fonts(ui.ctx(), drawing);
+        let (texts, fitted) = (self.texts_with_a_size(drawing), has(drawing, &is_fit));
+        if self.large_text.limit(ui.ctx(), texts, fitted) {
+            self.start_texture_anew(ui.ctx(), drawing);
+        }
         self.sidebar_t = ui.ctx().animate_bool_with_time_and_easing(
             Id::new("library_open"),
             self.cfg.sidebar_expanded,
@@ -115,13 +120,13 @@ impl App {
             egui::emath::easing::cubic_in_out,
         );
         let placed = arrange(drawing, area, area.size(), &mut |cell, room| match &cell.what {
-            What::Piece(piece) => self.measure(ui, piece, room),
+            // The size of the frame before would only cost room in the font texture.
+            What::Piece(piece) if is_fit(piece) => self.measure(ui, piece, room),
+            What::Piece(piece) => self.measure(ui, &self.sized(&cell.name, piece), room),
             What::Group(..) => Vec2::ZERO,
         });
-        self.fit_texts(ui.ctx(), &placed);
-        let letters = self.large_letters(&placed);
-        if self.large_text.make_room(ui.ctx(), letters) {
-            self.settle_fonts(ui.ctx(), drawing);
+        if self.fit_texts(ui.ctx(), &placed) {
+            self.start_texture_anew(ui.ctx(), drawing);
         }
         let player = drawing.cells.iter().find(|cell| cell_has(cell, &Piece::has_play));
         self.rects.controls = player.and_then(|cell| place_of(&placed, cell));
@@ -138,44 +143,66 @@ impl App {
         }
     }
 
-    fn fit_texts(&mut self, ctx: &egui::Context, placed: &[Placed]) {
+    /// Whether the font texture was emptied for them.
+    fn fit_texts(&mut self, ctx: &egui::Context, placed: &[Placed]) -> bool {
         let window = ctx.screen_rect().size();
         let mut names = BTreeSet::new();
+        let mut texts = Vec::new();
         for Placed { cell, rect } in placed {
             let What::Piece(piece) = &cell.what else { continue };
-            if piece.style.size == Some(TextSize::Fit) {
+            if is_fit(piece) {
                 let room = inside(*rect, &piece.style.padding, window).size();
-                let font = piece.style.font.unwrap_or(default_font(piece.element));
-                self.large_text.fit(ctx, &cell.name, self.widest_texts(piece), font, room);
+                self.large_text.fit(ctx, &cell.name, self.widest_texts(piece), family(piece.font()), room);
+                texts.extend(self.texts(piece, self.large_text.fitted_size(&cell.name)));
                 names.insert(cell.name.as_str());
             }
         }
         self.large_text.keep(&names);
+        self.large_text.limit_fitted(ctx, texts)
     }
 
+    /// `piece` with the size that its text is drawn in.
     fn sized<'p>(&self, name: &str, piece: &'p Piece) -> Cow<'p, Piece> {
-        if piece.style.size != Some(TextSize::Fit) {
-            return Cow::Borrowed(piece);
-        }
+        let size = if is_fit(piece) {
+            TextSize::Fitted(self.large_text.limited_fitted_size(name))
+        } else {
+            let wanted = points(piece);
+            let size = self.large_text.limited(wanted);
+            if size == wanted {
+                return Cow::Borrowed(piece);
+            }
+            TextSize::Points(size)
+        };
         let mut piece = piece.clone();
-        piece.style.size = Some(TextSize::Fitted(self.large_text.size(name)));
+        piece.style.size = Some(size);
         Cow::Owned(piece)
     }
 
-    fn large_letters(&self, placed: &[Placed]) -> BTreeSet<large_text::Letter> {
-        let mut letters = BTreeSet::new();
-        for Placed { cell, .. } in placed {
-            let What::Piece(piece) = &cell.what else { continue };
-            let piece = self.sized(&cell.name, piece);
-            let size = points(&piece.style, 0.0);
-            if size <= LARGE_TEXT {
-                continue;
-            }
-            let family = family(piece.style.font.unwrap_or(default_font(piece.element)));
-            let texts = self.widest_texts(&piece).concat();
-            letters.extend(texts.iter().flat_map(|text| text.chars()).map(|letter| (family.clone(), size.to_bits(), letter)));
+    fn texts_with_a_size(&self, drawing: &Drawing) -> Vec<large_text::Text> {
+        let texts = |cell: &Cell| match &cell.what {
+            What::Group(inner, _) => self.texts_with_a_size(inner),
+            What::Piece(piece) if is_fit(piece) => Vec::new(),
+            What::Piece(piece) => self.texts(piece, points(piece)),
+        };
+        drawing.cells.iter().flat_map(texts).collect()
+    }
+
+    /// Everything that `piece` shows while the song is at this line.
+    fn texts(&self, piece: &Piece, size: f32) -> Vec<large_text::Text> {
+        let text = |parts, windows| large_text::Text { family: family(piece.font()), size, parts, windows };
+        let widest = self.widest_texts(piece);
+        match piece.element {
+            // The commas come last in the parts, and between the names on the screen.
+            Element::Artist => widest.into_iter().map(|parts| text(parts, 1.0)).chain([text(vec![", ".into()], f32::INFINITY)]).collect(),
+            Element::Time => widest.into_iter().map(|parts| text(parts, f32::INFINITY)).collect(),
+            Element::Lyrics => widest.into_iter().map(|parts| text(parts, 2.0)).collect(),
+            _ => widest.into_iter().map(|parts| text(parts, 1.0)).collect(),
         }
-        letters
+    }
+
+    fn start_texture_anew(&self, ctx: &egui::Context, drawing: &Drawing) {
+        self.settle_fonts(ctx, drawing);
+        self.large_text.draw_letters(ctx);
     }
 
     /// The texts of an element that its size must be right for, each as parts side by side.
@@ -190,7 +217,7 @@ impl App {
                 digits.map(|time| vec![time]).collect()
             }
             (Element::Status, Options::Status(show)) => vec![vec![self.status(show).map_or_else(String::new, |(_, text)| text)]],
-            (Element::Lyrics, _) => vec![vec![self.sung_line().unwrap_or_default()]],
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => vec![vec![self.sung_line().unwrap_or_default()]],
             _ => Vec::new(),
         }
     }
@@ -201,7 +228,7 @@ impl App {
     /// theme puts them.
     fn settle_fonts(&self, ctx: &egui::Context, drawing: &Drawing) {
         let full = self.shows_detail();
-        let has_status = has(drawing, &|piece| matches!(&piece.options, Options::Status(show) if self.status_text(piece, show).is_some()));
+        let has_status = has(drawing, &|piece| matches!(&piece.options, Options::Status(show) if self.status(show).is_some()));
         let fonts = [
             Some(FontId::proportional(header::SEARCH_ICON)),
             Some(FontId::proportional(header::TOP_ICON)),
@@ -318,7 +345,7 @@ impl App {
     fn measure(&self, ui: &Ui, piece: &Piece, room: Vec2) -> Vec2 {
         let window = ui.ctx().screen_rect().size();
         let inner = inside(Rect::from_min_size(Pos2::ZERO, room), &piece.style.padding, window).size();
-        let text = |text: RichText| {
+        let text = |text: WidgetText| {
             let size = text_size(ui, text, inner.x);
             // Tracks add up to a hair less than asked for, and the text would end in "…".
             vec2((size.x + 0.01).min(inner.x), size.y)
@@ -336,11 +363,11 @@ impl App {
                 let side = inner.min_elem();
                 Vec2::splat(size.fixed(side, window).map_or(side, |size| size.min(side)))
             }
-            (Element::Title, _) => text(self.title_text(piece)),
+            (Element::Title, _) => text(self.title_text(ui, piece)),
             (Element::Artist, _) => self.artist_size(ui, piece).min(vec2(inner.x, f32::INFINITY)),
-            (Element::Time, _) => self.time_text(piece).map_or(Vec2::ZERO, text),
+            (Element::Time, _) => self.time_text(ui, piece).map_or(Vec2::ZERO, text),
             (Element::Status, Options::Status(show)) => {
-                self.status_text(piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
+                self.status_text(ui, piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
             }
             (Element::Controls, Options::Controls(buttons)) => self.controls_size(ui, buttons, inner.x),
             (Element::Seek, _) => vec2(inner.x, 20.0),
@@ -543,10 +570,6 @@ fn song_group(drawing: &Drawing) -> Option<&str> {
     with_cover.or(around.last()).map(|(name, _)| *name)
 }
 
-fn default_font(element: Element) -> Font {
-    if matches!(element, Element::Title | Element::Lyrics) { Font::Strong } else { Font::Text }
-}
-
 fn family(font: Font) -> FontFamily {
     match font {
         Font::Text => FontFamily::Proportional,
@@ -555,31 +578,51 @@ fn family(font: Font) -> FontFamily {
     }
 }
 
-/// The text of an element as its file wants it, or else in this size and colour. A `color` in the
-/// file is the text colour of the look already.
-fn styled(text: impl Into<String>, piece: &Piece, size: f32, color: Option<Color32>) -> RichText {
-    let style = &piece.style;
-    let text = RichText::new(text).size(points(style, size));
-    let text = match style.font.unwrap_or(default_font(piece.element)) {
-        Font::Text => text,
-        Font::Strong => ui::strong(text),
-        Font::Display => ui::display(text),
-    };
-    match style.color.map(|_| look().text).or(color) {
-        Some(color) => text.color(color),
-        None => text,
+impl App {
+    /// The text of an element as its file wants it, or else in its own size and this colour. A `color` in
+    /// the file is the text colour of the look already.
+    fn styled(&self, ui: &Ui, text: String, piece: &Piece, color: Option<Color32>) -> WidgetText {
+        let size = points(piece);
+        let seen = self.large_text.seen(&family(piece.font()), size, &text);
+        let is_whole = seen == text.len();
+        let text = RichText::new(text).size(size);
+        let text = match piece.font() {
+            Font::Text => text,
+            Font::Strong => ui::strong(text),
+            Font::Display => ui::display(text),
+        };
+        let text = match piece.style.color.map(|_| look().text).or(color) {
+            Some(color) => text.color(color),
+            None => text,
+        };
+        if is_whole {
+            return text.into();
+        }
+        let mut job = WidgetText::from(text).into_layout_job(ui.style(), egui::FontSelection::Default, ui.text_valign());
+        // The rest stays in the text for the tooltip, but egui does not lay it out.
+        job.sections[0].byte_range.end = seen;
+        job.into()
     }
 }
 
-fn points(style: &Style, default: f32) -> f32 {
-    match style.size {
-        Some(TextSize::Points(size) | TextSize::Fitted(size)) => size,
-        Some(TextSize::Fit) | None => default,
+fn is_fit(piece: &Piece) -> bool {
+    piece.style.size == Some(TextSize::Fit)
+}
+
+fn points(piece: &Piece) -> f32 {
+    match (piece.style.size, piece.element) {
+        (Some(TextSize::Points(size) | TextSize::Fitted(size)), _) => size,
+        (_, Element::Title) => player::TITLE,
+        (_, Element::Artist) => player::ARTIST,
+        (_, Element::Status) => player::STATUS,
+        (_, Element::Time) => player::TIME,
+        (_, Element::Lyrics) => detail::LINE,
+        _ => 0.0,
     }
 }
 
-fn text_size(ui: &Ui, text: RichText, width: f32) -> Vec2 {
-    egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body).size()
+fn text_size(ui: &Ui, text: WidgetText, width: f32) -> Vec2 {
+    text.into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body).size()
 }
 
 /// Where something opens that belongs to `rect`, and which of its corners lies there: below it,

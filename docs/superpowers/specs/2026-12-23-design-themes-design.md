@@ -428,13 +428,19 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 
 Every element takes the common keys `font`, `size`, `color`, `background`,
 `radius`, `border`, `padding`, `align` and `valign`. A text `size` is at most 400
-points, and a view with its narrow drawings has at most two different sizes above
-100, because every large size costs a lot of memory. `background` in `[main]` and
-`[detail]` is a colour, `flood` (main only), `cover` (the blurred cover) or
-`fluid` (today's drifting gradient).
+points. A view with its narrow drawings has at most two pairs of font and size
+above 100, because egui keeps the letters of every font and size in one texture.
+`background` in `[main]` and `[detail]` is a colour, `flood` (main only), `cover`
+(the blurred cover) or `fluid` (today's drifting gradient).
+
+A theme can make that texture at most 4096 × 4096 pixels large, and some graphics
+cards allow less. Before Oxytide draws a view, it works out how much room the
+visible letters need. If they need too much, it lowers the largest text sizes
+until they fit. This mostly happens at 3 or 4 pixels per point, or with several
+long texts at 400 points.
 
 `size = "fit"` is the largest size, in steps of 4 points from 12 up to 400, at
-which the text fills at most its area. It counts as one of the two sizes above
+which the text fills at most its area. It counts as one of the two pairs above
 100, however often the element is drawn. Its column and row cannot be `auto`: the
 text asks the area for its size, so the area cannot ask the text.
 

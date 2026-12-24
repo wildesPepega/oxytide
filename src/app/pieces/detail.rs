@@ -7,7 +7,7 @@ use eframe::egui::{self, Galley, RichText, Vec2};
 
 use super::header::top_tile;
 use super::player::picture_size;
-use super::{corner, styled, Want};
+use super::{corner, Want};
 use crate::app::{paint_cover_r, App, NowTab, COVER_NOW};
 use crate::lyrics::active_line;
 use crate::model::{Artist, Track};
@@ -22,7 +22,7 @@ pub const CLOSE: f32 = 38.0;
 pub const TITLE: f32 = 28.0;
 pub const ARTIST: f32 = 17.0;
 /// The sung line on its own.
-const LINE: f32 = 15.0;
+pub const LINE: f32 = 15.0;
 const TABS: [(&str, NowTab); 2] = [("Lyrics", NowTab::Lyrics), ("Credits", NowTab::Credits)];
 
 pub fn tabs_size(ui: &egui::Ui) -> Vec2 {
@@ -173,7 +173,7 @@ impl App {
 
     /// The sung line in up to two rows, as many as there is room for.
     fn sung_line_galley(&self, ui: &egui::Ui, piece: &Piece, room: Vec2) -> Option<Arc<Galley>> {
-        let text = egui::WidgetText::from(styled(self.sung_line()?, piece, LINE, None));
+        let text = self.styled(ui, self.sung_line()?, piece, None);
         let mut job = text.into_layout_job(ui.style(), egui::TextStyle::Body.into(), egui::Align::Center);
         let row = ui.fonts(|fonts| job.sections.iter().map(|section| fonts.row_height(&section.format.font_id)).fold(0.0, f32::max));
         job.wrap.max_width = room.x;

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use eframe::egui::{pos2, vec2, Event, PointerButton, Rect, Shape, Vec2};
 
+use super::font_texture::TEXTURE_LIMIT;
 use crate::app::settings_view::SCALES;
 use crate::app::test_app::{Drawn, TestApp};
 use crate::model::Lyrics;
@@ -19,6 +20,7 @@ const SIZES: &[&str] = &[
 ];
 const LENGTHS: &[&str] = &["0", "0.3", "3", "12.5", "40", "900", "5vh", "3vw", "60%", "1e30"];
 const COVERS: &[&str] = &["0", "1", "56", "620", "9999", "80%", "clamp(180, 5%, 620)", "clamp(90vw, 5, 3vh)"];
+const FONTS: &[&str] = &["text", "strong", "display"];
 const BUTTONS: &[&str] = &["shuffle", "previous", "next", "repeat", "like", "volume", "queue"];
 const WINDOWS: &[Vec2] = &[
     vec2(1440.0, 900.0), vec2(960.0, 600.0), vec2(3840.0, 500.0), vec2(480.0, 1400.0), vec2(300.0, 200.0), vec2(90.0, 60.0), vec2(1.0, 1.0),
@@ -128,10 +130,12 @@ impl Random {
         top
     }
 
-    fn element(&mut self, view: &str, name: &str, texts: &[f32], fitted: &[String]) -> String {
+    fn element(&mut self, view: &str, name: &str, texts: &[(f32, &str)], fitted: &[String]) -> String {
         let is_fitted = fitted.iter().any(|fitted| fitted == name);
-        let size = if is_fitted { "\"fit\"".to_owned() } else { self.pick(texts).to_string() };
-        let text = format!("size = {size}\nfont = \"{}\"\ncolor = \"text 50%\"\n", self.pick(&["text", "strong", "display"]));
+        let (size, font) = self.pick(texts);
+        let font = if is_fitted || size <= 100.0 { self.pick(FONTS) } else { font };
+        let size = if is_fitted { "\"fit\"".to_owned() } else { size.to_string() };
+        let text = format!("size = {size}\nfont = \"{font}\"\ncolor = \"text 50%\"\n");
         let own = match name.split('-').next().unwrap() {
             "cover" => format!("size = \"{}\"\neffects = {}\n", self.pick(COVERS), self.one_in(2)),
             "title" | "artist" | "time" => text,
@@ -176,7 +180,9 @@ impl Random {
         self.shuffle(&mut names);
         let can_fit = |name: &&String| ["title", "artist", "time"].contains(&name.split('-').next().unwrap());
         let fitted: Vec<String> = names.iter().filter(can_fit).take(self.below(3)).cloned().collect();
-        let mut texts = vec![1.0, 10.5, 28.0, 100.0, self.pick(&[101.0, 250.0]), 400.0];
+        let large = self.pick(&[101.0, 250.0, 400.0]);
+        // Large letters may come in two pairs of size and font.
+        let mut texts: Vec<(f32, &str)> = [1.0, 10.5, 28.0, 100.0, large, 400.0].map(|size| (size, self.pick(FONTS))).into();
         texts.truncate(6 - fitted.len());
         let mut sections: String = names.iter().map(|name| self.element(view, name, &texts, &fitted)).collect();
         let top = self.group(view, names, &fitted, 0, &mut 0, &mut sections);
@@ -213,6 +219,9 @@ fn a_hundred_odd_designs_can_be_drawn() {
 
         let mut test = TestApp::new(WINDOWS[0]);
         test.pick(design);
+        test.texture_side = random.pick(&[2048, 8192, 16384]);
+        test.pixels_per_point = random.pick(&[1.0, 1.5, 2.0]);
+        test.app.current.as_mut().unwrap().title = random.pick(&["Song 2", "The quick brown fox jumps over 1,234,567,890 LAZY DOGS & Ünïcödé 夜に駆ける"]).into();
         test.app.cfg.transition = TransitionMode::Crossfade;
         test.app.cfg.recent_searches = vec!["neon".into()];
         test.open_songs(40);
@@ -232,6 +241,8 @@ fn a_hundred_odd_designs_can_be_drawn() {
             let window = test.ctx.screen_rect().expand(0.01);
             let places = [test.app.rects.settings, test.app.rects.controls];
             assert!(places.iter().flatten().all(|rect: &Rect| window.contains_rect(*rect)), "{places:?} not in {window:?} in\n{text}");
+            let (full, [width, height]) = test.ctx.fonts(|fonts| (fonts.font_atlas_fill_ratio(), fonts.font_image_size()));
+            assert!(full < 1.0 && width * height <= TEXTURE_LIMIT, "{full} of {width} x {height} in\n{text}");
         }
     }
     let all: BTreeSet<&str> = words_of::<Element>().filter(|word| *word != "content").collect();

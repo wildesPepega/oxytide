@@ -1,8 +1,8 @@
 //! The song that plays, and the buttons for it.
 
-use eframe::egui::{self, Color32, Rect, RichText, Vec2};
+use eframe::egui::{self, Color32, Rect, RichText, Vec2, WidgetText};
 
-use super::{corner, styled, text_size, Want};
+use super::{corner, text_size, Want};
 use crate::app::{artist_links, paint_cover_r, title_link, App, COVER_NOW};
 use crate::config::RepeatMode;
 use crate::model::format_duration;
@@ -75,12 +75,17 @@ impl App {
         self.current.as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone())
     }
 
-    pub(super) fn title_text(&self, piece: &Piece) -> RichText {
-        styled(self.title(), piece, TITLE, None)
+    pub(super) fn title_text(&self, ui: &egui::Ui, piece: &Piece) -> WidgetText {
+        self.styled(ui, self.title(), piece, None)
     }
 
     pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece) {
-        self.wants.extend(title_link(ui, self.title_text(piece), self.current.as_ref()).map(Want::Album));
+        let title = self.title_text(ui, piece);
+        self.wants.extend(title_link(ui, title, self.current.as_ref()).map(Want::Album));
+    }
+
+    fn artist_text(&self, ui: &egui::Ui, piece: &Piece, name: &str) -> WidgetText {
+        self.styled(ui, name.to_owned(), piece, Some(look().text_dim))
     }
 
     /// The names, and the commas between them.
@@ -94,7 +99,7 @@ impl App {
         if self.current.is_none() {
             return Vec2::ZERO;
         }
-        self.artist_parts().iter().map(|text| text_size(ui, artist_text(piece, text), f32::INFINITY)).fold(
+        self.artist_parts().iter().map(|text| text_size(ui, self.artist_text(ui, piece, text), f32::INFINITY)).fold(
             egui::vec2(0.0, if is_fitted(piece) { 0.0 } else { 30.0 }),
             |all, one| egui::vec2(all.x + one.x, all.y.max(one.y)),
         )
@@ -103,7 +108,8 @@ impl App {
     pub(super) fn piece_artist(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         ui.spacing_mut().interact_size.y = self.artist_size(ui, piece).y.min(ui.max_rect().height());
         if let Some(track) = &self.current {
-            self.wants.extend(artist_links(ui, &track.artist_list(), |name| artist_text(piece, name)).map(Want::Artist));
+            let artist = artist_links(ui, &track.artist_list(), |ui, name| self.artist_text(ui, piece, name));
+            self.wants.extend(artist.map(Want::Artist));
         }
     }
 
@@ -124,12 +130,12 @@ impl App {
         (!notes.is_empty()).then(|| (jam.is_some(), notes.join("  ·  ")))
     }
 
-    pub(super) fn status_text(&self, piece: &Piece, show: &[Note]) -> Option<(bool, RichText)> {
-        self.status(show).map(|(jam, text)| (jam, styled(text, piece, STATUS, Some(look().accent))))
+    pub(super) fn status_text(&self, ui: &egui::Ui, piece: &Piece, show: &[Note]) -> Option<(bool, WidgetText)> {
+        self.status(show).map(|(jam, text)| (jam, self.styled(ui, text, piece, Some(look().accent))))
     }
 
     pub(super) fn piece_status(&mut self, ui: &mut egui::Ui, piece: &Piece, show: &[Note]) {
-        match self.status_text(piece, show) {
+        match self.status_text(ui, piece, show) {
             Some((true, text)) => {
                 let jam = ui.add(egui::Label::new(text).sense(egui::Sense::click()).truncate());
                 pointer_on_hover(&jam);
@@ -151,12 +157,12 @@ impl App {
         Some(if self.duration > 0.0 { format!("{at} / {}", format_duration(self.duration)) } else { at })
     }
 
-    pub(super) fn time_text(&self, piece: &Piece) -> Option<RichText> {
-        self.time().map(|time| styled(time, piece, TIME, Some(look().text_dim)))
+    pub(super) fn time_text(&self, ui: &egui::Ui, piece: &Piece) -> Option<WidgetText> {
+        self.time().map(|time| self.styled(ui, time, piece, Some(look().text_dim)))
     }
 
     pub(super) fn piece_time(&mut self, ui: &mut egui::Ui, piece: &Piece) {
-        if let Some(text) = self.time_text(piece) {
+        if let Some(text) = self.time_text(ui, piece) {
             ui.add(egui::Label::new(text).truncate());
         }
     }
@@ -171,7 +177,7 @@ impl App {
     }
 
     fn speaker_width(&self, ui: &egui::Ui) -> f32 {
-        text_size(ui, self.speaker(), f32::INFINITY).x
+        text_size(ui, self.speaker().into(), f32::INFINITY).x
     }
 
     pub(super) fn plays_liked(&self) -> bool {
@@ -404,10 +410,6 @@ impl App {
 /// Which size of its picture a cover of this size on the screen shows.
 pub fn picture_size(cover: Rect) -> u32 {
     if cover.width().round() <= 160.0 { COVER_NOW } else { 750 }
-}
-
-fn artist_text(piece: &Piece, text: &str) -> RichText {
-    styled(text, piece, ARTIST, Some(look().text_dim))
 }
 
 fn is_fitted(piece: &Piece) -> bool {

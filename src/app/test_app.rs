@@ -26,6 +26,9 @@ pub struct TestApp {
     pub commands: Receiver<Cmd>,
     pub ctx: egui::Context,
     pub window: Vec2,
+    pub pixels_per_point: f32,
+    /// What the graphics card can do.
+    pub texture_side: usize,
     time: f64,
 }
 
@@ -58,7 +61,7 @@ impl TestApp {
         let ctx = egui::Context::default();
         crate::ui::apply_theme(&ctx);
         app.egui_ctx = Some(ctx.clone());
-        Self { app, commands, ctx, window, time: 0.0 }
+        Self { app, commands, ctx, window, pixels_per_point: 1.0, texture_side: 2048, time: 0.0 }
     }
 
     /// Shows a playlist with the songs up to `count`.
@@ -84,7 +87,9 @@ impl TestApp {
     pub fn frame(&mut self, events: Vec<Event>) -> Drawn {
         self.time += 0.1;
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.window));
-        let mut input = egui::RawInput { screen_rect, events, time: Some(self.time), focused: true, ..Default::default() };
+        let max_texture_side = Some(self.texture_side);
+        let mut input = egui::RawInput { screen_rect, max_texture_side, events, time: Some(self.time), focused: true, ..Default::default() };
+        input.viewports.entry(input.viewport_id).or_default().native_pixels_per_point = Some(self.pixels_per_point);
         // On Wayland, the app would sleep until a screen is ready for the next frame.
         self.app.frame_at = Instant::now() - Duration::from_secs(1);
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);

@@ -5255,7 +5255,7 @@ fn track_row(
     let title = RichText::new(&track.title).size(14.5);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
     child.add(egui::Label::new(title).truncate());
-    if let Some(artist) = artist_links(&mut child, &track.artist_list(), |name| RichText::new(name).size(12.5).color(l.text_dim)) {
+    if let Some(artist) = artist_links(&mut child, &track.artist_list(), |_, name| RichText::new(name).size(12.5).color(l.text_dim)) {
         *action = Some((track.clone(), TrackAction::OpenArtist(artist)));
     }
 
@@ -5359,7 +5359,7 @@ fn underline(ui: &egui::Ui, rect: egui::Rect) {
 }
 
 /// A song's title as a link to its album; returns the album when it was clicked.
-fn title_link(ui: &mut egui::Ui, title: RichText, track: Option<&Track>) -> Option<Album> {
+fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>) -> Option<Album> {
     let label = egui::Label::new(title).truncate();
     let Some(album) = track.and_then(album_of) else {
         ui.add(label);
@@ -5374,16 +5374,16 @@ fn title_link(ui: &mut egui::Ui, title: RichText, track: Option<&Track>) -> Opti
 }
 
 /// Artist names as individual links; returns the artist that was clicked.
-fn artist_links(ui: &mut egui::Ui, artists: &[Artist], text: impl Fn(&str) -> RichText) -> Option<Artist> {
+fn artist_links<T: Into<egui::WidgetText>>(ui: &mut egui::Ui, artists: &[Artist], text: impl Fn(&egui::Ui, &str) -> T) -> Option<Artist> {
     let mut clicked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
         for (i, artist) in artists.iter().enumerate() {
             if i > 0 {
-                ui.label(text(", "));
+                ui.label(text(ui, ", "));
             }
-            let resp = ui.add(egui::Label::new(text(&artist.name)).sense(egui::Sense::click()));
+            let resp = ui.add(egui::Label::new(text(ui, &artist.name)).sense(egui::Sense::click()));
             pointer_on_hover(&resp);
             if resp.hovered() {
                 underline(ui, resp.rect);
