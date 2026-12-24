@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, vec2, Align, Layout, RichText, Ui};
 
+use super::pieces::{close_button, title_before, CLOSE};
 use super::settings_kit::{divider, note, page_header, row, row_below, section, switch_row};
 use super::{ellipsize, human_bytes, open_url, App, SettingsTab, UpdateStatus};
 use crate::audio::AudioCmd;
@@ -77,29 +78,39 @@ impl App {
             .inner_margin(egui::Margin::same(0));
         let modal = egui::Modal::new(egui::Id::new("settings_modal")).frame(frame).show(ctx, |ui| {
             let screen = ctx.screen_rect().size();
-            let modal_w = (screen.x - 120.0).clamp(760.0, 1120.0);
-            let modal_h = (screen.y - 140.0).clamp(440.0, 780.0);
+            let most = (screen - egui::Vec2::splat(2.0 * l.border)).max(egui::Vec2::ZERO);
+            let modal_w = (screen.x - 120.0).clamp(760.0, 1120.0).min(most.x);
+            // at least so high that all pages fit in the sidebar
+            let modal_h = (screen.y - 140.0).clamp(638.0, 780.0).min(most.y);
+            let is_narrow = screen.x < 760.0;
+            let sidebar_w = SIDEBAR_W.min(modal_w * 0.4);
+            // a click beside it closes it, if there is anything beside it
+            let beside = (most.x - modal_w).max(most.y - modal_h);
             ui.set_width(modal_w);
             ui.set_height(modal_h);
             ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
             ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(vec2(SIDEBAR_W, modal_h), Layout::top_down(Align::Min), |ui| self.settings_sidebar(ui));
+                ui.allocate_ui_with_layout(vec2(sidebar_w, modal_h), Layout::top_down(Align::Min), |ui| self.settings_sidebar(ui, beside < 20.0));
                 let sep = ui.max_rect();
                 ui.painter().line_segment(
-                    [egui::pos2(sep.left() + SIDEBAR_W, sep.top()), egui::pos2(sep.left() + SIDEBAR_W, sep.top() + modal_h)],
+                    [egui::pos2(sep.left() + sidebar_w, sep.top()), egui::pos2(sep.left() + sidebar_w, sep.top() + modal_h)],
                     egui::Stroke::new(1.0_f32, l.line),
                 );
-                ui.allocate_ui_with_layout(vec2(modal_w - SIDEBAR_W - 1.0, modal_h), Layout::top_down(Align::Min), |ui| {
-                    egui::Frame::new().inner_margin(egui::Margin::symmetric(30, 24)).show(ui, |ui| {
-                        ui.set_width(modal_w - SIDEBAR_W - 1.0 - 60.0);
-                        ui.set_height(modal_h - 48.0);
+                let page_w = modal_w - sidebar_w - 1.0;
+                ui.allocate_ui_with_layout(vec2(page_w, modal_h), Layout::top_down(Align::Min), |ui| {
+                    let margin = if is_narrow { egui::Margin::symmetric(12, 12) } else { egui::Margin::symmetric(30, 24) };
+                    egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                        ui.set_width(page_w - margin.sum().x);
+                        ui.set_height(modal_h - margin.sum().y);
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        egui::ScrollArea::vertical()
+                        // the last 10 points are room for the scroll bar
+                        let width = page_w - margin.sum().x - 10.0;
+                        // sideways too: some controls are wider than a narrow page, or than any with wide letters
+                        egui::ScrollArea::both()
                             .id_salt(("settings_scroll", self.settings_tab as u8))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                // room for the scroll bar
-                                ui.set_width(ui.available_width() - 10.0);
+                                ui.set_width(width);
                                 self.settings_page(ui);
                             });
                     });
@@ -111,19 +122,26 @@ impl App {
         }
     }
 
-    fn settings_sidebar(&mut self, ui: &mut Ui) {
+    fn settings_sidebar(&mut self, ui: &mut Ui, has_close: bool) {
         ui.add_space(22.0);
         ui.horizontal(|ui| {
             ui.add_space(22.0);
-            ui.label(ui::display(RichText::new("Settings").size(19.0)));
+            title_before(ui, ui::display(RichText::new("Settings").size(19.0)), if has_close { CLOSE + 14.0 } else { 0.0 });
+            if has_close && close_button(ui) {
+                self.settings_open = false;
+            }
         });
         ui.add_space(14.0);
+        egui::ScrollArea::vertical().id_salt("settings_pages").auto_shrink([false, false]).show(ui, |ui| self.settings_pages(ui));
+    }
+
+    fn settings_pages(&mut self, ui: &mut Ui) {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| {
             for (caption, pages) in PAGES {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
-                    ui.label(ui::strong(RichText::new(caption.to_uppercase()).size(10.5).color(look().text_dim)));
+                    title_before(ui, ui::strong(RichText::new(caption.to_uppercase()).size(10.5).color(look().text_dim)), 0.0);
                 });
                 ui.add_space(2.0);
                 for (tab, icon, label) in pages {
@@ -540,6 +558,9 @@ impl App {
                 self.cfg.theme_from_cover = v;
                 self.touch();
             }
+            if !self.design.shows_blurred_cover() {
+                return;
+            }
             divider(ui);
             let mut v = self.cfg.cover_backdrop;
             if switch_row(ui, &mut v, "Cover backdrop", "The blurred cover and its colours behind the app. Off: a calm, fixed backdrop.") {
@@ -554,48 +575,20 @@ impl App {
             }
         });
 
-        section(ui, "Cover", |ui| {
-            if cfg!(feature = "animated-covers") {
-                let mut v = self.cfg.animated_covers;
-                if switch_row(ui, &mut v, "Animated covers", "Some albums have a looping video. It plays in the full-screen player and moves the backdrop along.") {
-                    self.cfg.animated_covers = v;
+        let has_effects = self.design.has_cover_effects();
+        if cfg!(feature = "animated-covers") || has_effects {
+            section(ui, "Cover", |ui| self.cover_settings(ui, has_effects));
+        }
+
+        section(ui, "Lyrics", |ui| {
+            if self.design.has_lyrics_column() {
+                let mut v = self.cfg.lyric_depth;
+                if switch_row(ui, &mut v, "Depth blur", "Lines far from the sung one go softly out of focus.") {
+                    self.cfg.lyric_depth = v;
                     self.touch();
                 }
                 divider(ui);
             }
-            let mut v = self.cfg.cover_reflection;
-            if switch_row(ui, &mut v, "Reflection", "A soft mirror image below the cover in the full-screen player.") {
-                self.cfg.cover_reflection = v;
-                self.touch();
-            }
-            divider(ui);
-            let mut v = self.cfg.cover_holo;
-            if switch_row(ui, &mut v, "Holo foil", "A rainbow sheen with sparkles that follows the mouse over the cover.") {
-                self.cfg.cover_holo = v;
-                self.touch();
-            }
-            divider(ui);
-            row_below(ui, "Transition when the song changes", "With a crossfade, the transition takes as long as the crossfade.", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for effect in crate::cover3d::CoverEffect::ALL {
-                        let label = effect.label();
-                        if pill(ui, label, self.cfg.cover_effect == effect, 28.0 + label.chars().count() as f32 * 8.0).clicked() {
-                            self.cfg.cover_effect = effect;
-                            self.touch();
-                        }
-                    }
-                });
-            });
-        });
-
-        section(ui, "Lyrics", |ui| {
-            let mut v = self.cfg.lyric_depth;
-            if switch_row(ui, &mut v, "Depth blur", "Lines far from the sung one go softly out of focus.") {
-                self.cfg.lyric_depth = v;
-                self.touch();
-            }
-            divider(ui);
             row_below(
                 ui,
                 "Timing",
@@ -616,6 +609,46 @@ impl App {
                     });
                 },
             );
+        });
+    }
+
+    fn cover_settings(&mut self, ui: &mut Ui, has_effects: bool) {
+        if cfg!(feature = "animated-covers") {
+            let mut v = self.cfg.animated_covers;
+            if switch_row(ui, &mut v, "Animated covers", "Some albums have a looping video. It plays in the full-screen player and moves the backdrop along.") {
+                self.cfg.animated_covers = v;
+                self.touch();
+            }
+            if has_effects {
+                divider(ui);
+            }
+        }
+        if !has_effects {
+            return;
+        }
+        let mut v = self.cfg.cover_reflection;
+        if switch_row(ui, &mut v, "Reflection", "A soft mirror image below the cover in the full-screen player.") {
+            self.cfg.cover_reflection = v;
+            self.touch();
+        }
+        divider(ui);
+        let mut v = self.cfg.cover_holo;
+        if switch_row(ui, &mut v, "Holo foil", "A rainbow sheen with sparkles that follows the mouse over the cover.") {
+            self.cfg.cover_holo = v;
+            self.touch();
+        }
+        divider(ui);
+        row_below(ui, "Transition when the song changes", "With a crossfade, the transition takes as long as the crossfade.", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for effect in crate::cover3d::CoverEffect::ALL {
+                    let label = effect.label();
+                    if pill(ui, label, self.cfg.cover_effect == effect, 28.0 + label.chars().count() as f32 * 8.0).clicked() {
+                        self.cfg.cover_effect = effect;
+                        self.touch();
+                    }
+                }
+            });
         });
     }
 

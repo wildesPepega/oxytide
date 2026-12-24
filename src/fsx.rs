@@ -15,6 +15,18 @@ pub fn write_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic(path, bytes, false)
 }
 
+/// As `write_private`, but never over a file that is there already.
+pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = write_beside(path, bytes, true)?;
+    // renaming replaces what is there, so the name is taken first
+    let result = std::fs::File::create_new(path)
+        .and_then(|_| std::fs::rename(&tmp, path).inspect_err(|_| drop(std::fs::remove_file(path))));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Read a file of at most `max` bytes; a bigger one is not ours to read.
 pub fn read_limited(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -31,6 +43,16 @@ pub fn read_limited(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
+    let tmp = write_beside(path, bytes, sync)?;
+    let result = std::fs::rename(&tmp, path);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The whole file under a temporary name in the folder of `path`, or nothing.
+fn write_beside(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<std::path::PathBuf> {
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
     create_private_dir(dir)?;
     let name = path.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
@@ -38,7 +60,7 @@ fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     tmp_name.push(name);
     tmp_name.push(format!(".{}.tmp", std::process::id()));
     let tmp = dir.join(tmp_name);
-    let result = (|| {
+    let result: std::io::Result<()> = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -57,13 +79,12 @@ fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
         if sync {
             file.sync_all()?;
         }
-        drop(file);
-        std::fs::rename(&tmp, path)
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    result
+    result.map(|()| tmp)
 }
 
 /// Create a folder (and its parents); the folder itself is private to this user on Unix.

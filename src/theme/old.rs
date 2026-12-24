@@ -7,21 +7,23 @@
 
 use eframe::egui::Color32;
 use serde::Deserialize;
+use toml::Spanned;
 
 use super::color;
+use super::reader::{Problem, Reader};
 use super::Song;
 
 #[derive(Debug, Deserialize)]
 struct RawColors {
-    accent: String,
-    panel: Option<String>,
-    wallpaper: Option<Vec<String>>,
+    accent: Spanned<String>,
+    panel: Option<Spanned<String>>,
+    wallpaper: Option<Spanned<Vec<Spanned<String>>>>,
     light: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Raw {
-    name: String,
+    name: Spanned<String>,
     #[serde(default)]
     author: String,
     #[serde(default)]
@@ -70,27 +72,30 @@ pub(super) fn clip(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
 }
 
-pub fn parse(id: &str, text: &str) -> Result<CustomTheme, String> {
+pub fn parse(id: &str, text: &str) -> Result<CustomTheme, Problem> {
     if text.len() > 16 * 1024 {
-        return Err("the file is too big".into());
+        return Err(Problem::of_file("the file is too big"));
     }
-    let raw: Raw = toml::from_str(text).map_err(|e| e.message().to_string())?;
-    if raw.name.trim().is_empty() {
-        return Err("name is empty".into());
+    let reader = Reader::new(text);
+    let raw: Raw = toml::from_str(text).map_err(|e| reader.problem(e.span().map_or(0, |span| span.start), e.message()))?;
+    if raw.name.get_ref().trim().is_empty() {
+        return Err(reader.problem(raw.name.span().start, "name is empty"));
     }
-    let accent = parse_hex(&raw.colors.accent)?;
-    let panel = raw.colors.panel.as_deref().map(parse_hex).transpose()?;
+    let hex = |color: &Spanned<String>| parse_hex(color.get_ref()).map_err(|why| reader.problem(color.span().start, why));
+    let accent = hex(&raw.colors.accent)?;
+    let panel = raw.colors.panel.as_ref().map(hex).transpose()?;
     let wallpaper = match &raw.colors.wallpaper {
         Some(list) => {
-            let colors = list.iter().map(|c| parse_hex(c)).collect::<Result<Vec<_>, _>>()?;
-            Some(three_colors(&colors).ok_or("wallpaper takes one to three colours")?)
+            let colors = list.get_ref().iter().map(hex).collect::<Result<Vec<_>, _>>()?;
+            let wrong = || reader.problem(list.span().start, "wallpaper takes one to three colours");
+            Some(three_colors(&colors).ok_or_else(wrong)?)
         }
         None => None,
     };
     let (song, wallpaper) = readable(accent, panel, wallpaper, raw.colors.light);
     Ok(CustomTheme {
         id: id.to_string(),
-        name: clip(&raw.name, 40),
+        name: clip(raw.name.get_ref(), 40),
         author: clip(&raw.author, 60),
         description: clip(&raw.description, 200),
         follow_cover: raw.follow_cover,

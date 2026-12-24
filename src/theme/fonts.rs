@@ -1,7 +1,7 @@
 //! The fonts of a theme: today's, or files in the themes folder.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::panic::{self, AssertUnwindSafe};
@@ -58,7 +58,11 @@ impl FontChoice {
 
 impl Fonts {
     pub fn has_files(&self) -> bool {
-        self.files().iter().any(|(_, name)| name.is_some())
+        !self.file_names().is_empty()
+    }
+
+    pub fn file_names(&self) -> BTreeSet<&str> {
+        self.files().into_iter().filter_map(|(_, name)| name).collect()
     }
 
     fn files(&self) -> [(FontFamily, Option<&str>); 3] {
@@ -77,8 +81,8 @@ pub struct Loaded(BTreeMap<String, Result<Arc<FontData>, String>>);
 impl Loaded {
     pub fn new(dir: &Path, fonts: &Fonts) -> Self {
         let mut files = BTreeMap::new();
-        for name in fonts.files().into_iter().filter_map(|(_, name)| name) {
-            files.entry(name.to_owned()).or_insert_with(|| load(dir, name).map(|data| FontData::from_owned(data).into()));
+        for name in fonts.file_names() {
+            files.insert(name.to_owned(), load(dir, name).map(|data| FontData::from_owned(data).into()));
         }
         Self(files)
     }

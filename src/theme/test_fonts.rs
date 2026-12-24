@@ -38,6 +38,11 @@ pub fn sized_boxes(wide: u16, high: i16) -> Vec<u8> {
     edited(&font, b"hmtx", |hmtx| hmtx.chunks_mut(4).for_each(|glyph| glyph[..2].copy_from_slice(&wide.to_be_bytes())))
 }
 
+/// The widest letters and the highest lines that a theme font can have.
+pub fn largest() -> Vec<u8> {
+    sized_boxes((super::fonts::WIDEST * 1000.0) as u16, 3000)
+}
+
 pub fn true_type(letters: &[(char, u16)], glyphs: &[Vec<u8>]) -> Vec<u8> {
     let mut glyf = Vec::new();
     // The first glyph stands for missing letters, and is empty here.

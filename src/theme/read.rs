@@ -13,7 +13,7 @@ use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What
 use super::room;
 use super::old::{self, CustomTheme};
 use super::parts::{
-    Click, ColorRef, Element, Font, GroupStyle, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
+    Click, ColorRef, Element, Font, GroupStyle, LyricsStyle, Options, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
 };
 use super::reader::{
     closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
@@ -70,15 +70,36 @@ impl Design {
     }
 }
 
+impl Design {
+    pub fn shows_blurred_cover(&self) -> bool {
+        [&self.main, &self.detail].iter().any(|view| view.background == Background::Cover)
+    }
+
+    pub fn has_cover_effects(&self) -> bool {
+        self.detail.has(&|piece| matches!(piece.options, Options::Cover { effects: true, .. }))
+    }
+
+    pub fn has_lyrics_column(&self) -> bool {
+        self.detail.has(&|piece| matches!(piece.options, Options::Lyrics(LyricsStyle::Column)))
+    }
+}
+
 impl View {
+    /// In any window.
+    fn has(&self, test: &dyn Fn(&Piece) -> bool) -> bool {
+        std::iter::once(&self.wide).chain(self.narrow.iter().map(|(_, drawing)| drawing)).any(|drawing| has(drawing, test))
+    }
+
     pub fn drawing(&self, width: f32) -> &Drawing {
         self.narrow.iter().find(|(below, _)| width < *below).map_or(&self.wide, |(_, drawing)| drawing)
     }
 }
 
+pub const GLASS_TEXT: &str = include_str!("glass.toml");
+
 pub fn glass() -> &'static Arc<Design> {
     static GLASS: OnceLock<Arc<Design>> = OnceLock::new();
-    GLASS.get_or_init(|| match read(include_str!("glass.toml")) {
+    GLASS.get_or_init(|| match read(GLASS_TEXT) {
         Ok(design) => Arc::new(Design { makes_room: false, ..design }),
         Err(problem) => panic!("glass.toml, {problem}"),
     })

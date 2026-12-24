@@ -8,8 +8,11 @@ mod settings_kit;
 mod settings_view;
 #[cfg(test)]
 mod test_app;
+mod theme_folder;
 mod theme_fonts;
 mod themes_ui;
+#[cfg(test)]
+mod way_out;
 mod winamp_view;
 
 use std::collections::{HashMap, HashSet};
@@ -471,7 +474,7 @@ pub struct App {
     draws_view: bool,
     settings_tab: SettingsTab,
     /// The theme files.
-    themes: themes_ui::Themes,
+    themes: theme_folder::Themes,
     /// The year and the month.
     today: fn() -> (i32, u32),
     profile_menu_open: bool,
@@ -528,7 +531,7 @@ struct Parts {
     scrobbler: crate::scrobble::Scrobbler,
     downloads: crate::download::Downloads,
     link_rx: std::sync::mpsc::Receiver<String>,
-    themes: themes_ui::Themes,
+    themes: theme_folder::Themes,
 }
 
 impl App {
@@ -571,7 +574,7 @@ impl App {
         } else {
             crate::ipc::listen()
         };
-        let themes = themes_ui::Themes::load();
+        let themes = theme_folder::Themes::load(&cfg.theme);
         let app = Self::from_parts(cfg, user, Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes });
         Ok(app.begin(start_link))
     }
@@ -3483,120 +3486,117 @@ impl App {
             }
         }
         let Some(dialog) = self.dialog.take() else { return };
-        let frame = ui::card().fill(l.panel_solid).inner_margin(egui::Margin::same(20));
+        let frame = ui::card().fill(l.panel_solid).inner_margin(ui::DIALOG_MARGIN);
         let mut keep: Option<Dialog> = None;
         let mut confirm: Option<Dialog> = None;
         let mut jam_done = None;
         let modal = egui::Modal::new(egui::Id::new("dialog_modal"))
             .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(360.0);
+                let most = ctx.screen_rect().width() - 2.0 * (ui::DIALOG_MARGIN + l.border);
+                ui.set_width(most.clamp(0.0, 360.0));
                 match dialog {
                     Dialog::Edit { uuid, mut title, mut description, mut cover, current, mut remove } => {
-                        ui.heading("Edit playlist");
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            // the new image if one is chosen, otherwise what the playlist shows now
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(96.0, 96.0), egui::Sense::click());
-                            pointer_on_hover(&resp);
-                            let shown = match (&self.cover_preview, &cover) {
-                                (Some(tex), Some(_)) => Some(tex.id()),
-                                _ if remove => None,
-                                _ => current.as_deref().and_then(|u| self.textures.get(u)).map(eframe::egui::TextureHandle::id),
-                            };
-                            if let Some(id) = shown {
-                                egui::Image::new(egui::load::SizedTexture::new(id, rect.size()))
-                                    .corner_radius(l.round(10.0))
-                                    .paint_at(ui, rect);
-                            } else {
-                                ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
-                                ui::paint_icon(ui.painter(), rect.center(), icons::IMAGE, 30.0, l.text_dim, egui::FontFamily::Proportional);
-                            }
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rect, l.round(10.0), Color32::from_black_alpha(90));
-                                ui::paint_icon(ui.painter(), rect.center(), icons::PENCIL_SIMPLE, 24.0, Color32::WHITE, egui::FontFamily::Proportional);
-                            }
-                            let mut pick = resp.on_hover_text("Choose a cover image").clicked();
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("Cover").size(12.0).color(l.text_dim));
-                                if let Some(name) = cover.as_ref().and_then(|p| p.file_name()) {
-                                    ui.label(RichText::new(ellipsize(&name.to_string_lossy(), 30)).size(13.0));
-                                } else if remove {
-                                    ui.label(RichText::new("The custom cover will be removed").size(13.0).color(l.warn));
+                        ui::above_buttons(ui, |ui| {
+                            ui.heading("Edit playlist");
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                // the new image if one is chosen, otherwise what the playlist shows now
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(96.0, 96.0), egui::Sense::click());
+                                pointer_on_hover(&resp);
+                                let shown = match (&self.cover_preview, &cover) {
+                                    (Some(tex), Some(_)) => Some(tex.id()),
+                                    _ if remove => None,
+                                    _ => current.as_deref().and_then(|u| self.textures.get(u)).map(eframe::egui::TextureHandle::id),
+                                };
+                                if let Some(id) = shown {
+                                    egui::Image::new(egui::load::SizedTexture::new(id, rect.size()))
+                                        .corner_radius(l.round(10.0))
+                                        .paint_at(ui, rect);
+                                } else {
+                                    ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
+                                    ui::paint_icon(ui.painter(), rect.center(), icons::IMAGE, 30.0, l.text_dim, egui::FontFamily::Proportional);
                                 }
-                                ui.add_space(2.0);
-                                pick |= ui.button(format!("{}  Choose image…", icons::IMAGE)).clicked();
-                                if (current.is_some() || cover.is_some())
-                                    && !remove
-                                    && ui.button(format!("{}  Remove custom cover", icons::TRASH)).clicked()
-                                {
-                                    remove = true;
-                                    cover = None;
-                                    self.cover_preview = None;
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(rect, l.round(10.0), Color32::from_black_alpha(90));
+                                    ui::paint_icon(ui.painter(), rect.center(), icons::PENCIL_SIMPLE, 24.0, Color32::WHITE, egui::FontFamily::Proportional);
                                 }
-                                if remove && ui.button("Undo").clicked() {
-                                    remove = false;
+                                let mut pick = resp.on_hover_text("Choose a cover image").clicked();
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("Cover").size(12.0).color(l.text_dim));
+                                    if let Some(name) = cover.as_ref().and_then(|p| p.file_name()) {
+                                        ui.label(RichText::new(ellipsize(&name.to_string_lossy(), 30)).size(13.0));
+                                    } else if remove {
+                                        ui.label(RichText::new("The custom cover will be removed").size(13.0).color(l.warn));
+                                    }
+                                    ui.add_space(2.0);
+                                    pick |= ui.button(format!("{}  Choose image…", icons::IMAGE)).clicked();
+                                    if (current.is_some() || cover.is_some())
+                                        && !remove
+                                        && ui.button(format!("{}  Remove custom cover", icons::TRASH)).clicked()
+                                    {
+                                        remove = true;
+                                        cover = None;
+                                        self.cover_preview = None;
+                                    }
+                                    if remove && ui.button("Undo").clicked() {
+                                        remove = false;
+                                    }
+                                });
+                                if pick && self.cover_pick.is_none() {
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    self.cover_pick = Some(rx);
+                                    let ctx = ui.ctx().clone();
+                                    std::thread::spawn(move || {
+                                        // the Linux portal dialog needs a Tokio runtime
+                                        let picked = tokio::runtime::Builder::new_current_thread()
+                                            .enable_all()
+                                            .build()
+                                            .ok()
+                                            .and_then(|rt| {
+                                                rt.block_on(
+                                                    rfd::AsyncFileDialog::new()
+                                                        .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
+                                                        .set_title("Choose a playlist cover")
+                                                        .pick_file(),
+                                                )
+                                            });
+                                        if let Some(file) = picked {
+                                            let _ = tx.send(file.path().to_path_buf());
+                                        }
+                                        ctx.request_repaint();
+                                    });
                                 }
                             });
-                            if pick && self.cover_pick.is_none() {
-                                let (tx, rx) = std::sync::mpsc::channel();
-                                self.cover_pick = Some(rx);
-                                let ctx = ui.ctx().clone();
-                                std::thread::spawn(move || {
-                                    // the Linux portal dialog needs a Tokio runtime
-                                    let picked = tokio::runtime::Builder::new_current_thread()
-                                        .enable_all()
-                                        .build()
-                                        .ok()
-                                        .and_then(|rt| {
-                                            rt.block_on(
-                                                rfd::AsyncFileDialog::new()
-                                                    .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
-                                                    .set_title("Choose a playlist cover")
-                                                    .pick_file(),
-                                            )
-                                        });
-                                    if let Some(file) = picked {
-                                        let _ = tx.send(file.path().to_path_buf());
-                                    }
-                                    ctx.request_repaint();
-                                });
-                            }
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Title").size(12.0).color(l.text_dim));
+                            ui::glass_input(ui, egui::Id::new("edit_title"), &mut title, "", f32::INFINITY, 1, 15.0);
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Description").size(12.0).color(l.text_dim));
+                            ui::glass_input(ui, egui::Id::new("edit_description"), &mut description, "What is this playlist about?", f32::INFINITY, 4, 14.5);
                         });
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Title").size(12.0).color(l.text_dim));
-                        ui::glass_input(ui, egui::Id::new("edit_title"), &mut title, "", f32::INFINITY, 1, 15.0);
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Description").size(12.0).color(l.text_dim));
-                        ui::glass_input(ui, egui::Id::new("edit_description"), &mut description, "What is this playlist about?", f32::INFINITY, 4, 14.5);
-                        ui.add_space(10.0);
                         let ok = !title.trim().is_empty();
-                        let (mut done, mut cancel) = (false, false);
-                        ui.horizontal(|ui| {
-                            done = ui.add_enabled(ok, egui::Button::new("Save")).clicked();
-                            cancel = ui.button("Cancel").clicked();
-                        });
-                        if done && ok {
+                        let (done, cancel) = ui::two_buttons(ui, "Save".into(), ok, "Cancel");
+                        if done {
                             confirm = Some(Dialog::Edit { uuid, title, description, cover, current, remove });
                         } else if !cancel {
                             keep = Some(Dialog::Edit { uuid, title, description, cover, current, remove });
                         }
                     }
                     Dialog::Create { mut text } => {
-                        ui.heading("New playlist");
-                        ui.add_space(8.0);
-                        let resp = ui::glass_input(ui, egui::Id::new("create_name"), &mut text, "Playlist name", f32::INFINITY, 1, 15.0);
-                        if !resp.has_focus() && !resp.lost_focus() {
-                            resp.request_focus();
-                        }
+                        let resp = ui::above_buttons(ui, |ui| {
+                            ui.heading("New playlist");
+                            ui.add_space(8.0);
+                            let resp = ui::glass_input(ui, egui::Id::new("create_name"), &mut text, "Playlist name", f32::INFINITY, 1, 15.0);
+                            if !resp.has_focus() && !resp.lost_focus() {
+                                resp.request_focus();
+                            }
+                            resp
+                        });
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         ui.add_space(10.0);
                         let ok = !text.trim().is_empty();
-                        let (mut done, mut cancel) = (false, false);
-                        ui.horizontal(|ui| {
-                            done = ui.add_enabled(ok, egui::Button::new("Create")).clicked();
-                            cancel = ui.button("Cancel").clicked();
-                        });
+                        let (done, cancel) = ui::two_buttons(ui, "Create".into(), ok, "Cancel");
                         if (done || enter) && ok {
                             confirm = Some(Dialog::Create { text });
                         } else if !cancel {
@@ -3604,17 +3604,13 @@ impl App {
                         }
                     }
                     Dialog::Delete { uuid, title } => {
-                        ui.heading("Delete playlist?");
-                        ui.add_space(8.0);
-                        ui.label(format!("“{title}” will be deleted permanently."));
-                        ui.add_space(10.0);
-                        let (mut done, mut cancel) = (false, false);
-                        ui.horizontal(|ui| {
-                            done = ui
-                                .add(egui::Button::new(RichText::new("Delete").color(l.danger)))
-                                .clicked();
-                            cancel = ui.button("Cancel").clicked();
+                        ui::above_buttons(ui, |ui| {
+                            ui.heading("Delete playlist?");
+                            ui.add_space(8.0);
+                            ui.label(format!("“{title}” will be deleted permanently."));
                         });
+                        ui.add_space(10.0);
+                        let (done, cancel) = ui::two_buttons(ui, RichText::new("Delete").color(l.danger), true, "Cancel");
                         if done {
                             confirm = Some(Dialog::Delete { uuid, title });
                         } else if !cancel {
@@ -4504,14 +4500,14 @@ impl App {
         egui::Area::new(egui::Id::new("toast"))
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -lift + (1.0 - appear) * 10.0))
             .interactable(false)
-            .order(egui::Order::Foreground)
+            // a click brings the settings and dialogs to the front of what is in the foreground
+            .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
-                let galley = ui.painter().layout(
-                    message.clone(),
-                    egui::FontId::proportional(13.5),
-                    fade(l.text, 255.0),
-                    (ctx.screen_rect().width() - 140.0).clamp(160.0, 440.0),
-                );
+                let font = egui::FontId::proportional(13.5);
+                let row = ui.fonts(|fonts| fonts.row_height(&font));
+                let mut text = egui::text::LayoutJob::simple(message.clone(), font, fade(l.text, 255.0), (screen.width() - 140.0).clamp(160.0, 440.0));
+                text.wrap.max_rows = ((screen.height() * 0.4 / row) as usize).clamp(1, 8);
+                let galley = ui.painter().layout_job(text);
                 let size = egui::vec2(galley.size().x + 58.0, galley.size().y.max(18.0) + 20.0);
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let p = ui.painter();
@@ -4528,7 +4524,7 @@ impl App {
 /// Icon and colour of a notification, judged by what it says.
 fn toast_kind(message: &str) -> (&'static str, Color32) {
     let m = message.to_lowercase();
-    if ["can't", "cannot", "could not", "couldn't", "failed", "error", "please sign in", "not available", "unable"]
+    if ["can't", "cannot", "could not", "couldn't", "failed", "error", "please sign in", "not available", "unable", ".toml, line ", ".toml: "]
         .iter()
         .any(|w| m.contains(w))
     {
@@ -4612,7 +4608,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.follow_chosen_theme();
+        self.follow_chosen_theme(ctx);
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
             self.check_font_texture(ctx);
@@ -6013,6 +6009,20 @@ pub(crate) fn open_url(url: &str) {
         log::warn!("not opening a {scheme:?} address: only web pages and folders are opened");
         return;
     }
+    #[cfg(test)]
+    OPENED.with_borrow_mut(|opened| opened.push(url.to_owned()));
+    #[cfg(not(test))]
+    hand_over(url);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test would have opened.
+    pub(crate) static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(not(test))]
+fn hand_over(url: &str) {
     #[cfg(target_os = "linux")]
     let child = std::process::Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "macos")]

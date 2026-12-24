@@ -95,16 +95,6 @@ fn notices(ui: &mut Ui, lan: bool) {
     }
 }
 
-/// Two buttons, the first one only when `ok`: (first clicked, cancelled).
-fn buttons(ui: &mut Ui, first: RichText, ok: bool) -> (bool, bool) {
-    let (mut done, mut cancel) = (false, false);
-    ui.horizontal(|ui| {
-        done = ui.add_enabled(ok, egui::Button::new(first)).clicked();
-        cancel = ui.button("Cancel").clicked();
-    });
-    (done && ok, cancel)
-}
-
 /// The people in a room as the panel lists them: the creator first, then as they came.
 fn people(members: &[Member], creator: Option<SenderId>) -> Vec<&Member> {
     let mut list: Vec<&Member> = members.iter().filter(|m| m.left_seq.is_none()).collect();
@@ -118,35 +108,38 @@ impl App {
         let l = look();
         match dialog {
             Dialog::JamJoin { mut code, mut server, error } => {
-                ui.heading("Join a jam");
-                ui.add_space(8.0);
-                caption(ui, "Code");
-                let field = ui::glass_input(ui, egui::Id::new("jam_code"), &mut code, "XXXX-XXXX-XXXX-XXXX", f32::INFINITY, 1, 16.0);
-                // a whole invitation pasted in: the code goes here, the server below
-                if let Some((c, s)) = read_invitation(&code) {
-                    code = c.display();
-                    server = s.unwrap_or_default();
-                }
-                let parsed = Code::parse(&code);
-                if !code.trim().is_empty() {
-                    let (icon, text, color) = match parsed {
-                        Some(_) => (icons::CHECK_CIRCLE, "That is a jam code", l.accent),
-                        None => (icons::WARNING_CIRCLE, "16 letters and digits, as the jam shows them", l.text_dim),
-                    };
-                    ui.label(RichText::new(format!("{icon}  {text}")).size(12.0).color(color));
-                }
-                ui.add_space(6.0);
-                caption(ui, "Server");
-                ui::glass_input(ui, egui::Id::new("jam_server"), &mut server, "empty = local network", f32::INFINITY, 1, 14.5);
-                ui.add_space(10.0);
-                notices(ui, server.trim().is_empty());
-                if let Some(e) = &error {
+                let (field, parsed) = ui::above_buttons(ui, |ui| {
+                    ui.heading("Join a jam");
+                    ui.add_space(8.0);
+                    caption(ui, "Code");
+                    let field = ui::glass_input(ui, egui::Id::new("jam_code"), &mut code, "XXXX-XXXX-XXXX-XXXX", f32::INFINITY, 1, 16.0);
+                    // a whole invitation pasted in: the code goes here, the server below
+                    if let Some((c, s)) = read_invitation(&code) {
+                        code = c.display();
+                        server = s.unwrap_or_default();
+                    }
+                    let parsed = Code::parse(&code);
+                    if !code.trim().is_empty() {
+                        let (icon, text, color) = match parsed {
+                            Some(_) => (icons::CHECK_CIRCLE, "That is a jam code", l.accent),
+                            None => (icons::WARNING_CIRCLE, "16 letters and digits, as the jam shows them", l.text_dim),
+                        };
+                        ui.label(RichText::new(format!("{icon}  {text}")).size(12.0).color(color));
+                    }
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(e).size(13.0).color(l.danger)).wrap());
-                }
+                    caption(ui, "Server");
+                    ui::glass_input(ui, egui::Id::new("jam_server"), &mut server, "empty = local network", f32::INFINITY, 1, 14.5);
+                    ui.add_space(10.0);
+                    notices(ui, server.trim().is_empty());
+                    if let Some(e) = &error {
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(RichText::new(e).size(13.0).color(l.danger)).wrap());
+                    }
+                    (field, parsed)
+                });
                 ui.add_space(10.0);
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let (join, cancel) = buttons(ui, RichText::new("Join"), parsed.is_some());
+                let (join, cancel) = ui::two_buttons(ui, "Join".into(), parsed.is_some(), "Cancel");
                 match parsed {
                     Some(code) if join || enter => (None, Some(JamDone::Go(JamIntent::Join { code, server }))),
                     _ if cancel => (None, None),
@@ -154,30 +147,33 @@ impl App {
                 }
             }
             Dialog::JamStart { mut name, mut server, mut direct } => {
-                ui.heading("Start a jam");
-                ui.add_space(8.0);
-                let asks_name = self.cfg.jam_name.trim().is_empty();
-                let mut enter = false;
-                if asks_name {
-                    caption(ui, "Your name");
-                    let field = ui::glass_input(ui, egui::Id::new("jam_start_name"), &mut name, "What the others see", f32::INFINITY, 1, 15.0);
-                    clip_chars(&mut name, NAME_MAX);
+                let (asks_name, enter) = ui::above_buttons(ui, |ui| {
+                    ui.heading("Start a jam");
+                    ui.add_space(8.0);
+                    let asks_name = self.cfg.jam_name.trim().is_empty();
+                    let mut enter = false;
+                    if asks_name {
+                        caption(ui, "Your name");
+                        let field = ui::glass_input(ui, egui::Id::new("jam_start_name"), &mut name, "What the others see", f32::INFINITY, 1, 15.0);
+                        clip_chars(&mut name, NAME_MAX);
+                        enter |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.add_space(6.0);
+                    }
+                    caption(ui, "Server");
+                    let field = ui::glass_input(ui, egui::Id::new("jam_start_server"), &mut server, "empty = local network", f32::INFINITY, 1, 14.5);
                     enter |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    ui.add_space(6.0);
-                }
-                caption(ui, "Server");
-                let field = ui::glass_input(ui, egui::Id::new("jam_start_server"), &mut server, "empty = local network", f32::INFINITY, 1, 14.5);
-                enter |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(10.0);
-                if beta_switch(ui, &mut direct, DIRECT_TITLE, DIRECT_HELP, direct_blocked(&server)) {
-                    self.cfg.jam_direct = direct;
-                    self.touch();
-                }
-                ui.add_space(10.0);
-                notices(ui, server.trim().is_empty());
+                    ui.add_space(10.0);
+                    if beta_switch(ui, &mut direct, DIRECT_TITLE, DIRECT_HELP, direct_blocked(&server)) {
+                        self.cfg.jam_direct = direct;
+                        self.touch();
+                    }
+                    ui.add_space(10.0);
+                    notices(ui, server.trim().is_empty());
+                    (asks_name, enter)
+                });
                 ui.add_space(10.0);
                 let ok = !asks_name || !name.trim().is_empty();
-                let (start, cancel) = buttons(ui, RichText::new("Start"), ok);
+                let (start, cancel) = ui::two_buttons(ui, "Start".into(), ok, "Cancel");
                 if (start || enter) && ok {
                     if asks_name {
                         self.cfg.jam_name = name.trim().to_string();
@@ -192,21 +188,24 @@ impl App {
                 }
             }
             Dialog::JamName { mut name, then } => {
-                ui.heading("Choose a name");
-                ui.add_space(8.0);
-                caption(ui, "Your name in jams");
-                let field = ui::glass_input(ui, egui::Id::new("jam_name"), &mut name, "What the others see", f32::INFINITY, 1, 15.0);
-                clip_chars(&mut name, NAME_MAX);
-                ui.label(RichText::new("You can change it later in Settings, Jam.").size(12.0).color(l.text_dim));
-                ui.add_space(10.0);
-                let lan = match &then {
-                    JamIntent::Start { server, .. } | JamIntent::Join { server, .. } => server.trim().is_empty(),
-                };
-                notices(ui, lan);
+                let field = ui::above_buttons(ui, |ui| {
+                    ui.heading("Choose a name");
+                    ui.add_space(8.0);
+                    caption(ui, "Your name in jams");
+                    let field = ui::glass_input(ui, egui::Id::new("jam_name"), &mut name, "What the others see", f32::INFINITY, 1, 15.0);
+                    clip_chars(&mut name, NAME_MAX);
+                    ui.label(RichText::new("You can change it later in Settings, Jam.").size(12.0).color(l.text_dim));
+                    ui.add_space(10.0);
+                    let lan = match &then {
+                        JamIntent::Start { server, .. } | JamIntent::Join { server, .. } => server.trim().is_empty(),
+                    };
+                    notices(ui, lan);
+                    field
+                });
                 ui.add_space(10.0);
                 let ok = !name.trim().is_empty();
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let (go, cancel) = buttons(ui, RichText::new("Continue"), ok);
+                let (go, cancel) = ui::two_buttons(ui, "Continue".into(), ok, "Cancel");
                 if (go || enter) && ok {
                     self.cfg.jam_name = name.trim().to_string();
                     self.touch();
@@ -218,11 +217,13 @@ impl App {
                 }
             }
             Dialog::JamKick { sender, name } => {
-                ui.heading(format!("Remove {name}?"));
-                ui.add_space(8.0);
-                ui.label("Everyone else moves to a new code.");
+                ui::above_buttons(ui, |ui| {
+                    ui.heading(format!("Remove {name}?"));
+                    ui.add_space(8.0);
+                    ui.label("Everyone else moves to a new code.");
+                });
                 ui.add_space(10.0);
-                let (remove, cancel) = buttons(ui, RichText::new("Remove").color(l.danger), true);
+                let (remove, cancel) = ui::two_buttons(ui, RichText::new("Remove").color(l.danger), true, "Cancel");
                 if remove {
                     (None, Some(JamDone::Kick(sender)))
                 } else if cancel {

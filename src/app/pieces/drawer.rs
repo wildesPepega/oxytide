@@ -108,8 +108,6 @@ fn drawer_header(ui: &mut Ui, title: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::tests::{glass, only, themed, WINDOW};
@@ -118,10 +116,8 @@ mod tests {
     use crate::app::{Dialog, NowTab, View as Page};
     use crate::config::RepeatMode;
     use crate::model::{CreditGroup, Lyrics, SearchResults};
-    use crate::theme::files::tests::Folder;
-    use crate::theme::fonts::{are_of_a_theme, Family, FontChoice, Fonts, WIDEST};
-    use crate::theme::read::{read, Design};
-    use crate::theme::test_fonts::sized_boxes;
+    use crate::theme::read::read;
+    use crate::theme::test_fonts::{largest, sized_boxes};
     use crate::ui::icons;
 
     const BOARD: &str = include_str!("../../theme/testdata/board.toml");
@@ -138,22 +134,6 @@ mod tests {
 
     fn smallest() -> TestApp {
         with(SMALLEST, WINDOW)
-    }
-
-    /// With `font` for all of its texts.
-    #[track_caller]
-    fn in_font(mut test: TestApp, font: Vec<u8>) -> TestApp {
-        static FOLDERS: AtomicUsize = AtomicUsize::new(0);
-        let folder = Folder::new(&format!("drawer-{}", FOLDERS.fetch_add(1, Ordering::Relaxed)), &[("a.ttf", font)]);
-        test.app.themes.dir = folder.0.clone();
-        let choice = FontChoice { family: Family::File("a.ttf".into()), ..Default::default() };
-        let fonts = Fonts { text: choice.clone(), strong: choice.clone(), display: choice };
-        // The app follows what was picked only now.
-        test.frame(vec![]);
-        test.pick(Design { fonts, ..Design::clone(&test.app.design) });
-        test.wait_for_fonts();
-        assert!(are_of_a_theme(&test.ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone())));
-        test
     }
 
     /// Its page would be 0 points high without smaller rows.
@@ -409,8 +389,8 @@ mod tests {
         let themes: [(&str, Start); 4] = [
             ("smallest", smallest),
             ("squeezed", || squeezed(WINDOW)),
-            ("high lines", || in_font(smallest(), sized_boxes(500, 2000))),
-            ("wide letters", || in_font(smallest(), sized_boxes(1000, 1200))),
+            ("high lines", || smallest().in_font(sized_boxes(500, 2000))),
+            ("wide letters", || smallest().in_font(sized_boxes(1000, 1200))),
         ];
         for (theme, start) in themes {
             let reached = |function: &Function| {
@@ -423,14 +403,9 @@ mod tests {
         }
     }
 
-    /// The widest letters and the highest lines that a theme font can have.
-    fn largest_letters() -> Vec<u8> {
-        sized_boxes((WIDEST * 1000.0) as u16, 3000)
-    }
-
     #[test]
     fn the_drawer_can_be_closed_with_the_widest_letters() {
-        let mut test = in_font(smallest(), largest_letters());
+        let mut test = smallest().in_font(largest());
         open_detail(&mut test);
         for what in [Drawer::Queue, Drawer::Jam, Drawer::Text, Drawer::Credits, Drawer::Library] {
             if what == Drawer::Jam {
@@ -446,7 +421,7 @@ mod tests {
             assert_eq!(test.app.drawer, None, "{what:?}");
         }
 
-        let mut test = in_font(smallest(), largest_letters());
+        let mut test = smallest().in_font(largest());
         test.app.open_drawer(Drawer::Queue);
         settled(&mut test);
         assert_eq!(test.app.upcoming().len(), 2);
@@ -458,7 +433,7 @@ mod tests {
     #[test]
     fn what_is_left_out_stays_in_the_window_with_the_widest_letters() {
         for window in [WINDOW, vec2(480.0, 300.0)] {
-            let mut test = in_font(detailed(SMALLEST, "layout = \"title\""), largest_letters());
+            let mut test = detailed(SMALLEST, "layout = \"title\"").in_font(largest());
             test.window = window;
             let drawn = settled(&mut test);
             let [more, close] = [MORE, icons::ARROWS_IN_SIMPLE].map(|icon| only(&drawn, icon));
@@ -502,8 +477,8 @@ mod tests {
             let mut before = start();
             settled(&mut before);
             let low = before.app.rects.places.clone();
-            let mut changed = in_font(before, largest_letters());
-            let new = in_font(start(), largest_letters());
+            let mut changed = before.in_font(largest());
+            let new = start().in_font(largest());
             assert_ne!(changed.app.rects.places, low, "the lines are higher now");
             assert_eq!(changed.app.rects.places, new.app.rects.places, "{window:?}: something kept its old size");
             settled(&mut changed);

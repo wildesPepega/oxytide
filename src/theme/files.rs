@@ -1,16 +1,22 @@
 //! The themes folder: which files in it can be used, and which design is in use.
 
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use toml::de::DeTable;
 
 use super::old;
 use super::read::{glass, read, Design, MAX_BYTES};
+use super::reader::Problem;
+use crate::fsx;
 
-const MAX_FILES: usize = 100;
+pub const MAX_FILES: usize = 100;
+/// Letters in a name.
+const MAX_NAME: usize = 40;
+const TOO_LARGE: &str = "the file is larger than 64 KB";
 /// A file's id has no colon, so the two never clash.
 pub const GLASS: &str = "builtin:glass";
 
@@ -27,51 +33,237 @@ pub fn themes_dir() -> PathBuf {
 /// All themes in a folder by their ids, which are the file names without `.toml`.
 pub fn discover(dir: &Path) -> Vec<(String, Found)> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<(String, PathBuf)> = entries
+    let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        // Links count as what they lead to. A pipe is no file: opening one can wait forever.
+        // Links count as what they lead to.
         .filter(|path| path.extension().is_some_and(|end| end == "toml") && path.is_file())
-        .filter_map(|path| Some((path.file_stem()?.to_string_lossy().into_owned(), path)))
         .collect();
-    files.sort();
+    files.sort_by(|a, b| a.file_stem().cmp(&b.file_stem()));
     files.truncate(MAX_FILES);
-    let load = |(id, path): (String, PathBuf)| {
-        let found = load(&id, &path).map_or_else(Found::Problem, |design| Found::Design(Arc::new(design)));
-        (id, found)
-    };
-    files.into_iter().map(load).collect()
+    let ids = files.iter().filter_map(|path| Some(path.file_stem()?.to_string_lossy().into_owned()));
+    ids.map(|id| (id.clone(), find(dir, &id))).collect()
 }
 
-fn load(id: &str, path: &Path) -> Result<Design, String> {
+/// The theme with this id.
+pub fn find(dir: &Path, id: &str) -> Found {
+    match load(dir, id) {
+        Ok((design, _)) => Found::Design(Arc::new(design)),
+        Err(problem) => Found::Problem(problem.to_string()),
+    }
+}
+
+/// With its text.
+pub fn load(dir: &Path, id: &str) -> Result<(Design, String), Problem> {
     if !is_valid(id) {
-        return Err("the file name may only have small letters, digits, - and _".to_owned());
+        return Err(Problem::of_file("the file name may only have small letters, digits, - and _"));
     }
-    let text = read_text(path)?;
-    let (file, _) = DeTable::parse_recoverable(&text);
-    if file.get_ref().contains_key("format") {
-        read(&text).map_err(|problem| problem.to_string())
-    } else {
-        old::parse(id, &text).map(Design::with_old_colors)
-    }
+    let text = read_text(&path_of(dir, id)).map_err(Problem::of_file)?;
+    Ok((parse(id, &text)?, text))
 }
 
-fn is_valid(id: &str) -> bool {
+fn parse(id: &str, text: &str) -> Result<Design, Problem> {
+    if text.len() > MAX_BYTES {
+        return Err(Problem::of_file(TOO_LARGE));
+    }
+    let (file, _) = DeTable::parse_recoverable(text);
+    if file.get_ref().contains_key("format") { read(text) } else { old::parse(id, text).map(Design::with_old_colors) }
+}
+
+pub fn path_of(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.toml"))
+}
+
+pub fn is_valid(id: &str) -> bool {
     let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
-    !id.is_empty() && id.len() <= 40 && id.chars().all(allowed)
+    !id.is_empty() && id.len() <= MAX_NAME && id.chars().all(allowed)
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
-    let too_large = || "the file is larger than 64 KB".to_owned();
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    let size = file.metadata().map_err(|error| error.to_string())?.len();
-    if size > MAX_BYTES as u64 {
-        return Err(too_large());
+    let file = fs::metadata(path).map_err(|error| error.to_string())?;
+    // Opening a pipe can wait forever.
+    if !file.is_file() {
+        return Err("it is not a file".to_owned());
+    }
+    if file.len() > MAX_BYTES as u64 {
+        return Err(TOO_LARGE.to_owned());
     }
     let mut text = String::new();
+    let file = File::open(path).map_err(|error| error.to_string())?;
     // It can have grown since.
     file.take(MAX_BYTES as u64 + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
-    if text.len() > MAX_BYTES { Err(too_large()) } else { Ok(text) }
+    if text.len() > MAX_BYTES { Err(TOO_LARGE.to_owned()) } else { Ok(text) }
+}
+
+/// Where a file is, and as much of it as can be seen without reading it.
+#[derive(Clone, PartialEq, Debug)]
+struct Stamp {
+    /// What a link leads to. In a Nix store all files have the same time, and often the same size.
+    place: PathBuf,
+    changed: Option<SystemTime>,
+    size: u64,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let place = path.canonicalize().ok()?;
+        let file = fs::metadata(&place).ok().filter(fs::Metadata::is_file)?;
+        Some(Self { place, changed: file.modified().ok(), size: file.len() })
+    }
+}
+
+#[derive(Debug)]
+struct Watched {
+    path: PathBuf,
+    /// The version in use, if that is known.
+    seen: Option<Stamp>,
+    last: Option<Stamp>,
+}
+
+impl Watched {
+    fn new(path: PathBuf) -> Self {
+        let now = Stamp::of(&path);
+        Self { path, seen: now.clone(), last: now }
+    }
+
+    /// Whether there is another version, and it was already there at the last check: some editors write in
+    /// two steps. A file that is gone changes nothing.
+    fn has_changed(&mut self) -> bool {
+        let now = Stamp::of(&self.path);
+        let has_changed = now.is_some() && now == self.last && now != self.seen;
+        if has_changed {
+            self.seen.clone_from(&now);
+        }
+        self.last = now;
+        has_changed
+    }
+}
+
+/// The theme in use, looked at once a second for a new version of its file or its fonts.
+#[derive(Debug)]
+pub struct Watch {
+    dir: PathBuf,
+    id: String,
+    file: Watched,
+    fonts: Vec<Watched>,
+    /// The last version that can be used.
+    design: Option<Arc<Design>>,
+    /// Its text.
+    text: Option<String>,
+    /// Why the present version cannot be used.
+    problem: Option<String>,
+    next: Option<Instant>,
+}
+
+impl Watch {
+    pub const EVERY: Duration = Duration::from_secs(1);
+
+    /// `known` is what the search in the folder has found, which can be long ago.
+    pub fn new(dir: &Path, id: &str, known: Option<Result<Arc<Design>, String>>) -> Self {
+        let mut file = Watched { path: path_of(dir, id), seen: None, last: None };
+        let mut text = None;
+        let now = Stamp::of(&file.path);
+        let is_known = match (load(dir, id), &known) {
+            (Ok((design, its_text)), Some(Ok(known))) if design == **known => {
+                text = Some(its_text);
+                true
+            }
+            (Err(problem), Some(Err(known))) => problem.to_string() == *known,
+            _ => false,
+        };
+        if is_known {
+            (file.seen, file.last) = (now.clone(), now);
+        }
+        let (design, problem) = match known {
+            Some(Ok(design)) => (Some(design), None),
+            Some(Err(why)) => (None, Some(why)),
+            None => (None, None),
+        };
+        let mut watch = Self { dir: dir.to_owned(), id: id.to_owned(), file, fonts: Vec::new(), design, text, problem, next: None };
+        watch.watch_fonts();
+        watch
+    }
+
+    fn watch_fonts(&mut self) {
+        let names = self.design.iter().flat_map(|design| design.fonts.file_names());
+        self.fonts = names.map(|name| Watched::new(self.dir.join(name))).collect();
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The name and the text of the last version that could be used.
+    pub fn good(&self) -> Option<(String, String)> {
+        Some((self.design.as_ref()?.name.clone(), self.text.clone()?))
+    }
+
+    /// Another version of the theme, once. A design with new fonts is a new one, even if it is equal.
+    pub fn check(&mut self, now: Instant) -> Option<Result<Arc<Design>, Problem>> {
+        if self.next.is_some_and(|next| now < next) {
+            return None;
+        }
+        self.next = Some(now + Self::EVERY);
+        let has_new_fonts = self.fonts.iter_mut().map(Watched::has_changed).filter(|is_new| *is_new).count() > 0;
+        if !self.file.has_changed() {
+            // While the file is broken, its problem stays. Repairing it loads the fonts again.
+            return self.design.as_mut().filter(|_| has_new_fonts && self.problem.is_none()).map(|design| {
+                *design = Arc::new(Design::clone(design));
+                Ok(design.clone())
+            });
+        }
+        match load(&self.dir, &self.id) {
+            Ok((design, text)) => {
+                self.text = Some(text);
+                let is_known = self.problem.take().is_none() && self.design.as_deref() == Some(&design);
+                if is_known && !has_new_fonts {
+                    return None;
+                }
+                let design = Arc::new(design);
+                self.design = Some(design.clone());
+                self.watch_fonts();
+                Some(Ok(design))
+            }
+            Err(problem) => {
+                self.problem = Some(problem.to_string());
+                Some(Err(problem))
+            }
+        }
+    }
+}
+
+/// Writes `text`, the theme `name`, under another name into the folder. The answer is the new id.
+pub fn copy(dir: &Path, name: &str, text: &str) -> io::Result<String> {
+    // Far more than anyone has, and fewer than would take long.
+    const MOST: usize = 1000;
+    fsx::create_private_dir(dir)?;
+    for number in 1..=MOST {
+        let end = if number == 1 { " copy".to_owned() } else { format!(" copy {number}") };
+        let name = old::clip(name, MAX_NAME - end.len()) + &end;
+        let id = id_for(&name);
+        let path = path_of(dir, &id);
+        if fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        let text = renamed(text, &name).map_err(io::Error::other)?;
+        parse(&id, &text).map_err(|problem| io::Error::other(problem.to_string()))?;
+        match fsx::write_new(&path, text.as_bytes()) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            written => return written.map(|()| id),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+fn renamed(text: &str, name: &str) -> Result<String, String> {
+    let file = DeTable::parse(text).map_err(|error| error.message().to_owned())?;
+    let old = file.get_ref().get("name").ok_or("it has no name")?.span();
+    Ok(format!("{}{}{}", &text[..old.start], toml::Value::from(name), &text[old.end..]))
+}
+
+fn id_for(name: &str) -> String {
+    let words = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty());
+    words.map(str::to_ascii_lowercase).collect::<Vec<_>>().join("-")
 }
 
 /// The design with this id, or the default.
@@ -86,7 +278,7 @@ pub fn choose(id: &str, found: &[(String, Found)]) -> Arc<Design> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::theme::read::Colors;
+    use crate::theme::read::{Colors, GLASS_TEXT};
 
     const OLD: &str = "name = \"Mini\"\n[colors]\naccent = \"#8ab4f8\"\n";
     const NEW: &str = "format = 2\nname = \"Whole\"\n[shape]\ngap = 30\n";
@@ -154,7 +346,7 @@ pub mod tests {
         assert!(matches!(&found[1], (id, Err(why)) if id == "cut" && why.starts_with("line 3: ")), "{:?}", found[1]);
         assert!(matches!(&found[2], (id, Err(why)) if id == "latin" && why.contains("UTF-8")), "{:?}", found[2]);
         assert_eq!(found[3], problem("line", "line 4: \"gap\" must be a number from 0 to 64"));
-        assert_eq!(found[4], problem("old", "“nope” is not a colour (write it like #a6e3a1)"));
+        assert_eq!(found[4], problem("old", "line 3: “nope” is not a colour (write it like #a6e3a1)"));
     }
 
     #[test]
@@ -197,6 +389,257 @@ pub mod tests {
             assert!(Arc::ptr_eq(&choose(id, &found), glass()), "{id}");
         }
         assert!(Arc::ptr_eq(&choose("own", &found), &own));
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const BROKEN: &str = "format = 2\nname = \"Whole\"\n[shape]\ngap = 99\n";
+    const WHY: &str = "line 4: \"gap\" must be a number from 0 to 64";
+
+    /// A folder whose theme `used` is in use, looked at once a second.
+    struct Used {
+        folder: Folder,
+        watch: Watch,
+        now: Instant,
+    }
+
+    impl Used {
+        fn new(name: &str, files: &[(&str, &[u8])]) -> Self {
+            let folder = Folder::new(name, files);
+            let known = discover(&folder.0).into_iter().find(|(id, _)| id == "used").map(|(_, found)| match found {
+                Found::Design(design) => Ok(design),
+                Found::Problem(why) => Err(why),
+            });
+            let mut watch = Watch::new(&folder.0, "used", known);
+            let now = Instant::now();
+            for second in 0..3 {
+                assert!(watch.check(now + SECOND * second).is_none(), "nothing has changed");
+            }
+            Self { folder, watch, now: now + SECOND * 2 }
+        }
+
+        fn save(&self, file: &str, text: impl AsRef<[u8]>) {
+            fs::write(self.folder.0.join(file), text).unwrap();
+        }
+
+        /// A second later.
+        fn check(&mut self) -> Option<Result<Arc<Design>, String>> {
+            self.now += SECOND;
+            Some(self.watch.check(self.now)?.map_err(|problem| problem.to_string()))
+        }
+
+        #[track_caller]
+        fn stays(&mut self) {
+            for _ in 0..3 {
+                assert_eq!(self.check(), None);
+            }
+        }
+
+        /// What a file is once it has stayed the same for one more check.
+        #[track_caller]
+        fn settled(&mut self) -> Result<Arc<Design>, String> {
+            assert_eq!(self.check(), None, "it may still be written");
+            self.check().expect("nothing has changed")
+        }
+    }
+
+    #[test]
+    fn saving_changes_the_running_theme() {
+        let mut used = Used::new("saving", &[("used.toml", NEW.as_bytes())]);
+        used.save("used.toml", NEW.replace("30", "8"));
+        assert_eq!(used.settled().unwrap().shape.gap, 8.0);
+        used.stays();
+        used.save("used.toml", OLD);
+        assert_eq!(used.settled().unwrap().name, "Mini");
+        used.save("used.toml", NEW);
+        let early = used.now + SECOND / 2;
+        assert!(used.watch.check(early).is_none() && used.watch.check(early).is_none(), "once a second is enough");
+        assert_eq!(used.settled().unwrap().shape.gap, 30.0);
+    }
+
+    #[test]
+    fn a_half_written_file_is_not_a_problem_yet() {
+        let mut used = Used::new("half", &[("used.toml", NEW.as_bytes())]);
+        for half in ["", "format = 2\nna", "format = 2\nname = \"Wh"] {
+            used.save("used.toml", half);
+            assert_eq!(used.check(), None, "{half:?}");
+        }
+        used.save("used.toml", NEW.replace("30", "8"));
+        assert_eq!(used.settled().unwrap().shape.gap, 8.0);
+    }
+
+    #[test]
+    fn a_broken_version_keeps_the_last_good_one_and_says_why_once() {
+        let mut used = Used::new("broken-version", &[("used.toml", NEW.as_bytes())]);
+        used.save("used.toml", BROKEN);
+        assert_eq!(used.settled(), Err(WHY.to_owned()));
+        used.stays();
+        used.save("used.toml", format!("{BROKEN}# still\n"));
+        assert_eq!(used.settled(), Err(WHY.to_owned()), "another version with the same problem");
+        used.save("used.toml", NEW);
+        assert_eq!(used.settled().unwrap().name, "Whole", "as it was before");
+        used.stays();
+    }
+
+    #[test]
+    fn a_theme_that_was_broken_at_the_start_can_be_repaired() {
+        let mut used = Used::new("broken-start", &[("used.toml", BROKEN.as_bytes())]);
+        used.save("used.toml", NEW);
+        assert_eq!(used.settled().unwrap().name, "Whole");
+    }
+
+    #[test]
+    fn a_change_between_the_search_and_the_choice_is_seen() {
+        let folder = Folder::new("between", &[("used.toml", NEW)]);
+        let Some((_, Found::Design(old))) = discover(&folder.0).pop() else { panic!("it is valid") };
+        fs::write(folder.0.join("used.toml"), OLD).unwrap();
+        let mut watch = Watch::new(&folder.0, "used", Some(Ok(old)));
+        let now = Instant::now();
+        assert!(watch.check(now).is_none());
+        assert_eq!(watch.check(now + SECOND).expect("nothing has changed").unwrap().name, "Mini");
+    }
+
+    #[test]
+    fn a_deleted_theme_stays_until_the_next_start() {
+        let mut used = Used::new("deleted", &[("used.toml", NEW.as_bytes())]);
+        let path = used.folder.0.join("used.toml");
+        fs::remove_file(&path).unwrap();
+        used.stays();
+        fs::create_dir(&path).unwrap();
+        used.stays();
+        fs::remove_dir(&path).unwrap();
+        used.save("used.toml", OLD);
+        assert_eq!(used.settled().unwrap().name, "Mini", "some editors delete a file and write it anew");
+    }
+
+    #[test]
+    fn a_changed_font_reloads_the_theme() {
+        let theme = format!("{NEW}[fonts]\ntext = {{ family = \"a.ttf\" }}\nstrong = {{ family = \"b.ttf\" }}\n");
+        let mut used = Used::new("font", &[("used.toml", theme.as_bytes()), ("a.ttf", b"one")]);
+        used.save("a.ttf", "other");
+        let first = used.settled().unwrap();
+        assert_eq!(first.name, "Whole");
+        used.stays();
+        used.save("b.ttf", "new");
+        let second = used.settled().unwrap();
+        assert!(first == second && !Arc::ptr_eq(&first, &second), "the app loads the fonts of a new design");
+        fs::remove_file(used.folder.0.join("b.ttf")).unwrap();
+        used.stays();
+
+        used.save("used.toml", theme.replace("a.ttf", "c.ttf"));
+        used.settled().unwrap();
+        used.save("a.ttf", "nobody uses it now");
+        used.stays();
+        used.save("c.ttf", "new");
+        used.settled().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_file_of_the_same_time_and_size_is_a_change() {
+        let store = Folder::new("store", &[("one", NEW), ("two", &NEW.replace("30", "31"))]);
+        for file in ["one", "two"] {
+            File::options().write(true).open(store.0.join(file)).unwrap().set_modified(std::time::UNIX_EPOCH + SECOND).unwrap();
+        }
+        let mut used = Used::new("links", &[("used.toml", b"")]);
+        let link = used.folder.0.join("used.toml");
+        let mut lead_to = |place: &str| {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(store.0.join(place), &link).unwrap();
+            used.check().or_else(|| used.check())
+        };
+        assert_eq!(lead_to("one").expect("nothing has changed").unwrap().shape.gap, 30.0);
+        assert_eq!(lead_to("two").expect("nothing has changed").unwrap().shape.gap, 31.0);
+        assert_eq!(lead_to("nothing"), None);
+    }
+
+    #[test]
+    fn a_huge_version_is_not_read() {
+        let mut used = Used::new("huge-version", &[("used.toml", NEW.as_bytes())]);
+        File::options().write(true).open(used.folder.0.join("used.toml")).unwrap().set_len(1 << 40).unwrap();
+        assert_eq!(used.settled(), Err("the file is larger than 64 KB".to_owned()));
+    }
+
+    #[track_caller]
+    fn copied(folder: &Path, id: &str) -> Design {
+        match discover(folder).into_iter().find(|(other, _)| other == id) {
+            Some((_, Found::Design(design))) => Design::clone(&design),
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_copy_is_the_same_design_under_a_new_name() {
+        let folder = Folder::new::<&str>("copy", &[]);
+        let dir = folder.0.join("not/there/yet");
+        for (id, text) in [("glass-copy", GLASS_TEXT), ("whole-copy", NEW), ("mini-copy", OLD), ("board-copy", include_str!("testdata/board.toml"))] {
+            let before = parse(id, text).unwrap();
+            assert_eq!(copy(&dir, &before.name, text).unwrap(), id);
+            let copy = copied(&dir, id);
+            assert_eq!(copy.name, format!("{} copy", before.name));
+            let mut expected = Design { name: copy.name.clone(), ..before };
+            if let Colors::Glass { fixed: Some(colors), .. } = &mut expected.colors {
+                colors.name.clone_from(&copy.name);
+            }
+            assert_eq!(copy, expected);
+        }
+        let text = fs::read_to_string(dir.join("mini-copy.toml")).unwrap();
+        assert_eq!(text, OLD.replace("Mini", "Mini copy"), "nothing else is touched");
+    }
+
+    #[test]
+    fn a_copy_never_overwrites_a_file() {
+        let folder = Folder::new("no-overwrite", &[("glass-copy.toml", "mine")]);
+        fs::create_dir(folder.0.join("glass-copy-2.toml")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/nowhere", folder.0.join("glass-copy-3.toml")).unwrap();
+        #[cfg(not(unix))]
+        fs::write(folder.0.join("glass-copy-3.toml"), "mine").unwrap();
+        assert_eq!(copy(&folder.0, "Glass", GLASS_TEXT).unwrap(), "glass-copy-4");
+        assert_eq!(fs::read_to_string(folder.0.join("glass-copy.toml")).unwrap(), "mine");
+        assert_eq!(copied(&folder.0, "glass-copy-4").name, "Glass copy 4", "two themes of one name would look the same");
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 4, "nothing else stays behind");
+    }
+
+    #[test]
+    fn any_name_makes_a_file_name() {
+        let names = [
+            ("Ünder  the_Sea! ", "nder-the-sea-copy"),
+            ("夜", "copy"),
+            ("../../etc/x", "etc-x-copy"),
+            ("1234567890123456789012345678901234567890", "12345678901234567890123456789012345-copy"),
+            ("\\\"'''#", "copy-2"),
+        ];
+        let folder = Folder::new::<&str>("names", &[]);
+        for (name, id) in names {
+            let text = format!("name = {}\r\ncolors = {{ accent = \"#8ab4f8\" }}\r\n", toml::Value::from(name));
+            assert_eq!(copy(&folder.0, name, &text).unwrap(), id, "{name}");
+            let copy = copied(&folder.0, id).name;
+            assert!(copy.contains(" copy") && copy.chars().count() <= 40, "{copy}");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_could_not_be_used_is_not_written() {
+        let folder = Folder::new("no-copy", &[("file", "")]);
+        let full = format!("{NEW}#{}", "x".repeat(MAX_BYTES - NEW.len() - 1));
+        assert_eq!(copy(&folder.0, "Whole", &full).unwrap_err().to_string(), "the file is larger than 64 KB");
+        assert!(copy(&folder.0, "Whole", BROKEN).is_err());
+        assert!(copy(&folder.0.join("file"), "Whole", NEW).is_err(), "that is no folder");
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_says_so() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let folder = Folder::new("read-only", &[("a.toml", OLD)]);
+        symlink("/nowhere/at/all", folder.0.join("dangling")).unwrap();
+        assert!(copy(&folder.0.join("dangling"), "Glass", GLASS_TEXT).is_err());
+        let access = |mode| fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode)).unwrap();
+        access(0o500);
+        let copy = copy(&folder.0, "Glass", GLASS_TEXT);
+        access(0o700);
+        assert_eq!(copy.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

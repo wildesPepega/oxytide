@@ -1,13 +1,14 @@
 //! The whole app for tests, drawn without a window. Nobody listens to its channels, and nothing of
 //! the person who runs the tests is read or written.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2};
 use tokio::sync::mpsc::Receiver;
 
-use super::themes_ui::Themes;
+use super::theme_folder::Themes;
 use super::{App, OpenPlaylist, Parts, User};
 use crate::audio::Audio;
 use crate::config::Settings;
@@ -17,7 +18,9 @@ use crate::eq::EqShared;
 use crate::model::{Playlist, Track};
 use crate::net::{Cmd, Net};
 use crate::scrobble::Scrobbler;
-use crate::theme::files::Found;
+use crate::theme::files::tests::Folder;
+use crate::theme::files::{Found, Watch};
+use crate::theme::fonts::{are_of_a_theme, Family, FontChoice, Fonts};
 use crate::theme::read::Design;
 
 pub struct TestApp {
@@ -30,6 +33,8 @@ pub struct TestApp {
     /// What the graphics card can do.
     pub texture_side: usize,
     time: f64,
+    /// Far enough ahead that nothing the app does by itself comes later.
+    looked: Instant,
 }
 
 impl TestApp {
@@ -45,7 +50,7 @@ impl TestApp {
             scrobbler: Scrobbler::silent(),
             downloads: Downloads::new(Some(std::env::temp_dir().join("oxytide-no-downloads"))),
             link_rx: std::sync::mpsc::channel().1,
-            themes: Themes { dir: std::env::temp_dir().join("oxytide-no-themes"), found: Vec::new() },
+            themes: Themes::new(std::env::temp_dir().join("oxytide-no-themes")),
         };
         let user = User { name: "Alex".into(), country: "US".into() };
         let mut app = App::from_parts(cfg, Some(user), parts);
@@ -61,7 +66,7 @@ impl TestApp {
         let ctx = egui::Context::default();
         crate::ui::apply_theme(&ctx);
         app.egui_ctx = Some(ctx.clone());
-        Self { app, commands, ctx, window, pixels_per_point: 1.0, texture_side: 2048, time: 0.0 }
+        Self { app, commands, ctx, window, pixels_per_point: 1.0, texture_side: 2048, time: 0.0, looked: Instant::now() + Duration::from_secs(3600) }
     }
 
     /// Shows a playlist with the songs up to `count`.
@@ -94,6 +99,47 @@ impl TestApp {
             self.frame(vec![]);
         }
         self.frame(vec![]);
+    }
+
+    /// With `font` for all texts of the design in use.
+    #[track_caller]
+    pub fn in_font(mut self, font: Vec<u8>) -> Self {
+        static FOLDERS: AtomicUsize = AtomicUsize::new(0);
+        let folder = Folder::new(&format!("in-font-{}", FOLDERS.fetch_add(1, Ordering::Relaxed)), &[("a.ttf", font)]);
+        self.app.themes.dir = folder.0.clone();
+        let choice = FontChoice { family: Family::File("a.ttf".into()), ..Default::default() };
+        let fonts = Fonts { text: choice.clone(), strong: choice.clone(), display: choice };
+        // The app follows what was picked only now.
+        self.frame(vec![]);
+        self.pick(Design { fonts, ..Design::clone(&self.app.design) });
+        self.wait_for_fonts();
+        assert!(are_of_a_theme(&self.ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone())));
+        self
+    }
+
+    /// Draws until the themes folder has answered.
+    #[track_caller]
+    pub fn wait_for_themes(&mut self) -> Drawn {
+        let start = Instant::now();
+        let mut drawn = self.frame(vec![]);
+        while self.app.themes.is_waiting() {
+            assert!(start.elapsed() < Duration::from_secs(60), "the themes folder still does not answer");
+            std::thread::sleep(Duration::from_millis(1));
+            drawn = self.frame(vec![]);
+        }
+        drawn
+    }
+
+    /// The app has looked at the theme in use as often as in this many seconds.
+    #[track_caller]
+    pub fn after_seconds(&mut self, seconds: u32) -> Drawn {
+        self.wait_for_themes();
+        for _ in 0..seconds {
+            self.looked += Watch::EVERY;
+            self.app.themes.look_at(self.looked);
+            self.wait_for_themes();
+        }
+        self.frame(vec![])
     }
 
     /// One frame, a tenth of a second after the last one.

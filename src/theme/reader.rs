@@ -23,13 +23,23 @@ pub type Read<T> = Result<T, Problem>;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Problem {
+    /// 0 for the whole file.
     pub line: usize,
     pub text: String,
 }
 
+impl Problem {
+    pub fn of_file(text: impl AsRef<str>) -> Self {
+        Self { line: 0, text: old::clip(text.as_ref(), 200) }
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}", self.line, self.text)
+        match self.line {
+            0 => f.write_str(&self.text),
+            line => write!(f, "line {line}: {}", self.text),
+        }
     }
 }
 

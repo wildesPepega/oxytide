@@ -630,12 +630,9 @@ pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
 /// A rounded text button with an optional leading icon.
 pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
     let l = look();
-    let width = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(14.0), l.text)
-        .size()
-        .x;
     let icon_w = if icon.is_empty() { 0.0 } else { 24.0 };
+    let room = ui.max_rect().width() - icon_w - 32.0;
+    let width = one_line(ui.painter(), label, 14.0, l.text, room).size().x;
     let size = egui::vec2(width + icon_w + 32.0, 36.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
@@ -650,9 +647,7 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
         (true, false, true) => (l.card_hover, l.text),
     };
     let ink = if fill.is_opaque() { l.ink(ink, fill) } else { ink };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(14.0), ink);
+    let galley = one_line(ui.painter(), label, 14.0, ink, room);
     let p = ui.painter();
     p.rect_filled(rect, l.pill(rect.height()), fill);
     let mut x = rect.left() + 16.0;
@@ -664,6 +659,54 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
     p.galley(egui::pos2(x, rect.center().y - galley.size().y * 0.5), galley, ink);
     resp
 }
+
+/// `text`, which ends in "…" if it is wider than `room`: the fonts of a theme can have letters several times as
+/// wide as today's.
+fn one_line(painter: &egui::Painter, text: &str, size: f32, color: Color32, room: f32) -> std::sync::Arc<egui::Galley> {
+    let font = FontId::proportional(size);
+    let line = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if line.size().x <= room {
+        return line;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+    painter.layout_job(job)
+}
+
+/// Two buttons, the first one only when `ok`: (first clicked, second clicked). Each has at most half the row.
+pub fn two_buttons(ui: &mut Ui, first: RichText, ok: bool, second: &str) -> (bool, bool) {
+    let space = ui.spacing();
+    let room = (ui.available_width() - space.item_spacing.x) / 2.0 - 2.0 * space.button_padding.x;
+    let button = |ui: &Ui, text: RichText| {
+        egui::Button::new(egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), room, TextStyle::Button))
+    };
+    ui.horizontal(|ui| {
+        let first = button(ui, first);
+        let first = ui.add_enabled(ok, first).clicked();
+        let second = button(ui, second.into());
+        (first && ok, ui.add(second).clicked())
+    })
+    .inner
+}
+
+/// What a dialog says and asks. It scrolls where the window has no room for it with the buttons below it.
+pub fn above_buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let window = ui.ctx().screen_rect().height();
+    let margins = 2.0 * (DIALOG_MARGIN + look().border);
+    let buttons = ui.text_style_height(&TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+    let gap = 10.0 + 2.0 * ui.spacing().item_spacing.y;
+    let room = window - margins - buttons.max(ui.spacing().interact_size.y) - gap;
+    let width = ui.available_width();
+    let area = egui::ScrollArea::both().max_height(room).min_scrolled_height(0.0).auto_shrink([false, true]);
+    area.show(ui, |ui| {
+        ui.set_width(width);
+        add(ui)
+    })
+    .inner
+}
+
+/// Around what is in a dialog.
+pub const DIALOG_MARGIN: f32 = 20.0;
 
 /// Fill and edge of the glass controls (header buttons, tabs): the panel glass with a breath of
 /// the accent, more when hovered or selected.
@@ -779,8 +822,9 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
 /// A glass button with an icon and a label, the height of the segmented control.
 pub fn glass_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
     let l = look();
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), l.text).size().x;
     let icon_w = if icon.is_empty() { 0.0 } else { 26.0 };
+    let room = ui.max_rect().width() - icon_w - 34.0;
+    let text_w = one_line(ui.painter(), label, 14.0, l.text, room).size().x;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(text_w + icon_w + 34.0, 38.0), Sense::click());
     pointer_on_hover(&resp);
     let (fill, edge) = glass_colors(resp.hovered(), false);
@@ -794,7 +838,8 @@ pub fn glass_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
         paint_icon(p, egui::pos2(x + 8.0, rect.center().y), icon, 17.0, ink, FontFamily::Proportional);
         x += icon_w;
     }
-    p.text(egui::pos2(x, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), ink);
+    let galley = one_line(p, label, 14.0, ink, room);
+    p.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
     resp
 }
 
@@ -909,13 +954,8 @@ pub fn pill(ui: &mut Ui, label: &str, active: bool, width: f32) -> Response {
     };
     let p = ui.painter();
     p.rect_filled(rect, l.pill(rect.height()), fill);
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(12.5),
-        text,
-    );
+    let galley = one_line(p, label, 12.5, text, rect.width() - 8.0);
+    p.galley(rect.center() - galley.size() / 2.0, galley, text);
     resp
 }
 
@@ -950,13 +990,8 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool, badge: Opt
         if selected { l.accent } else { ink },
         FontFamily::Proportional,
     );
-    p.text(
-        egui::pos2(rect.left() + 46.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.5),
-        ink,
-    );
+    let galley = one_line(p, label, 14.5, ink, rect.width() - 54.0);
+    p.galley(egui::pos2(rect.left() + 46.0, rect.center().y - galley.size().y / 2.0), galley, ink);
     if let Some(badge) = badge {
         let galley = p.layout_no_wrap(badge.to_string(), FontId::proportional(10.5), l.on_accent);
         let size = galley.size() + egui::vec2(10.0, 4.0);
