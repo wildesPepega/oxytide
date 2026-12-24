@@ -8,7 +8,7 @@ use super::player::gap;
 use super::{beside, content_rect, detail, family, points, Drawer, Want};
 use crate::app::{track_menu, App, TrackCtx};
 use crate::config::RepeatMode;
-use crate::theme::layout::{arrange, inside, Drawing, Placed, Size, What};
+use crate::theme::layout::{arrange, inside, Cell, Drawing, Placed, Size, What};
 use crate::theme::parts::{Button, Click, Element, GroupStyle, LyricsStyle, Options, Piece, TabsStyle};
 use crate::theme::read::has;
 use crate::theme::reader::Word;
@@ -70,8 +70,6 @@ pub enum Extras {
     #[default]
     None,
     In(String),
-    /// Only to find out how much room there would be.
-    Everywhere,
     /// No `controls` have room for it.
     Homeless,
 }
@@ -80,7 +78,6 @@ impl Extras {
     fn are_in(&self, name: &str) -> bool {
         match self {
             Extras::In(carrier) => carrier == name,
-            Extras::Everywhere => true,
             Extras::None | Extras::Homeless => false,
         }
     }
@@ -229,31 +226,34 @@ impl App {
     /// others.
     pub(super) fn outline<'d>(&mut self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
         let area = ui.max_rect();
-        let window = ui.ctx().screen_rect().size();
+        self.estimating(|app| arrange(drawing, area, area.size(), &mut |cell, room| app.estimate(ui, cell, room)))
+    }
+
+    pub(super) fn estimating<R>(&mut self, look: impl FnOnce(&mut Self) -> R) -> R {
         // The name in it is one of another view.
-        let extras = self.rects.extras.clone();
-        if extras != Extras::Everywhere {
-            self.rects.extras = Extras::None;
-        }
-        let placed = arrange(drawing, area, area.size(), &mut |cell, room| {
-            let What::Piece(piece) = &cell.what else { return Vec2::ZERO };
-            let size = match (piece.element, &piece.options) {
-                (Element::Tabs, _) => detail::tabs_size(ui),
-                (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => {
-                    let line = self.sung_line().into_iter().collect();
-                    self.large_text.estimate(ui.ctx(), &family(piece.font()), points(piece), &[line])
-                }
-                (Element::Title | Element::Artist | Element::Time | Element::Status, _) => {
-                    let texts = self.widest_texts(piece);
-                    self.large_text.estimate(ui.ctx(), &family(piece.font()), points(piece), &texts)
-                }
-                _ => return self.measure(ui, &cell.name, piece, room),
-            };
-            let inner = inside(Rect::from_min_size(egui::Pos2::ZERO, room), &piece.style.padding, window).size();
-            if size == Vec2::ZERO { size } else { size.min(inner) + room - inner }
-        });
+        let extras = std::mem::take(&mut self.rects.extras);
+        let answer = look(self);
         self.rects.extras = extras;
-        placed
+        answer
+    }
+
+    pub(super) fn estimate(&mut self, ui: &Ui, cell: &Cell, room: Vec2) -> Vec2 {
+        let What::Piece(piece) = &cell.what else { return Vec2::ZERO };
+        let size = match (piece.element, &piece.options) {
+            (Element::Tabs, _) => detail::tabs_size(ui),
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => {
+                let line = self.sung_line().into_iter().collect();
+                self.large_text.estimate(ui.ctx(), &family(piece.font()), points(piece), &[line])
+            }
+            (Element::Title | Element::Artist | Element::Time | Element::Status, _) => {
+                let texts = self.widest_texts(piece);
+                self.large_text.estimate(ui.ctx(), &family(piece.font()), points(piece), &texts)
+            }
+            _ => return self.measure(ui, &cell.name, piece, room),
+        };
+        let window = ui.ctx().screen_rect().size();
+        let inner = inside(Rect::from_min_size(egui::Pos2::ZERO, room), &piece.style.padding, window).size();
+        if size == Vec2::ZERO { size } else { size.min(inner) + room - inner }
     }
 
     /// `row` belongs to the `controls` with this name.

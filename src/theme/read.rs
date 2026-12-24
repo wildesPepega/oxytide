@@ -29,6 +29,8 @@ pub struct Design {
     pub shape: Shape,
     pub main: View,
     pub detail: View,
+    /// For the page and the play button in small windows. Glass and the themes of format 1 keep their sizes.
+    pub makes_room: bool,
     pub warnings: Vec<Problem>,
 }
 
@@ -77,7 +79,7 @@ impl View {
 pub fn glass() -> &'static Arc<Design> {
     static GLASS: OnceLock<Arc<Design>> = OnceLock::new();
     GLASS.get_or_init(|| match read(include_str!("glass.toml")) {
-        Ok(design) => Arc::new(design),
+        Ok(design) => Arc::new(Design { makes_room: false, ..design }),
         Err(problem) => panic!("glass.toml, {problem}"),
     })
 }
@@ -173,7 +175,7 @@ impl<'a> Reader<'a> {
         let detail = self.view(file, "detail", shape)?.unwrap_or_else(|| glass().detail.clone());
 
         let warnings = self.warnings.into_iter().collect();
-        Ok(Design { name, author, description, colors, fonts, shape, main, detail, warnings })
+        Ok(Design { name, author, description, colors, fonts, shape, main, detail, makes_room: true, warnings })
     }
 
     fn fonts(&mut self, file: &Section<'a>) -> Read<Fonts> {
@@ -447,6 +449,8 @@ impl<'a> Reader<'a> {
                     let text = if room == 0.0 {
                         format!("\"{name}\" is in a {kind} of size 0, nobody could reach {it}")
                     } else {
+                        let [room, least] = [room, least].map(|length| (length * 10.0).round());
+                        let [room, least] = [room.min(least - 1.0), least].map(|tenths| tenths / 10.0);
                         format!("\"{name}\" is in a {kind} of at most {room} points, {it} needs {least}")
                     };
                     Err(self.problem(at, text))
@@ -498,7 +502,7 @@ impl<'a> Reader<'a> {
             cells.push(Cell { name, columns, rows, what });
         }
         self.check_fitted(walk, &cells, &columns, &rows)?;
-        Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells, room: None })
+        Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells, fitted: [None, None] })
     }
 
     fn tracks(
@@ -1047,6 +1051,11 @@ settings
         }
         assert_eq!(small_refused(&rows("\"1fr\",\n29, 44")), "line 11: \"controls\" is in a row of at most 29 points, it needs 30");
         assert_eq!(small_refused("columns = [239]"), "line 10: \"content\" is in a column of at most 239 points, it needs 240");
+        for (size, most) in [("239.44", "239.4"), ("239.98", "239.9")] {
+            assert_eq!(small_refused(&rows(&format!("{size}, 60, 44"))), page(most), "{size}");
+        }
+        let play = format!("{}rows = [\"1fr\", 88, 44]\n[main.bar]\nlayout = \"controls\"\nrows = [\"30%\"]", SMALL.replace("controls\n", "bar\n"));
+        assert_eq!(refused(&play), "line 13: \"controls\" is in a row of at most 26.4 points, it needs 30");
 
         let two_rows = SMALL.replace("content\n", "content\ncontent\n");
         read(&format!("{two_rows}rows = [114, 114, 60, 44]\nrow_gap = 12")).unwrap();
@@ -1275,7 +1284,8 @@ settings
     #[test]
     fn a_missing_view_comes_from_the_default_theme() {
         let nothing = read("format = 2\nname = \"Nothing\"").unwrap();
-        assert_eq!(nothing, Design { name: "Nothing".into(), author: String::new(), description: String::new(), ..Design::clone(glass()) });
+        let expected = Design { name: "Nothing".into(), author: String::new(), description: String::new(), makes_room: true, ..Design::clone(glass()) };
+        assert_eq!(nothing, expected);
 
         let own_main = accepted("[shape]\nradius = 0\ngap = 0\nborder = 0");
         assert_eq!(own_main.detail, glass().detail);

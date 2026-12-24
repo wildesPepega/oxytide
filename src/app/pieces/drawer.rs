@@ -110,7 +110,6 @@ fn drawer_header(ui: &mut Ui, title: &str) -> bool {
 mod tests {
     use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
-    use super::super::page_room::LOOKED;
     use super::super::tests::{glass, only, themed, WINDOW};
     use super::Drawer;
     use crate::app::test_app::{song, Drawn, TestApp};
@@ -460,8 +459,9 @@ mod tests {
         test.window = vec2(960.0, 600.0);
         settled(&mut test);
         let [page, play] = rooms(&test);
-        assert!((240.0..250.0).contains(&page.y), "{page:?}");
-        assert!(page.x > 880.0 && play.y < 200.0, "the padding and the rows in the group shrink as well: {page:?}, {play:?}");
+        assert!((page.y - 240.0).abs() < 0.1, "{page:?}");
+        assert!(play.y < 150.0, "the rows in the group shrink as well: {play:?}");
+        assert_eq!(page.x, 880.0, "there is enough width, so the padding at the sides stays");
     }
 
     #[test]
@@ -475,29 +475,13 @@ mod tests {
                     let mut test = TestApp::new((*window).into());
                     test.pick(read(design).unwrap());
                     [test.app.now_open, test.app.queue_open, test.app.cfg.sidebar_expanded] = [1, 2, 4].map(|bit| state & bit != 0);
-                    LOOKED.set(0);
                     settled(&mut test);
-                    assert_eq!(LOOKED.get(), 0, "{window:?}, {state}");
+                    assert_eq!(test.app.rects.places, test.app.rects.unscaled, "{window:?}, {state}");
                     checked += 1;
                 }
             }
         }
         assert_eq!(checked, 72);
-    }
-
-    #[test]
-    fn an_unchanged_frame_does_not_look_for_a_factor_again() {
-        for detail in [false, true] {
-            let mut test = squeezed(vec2(960.0, 600.0));
-            test.app.now_open = detail;
-            settled(&mut test);
-            LOOKED.set(0);
-            settled(&mut test);
-            assert_eq!(LOOKED.get(), 0, "{detail}");
-            test.window.y -= 100.0;
-            test.frame(vec![]);
-            assert!(LOOKED.get() > 0, "{detail}: but in another window");
-        }
     }
 
     #[test]

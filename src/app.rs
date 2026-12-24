@@ -387,7 +387,6 @@ pub struct App {
     scrub_song: Option<u64>,
     seek_drag: Option<pieces::SeekDrag>,
     large_text: pieces::LargeText,
-    page_room: pieces::PageRoom,
     /// How the page shows its songs.
     rows: Rows,
 
@@ -677,7 +676,6 @@ impl App {
             scrub_song: None,
             seek_drag: None,
             large_text: pieces::LargeText::default(),
-            page_room: pieces::PageRoom::default(),
             rows: Rows::Text,
             devices: Vec::new(),
             settings_open: false,

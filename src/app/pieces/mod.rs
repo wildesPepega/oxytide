@@ -36,7 +36,6 @@ pub use font_texture::{empty as empty_texture, used_rows, TEXTURE_LIMIT};
 pub use header::HEADER_HEIGHT;
 pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
-pub use page_room::PageRoom;
 pub use player::SeekDrag;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
@@ -63,6 +62,12 @@ pub struct PieceRects {
     /// The page and the play button, inside their padding.
     #[cfg(test)]
     pub needed: [Option<Rect>; 2],
+    /// Everything in the view, by its name.
+    #[cfg(test)]
+    pub places: Vec<(String, Rect)>,
+    /// Where it would be if nothing made room.
+    #[cfg(test)]
+    pub unscaled: Vec<(String, Rect)>,
 }
 
 pub enum Want {
@@ -140,15 +145,19 @@ impl App {
             egui::emath::easing::cubic_in_out,
         );
         let mut placed = self.arrange_with_menu(ui, drawing);
+        #[cfg(test)]
+        {
+            self.rects.unscaled = page_room::places(&placed);
+        }
         let made = self.with_room_for_page(ui, drawing, &placed, true);
-        let drawing = made.as_deref().unwrap_or(drawing);
+        let drawing = made.as_ref().unwrap_or(drawing);
         if made.is_some() {
             placed = self.arrange_with_menu(ui, drawing);
         }
-        self.page_room.forget_unused();
         #[cfg(test)]
         {
             self.rects.needed = page_room::found(&placed, ui.ctx().screen_rect().size());
+            self.rects.places = page_room::places(&placed);
         }
         self.find_search(ui.ctx(), &placed);
         if self.fit_texts(ui.ctx(), &placed) {
@@ -172,12 +181,16 @@ impl App {
 
     fn arranged<'d>(&self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
         let area = ui.max_rect();
-        arrange(drawing, area, area.size(), &mut |cell, room| match &cell.what {
+        arrange(drawing, area, area.size(), &mut |cell, room| self.measure_shown(ui, cell, room))
+    }
+
+    fn measure_shown(&self, ui: &Ui, cell: &Cell, room: Vec2) -> Vec2 {
+        match &cell.what {
             // The size of the frame before would only cost room in the font texture.
             What::Piece(piece) if is_fit(piece) => self.measure(ui, &cell.name, piece, room),
             What::Piece(piece) => self.measure(ui, &cell.name, &self.sized(&cell.name, piece), room),
             What::Group(..) => Vec2::ZERO,
-        })
+        }
     }
 
     /// Whether the font texture was emptied for them.

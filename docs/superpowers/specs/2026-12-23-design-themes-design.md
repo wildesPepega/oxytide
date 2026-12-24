@@ -388,7 +388,11 @@ playhead = "34%"
 - `content` always gets 240 × 240 points, or half the window if that is less, and
   `controls` with `play` gets room for that button. If a drawing would leave them
   less, its fixed sizes, gaps and padding shrink together until they have it, and
-  what `auto` measures shrinks only if that is not enough.
+  what `auto` measures shrinks last. Columns and rows are judged separately: a
+  lack of width never makes a row lower. Nothing jumps while a window is resized,
+  except at `below` and where a button moves into the "…" menu.
+- This applies to every file of format 2. Glass, the built-in theme, and the old
+  colour themes keep their sizes in every window.
 
 ### What a click does
 
