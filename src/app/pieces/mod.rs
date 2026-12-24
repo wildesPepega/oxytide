@@ -208,15 +208,14 @@ impl App {
         drawing.cells.iter().flat_map(texts).collect()
     }
 
-    /// Everything that `piece` shows while the song is at this line.
+    /// Everything that `piece` shows during the song.
     fn texts(&self, piece: &Piece, size: f32) -> Vec<large_text::Text> {
         let text = |parts, windows| large_text::Text { family: family(piece.font()), size, parts, windows };
         let widest = self.widest_texts(piece);
         match piece.element {
             // The commas come last in the parts, and between the names on the screen.
             Element::Artist => widest.into_iter().map(|parts| text(parts, 1.0)).chain([text(vec![", ".into()], f32::INFINITY)]).collect(),
-            Element::Time => widest.into_iter().map(|parts| text(parts, f32::INFINITY)).collect(),
-            Element::Lyrics => widest.into_iter().map(|parts| text(parts, 2.0)).collect(),
+            Element::Time | Element::Lyrics => widest.into_iter().map(|parts| text(parts, f32::INFINITY)).collect(),
             _ => widest.into_iter().map(|parts| text(parts, 1.0)).collect(),
         }
     }
@@ -238,7 +237,8 @@ impl App {
                 digits.map(|time| vec![time]).collect()
             }
             (Element::Status, Options::Status(show)) => vec![vec![self.status(show).map_or_else(String::new, |(_, text)| text)]],
-            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => vec![vec![self.sung_line().unwrap_or_default()]],
+            // With the letters of one line, all large text would change its size from line to line.
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => vec![vec![self.lyrics_view.letters.clone()]],
             _ => Vec::new(),
         }
     }

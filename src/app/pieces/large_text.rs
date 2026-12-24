@@ -644,12 +644,48 @@ mod tests {
     }
 
     #[test]
+    fn large_text_keeps_its_size_from_line_to_line() {
+        let lines = ["Is this the real life", "Oh", "Caught in a landslide", "", "MAMA, JUST KILLED A MAN", "Any way the wind blows (doesn't really matter)", "?"];
+        for (others, other) in [(&["title-2", "status", "time"][..], "399"), (&["title-2"], "\"fit\"")] {
+            for (side, pixels_per_point) in [(2048, 1.0), (16384, 2.0), (16384, 3.0)] {
+                let mut test = everywhere(others, other);
+                (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
+                say(&mut test, "Bohemian Rhapsody");
+                let synced = lines.iter().enumerate().map(|(i, line)| (10.0 * i as f64, (*line).into())).collect();
+                test.app.lyrics = Some(Lyrics { plain: String::new(), synced });
+                test.app.playing = false;
+                let mut at = |line: usize| {
+                    test.app.position = 10.0 * line as f64 + 5.0;
+                    let drawn = test.frame(vec![]);
+                    if !lines[line].is_empty() {
+                        galley(&drawn, lines[line]);
+                    }
+                    let mut sizes: Vec<u32> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                        Shape::Text(shape) if shape.galley.text() == "Bohemian Rhapsody" => Some(font(&shape.galley).size as u32),
+                        _ => None,
+                    }).collect();
+                    sizes.sort_unstable();
+                    (sizes, texture(&test), super::LOOKED.get())
+                };
+                at(0);
+                let first = at(0);
+                assert!(first.0.len() > 1);
+                for (i, line) in lines.iter().enumerate() {
+                    assert_eq!(at(i), first, "\"{line}\", with {other}, {side} wide, {pixels_per_point} pixels per point");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn letters_that_nobody_can_see_are_not_drawn() {
         let letters: String = ('!'..='~').chain('\u{a1}'..='\u{17e}').chain('\u{391}'..='\u{44f}').collect();
         let used = |title: &str| {
             let mut test = everywhere(&["title-2"], "399");
             (test.texture_side, test.pixels_per_point) = (8192, 2.0);
             say(&mut test, title);
+            // All letters of the song count for the sung line.
+            test.app.lyrics = None;
             let drawn = test.frame(vec![]);
             // The tooltip of a title that is cut off shows all of it.
             assert!(galley(&drawn, title).elided);

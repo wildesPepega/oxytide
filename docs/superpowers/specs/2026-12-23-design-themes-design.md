@@ -435,9 +435,10 @@ above 100, because egui keeps the letters of every font and size in one texture.
 
 A theme can make that texture at most 4096 × 4096 pixels large, and some graphics
 cards allow less. Before Oxytide draws a view, it works out how much room the
-visible letters need. If they need too much, it lowers the largest text sizes
-until they fit. This mostly happens at 3 or 4 pixels per point, or with several
-long texts at 400 points.
+visible letters need. For the sung line it counts the letters of all lines, so
+that large text keeps its size during a song. If the letters need too much room,
+it lowers the largest text sizes until they fit. This mostly happens at 3 or 4
+pixels per point, or with several long texts at 400 points.
 
 `size = "fit"` is the largest size, in steps of 4 points from 12 up to 400, at
 which the text fills at most its area. It counts as one of the two pairs above
