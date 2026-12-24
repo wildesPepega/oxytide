@@ -212,9 +212,12 @@ impl Look {
         self.duo.is_none() && !ground.breaks_glass
     }
 
-    /// Whether `color` is one that Glass has not chosen.
-    fn breaks_glass(&self, color: ColorRef) -> bool {
-        self.duo.is_none() && (!matches!(color.base, ColorName::Role(_)) || color.opacity < 1.0)
+    /// Whether this is no ground that Glass itself has text on.
+    fn breaks_glass(&self, background: ColorRef) -> bool {
+        use Role::{Background, Card, CardHover, CodeGround, Panel, PanelClear, PanelSolid};
+        let grounds = [Background, Panel, PanelClear, PanelSolid, Card, CardHover, CodeGround];
+        let is_ground = matches!(background.base, ColorName::Role(role) if grounds.contains(&role));
+        self.duo.is_none() && (!is_ground || background.opacity < 1.0)
     }
 
     /// The same look for what is drawn on `ground`.
@@ -286,7 +289,7 @@ impl Look {
     pub fn element(self, color: Option<ColorRef>, ground: Ground) -> Self {
         let Some(color) = color else { return self.on(ground) };
         let keeps_glass = self.keeps_glass_on(ground);
-        let is_role_of_glass = keeps_glass && !self.breaks_glass(color);
+        let is_role_of_glass = keeps_glass && matches!(color.base, ColorName::Role(_)) && color.opacity >= 1.0;
         let seen = if keeps_glass { [ground.color; 3] } else { ground.all() };
         let legible = |text| if is_role_of_glass { text } else { color::readable_on(text, &seen).unwrap_or(text) };
         let text = legible(ground.color.blend(self.color(color)));
@@ -869,6 +872,12 @@ mod tests {
                     fill_on(white(0.3), panel).1,
                     fill_on(hex(Color32::from_gray(0x80)), panel).1,
                     fill_on(role(Role::Text, 0.9), wall).1,
+                    fill_on(role(Role::Accent, 1.0), wall).1,
+                    fill_on(role(Role::Glare, 1.0), panel).1,
+                    fill_on(role(Role::Text, 1.0), panel).1,
+                    fill_on(role(Role::Danger, 1.0), wall).1,
+                    fill_on(role(Role::AccentDim, 1.0), wall).1,
+                    window_ground(Background::Color(role(Role::Warn, 1.0))),
                     fill_on(role(Role::PanelClear, 1.0), fill_on(white(1.0), wall).1).1,
                 ];
                 for (at, ground) in of_the_file.into_iter().enumerate() {
@@ -894,9 +903,13 @@ mod tests {
                 let wall = window_ground(background);
                 let before = color::COMPARED.get();
                 assert_eq!(element_look(None, wall), glass);
+                for role in [Role::Background, Role::Panel, Role::PanelClear, Role::PanelSolid, Role::Card, Role::CardHover, Role::CodeGround] {
+                    let (fill, ground) = fill_on(ColorRef { base: ColorName::Role(role), opacity: 1.0 }, wall);
+                    assert_eq!((fill, element_look(None, ground)), (glass.role(role), glass), "{role:?}");
+                }
                 for (name, role) in Role::WORDS {
-                    let (fill, ground) = fill_on(ColorRef { base: ColorName::Role(*role), opacity: 1.0 }, wall);
-                    assert_eq!((fill, element_look(None, ground)), (glass.role(*role), glass), "{name}");
+                    let color = ColorRef { base: ColorName::Role(*role), opacity: 1.0 };
+                    assert_eq!(element_look(Some(color), wall).text, glass.background.blend(glass.role(*role)), "{name} as the colour of a text");
                 }
                 assert_eq!(color::COMPARED.get(), before, "nothing to work out");
                 let nothing = ColorRef { base: ColorName::Hex(Color32::WHITE), opacity: 0.0 };

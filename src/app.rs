@@ -4461,7 +4461,8 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let p = ui.painter();
                 let round = l.pill(size.y);
-                p.rect_filled(rect, round, color::with_alpha(l.panel_solid, if l.duo.is_some() { 255 } else { 220 }));
+                let is_opaque = l.duo.is_some() || self.rects.own_grounds.iter().any(|ground| ground.intersects(rect));
+                p.rect_filled(rect, round, color::with_alpha(l.panel_solid, if is_opaque { 255 } else { 220 }));
                 p.rect_stroke(rect, round, l.outline(), egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 17.0, rect.center().y), icons::WIFI_SLASH, 14.0, l.text_dim, egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, l.text_dim);

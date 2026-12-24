@@ -401,13 +401,69 @@ fn every_text_can_be_read_in_every_theme() {
         for (theme, design) in themes() {
             let mut found = unreadable_in(&design);
             if theme.starts_with("Glass") {
-                // The chip is 86 % opaque in Glass. On a white window its text has 4.36.
-                found.retain(|text| !of_glass.contains(text) && !(*scene == "offline and a toast" && text.contains("#35_36_40_FF")));
+                found = &found - &of_glass;
             }
             wrong.extend(report(theme, scene, &found));
         }
     }
     assert!(wrong.is_empty(), "{} texts:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn glass_on_white_can_be_read_with_every_cover() {
+    let glass_on = |window: &str, panel: &str| read(&include_str!("../../theme/glass.toml").replace("background = \"cover\"", window).replace("\"panel\"", panel)).unwrap();
+    let white = "background = \"#fff\"";
+    let header = "format = 2\nname = \"Test\"\n[main]\nrows = [\"60\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntools\ncontent\ncontrols\n\"\"\"\n[main.tools]\nbackground = \"#fff\"\ncolumns = [\"1fr\", \"44\"]\nlayout = \"search settings\"\n[main.content]\nbackground = \"panel_solid\"\n[main.controls]\nbackground = \"panel_solid\"\n";
+    let themes = [("panel", glass_on(white, "\"panel\"")), ("panel_clear", glass_on(white, "\"panel_clear\"")), ("a white header", read(header).unwrap())];
+    let bright = [Color32::from_rgb(255, 240, 200), Color32::from_rgb(250, 220, 120), Color32::from_rgb(200, 240, 255)];
+    let mut wrong = vec![];
+    for (cover, palette) in [("blue", BLUES), ("bright", bright), ("none", DEFAULT_PALETTE)] {
+        for (scene, set) in SCENES.iter().filter(|(name, _)| ["home", "songs", "search", "offline and a toast"].contains(name)) {
+            let unreadable_in = |design: &Design| {
+                let mut test = with_cover(design.clone(), palette);
+                set(&mut test);
+                unreadable(&settle(&mut test), READABLE_AS_PAINTED)
+            };
+            let of_glass = unreadable_in(glass());
+            let label = |found: &str| found.split(" at [").next().unwrap_or_default().to_owned();
+            let known: BTreeSet<_> = of_glass.iter().map(|text| label(text)).collect();
+            for (theme, design) in &themes {
+                let mut found = unreadable_in(design);
+                found.retain(|text| !known.contains(&label(text)));
+                wrong.extend(report(theme, &format!("{scene}, {cover}"), &found));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} texts:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn the_chip_for_offline_lets_the_window_through_only_in_glass() {
+    let opacity = |design: Design| {
+        let mut test = with_cover(design, BLUES);
+        test.app.offline = true;
+        let drawn = settle(&mut test);
+        let all = flat(&drawn);
+        let text = all.iter().position(|(_, shape)| matches!(shape, Shape::Text(text) if text.galley.text().starts_with("Offline"))).unwrap();
+        all[..text].iter().rev().find_map(|(_, shape)| match shape {
+            Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT => Some(rect.fill.a()),
+            _ => None,
+        })
+    };
+    let copy = include_str!("../../theme/glass.toml");
+    assert_eq!(opacity(Design::clone(glass())), Some(220));
+    assert_eq!(opacity(read(&copy.replace("radius = 16", "radius = 4")).unwrap()), Some(220));
+    assert_eq!(opacity(read(&copy.replace("background = \"cover\"", "background = \"#fff\"")).unwrap()), Some(255));
+
+    let white = |name: &str, drawing: &str| {
+        let text = format!("format = 2\nname = \"Test\"\n[main]\n{drawing}\n[main.{name}]\nbackground = \"#fff\"\n");
+        opacity(read(&text).unwrap_or_else(|problem| panic!("{problem}\n{text}")))
+    };
+    let header = "columns = [\"1fr\", 44]\nrows = [60, \"1fr\", 60]\nlayout = \"\"\"\nsearch settings\ncontent content\ncontrols controls\n\"\"\"";
+    assert_eq!(white("search", header), Some(255), "beside the settings button");
+    assert_eq!(white("controls", header), Some(220), "far away from it");
+    let library = "columns = [\"auto\", \"1fr\"]\nrows = [\"1fr\", 60]\nlayout = \"\"\"\nnav content\ncontrols controls\n\"\"\"";
+    assert_eq!(white("content", library), Some(255), "the settings button is in the library");
 }
 
 #[test]

@@ -171,15 +171,14 @@ fn top_row(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, reveal: f32
     pointer_on_hover(&resp);
     let resp = if reveal < 0.5 { resp.on_hover_text(label) } else { resp };
     let hovered = ui.rect_contains_pointer(rect);
-    if active {
-        ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
-    } else if hovered {
-        ui.painter().rect_filled(rect, l.round(10.0), l.card);
+    let row = if active { l.card_hover } else { l.card };
+    if active || hovered {
+        ui.painter().rect_filled(rect, l.round(10.0), row);
     }
     let art = art_rect(rect);
     let marked = if l.duo.is_some() { l.accent_dim } else { color::with_alpha(l.accent, 46) };
     let fill = if active { marked } else { l.card_hover };
-    let under = l.background.blend(if active { l.card_hover } else { l.card }).blend(fill);
+    let under = if active || hovered { l.background.blend(row) } else { l.background }.blend(fill);
     ui.painter().rect_filled(art, l.round(8.0), fill);
     ui.painter().rect_stroke(art, l.round(8.0), egui::Stroke::new(l.border, if active { color::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
     let (color, family) = if active { (l.accent, ui::fill_family()) } else { (l.text, egui::FontFamily::Proportional) };

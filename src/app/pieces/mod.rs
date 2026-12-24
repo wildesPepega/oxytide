@@ -50,6 +50,8 @@ const SCROLL_BAR_REACH: f32 = 18.0;
 pub struct PieceRects {
     /// What can be seen of the first settings button.
     pub settings: Option<Rect>,
+    /// The grounds that have a colour of the file although its recipe is "glass".
+    pub own_grounds: Vec<Rect>,
     /// The settings button that was clicked last.
     pub profile_menu_button: Option<Rect>,
     /// The outermost group with the play button in it.
@@ -167,6 +169,7 @@ impl App {
         let player = drawing.cells.iter().find(|cell| cell_has(cell, &Piece::has_play));
         self.rects.controls = player.and_then(|cell| place_of(&placed, cell));
         let ground = window_ground(view.background);
+        self.rects.own_grounds.extend(ground.breaks_glass.then(|| ui.ctx().screen_rect()));
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draws_view = true;
         self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
@@ -313,6 +316,7 @@ impl App {
                     let (mut around, fill) = self.click_area(ui, &cell.name, style, rect, around).on(style, rect);
                     let mut child = section(ui, &cell.name, style, fill, around.ground, rect, inside(rect, &style.padding, window), downwards);
                     if fill.is_some() {
+                        self.rects.own_grounds.extend(around.ground.breaks_glass.then_some(rect));
                         around.card = child.clip_rect();
                         around.mirror = self.mirror_on(ui, inner, around.placed, around.ground);
                     }
@@ -325,6 +329,9 @@ impl App {
                         continue;
                     }
                     let (around, fill) = self.click_area(ui, &cell.name, &piece.style, rect, around).on(&piece.style, rect);
+                    if fill.is_some() {
+                        self.rects.own_grounds.extend(around.ground.breaks_glass.then_some(rect));
+                    }
                     let content = content_rect(rect, size, piece, window);
                     let layout = match piece.element {
                         // Added up from the left, their places are a hair off. At 125 % that moves the speaker by a pixel.
