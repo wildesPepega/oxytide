@@ -97,7 +97,7 @@ impl Size {
         }
     }
 
-    fn is_measured_by(&self, track: usize, name: &str, tracks: &Range<usize>) -> bool {
+    pub fn is_measured_by(&self, track: usize, name: &str, tracks: &Range<usize>) -> bool {
         match self {
             Size::Auto => *tracks == (track..track + 1),
             Size::AutoOf(of) => of == name,

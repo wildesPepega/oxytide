@@ -59,6 +59,7 @@ impl Random {
         maybe(self, "align", &["\"start\"", "\"center\"", "\"end\""]);
         maybe(self, "valign", &["\"start\"", "\"center\"", "\"end\""]);
         maybe(self, "click", &["\"detail\"", "\"play\"", "\"none\""]);
+        maybe(self, "drag", &["\"seek\"", "\"seek\"", "\"none\""]);
         maybe(self, "background", &["\"panel\"", "\"accent 30%\"", "\"#f0f\""]);
         maybe(self, "radius", &["0", "64"]);
         maybe(self, "border", &["0", "8"]);
@@ -69,8 +70,8 @@ impl Random {
         lines
     }
 
-    /// `layout`, `columns`, `rows` and the gaps of a grid that holds all of `names`.
-    fn grid(&mut self, names: &[String]) -> String {
+    /// `layout`, `columns` and `rows` of a grid that holds all of `names`. Nothing may measure the `fitted` ones.
+    fn grid(&mut self, names: &[String], fitted: &[String]) -> String {
         let columns = 1 + self.below(4);
         let rows = names.len().div_ceil(columns) + self.below(3);
         let mut cells = vec![vec!["."; columns]; rows];
@@ -93,9 +94,11 @@ impl Random {
         }
         let layout: Vec<String> = cells.iter().map(|row| row.join(" ")).collect();
         let mut text = format!("layout = \"\"\"\n{}\n\"\"\"\n", layout.join("\n"));
+        let measured: Vec<&String> = names.iter().filter(|name| !fitted.contains(name)).collect();
+        let allowed: Vec<&str> = SIZES.iter().copied().filter(|size| *size != "auto" || measured.len() == names.len()).collect();
         for (key, count) in [("columns", columns), ("rows", rows)] {
             let sizes: Vec<String> = (0..count)
-                .map(|_| if self.one_in(6) { format!("\"auto({})\"", names[self.below(names.len())]) } else { format!("\"{}\"", self.pick(SIZES)) })
+                .map(|_| if !measured.is_empty() && self.one_in(6) { format!("\"auto({})\"", self.pick(&measured)) } else { format!("\"{}\"", self.pick(&allowed)) })
                 .collect();
             text += &format!("{key} = [{}]\n", sizes.join(", "));
         }
@@ -107,7 +110,7 @@ impl Random {
     }
 
     /// Puts some of `names` into groups. The sections of the groups go to `sections`.
-    fn group(&mut self, view: &str, names: Vec<String>, depth: usize, groups: &mut usize, sections: &mut String) -> Vec<String> {
+    fn group(&mut self, view: &str, names: Vec<String>, fitted: &[String], depth: usize, groups: &mut usize, sections: &mut String) -> Vec<String> {
         let mut top = Vec::new();
         let mut rest = names;
         while !rest.is_empty() {
@@ -118,19 +121,27 @@ impl Random {
             }
             *groups += 1;
             let name = format!("group-{groups}");
-            let inner = self.group(view, taken, depth + 1, groups, sections);
-            *sections += &format!("[{view}.{name}]\n{}{}{}", self.grid(&inner), self.gaps(), self.style());
+            let inner = self.group(view, taken, fitted, depth + 1, groups, sections);
+            *sections += &format!("[{view}.{name}]\n{}{}{}", self.grid(&inner, fitted), self.gaps(), self.style());
             top.push(name);
         }
         top
     }
 
-    fn element(&mut self, view: &str, name: &str, texts: &[f32]) -> String {
+    fn element(&mut self, view: &str, name: &str, texts: &[f32], fitted: &[String]) -> String {
+        let is_fitted = fitted.iter().any(|fitted| fitted == name);
+        let size = if is_fitted { "\"fit\"".to_owned() } else { self.pick(texts).to_string() };
+        let text = format!("size = {size}\nfont = \"{}\"\ncolor = \"text 50%\"\n", self.pick(&["text", "strong", "display"]));
         let own = match name.split('-').next().unwrap() {
             "cover" => format!("size = \"{}\"\neffects = {}\n", self.pick(COVERS), self.one_in(2)),
-            "title" | "artist" | "time" | "status" => {
-                format!("size = {}\nfont = \"{}\"\ncolor = \"text 50%\"\n", self.pick(texts), self.pick(&["text", "strong", "display"]))
+            "title" | "artist" | "time" => text,
+            "status" => {
+                let mut notes = ["quality", "crossfade", "jam"];
+                self.shuffle(&mut notes);
+                format!("{text}show = {:?}\n", &notes[..self.below(4)])
             }
+            "lyrics" if self.one_in(2) => format!("{text}style = \"line\"\n"),
+            "content" => format!("rows = \"{}\"\n", self.pick(&["text", "covers"])),
             "controls" => {
                 let mut buttons = BUTTONS.to_vec();
                 self.shuffle(&mut buttons);
@@ -163,14 +174,17 @@ impl Random {
             names.push("title".into());
         }
         self.shuffle(&mut names);
-        let texts = [1.0, 10.5, 28.0, 100.0, self.pick(&[101.0, 250.0]), 400.0];
-        let mut sections: String = names.iter().map(|name| self.element(view, name, &texts)).collect();
-        let top = self.group(view, names, 0, &mut 0, &mut sections);
+        let can_fit = |name: &&String| ["title", "artist", "time"].contains(&name.split('-').next().unwrap());
+        let fitted: Vec<String> = names.iter().filter(can_fit).take(self.below(3)).cloned().collect();
+        let mut texts = vec![1.0, 10.5, 28.0, 100.0, self.pick(&[101.0, 250.0]), 400.0];
+        texts.truncate(6 - fitted.len());
+        let mut sections: String = names.iter().map(|name| self.element(view, name, &texts, &fitted)).collect();
+        let top = self.group(view, names, &fitted, 0, &mut 0, &mut sections);
         let background = self.pick(&["cover", "fluid", "accent 20%"]);
         let padding = self.pick(LENGTHS);
-        let mut text = format!("[{view}]\nbackground = \"{background}\"\npadding = \"{padding}\"\n{}{}", self.grid(&top), self.gaps());
+        let mut text = format!("[{view}]\nbackground = \"{background}\"\npadding = \"{padding}\"\n{}{}", self.grid(&top, &fitted), self.gaps());
         if self.one_in(2) {
-            text += &format!("[[{view}.narrow]]\nbelow = 700\n{}", self.grid(&top));
+            text += &format!("[[{view}.narrow]]\nbelow = 700\n{}", self.grid(&top, &fitted));
         }
         text + &sections
     }

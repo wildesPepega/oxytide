@@ -30,6 +30,7 @@ use crate::link;
 use crate::nav::shuffle_with;
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, SearchResults, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
+use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
@@ -381,6 +382,12 @@ pub struct App {
     autoplay: bool,
     scrub: f64,
     scrubbing: bool,
+    /// The song that `scrub` is a place in.
+    scrub_song: Option<u64>,
+    seek_drag: Option<pieces::SeekDrag>,
+    large_text: pieces::LargeText,
+    /// How the page shows its songs.
+    rows: Rows,
 
     devices: Vec<OutputDevice>,
     settings_open: bool,
@@ -654,6 +661,10 @@ impl App {
             autoplay: true,
             scrub: 0.0,
             scrubbing: false,
+            scrub_song: None,
+            seek_drag: None,
+            large_text: pieces::LargeText::default(),
+            rows: Rows::Text,
             devices: Vec::new(),
             settings_open: false,
             import: None,
@@ -2220,12 +2231,14 @@ impl App {
         }
         if let Some(open) = &self.open_playlist {
             urls.extend(open.cover.clone());
-            urls.extend(open.tracks.iter().take(60).filter_map(|t| t.cover_url(COVER_ROW)));
+            let songs = if self.rows == Rows::Text { 60 } else { 0 };
+            urls.extend(open.tracks.iter().take(songs).filter_map(|t| t.cover_url(COVER_ROW)));
         }
         if self.view == View::Artist {
             if let Some(page) = self.current_artist.and_then(|id| self.artist_pages.get(&id)) {
                 urls.extend(page.artist.picture_url(320));
-                urls.extend(page.top_tracks.iter().take(10).filter_map(|t| t.cover_url(COVER_ROW)));
+                let songs = if self.rows == Rows::Text { 10 } else { 0 };
+                urls.extend(page.top_tracks.iter().take(songs).filter_map(|t| t.cover_url(COVER_ROW)));
                 for list in [&page.albums, &page.eps, &page.singles, &page.compilations] {
                     urls.extend(list.iter().take(24).filter_map(|a| a.cover_url(320)));
                 }
@@ -3116,7 +3129,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -3731,7 +3744,7 @@ impl App {
         for (pos, &i) in rows.iter().enumerate() {
             let Some(track) = open.tracks.get(i) else { continue };
             let is_current = current_id == Some(track.id);
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: own.then_some(i) };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: own.then_some(i), rows: self.rows };
             let resp = track_row(ui, &self.textures, pos + 1, track, is_current, &mut want, &ctx, &mut menu_action);
             if resp.clicked() {
                 play = Some(pos);
@@ -4174,7 +4187,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -4913,6 +4926,7 @@ struct TrackCtx<'a> {
     offline: bool,
     /// The row's place in the open playlist, when it is one of the user's own (it can be taken out).
     remove_at: Option<usize>,
+    rows: Rows,
 }
 
 /// A desktop notification (Linux: `notify-send`, its arguments one by one).
@@ -5165,11 +5179,18 @@ fn track_row(
     action: &mut Option<(Track, TrackAction)>,
 ) -> egui::Response {
     let l = look();
+    // the heights of the row, of its cover and of the artist, and the room above the title
+    let (height, cover_side, artist_height, above) = match ctx.rows {
+        Rows::Text => (54.0, 40.0, ui.spacing().interact_size.y, 7.0),
+        Rows::Covers => (46.0, 36.0, 17.0, 5.0),
+    };
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
     // an open menu stays while its song scrolls out of view
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
-        want_cover_ahead(ui, rect, track, want);
+        if ctx.rows == Rows::Text {
+            want_cover_ahead(ui, rect, track, want);
+        }
         return resp;
     }
     let url = track.cover_url(COVER_ROW);
@@ -5207,7 +5228,7 @@ fn track_row(
     }
     let cover_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 68.0, mid),
-        egui::vec2(40.0, 40.0),
+        egui::Vec2::splat(cover_side),
     );
     paint_cover(ui, textures, url.as_deref(), cover_rect);
 
@@ -5221,8 +5242,8 @@ fn track_row(
         text_right
     };
     let text_rect = egui::Rect::from_min_max(
-        egui::pos2(text_left, rect.top() + 7.0),
-        egui::pos2(title_right, rect.bottom() - 7.0),
+        egui::pos2(text_left, rect.top() + above),
+        egui::pos2(title_right, rect.bottom() - above),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -5230,6 +5251,7 @@ fn track_row(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.spacing_mut().item_spacing.y = 1.0;
+    child.spacing_mut().interact_size.y = artist_height;
     let title = RichText::new(&track.title).size(14.5);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
     child.add(egui::Label::new(title).truncate());
@@ -6298,7 +6320,7 @@ mod tests {
             .collect();
         let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
         let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
-        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, remove_at: None };
+        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, remove_at: None, rows: Rows::Text };
         let ctx = egui::Context::default();
         ui::setup_fonts(&ctx);
         let draw = |offset: f32| {

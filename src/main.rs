@@ -210,7 +210,7 @@ fn native_options() -> eframe::NativeOptions {
     }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(size)
-        .with_min_inner_size([960.0, 600.0])
+        .with_min_inner_size([size[0].min(960.0), size[1].min(600.0)])
         .with_title("Oxytide")
         .with_app_id("oxytide");
     if let Some(icon) = app_icon() {

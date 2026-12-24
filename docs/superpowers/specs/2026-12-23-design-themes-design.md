@@ -396,6 +396,10 @@ the main view have `click = "detail"`: the outermost group around `controls`, an
 which nothing opens the detail view is allowed; the "…" menu and the key F open
 it in every theme. F is a new shortcut.
 
+Dragging the width of the window goes through the whole song. The song jumps when
+the mouse button is let go, and the time shows the new place until then. If the
+song changes during a drag, the drag is over.
+
 ### What a file may leave out
 
 `name` is required. A missing `[colors]`, `[fonts]`, `[shape]`, `[motion]`,
@@ -416,7 +420,7 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | `status` | yes | yes | Quality, crossfade, jam; `show` picks the parts |
 | `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue |
 | `seek` | yes | yes | The classic seek bar with times |
-| `lyrics` | yes | yes | `style` is `line` (the sung line) or `column` (today's view) |
+| `lyrics` | yes | yes | `style` is `line` (the sung line in up to two rows, no room while nobody sings) or `column` (today's view) |
 | `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
 | `relief`, `timeline`, `levels` | | yes | As described above |
 | `tabs` | | yes | Lyrics text and credits. `style` is `switch` (as today, for a `lyrics` column beside it) or `drawer` |
@@ -428,6 +432,11 @@ points, and a view with its narrow drawings has at most two different sizes abov
 100, because every large size costs a lot of memory. `background` in `[main]` and
 `[detail]` is a colour, `flood` (main only), `cover` (the blurred cover) or
 `fluid` (today's drifting gradient).
+
+`size = "fit"` is the largest size, in steps of 4 points from 12 up to 400, at
+which the text fills at most its area. It counts as one of the two sizes above
+100, however often the element is drawn. Its column and row cannot be `auto`: the
+text asks the area for its size, so the area cannot ask the text.
 
 ### Functions without a place
 

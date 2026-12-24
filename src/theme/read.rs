@@ -86,8 +86,8 @@ const MAX_NARROW: usize = 8;
 /// Elements, and groups as well, in one drawing with its groups.
 const MAX_CELLS: usize = 64;
 /// egui keeps the letters of every size it has drawn in one texture, and large ones fill it quickly.
-const LARGE_TEXT: f32 = 100.0;
-const MAX_LARGE_SIZES: usize = 2;
+pub const LARGE_TEXT: f32 = 100.0;
+pub const MAX_LARGE_SIZES: usize = 2;
 const GAP: RangeInclusive<f32> = 0.0..=64.0;
 
 const FILE_KEYS: &[&str] =
@@ -125,8 +125,16 @@ struct Walk<'a> {
     groups: usize,
     /// In any drawing of the view.
     drawn: BTreeSet<String>,
-    /// Those above [`LARGE_TEXT`], also in any drawing of the view.
-    large_sizes: Vec<TextSize>,
+    /// Also in any drawing of the view.
+    large_sizes: Vec<LargeSize>,
+}
+
+/// A text size that is above [`LARGE_TEXT`], or can be.
+#[derive(PartialEq)]
+enum LargeSize {
+    Points(f32),
+    /// Of the element with this name.
+    Fit(String),
 }
 
 impl<'a> Reader<'a> {
@@ -377,6 +385,7 @@ impl<'a> Reader<'a> {
             let what = self.what(walk, &name, at, depth)?;
             cells.push(Cell { name, columns, rows, what });
         }
+        self.check_fitted(walk, &cells, &columns, &rows)?;
         Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells })
     }
 
@@ -447,7 +456,7 @@ impl<'a> Reader<'a> {
             self.check_count(at, name, "element", walk.elements.len())?;
             let section = section.unwrap_or(Section { path, table: None, at });
             let piece = self.piece(element, &section, walk.shape)?;
-            self.check_large_text(walk, &section, &piece)?;
+            self.check_large_text(walk, name, &section, &piece)?;
             return Ok(What::Piece(piece));
         }
 
@@ -480,11 +489,30 @@ impl<'a> Reader<'a> {
         Err(self.problem(at, format!("\"{name}\" is {kind} {count} of this drawing, {MAX_CELLS} are allowed")))
     }
 
-    fn check_large_text(&self, walk: &mut Walk<'a>, section: &Section<'a>, piece: &Piece) -> Read<()> {
-        let (Some(size @ TextSize::Points(points)), Some(entry)) = (piece.style.size, section.get("size")) else {
-            return Ok(());
+    /// An `auto` track is as large as what is in it, and a fitted text as large as its track.
+    fn check_fitted(&self, walk: &Walk<'a>, cells: &[Cell], columns: &[Size], rows: &[Size]) -> Read<()> {
+        let is_fitted = |cell: &&Cell| matches!(&cell.what, What::Piece(piece) if piece.style.size == Some(TextSize::Fit));
+        for cell in cells.iter().filter(is_fitted) {
+            for (kind, sizes, own) in [("column", columns, &cell.columns), ("row", rows, &cell.rows)] {
+                if sizes.iter().enumerate().any(|(track, size)| size.is_measured_by(track, &cell.name, own)) {
+                    let section = walk.section.get(&cell.name).and_then(Entry::table);
+                    let entry = Section { path: String::new(), table: section, at: 0 }.get("size");
+                    let text = format!("\"fit\" fills the area, so the {kind} of \"{}\" cannot be as large as the text", cell.name);
+                    return Err(self.problem(entry.map_or(walk.section.at, Entry::value_at), text));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_large_text(&self, walk: &mut Walk<'a>, name: &str, section: &Section<'a>, piece: &Piece) -> Read<()> {
+        let Some(entry) = section.get("size") else { return Ok(()) };
+        let size = match piece.style.size {
+            Some(TextSize::Points(points)) if points > LARGE_TEXT => LargeSize::Points(points),
+            Some(TextSize::Fit) => LargeSize::Fit(name.to_owned()),
+            _ => return Ok(()),
         };
-        if points <= LARGE_TEXT || walk.large_sizes.contains(&size) {
+        if walk.large_sizes.contains(&size) {
             return Ok(());
         }
         walk.large_sizes.push(size);
@@ -534,7 +562,9 @@ mod tests {
 
     use super::super::layout::{arrange, Align, Cell, Length, Size, What};
     use super::super::old;
-    use super::super::parts::{Button, Click, ColorName, Drag, Element, Font, Note, Options, Piece, Role, Style, TextSize};
+    use super::super::parts::{
+        Button, Click, ColorName, Drag, Element, Font, LyricsStyle, Note, Options, Piece, Role, Rows, Style, TextSize,
+    };
     use super::*;
 
     const GLASS: &str = include_str!("glass.toml");
@@ -981,16 +1011,11 @@ settings
             detail("timeline"),
             detail("levels"),
             ("background = \"flood\"".to_owned(), 10, "flood".to_owned()),
-            key("main.content", "rows = \"covers\"", "covers"),
             key("main.settings", "follow = \"flood\"", "follow"),
             key("main.settings", "color = \"flood\"", "flood"),
             key("colors", "flood = \"#123\"", "flood"),
             ("[colors]\nrecipe = \"duo\"\ntext = \"flood\"".to_owned(), 12, "flood".to_owned()),
             ("[detail]\nlayout = \"tabs\"\n[detail.tabs]\nstyle = \"drawer\"".to_owned(), 13, "drawer".to_owned()),
-            ("[detail]\nlayout = \"lyrics\"\n[detail.lyrics]\nstyle = \"line\"".to_owned(), 13, "line".to_owned()),
-            ("[detail]\nlayout = \"title\"\n[detail.title]\nsize = \"fit\"".to_owned(), 13, "fit".to_owned()),
-            ("[detail]\nlayout = \"cover\"\n[detail.cover]\nsize = \"fit\"".to_owned(), 13, "fit".to_owned()),
-            ("[detail]\nlayout = \"status\"\n[detail.status]\nshow = [\"quality\"]".to_owned(), 13, "quality".to_owned()),
         ];
         for (more, line, word) in cases {
             assert_eq!(small_refused(&more), format!("line {line}: \"{word}\" needs a newer version of Oxytide"), "{more}");
@@ -1424,8 +1449,105 @@ settings
             detail("title", "size = 0").unwrap_err().to_string(),
             "line 13: \"size\" must be a number from 1 to 400"
         );
+        assert_eq!(
+            cover("size = \"fit\"").unwrap_err().to_string(),
+            "line 13: \"fit\" is not the size of a cover, leave \"size\" out and it fills its area"
+        );
         detail("tabs", "style = \"switch\"").unwrap();
-        detail("lyrics", "style = \"column\"").unwrap();
+
+        let lyrics = |line: &str| piece(&detail("lyrics", line).unwrap().detail.wide, "lyrics").options.clone();
+        assert_eq!(lyrics(""), Options::Lyrics(LyricsStyle::Column));
+        assert_eq!(lyrics("style = \"column\""), Options::Lyrics(LyricsStyle::Column));
+        assert_eq!(lyrics("style = \"line\""), Options::Lyrics(LyricsStyle::Line));
+
+        let content = |line: &str| piece(&accepted(&format!("[main.content]\n{line}")).main.wide, "content").options.clone();
+        assert_eq!(content(""), Options::Content(Rows::Text));
+        assert_eq!(content("rows = \"text\""), Options::Content(Rows::Text));
+        assert_eq!(content("rows = \"covers\""), Options::Content(Rows::Covers));
+
+        let all = ["jam", "quality", "crossfade"];
+        let status = detail("status", &format!("show = {all:?}")).unwrap();
+        assert_eq!(piece(&status.detail.wide, "status").options, Options::Status(vec![Note::Jam, Note::Quality, Note::Crossfade]));
+    }
+
+    #[test]
+    fn title_artist_and_time_can_fill_their_area() {
+        let detail = |name: &str, line: &str| small(&format!("[detail]\nlayout = \"{name}\"\n[detail.{name}]\n{line}"));
+        for name in ["title", "artist", "time"] {
+            let design = detail(name, "size = \"fit\"").unwrap();
+            assert_eq!(piece(&design.detail.wide, name).style.size, Some(TextSize::Fit), "{name}");
+        }
+        for (name, line) in [("status", "size = \"fit\""), ("lyrics", "size = \"fit\"\nstyle = \"line\"")] {
+            assert_eq!(
+                detail(name, line).unwrap_err().to_string(),
+                "line 13: \"fit\" is only for \"title\", \"artist\" and \"time\", write a number from 1 to 400"
+            );
+        }
+    }
+
+    #[test]
+    fn a_track_cannot_ask_a_fitted_text_for_its_size() {
+        let detail = |rest: &str| small(&format!("[detail]\nlayout = \"title cover\"\n{rest}\n[detail.title]\nsize = \"fit\"")).map(drop).map_err(|problem| problem.to_string());
+        let problem = |track: &str| Err(format!("line 14: \"fit\" fills the area, so the {track} of \"title\" cannot be as large as the text"));
+        assert_eq!(detail("columns = [\"auto\", \"1fr\"]"), problem("column"));
+        assert_eq!(detail("columns = [\"1fr\", \"auto(title)\"]"), problem("column"));
+        assert_eq!(detail("rows = [\"auto\"]"), problem("row"));
+        assert_eq!(detail("rows = [\"auto(title)\"]"), problem("row"));
+        assert_eq!(detail("columns = [\"40%\", \"auto\"]"), Ok(()));
+        assert_eq!(detail("rows = [\"auto(cover)\"]"), Ok(()));
+
+        // Over several tracks nothing is measured, and a group does not ask for more than it is given.
+        accepted("[detail]\nlayout = \"title title\"\ncolumns = [\"auto\", \"1fr\"]\n[detail.title]\nsize = \"fit\"");
+        accepted("[detail]\nlayout = \"foot\"\ncolumns = [\"auto\"]\n[detail.foot]\nlayout = \"title\"\n[detail.title]\nsize = \"fit\"");
+
+        let narrow = "[detail]\nlayout = \"title cover\"\ncolumns = [\"1fr\", \"auto\"]\n[[detail.narrow]]\nbelow = 900\nlayout = \"cover title\"\n[detail.title]\nsize = \"fit\"";
+        assert_eq!(small_refused(narrow), "line 17: \"fit\" fills the area, so the column of \"title\" cannot be as large as the text");
+    }
+
+    #[test]
+    fn a_fitted_text_is_one_of_the_two_large_sizes() {
+        let detail = |layout: &str, sections: &str| small(&format!("[detail]\nlayout = \"{layout}\"\n{sections}")).map(drop).map_err(|problem| problem.to_string());
+        let size = |name: &str, size: &str| format!("[detail.{name}]\nsize = {size}\n");
+        let fit = |name: &str| size(name, "\"fit\"");
+        let third = |line: usize| Err(format!("line {line}: \"size\" is the third text size above 100 in this view, two are allowed"));
+        let narrow = "[[detail.narrow]]\nbelow = 900\nlayout = \"title\"\n[[detail.narrow]]\nbelow = 700\nlayout = \"artist title\"\n";
+
+        assert_eq!(detail("title artist time", &[fit("title"), fit("artist"), size("time", "100")].concat()), Ok(()));
+        assert_eq!(detail("title artist", &format!("{narrow}{}{}", fit("title"), fit("artist"))), Ok(()));
+        assert_eq!(detail("title artist time", &[fit("title"), fit("artist"), fit("time")].concat()), third(17));
+        assert_eq!(detail("title artist time", &[fit("title"), size("artist", "200"), size("time", "300")].concat()), third(17));
+        assert_eq!(detail("title title-2 artist", &[fit("title"), fit("title-2"), size("artist", "101")].concat()), third(17));
+        // The text of the lyrics counts as well.
+        assert_eq!(
+            detail("title artist lyrics", &[fit("title"), fit("artist"), size("lyrics", "101"), "style = \"line\"".into()].concat()),
+            third(17)
+        );
+    }
+
+    #[test]
+    fn keys_that_do_nothing_here_are_warnings() {
+        let text = SMALL.replace("settings", "nav queue").replace("content\ncontrols", "content content\ncontrols controls");
+        let design = read(&format!(
+            "{text}[main.nav]\nfont = \"strong\"\n[main.queue]\nsize = 20\n[main.content]\nstyle = \"line\"\n\
+             [detail]\nlayout = \"lyrics lyrics-2 cover\"\n[detail.lyrics]\nsize = 30\nfont = \"display\"\n\
+             [detail.lyrics-2]\nstyle = \"line\"\nsize = 30\nfont = \"display\"\n[detail.cover]\nrows = \"covers\"\n"
+        ));
+        assert_eq!(
+            warnings(&design.unwrap_or_else(|problem| panic!("{problem}"))),
+            [
+                "line 11: \"font\" does nothing in [main.nav]",
+                "line 13: \"size\" does nothing in [main.queue]",
+                "line 15: \"style\" does nothing in [main.content]",
+                "line 19: \"size\" does nothing in [detail.lyrics] without style = \"line\"",
+                "line 20: \"font\" does nothing in [detail.lyrics] without style = \"line\"",
+                "line 26: \"rows\" does nothing in [detail.cover]",
+            ]
+        );
+    }
+
+    #[test]
+    fn board_has_no_warnings() {
+        assert_eq!(warnings(&read(include_str!("testdata/board.toml")).unwrap()), Vec::<String>::new());
     }
 
     #[test]

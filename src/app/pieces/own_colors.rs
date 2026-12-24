@@ -332,6 +332,7 @@ fn themes() -> Vec<(&'static str, Design)> {
         duo(&fixed(&format!("dark = \"{dark}\"\nlight = \"{light}\"\npanel = \"{fill}\"\npanel_clear = \"{fill}\"")), Background::Cover)
     };
     vec![
+        ("board", read(include_str!("../../theme/testdata/board.toml")).unwrap()),
         ("paper", duo(&fixed(PAPER), role(Role::Background))),
         ("paper on a wallpaper", duo(&fixed(PAPER), Background::Fluid)),
         ("example", duo(&fixed("dark = \"#1b1030\"\nlight = \"#d9c8ff\""), role(Role::Background))),

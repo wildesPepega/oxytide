@@ -137,6 +137,12 @@ impl Jam {
         Self { cmds, events, latest }
     }
 
+    /// A jam of which nothing is ever heard, for tests.
+    #[cfg(test)]
+    pub fn silent() -> Self {
+        Self { cmds: mpsc::channel(1).0, events: sync_channel(1).1, latest: Arc::default() }
+    }
+
     pub fn send(&self, cmd: JamCmd) {
         if self.cmds.try_send(cmd).is_err() {
             log::warn!("jam: the session does not keep up, a command was dropped");

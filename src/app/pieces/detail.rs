@@ -1,13 +1,18 @@
 //! What only the full-screen player shows, and the large cover with its effects.
 
-use eframe::egui::{self, RichText, Vec2};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{self, Galley, RichText, Vec2};
 
 use super::header::top_tile;
 use super::player::picture_size;
-use super::{corner, Want};
+use super::{corner, styled, Want};
 use crate::app::{paint_cover_r, App, NowTab, COVER_NOW};
+use crate::lyrics::active_line;
 use crate::model::{Artist, Track};
 use crate::net::Cmd;
+use crate::theme::layout::Align;
 use crate::theme::look;
 use crate::theme::parts::Piece;
 use crate::ui::{self, icons, pointer_on_hover};
@@ -16,6 +21,8 @@ pub const CLOSE: f32 = 38.0;
 /// What Glass gives the large title and the large artist.
 pub const TITLE: f32 = 28.0;
 pub const ARTIST: f32 = 17.0;
+/// The sung line on its own.
+const LINE: f32 = 15.0;
 const TABS: [(&str, NowTab); 2] = [("Lyrics", NowTab::Lyrics), ("Credits", NowTab::Credits)];
 
 pub fn tabs_size(ui: &egui::Ui) -> Vec2 {
@@ -127,13 +134,66 @@ impl App {
             });
             return None;
         }
-        let id = self.current.as_ref().map_or(0, |t| t.id);
-        if self.lyrics_view.track != Some(id) {
-            self.lyrics_view.set(id, &lyrics.synced, self.duration);
-        }
+        self.set_timed_lines(&lyrics.synced);
         let time = self.lyric_time();
         self.lyrics_view.depth = self.cfg.lyric_depth;
         self.lyrics_view.show(ui, time, self.playing && !self.finished)
+    }
+
+    fn set_timed_lines(&mut self, synced: &[(f64, String)]) {
+        let id = self.current.as_ref().map_or(0, |t| t.id);
+        if self.lyrics_view.track != Some(id) {
+            self.lyrics_view.set(id, synced, self.duration);
+        }
+    }
+
+    /// Before a view that shows the sung line: gets the song's lines, and draws again when the next one starts.
+    pub(super) fn time_lyrics(&mut self, ctx: &egui::Context) {
+        self.load_track_info();
+        let Some(lyrics) = self.lyrics.clone().filter(|lyrics| !lyrics.synced.is_empty()) else { return };
+        self.set_timed_lines(&lyrics.synced);
+        let time = self.lyric_time();
+        let next = self.lyrics_view.lines.iter().find(|line| line.start > time);
+        if let Some(line) = next.filter(|_| self.playing && !self.finished) {
+            ctx.request_repaint_after(Duration::from_secs_f64(line.start - time));
+        }
+    }
+
+    /// Nothing before the first line and where nobody sings.
+    pub(super) fn sung_line(&self) -> Option<String> {
+        let lines = &self.lyrics_view.lines;
+        let line = &lines[active_line(lines, self.lyric_time())?];
+        (!line.words.is_empty()).then(|| line.words.join(" "))
+    }
+
+    /// The sung line in up to two rows, as many as there is room for.
+    fn sung_line_galley(&self, ui: &egui::Ui, piece: &Piece, room: Vec2) -> Option<Arc<Galley>> {
+        let text = egui::WidgetText::from(styled(self.sung_line()?, piece, LINE, None));
+        let mut job = text.into_layout_job(ui.style(), egui::TextStyle::Body.into(), egui::Align::Center);
+        let row = ui.fonts(|fonts| job.sections.iter().map(|section| fonts.row_height(&section.format.font_id)).fold(0.0, f32::max));
+        job.wrap.max_width = room.x;
+        job.wrap.max_rows = if room.y < 2.0 * row { 1 } else { 2 };
+        job.halign = match piece.style.align {
+            Align::Start => egui::Align::Min,
+            Align::Center => egui::Align::Center,
+            Align::End => egui::Align::Max,
+        };
+        Some(ui.fonts(|fonts| fonts.layout_job(job)))
+    }
+
+    pub(super) fn sung_line_size(&self, ui: &egui::Ui, piece: &Piece, room: Vec2) -> Vec2 {
+        self.sung_line_galley(ui, piece, room).map_or(Vec2::ZERO, |galley| galley.size().min(room))
+    }
+
+    pub(super) fn piece_sung_line(&self, ui: &egui::Ui, piece: &Piece, room: Vec2) {
+        let Some(galley) = self.sung_line_galley(ui, piece, room) else { return };
+        let area = ui.max_rect();
+        let x = match piece.style.align {
+            Align::Start => area.left(),
+            Align::Center => area.center().x,
+            Align::End => area.right(),
+        };
+        ui.painter().galley(egui::pos2(x, area.top()), galley, look().text);
     }
 
     /// The song's time as the ear has it: the engine's count, run on smoothly, a hair behind.
@@ -585,6 +645,103 @@ mod tests {
         let drawn = test.frame(vec![]);
         assert_eq!(effects(&drawn).len(), 1);
         assert!(drawn.repaint > Duration::ZERO, "the cover never stops to tilt");
+    }
+
+    /// The sung line in a row that is as high as it needs, above one with the settings button.
+    fn sung() -> TestApp {
+        let mut test = themed("columns = [\"1fr\"]\nrows = [\"auto\", \"44\", \"1fr\", \"88\"]\nrow_gap = 0\nlayout = \"\"\"\nlyrics\nsettings\ncontent\ncontrols\n\"\"\"\n[main.lyrics]\nstyle = \"line\"\nsize = 20");
+        let lines = [(20.0, "Alpha"), (99.0, "Beta"), (150.0, ""), (160.0, "Gamma")];
+        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: lines.map(|(at, line)| (at, line.into())).into() });
+        test
+    }
+
+    /// How much room the line takes at a time, and which one it is.
+    fn line_at(test: &mut TestApp, position: f64) -> (f32, Option<&'static str>) {
+        test.app.position = position;
+        test.app.position_at = std::time::Instant::now();
+        let drawn = test.frame(vec![]);
+        let line = ["Alpha", "Beta", "Gamma"].into_iter().find(|line| drawn.contains(line));
+        (test.app.rects.settings.unwrap().top(), line)
+    }
+
+    #[test]
+    fn the_sung_line_takes_no_room_without_timed_lyrics() {
+        for lyrics in [None, Some(Lyrics::default()), Some(Lyrics { plain: "Alpha\nBeta".into(), synced: vec![] })] {
+            let mut test = sung();
+            test.app.lyrics_view.clear();
+            test.app.lyrics = lyrics;
+            assert_eq!(line_at(&mut test, 100.0), (0.0, None));
+        }
+        let mut test = sung();
+        test.app.current = None;
+        assert_eq!(line_at(&mut test, 100.0), (0.0, None));
+    }
+
+    #[test]
+    fn the_sung_line_is_there_only_while_it_is_sung() {
+        let mut test = sung();
+        let (height, line) = line_at(&mut test, 100.0);
+        assert!((20.0..30.0).contains(&height), "{height}");
+        assert_eq!(line, Some("Beta"));
+        assert_eq!(line_at(&mut test, 5.0), (0.0, None), "before the first line");
+        assert_eq!(line_at(&mut test, 30.0), (height, Some("Alpha")));
+        assert_eq!(line_at(&mut test, 155.0), (0.0, None), "nobody sings");
+        assert_eq!(line_at(&mut test, 190.0), (height, Some("Gamma")));
+        play(&mut test, 3);
+        assert_eq!(line_at(&mut test, 100.0), (0.0, None), "the lines are of the song before");
+    }
+
+    #[test]
+    fn the_lyrics_of_a_song_are_asked_for_once() {
+        let mut test = sung();
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        play(&mut test, 3);
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        let asked = std::iter::from_fn(|| test.commands.try_recv().ok()).filter_map(|cmd| match cmd {
+            Cmd::LoadTrackInfo { track_id } => Some(track_id),
+            _ => None,
+        });
+        assert_eq!(asked.collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    fn a_long_line_gets_two_rows_where_there_is_room() {
+        let words = "word ".repeat(80);
+        for (rows, height) in [(1, 30), (2, 60), (2, 200)] {
+            let mut test = themed(&format!("columns = [\"1fr\"]\nrows = [\"{height}\", \"44\", \"1fr\", \"88\"]\nrow_gap = 0\nlayout = \"\"\"\nlyrics\nsettings\ncontent\ncontrols\n\"\"\"\n[main.lyrics]\nstyle = \"line\"\nsize = 20\nalign = \"center\""));
+            test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, words.clone())] });
+            let drawn = test.frame(vec![]);
+            let line = only(&drawn, words.trim());
+            assert!(line.left() >= 0.0 && line.right() <= WINDOW.x && line.bottom() <= height as f32, "{line:?}");
+            assert!((line.center().x - WINDOW.x / 2.0).abs() < 40.0, "{line:?}");
+            assert_eq!((line.height() / 20.0).round() as usize, rows, "{line:?} in {height}");
+        }
+    }
+
+    #[test]
+    fn the_sung_line_draws_again_when_the_next_one_starts() {
+        // Every 150 ms the app draws anyway while a song plays.
+        let mut test = sung();
+        for _ in 0..20 {
+            test.frame(vec![]);
+        }
+        let mut repaint = |position: f64, playing: bool| {
+            test.app.position = position;
+            test.app.position_at = std::time::Instant::now();
+            test.app.playing = playing;
+            test.frame(vec![]).repaint.as_secs_f32()
+        };
+        let between = repaint(100.0, true);
+        assert!(between > 0.1, "{between}");
+        // The time of the lyrics is 60 ms behind that of the song.
+        assert!((0.0..0.05).contains(&repaint(150.01, true)));
+        assert!(repaint(150.07, true) > 0.1, "the next one has started");
+        assert!((0.0..0.05).contains(&repaint(20.0, true)), "before the first line");
+        assert!(repaint(150.01, false) > 0.1, "paused");
     }
 
     #[test]

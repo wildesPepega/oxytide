@@ -10,7 +10,7 @@ use super::reader::{find, words, Entry, Problem, Read, Reader, Section, Word, ST
 
 pub const RADIUS: RangeInclusive<f32> = 0.0..=64.0;
 pub const BORDER: RangeInclusive<f32> = 0.0..=8.0;
-const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
+pub const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
 pub const LATER_COLORS: &[&str] = &["flood"];
 
 words!(Element {
@@ -49,7 +49,14 @@ words!(Button {
     Queue = "queue",
 });
 
-words!(Note { Crossfade = "crossfade", Jam = "jam" });
+words!(Note { Quality = "quality", Crossfade = "crossfade", Jam = "jam" });
+
+words!(
+    /// The songs of a page: today's list, or lower rows with smaller covers.
+    Rows { Text = "text", Covers = "covers" }
+);
+
+words!(LyricsStyle { Column = "column", Line = "line" });
 
 words!(
     /// The colours of a [`Look`](super::Look).
@@ -112,6 +119,10 @@ pub struct ColorRef {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TextSize {
     Points(f32),
+    /// The largest one that fits into the area.
+    Fit,
+    /// [`Fit`](Self::Fit) once the area is known.
+    Fitted(f32),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -156,6 +167,8 @@ pub enum Options {
     },
     Status(Vec<Note>),
     Controls(Vec<Button>),
+    Content(Rows),
+    Lyrics(LyricsStyle),
 }
 
 impl Piece {
@@ -185,7 +198,8 @@ impl Style {
 
 impl<'a> Reader<'a> {
     pub fn piece(&mut self, element: Element, section: &Section<'a>, shape: Shape) -> Read<Piece> {
-        let is_text = matches!(element, Element::Title | Element::Artist | Element::Time | Element::Status);
+        let can_fit = matches!(element, Element::Title | Element::Artist | Element::Time);
+        let is_text = can_fit || matches!(element, Element::Status | Element::Lyrics);
         let mut keys = STYLE_KEYS.to_vec();
         if element != Element::Cover {
             keys.push("color");
@@ -210,9 +224,15 @@ impl<'a> Reader<'a> {
         }
         if is_text {
             style.font = section.get("font").map(|entry| self.word(entry, &[])).transpose()?;
-            style.size = section.get("size").map(|entry| self.text_size(entry)).transpose()?;
+            style.size = section.get("size").map(|entry| self.text_size(entry, can_fit)).transpose()?;
         }
         let options = self.options(section, element)?;
+        if options == Options::Lyrics(LyricsStyle::Column) {
+            for entry in ["font", "size"].into_iter().filter_map(|key| section.get(key)) {
+                self.warn(entry.key_at, format!("\"{}\" does nothing in {} without style = \"line\"", entry.key, section.path));
+            }
+            (style.font, style.size) = (None, None);
+        }
         Ok(Piece { element, style, options })
     }
 
@@ -226,7 +246,7 @@ impl<'a> Reader<'a> {
                 Ok(Options::Cover { size, effects })
             }
             Element::Status => {
-                let notes = section.get("show").map(|entry| self.words(entry, &["quality"])).transpose()?;
+                let notes = section.get("show").map(|entry| self.words(entry, &[])).transpose()?;
                 Ok(Options::Status(notes.unwrap_or_else(|| vec![Note::Crossfade, Note::Jam])))
             }
             Element::Controls => {
@@ -239,9 +259,13 @@ impl<'a> Reader<'a> {
                 Some(entry) => Err(self.later(entry.key_at, entry.key)),
                 None => one_way("style", "covers", &["text"]),
             },
-            Element::Content => one_way("rows", "text", &["covers"]),
+            Element::Content => {
+                Ok(Options::Content(section.get("rows").map_or(Ok(Rows::Text), |entry| self.word(entry, &[]))?))
+            }
             Element::Tabs => one_way("style", "switch", &["drawer"]),
-            Element::Lyrics => one_way("style", "column", &["line"]),
+            Element::Lyrics => {
+                Ok(Options::Lyrics(section.get("style").map_or(Ok(LyricsStyle::Column), |entry| self.word(entry, &[]))?))
+            }
             _ => Ok(Options::None),
         }
     }
@@ -275,16 +299,22 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn text_size(&self, entry: Entry<'a>) -> Read<TextSize> {
+    fn text_size(&self, entry: Entry<'a>, can_fit: bool) -> Read<TextSize> {
+        let (from, to) = TEXT_SIZE.into_inner();
         match entry.value.get_ref().as_str() {
-            Some("fit") => Err(self.later(entry.value_at(), "fit")),
+            Some("fit") if can_fit => Ok(TextSize::Fit),
+            Some("fit") => {
+                let text = format!("\"fit\" is only for \"title\", \"artist\" and \"time\", write a number from {from} to {to}");
+                Err(self.problem(entry.value_at(), text))
+            }
             _ => self.number(entry, TEXT_SIZE).map(TextSize::Points),
         }
     }
 
     fn cover_size(&self, entry: Entry<'a>) -> Read<Size> {
         if entry.value.get_ref().as_str() == Some("fit") {
-            return Err(self.later(entry.value_at(), "fit"));
+            let text = "\"fit\" is not the size of a cover, leave \"size\" out and it fills its area";
+            return Err(self.problem(entry.value_at(), text));
         }
         match self.size(entry)? {
             size @ (Size::Fixed(_) | Size::Clamp(..)) => Ok(size),
