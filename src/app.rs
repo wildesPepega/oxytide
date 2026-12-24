@@ -671,7 +671,7 @@ impl App {
             lyrics_view: crate::lyrics::View::default(),
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
-            design: Arc::new(glass().clone()),
+            design: glass().clone(),
             rects: pieces::PieceRects::default(),
             wants: Vec::new(),
             settings_tab: SettingsTab::Playback,

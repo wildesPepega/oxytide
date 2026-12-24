@@ -427,6 +427,7 @@ mod tests {
     use super::super::settings_view::SCALES;
     use super::super::test_app::{Drawn, TestApp};
     use super::super::{App, View as Page};
+    use crate::theme::files::Found;
     use crate::theme::look;
     use crate::theme::old::CustomTheme;
     use crate::theme::read::{read, Design};
@@ -448,7 +449,7 @@ mod tests {
     pub fn themed(main: &str) -> TestApp {
         let text = format!("format = 2\nname = \"Test\"\n[main]\n{main}");
         let mut test = TestApp::new(WINDOW);
-        test.app.design = Arc::new(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
+        test.pick(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
         test.frame(vec![]);
         test
     }
@@ -781,7 +782,7 @@ mod tests {
             wallpaper: [Color32::BLACK; 3],
         };
         let mut test = glass();
-        test.app.themes.list.push(blue.clone());
+        test.app.themes.found.push(("blue".into(), Found::Design(Arc::new(Design::with_old_colors(blue.clone())))));
         let accent = |test: &mut TestApp| {
             for _ in 0..30 {
                 test.frame(vec![]);
@@ -798,7 +799,7 @@ mod tests {
 
         test.app.cfg.theme.clear();
         assert_eq!(accent(&mut test), own);
-        assert_eq!(*test.app.design, *crate::theme::read::glass());
+        assert_eq!(test.app.design, *crate::theme::read::glass());
     }
 
     const BUTTON_BELOW: &str = "rows = [\"1fr\", \"88\"]\ncolumns = [\"88\", \"1fr\"]\nlayout = \"\"\"\ncontent content\nsettings controls\n\"\"\"";
@@ -912,7 +913,7 @@ mod tests {
     #[test]
     fn a_drag_ends_without_the_seek_bar() {
         let mut test = glass();
-        test.app.design = Arc::new(read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"title\"").unwrap());
+        test.pick(read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"title\"").unwrap());
         let seek = pos2(720.0, 866.0);
         test.frame(vec![Event::PointerMoved(seek)]);
         test.frame(vec![button(seek, true)]);

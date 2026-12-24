@@ -1,7 +1,6 @@
 //! Draws themes that nobody would write but the reader accepts, always the same hundred.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use eframe::egui::{pos2, vec2, Event, PointerButton, Rect, Shape, Vec2};
 
@@ -199,7 +198,7 @@ fn a_hundred_odd_designs_can_be_drawn() {
         deep += usize::from(text.contains("[main.group-3]"));
 
         let mut test = TestApp::new(WINDOWS[0]);
-        test.app.design = Arc::new(design);
+        test.pick(design);
         test.app.cfg.transition = TransitionMode::Crossfade;
         test.app.cfg.recent_searches = vec!["neon".into()];
         test.open_songs(40);

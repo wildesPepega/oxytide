@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use toml::de::DeTable;
 
@@ -56,7 +56,7 @@ impl Design {
             author: theme.author.clone(),
             description: theme.description.clone(),
             colors: Colors::Glass { from_cover: theme.follow_cover, fixed: Some(theme) },
-            ..glass().clone()
+            ..Design::clone(glass())
         }
     }
 }
@@ -67,12 +67,15 @@ impl View {
     }
 }
 
-pub fn glass() -> &'static Design {
-    static GLASS: OnceLock<Design> = OnceLock::new();
-    GLASS.get_or_init(|| read(include_str!("glass.toml")).unwrap_or_else(|problem| panic!("glass.toml, {problem}")))
+pub fn glass() -> &'static Arc<Design> {
+    static GLASS: OnceLock<Arc<Design>> = OnceLock::new();
+    GLASS.get_or_init(|| match read(include_str!("glass.toml")) {
+        Ok(design) => Arc::new(design),
+        Err(problem) => panic!("glass.toml, {problem}"),
+    })
 }
 
-const MAX_BYTES: usize = 64 * 1024;
+pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 3;
 /// Each one reads and keeps all groups of the view again.
 const MAX_NARROW: usize = 8;
@@ -957,7 +960,7 @@ settings
     #[test]
     fn a_missing_view_comes_from_the_default_theme() {
         let nothing = read("format = 2\nname = \"Nothing\"").unwrap();
-        assert_eq!(nothing, Design { name: "Nothing".into(), author: String::new(), description: String::new(), ..glass().clone() });
+        assert_eq!(nothing, Design { name: "Nothing".into(), author: String::new(), description: String::new(), ..Design::clone(glass()) });
 
         let own_main = accepted("[shape]\nradius = 0\ngap = 0\nborder = 0");
         assert_eq!(own_main.detail, glass().detail);

@@ -1,6 +1,7 @@
 //! The look of the interface: one value with a field per role, so that a theme can change it.
 
 pub mod color;
+pub mod files;
 pub mod layout;
 pub mod old;
 pub mod parts;

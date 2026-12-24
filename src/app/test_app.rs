@@ -1,6 +1,7 @@
 //! The whole app for tests, drawn without a window. Nobody listens to its channels, and nothing of
 //! the person who runs the tests is read or written.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2};
@@ -16,6 +17,8 @@ use crate::eq::EqShared;
 use crate::model::{Playlist, Track};
 use crate::net::{Cmd, Net};
 use crate::scrobble::Scrobbler;
+use crate::theme::files::Found;
+use crate::theme::read::Design;
 
 pub struct TestApp {
     pub app: App,
@@ -39,7 +42,7 @@ impl TestApp {
             scrobbler: Scrobbler::silent(),
             downloads: Downloads::new(Some(std::env::temp_dir().join("oxytide-no-downloads"))),
             link_rx: std::sync::mpsc::channel().1,
-            themes: Themes { list: Vec::new(), problems: Vec::new() },
+            themes: Themes { found: Vec::new() },
         };
         let user = User { name: "Alex".into(), country: "US".into() };
         let mut app = App::from_parts(cfg, Some(user), parts);
@@ -69,6 +72,12 @@ impl TestApp {
             tracks: (1..=count).map(song).collect(),
             loading: false,
         });
+    }
+
+    /// Picks a design as if it came from the themes folder.
+    pub fn pick(&mut self, design: Design) {
+        self.app.themes.found = vec![("test".into(), Found::Design(Arc::new(design)))];
+        self.app.cfg.theme = "test".into();
     }
 
     /// One frame, a tenth of a second after the last one.

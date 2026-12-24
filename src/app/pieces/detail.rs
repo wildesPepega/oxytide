@@ -228,7 +228,6 @@ fn credit_role(role: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, TextureOptions, Vec2};
@@ -256,7 +255,7 @@ mod tests {
     /// `detail` is the whole section `[detail]` and the sections in it.
     fn detailed(detail: &str) -> TestApp {
         let mut test = TestApp::new(WINDOW);
-        test.app.design = Arc::new(read(&format!("format = 2\nname = \"Test\"\n[detail]\n{detail}")).unwrap_or_else(|problem| panic!("{problem}")));
+        test.pick(read(&format!("format = 2\nname = \"Test\"\n[detail]\n{detail}")).unwrap_or_else(|problem| panic!("{problem}")));
         open(test)
     }
 

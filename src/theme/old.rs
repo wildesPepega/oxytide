@@ -5,8 +5,6 @@
 //! The panels are always dark glass; a theme picks the accent, the tint of the glass and the colours
 //! of the wallpaper. Colours that would be hard to read are corrected.
 
-use std::path::{Path, PathBuf};
-
 use eframe::egui::Color32;
 use serde::Deserialize;
 
@@ -53,10 +51,6 @@ impl CustomTheme {
     pub fn theme(&self) -> Song {
         Song { accent: self.accent, tint: self.tint, light: self.light }
     }
-}
-
-pub fn themes_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("oxytide").join("themes")
 }
 
 /// `#rgb` or `#rrggbb`.
@@ -149,33 +143,6 @@ pub(super) fn readable(
     (Song { accent, tint, light }, wallpaper)
 }
 
-/// A theme's id (its file name): small letters, digits, `-` and `_`, at most 40 characters.
-fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 40 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
-/// All themes in a folder, and what is wrong with the ones that cannot be used.
-pub fn discover(dir: &Path) -> (Vec<CustomTheme>, Vec<(String, String)>) {
-    let mut themes = Vec::new();
-    let mut problems = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else { return (themes, problems) };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml") && p.is_file()).collect();
-    files.sort();
-    for path in files.into_iter().take(100) {
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
-        let result = if valid_id(&stem) {
-            std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse(&stem, &t))
-        } else {
-            Err("the file name may only have small letters, digits, - and _".to_string())
-        };
-        match result {
-            Ok(t) => themes.push(t),
-            Err(e) => problems.push((stem, e)),
-        }
-    }
-    (themes, problems)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,19 +194,5 @@ mod tests {
         // light glass is not possible: the panel is cut down to dark
         let t = parse("bright", "name = \"b\"\n[colors]\naccent = \"#8ab4f8\"\npanel = \"#ffffff\"\n").unwrap();
         assert!(color::to_hsl(t.tint).2 <= 0.2 + 1e-3);
-    }
-
-    #[test]
-    fn finds_themes_and_names_the_broken_ones() {
-        let dir = std::env::temp_dir().join(format!("oxytide-themes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("good.toml"), MINIMAL).unwrap();
-        std::fs::write(dir.join("bad.toml"), "name = \"x\"\n[colors]\naccent = \"nope\"\n").unwrap();
-        std::fs::write(dir.join("Bad Name.toml"), MINIMAL).unwrap();
-        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
-        let (themes, problems) = discover(&dir);
-        assert_eq!(themes.len(), 1);
-        assert_eq!(themes[0].id, "good");
-        assert_eq!(problems.len(), 2);
     }
 }

@@ -1,49 +1,33 @@
 //! The theme files in the interface: which one is in use, and the picker in
 //! *Settings → Appearance → Theme*.
 
-use std::sync::Arc;
-
 use eframe::egui::{self, RichText};
 
 use super::settings_kit::{divider, row, row_below};
 use super::{App, pill, ui, icons, open_url};
+use crate::theme::files::{self, discover, themes_dir, Found};
 use crate::theme::look;
-use crate::theme::old::{self, CustomTheme};
-use crate::theme::read::{glass, Colors, Design};
 
-/// The theme files found in the themes folder, and the ones that could not be read.
+/// What the themes folder holds, by the ids of its files.
 pub struct Themes {
-    pub list: Vec<CustomTheme>,
-    pub problems: Vec<(String, String)>,
+    pub found: Vec<(String, Found)>,
 }
 
 impl Themes {
     pub fn load() -> Self {
-        let (list, problems) = old::discover(&old::themes_dir());
-        Self { list, problems }
+        Self { found: discover(&themes_dir()) }
     }
 }
 
 impl App {
-    /// The theme file in use, if one is chosen and still exists.
-    pub(super) fn custom_theme(&self) -> Option<&CustomTheme> {
-        if self.cfg.theme.is_empty() {
-            return None;
-        }
-        self.themes.list.iter().find(|t| t.id == self.cfg.theme)
-    }
-
     pub(super) fn follow_chosen_theme(&mut self) {
-        let Colors::Glass { fixed, .. } = &self.design.colors;
-        let chosen = self.custom_theme();
-        if chosen != fixed.as_ref() {
-            self.design = Arc::new(chosen.map_or_else(|| glass().clone(), |theme| Design::with_old_colors(theme.clone())));
-        }
+        self.design = files::choose(&self.cfg.theme, &self.themes.found);
     }
 
     /// The rows of *Settings → Appearance → Theme*.
     pub(super) fn theme_settings(&mut self, ui: &mut egui::Ui) {
         let mut choose: Option<String> = None;
+        let mut designs = 0;
         row_below(
             ui,
             "Theme",
@@ -51,20 +35,24 @@ impl App {
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    if pill(ui, "Built-in", self.cfg.theme.is_empty(), 90.0).clicked() {
+                    if pill(ui, "Built-in", matches!(self.cfg.theme.as_str(), "" | files::GLASS), 90.0).clicked() {
                         choose = Some(String::new());
                     }
-                    for t in &self.themes.list {
+                    for (id, found) in &self.themes.found {
+                        let Found::Design(t) = found else { continue };
+                        designs += 1;
                         let label = &t.name;
                         let width = 28.0 + label.chars().count() as f32 * 8.0;
                         let about = if t.author.is_empty() { t.description.clone() } else { format!("{} (by {})", t.description, t.author) };
-                        if pill(ui, label, self.cfg.theme == t.id, width).on_hover_text(about).clicked() {
-                            choose = Some(t.id.clone());
+                        if pill(ui, label, self.cfg.theme == *id, width).on_hover_text(about).clicked() {
+                            choose = Some(id.clone());
                         }
                     }
                 });
-                for (name, why) in &self.themes.problems {
-                    ui.label(RichText::new(format!("{name}.toml: {why}")).size(12.0).color(look().danger));
+                for (id, found) in &self.themes.found {
+                    if let Found::Problem(why) = found {
+                        ui.label(RichText::new(format!("{id}.toml: {why}")).size(12.0).color(look().danger));
+                    }
                 }
             },
         );
@@ -73,7 +61,7 @@ impl App {
             self.touch();
         }
         divider(ui);
-        let found = match self.themes.list.len() {
+        let found = match designs {
             0 => "No theme files yet.".to_string(),
             1 => "One theme file found.".to_string(),
             n => format!("{n} theme files found."),
@@ -83,7 +71,7 @@ impl App {
                 self.themes = Themes::load();
             }
             if ui::glass_button(ui, icons::FOLDER_OPEN, "Open folder").clicked() {
-                let dir = old::themes_dir();
+                let dir = themes_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 open_url(&dir.to_string_lossy());
             }
@@ -93,11 +81,39 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use eframe::egui::vec2;
+
+    use super::super::test_app::TestApp;
+    use super::super::SettingsTab;
+    use super::*;
+    use crate::theme::read::{glass, read};
+
     #[test]
-    fn the_example_themes_are_valid() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("themes");
-        let (themes, problems) = crate::theme::old::discover(&dir);
-        assert!(problems.is_empty(), "{problems:?}");
-        assert!(themes.len() >= 3);
+    fn a_design_from_the_folder_can_be_picked_and_left_again() {
+        let own = "format = 2\nname = \"No library\"\n[main]\nlayout = \"\"\"\ncontent\ncontrols\nsettings\n\"\"\"";
+        let own = Arc::new(read(own).unwrap());
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.themes.found =
+            vec![("bad".into(), Found::Problem("line 7: why".into())), ("own".into(), Found::Design(own.clone()))];
+        test.app.settings_open = true;
+        test.app.settings_tab = SettingsTab::Appearance;
+        test.frame(vec![]);
+        let settings = test.frame(vec![]);
+        assert!(settings.contains("bad.toml: line 7: why") && settings.contains("One theme file found."));
+
+        test.click(settings.texts("No library")[0].center());
+        assert_eq!(test.app.cfg.theme, "own");
+        assert!(Arc::ptr_eq(&test.app.design, &own));
+        test.app.settings_open = false;
+        test.frame(vec![]);
+        assert!(!test.frame(vec![]).contains("Song 2"), "this theme does not name the song");
+
+        test.app.settings_open = true;
+        test.frame(vec![]);
+        let settings = test.frame(vec![]);
+        test.click(settings.texts("Built-in")[0].center());
+        assert!(Arc::ptr_eq(&test.app.design, glass()));
     }
 }
