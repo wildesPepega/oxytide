@@ -4,6 +4,7 @@
 use eframe::egui::{self, RichText, Ui};
 
 use super::jam::{clip_chars, invitation, read_invitation, JamIntent};
+use super::pieces::Want;
 use super::settings_kit::{divider, note, page_header, row, row_below, section};
 use super::{pointer_on_hover, App, Dialog};
 use crate::config::{DEFAULT_JAM_SERVER, JAM_OFFSET_MAX_MS};
@@ -378,7 +379,7 @@ impl App {
             self.dialog = Some(Dialog::JamKick { sender, name });
         }
         if leave {
-            self.jam_leave(Some("You left the jam".into()));
+            self.wants.push(Want::LeaveJam);
         }
     }
 

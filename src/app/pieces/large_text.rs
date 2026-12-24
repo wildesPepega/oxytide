@@ -327,12 +327,14 @@ impl LargeText {
 mod tests {
     use std::sync::Arc;
 
-    use eframe::egui::{vec2, Color32, FontId, Galley, Rect, Shape, Vec2};
+    use eframe::egui::{vec2, Color32, Event, FontId, Galley, Modifiers, PointerButton, Rect, Shape, Vec2};
 
     use super::super::font_texture::TEXTURE_LIMIT;
     use super::super::tests::{only, themed};
     use crate::app::test_app::{song, Drawn, TestApp};
-    use crate::model::{Artist, Lyrics, Track};
+    use crate::app::{App, View};
+    use crate::model::{Artist, ArtistPage, Lyrics, SearchResults, Track};
+    use crate::net::Cmd;
     use crate::theme::read::read;
     use crate::transition::TransitionMode;
     use crate::ui;
@@ -559,6 +561,86 @@ mod tests {
         }
         println!("largest: {} pixels, {} MB with {}", largest.0, largest.0 * 4 / 1_000_000, largest.1);
         assert!(largest.0 <= TEXTURE_LIMIT, "{largest:?}");
+    }
+
+    /// Clicks on `button` and looks at the font texture in every frame on the way.
+    fn click_under_watch(test: &mut TestApp, button: &str, case: &str) {
+        let drawn = test.frame(vec![]);
+        let pos = drawn.texts(button).first().unwrap_or_else(|| panic!("no \"{button}\": {case}")).center();
+        let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for events in [vec![Event::PointerMoved(pos)], vec![press(true)], vec![press(false)], vec![], vec![]] {
+            let has_events = !events.is_empty();
+            let drawn = test.frame(events);
+            // The new song shows in the frame after the click.
+            assert!(!has_events || drawn.repaint.is_zero(), "{:?}: {case}", drawn.repaint);
+            let full = test.ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+            assert!(full <= 0.8 && pixels(test) <= TEXTURE_LIMIT, "{full} of {} pixels are full: {case}", pixels(test));
+        }
+    }
+
+    #[test]
+    fn a_song_that_starts_in_the_middle_of_a_view_does_not_fill_the_font_texture() {
+        type Page = (&'static str, fn(&mut App, Track));
+        let pages: [Page; 4] = [
+            ("search", |app, track| {
+                app.view = View::Search;
+                app.results = Some(SearchResults { tracks: vec![track], ..Default::default() });
+            }),
+            ("playlist", |app, track| app.open_playlist.as_mut().unwrap().tracks = vec![song(1), track]),
+            ("artist", |app, track| {
+                app.view = View::Artist;
+                app.current_artist = Some(9);
+                app.artist_pages.insert(9, ArtistPage { top_tracks: vec![track], done: true, ..Default::default() }, 1);
+            }),
+            ("queue", |app, track| {
+                app.queue_open = true;
+                app.queue[2] = track;
+            }),
+        ];
+        for (page, open) in pages {
+            for (side, pixels_per_point) in [(2048, 2.0), (8192, 4.0), (16384, 2.0), (16384, 4.0)] {
+                for title in ["Bohemian Rhapsody", TITLES[1]] {
+                    let case = format!("{page}, {side} wide, {pixels_per_point} pixels per point, {title}");
+                    let mut test = list_first();
+                    (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
+                    test.open_songs(3);
+                    open(&mut test.app, Track { id: 7, ..titled(title).unwrap() });
+                    test.frame(vec![]);
+                    click_under_watch(&mut test, title, &case);
+                    assert_eq!(test.app.current.as_ref().unwrap().id, 7, "{case}");
+                    let mut asked = std::iter::from_fn(|| test.commands.try_recv().ok());
+                    assert!(asked.any(|cmd| matches!(cmd, Cmd::ResolveTrack { track_id: 7, .. })), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_song_from_before_a_jam_does_not_fill_the_font_texture() {
+        for (side, pixels_per_point) in [(2048, 2.0), (8192, 4.0), (16384, 2.0), (16384, 4.0)] {
+            let mut test = list_first();
+            (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
+            test.app.current = titled(TITLES[1]);
+            test.app.join_silent_jam();
+            test.app.current = titled("Song 2");
+            (test.app.queue_open, test.app.jam_tab) = (true, true);
+            test.frame(vec![]);
+            let leave = format!("{}  Leave jam", ui::icons::SIGN_OUT);
+            click_under_watch(&mut test, &leave, &format!("{side} wide, {pixels_per_point} pixels per point"));
+            assert!(!test.app.in_jam());
+            assert_eq!(test.app.title(), TITLES[1]);
+        }
+    }
+
+    /// Title and artist in 400 points, drawn after everything that can start a song.
+    fn list_first() -> TestApp {
+        let mut test = themed(
+            "columns = [\"1fr\", \"auto\"]\nrows = [\"1fr\", \"600\", \"600\", \"88\", \"44\"]\n\
+             layout = \"\"\"\ncontent queue\ntitle title\nartist artist\ncontrols controls\nsettings settings\n\"\"\"\n\
+             [main.title]\nsize = 400\n[main.artist]\nsize = 400",
+        );
+        test.window = vec2(2560.0, 2400.0);
+        test
     }
 
     #[test]

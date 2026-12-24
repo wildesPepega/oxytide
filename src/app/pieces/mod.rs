@@ -76,6 +76,9 @@ pub enum Want {
     Track(Box<(Track, TrackAction)>),
     Artist(Artist),
     Album(Album),
+    /// Loads the current song of the queue, and plays it if this is true.
+    Load(bool),
+    LeaveJam,
 }
 
 /// What the cells of a drawing need to know of the view around them.
@@ -139,8 +142,10 @@ impl App {
         self.rects.controls = player.and_then(|cell| place_of(&placed, cell));
         let ground = window_ground(view.background);
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
+        self.draws_view = true;
         self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
         self.corner_tiles(ui, &placed);
+        self.draws_view = false;
         self.carry_out_wants();
         if !ui.input(|i| i.pointer.any_down()) {
             // The seek bar may be gone before the mouse button is let go.
@@ -468,6 +473,8 @@ impl App {
             Want::Track(chosen) => self.apply_track_action(chosen.0, chosen.1),
             Want::Artist(artist) => self.open_artist(artist.id, Some(artist)),
             Want::Album(album) => self.open_playlist_from(&album.as_playlist()),
+            Want::Load(play) => self.load_current(play),
+            Want::LeaveJam => self.jam_leave(Some("You left the jam".into())),
         }
     }
 

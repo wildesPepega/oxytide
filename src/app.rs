@@ -465,6 +465,8 @@ pub struct App {
     /// What waits until the whole view is drawn, such as clicks on the player. Closing the detail view,
     /// seeking and searching happen at once.
     wants: Vec<pieces::Want>,
+    /// The size of large text was worked out for the song at the start of the view, so another one waits too.
+    draws_view: bool,
     settings_tab: SettingsTab,
     /// The theme files.
     themes: themes_ui::Themes,
@@ -702,6 +704,7 @@ impl App {
             design: glass().clone(),
             rects: pieces::PieceRects::default(),
             wants: Vec::new(),
+            draws_view: false,
             settings_tab: SettingsTab::Playback,
             themes,
             lib_click: None,
@@ -1565,6 +1568,9 @@ impl App {
 
     /// Loads the current song of the queue; `play`: it starts once ready (else it waits paused).
     fn load_current(&mut self, play: bool) {
+        if self.draws_view {
+            return self.wants.push(pieces::Want::Load(play));
+        }
         if self.queue.is_empty() {
             return;
         }
