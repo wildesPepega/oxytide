@@ -5,12 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use eframe::egui::epaint::text::Fonts;
 use eframe::egui::{self, FontFamily, FontId, Vec2};
 
+use crate::theme::fonts::are_of_a_theme;
+
 /// Pixels of the font texture. Each takes 4 bytes in memory and 4 more on the graphics card.
 pub const TEXTURE_LIMIT: usize = 4096 * 4096;
 /// egui starts anew in the next frame when more of the texture is full.
 const FULL: f32 = 0.8;
 /// The size in pixels at which the shape of a letter is measured.
 const MEASURED: f32 = 128.0;
+/// The height of a line in font sizes, about the same in all of today's fonts.
+const LINE: f32 = 1.2;
 /// egui draws it for every letter that a font does not have.
 const MISSING: char = '◻';
 
@@ -21,11 +25,17 @@ pub type Letter = (FontFamily, u32, char);
 pub struct Texture {
     pub pixels_per_point: f32,
     width: usize,
+    /// Its letters can be several times as large as the font size.
+    pub has_theme_fonts: bool,
 }
 
 impl Texture {
     pub fn of(ctx: &egui::Context) -> Self {
-        ctx.fonts(|fonts| Self { pixels_per_point: fonts.pixels_per_point(), width: fonts.font_image_size()[0] })
+        ctx.fonts(|fonts| Self {
+            pixels_per_point: fonts.pixels_per_point(),
+            width: fonts.font_image_size()[0],
+            has_theme_fonts: are_of_a_theme(fonts.lock().fonts.definitions()),
+        })
     }
 
     /// Rows of pixels for the texts of a view. The rest of the app took up to 42 rows of a texture that is
@@ -33,7 +43,10 @@ impl Texture {
     pub fn rows(self) -> usize {
         let all = (self.width as f32 * FULL).min((TEXTURE_LIMIT / self.width) as f32);
         let rest = 45.0 * self.pixels_per_point * (1.0 + self.pixels_per_point * 2048.0 / self.width as f32);
-        (all - rest).max(all / 4.0) as usize
+        let rows = (all - rest).max(all / 4.0) as usize;
+        // When the texture is full, egui starts again after a third of it, and panics if the next letter is
+        // higher than what follows.
+        if self.has_theme_fonts { rows.min(self.width / 2) } else { rows }
     }
 
     pub fn pixels(self) -> usize {
@@ -58,9 +71,12 @@ pub fn empty(ctx: &egui::Context) {
     });
 }
 
-/// How wide and high letters are, as shares of the font size.
+/// How wide and high letters and lines are, as shares of the font size.
 #[derive(Default)]
-pub struct Shapes(BTreeMap<(FontFamily, char), Shape>);
+pub struct Shapes {
+    letters: BTreeMap<(FontFamily, char), Shape>,
+    lines: BTreeMap<FontFamily, f32>,
+}
 
 #[derive(Clone, Copy)]
 struct Shape {
@@ -72,7 +88,7 @@ impl Shapes {
     /// `letters` have to be here before anything else is asked about them.
     pub fn learn<'a>(&mut self, ctx: &egui::Context, letters: impl Iterator<Item = (&'a FontFamily, char)>) {
         let new: BTreeSet<(FontFamily, char)> =
-            letters.map(|(family, letter)| (family.clone(), letter)).filter(|key| !self.0.contains_key(key)).collect();
+            letters.map(|(family, letter)| (family.clone(), letter)).filter(|key| !self.letters.contains_key(key)).collect();
         if new.is_empty() {
             return;
         }
@@ -85,19 +101,25 @@ impl Shapes {
             let advance = font.glyph_width(letter) / MEASURED;
             let has_own = letter == MISSING || font.has_glyph(letter);
             let size = if has_own { font.uv_rect(letter).size / MEASURED } else { Vec2::ZERO };
-            self.0.insert((family, letter), Shape { advance, size });
+            self.lines.insert(family.clone(), font.row_height() / MEASURED);
+            self.letters.insert((family, letter), Shape { advance, size });
         }
     }
 
     pub fn advance(&self, family: &FontFamily, letter: char) -> f32 {
-        self.0[&(family.clone(), letter)].advance
+        self.letters[&(family.clone(), letter)].advance
+    }
+
+    /// The height of a line.
+    pub fn line(&self, family: &FontFamily) -> f32 {
+        self.lines.get(family).map_or(LINE, |line| line.max(LINE))
     }
 
     /// `letters` as [`Self::draw`] draws them, with their sizes in points. The one for missing letters comes
     /// first, because egui draws it as soon as it uses a font in a size. The others go from high to low: where
     /// one is narrower than it was measured, a row can start later than expected, but never get higher.
     fn in_order<'a>(&self, letters: impl Iterator<Item = &'a Letter>) -> Vec<(&'a Letter, Vec2)> {
-        let sized = |letter: &'a Letter| (letter, self.0[&(letter.0.clone(), letter.2)].size * f32::from_bits(letter.1));
+        let sized = |letter: &'a Letter| (letter, self.letters[&(letter.0.clone(), letter.2)].size * f32::from_bits(letter.1));
         let mut letters: Vec<(&Letter, Vec2)> = letters.map(sized).collect();
         letters.sort_by(|(a, a_size), (b, b_size)| (a.2 != MISSING).cmp(&(b.2 != MISSING)).then(b_size.y.total_cmp(&a_size.y)));
         letters
@@ -219,9 +241,9 @@ mod tests {
 
     #[test]
     fn a_letter_wider_than_the_texture_is_refused() {
-        let texture = Texture { pixels_per_point: 4.0, width: 2048 };
+        let texture = Texture { pixels_per_point: 4.0, width: 2048, has_theme_fonts: false };
         let mut shapes = Shapes::default();
-        shapes.0.insert((FontFamily::Proportional, 'm'), Shape { advance: 1.0, size: egui::vec2(1.3, 0.5) });
+        shapes.letters.insert((FontFamily::Proportional, 'm'), Shape { advance: 1.0, size: egui::vec2(1.3, 0.5) });
         let rows = |size: f32| shapes.rows([(FontFamily::Proportional, size.to_bits(), 'm')].iter(), texture);
         assert_eq!(rows(400.0), None);
         assert!(rows(300.0).is_some());

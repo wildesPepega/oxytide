@@ -13,8 +13,6 @@ const SMALLEST: f32 = 12.0;
 const STEP: f32 = 4.0;
 /// Kerning can make a text narrower than all its letters, but no font comes close to this.
 const KERNED: f32 = 0.8;
-/// The height of a line in font sizes, about the same in all fonts.
-const LINE: f32 = 1.2;
 
 #[cfg(test)]
 thread_local! {
@@ -153,6 +151,9 @@ impl Limit {
 impl Asked {
     /// Nothing has to be measured then.
     fn is_little(&self) -> bool {
+        if self.texture.has_theme_fonts {
+            return false;
+        }
         let pixels = |text: &Text| text.size * self.texture.pixels_per_point;
         let area: f32 = self.texts.iter().map(|text| pixels(text).powi(2) * text.letters().count() as f32).sum();
         self.texts.iter().all(|text| pixels(text) <= self.rows as f32 / 4.0) && area <= self.texture.pixels() as f32 / 8.0
@@ -232,7 +233,7 @@ impl LargeText {
         self.shapes.learn(ctx, texts.iter().flat_map(letters).map(|letter| (family, letter)));
         let width = |parts: &Parts| letters(parts).into_iter().map(|letter| self.shapes.advance(family, letter)).sum::<f32>();
         let widest = texts.iter().map(width).fold(0.0, f32::max);
-        if widest == 0.0 { Vec2::ZERO } else { size * vec2(widest, LINE) }
+        if widest == 0.0 { Vec2::ZERO } else { size * vec2(widest, self.shapes.line(family)) }
     }
 
     /// The size at which the text of an element fills its area.
@@ -315,6 +316,12 @@ impl LargeText {
             self.held.extend(new);
         }
         is_full
+    }
+
+    /// Everything has to be drawn again, in the order in which its room is worked out.
+    pub fn texture_is_empty(&mut self) {
+        self.held.clear();
+        self.limits = Default::default();
     }
 
     /// In the order in which their room was worked out.

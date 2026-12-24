@@ -8,6 +8,7 @@ mod settings_kit;
 mod settings_view;
 #[cfg(test)]
 mod test_app;
+mod theme_fonts;
 mod themes_ui;
 mod winamp_view;
 
@@ -460,6 +461,7 @@ pub struct App {
     viz: [f32; VIZ_BARS],
     viz_ref: f32,
     design: Arc<Design>,
+    fonts: theme_fonts::ThemeFonts,
     /// Where this frame has drawn what other things keep to.
     rects: pieces::PieceRects,
     /// What waits until the whole view is drawn, such as clicks on the player. Closing the detail view,
@@ -702,6 +704,7 @@ impl App {
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
             design: glass().clone(),
+            fonts: theme_fonts::ThemeFonts::new(),
             rects: pieces::PieceRects::default(),
             wants: Vec::new(),
             draws_view: false,
@@ -2588,6 +2591,7 @@ impl App {
     /// A window was opened for this app.
     pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
         ui::apply_theme(&cc.egui_ctx);
+        self.fonts.set_up(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(crate::config::ui_scale(self.cfg.ui_scale));
         let step = crate::config::wheel_step(self.cfg.scroll_speed);
         cc.egui_ctx.options_mut(|o| o.line_scroll_speed = step);
@@ -4604,6 +4608,16 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.follow_chosen_theme();
+        if self.follow_theme_fonts(ctx) {
+            self.draw(ctx);
+            self.check_font_texture(ctx);
+        }
+    }
+}
+
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
         // no vsync there (see `main`): do not draw faster than a screen can show
         if on_wayland() {
             std::thread::sleep(FRAME_GAP.saturating_sub(self.frame_at.elapsed()));
@@ -4672,7 +4686,6 @@ impl eframe::App for App {
             self.last_cover_colors = None;
         }
         let palette = cover_colors.map(|colors| colors.palette);
-        self.follow_chosen_theme();
         let design = self.design.clone();
         // a theme file sets the colours itself (and with `from_cover` still follows the cover)
         let mut duo = None;

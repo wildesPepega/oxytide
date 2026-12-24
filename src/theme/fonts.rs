@@ -1,0 +1,369 @@
+//! The fonts of a theme: today's, or files in the themes folder.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::{Arc, Once};
+
+use eframe::egui::{Context, FontData, FontDefinitions, FontFamily};
+
+use super::read::Design;
+use super::{font_file, old};
+use crate::ui;
+
+pub use font_file::WIDEST;
+
+const MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// How the names of their fonts begin for egui.
+const OF_A_THEME: &str = "theme/";
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Family {
+    Default,
+    /// A file in the themes folder.
+    File(String),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct FontChoice {
+    pub family: Family,
+    /// Nothing looks at it yet.
+    pub weight: u16,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Fonts {
+    pub text: FontChoice,
+    pub strong: FontChoice,
+    pub display: FontChoice,
+}
+
+impl Default for FontChoice {
+    fn default() -> Self {
+        Self { family: Family::Default, weight: 400 }
+    }
+}
+
+impl FontChoice {
+    fn file(&self) -> Option<&str> {
+        match &self.family {
+            Family::Default => None,
+            Family::File(name) => Some(name),
+        }
+    }
+}
+
+impl Fonts {
+    pub fn has_files(&self) -> bool {
+        self.files().iter().any(|(_, name)| name.is_some())
+    }
+
+    fn files(&self) -> [(FontFamily, Option<&str>); 3] {
+        [
+            (FontFamily::Proportional, self.text.file()),
+            (ui::strong_family(), self.strong.file()),
+            (ui::display_family(), self.display.file()),
+        ]
+    }
+}
+
+/// The files that a design names, or why they cannot be used.
+#[derive(Default)]
+pub struct Loaded(BTreeMap<String, Result<Arc<FontData>, String>>);
+
+impl Loaded {
+    pub fn new(dir: &Path, fonts: &Fonts) -> Self {
+        let mut files = BTreeMap::new();
+        for name in fonts.files().into_iter().filter_map(|(_, name)| name) {
+            files.entry(name.to_owned()).or_insert_with(|| load(dir, name).map(|data| FontData::from_owned(data).into()));
+        }
+        Self(files)
+    }
+
+    /// Whether today's fonts take the place of all of them.
+    pub fn is_empty(&self) -> bool {
+        self.0.values().all(Result::is_err)
+    }
+
+    pub fn problems(&self) -> impl Iterator<Item = String> + '_ {
+        self.0.iter().filter_map(|(name, font)| font.as_ref().err().map(|why| format!("{name}: {why}")))
+    }
+}
+
+pub fn are_of_a_theme(definitions: &FontDefinitions) -> bool {
+    definitions.font_data.keys().any(|name| name.starts_with(OF_A_THEME))
+}
+
+/// Gives `ctx` other fonts from its next frame on, unless it has these already: that would empty its font
+/// texture.
+pub fn set(ctx: &Context, definitions: FontDefinitions) -> bool {
+    let is_new = ctx.fonts(|fonts| *fonts.lock().fonts.definitions() != definitions);
+    if is_new {
+        ctx.set_fonts(definitions);
+    }
+    is_new
+}
+
+pub fn check_name(name: &str) -> Result<(), String> {
+    let ends = [".ttf", ".otf"].iter().any(|end| name.len() > end.len() && name.to_ascii_lowercase().ends_with(end));
+    let has_path = name.starts_with('.') || name.contains(['/', '\\', ':']) || name.contains(char::is_control);
+    if ends && !has_path {
+        return Ok(());
+    }
+    let name = old::clip(name, 60);
+    Err(format!("\"{name}\" is not a font, use \"Default\" or the name of a .ttf or .otf file in the themes folder"))
+}
+
+/// The font in the file `name`, as far as egui may see it.
+pub fn load(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    check_name(name)?;
+    let file = read_file(dir, name)?;
+    quietly(|| font_file::clean(&file)).unwrap_or_else(|| Err("it is damaged".to_owned()))
+}
+
+fn read_file(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let text = |error: io::Error| error.to_string();
+    let path = dir.join(name);
+    if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Err("there is no such file in the themes folder".to_owned());
+    }
+    let path = path.canonicalize().map_err(text)?;
+    if !path.starts_with(dir.canonicalize().map_err(text)?) {
+        return Err("it is a link that leads out of the themes folder, copy the file itself there".to_owned());
+    }
+    // Opening a pipe can wait forever.
+    if !path.is_file() {
+        return Err("it is not a file".to_owned());
+    }
+    let mut data = Vec::new();
+    File::open(&path).map_err(text)?.take(MAX_BYTES + 1).read_to_end(&mut data).map_err(text)?;
+    if data.len() as u64 > MAX_BYTES { Err("the file is larger than 5 MB".to_owned()) } else { Ok(data) }
+}
+
+/// `None` if `work` panics, and then without a word about it on the terminal.
+fn quietly<T>(work: impl FnOnce() -> T) -> Option<T> {
+    thread_local! {
+        static QUIET: Cell<bool> = const { Cell::new(false) };
+    }
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let loud = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !QUIET.get() {
+                loud(info);
+            }
+        }));
+    });
+    QUIET.set(true);
+    let done = panic::catch_unwind(AssertUnwindSafe(work));
+    QUIET.set(false);
+    done.ok()
+}
+
+/// Today's fonts, with those of `design` before them.
+pub fn definitions(design: &Design, files: &Loaded) -> FontDefinitions {
+    let mut definitions = ui::default_fonts();
+    for (family, name) in design.fonts.files() {
+        let Some((name, Ok(data))) = name.and_then(|name| files.0.get_key_value(name)) else { continue };
+        let key = format!("{OF_A_THEME}{name}");
+        definitions.families.entry(family).or_default().insert(0, key.clone());
+        definitions.font_data.insert(key, data.clone());
+    }
+    definitions
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{self, Color32, FontId};
+
+    use super::super::files::tests::Folder;
+    use super::super::read::glass;
+    use super::super::test_fonts::{self, real};
+    use super::*;
+
+    fn design(file: &str) -> Design {
+        let choice = FontChoice { family: Family::File(file.to_owned()), ..FontChoice::default() };
+        Design { fonts: Fonts { text: choice.clone(), strong: choice.clone(), display: choice }, ..Design::clone(glass()) }
+    }
+
+    fn families() -> [FontFamily; 3] {
+        [FontFamily::Proportional, ui::strong_family(), ui::display_family()]
+    }
+
+    /// Everything that egui does with fonts, with those that the file `name` in `dir` leads to.
+    fn draw(dir: &Path, name: &str) -> bool {
+        let design = design(name);
+        let files = Loaded::new(dir, &design.fonts);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(definitions(&design, &files));
+        let text: String = (' '..='ÿ').chain("ĀłŒ‐—…◻?✔夜🎵".chars()).chain(ui::icons::PLAY.chars()).collect();
+        let mut input = egui::RawInput { max_texture_side: Some(2048), ..Default::default() };
+        input.viewports.entry(input.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+        let _ = ctx.run(input, |ctx| {
+            for font in families().into_iter().flat_map(|family| [10.0, 14.5, 64.0].map(|size| FontId::new(size, family.clone()))) {
+                ctx.debug_painter().text(egui::Pos2::ZERO, egui::Align2::LEFT_TOP, &text, font, Color32::WHITE);
+            }
+        });
+        files.0[name].is_ok()
+    }
+
+    /// Runs `test` on all numbers below `count`, on many threads.
+    fn all(count: usize, test: impl Fn(usize) + Sync) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if at >= count {
+                        break;
+                    }
+                    test(at);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_broken_font_never_reaches_egui() {
+        let folder = Folder::new("broken-fonts", &[("whole.ttf", real())]);
+        assert!(draw(&folder.0, "whole.ttf"));
+        let picture = include_bytes!("../../assets/icon.png");
+        for (name, data) in [("empty.ttf", &b""[..]), ("picture.ttf", picture)] {
+            fs::write(folder.0.join(name), data).unwrap();
+            assert!(!draw(&folder.0, name), "{name}");
+        }
+
+        for font in [real(), test_fonts::outlined()] {
+            let cuts: Vec<usize> = (0..font.len()).step_by(97).collect();
+            all(cuts.len(), |at| {
+                let name = format!("cut-{at}.ttf");
+                fs::write(folder.0.join(&name), &font[..cuts[at]]).unwrap();
+                draw(&folder.0, &name);
+                fs::remove_file(folder.0.join(&name)).unwrap();
+            });
+            let used = std::sync::atomic::AtomicUsize::new(0);
+            all(2000, |at| {
+                let mut font = font.clone();
+                let mut seed = at as u64;
+                let mut below = |end: usize| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (seed >> 33) as usize % end
+                };
+                // Half of them where the lists of the file are, which are small in a large font.
+                let end = if at % 2 == 0 { font.len() } else { font.len().min(2048) };
+                for _ in 0..=below(8) {
+                    let place = below(end);
+                    font[place] = below(256) as u8;
+                }
+                let name = format!("damaged-{at}.ttf");
+                fs::write(folder.0.join(&name), &font).unwrap();
+                used.fetch_add(draw(&folder.0, &name).into(), std::sync::atomic::Ordering::Relaxed);
+                fs::remove_file(folder.0.join(&name)).unwrap();
+            });
+            let used = used.into_inner();
+            assert!((200..1990).contains(&used), "{used} of 2000 damaged fonts are used, so this says little");
+        }
+    }
+
+    #[test]
+    fn font_names_cannot_leave_the_folder() {
+        let folder = Folder::new("font-names", &[("x.ttf", real())]);
+        let inside = folder.0.join("themes");
+        fs::create_dir_all(inside.join("a")).unwrap();
+        for name in ["a/b.ttf", ".x.ttf", "x.ttf", "own.TTF", "notes.txt"] {
+            fs::write(inside.join(name), real()).unwrap();
+        }
+        assert!(load(&inside, "x.ttf").is_ok() && load(&inside, "own.TTF").is_ok());
+        let outside = folder.0.join("x.ttf");
+        for name in ["../x.ttf", outside.to_str().unwrap(), "/etc/x.ttf", "a/b.ttf", "a\\b.ttf", "C:x.ttf", ".x.ttf", "notes.txt", ".ttf", "", "x.ttf\0.ttf"] {
+            let why = load(&inside, name).map(|_| "it is used").unwrap_err();
+            assert!(why.contains("is not a font, use "), "{name}: {why}");
+        }
+        let missing = load(&inside, "missing.ttf").unwrap_err();
+        assert_eq!(missing, "there is no such file in the themes folder");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, inside.join("out.ttf")).unwrap();
+            assert_eq!(load(&inside, "out.ttf").unwrap_err(), "it is a link that leads out of the themes folder, copy the file itself there");
+            std::os::unix::fs::symlink("x.ttf", inside.join("in.ttf")).unwrap();
+            assert!(load(&inside, "in.ttf").is_ok());
+            // The folder itself can be a link.
+            std::os::unix::fs::symlink(&inside, folder.0.join("linked")).unwrap();
+            assert!(load(&folder.0.join("linked"), "x.ttf").is_ok());
+        }
+    }
+
+    #[test]
+    fn a_font_without_a_letter_falls_back() {
+        let folder = Folder::new("few-letters", &[("few.ttf", test_fonts::boxes("abc"))]);
+        let design = design("few.ttf");
+        let files = Loaded::new(&folder.0, &design.fonts);
+        assert!(files.0["few.ttf"].is_ok());
+        let ctx = egui::Context::default();
+        ctx.set_fonts(definitions(&design, &files));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for family in families().into_iter().chain([ui::fill_family(), ui::bold_family()]) {
+                let font = FontId::new(14.0, family);
+                let has = |text: &str| ctx.fonts(|fonts| fonts.has_glyphs(&font, text));
+                assert!(has("abcdÄ") && has("✔") && has(ui::icons::PLAY), "{font:?}");
+            }
+            let width = |family, letter| ctx.fonts(|fonts| fonts.glyph_width(&FontId::new(100.0, family), letter));
+            assert_eq!(width(FontFamily::Proportional, 'a'), 100.0);
+            assert_ne!(width(ui::bold_family(), 'a'), 100.0);
+            // `font_texture` counts on this sign for letters that no font has.
+            for family in families() {
+                let [missing, sign, other] = ['\u{10fffd}', '◻', '?'].map(|letter| width(family.clone(), letter));
+                assert!(missing == sign && missing != other, "{family:?}");
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_files_of_up_to_5_mb_are_read() {
+        let folder = Folder::new("font-files", &[("edge.ttf", vec![0; MAX_BYTES as usize])]);
+        // Terabytes on paper: reading it would end the test run.
+        File::create(folder.0.join("huge.ttf")).unwrap().set_len(1 << 40).unwrap();
+        fs::create_dir(folder.0.join("folder.ttf")).unwrap();
+        // Opening it would wait forever.
+        assert!(std::process::Command::new("mkfifo").arg(folder.0.join("pipe.ttf")).status().unwrap().success());
+        let why = ["edge.ttf", "huge.ttf", "folder.ttf", "pipe.ttf"].map(|name| load(&folder.0, name).unwrap_err());
+        assert_eq!(why, ["it is damaged, or no font at all", "the file is larger than 5 MB", "it is not a file", "it is not a file"]);
+    }
+
+    #[test]
+    fn a_caught_panic_is_quiet() {
+        const CHILD: &str = "OXYTIDE_TEST_QUIET";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(quietly(|| 3), Some(3));
+            assert_eq!(quietly(|| panic!("caught")), None::<()>);
+            let _ = panic::catch_unwind(|| panic!("not caught"));
+            return;
+        }
+        let name = "theme::fonts::tests::a_caught_panic_is_quiet";
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        assert_eq!((errors.matches("panicked at").count(), errors.contains("not caught")), (1, true), "{errors}");
+    }
+
+    #[test]
+    fn the_same_fonts_are_not_set_again() {
+        let folder = Folder::new("same-fonts", &[("a.ttf", test_fonts::boxes("abc"))]);
+        let design = design("a.ttf");
+        let ctx = egui::Context::default();
+        ui::setup_fonts(&ctx);
+        let mut set = Vec::new();
+        for turn in 0..4 {
+            if turn == 3 {
+                fs::write(folder.0.join("a.ttf"), test_fonts::boxes("abd")).unwrap();
+            }
+            let files = Loaded::new(&folder.0, &design.fonts);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| set.push(super::set(ctx, definitions(&design, &files))));
+        }
+        assert_eq!(set, [true, false, false, true]);
+    }
+}

@@ -1,6 +1,8 @@
 //! The theme files in the interface: which one is in use, and the picker in
 //! *Settings → Appearance → Theme*.
 
+use std::path::PathBuf;
+
 use eframe::egui::{self, RichText};
 
 use super::settings_kit::{divider, row, row_below};
@@ -8,14 +10,17 @@ use super::{App, pill, ui, icons, open_url};
 use crate::theme::files::{self, discover, themes_dir, Found};
 use crate::theme::look;
 
-/// What the themes folder holds, by the ids of its files.
 pub struct Themes {
+    /// The themes folder.
+    pub dir: PathBuf,
+    /// The themes in it, by the ids of their files.
     pub found: Vec<(String, Found)>,
 }
 
 impl Themes {
     pub fn load() -> Self {
-        Self { found: discover(&themes_dir()) }
+        let dir = themes_dir();
+        Self { found: discover(&dir), dir }
     }
 }
 
@@ -49,10 +54,12 @@ impl App {
                         }
                     }
                 });
-                for (id, found) in &self.themes.found {
-                    if let Found::Problem(why) = found {
-                        ui.label(RichText::new(format!("{id}.toml: {why}")).size(12.0).color(look().danger));
-                    }
+                let files = self.themes.found.iter().filter_map(|(id, found)| match found {
+                    Found::Problem(why) => Some(format!("{id}.toml: {why}")),
+                    Found::Design(_) => None,
+                });
+                for problem in files.chain(self.fonts.problems(&self.design)) {
+                    ui.label(RichText::new(problem).size(12.0).color(look().danger));
                 }
             },
         );

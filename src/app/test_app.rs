@@ -45,7 +45,7 @@ impl TestApp {
             scrobbler: Scrobbler::silent(),
             downloads: Downloads::new(Some(std::env::temp_dir().join("oxytide-no-downloads"))),
             link_rx: std::sync::mpsc::channel().1,
-            themes: Themes { found: Vec::new() },
+            themes: Themes { dir: std::env::temp_dir().join("oxytide-no-themes"), found: Vec::new() },
         };
         let user = User { name: "Alex".into(), country: "US".into() };
         let mut app = App::from_parts(cfg, Some(user), parts);
@@ -81,6 +81,19 @@ impl TestApp {
     pub fn pick(&mut self, design: Design) {
         self.app.themes.found = vec![("test".into(), Found::Design(Arc::new(design)))];
         self.app.cfg.theme = "test".into();
+    }
+
+    /// Draws until the fonts of the picked design are in use.
+    #[track_caller]
+    pub fn wait_for_fonts(&mut self) {
+        let start = Instant::now();
+        self.frame(vec![]);
+        while self.app.fonts.are_loading() {
+            assert!(start.elapsed() < Duration::from_secs(60), "the fonts are still not there");
+            std::thread::sleep(Duration::from_millis(1));
+            self.frame(vec![]);
+        }
+        self.frame(vec![]);
     }
 
     /// One frame, a tenth of a second after the last one.

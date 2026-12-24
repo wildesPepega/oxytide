@@ -84,17 +84,17 @@ pub fn choose(id: &str, found: &[(String, Found)]) -> Arc<Design> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::theme::read::Colors;
 
     const OLD: &str = "name = \"Mini\"\n[colors]\naccent = \"#8ab4f8\"\n";
     const NEW: &str = "format = 2\nname = \"Whole\"\n[shape]\ngap = 30\n";
 
-    struct Folder(PathBuf);
+    pub struct Folder(pub PathBuf);
 
     impl Folder {
-        fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        pub fn new<T: AsRef<[u8]>>(name: &str, files: &[(&str, T)]) -> Self {
             let dir = std::env::temp_dir().join(format!("oxytide-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn at_most_a_hundred_files_are_read() {
-        let folder = Folder::new("many", &[]);
+        let folder = Folder::new::<&str>("many", &[]);
         for i in 0..105 {
             fs::write(folder.0.join(format!("t{i:03}.toml")), OLD).unwrap();
         }

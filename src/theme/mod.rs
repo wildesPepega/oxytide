@@ -2,11 +2,15 @@
 
 pub mod color;
 pub mod files;
+mod font_file;
+pub mod fonts;
 pub mod layout;
 pub mod old;
 pub mod parts;
 pub mod read;
 pub mod reader;
+#[cfg(test)]
+pub mod test_fonts;
 
 use std::cell::{Cell, RefCell};
 

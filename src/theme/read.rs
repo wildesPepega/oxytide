@@ -8,6 +8,7 @@ use eframe::egui::Color32;
 use toml::de::DeTable;
 
 use super::color::{lerp_color, Duo};
+use super::fonts::{self, Family, FontChoice, Fonts};
 use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What};
 use super::old::{self, CustomTheme};
 use super::parts::{
@@ -23,6 +24,7 @@ pub struct Design {
     pub author: String,
     pub description: String,
     pub colors: Colors,
+    pub fonts: Fonts,
     pub shape: Shape,
     pub main: View,
     pub detail: View,
@@ -93,6 +95,10 @@ const GAP: RangeInclusive<f32> = 0.0..=64.0;
 const FILE_KEYS: &[&str] =
     &["format", "name", "author", "description", "colors", "fonts", "shape", "motion", "main", "detail"];
 const COLOR_KEYS: &[&str] = &["source", "recipe", "accent", "panel", "wallpaper", "light"];
+const FONT_KEYS: &[&str] = &["text", "strong", "display"];
+/// As in CSS.
+const FONT_WEIGHT: RangeInclusive<f32> = 1.0..=1000.0;
+const LATER_FAMILIES: &[&str] = &["Unbounded", "Onest"];
 const SHAPE_KEYS: &[&str] = &["radius", "gap", "border"];
 const NARROW_KEYS: &[&str] = &["below", "layout", "columns", "rows"];
 /// Used where a file leaves all to the cover, and there is none.
@@ -156,18 +162,52 @@ impl<'a> Reader<'a> {
         let description = old::clip(description, 200);
 
         self.check_keys(file, FILE_KEYS)?;
-        for later in ["fonts", "motion"] {
-            if let Some(entry) = file.get(later) {
-                self.warnings.insert(self.later(entry.key_at, later));
-            }
+        if let Some(entry) = file.get("motion") {
+            self.warnings.insert(self.later(entry.key_at, entry.key));
         }
         let colors = self.colors(file, [&name, &author, &description])?;
+        let fonts = self.fonts(file)?;
         let shape = self.shape(file)?;
         let main = self.view(file, "main", shape)?.unwrap_or_else(|| glass().main.clone());
         let detail = self.view(file, "detail", shape)?.unwrap_or_else(|| glass().detail.clone());
 
         let warnings = self.warnings.into_iter().collect();
-        Ok(Design { name, author, description, colors, shape, main, detail, warnings })
+        Ok(Design { name, author, description, colors, fonts, shape, main, detail, warnings })
+    }
+
+    fn fonts(&mut self, file: &Section<'a>) -> Read<Fonts> {
+        let mut fonts = Fonts::default();
+        let Some(section) = self.section(file, "fonts", "[fonts]")? else { return Ok(fonts) };
+        self.check_keys(&section, FONT_KEYS)?;
+        for (key, font) in FONT_KEYS.iter().zip([&mut fonts.text, &mut fonts.strong, &mut fonts.display]) {
+            if let Some(entry) = section.get(key) {
+                *font = self.font(entry)?;
+            }
+        }
+        Ok(fonts)
+    }
+
+    fn font(&mut self, entry: Entry<'a>) -> Read<FontChoice> {
+        let key = entry.key;
+        let section = Section { path: format!("[fonts.{key}]"), table: entry.table(), at: entry.key_at };
+        let family = section.get("family").ok_or_else(|| {
+            self.problem(entry.key_at, format!("write \"{key}\" like {{ family = \"Default\", weight = 400 }}"))
+        })?;
+        self.check_keys(&section, &["family", "weight"])?;
+        let weight = section.get("weight").map(|entry| self.number(entry, FONT_WEIGHT)).transpose()?;
+        let weight = weight.map_or(FontChoice::default().weight, |weight| weight as u16);
+        let family = match self.string(family)? {
+            "Default" => Family::Default,
+            later if LATER_FAMILIES.contains(&later) => {
+                self.warnings.insert(self.later(family.value_at(), later));
+                Family::Default
+            }
+            name => {
+                fonts::check_name(name).map_err(|why| self.problem(family.value_at(), why))?;
+                Family::File(name.to_owned())
+            }
+        };
+        Ok(FontChoice { family, weight })
     }
 
     fn colors(&mut self, file: &Section<'a>, [name, author, description]: [&str; 3]) -> Read<Colors> {
@@ -1000,12 +1040,56 @@ settings
                 "line 20: \"blur\" is not a key of [shape]",
                 "line 22: \"hue\" is not a key of [colors]",
                 "line 23: \"motion\" needs a newer version of Oxytide",
-                "line 25: \"fonts\" needs a newer version of Oxytide",
                 "line 26: \"extra\" is not a key of a theme",
             ]
         );
         assert_eq!(design.shape, Shape { gap: 3.0, ..glass().shape });
         assert_eq!(piece(&design.main.wide, "settings").style.border, None);
+    }
+
+    #[test]
+    fn fonts_are_files_or_the_default() {
+        let design = accepted(
+            "[fonts]\ntext = { family = \"Hack.ttf\" }\nstrong = { family = \"Bold Face.OTF\", weight = 700 }\n",
+        );
+        let file = |name: &str, weight| FontChoice { family: Family::File(name.into()), weight };
+        let fonts = Fonts { text: file("Hack.ttf", 400), strong: file("Bold Face.OTF", 700), display: FontChoice::default() };
+        assert_eq!(design.fonts, fonts);
+        assert!(design.warnings.is_empty());
+        for nothing in ["", "[fonts]", "[fonts.text]\nfamily = \"Default\""] {
+            let design = accepted(nothing);
+            assert_eq!(design.fonts, glass().fonts);
+            assert!(!design.fonts.has_files() && design.warnings.is_empty());
+        }
+
+        let later = accepted("[fonts]\ndisplay = { family = \"Unbounded\", weight = 900 }\ntxt = 3\n[fonts.text]\nfamily = \"a.ttf\"\nsize = 3");
+        assert_eq!(later.fonts.display, FontChoice { family: Family::Default, weight: 900 });
+        assert_eq!(
+            warnings(&later),
+            [
+                "line 11: \"Unbounded\" needs a newer version of Oxytide",
+                "line 12: \"txt\" is not a key of [fonts], did you mean \"text\"?",
+                "line 15: \"size\" does nothing in [fonts.text]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_font_that_cannot_be_one_is_refused() {
+        for (font, problem) in [
+            ("\"Hack.ttf\"", "write \"text\" like { family = \"Default\", weight = 400 }"),
+            ("{ weight = 400 }", "write \"text\" like { family = \"Default\", weight = 400 }"),
+            ("{ family = 3 }", "\"family\" must be text in quotes"),
+            ("{ family = \"a.ttf\", weight = 0 }", "\"weight\" must be a number from 1 to 1000"),
+            ("{ family = \"a.ttf\", weight = \"bold\" }", "\"weight\" must be a number from 1 to 1000"),
+        ] {
+            assert_eq!(small_refused(&format!("[fonts]\ntext = {font}")), format!("line 11: {problem}"));
+        }
+        for name in ["../a.ttf", "/etc/a.ttf", "C:a.ttf", ".a.ttf", "Arial", ""] {
+            let problem = format!("line 13: \"{name}\" is not a font, use \"Default\" or the name of a .ttf or .otf file in the themes folder");
+            assert_eq!(small_refused(&format!("\n[fonts]\n[fonts.strong]\nfamily = \"{name}\"")), problem);
+        }
+        assert_eq!(small_refused("[[fonts]]"), "line 10: \"fonts\" must be a section");
     }
 
     #[test]

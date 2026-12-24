@@ -4,9 +4,11 @@
 
 use std::collections::BTreeSet;
 
+use eframe::egui::epaint::text::Fonts;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect};
 
 use crate::theme::color;
+use crate::theme::fonts::are_of_a_theme;
 use crate::theme::look;
 use crate::ui;
 
@@ -99,9 +101,24 @@ impl View {
         *self = Self::default();
     }
 
+    /// When the words have other widths.
+    pub fn forget_layout(&mut self) {
+        self.layout.clear();
+        self.layout_width = 0.0;
+    }
+
     fn lay_out(&mut self, ui: &egui::Ui, width: f32) {
         let font = FontId::proportional(FONT_SIZE);
-        let measure = |text: &str| ui.painter().layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x;
+        // egui draws every letter that it measures, and a theme's font can have thousands. In fonts of
+        // their own, those of lines that are not shown are gone afterwards.
+        let apart = ui.fonts(|fonts| {
+            let definitions = fonts.lock().fonts.definitions().clone();
+            are_of_a_theme(&definitions).then(|| Fonts::new(fonts.pixels_per_point(), fonts.max_texture_side(), definitions))
+        });
+        let measure = |text: &str| {
+            let lay_out = |fonts: &Fonts| fonts.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x;
+            apart.as_ref().map_or_else(|| ui.fonts(lay_out), lay_out)
+        };
         let space = measure("a a") - measure("aa");
         let mut top = 0.0;
         self.layout.clear();

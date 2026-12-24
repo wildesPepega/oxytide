@@ -337,9 +337,9 @@ pub fn display_family() -> FontFamily {
     FontFamily::Name("display".into())
 }
 
-/// Install the Phosphor icon fonts. Regular glyphs work inside any text;
-/// filled and bold ones need `fill_family()` / `bold_family()`.
-pub fn setup_fonts(ctx: &egui::Context) {
+/// The fonts of a theme without its own, with the Phosphor icons. Regular glyphs work inside any
+/// text; filled and bold ones need `fill_family()` / `bold_family()`.
+pub fn default_fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     for (name, variant) in [
@@ -356,7 +356,11 @@ pub fn setup_fonts(ctx: &egui::Context) {
         let text = fonts.families[&FontFamily::Proportional].clone();
         fonts.families.insert(family, text);
     }
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+pub fn setup_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(default_fonts());
 }
 
 /// Paint one icon glyph centred on `center`.
