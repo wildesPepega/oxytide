@@ -18,6 +18,8 @@ const KERNED: f32 = 0.8;
 thread_local! {
     /// How often a size was looked for.
     static LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The steps in which fitted texts were laid out.
+    static TRIED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What a text element shows: parts side by side.
@@ -58,7 +60,9 @@ struct Fitted {
 impl Fitted {
     fn new(ctx: &egui::Context, texts: Vec<Parts>, family: FontFamily, texture: Texture, room: Vec2, last_step: usize) -> Self {
         let (side, definitions) = ctx.fonts(|fonts| (fonts.max_texture_side(), fonts.lock().fonts.definitions().clone()));
-        let needed = |step: usize| {
+        let lay_out = |step: usize| {
+            #[cfg(test)]
+            TRIED.with_borrow_mut(|tried| tried.push(step));
             // egui draws every letter that it measures. In fonts of their own, the sizes that are only tried
             // are gone afterwards.
             let fonts = Fonts::new(texture.pixels_per_point, side, definitions.clone());
@@ -66,11 +70,13 @@ impl Fitted {
             let beside = |all: Vec2, one: Vec2| vec2(all.x + one.x, all.y.max(one.y));
             texts.iter().map(|parts| parts.iter().map(width_and_height).fold(Vec2::ZERO, beside)).fold(Vec2::ZERO, Vec2::max)
         };
-        let guess = |step: usize| {
+        let mut known = BTreeMap::new();
+        let mut needed = |step: usize| *known.entry(step).or_insert_with(|| lay_out(step));
+        let mut step = 0;
+        for _ in 0..2 {
             let share = (room / needed(step).max(Vec2::splat(1.0))).min_elem();
-            (((size_of(step) * share - SMALLEST) / STEP).max(0.0) as usize).min(last_step)
-        };
-        let mut step = guess(guess(0));
+            step = (((size_of(step) * share - SMALLEST) / STEP).max(0.0) as usize).min(last_step);
+        }
         while step > 0 && !fits(needed(step), room) {
             step -= 1;
         }
@@ -337,6 +343,7 @@ impl LargeText {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use eframe::egui::{vec2, Color32, Event, FontId, Galley, Modifiers, PointerButton, Rect, Shape, Vec2};
@@ -344,6 +351,7 @@ mod tests {
     use super::super::font_texture::TEXTURE_LIMIT;
     use super::super::tests::{only, themed};
     use super::super::Drawer;
+    use super::{LargeText, TRIED};
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{App, View};
     use crate::model::{Artist, ArtistPage, Lyrics, SearchResults, Track};
@@ -409,6 +417,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_fitted_text_is_laid_out_once_in_each_size() {
+        let test = TestApp::new(vec2(1440.0, 900.0));
+        let _ = test.ctx.run(Default::default(), |_| {});
+        let mut steps = BTreeSet::new();
+        for text in ["W", "Twenty letters, here", "夜に駆ける 🎵", "A longer title that needs a lot of room (Live at Home)"] {
+            for (width, height) in [(5.0, 5.0), (200.0, 40.0), (700.0, 90.0), (1400.0, 250.0), (9000.0, 3000.0)] {
+                let mut large = LargeText::default();
+                TRIED.take();
+                large.fit(&test.ctx, "title", vec![vec![text.into()]], ui::display_family(), vec2(width, height));
+                let mut tried = TRIED.take();
+                let count = tried.len();
+                tried.sort_unstable();
+                tried.dedup();
+                assert_eq!(tried.len(), count, "{text} in {width} x {height}: {tried:?}");
+                steps.insert(large.fitted["title"].step);
+            }
+        }
+        assert!(steps.len() > 8, "{steps:?}");
     }
 
     #[test]

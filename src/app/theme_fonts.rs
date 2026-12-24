@@ -105,7 +105,7 @@ impl ThemeFonts {
     }
 
     /// Whether the fonts of `design` have arrived in this pass.
-    fn follow(&mut self, ctx: &egui::Context, design: &Arc<Design>, dir: &Path) -> bool {
+    fn follow(&mut self, design: &Arc<Design>, dir: &Path) -> bool {
         if let Some((checked, files)) = &self.check {
             match files.try_recv() {
                 Err(TryRecvError::Empty) => {}
@@ -132,10 +132,10 @@ impl ThemeFonts {
         if self.check.is_none() {
             self.must_check = false;
             let (send, files) = channel();
-            let (dir, fonts, ctx) = (dir.to_owned(), design.fonts.clone(), ctx.clone());
+            let (dir, fonts) = (dir.to_owned(), design.fonts.clone());
             let check = move || {
                 let _ = send.send(Loaded::new(&dir, &fonts));
-                ctx.request_repaint();
+                crate::wake::wake();
             };
             if let Err(error) = std::thread::Builder::new().name("theme-fonts".into()).spawn(check) {
                 eprintln!("Theme fonts: {error}");
@@ -178,7 +178,7 @@ impl App {
             self.drawer_lyrics.forget_layout();
         }
         let screen = (ctx.pixels_per_point(), self.fonts.card.min(LARGEST_SIDE));
-        let has_arrived = self.fonts.follow(ctx, &self.design, &self.themes.dir);
+        let has_arrived = self.fonts.follow(&self.design, &self.themes.dir);
         if has_arrived || self.fonts.screen != screen {
             self.fonts.screen = screen;
             self.fonts.no_room = is_too_small(screen);
@@ -223,6 +223,8 @@ fn has_theme_fonts(ctx: &egui::Context) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use eframe::egui::{vec2, Color32, FontFamily, FontId, Shape};
 
     use super::super::pieces::Drawer;
@@ -663,6 +665,29 @@ size = 40
         test.frame(vec![]);
         test.frame(vec![]);
         assert!(!has_own(&test));
+    }
+
+    #[test]
+    fn a_check_wakes_the_window_that_is_open_at_its_end() {
+        let (mut test, _folder) = with_fonts("wakes", &[("a.ttf", boxes("a"))], VIEWS);
+        let new = egui::Context::default();
+        let (send, woken) = channel();
+        new.set_request_repaint_callback(move |_| {
+            if std::thread::current().name() == Some("theme-fonts") {
+                let _ = send.send(());
+            }
+        });
+        crate::wake::set_window(Some(new.clone()));
+        let start = Instant::now();
+        while woken.try_recv().is_err() {
+            assert!(start.elapsed() < Duration::from_secs(10), "it waits for something else to draw");
+            // egui says nothing if another test has woken the window just before, so there is more than one check.
+            test.app.fonts.check_again();
+            test.frame(vec![]);
+            let _ = new.run(Default::default(), |_| {});
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        crate::wake::set_window(None);
     }
 
     const COLORED: &str = "format = 2\nname = \"Own\"\n[fonts]\ntext = { family = \"a.ttf\" }\n[colors]\nrecipe = \"duo\"\nsource = \"fixed\"\ndark = \"#101010\"\nmid = \"#b8321a\"\nlight = \"#f0f0f0\"\n";
