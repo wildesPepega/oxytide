@@ -110,7 +110,7 @@ impl App {
 
     /// Lyrics with the currently sung line highlighted; returns a clicked line's time.
     fn lyrics_panel(&mut self, ui: &mut egui::Ui) -> Option<f64> {
-        let Some(lyrics) = self.lyrics.clone() else {
+        let Some(lyrics) = &self.lyrics else {
             ui.add_space(40.0);
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -134,25 +134,31 @@ impl App {
             });
             return None;
         }
-        self.set_timed_lines(&lyrics.synced);
+        self.set_timed_lines();
         let time = self.lyric_time();
         self.lyrics_view.depth = self.cfg.lyric_depth;
         self.lyrics_view.show(ui, time, self.playing && !self.finished)
     }
 
-    fn set_timed_lines(&mut self, synced: &[(f64, String)]) {
+    /// Whether the song has any.
+    fn set_timed_lines(&mut self) -> bool {
+        let Some(lyrics) = self.lyrics.as_ref().filter(|lyrics| !lyrics.synced.is_empty()) else { return false };
         let id = self.current.as_ref().map_or(0, |t| t.id);
         if self.lyrics_view.track != Some(id) {
-            self.lyrics_view.set(id, synced, self.duration);
+            self.lyrics_view.set(id, &lyrics.synced, self.duration);
         }
+        true
     }
 
-    /// Before a view that shows the sung line: gets the song's lines, and draws again when the next one starts.
+    /// Before a view that shows the sung line: says which one it is, and draws again when the next one starts.
     pub(super) fn time_lyrics(&mut self, ctx: &egui::Context) {
         self.load_track_info();
-        let Some(lyrics) = self.lyrics.clone().filter(|lyrics| !lyrics.synced.is_empty()) else { return };
-        self.set_timed_lines(&lyrics.synced);
+        self.lyrics_view.sung = None;
+        if !self.set_timed_lines() {
+            return;
+        }
         let time = self.lyric_time();
+        self.lyrics_view.sung = active_line(&self.lyrics_view.lines, time);
         let next = self.lyrics_view.lines.iter().find(|line| line.start > time);
         if let Some(line) = next.filter(|_| self.playing && !self.finished) {
             ctx.request_repaint_after(Duration::from_secs_f64(line.start - time));
@@ -161,8 +167,7 @@ impl App {
 
     /// Nothing before the first line and where nobody sings.
     pub(super) fn sung_line(&self) -> Option<String> {
-        let lines = &self.lyrics_view.lines;
-        let line = &lines[active_line(lines, self.lyric_time())?];
+        let line = &self.lyrics_view.lines[self.lyrics_view.sung?];
         (!line.words.is_empty()).then(|| line.words.join(" "))
     }
 
@@ -719,6 +724,32 @@ mod tests {
             assert!(line.left() >= 0.0 && line.right() <= WINDOW.x && line.bottom() <= height as f32, "{line:?}");
             assert!((line.center().x - WINDOW.x / 2.0).abs() < 40.0, "{line:?}");
             assert_eq!((line.height() / 20.0).round() as usize, rows, "{line:?} in {height}");
+        }
+    }
+
+    #[test]
+    fn lyrics_with_impossible_times_are_shown_all_the_same() {
+        const ODD: [f64; 7] = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MAX, 1e21, -1.0, 90_000.0];
+        for odd in ODD {
+            let lyrics = Some(Lyrics { plain: String::new(), synced: vec![(20.0, "Alpha".into()), (odd, "Odd".into())] });
+            let mut line = sung();
+            line.app.lyrics = lyrics.clone();
+            let drawn = line.frame(vec![]);
+            assert!(drawn.contains("Alpha") || drawn.contains("Odd"), "{odd}");
+
+            let mut column = glass();
+            column.app.now_open = true;
+            column.app.info_for = Some(2);
+            column.app.lyrics = lyrics;
+            column.frame(vec![]);
+            let drawn = column.frame(vec![]);
+            assert!(drawn.contains("Alpha"), "{odd}");
+            // A click on a line goes to its time, and the media keys are told of it.
+            if let Some(place) = drawn.texts("Odd").first() {
+                column.click(place.center());
+                let position = column.app.position;
+                assert!(std::time::Duration::try_from_secs_f64(position.max(0.0)).is_ok(), "{odd}: at {position}");
+            }
         }
     }
 
