@@ -7,6 +7,11 @@ use eframe::egui::{Rangef, Rect, Vec2, pos2, vec2};
 use super::parts::{GroupStyle, Piece};
 
 const MAX_TRACKS: usize = 32;
+/// More than any window can use, and small enough that no sum or product comes near the end of `f32`.
+const MOST_POINTS: f32 = 100_000.0;
+const MOST_FR: f32 = 100_000.0;
+/// Of `vw`, `vh` and `%`: a hundred windows.
+const MOST_SHARE: f32 = 10_000.0;
 
 /// A name with its columns and rows.
 pub type Area = (String, Range<usize>, Range<usize>);
@@ -84,6 +89,13 @@ pub struct Placed<'a> {
 }
 
 impl Length {
+    fn is_too_large(self) -> bool {
+        match self {
+            Length::Points(points) => points > MOST_POINTS,
+            Length::Vw(share) | Length::Vh(share) | Length::Percent(share) => share > MOST_SHARE,
+        }
+    }
+
     /// `full` is what `%` refers to.
     pub fn points(self, full: f32, window: Vec2) -> f32 {
         let points = match self {
@@ -107,6 +119,15 @@ impl Length {
 }
 
 impl Size {
+    fn is_too_large(&self) -> bool {
+        match self {
+            Size::Fixed(length) => length.is_too_large(),
+            Size::Clamp(smallest, wanted, largest) => [smallest, wanted, largest].iter().any(|length| length.is_too_large()),
+            Size::Fr(weight) => *weight > MOST_FR,
+            Size::Auto | Size::AutoOf(_) => false,
+        }
+    }
+
     /// The most that it can be in any window, in an area that is never larger than `full`.
     pub fn most(&self, full: f32) -> f32 {
         let most = match self {
@@ -140,6 +161,15 @@ impl Size {
 }
 
 pub fn parse_size(text: &str) -> Result<Size, String> {
+    let size = parse_any_size(text)?;
+    if size.is_too_large() {
+        let most = format!("{MOST_POINTS}, {MOST_FR}fr, or {MOST_SHARE} for vw, vh and %");
+        return Err(format!("\"{text}\" is too large, the most is {most}"));
+    }
+    Ok(size)
+}
+
+fn parse_any_size(text: &str) -> Result<Size, String> {
     let bad = || format!("\"{text}\" is not a size");
     let size = text.trim();
     if size == "auto" {
@@ -183,7 +213,7 @@ fn parse_length(text: &str) -> Option<Length> {
 }
 
 fn parse_number(text: &str) -> Option<f32> {
-    text.parse().ok().filter(|number: &f32| number.is_finite() && *number >= 0.0)
+    text.parse().ok().filter(|number: &f32| *number >= 0.0)
 }
 
 /// Lengths of different units only compare once the window is known.
@@ -454,7 +484,7 @@ mod tests {
 
     /// No gaps and no padding; a name in `groups` is a group, every other one an element.
     fn drawing(columns: &[&str], rows: &[&str], layout: &str, groups: &[(&str, Drawing)]) -> Drawing {
-        let sizes = |texts: &[&str]| texts.iter().map(|t| parse_size(t).unwrap()).collect::<Vec<_>>();
+        let sizes = |texts: &[&str]| texts.iter().map(|t| parse_any_size(t).unwrap()).collect::<Vec<_>>();
         let (width, height, areas) = parse_layout(layout).unwrap();
         assert_eq!((width, height), (columns.len(), rows.len()));
         let style = Style::plain(Align::Start);
@@ -530,6 +560,22 @@ mod tests {
         ] {
             let problem = parse_size(text).expect_err(text);
             assert!(problem.contains(&format!("\"{text}\"")), "{text}: {problem}");
+        }
+    }
+
+    #[test]
+    fn sizes_have_a_limit() {
+        for text in [
+            "100000", "99999.9", "100000fr", "10000vw", "10000vh", "10000%", "clamp(100000, 10000vw, 100000)", "0.001fr",
+        ] {
+            parse_size(text).unwrap();
+        }
+        for text in [
+            "100001", "3e38", "1e39", "inf", "100001fr", "3e38fr", "1e39fr", "10001vw", "3e38vw", "10001vh", "3e38vh", "10001%",
+            "3e38%", "clamp(3e38, 3e38, 3e38)", "clamp(0, 100001, 9)", "clamp(0, 9, 3e38)", "clamp(0, 1e39%, 9)",
+        ] {
+            let problem = format!("\"{text}\" is too large, the most is 100000, 100000fr, or 10000 for vw, vh and %");
+            assert_eq!(parse_size(text), Err(problem));
         }
     }
 

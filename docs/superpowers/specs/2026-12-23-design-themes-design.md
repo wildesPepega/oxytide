@@ -367,7 +367,8 @@ playhead = "34%"
   `vh`, `%` of the surrounding drawing, `auto` (as large as the element needs),
   `auto(cover-large)` (as large as that one element needs, whatever else is there),
   `fr` (a share of what is left), or `clamp(280, 42%, 560)` with a smallest,
-  a wanted and a largest size.
+  a wanted and a largest size. A size can be at most 100,000 points, 100,000 `fr`,
+  or 10,000 `vw`, `vh` or `%`. A file with a larger one is refused.
 - `auto` measures what lies in that column or row alone. An element that covers
   several is not measured. An empty group with a column of 180 therefore means
   "at least 180 wide".

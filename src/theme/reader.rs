@@ -250,6 +250,7 @@ impl<'a> Reader<'a> {
     pub fn size(&self, entry: Entry<'a>) -> Read<Size> {
         let text = match (entry.value.get_ref(), entry.number()) {
             (DeValue::String(text), _) => text.to_string(),
+            (DeValue::Float(number), _) => number.as_str().to_owned(),
             (_, Some(number)) => number.to_string(),
             _ => {
                 let text = format!("\"{}\" must be a size such as 12 or \"5vh\"", entry.key);

@@ -1531,6 +1531,46 @@ settings
         assert_eq!(accepted("[shape]\nradius = 0x10\ngap = 1_0.5").shape, Shape { radius: 16.0, gap: 10.5, border: 1.0 });
     }
 
+    /// Every key that takes a number, as `key = ` after the sections before it, with a value just within its limit.
+    const NUMBERS: &[(&str, &[&str])] = &[
+        ("[shape]\nradius = ", &["64"]),
+        ("[shape]\ngap = ", &["64"]),
+        ("[shape]\nborder = ", &["8"]),
+        ("column_gap = ", LENGTHS),
+        ("row_gap = ", LENGTHS),
+        ("padding = ", LENGTHS),
+        ("[main.controls]\npadding = ", LENGTHS),
+        ("[main.controls]\nradius = ", &["64"]),
+        ("[main.controls]\nborder = ", &["8"]),
+        ("[detail]\nlayout = \"title\"\n[detail.title]\nsize = ", &["400"]),
+        ("[detail]\nlayout = \"cover\"\n[detail.cover]\nsize = ", LENGTHS),
+        ("[[main.narrow]]\nbelow = ", &["10000"]),
+    ];
+    const LENGTHS: &[&str] = &["99999", "\"99999\"", "\"9999vw\"", "\"9999vh\"", "\"9999%\""];
+
+    #[test]
+    fn a_number_that_no_window_can_use_is_refused_with_its_line() {
+        for (before, within) in NUMBERS {
+            let line = 9 + before.lines().count();
+            for value in *within {
+                small(&format!("{before}{value}")).unwrap_or_else(|problem| panic!("{before}{value}: {problem}"));
+            }
+            for value in ["100001", "3e38", "1e39", "1e999", "inf", "nan", "-1", "99999999999999999999"] {
+                let problem = small_refused(&format!("{before}{value}"));
+                assert!(problem.starts_with(&format!("line {line}: \"")), "{before}{value}: {problem}");
+            }
+            for value in ["\"100001\"", "\"3e38\"", "\"10001vw\"", "\"3e38vh\"", "\"1e39%\"", "\"inf\"", "\"nan\"", "\"nan%\""] {
+                let problem = small_refused(&format!("{before}{value}"));
+                assert!(problem.starts_with(&format!("line {line}: \"")), "{before}{value}: {problem}");
+            }
+        }
+        let limit = "is too large, the most is 100000, 100000fr, or 10000 for vw, vh and %";
+        assert_eq!(small_refused("padding = 3e38"), format!("line 10: \"3e38\" {limit}"));
+        assert_eq!(small_refused("padding = [1,\n100_001]"), format!("line 11: \"100001\" {limit}"));
+        assert_eq!(small_refused("rows = [\"1fr\", 60,\n\"3e38fr\"]"), format!("line 11: \"3e38fr\" {limit}"));
+        assert_eq!(small_refused("columns = [\"clamp(1, 1e39, 5)\"]"), format!("line 10: \"clamp(1, 1e39, 5)\" {limit}"));
+    }
+
     #[test]
     fn a_view_has_two_text_sizes_above_100() {
         let sizes = |view: &str, sizes: &[f32]| -> String {

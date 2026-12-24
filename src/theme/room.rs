@@ -147,7 +147,7 @@ impl Part {
     fn needs(&self, level: Level) -> f32 {
         let lengths = self.lengths(level);
         let gaps = lengths.iter().flatten().count().saturating_sub(1) as f32;
-        lengths.iter().flatten().sum::<f32>() + self.gap * gaps * self.shares(level)[0] + (self.padding[0] + self.padding[1]) * level.min(1.0)
+        lengths.iter().flatten().sum::<f32>() + self.gap * self.shares(level)[0] * gaps + padding_at(level, self.padding)
     }
 
     /// Writes into `drawing`, which this comes from, where everything is in `total` points.
@@ -200,10 +200,15 @@ impl Part {
 impl Inside {
     fn needs(&self, level: Level) -> f32 {
         match self {
-            Inside::Piece { least, padding } => least + (padding[0] + padding[1]) * level.min(1.0),
+            Inside::Piece { least, padding } => least + padding_at(level, *padding),
             Inside::Part(part) => part.needs(level),
         }
     }
+}
+
+/// Not the sum times the level: it can be infinite, and that times 0 is not a number.
+fn padding_at(level: Level, padding: [f32; 2]) -> f32 {
+    padding.map(|length| length * level.min(1.0)).iter().sum()
 }
 
 /// The tracks in `range` that are there. What takes the rest anyway grows first, then what is measured.
@@ -265,12 +270,19 @@ mod tests {
 
     /// The places in the drawing of the file and in the one with room, and that one.
     fn both(main: &str, window: Vec2) -> ([Vec<(String, Rect)>; 2], Drawing) {
-        let design = read(&format!("format = 2\nname = \"Test\"\n[main]\n{main}")).unwrap();
+        both_of(&drawing(main), window)
+    }
+
+    fn drawing(main: &str) -> Drawing {
+        read(&format!("format = 2\nname = \"Test\"\n[main]\n{main}")).unwrap().main.wide
+    }
+
+    fn both_of(drawing: &Drawing, window: Vec2) -> ([Vec<(String, Rect)>; 2], Drawing) {
         let area = Rect::from_min_size(Pos2::ZERO, window);
         let mut measure = |_: &Cell, _: Vec2| vec2(50.0, 18.0);
         let [(_, page), (_, play)] = needed(window);
-        let made = make_room(&design.main.wide, &[("content", page), ("controls", play)], area, window, &mut measure);
-        let places = [&design.main.wide, &made].map(|drawing| {
+        let made = make_room(drawing, &[("content", page), ("controls", play)], area, window, &mut measure);
+        let places = [drawing, &made].map(|drawing| {
             let placed = arrange(drawing, area, window, &mut measure);
             placed.iter().map(|placed| (placed.cell.name.clone(), placed.rect)).collect()
         });
@@ -313,10 +325,50 @@ mod tests {
         }
     }
 
+    fn padding_of(drawing: &Drawing, name: &str) -> Option<[Length; 4]> {
+        drawing.cells.iter().find_map(|cell| match &cell.what {
+            What::Group(inner, _) => padding_of(inner, name),
+            What::Piece(piece) => (cell.name == name).then_some(piece.style.padding),
+        })
+    }
+
+    #[test]
+    fn a_length_at_the_end_of_f32_takes_no_room_from_the_page() {
+        let window = vec2(960.0, 600.0);
+        let huge = Length::Points(3e38);
+        let main = "rows = [300, \"1fr\", 60, 44]\nlayout = \"title\\ncontent\\ncontrols\\nsettings\"";
+        let mut padded = drawing(main);
+        padded.padding = [huge; 4];
+        let mut with_gaps = drawing(
+            "rows = [300, 900]\nlayout = \"body\\nsettings\"\n\
+             [main.body]\nrows = [300, \"1fr\", 60]\nlayout = \"title\\ncontent\\ncontrols\"",
+        );
+        let What::Group(body, _) = &mut with_gaps.cells[0].what else { panic!("{with_gaps:?}") };
+        (body.column_gap, body.row_gap) = (huge, huge);
+        let mut drawings = vec![padded, with_gaps];
+        for name in ["content", "controls"] {
+            let mut around = drawing(main);
+            let cell = around.cells.iter_mut().find(|cell| cell.name == name).unwrap();
+            let What::Piece(piece) = &mut cell.what else { panic!("{cell:?}") };
+            piece.style.padding = [huge; 4];
+            drawings.push(around);
+        }
+        for drawing in drawings {
+            let ([_, places], made) = both_of(&drawing, window);
+            for (name, (_, least)) in ["content", "controls"].into_iter().zip(needed(window)) {
+                let room = inside(place(&places, name), &padding_of(&made, name).unwrap(), window).size();
+                assert!(room.x > least.x - 0.1 && room.y > least.y - 0.1, "{name} has {room:?} in {made:?}");
+                let around = places.iter().find(|(name, _)| name == "body").map_or(Rect::EVERYTHING, |(_, rect)| rect.expand(0.1));
+                assert!(around.contains_rect(place(&places, name)), "{name} is not in {around:?}: {made:?}");
+            }
+        }
+    }
+
     #[test]
     fn next_to_a_size_without_measure_the_page_takes_the_window() {
-        let main = "rows = [\"1fr\", 60, \"1e30\"]\nlayout = \"content\\ncontrols\\nsettings\"";
-        let ([_, made], _) = both(main, vec2(900.0, 600.0));
+        let mut drawing = drawing("rows = [\"1fr\", 60, 9]\nlayout = \"content\\ncontrols\\nsettings\"");
+        drawing.rows[2] = Size::Fixed(Length::Points(1e30));
+        let ([_, made], _) = both_of(&drawing, vec2(900.0, 600.0));
         assert!(place(&made, "content").height() > 500.0, "{made:?}");
     }
 }

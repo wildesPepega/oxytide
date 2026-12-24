@@ -17,10 +17,12 @@ use crate::transition::TransitionMode;
 
 const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 const SIZES: &[&str] = &[
-    "0", "0.4", "7.5", "44", "190", "3000", "1e30", "0.001fr", "1fr", "1fr", "1000fr", "auto", "auto", "30vh", "250vw", "50%",
+    "0", "0.4", "7.5", "44", "190", "3000", "99999", "0.001fr", "1fr", "1fr", "99999fr", "auto", "auto", "30vh", "9999vw", "50%",
     "300%", "clamp(40, 50%, 10vw)", "clamp(90vw, 5, 3vh)", "clamp(0, 300%, 620)",
 ];
-const LENGTHS: &[&str] = &["0", "0.3", "3", "12.5", "40", "900", "5vh", "3vw", "60%", "1e30"];
+const LENGTHS: &[&str] = &["0", "0.3", "3", "12.5", "40", "900", "5vh", "3vw", "60%", "99999"];
+/// Instead of [`SIZES`] and [`LENGTHS`] in a file that is refused.
+const TOO_LARGE: &[&str] = &["100001", "3e38", "1e39", "inf", "10001vw", "3e38vh", "3e38%"];
 const COVERS: &[&str] = &["0", "1", "56", "620", "9999", "80%", "clamp(180, 5%, 620)", "clamp(90vw, 5, 3vh)"];
 const FONTS: &[&str] = &["text", "strong", "display"];
 const BUTTONS: &[&str] = &["shuffle", "previous", "next", "repeat", "like", "volume", "queue"];
@@ -293,6 +295,27 @@ fn a_hundred_odd_designs_can_be_drawn() {
     assert_eq!(accepted, 100);
     assert!(deep > 20, "only {deep} designs have several groups");
     assert!(squeezed > 20, "only {squeezed} drawings were made smaller");
+}
+
+#[test]
+fn odd_designs_with_one_number_too_large_are_refused() {
+    let mut random = Random(SEED);
+    let mut refused = 0;
+    for number in 0..400 {
+        let Some((text, _)) = random.design(number, &mut BTreeSet::new()) else { continue };
+        let sizes: Vec<(usize, &str)> = text.match_indices("\"99999\"").collect();
+        if sizes.is_empty() {
+            continue;
+        }
+        let (at, old) = random.pick(&sizes);
+        let value = random.pick(TOO_LARGE);
+        let changed = format!("{}\"{value}\"{}", &text[..at], &text[at + old.len()..]);
+        let line = text[..at].lines().count();
+        let problem = read(&changed).unwrap_err().to_string();
+        assert!(problem.starts_with(&format!("line {line}: \"{value}\" is too large, ")), "{problem} in\n{changed}");
+        refused += 1;
+    }
+    assert!(refused > 50, "only {refused} designs had a number to change");
 }
 
 #[test]
