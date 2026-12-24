@@ -1133,7 +1133,8 @@ mod tests {
         for _ in 0..60 {
             test.frame(vec![]);
         }
-        covers_asked(&mut test);
+        let passed = covers_asked(&mut test).len();
+        assert!((shown..5 * shown).contains(&passed), "{passed} covers on the way past 200 songs");
         let drawn = test.frame(vec![]);
         let first = (1..=500).find(|id| !drawn.texts(&format!("Song {id}")).is_empty() && *id != 2).unwrap();
         assert!((190..=200).contains(&first), "{first}");
