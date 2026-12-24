@@ -1,7 +1,7 @@
 //! The settings lead out of a theme that nobody can use, so they and the dialogs have to work in every window and
 //! with every font.
 
-use eframe::egui::{pos2, vec2, Event, Id, Modifiers, MouseWheelUnit, Pos2, Rect, Vec2};
+use eframe::egui::{pos2, vec2, Event, Id, Modifiers, MouseWheelUnit, Pos2, Rect, Shape, Vec2};
 
 use super::test_app::{Drawn, TestApp};
 use super::{jam, Dialog, SettingsTab};
@@ -184,6 +184,22 @@ fn the_buttons_of_every_dialog_can_be_clicked() {
             }
         }
     });
+}
+
+#[test]
+fn the_buttons_are_as_far_below_the_last_field_as_before_the_dialogs_could_scroll() {
+    let edit = Dialog::Edit { uuid: "Morning".into(), title: "Morning".into(), description: String::new(), cover: None, current: None, remove: false };
+    let create = Dialog::Create { text: "New".into() };
+    for (dialog, first, before) in [(edit, "Save", 7.0), (create, "Create", 17.0)] {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.dialog = Some(dialog);
+        let drawn = settled(&mut test);
+        let label = drawn.texts(first).last().unwrap().center();
+        let rects = || drawn.shapes.iter().filter_map(|clipped| if let Shape::Rect(shape) = &clipped.shape { Some(shape.rect) } else { None });
+        let button = rects().filter(|rect| rect.contains(label)).min_by(|a, b| a.area().total_cmp(&b.area())).unwrap();
+        let field = rects().filter(|rect| rect.left() == button.left() && rect.bottom() <= button.top()).map(|rect| rect.bottom()).fold(0.0, f32::max);
+        assert_eq!(button.top() - field, before, "{first}");
+    }
 }
 
 #[test]
