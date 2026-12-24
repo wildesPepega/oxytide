@@ -532,6 +532,10 @@ and a small file can hold letters that take hours to draw. These are refused:
   and calls, outlines of 7,500 font sizes and boxes of 600 squares of the font
   size, about twice what 419 real fonts need
 
+Up to 16 letters that are too large or too complicated on their own are left out
+and come from the default font, unless the app itself writes them, and the theme
+picker says so.
+
 The weights of a variable font are ignored. So are letters in the range where the
 app has its icons (U+E000 to U+F8FF).
 

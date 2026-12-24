@@ -76,13 +76,18 @@ impl Fonts {
 
 /// The files that a design names, or why they cannot be used.
 #[derive(Default)]
-pub struct Loaded(BTreeMap<String, Result<Arc<FontData>, String>>);
+pub struct Loaded(BTreeMap<String, Result<Usable, String>>);
+
+struct Usable {
+    data: Arc<FontData>,
+    left_out: Option<String>,
+}
 
 impl Loaded {
     pub fn new(dir: &Path, fonts: &Fonts) -> Self {
         let mut files = BTreeMap::new();
         for name in fonts.file_names() {
-            files.insert(name.to_owned(), load(dir, name).map(|data| FontData::from_owned(data).into()));
+            files.insert(name.to_owned(), load(dir, name).map(|(data, left_out)| Usable { data: FontData::from_owned(data).into(), left_out }));
         }
         Self(files)
     }
@@ -93,7 +98,13 @@ impl Loaded {
     }
 
     pub fn problems(&self) -> impl Iterator<Item = String> + '_ {
-        self.0.iter().filter_map(|(name, font)| font.as_ref().err().map(|why| format!("{name}: {why}")))
+        self.0.iter().filter_map(|(name, font)| {
+            let what = match font {
+                Ok(font) => font.left_out.as_ref()?,
+                Err(why) => why,
+            };
+            Some(format!("{name}: {what}"))
+        })
     }
 }
 
@@ -121,8 +132,8 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Err(format!("\"{name}\" is not a font, use \"Default\" or the name of a .ttf or .otf file in the themes folder"))
 }
 
-/// The font in the file `name`, as far as egui may see it.
-pub fn load(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+/// The font in the file `name`, as far as egui may see it, and what is missing in it.
+pub fn load(dir: &Path, name: &str) -> Result<(Vec<u8>, Option<String>), String> {
     check_name(name)?;
     let file = read_file(dir, name)?;
     quietly(|| font_file::clean(&file)).unwrap_or_else(|| Err("it is damaged".to_owned()))
@@ -171,10 +182,10 @@ fn quietly<T>(work: impl FnOnce() -> T) -> Option<T> {
 pub fn definitions(design: &Design, files: &Loaded) -> FontDefinitions {
     let mut definitions = ui::default_fonts();
     for (family, name) in design.fonts.files() {
-        let Some((name, Ok(data))) = name.and_then(|name| files.0.get_key_value(name)) else { continue };
+        let Some((name, Ok(font))) = name.and_then(|name| files.0.get_key_value(name)) else { continue };
         let key = format!("{OF_A_THEME}{name}");
         definitions.families.entry(family).or_default().insert(0, key.clone());
-        definitions.font_data.insert(key, data.clone());
+        definitions.font_data.insert(key, font.data.clone());
     }
     definitions
 }
@@ -323,6 +334,34 @@ mod tests {
                 assert!(missing == sign && missing != other, "{family:?}");
             }
         });
+    }
+
+    #[test]
+    fn a_letter_that_was_left_out_comes_from_the_next_font() {
+        // In the font of a theme, '✔' would be 7 font sizes wide.
+        let letters = [('a', 1), ('✓', 1), ('✔', 2), ('✕', 1)];
+        let [normal, wide] = [980, 7001].map(|right| test_fonts::outline(&[[20, 0, right, 700]]));
+        let folder = Folder::new("left-out", &[("wide.ttf", test_fonts::true_type(&letters, &[normal, wide]))]);
+        let design = design("wide.ttf");
+        let files = Loaded::new(&folder.0, &design.fonts);
+        assert!(!files.is_empty());
+        assert_eq!(files.problems().collect::<Vec<_>>(), ["wide.ttf: left out 1 letter that is far too large (U+2714)"]);
+        let sizes = |definitions: FontDefinitions| {
+            let fonts = eframe::egui::epaint::text::Fonts::new(1.0, 2048, definitions);
+            let mut fonts = fonts.lock();
+            families().map(|family| {
+                let font = fonts.fonts.font(&FontId::new(100.0, family));
+                letters.map(|(letter, _)| {
+                    font.glyph_width(letter);
+                    font.uv_rect(letter).size
+                })
+            })
+        };
+        let [today, own] = [ui::default_fonts(), definitions(&design, &files)].map(sizes);
+        for (today, own) in today.into_iter().zip(own) {
+            assert!(own[2] == today[2] && own[2] != egui::Vec2::ZERO, "{own:?}");
+            assert!(own[0] == own[1] && own[0] == own[3] && own[0] != today[0], "{own:?}");
+        }
     }
 
     #[cfg(unix)]

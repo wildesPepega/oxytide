@@ -2,14 +2,14 @@
 //! hold a letter that takes hours to draw. So everything is looked at first, and egui gets a file with only
 //! what was looked at in it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
-use ab_glyph::{Font as _, FontRef, GlyphId};
+use ab_glyph::{Font as _, FontRef, GlyphId, Outline};
 use eframe::egui::epaint::text::Fonts;
 use eframe::egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 
-use super::font_steps::{check_outlines, check_steps};
+use super::font_steps::{check_screen, count_steps, length, Work, LETTER_LENGTH};
 
 /// In font sizes, across and up or down. In no texture that a graphics card can have, the largest text of
 /// the app is wider then or fills more than half of it, which is where egui panics.
@@ -20,6 +20,10 @@ const LINE: RangeInclusive<f32> = 0.5..=3.0;
 const MAX_LETTERS: usize = 200_000;
 /// Icons of the app are here. Many fonts have others in the same places.
 const ICONS: RangeInclusive<char> = '\u{e000}'..='\u{f8ff}';
+/// So many letters that break a limit are left out. With more, the font is refused.
+const MOST_LEFT_OUT: usize = 16;
+/// What the app itself writes, besides ASCII and Latin-1.
+const WRITTEN: &str = "–—’“”•…‹›←↑→↓−∞◻";
 
 pub const UNREADABLE: &str = "it is damaged, or no font at all";
 pub const TOO_COMPLICATED: &str = "its letters are too complicated";
@@ -27,8 +31,8 @@ pub const TOO_COMPLICATED: &str = "its letters are too complicated";
 pub type Checked<T> = Result<T, String>;
 pub type Tables<'a> = BTreeMap<[u8; 4], &'a [u8]>;
 
-/// The same font without anything that is not needed, or why it cannot be used.
-pub fn clean(file: &[u8]) -> Checked<Vec<u8>> {
+/// The same font without anything that is not needed, and what is missing in it, or why it cannot be used.
+pub fn clean(file: &[u8]) -> Checked<(Vec<u8>, Option<String>)> {
     let mut tables = tables(file)?;
     let is_true_type = tables.contains_key(b"glyf") && tables.contains_key(b"loca");
     let outlines: &[&[u8; 4]] = if is_true_type { &[b"glyf", b"loca"] } else { &[b"CFF "] };
@@ -42,64 +46,155 @@ pub fn clean(file: &[u8]) -> Checked<Vec<u8>> {
 
     let font = assemble(&tables);
     let font = FontRef::try_from_slice(&font).map_err(|_| UNREADABLE)?;
-    let letters: Vec<(char, u16)> = ('\0'..=char::MAX)
-        .filter(|letter| !ICONS.contains(letter))
-        .map(|letter| (letter, font.glyph_id(letter).0))
-        .filter(|(_, glyph)| *glyph != 0)
-        .take(MAX_LETTERS + 1)
-        .collect();
-    if letters.len() > MAX_LETTERS {
-        return Err(TOO_COMPLICATED.to_owned());
-    }
-    // Each with one of its letters, to name it.
-    let glyphs: BTreeMap<u16, char> = letters.iter().rev().map(|(letter, glyph)| (*glyph, *letter)).collect();
-    check_steps(&tables, &letters)?;
-    check_lines(&font)?;
-    check_sizes(&font, &glyphs)?;
-    check_outlines(&font, &letters)?;
+    let mut letters = Letters::of(&tables, &font)?;
+    let left_out = letters.leave_out()?;
 
-    let letters = letter_list(&letters);
+    // egui takes a letter that is not in the list from the next font.
+    let letters = letter_list(&letters.all);
     let pairs = pair_list(pairs, &font);
     tables.insert(*b"cmap", &letters);
     if let Some(pairs) = &pairs {
         tables.insert(*b"kern", pairs);
     }
     let font = assemble(&tables);
+    check(&font)?;
     write_alphabet(font.clone());
-    Ok(font)
+    Ok((font, left_out))
 }
 
-fn check_lines(font: &FontRef) -> Checked<()> {
+/// Looks at what egui gets.
+fn check(font: &[u8]) -> Checked<()> {
+    let tables = tables(font)?;
+    let font = FontRef::try_from_slice(font).map_err(|_| UNREADABLE)?;
+    let letters = Letters::of(&tables, &font)?;
+    if let Some((letter, fault)) = letters.faults().next() {
+        return Err(fault.of(letter));
+    }
+    if letters.is_empty {
+        return Err("it has no letters".to_owned());
+    }
+    check_screen(&letters.all, &letters.work)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    TooLarge,
+    TooComplicated,
+}
+
+impl Fault {
+    fn of(self, letter: char) -> String {
+        match self {
+            Self::TooLarge if letter.is_alphanumeric() => format!("its letter \"{letter}\" ({}) is far too large", code(letter)),
+            Self::TooLarge => format!("its letter {} is far too large", code(letter)),
+            Self::TooComplicated => TOO_COMPLICATED.to_owned(),
+        }
+    }
+}
+
+fn code(letter: char) -> String {
+    format!("U+{:04X}", u32::from(letter))
+}
+
+fn is_written_by_the_app(letter: char) -> bool {
+    (' '..='~').contains(&letter) || ('\u{a0}'..='ÿ').contains(&letter) || WRITTEN.contains(letter)
+}
+
+/// The letters of a font with their glyphs.
+struct Letters {
+    all: Vec<(char, u16)>,
+    work: BTreeMap<u16, Work>,
+    /// Glyphs that are too large.
+    large: BTreeSet<u16>,
+    /// Nothing of them can be seen.
+    is_empty: bool,
+}
+
+impl Letters {
+    fn of(tables: &Tables, font: &FontRef) -> Checked<Self> {
+        let all: Vec<(char, u16)> = ('\0'..=char::MAX)
+            .filter(|letter| !ICONS.contains(letter))
+            .map(|letter| (letter, font.glyph_id(letter).0))
+            .filter(|(_, glyph)| *glyph != 0)
+            .take(MAX_LETTERS + 1)
+            .collect();
+        if all.len() > MAX_LETTERS {
+            return Err(TOO_COMPLICATED.to_owned());
+        }
+        let steps = count_steps(tables, &all)?;
+        let size = check_lines(font)?;
+        let mut letters = Self { all, work: BTreeMap::new(), large: BTreeSet::new(), is_empty: true };
+        for (glyph, steps) in steps {
+            // With too many steps, the outline could fill the memory.
+            let outline = if steps.is_finite() { font.outline(GlyphId(glyph)) } else { None };
+            letters.is_empty &= outline.is_none();
+            if !fits(font, glyph, outline.as_ref(), size) {
+                letters.large.insert(glyph);
+            }
+            let (length, area) = outline.map_or((0.0, 0.0), |outline| (length(&outline) / size, (outline.bounds.width() * outline.bounds.height()).abs() / size / size));
+            letters.work.insert(glyph, Work { steps, length, area });
+        }
+        Ok(letters)
+    }
+
+    /// The letters that break a limit for one letter.
+    fn faults(&self) -> impl Iterator<Item = (char, Fault)> + '_ {
+        self.all.iter().filter_map(|(letter, glyph)| {
+            let work = &self.work[glyph];
+            if self.large.contains(glyph) {
+                return Some((*letter, Fault::TooLarge));
+            }
+            (work.steps.is_infinite() || work.length > LETTER_LENGTH).then_some((*letter, Fault::TooComplicated))
+        })
+    }
+
+    /// Removes these letters, and says which.
+    fn leave_out(&mut self) -> Checked<Option<String>> {
+        let faults: Vec<(char, Fault)> = self.faults().collect();
+        let Some(first) = faults.first() else { return Ok(None) };
+        let written = faults.iter().find(|(letter, _)| is_written_by_the_app(*letter));
+        if let Some((letter, fault)) = written.or((faults.len() > MOST_LEFT_OUT).then_some(first)) {
+            return Err(fault.of(*letter));
+        }
+        self.all.retain(|(letter, _)| !faults.iter().any(|(left_out, _)| left_out == letter));
+        Ok(Some(about_left_out(&faults)))
+    }
+}
+
+fn about_left_out(faults: &[(char, Fault)]) -> String {
+    const NAMED: usize = 4;
+    let has = |fault| faults.iter().any(|(_, other)| *other == fault);
+    let why = match (has(Fault::TooLarge), has(Fault::TooComplicated)) {
+        (true, true) => "far too large or complicated",
+        (true, false) => "far too large",
+        _ => "too complicated",
+    };
+    let count = faults.len();
+    let letters = if count == 1 { "1 letter that is".to_owned() } else { format!("{count} letters that are") };
+    let names: Vec<String> = faults.iter().take(NAMED).map(|(letter, _)| code(*letter)).collect();
+    let more = if count > NAMED { format!(" and {} more", count - NAMED) } else { String::new() };
+    format!("left out {letters} {why} ({}{more})", names.join(", "))
+}
+
+/// Returns the font size.
+fn check_lines(font: &FontRef) -> Checked<f32> {
     let size = font.units_per_em().filter(|size| (16.0..=16384.0).contains(size)).ok_or(UNREADABLE)?;
     let (up, down, gap) = (font.ascent_unscaled() / size, -font.descent_unscaled() / size, font.line_gap_unscaled() / size);
     let sides = 0.0..=*LINE.end();
     if LINE.contains(&(up + down)) && LINE.contains(&(up + down + gap)) && sides.contains(&up) && sides.contains(&down) {
-        return Ok(());
+        return Ok(size);
     }
     Err("its lines are far too low or too high".to_owned())
 }
 
-fn check_sizes(font: &FontRef, glyphs: &BTreeMap<u16, char>) -> Checked<()> {
-    let size = font.units_per_em().ok_or(UNREADABLE)?;
-    let mut is_empty = true;
-    for (glyph, letter) in glyphs {
-        let glyph = GlyphId(*glyph);
-        let mut fits = font.h_advance_unscaled(glyph) <= WIDEST * size;
-        if let Some(outline) = font.outline(glyph) {
-            let bounds = outline.bounds;
-            // y goes up here, and `min` is at the top.
-            let (across, up) = (-WIDEST * size..=WIDEST * size, -HIGHEST * size..=HIGHEST * size);
-            fits &= across.contains(&bounds.min.x) && across.contains(&bounds.max.x) && bounds.max.x - bounds.min.x <= WIDEST * size;
-            fits &= up.contains(&bounds.min.y) && up.contains(&bounds.max.y) && bounds.min.y - bounds.max.y <= HIGHEST * size;
-            is_empty = false;
-        }
-        if !fits {
-            let code = u32::from(*letter);
-            let shown = if letter.is_alphanumeric() { format!("\"{letter}\" (U+{code:04X})") } else { format!("U+{code:04X}") };
-            return Err(format!("its letter {shown} is far too large"));
-        }
-    }
-    if is_empty { Err("it has no letters".to_owned()) } else { Ok(()) }
+fn fits(font: &FontRef, glyph: u16, outline: Option<&Outline>, size: f32) -> bool {
+    let (across, up) = (-WIDEST * size..=WIDEST * size, -HIGHEST * size..=HIGHEST * size);
+    // y goes up here, and `min` is at the top.
+    let outline_fits = outline.is_none_or(|Outline { bounds, .. }| {
+        across.contains(&bounds.min.x) && across.contains(&bounds.max.x) && bounds.max.x - bounds.min.x <= WIDEST * size
+            && up.contains(&bounds.min.y) && up.contains(&bounds.max.y) && bounds.min.y - bounds.max.y <= HIGHEST * size
+    });
+    outline_fits && font.h_advance_unscaled(GlyphId(glyph)) <= WIDEST * size
 }
 
 /// The way that egui goes with it, for the letters that everybody needs.
@@ -277,8 +372,15 @@ mod tests {
         why
     }
 
+    /// The first ones can never be left out.
     fn letters(count: usize) -> Vec<(char, u16)> {
-        ('\u{4e00}'..).zip(1..).take(count).collect()
+        ('a'..='z').chain('\u{4e00}'..).zip(1..).take(count).collect()
+    }
+
+    /// Whether egui draws these letters with `font`, and not with the next one.
+    fn has(font: &[u8], letters: &str) -> Vec<bool> {
+        let font = FontRef::try_from_slice(font).unwrap();
+        letters.chars().map(|letter| font.glyph_id(letter).0 != 0).collect()
     }
 
     #[test]
@@ -379,15 +481,107 @@ mod tests {
 
     #[test]
     fn a_letter_of_any_script_can_be_too_large() {
-        let font = |rect: [i16; 4]| true_type(&[('a', 1), ('↔', 3), ('夜', 2)],&[outline(&[BOX]), outline(&[rect]), outline(&[BOX])]);
+        let font = |rect: [i16; 4]| true_type(&[('a', 1), ('↔', 3), ('夜', 2)], &[outline(&[BOX]), outline(&[rect]), outline(&[BOX])]);
+        let left_out = |font: &[u8]| clean(font).unwrap().1.unwrap_or_default();
         for fits in [BOX, [0, 0, 7000, 900], [0, 0, 900, 3500], [-3000, -1000, 4000, 2500]] {
-            assert!(clean(&font(fits)).is_ok(), "{fits:?}");
+            assert_eq!(left_out(&font(fits)), "", "{fits:?}");
         }
         for rect in [[0, 0, 7001, 900], [0, 0, 900, 3501], [-4000, 0, 3500, 900], [7100, 0, 7900, 900], [0, -3600, 900, -3000], [0, 3400, 900, 3600]] {
-            assert_eq!(refused(&font(rect)), "its letter \"夜\" (U+591C) is far too large", "{rect:?}");
+            assert_eq!(left_out(&font(rect)), "left out 1 letter that is far too large (U+591C)", "{rect:?}");
         }
         let wide = edited(&font(BOX), b"hmtx", |hmtx| hmtx[12..14].copy_from_slice(&7001_u16.to_be_bytes()));
-        assert_eq!(refused(&wide), "its letter U+2194 is far too large");
+        assert_eq!(left_out(&wide), "left out 1 letter that is far too large (U+2194)");
+    }
+
+    #[test]
+    fn a_rare_letter_that_breaks_a_limit_is_left_out() {
+        const WIDE: [i16; 4] = [0, 0, 7001, 900];
+        let kinds = [
+            ("far too large", vec![WIDE]),
+            ("far too large", vec![[0, 0, 900, 3501]]),
+            ("too complicated", vec![DOT; 910]),
+            // Too long for a screen on its own.
+            ("too complicated", vec![[0, 0, 7000, 100]; 600]),
+        ];
+        for (why, rects) in kinds {
+            let font = true_type(&[('a', 1), ('\u{fdfc}', 1), ('\u{fdfd}', 2), ('\u{fdfe}', 1)], &[outline(&[BOX]), outline(&rects)]);
+            let (clean, left_out) = clean(&font).unwrap();
+            assert_eq!(left_out.unwrap(), format!("left out 1 letter that is {why} (U+FDFD)"));
+            assert_eq!(has(&clean, "a\u{fdfc}\u{fdfd}\u{fdfe}"), [true, true, false, true]);
+            assert_eq!(super::clean(&clean).unwrap(), (clean, None));
+        }
+        let wide = [short(0), short(0), vec![21], short(7001), short(900), short(-7001), vec![6, 14]].concat();
+        let font = cff(&[('a', 1), ('\u{fdfd}', 2), ('\u{fdfe}', 1)], &[[drawn_box(), vec![14]].concat(), wide], &[], &[], false);
+        let (clean, left_out) = clean(&font).unwrap();
+        assert_eq!(left_out.unwrap(), "left out 1 letter that is far too large (U+FDFD)");
+        assert_eq!(has(&clean, "a\u{fdfd}\u{fdfe}"), [true, false, true]);
+
+        let of_both = true_type(&[('a', 1), ('ا', 2), ('ب', 3)], &[outline(&[BOX]), outline(&[WIDE]), outline(&[DOT; 910])]);
+        assert_eq!(super::clean(&of_both).unwrap().1.unwrap(), "left out 2 letters that are far too large or complicated (U+0627, U+0628)");
+    }
+
+    #[test]
+    fn only_a_few_letters_are_left_out_and_none_of_the_app() {
+        let font = |large: &[char]| {
+            let mut letters: BTreeMap<char, u16> = (' '..='~').map(|letter| (letter, 1)).collect();
+            letters.extend(large.iter().map(|letter| (*letter, 2)));
+            true_type(&letters.into_iter().collect::<Vec<_>>(), &[outline(&[BOX]), outline(&[[0, 0, 7001, 900]])])
+        };
+        let many: Vec<char> = ('\u{4e00}'..).take(MOST_LEFT_OUT + 1).collect();
+        assert_eq!(clean(&font(&many[1..])).unwrap().1.unwrap(), "left out 16 letters that are far too large (U+4E01, U+4E02, U+4E03, U+4E04 and 12 more)");
+        assert_eq!(refused(&font(&many)), "its letter \"\u{4e00}\" (U+4E00) is far too large");
+        for letter in "a ~\u{a0}Äÿ…→".chars() {
+            assert!(refused(&font(&['\u{3400}', letter])).contains(&code(letter)), "{letter}");
+        }
+    }
+
+    #[test]
+    fn egui_gets_what_was_checked() {
+        let large = true_type(&[('a', 1), ('夜', 2)], &[outline(&[BOX]), outline(&[[0, 0, 7001, 900]])]);
+        assert_eq!(check(&large).unwrap_err(), "its letter \"夜\" (U+591C) is far too large");
+        check(&clean(&large).unwrap().0).unwrap();
+        let heavy = true_type(&letters(300), &vec![outline(&[[0, 0, 1800, 1800]]); 300]);
+        assert_eq!(check(&heavy), clean(&heavy).map(|_| ()));
+        assert!(check(&heavy).is_err());
+    }
+
+    #[test]
+    fn every_character_in_the_texts_of_the_app_counts_as_its_own() {
+        fn files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
+                if entry.is_dir() {
+                    files(&entry, found);
+                } else if entry.extension().is_some_and(|end| end == "rs") {
+                    found.push(entry);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        let sources: BTreeMap<_, String> = found.into_iter().map(|path| (path.clone(), std::fs::read_to_string(path).unwrap())).collect();
+        // Modules for tests, in files of their own and at the end of others.
+        let for_tests: BTreeSet<String> = sources
+            .values()
+            .flat_map(|source| source.split("#[cfg(test)]\n").skip(1))
+            .filter_map(|after| Some(after.lines().next()?.strip_suffix(';')?.rsplit_once("mod ")?.1.to_owned()))
+            .collect();
+        let mut seen = BTreeSet::new();
+        for (path, source) in sources.iter().filter(|(path, _)| !for_tests.contains(path.file_stem().unwrap().to_str().unwrap())) {
+            let mut parts = source.split("\n#[cfg(test)]\n");
+            let first = parts.next().unwrap();
+            // Behind the item that is only for tests.
+            let others = parts.filter_map(|part| part.split_once(if part.lines().next()?.ends_with(';') { ";\n" } else { "\n}\n" })).map(|(_, rest)| rest);
+            for line in std::iter::once(first).chain(others).flat_map(str::lines).filter(|line| !line.trim_start().starts_with("//")) {
+                let escaped = line.split("\\u{").skip(1).filter_map(|code| char::from_u32(u32::from_str_radix(code.split('}').next()?, 16).ok()?));
+                for letter in line.chars().chain(escaped).filter(|letter| !letter.is_ascii()) {
+                    // egui never draws the space without a width.
+                    let is_own = is_written_by_the_app(letter) || ICONS.contains(&letter) || letter == '\u{200b}';
+                    assert!(is_own, "{letter:?} in {} is missing in WRITTEN: {line}", path.display());
+                    seen.insert(letter);
+                }
+            }
+        }
+        assert!(WRITTEN.chars().all(|letter| seen.contains(&letter)), "{seen:?}");
     }
 
     #[test]
@@ -414,17 +608,17 @@ mod tests {
     #[test]
     fn only_what_was_looked_at_is_left() {
         let font = with(&real(), &[(b"gvar", b"broken"), (b"GSUB", b"anything"), (b"CFF ", b"broken")]);
-        let clean = clean(&font).unwrap();
+        let clean = clean(&font).unwrap().0;
         let left: Vec<&[u8; 4]> = tables(&clean).unwrap().into_keys().map(|tag| &*Box::leak(Box::new(tag))).collect();
         assert_eq!(left, [b"OS/2", b"cmap", b"glyf", b"head", b"hhea", b"hmtx", b"loca", b"maxp"]);
-        assert_eq!(super::clean(&clean).unwrap(), clean);
+        assert_eq!(super::clean(&clean).unwrap().0, clean);
         let [before, after] = [&real(), &clean].map(|font| FontRef::try_from_slice(font).unwrap().glyph_id('Ж'));
         assert!(before.0 != 0 && before == after);
     }
 
     #[test]
     fn icons_stay_those_of_the_app() {
-        let clean = clean(&boxes("a\u{e000}\u{e3d0}\u{f8ff}")).unwrap();
+        let clean = clean(&boxes("a\u{e000}\u{e3d0}\u{f8ff}")).unwrap().0;
         let font = FontRef::try_from_slice(&clean).unwrap();
         assert_eq!("a\u{e000}\u{e3d0}\u{f8ff}".chars().map(|letter| font.glyph_id(letter).0).collect::<Vec<_>>(), [1, 0, 0, 0]);
         assert_eq!(refused(&boxes("\u{e000}")), "it has no letters");
@@ -437,7 +631,7 @@ mod tests {
         let table = |format: u16| [&[0, 1, 0, 44, format, 5, 0, 0, 0].map(u16::to_be_bytes).concat()[..], &list].concat();
         let font = true_type(&[('a', 1), ('b', 2), ('c', 3)], &vec![outline(&[BOX]); 3]);
         let distances = |kern: &[u8]| {
-            let clean = clean(&with(&font, &[(b"kern", kern)])).unwrap();
+            let clean = clean(&with(&font, &[(b"kern", kern)])).unwrap().0;
             let font = FontRef::try_from_slice(&clean).unwrap();
             pairs.map(|(left, right, _)| font.kern_unscaled(GlyphId(left), GlyphId(right)))
         };
