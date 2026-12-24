@@ -1971,8 +1971,10 @@ impl App {
             self.open_settings();
         }
         if pressed(Modifiers::NONE, Key::F) && self.current.is_some() {
-            self.now_open = !self.now_open;
-            self.drawer = None;
+            let opens = !self.now_open;
+            self.show_page();
+            self.now_open = opens;
+            self.profile_menu_open = false;
         }
     }
 
@@ -2031,6 +2033,10 @@ impl App {
     fn show_page(&mut self) {
         self.now_open = false;
         self.drawer = None;
+        if let Some(ctx) = &self.egui_ctx {
+            // egui counts a popup as open until something closes it, and Esc then closes no dialog.
+            ctx.memory_mut(|memory| memory.close_popup());
+        }
     }
 
     fn push_history(&mut self) {
@@ -6393,6 +6399,56 @@ mod tests {
         assert_eq!((album.id, album.artist_names().as_str()), (5, "Marlow"));
         song.album = None;
         assert!(click(&song).is_none());
+    }
+
+    fn press_key(test: &mut test_app::TestApp, key: egui::Key, modifiers: egui::Modifiers) {
+        test.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        test.frame(vec![]);
+    }
+
+    fn press_button(test: &mut test_app::TestApp, button: egui::PointerButton) {
+        test.press(egui::pos2(700.0, 500.0), button);
+    }
+
+    #[test]
+    fn escape_works_after_the_view_changed_under_an_open_popup() {
+        type Way = (&'static str, fn(&mut test_app::TestApp));
+        let ways: [Way; 4] = [
+            ("F", |test| press_key(test, egui::Key::F, egui::Modifiers::NONE)),
+            ("back", |test| press_button(test, egui::PointerButton::Extra1)),
+            ("forward", |test| press_button(test, egui::PointerButton::Extra2)),
+            ("a search", |test| test.app.go_search()),
+        ];
+        for (name, go) in ways {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.open_songs(4);
+            test.app.history = vec![Loc::Home];
+            test.app.forward_history = vec![Loc::Home];
+            test.frame(vec![]);
+            let sort = test.frame(vec![]).texts("Sort")[0];
+            assert!(test.click(sort.center()).contains("Length"), "{name}: the popup is not open");
+
+            go(&mut test);
+            assert!(test.app.now_open || test.app.open_playlist.is_none(), "{name}: the view is the same");
+            press_key(&mut test, egui::Key::Comma, egui::Modifiers::COMMAND);
+            assert!(test.app.settings_open, "{name}");
+            press_key(&mut test, egui::Key::Escape, egui::Modifiers::NONE);
+            assert!(!test.app.settings_open, "{name}: Esc does not close the settings");
+        }
+    }
+
+    #[test]
+    fn the_key_for_the_full_screen_player_closes_the_settings_menu() {
+        for now_open in [false, true] {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.app.now_open = now_open;
+            test.app.profile_menu_open = true;
+            test.frame(vec![]);
+            assert!(test.frame(vec![]).contains("Sign out"));
+            press_key(&mut test, egui::Key::F, egui::Modifiers::NONE);
+            assert_eq!(test.app.now_open, !now_open);
+            assert!(!test.app.profile_menu_open && !test.frame(vec![]).contains("Sign out"), "over the view that F opens");
+        }
     }
 
     #[test]
