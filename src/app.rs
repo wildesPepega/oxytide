@@ -4547,6 +4547,16 @@ fn toast_kind(message: &str) -> (&'static str, Color32) {
     }
 }
 
+/// Closes a popup that the last frame did not draw. For egui it stays open, and then Esc closes no dialog.
+fn close_lost_popup(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| {
+        // a popup draws in an area with its own id
+        if memory.any_popup_open() && !memory.areas().visible_layer_ids().iter().any(|layer| memory.is_popup_open(layer.id)) {
+            memory.close_popup();
+        }
+    });
+}
+
 /// Consume both edges before egui derives pointer/drag state from the events.
 fn navigation_input(input: &mut egui::RawInput, mut navigate: impl FnMut(egui::PointerButton)) {
     input.events.retain(|event| {
@@ -4649,6 +4659,7 @@ impl App {
             self.cfg.ui_scale = zoom;
             self.touch();
         }
+        close_lost_popup(ctx);
         self.window_events(ctx);
         self.tick();
         self.prepare_hovered(ctx);
@@ -6440,6 +6451,57 @@ mod tests {
             press_key(&mut test, egui::Key::Escape, egui::Modifiers::NONE);
             assert!(!test.app.settings_open, "{name}: Esc does not close the settings");
         }
+    }
+
+    #[test]
+    fn escape_closes_the_settings_after_the_page_with_an_open_list_is_gone() {
+        type Way = (&'static str, fn(&mut test_app::TestApp));
+        let ways: [Way; 3] = [
+            ("another page", |test| {
+                let page = test.frame(vec![]).texts("Shortcuts")[0];
+                test.click(page.center());
+            }),
+            ("closed and opened on another page", |test| {
+                test.app.settings_open = false;
+                test.frame(vec![]);
+                (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Shortcuts);
+            }),
+            ("signed out", |test| {
+                test.app.settings_open = false;
+                test.app.logout();
+                test.frame(vec![]);
+                (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Shortcuts);
+            }),
+        ];
+        let mut stuck = Vec::new();
+        for tab in [SettingsTab::Playback, SettingsTab::Equalizer] {
+            for (name, go) in ways {
+                let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+                (test.app.settings_open, test.app.settings_tab) = (true, tab);
+                let label = if tab == SettingsTab::Playback { "Default device" } else { test.app.cfg.eq.bands[test.app.eq_selected].kind.label() };
+                for _ in 0..3 {
+                    test.frame(vec![]);
+                }
+                if test.frame(vec![]).texts(label).is_empty() {
+                    let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -400.0), modifiers: egui::Modifiers::NONE };
+                    test.frame(vec![egui::Event::PointerMoved(egui::pos2(900.0, 200.0)), wheel]);
+                    for _ in 0..20 {
+                        test.frame(vec![]);
+                    }
+                }
+                let list = test.frame(vec![]).texts(label)[0];
+                test.click(list.center());
+                assert!(test.ctx.memory(egui::Memory::any_popup_open), "{name}: the list is not open");
+
+                go(&mut test);
+                test.frame(vec![]);
+                press_key(&mut test, egui::Key::Escape, egui::Modifiers::NONE);
+                if test.app.settings_open {
+                    stuck.push((tab as u8, name));
+                }
+            }
+        }
+        assert!(stuck.is_empty(), "Esc does not close the settings: {stuck:?}");
     }
 
     #[test]
