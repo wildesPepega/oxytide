@@ -130,13 +130,12 @@ impl Length {
 
     /// `full` is what `%` refers to.
     pub fn points(self, full: f32, window: Vec2) -> f32 {
-        let points = match self {
+        match self {
             Length::Points(points) => points,
             Length::Vw(share) => share / 100.0 * window.x,
             Length::Vh(share) => share / 100.0 * window.y,
             Length::Percent(share) => share / 100.0 * full,
-        };
-        points.min(f32::MAX)
+        }
     }
 
     /// See [`Size::most`].
@@ -413,7 +412,7 @@ pub(super) fn solve(drawing: &Drawing, area: Rect, window: Vec2, measure: &mut d
     let needed = if nothing_there {
         Vec2::ZERO
     } else {
-        vec2(columns.needed + padding_x, rows.needed + padding_y).min(Vec2::splat(f32::MAX))
+        vec2(columns.needed + padding_x, rows.needed + padding_y)
     };
     Grid { columns, rows, needed }
 }
@@ -909,11 +908,21 @@ mod tests {
     }
 
     #[test]
-    fn absurd_numbers_stay_inside_too() {
-        let inner = drawing(&["3e38", "3e38vw"], &["3e38%"], "x y", &[]);
-        let view = gaps(3e38, drawing(&["auto", "3e38", "3e38fr", "3e38fr"], &["auto"], "g a b c", &[("g", inner)]));
-        for p in arrange(&view, window(900.0, 900.0), vec2(900.0, 900.0), &mut |_, _| Vec2::splat(f32::MAX)) {
-            assert!(window(900.0, 900.0).expand(0.01).contains_rect(p.rect), "{} {:?}", p.cell.name, p.rect);
+    fn the_greatest_numbers_stay_inside_too() {
+        let greatest = |drawing: Drawing| Drawing {
+            padding: [Length::Points(MOST_POINTS), Length::Vw(MOST_SHARE), Length::Percent(MOST_SHARE), Length::Vh(MOST_SHARE)],
+            ..gaps(MOST_POINTS, drawing)
+        };
+        let mut view = greatest(drawing(&["100000", "10000vw", "auto"], &["10000%", "auto"], "x y z\nx y w", &[]));
+        for _ in 0..3 {
+            view = greatest(drawing(&["auto", "100000", "10000%", "100000fr", "0.001fr"], &["auto", "10000vh"], "g a b c d\ng a b c d", &[("g", view)]));
+        }
+        for side in [1.0, 900.0, 100_000.0] {
+            let placed = arrange(&view, window(side, side), Vec2::splat(side), &mut |_, _| Vec2::splat(1e9));
+            assert_eq!(placed.len(), 19);
+            for p in placed {
+                assert!(window(side, side).expand(side * 1e-5).contains_rect(p.rect), "{side}: {} {:?}", p.cell.name, p.rect);
+            }
         }
     }
 }

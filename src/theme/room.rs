@@ -206,9 +206,8 @@ impl Inside {
     }
 }
 
-/// Not the sum times the level: it can be infinite, and that times 0 is not a number.
 fn padding_at(level: Level, padding: [f32; 2]) -> f32 {
-    padding.map(|length| length * level.min(1.0)).iter().sum()
+    padding.iter().sum::<f32>() * level.min(1.0)
 }
 
 /// The tracks in `range` that are there. What takes the rest anyway grows first, then what is measured.
@@ -333,9 +332,9 @@ mod tests {
     }
 
     #[test]
-    fn a_length_at_the_end_of_f32_takes_no_room_from_the_page() {
+    fn the_greatest_length_takes_no_room_from_the_page() {
         let window = vec2(960.0, 600.0);
-        let huge = Length::Points(3e38);
+        let huge = Length::Points(100_000.0);
         let main = "rows = [300, \"1fr\", 60, 44]\nlayout = \"title\\ncontent\\ncontrols\\nsettings\"";
         let mut padded = drawing(main);
         padded.padding = [huge; 4];
