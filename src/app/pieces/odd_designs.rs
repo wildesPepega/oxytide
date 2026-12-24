@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use eframe::egui::{pos2, vec2, Event, PointerButton, Rect, Shape, Vec2};
 
 use super::font_texture::TEXTURE_LIMIT;
+use super::page_room::LOOKED;
 use super::Drawer;
 use crate::app::settings_view::SCALES;
 use crate::app::test_app::{Drawn, TestApp};
@@ -224,10 +225,20 @@ fn a_hundred_odd_designs_can_be_drawn() {
     let mut random = Random(SEED);
     let mut used = BTreeSet::new();
     let mut deep = 0;
-    for number in 0..100 {
+    let mut squeezed = 0;
+    let mut accepted = 0;
+    for number in 0..1000 {
+        if accepted == 100 {
+            break;
+        }
         let shape = format!("[shape]\nradius = {}\ngap = {}\nborder = {}\n", random.pick(&[0, 16, 64]), random.pick(&[0, 12, 64]), random.pick(&[0, 1, 8]));
         let text = format!("format = 2\nname = \"{number}\"\n{shape}{}{}", random.view("main", &mut used), random.view("detail", &mut used));
-        let design: Design = read(&text).unwrap_or_else(|problem| panic!("{problem} in\n{text}"));
+        let design: Design = match read(&text) {
+            Ok(design) => design,
+            Err(problem) if problem.to_string().contains(" points, ") => continue,
+            Err(problem) => panic!("{problem} in\n{text}"),
+        };
+        accepted += 1;
         deep += usize::from(text.contains("[main.group-3]"));
 
         let mut test = TestApp::new(WINDOWS[0]);
@@ -256,13 +267,26 @@ fn a_hundred_odd_designs_can_be_drawn() {
             test.app.profile_menu_open = random.one_in(3);
             check(&test.frame(vec![Event::PointerMoved(pointer)]), &text);
             let window = test.ctx.screen_rect().expand(0.01);
-            let places = [test.app.rects.settings, test.app.rects.controls];
+            let [page, play] = test.app.rects.needed;
+            let places = [test.app.rects.settings, test.app.rects.controls, page];
             assert!(places.iter().flatten().all(|rect: &Rect| window.contains_rect(*rect)), "{places:?} not in {window:?} in\n{text}");
+            assert_eq!(page.is_none(), test.app.shows_detail());
+            if let (Some(page), Some(play)) = (page, play) {
+                let size = test.ctx.screen_rect().size();
+                let (least_page, least_play) = ((size / 2.0).min(Vec2::splat(240.0)), (size / 4.0).min(vec2(42.0, 30.0)));
+                let is_enough = |rect: Rect, least: Vec2| rect.width() > least.x - 1.0 && rect.height() > least.y - 1.0;
+                assert!(is_enough(page, least_page), "round {round}: the page has {page:?} in {size:?} in\n{text}");
+                assert!(is_enough(play, least_play), "round {round}: play has {play:?} in {size:?} in\n{text}");
+                squeezed += usize::from(LOOKED.get() > 0);
+                LOOKED.set(0);
+            }
             let (full, [width, height]) = test.ctx.fonts(|fonts| (fonts.font_atlas_fill_ratio(), fonts.font_image_size()));
             assert!(full < 1.0 && width * height <= TEXTURE_LIMIT, "{full} of {width} x {height} in\n{text}");
         }
     }
     let all: BTreeSet<&str> = words_of::<Element>().filter(|word| *word != "content").collect();
     assert_eq!(used, all);
+    assert_eq!(accepted, 100);
     assert!(deep > 20, "only {deep} designs have several groups");
+    assert!(squeezed > 20, "only {squeezed} drawings were made smaller");
 }

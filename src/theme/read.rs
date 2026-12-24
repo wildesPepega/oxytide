@@ -1,15 +1,16 @@
 //! Reads a theme file of format 2. Every problem names its line.
 
 use std::collections::BTreeSet;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, OnceLock};
 
-use eframe::egui::Color32;
+use eframe::egui::{vec2, Color32, Vec2};
 use toml::de::DeTable;
 
 use super::color::{lerp_color, Duo};
 use super::fonts::{self, Family, FontChoice, Fonts};
 use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What};
+use super::room;
 use super::old::{self, CustomTheme};
 use super::parts::{
     Click, ColorRef, Element, Font, GroupStyle, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
@@ -327,7 +328,7 @@ impl<'a> Reader<'a> {
             large_sizes: Vec::new(),
         };
         let mut wide = self.drawing(&mut walk, &section, None, 0)?;
-        self.check_required(&walk, &section, None, &wide)?;
+        self.check_required(&walk, &section, None, &wide, f32::INFINITY)?;
         let mut narrow = self.narrow(&mut walk)?;
         if name == "main" {
             default_clicks(&mut wide);
@@ -367,72 +368,93 @@ impl<'a> Reader<'a> {
             }
             let wide = walk.section.clone();
             let drawing = self.drawing(walk, &wide, Some(&section), 0)?;
-            self.check_required(walk, &wide, Some(&section), &drawing)?;
+            self.check_required(walk, &wide, Some(&section), &drawing, below)?;
             narrow.push((below, drawing));
         }
         narrow.sort_by(|(a, _), (b, _)| a.total_cmp(b));
         Ok(narrow)
     }
 
-    /// Without these a theme could lock the user out.
+    /// Without these a theme could lock the user out. The windows for this `drawing` are narrower than `below`.
     fn check_required(
         &self,
         walk: &Walk<'a>,
         section: &Section<'a>,
         narrow: Option<&Section<'a>>,
         drawing: &Drawing,
+        below: f32,
     ) -> Read<()> {
         if walk.name != "main" {
             return Ok(());
         }
         type Test<'t> = &'t dyn Fn(&Piece) -> bool;
-        let required: [(&str, Test); 3] = [
-            ("no \"content\"", &|piece| piece.element == Element::Content),
-            ("no \"controls\" with a \"play\" button", &Piece::has_play),
-            ("neither \"nav\" nor \"settings\"", &|piece| matches!(piece.element, Element::Nav | Element::Settings)),
+        let [(is_page, page), (has_play, play)] = room::needed(vec2(below, f32::INFINITY));
+        let required: [(&str, Test, Vec2); 3] = [
+            ("no \"content\"", &is_page, page),
+            ("no \"controls\" with a \"play\" button", &has_play, play),
+            ("neither \"nav\" nor \"settings\"", &|piece| matches!(piece.element, Element::Nav | Element::Settings), Vec2::ZERO),
         ];
-        for (missing, test) in required {
+        for (missing, test, _) in required {
             if !has(drawing, test) {
                 let section = narrow.unwrap_or(section);
                 let at = section.get("layout").map_or(section.at, |layout| layout.key_at);
                 return Err(self.problem(at, format!("{} has {missing}", section.path)));
             }
         }
-        required.into_iter().try_for_each(|(_, test)| self.check_room(walk, section, narrow, drawing, test))
+        for (_, test, least) in required {
+            self.check_room(walk, section, narrow, drawing, &Needs { test, least, full: Vec2::INFINITY })?;
+        }
+        Ok(())
     }
 
-    /// One of the pieces that pass the `test` must not be in a track of size 0.
+    /// One of the pieces must be where it can get the room that it needs.
     fn check_room(
         &self,
         walk: &Walk<'a>,
         section: &Section<'a>,
         narrow: Option<&Section<'a>>,
         drawing: &Drawing,
-        test: &dyn Fn(&Piece) -> bool,
+        needs: &Needs,
     ) -> Read<()> {
+        let Needs { test, least, full } = *needs;
         let mut result = Ok(());
         for cell in drawing.cells.iter().filter(|cell| cell_has(cell, test)) {
-            let tracks = [("column", "columns", &drawing.columns, &cell.columns), ("row", "rows", &drawing.rows, &cell.rows)];
-            let nothing = tracks.into_iter().find(|(.., sizes, own)| sizes[(*own).clone()].iter().all(Size::is_nothing));
-            let found = match (nothing, &cell.what) {
-                (Some((kind, key, _, own)), what) => {
+            let most = |sizes: &[Size], own: &Range<usize>, gap: Length, full: f32| {
+                let tracks: f32 = sizes[own.clone()].iter().map(|size| size.most(full)).sum();
+                // Otherwise `inf * 0`.
+                let gaps = if own.len() > 1 && tracks > 0.0 { gap.most(full) * (own.len() - 1) as f32 } else { 0.0 };
+                (tracks + gaps).min(full)
+            };
+            let room = vec2(
+                most(&drawing.columns, &cell.columns, drawing.column_gap, full.x),
+                most(&drawing.rows, &cell.rows, drawing.row_gap, full.y),
+            );
+            let tracks = [("column", "columns", &cell.columns, room.x, least.x), ("row", "rows", &cell.rows, room.y, least.y)];
+            let too_little = tracks.into_iter().find(|(.., room, least)| *room == 0.0 || room < least);
+            let found = match (too_little, &cell.what) {
+                (Some((kind, key, own, room, least)), what) => {
                     let own_entry = narrow.and_then(|narrow| narrow.get(key));
                     let at = match (own_entry.or_else(|| section.get(key)), narrow.and_then(|narrow| narrow.get("layout"))) {
                         (_, Some(layout)) if own_entry.is_none() => layout.key_at,
                         (Some(entry), _) => self.items(entry)?[own.start].value_at(),
                         (None, _) => section.at,
                     };
-                    let nobody = match what {
+                    let it = match what {
                         What::Piece(_) => "it".to_owned(),
                         What::Group(inner, _) => format!("the \"{}\" in it", name_of(inner, test).unwrap_or_default()),
                     };
-                    let text = format!("\"{}\" is in a {kind} of size 0, nobody could reach {nobody}", cell.name);
+                    let name = &cell.name;
+                    let text = if room == 0.0 {
+                        format!("\"{name}\" is in a {kind} of size 0, nobody could reach {it}")
+                    } else {
+                        format!("\"{name}\" is in a {kind} of at most {room} points, {it} needs {least}")
+                    };
                     Err(self.problem(at, text))
                 }
                 (None, What::Group(inner, _)) => {
                     let table = walk.section.get(&cell.name).and_then(Entry::table);
                     let section = Section { path: String::new(), table, at: walk.section.at };
-                    self.check_room(walk, &section, None, inner, test)
+                    self.check_room(walk, &section, None, inner, &Needs { full: room, ..*needs })
                 }
                 (None, What::Piece(_)) => Ok(()),
             };
@@ -476,7 +498,7 @@ impl<'a> Reader<'a> {
             cells.push(Cell { name, columns, rows, what });
         }
         self.check_fitted(walk, &cells, &columns, &rows)?;
-        Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells })
+        Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells, room: None })
     }
 
     fn tracks(
@@ -612,6 +634,14 @@ impl<'a> Reader<'a> {
         let text = format!("\"size\" is the third pair of font and size above {LARGE_TEXT} in this view, two are allowed");
         Err(self.problem(entry.value_at(), text))
     }
+}
+
+/// The room that one of the pieces that pass the `test` needs, in an area that is never larger than `full`.
+#[derive(Clone, Copy)]
+struct Needs<'t> {
+    test: &'t dyn Fn(&Piece) -> bool,
+    least: Vec2,
+    full: Vec2,
 }
 
 pub fn has(drawing: &Drawing, test: &dyn Fn(&Piece) -> bool) -> bool {
@@ -985,7 +1015,7 @@ settings
         for zero in ["\"0%\"", "\"0vh\"", "0.0", "\"clamp(0, 50%, 0)\"", "\"clamp(0, 0, 90)\""] {
             assert_eq!(rows(&format!("\"1fr\", \"60\", {zero}")), "line 10: \"settings\" is in a row of size 0, nobody could reach it", "{zero}");
         }
-        accepted("rows = [\"1fr\", \"clamp(10, 0, 90)\", \"auto\"]");
+        accepted("rows = [\"1fr\", \"auto\", \"clamp(10, 0, 90)\"]");
         assert_eq!(refused(&format!("{SMALL}columns = [\"0vw\"]")), "line 10: \"content\" is in a column of size 0, nobody could reach it");
 
         let bar = |more: &str| refused(&format!("{}{more}", SMALL.replace("controls", "bar")));
@@ -1003,6 +1033,43 @@ settings
         assert_eq!(refused(&both("rows = [\"1fr\", 60, 0, 0]")), "line 11: \"settings\" is in a row of size 0, nobody could reach it");
         read(&SMALL.replace("settings", ".\nsettings").replace("controls", "controls\ncontrols")).unwrap();
         accepted("[detail]\nlayout = \"controls\"\nrows = [0]");
+    }
+
+    #[test]
+    fn the_page_and_play_must_be_able_to_get_enough_room() {
+        let rows = |rows: &str| format!("rows = [{rows}]");
+        let page = |size: &str| format!("line 10: \"content\" is in a row of at most {size} points, it needs 240");
+        for (size, most) in [("40", "40"), ("\"clamp(0, 50%, 200)\"", "200"), ("\"clamp(9, 99, 200)\"", "99")] {
+            assert_eq!(small_refused(&rows(&format!("{size}, 60, 44"))), page(most), "{size}");
+        }
+        for size in ["240", "\"1vh\"", "\"50%\"", "\"clamp(240, 5, 300)\"", "\"clamp(0, 50%, 240)\"", "\"auto\""] {
+            accepted(&rows(&format!("{size}, 30, 1")));
+        }
+        assert_eq!(small_refused(&rows("\"1fr\",\n29, 44")), "line 11: \"controls\" is in a row of at most 29 points, it needs 30");
+        assert_eq!(small_refused("columns = [239]"), "line 10: \"content\" is in a column of at most 239 points, it needs 240");
+
+        let two_rows = SMALL.replace("content\n", "content\ncontent\n");
+        read(&format!("{two_rows}rows = [114, 114, 60, 44]\nrow_gap = 12")).unwrap();
+        assert_eq!(
+            refused(&format!("{two_rows}rows = [114, 114, 60, 44]\nrow_gap = 11")),
+            "line 11: \"content\" is in a row of at most 239 points, it needs 240"
+        );
+
+        let groups = |outer: &str, inner: &str| {
+            let text = SMALL.replace("content\n", "body\n");
+            format!("{text}rows = [{outer}, 60, 44]\n[main.body]\nlayout = \"content\"\nrows = [{inner}]")
+        };
+        read(&groups("480", "\"50%\"")).unwrap();
+        assert_eq!(refused(&groups("239", "\"1fr\"")), "line 10: \"body\" is in a row of at most 239 points, the \"content\" in it needs 240");
+        assert_eq!(refused(&groups("400", "\"50%\"")), "line 13: \"content\" is in a row of at most 200 points, it needs 240");
+        accepted("[detail]\nlayout = \"controls\"\nrows = [9]");
+    }
+
+    #[test]
+    fn a_narrow_drawing_needs_less_width_for_the_page() {
+        let narrow = |width: u32| format!("[[main.narrow]]\nbelow = 300\ncolumns = [{width}]");
+        accepted(&narrow(150));
+        assert_eq!(small_refused(&narrow(149)), "line 12: \"content\" is in a column of at most 149 points, it needs 150");
     }
 
     #[test]
@@ -1148,12 +1215,12 @@ settings
     fn a_narrow_drawing_takes_what_it_leaves_out_from_the_wide_one() {
         let text = SMALL.replace("content\ncontrols\nsettings", "settings content title\nsettings controls controls");
         let more = "columns = [\"40\", \"1fr\", \"90\"]\nrows = [\"1fr\", \"60\"]\npadding = 5\ncolumn_gap = 7\n\
-             [[main.narrow]]\nbelow = 900\nlayout = \"content controls settings\\ntitle title title\"\n\
+             [[main.narrow]]\nbelow = 900\nlayout = \"settings content controls\\ntitle title title\"\n\
              [[main.narrow]]\nbelow = 640\ncolumns = [\"30\", \"1fr\", \"50\"]\n";
         let main = read(&format!("{text}{more}")).unwrap().main;
         let [(_, small), (_, medium)] = &main.narrow[..] else { panic!("{:?}", main.narrow) };
 
-        assert_eq!(names(medium), ["content", "controls", "settings", "title"]);
+        assert_eq!(names(medium), ["settings", "content", "controls", "title"]);
         assert_eq!((&medium.columns, &medium.rows), (&main.wide.columns, &main.wide.rows));
 
         assert_eq!(small.columns, [Size::Fixed(Length::Points(30.0)), Size::Fr(1.0), Size::Fixed(Length::Points(50.0))]);
@@ -1370,7 +1437,7 @@ settings
         assert_eq!(small_refused(&format!("{narrow}columns = [9, 9]")), format!("line 12: {columns}"));
         let layout = "layout = \"content controls settings\"";
         assert_eq!(
-            small_refused(&format!("rows = [9, 9, 9]\n{narrow}{layout}")),
+            small_refused(&format!("rows = [300, 60, 9]\n{narrow}{layout}")),
             "line 13: \"rows\" has 3 entries, the layout has 1 rows"
         );
         let sizes = accepted(&format!("{narrow}{layout}")).main;
@@ -1383,7 +1450,7 @@ settings
 
     #[test]
     fn auto_of_a_name_must_find_it_in_the_same_drawing() {
-        accepted("rows = [\"auto(controls)\", 9, 9]");
+        accepted("rows = [\"1fr\", \"auto(controls)\", 9]");
         let problem = "\"auto(title)\" names nothing in this layout";
         let foot = "[main.foot]\nlayout = \"title\"";
         let text = SMALL.replace("settings\n", "settings\nfoot\n");
@@ -1391,7 +1458,7 @@ settings
 
         let text = SMALL.replace("settings\n", "settings\ntitle\n");
         let narrow = "[[main.narrow]]\nbelow = 900\nlayout = \"content\\ncontrols\\nsettings\\ncover\"";
-        assert_eq!(refused(&format!("{text}rows = [9, 9, 9, \"auto(title)\"]\n{narrow}")), format!("line 14: {problem}"));
+        assert_eq!(refused(&format!("{text}rows = [300, 60, 9, \"auto(title)\"]\n{narrow}")), format!("line 14: {problem}"));
     }
 
     #[test]

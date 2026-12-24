@@ -48,6 +48,18 @@ pub struct Drawing {
     pub align: Align,
     pub valign: Align,
     pub cells: Vec<Cell>,
+    /// Never from the file.
+    pub room: Option<Room>,
+}
+
+/// Makes room for what a view cannot do without.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Room {
+    /// The least length of every column, in points.
+    pub columns: Vec<f32>,
+    pub rows: Vec<f32>,
+    /// The share that `auto` gets of what it measures.
+    pub measured: f32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -81,9 +93,47 @@ impl Length {
         };
         points.min(f32::MAX)
     }
+
+    pub fn times(self, factor: f32) -> Self {
+        match self {
+            Length::Points(points) => Length::Points(points * factor),
+            Length::Vw(share) => Length::Vw(share * factor),
+            Length::Vh(share) => Length::Vh(share * factor),
+            Length::Percent(share) => Length::Percent(share * factor),
+        }
+    }
+
+    /// See [`Size::most`].
+    pub fn most(self, full: f32) -> f32 {
+        match self {
+            Length::Points(points) => points,
+            Length::Vw(share) | Length::Vh(share) | Length::Percent(share) if share == 0.0 => 0.0,
+            Length::Vw(_) | Length::Vh(_) => f32::INFINITY,
+            Length::Percent(share) => share / 100.0 * full,
+        }
+    }
 }
 
 impl Size {
+    /// `fr` and `auto` stay what they are.
+    pub fn times(&self, factor: f32) -> Self {
+        match self {
+            Size::Fixed(length) => Size::Fixed(length.times(factor)),
+            Size::Clamp(smallest, wanted, largest) => Size::Clamp(smallest.times(factor), wanted.times(factor), largest.times(factor)),
+            Size::Fr(_) | Size::Auto | Size::AutoOf(_) => self.clone(),
+        }
+    }
+
+    /// The most that it can be in any window, in an area that is never larger than `full`.
+    pub fn most(&self, full: f32) -> f32 {
+        let most = match self {
+            Size::Fixed(length) => length.most(full),
+            Size::Clamp(smallest, wanted, largest) => wanted.most(full).min(largest.most(full)).max(smallest.most(full)),
+            Size::Fr(_) | Size::Auto | Size::AutoOf(_) => full,
+        };
+        most.min(full)
+    }
+
     /// `None` for `fr` and `auto`, which depend on the other tracks.
     pub fn fixed(&self, full: f32, window: Vec2) -> Option<f32> {
         match self {
@@ -94,18 +144,6 @@ impl Size {
                 Some(wanted.min(largest).max(smallest))
             }
             Size::Fr(_) | Size::Auto | Size::AutoOf(_) => None,
-        }
-    }
-
-    /// In every window.
-    pub fn is_nothing(&self) -> bool {
-        let is_zero = |length: &Length| match length {
-            Length::Points(size) | Length::Vw(size) | Length::Vh(size) | Length::Percent(size) => *size == 0.0,
-        };
-        match self {
-            Size::Fixed(length) => is_zero(length),
-            Size::Clamp(smallest, wanted, largest) => is_zero(smallest) && (is_zero(wanted) || is_zero(largest)),
-            Size::Fr(_) | Size::Auto | Size::AutoOf(_) => false,
         }
     }
 
@@ -279,21 +317,25 @@ fn solve(drawing: &Drawing, area: Rect, window: Vec2, measure: &mut dyn FnMut(&C
 
     // Any number of tracks can name the same cell, and measuring a group measures all that is in it.
     let mut widths: Vec<Option<f32>> = vec![None; drawing.cells.len()];
-    let columns = solve_tracks(&drawing.columns, column_gap, x, drawing.align, window, |track, width| {
+    let room = drawing.room.as_ref();
+    let measured = room.map_or(1.0, |room| room.measured);
+    let column_sizes = Sizes { all: &drawing.columns, least: room.map_or(&[], |room| &room.columns), measured };
+    let row_sizes = Sizes { all: &drawing.rows, least: room.map_or(&[], |room| &room.rows), measured };
+    let columns = solve_tracks(&column_sizes, column_gap, x, drawing.align, window, |track, width| {
         let size = &drawing.columns[track];
         let cells = drawing.cells.iter().zip(&mut widths);
         cells
             .filter(|(cell, _)| size.is_measured_by(track, &cell.name, &cell.columns))
             .map(|(cell, known)| {
                 *known.get_or_insert_with(|| {
-                    let height = room_before_solving(&drawing.rows, &cell.rows, row_gap, y.span(), window);
+                    let height = room_before_solving(&row_sizes, &cell.rows, row_gap, y.span(), window);
                     size_of(cell, vec2(width, height), window, measure).x
                 })
             })
             .fold(0.0, f32::max)
     });
     let mut heights: Vec<Option<f32>> = vec![None; drawing.cells.len()];
-    let rows = solve_tracks(&drawing.rows, row_gap, y, drawing.valign, window, |track, height| {
+    let rows = solve_tracks(&row_sizes, row_gap, y, drawing.valign, window, |track, height| {
         let size = &drawing.rows[track];
         let cells = drawing.cells.iter().zip(&mut heights);
         cells
@@ -342,20 +384,65 @@ fn size_of(cell: &Cell, room: Vec2, window: Vec2, measure: &mut dyn FnMut(&Cell,
     }
 }
 
-/// The room in `tracks` as far as it is known before anything in this direction is measured.
-fn room_before_solving(sizes: &[Size], tracks: &Range<usize>, gap: f32, total: f32, window: Vec2) -> f32 {
-    let fixed = |sizes: &[Size]| sizes.iter().filter_map(|size| size.fixed(total, window)).sum::<f32>();
-    let own = &sizes[tracks.clone()];
-    if own.iter().all(|size| size.fixed(total, window).is_some()) {
-        return (fixed(own) + gap * (own.len() - 1) as f32).min(total);
+/// The columns or rows of a drawing.
+struct Sizes<'a> {
+    all: &'a [Size],
+    /// Empty if no track has one.
+    least: &'a [f32],
+    /// See [`Room::measured`].
+    measured: f32,
+}
+
+impl Sizes<'_> {
+    fn least(&self, track: usize) -> f32 {
+        self.least.get(track).copied().unwrap_or(0.0)
     }
-    let others = fixed(&sizes[..tracks.start]) + fixed(&sizes[tracks.end..]);
-    (total - others - gap * (sizes.len() - own.len()) as f32).max(0.0)
+
+    fn fixed(&self, track: usize, total: f32, window: Vec2) -> Option<f32> {
+        self.all[track].fixed(total, window).map(|length| length.max(self.least(track)))
+    }
+}
+
+/// The room in `tracks` as far as it is known before anything in this direction is measured.
+fn room_before_solving(sizes: &Sizes, tracks: &Range<usize>, gap: f32, total: f32, window: Vec2) -> f32 {
+    let fixed = |tracks: Range<usize>| tracks.filter_map(|track| sizes.fixed(track, total, window)).sum::<f32>();
+    let count = sizes.all.len();
+    if tracks.clone().all(|track| sizes.fixed(track, total, window).is_some()) {
+        return (fixed(tracks.clone()) + gap * (tracks.len() - 1) as f32).min(total);
+    }
+    let others = fixed(0..tracks.start) + fixed(tracks.end..count);
+    (total - others - gap * (count - tracks.len()) as f32).max(0.0)
+}
+
+/// What each `fr` track gets of `room`: its share, but not less than its least.
+fn share(sizes: &Sizes, room: f32) -> Vec<f32> {
+    let mut at_least = vec![false; sizes.all.len()];
+    loop {
+        let weight = |track: usize| match &sizes.all[track] {
+            Size::Fr(weight) if !at_least[track] => *weight,
+            _ => 0.0,
+        };
+        let tracks = 0..sizes.all.len();
+        let weights: f32 = tracks.clone().map(weight).sum();
+        let taken: f32 = tracks.clone().filter(|track| at_least[*track]).map(|track| sizes.least(track)).sum();
+        let left = (room - taken).max(0.0);
+        let lengths: Vec<f32> = tracks
+            .map(|track| match weight(track) {
+                0.0 => sizes.least(track),
+                weight => left * (weight / weights),
+            })
+            .collect();
+        let short: Vec<usize> = (0..lengths.len()).filter(|track| weight(*track) > 0.0 && lengths[*track] < sizes.least(*track)).collect();
+        if short.is_empty() {
+            return lengths;
+        }
+        short.into_iter().for_each(|track| at_least[track] = true);
+    }
 }
 
 /// `measure` gets an `auto` track and the room left for it.
 fn solve_tracks(
-    sizes: &[Size],
+    sizes: &Sizes,
     gap: f32,
     range: Rangef,
     align: Align,
@@ -363,17 +450,20 @@ fn solve_tracks(
     mut measure: impl FnMut(usize, f32) -> f32,
 ) -> Tracks {
     let total = range.span();
+    let count = sizes.all.len();
     let mut lengths: Vec<Option<f32>> =
-        sizes.iter().map(|size| Some(size.fixed(total, window).unwrap_or(0.0))).collect();
+        (0..count).map(|track| Some(sizes.fixed(track, total, window).unwrap_or_else(|| sizes.least(track)))).collect();
     let mut taken: f32 = lengths.iter().flatten().sum();
-    let mut there = sizes.len();
-    for (track, size) in sizes.iter().enumerate() {
+    let mut there = count;
+    for (track, size) in sizes.all.iter().enumerate() {
         if matches!(size, Size::Auto | Size::AutoOf(_)) {
-            let room = (total - taken - gap * (there - 1) as f32).max(0.0);
-            let length = measure(track, room);
+            let least = sizes.least(track);
+            let room = (total - (taken - least) - gap * (there - 1) as f32).max(0.0);
+            let length = measure(track, room).max(least);
             if length > 0.0 {
+                let length = (length * sizes.measured).max(least);
                 lengths[track] = Some(length);
-                taken += length;
+                taken += length - least;
             } else {
                 lengths[track] = None;
                 there -= 1;
@@ -384,19 +474,18 @@ fn solve_tracks(
     let needed = taken + gap * there.saturating_sub(1) as f32;
     let scale = if needed > total { total / needed } else { 1.0 };
     let left_over = (total - needed).max(0.0);
-    let weights: f32 = sizes.iter().map(|size| if let Size::Fr(weight) = size { *weight } else { 0.0 }).sum();
-    let (shared, unused) = if weights > 0.0 { (left_over, 0.0) } else { (0.0, left_over) };
+    let is_shared = |track: &usize| matches!(sizes.all[*track], Size::Fr(_));
+    let has_shares = (0..count).any(|track| is_shared(&track));
+    let (shared, unused) = if has_shares { (left_over, 0.0) } else { (0.0, left_over) };
+    let shares = share(sizes, shared + (0..count).filter(is_shared).map(|track| sizes.least(track)).sum::<f32>());
     let mut position = range.min
         + match align {
             Align::Start => 0.0,
             Align::Center => unused / 2.0,
             Align::End => unused,
         };
-    let spans = sizes.iter().zip(lengths).map(|(size, length)| {
-        let length = match size {
-            Size::Fr(weight) => shared * (weight / weights),
-            _ => length? * scale,
-        };
+    let spans = lengths.into_iter().enumerate().map(|(track, length)| {
+        let length = if is_shared(&track) { shares[track] } else { length? } * scale;
         let start = position;
         position += length + gap * scale;
         Some(Span { start, length })
@@ -439,6 +528,7 @@ mod tests {
             align: Align::Start,
             valign: Align::Start,
             cells: cells.collect(),
+            room: None,
         }
     }
 
@@ -738,6 +828,24 @@ mod tests {
             let placed = arrange(&view, window(100.0, 100.0), vec2(100.0, 100.0), &mut |_, _| Vec2::ZERO);
             assert_eq!(placed[0].rect, Rect::from_min_size(pos2(left, left), vec2(40.0, 40.0)));
         }
+    }
+
+    #[test]
+    fn a_track_is_never_shorter_than_its_least_length() {
+        let with_room = |sizes: [&str; 3], least: [f32; 3], measured: f32| {
+            let room = Some(Room { columns: least.into(), rows: vec![0.0], measured });
+            let view = gaps(10.0, Drawing { room, ..drawing(&sizes, &["1fr"], "a b c", &[]) });
+            across(&view, |_| 30.0).iter().map(|(name, left, right)| (name.to_string(), right - left)).collect::<Vec<_>>()
+        };
+        let named = |a: f32, b: f32, c: f32| vec![("a".to_owned(), a), ("b".to_owned(), b), ("c".to_owned(), c)];
+
+        assert_eq!(with_room(["1fr", "1fr", "2fr"], [0.0; 3], 1.0), named(20.0, 20.0, 40.0));
+        assert_eq!(with_room(["1fr", "1fr", "3fr"], [40.0, 0.0, 0.0], 1.0), named(40.0, 10.0, 30.0));
+        assert_eq!(with_room(["1fr", "1fr", "3fr"], [40.0, 12.0, 0.0], 1.0), named(40.0, 12.0, 28.0));
+        assert_eq!(with_room(["5", "20", "1fr"], [30.0, 0.0, 0.0], 1.0), named(30.0, 20.0, 30.0));
+        assert_eq!(with_room(["auto", "auto", "1fr"], [50.0, 0.0, 0.0], 1.0), named(50.0, 30.0, 0.0));
+        assert_eq!(with_room(["auto", "auto", "1fr"], [20.0, 0.0, 0.0], 0.5), named(20.0, 15.0, 45.0));
+        assert_eq!(with_room(["100", "1fr", "20"], [0.0, 40.0, 0.0], 1.0).len(), 3, "more than there is shrinks together");
     }
 
     #[test]

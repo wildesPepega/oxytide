@@ -11,6 +11,7 @@ mod more;
 mod odd_designs;
 #[cfg(test)]
 mod own_colors;
+mod page_room;
 mod player;
 mod queue;
 
@@ -35,6 +36,7 @@ pub use font_texture::{empty as empty_texture, used_rows, TEXTURE_LIMIT};
 pub use header::HEADER_HEIGHT;
 pub use large_text::LargeText;
 pub use more::menu_scroll;
+pub use page_room::PageRoom;
 pub use player::SeekDrag;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
@@ -58,6 +60,9 @@ pub struct PieceRects {
     extras: Extras,
     /// A "…" menu is open.
     pub menu_open: bool,
+    /// The page and the play button, inside their padding.
+    #[cfg(test)]
+    pub needed: [Option<Rect>; 2],
 }
 
 pub enum Want {
@@ -134,7 +139,17 @@ impl App {
             0.24,
             egui::emath::easing::cubic_in_out,
         );
-        let placed = self.arrange_with_menu(ui, drawing);
+        let mut placed = self.arrange_with_menu(ui, drawing);
+        let made = self.with_room_for_page(ui, drawing, &placed, true);
+        let drawing = made.as_deref().unwrap_or(drawing);
+        if made.is_some() {
+            placed = self.arrange_with_menu(ui, drawing);
+        }
+        self.page_room.forget_unused();
+        #[cfg(test)]
+        {
+            self.rects.needed = page_room::found(&placed, ui.ctx().screen_rect().size());
+        }
         self.find_search(ui.ctx(), &placed);
         if self.fit_texts(ui.ctx(), &placed) {
             self.start_texture_anew(ui.ctx(), drawing);

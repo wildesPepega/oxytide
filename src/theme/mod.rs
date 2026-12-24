@@ -9,6 +9,7 @@ pub mod old;
 pub mod parts;
 pub mod read;
 pub mod reader;
+pub mod room;
 #[cfg(test)]
 pub mod test_fonts;
 

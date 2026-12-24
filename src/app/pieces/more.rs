@@ -15,12 +15,14 @@ use crate::theme::reader::Word;
 use crate::theme::{look, popup_look, with_look};
 use crate::ui::{self, icons, pointer_on_hover, Icon};
 
-/// Less than this of an element cannot be used.
-const LEAST: Vec2 = Vec2::splat(16.0);
+/// Less than this of a button cannot be used: its icon would be cut off.
+const LEAST: Vec2 = Vec2::splat(ui::ICON_BUTTON);
+/// The same for a place to click on.
+const LEAST_PLACE: Vec2 = Vec2::splat(16.0);
 const LEAST_QUEUE: Vec2 = Vec2::splat(120.0);
 /// The covers, down to the first playlist.
 const LEAST_NAV: Vec2 = vec2(40.0, 160.0);
-const LEAST_SEARCH: Vec2 = vec2(100.0, 16.0);
+const LEAST_SEARCH: Vec2 = vec2(100.0, LEAST.y);
 /// With this share of their width the tabs can still be told apart.
 const LEAST_TABS: f32 = 0.75;
 /// The shortest slider of the volume.
@@ -38,7 +40,7 @@ pub struct Missing {
     pub nav: bool,
     /// In the view that is shown.
     pub settings: bool,
-    close: bool,
+    pub close: bool,
     /// Lyrics or credits, in the detail view.
     text: bool,
     /// Something that opens the detail view.
@@ -63,13 +65,25 @@ impl Missing {
 }
 
 /// Which of the `controls` have what the drawing leaves out in their "…" menu.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub enum Extras {
     #[default]
     None,
     In(String),
+    /// Only to find out how much room there would be.
+    Everywhere,
     /// No `controls` have room for it.
     Homeless,
+}
+
+impl Extras {
+    fn are_in(&self, name: &str) -> bool {
+        match self {
+            Extras::In(carrier) => carrier == name,
+            Extras::Everywhere => true,
+            Extras::None | Extras::Homeless => false,
+        }
+    }
 }
 
 /// What a "…" menu remembers from one frame to the next.
@@ -104,7 +118,7 @@ impl ButtonRow {
 
 impl App {
     pub(super) fn button_row(&self, ui: &Ui, name: &str, buttons: &[Button], room: f32) -> ButtonRow {
-        let has_extras = matches!(&self.rects.extras, Extras::In(carrier) if carrier == name);
+        let has_extras = self.rects.extras.are_in(name);
         let fits = |row: &ButtonRow| {
             let slider = if row.shown.contains(&Button::Volume) { LEAST_SLIDER } else { 0.0 };
             self.row_width(ui, row) + slider <= room + HAIR
@@ -160,9 +174,13 @@ impl App {
         let window = ui.ctx().screen_rect().size();
         let in_detail = self.shows_detail();
         let design = self.design.clone();
-        let hidden = if in_detail { &design.main } else { &design.detail }.drawing(ui.max_rect().width());
-        let outline = self.outline(ui, hidden);
-        let (main, in_main, in_detail_view) = if in_detail { (hidden, &outline[..], placed) } else { (drawing, placed, &outline[..]) };
+        let [main, detail_view] = [&design.main, &design.detail].map(|view| view.drawing(ui.max_rect().width()));
+        let mut outline = self.outline(ui, if in_detail { main } else { detail_view });
+        let made = if in_detail { self.with_room_for_page(ui, main, &outline, false) } else { None };
+        if let Some(made) = &made {
+            outline = self.outline(ui, made);
+        }
+        let (in_main, in_detail_view) = if in_detail { (&outline[..], placed) } else { (placed, &outline[..]) };
         let has_room = |placed: &[Placed], least: Vec2, test: &dyn Fn(&Piece) -> bool| with_room(placed, window, least, test).is_some();
         let element = |element: Element| move |piece: &Piece| piece.element == element;
 
@@ -170,7 +188,11 @@ impl App {
         let mut queue = has_room(in_main, LEAST_QUEUE, &element(Element::Queue));
         if !queue && !self.queue_open && has(main, &element(Element::Queue)) {
             self.queue_open = true;
-            let opened = if in_detail { self.outline(ui, main) } else { self.arranged(ui, main) };
+            let mut opened = if in_detail { self.outline(ui, main) } else { self.arranged(ui, main) };
+            let made = self.with_room_for_page(ui, main, &opened, !in_detail);
+            if let Some(made) = &made {
+                opened = if in_detail { self.outline(ui, made) } else { self.arranged(ui, made) };
+            }
             queue = has_room(&opened, LEAST_QUEUE, &element(Element::Queue));
             self.queue_open = false;
         }
@@ -182,7 +204,7 @@ impl App {
         let column = has_room(in_detail_view, LEAST_QUEUE, &|piece| piece.options == Options::Lyrics(LyricsStyle::Column));
         let text = tabs(TabsStyle::Drawer) || column && tabs(TabsStyle::Switch);
         let song = super::song_group(drawing);
-        let song = placed.iter().any(|Placed { cell, rect }| Some(cell.name.as_str()) == song && is_enough(rect.size(), LEAST));
+        let song = placed.iter().any(|Placed { cell, rect }| Some(cell.name.as_str()) == song && is_enough(rect.size(), LEAST_PLACE));
         let offered: Vec<Button> = self
             .rows(ui, placed)
             .flat_map(|(_, row)| if row.has_menu { [row.shown, row.hidden].concat() } else { row.shown })
@@ -198,18 +220,21 @@ impl App {
             detail: !in_detail && !opens_detail(drawing, placed, None),
             song: !song,
             settings_menu: !in_detail && !settings && !nav,
-            buttons: buttons.filter(|button| *button != Button::Play && !offered.contains(button)).collect(),
+            buttons: buttons.filter(|button| !offered.contains(button)).collect(),
         }
     }
 
     /// About where everything would be in a view that is not shown. Its texts are not laid out: egui would
     /// draw them into its font texture, and the first size of a font that it meets sets the line height of
     /// others.
-    fn outline<'d>(&mut self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
+    pub(super) fn outline<'d>(&mut self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
         let area = ui.max_rect();
         let window = ui.ctx().screen_rect().size();
-        // The names in it are those of another view.
-        let extras = std::mem::take(&mut self.rects.extras);
+        // The name in it is one of another view.
+        let extras = self.rects.extras.clone();
+        if extras != Extras::Everywhere {
+            self.rects.extras = Extras::None;
+        }
         let placed = arrange(drawing, area, area.size(), &mut |cell, room| {
             let What::Piece(piece) = &cell.what else { return Vec2::ZERO };
             let size = match (piece.element, &piece.options) {
@@ -238,7 +263,7 @@ impl App {
         let (_, rect) = ui.allocate_space(Vec2::splat(ui::ICON_BUTTON));
         let button = ui.interact(rect, id, egui::Sense::click());
         ui::paint_icon_button(ui, &button, Icon::More, Menu::load(ui.ctx(), id).bar.is_some());
-        let has_extras = matches!(&self.rects.extras, Extras::In(carrier) if carrier == name);
+        let has_extras = self.rects.extras.are_in(name);
         self.more_menu(&button, &row.hidden, has_extras);
     }
 
@@ -419,7 +444,7 @@ fn entry(ui: &mut Ui, enabled: bool, icon: &str, label: &str) -> bool {
 }
 
 /// The first element that passes the `test` and has at least this much room.
-fn with_room<'a, 'd>(placed: &'a [Placed<'d>], window: Vec2, least: Vec2, test: &dyn Fn(&Piece) -> bool) -> Option<&'a Placed<'d>> {
+pub(super) fn with_room<'a, 'd>(placed: &'a [Placed<'d>], window: Vec2, least: Vec2, test: &dyn Fn(&Piece) -> bool) -> Option<&'a Placed<'d>> {
     placed.iter().find(|Placed { cell, rect }| match &cell.what {
         What::Piece(piece) => test(piece) && is_enough(inside(*rect, &piece.style.padding, window).size(), least),
         What::Group(..) => false,
@@ -458,7 +483,7 @@ fn opens_detail(drawing: &Drawing, placed: &[Placed], around: Option<Click>) -> 
                 _ => false,
             };
             let room = super::place_of(placed, cell).map_or(Vec2::ZERO, |rect| rect.size());
-            is_free && piece.style.click.or(around) == Some(Click::Detail) && is_enough(room, LEAST)
+            is_free && piece.style.click.or(around) == Some(Click::Detail) && is_enough(room, LEAST_PLACE)
         }
     })
 }

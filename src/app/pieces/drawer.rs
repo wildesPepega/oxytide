@@ -110,12 +110,13 @@ fn drawer_header(ui: &mut Ui, title: &str) -> bool {
 mod tests {
     use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
+    use super::super::page_room::LOOKED;
     use super::super::tests::{glass, only, themed, WINDOW};
     use super::Drawer;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{Dialog, NowTab, View as Page};
     use crate::config::RepeatMode;
-    use crate::model::{CreditGroup, Lyrics};
+    use crate::model::{CreditGroup, Lyrics, SearchResults};
     use crate::theme::read::read;
     use crate::ui::icons;
 
@@ -133,6 +134,20 @@ mod tests {
 
     fn smallest() -> TestApp {
         with(SMALLEST, WINDOW)
+    }
+
+    /// Its page would be 0 points high without smaller rows.
+    fn squeezed(window: Vec2) -> TestApp {
+        let row = window.y / 2.0;
+        with(&SMALLEST.replace("rows = [\"1fr\", \"60\", \"44\"]", &format!("rows = [\"1fr\", {row}, {row}]")), window)
+    }
+
+    /// Whether all of a text that is exactly `label` can be seen on the page.
+    fn on_page(test: &mut TestApp, label: &str) -> bool {
+        let drawn = settled(test);
+        let window = Rect::from_min_size(Pos2::ZERO, test.window);
+        let page = test.app.rects.needed[0].unwrap().intersect(window).expand(1.0);
+        drawn.texts(label).iter().any(|text| page.contains_rect(*text))
     }
 
     fn detailed(design: &str, detail: &str) -> TestApp {
@@ -202,22 +217,30 @@ mod tests {
         ("home", |test| {
             test.app.view = Page::Search;
             settings_menu(test, "Home");
-            test.app.view == Page::Playlists && test.app.open_playlist.is_none()
+            test.app.view == Page::Playlists && test.app.open_playlist.is_none() && on_page(test, "Home") && on_page(test, "Your playlists")
         }),
         ("search", |test| {
             settings_menu(test, "Search");
             test.frame(vec![Event::Text("neon".into())]);
-            test.app.view == Page::Search && test.app.search_query == "neon"
+            test.app.view == Page::Search && test.app.search_query == "neon" && on_page(test, "neon")
         }),
         ("search with the keyboard", |test| {
             key(test, Key::F, Modifiers::COMMAND);
             test.frame(vec![Event::Text("neon".into())]);
-            test.app.view == Page::Search && test.app.search_query == "neon"
+            test.app.view == Page::Search && test.app.search_query == "neon" && on_page(test, "neon")
+        }),
+        ("the results of a search", |test| {
+            settings_menu(test, "Search");
+            test.frame(vec![Event::Text("neon".into())]);
+            test.app.results = Some(SearchResults { tracks: vec![song(41), song(42)], ..Default::default() });
+            on_page(test, "neon") && on_page(test, "Song 41")
         }),
         ("a playlist", |test| {
             settings_menu(test, "Playlists");
             choose(test, "Evening");
-            test.app.open_playlist.as_ref().is_some_and(|open| open.title == "Evening") && test.app.drawer.is_none()
+            test.app.open_playlist.as_ref().is_some_and(|open| open.title == "Evening")
+                && test.app.drawer.is_none()
+                && on_page(test, "Evening")
         }),
         ("a new playlist", |test| {
             settings_menu(test, "Playlists");
@@ -362,13 +385,130 @@ mod tests {
 
     #[test]
     fn the_smallest_theme_reaches_everything() {
-        let reached = |function: &Function| {
-            let mut test = smallest();
-            test.app.cfg.repeat = RepeatMode::Off;
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| function.1(&mut test))).unwrap_or(false)
+        for (theme, start) in [("smallest", smallest as fn() -> TestApp), ("squeezed", || squeezed(WINDOW))] {
+            let reached = |function: &Function| {
+                let mut test = start();
+                test.app.cfg.repeat = RepeatMode::Off;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| function.1(&mut test))).unwrap_or(false)
+            };
+            let missed: Vec<&str> = FUNCTIONS.iter().filter(|function| !reached(function)).map(|(name, _)| *name).collect();
+            assert!(missed.is_empty(), "{theme}: {} of {} cannot be reached: {missed:?}", missed.len(), FUNCTIONS.len());
+        }
+    }
+
+    /// The size of the page, and of the play button's `controls`.
+    fn rooms(test: &TestApp) -> [Vec2; 2] {
+        test.app.rects.needed.map(|rect| rect.unwrap().size())
+    }
+
+    #[test]
+    fn the_page_gets_its_room_from_rows_that_shrink_together() {
+        let mut test = squeezed(vec2(960.0, 600.0));
+        settled(&mut test);
+        let [page, play] = rooms(&test);
+        assert!((240.0..250.0).contains(&page.y), "enough, but not much more: {page:?}");
+        let settings = test.app.rects.settings.unwrap();
+        assert!((150.0..175.0).contains(&play.y), "both rows gave the same: {play:?}, {settings:?}");
+
+        test.window = vec2(960.0, 900.0);
+        settled(&mut test);
+        assert_eq!(rooms(&test).map(|room| room.y), [252.0, 300.0], "nothing is smaller than in the file");
+        test.window = vec2(300.0, 200.0);
+        settled(&mut test);
+        assert!((100.0..110.0).contains(&rooms(&test)[0].y), "half of a small window: {:?}", rooms(&test));
+    }
+
+    #[test]
+    fn sizes_that_a_text_measures_shrink_last() {
+        let theme = |title: u32| {
+            format!(
+                "rows = [\"1fr\", \"60\", \"auto\"]\npadding = 0\nrow_gap = 0\nlayout = \"content\\nbar\\ntitle\"\n\
+                 [main.title]\nsize = {title}\n[main.bar]\nlayout = \"controls settings\""
+            )
         };
-        let missed: Vec<&str> = FUNCTIONS.iter().filter(|function| !reached(function)).map(|(name, _)| *name).collect();
-        assert!(missed.is_empty(), "{} of {} cannot be reached: {missed:?}", missed.len(), FUNCTIONS.len());
+        let mut test = themed(&theme(100));
+        test.window = vec2(960.0, 400.0);
+        settled(&mut test);
+        let [page, play] = rooms(&test);
+        assert!(page.y >= 199.0 && play.y == 60.0, "it has room: {page:?}, {play:?}");
+
+        let mut test = themed(&theme(250));
+        test.window = vec2(960.0, 400.0);
+        settled(&mut test);
+        let [page, play] = rooms(&test);
+        assert!(page.y >= 199.0 && play.y >= 29.0, "the title gets less: {page:?}, {play:?}");
+    }
+
+    #[test]
+    fn a_page_in_a_group_gets_its_room_too() {
+        let mut test = themed(
+            "rows = [\"300\", \"1fr\"]\npadding = 0\nrow_gap = 0\nlayout = \"title\\nbody\"\n\
+             [main.body]\nlayout = \"content\\nbar\"\nrows = [\"1fr\", \"200\"]\nrow_gap = 0\npadding = 40\n[main.bar]\nlayout = \"controls settings\"",
+        );
+        test.window = vec2(960.0, 600.0);
+        settled(&mut test);
+        let [page, play] = rooms(&test);
+        assert!((240.0..250.0).contains(&page.y), "{page:?}");
+        assert!(page.x > 880.0 && play.y < 200.0, "the padding and the rows in the group shrink as well: {page:?}, {play:?}");
+    }
+
+    #[test]
+    fn a_drawing_with_enough_room_stays_as_it_is() {
+        let mut checked = 0;
+        let glass_windows = [(960.0, 600.0), (1080.0, 720.0), (1440.0, 900.0), (1920.0, 1080.0)];
+        let board_windows = [(860.0, 640.0), (960.0, 600.0), (1080.0, 720.0), (1440.0, 900.0), (1920.0, 1080.0)];
+        for (design, windows) in [(include_str!("../../theme/glass.toml"), &glass_windows[..]), (BOARD, &board_windows[..])] {
+            for window in windows {
+                for state in 0..8 {
+                    let mut test = TestApp::new((*window).into());
+                    test.pick(read(design).unwrap());
+                    [test.app.now_open, test.app.queue_open, test.app.cfg.sidebar_expanded] = [1, 2, 4].map(|bit| state & bit != 0);
+                    LOOKED.set(0);
+                    settled(&mut test);
+                    assert_eq!(LOOKED.get(), 0, "{window:?}, {state}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 72);
+    }
+
+    #[test]
+    fn an_unchanged_frame_does_not_look_for_a_factor_again() {
+        for detail in [false, true] {
+            let mut test = squeezed(vec2(960.0, 600.0));
+            test.app.now_open = detail;
+            settled(&mut test);
+            LOOKED.set(0);
+            settled(&mut test);
+            assert_eq!(LOOKED.get(), 0, "{detail}");
+            test.window.y -= 100.0;
+            test.frame(vec![]);
+            assert!(LOOKED.get() > 0, "{detail}: but in another window");
+        }
+    }
+
+    #[test]
+    fn the_menu_has_play_if_nothing_else_has() {
+        let mut test = detailed(SMALLEST, "layout = \"cover\\nclose\"");
+        test.app.loading = Some(2);
+        test.app.autoplay = true;
+        let drawn = choose(&mut test, MORE);
+        assert!(drawn.contains("Pause"), "the detail view has no play button");
+        choose(&mut test, "Pause");
+        assert!(!test.app.autoplay);
+
+        let mut test = smallest();
+        assert!(!choose(&mut test, MORE).contains("Pause"), "the bar has it");
+    }
+
+    #[test]
+    fn a_button_that_would_be_cut_off_is_offered_elsewhere() {
+        for (height, has_close) in [(29, false), (30, true)] {
+            let mut test = detailed(SMALLEST, &format!("rows = [\"1fr\", {height}]\npadding = 0\nlayout = \"cover\\nclose\""));
+            settled(&mut test);
+            assert_eq!(test.app.rects.missing.close, !has_close, "{height}");
+        }
     }
 
     #[test]
@@ -716,7 +856,7 @@ mod tests {
     #[test]
     fn the_queue_opens_in_the_main_view_if_that_has_room_for_it() {
         // The view, the window's height, and whether the queue has a place there.
-        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, true), (false, 250.0, false), (true, 250.0, false)] {
+        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, true), (false, 200.0, false), (true, 200.0, false)] {
             let mut test = with(BOARD, vec2(1440.0, height));
             test.app.now_open = detail;
             choose(&mut test, icons::QUEUE);

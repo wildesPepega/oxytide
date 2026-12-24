@@ -385,6 +385,10 @@ playhead = "34%"
 - If the fixed sizes do not fit the window, they shrink in proportion, so nothing
   ever ends up outside. If `controls` still gets too little room, it moves its
   last buttons into a "…" menu.
+- `content` always gets 240 × 240 points, or half the window if that is less, and
+  `controls` with `play` gets room for that button. If a drawing would leave them
+  less, its fixed sizes, gaps and padding shrink together until they have it, and
+  what `auto` measures shrinks only if that is not enough.
 
 ### What a click does
 
@@ -473,8 +477,9 @@ corner.
 A theme is refused if it has no `content`, no `controls` with `play`, or neither
 `nav` with settings nor `settings`. It is also refused if one of these, or a
 group with one of them, is in a column or row of size 0, in a narrow drawing as
-well. In addition, Ctrl + , opens the settings in
-every theme. This is a new shortcut.
+well. The same goes for `content` and `controls` with `play` in a column or row
+that is too small for them in every window, such as 40 points for the page. In
+addition, Ctrl + , opens the settings in every theme. This is a new shortcut.
 
 ### Colours and readability
 
