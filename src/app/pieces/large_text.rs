@@ -311,7 +311,7 @@ impl LargeText {
             font_texture::empty(ctx);
             self.held = letters;
         } else {
-            font_texture::draw(ctx, &new);
+            self.shapes.draw(ctx, &new);
             self.held.extend(new);
         }
         is_full
@@ -319,7 +319,7 @@ impl LargeText {
 
     /// In the order in which their room was worked out.
     pub fn draw_letters(&self, ctx: &egui::Context) {
-        font_texture::draw(ctx, &self.held);
+        self.shapes.draw(ctx, &self.held);
     }
 }
 

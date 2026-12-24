@@ -58,18 +58,6 @@ pub fn empty(ctx: &egui::Context) {
     });
 }
 
-/// Draws `letters` so that they take the room that [`Shapes::rows`] says.
-pub fn draw(ctx: &egui::Context, letters: &BTreeSet<Letter>) {
-    ctx.fonts(|fonts| {
-        // How full the current row is cannot be asked, but after a line across the texture the next one starts.
-        let width = fonts.font_image_size()[0];
-        fonts.texture_atlas().lock().allocate((width, 1));
-        for (family, size, letter) in letters {
-            fonts.glyph_width(&FontId::new(f32::from_bits(*size), family.clone()), *letter);
-        }
-    });
-}
-
 /// How wide and high letters are, as shares of the font size.
 #[derive(Default)]
 pub struct Shapes(BTreeMap<(FontFamily, char), Shape>);
@@ -105,15 +93,36 @@ impl Shapes {
         self.0[&(family.clone(), letter)].advance
     }
 
+    /// `letters` as [`Self::draw`] draws them, with their sizes in points. The one for missing letters comes
+    /// first, because egui draws it as soon as it uses a font in a size. The others go from high to low: where
+    /// one is narrower than it was measured, a row can start later than expected, but never get higher.
+    fn in_order<'a>(&self, letters: impl Iterator<Item = &'a Letter>) -> Vec<(&'a Letter, Vec2)> {
+        let sized = |letter: &'a Letter| (letter, self.0[&(letter.0.clone(), letter.2)].size * f32::from_bits(letter.1));
+        let mut letters: Vec<(&Letter, Vec2)> = letters.map(sized).collect();
+        letters.sort_by(|(a, a_size), (b, b_size)| (a.2 != MISSING).cmp(&(b.2 != MISSING)).then(b_size.y.total_cmp(&a_size.y)));
+        letters
+    }
+
+    /// Draws `letters` so that they take the room that [`Self::rows`] says.
+    pub fn draw(&self, ctx: &egui::Context, letters: &BTreeSet<Letter>) {
+        ctx.fonts(|fonts| {
+            // How full the current row is cannot be asked, but after a line across the texture the next one starts.
+            let width = fonts.font_image_size()[0];
+            fonts.texture_atlas().lock().allocate((width, 1));
+            for ((family, size, letter), _) in self.in_order(letters.iter()) {
+                fonts.glyph_width(&FontId::new(f32::from_bits(*size), family.clone()), *letter);
+            }
+        });
+    }
+
     /// The rows of the texture that `letters` fill, packed like egui does it: side by side, and a row is as
     /// high as its highest letter. `None` if one of them is wider than the texture, where egui panics.
     pub fn rows<'a>(&self, letters: impl Iterator<Item = &'a Letter>, texture: Texture) -> Option<usize> {
         // The line that `draw` begins with, and the row that it ends.
         let (mut x, mut above, mut height) = (0, 3, 0);
-        for (family, size, letter) in letters {
-            let pixels = f32::from_bits(*size) * texture.pixels_per_point;
+        for (_, size) in self.in_order(letters) {
             // egui rounds sizes to whole pixels, here and where the shape was measured.
-            let size = (self.0[&(family.clone(), *letter)].size * pixels * 1.01).ceil();
+            let size = (size * texture.pixels_per_point * 1.01).ceil();
             if size == Vec2::ZERO {
                 continue;
             }
@@ -163,13 +172,49 @@ mod tests {
                     // Something is in the current row already.
                     ctx.fonts(|fonts| fonts.layout_no_wrap("Some other text".into(), FontId::proportional(30.0), egui::Color32::WHITE));
                     let before = used_rows(ctx);
-                    draw(ctx, &all);
+                    shapes.draw(ctx, &all);
                     let used = used_rows(ctx) - before;
                     assert!(used <= expected, "{used} rows instead of {expected}: {size} at {pixels_per_point} in {width}");
                     assert!(expected as f32 <= used as f32 * 1.3 + 10.0, "{expected} rows expected for {used}: {size} at {pixels_per_point} in {width}");
                 });
             }
         }
+    }
+
+    #[test]
+    fn letters_are_counted_in_the_order_in_which_egui_draws_them() {
+        let letters: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÜß0123456789&?()|_".chars().collect();
+        let mut seed = 0x9e37_79b9_u64;
+        let mut below = |end: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % end
+        };
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        let input = egui::RawInput { max_texture_side: Some(2048), ..Default::default() };
+        let mut short = Vec::new();
+        let _ = ctx.run(input, |ctx| {
+            let families = [crate::ui::strong_family(), FontFamily::Proportional];
+            let mut shapes = Shapes::default();
+            shapes.learn(ctx, families.iter().flat_map(|family| letters.iter().chain(&ALWAYS).map(move |letter| (family, *letter))));
+            for set in 0..400 {
+                let mut all: BTreeSet<Letter> = BTreeSet::new();
+                for family in &families[..1 + below(2)] {
+                    let size = f32::to_bits((101 + below(300)) as f32);
+                    all.extend(ALWAYS.map(|letter| (family.clone(), size, letter)));
+                    all.extend((0..5 + below(12)).map(|_| (family.clone(), size, letters[below(letters.len())])));
+                }
+                let expected = shapes.rows(all.iter(), Texture::of(ctx)).unwrap();
+                empty(ctx);
+                let before = used_rows(ctx);
+                shapes.draw(ctx, &all);
+                let used = used_rows(ctx) - before;
+                if used > expected {
+                    short.push((set, used, expected));
+                }
+            }
+        });
+        assert!(short.is_empty(), "{} of 400 sets need more rows than expected: {short:?}", short.len());
     }
 
     #[test]
