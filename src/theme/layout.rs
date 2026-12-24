@@ -97,6 +97,18 @@ impl Size {
         }
     }
 
+    /// In every window.
+    pub fn is_nothing(&self) -> bool {
+        let is_zero = |length: &Length| match length {
+            Length::Points(size) | Length::Vw(size) | Length::Vh(size) | Length::Percent(size) => *size == 0.0,
+        };
+        match self {
+            Size::Fixed(length) => is_zero(length),
+            Size::Clamp(smallest, wanted, largest) => is_zero(smallest) && (is_zero(wanted) || is_zero(largest)),
+            Size::Fr(_) | Size::Auto | Size::AutoOf(_) => false,
+        }
+    }
+
     pub fn is_measured_by(&self, track: usize, name: &str, tracks: &Range<usize>) -> bool {
         match self {
             Size::Auto => *tracks == (track..track + 1),

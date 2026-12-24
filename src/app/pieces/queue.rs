@@ -2,7 +2,6 @@
 
 use eframe::egui::{self, RichText};
 
-use super::Want;
 use crate::app::{paint_cover, want_cover_ahead, App, Textures, COVER_ROW};
 use crate::model::Track;
 use crate::theme::look;
@@ -10,6 +9,13 @@ use crate::ui::{self, icons, pointer_on_hover};
 
 impl App {
     pub(super) fn piece_queue(&mut self, ui: &mut egui::Ui) {
+        if self.queue_panel(ui) {
+            self.queue_open = false;
+        }
+    }
+
+    /// The answer is whether the button to close it was clicked.
+    pub(super) fn queue_panel(&mut self, ui: &mut egui::Ui) -> bool {
         enum Act {
             Jump(usize),
             Remove(usize),
@@ -34,23 +40,16 @@ impl App {
                 ui.label(ui::display(RichText::new("Queue").size(18.0)));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-                pointer_on_hover(&resp);
-                let color = if resp.hovered() { look().text } else { look().text_dim };
-                ui::paint_icon(ui.painter(), rect.center(), icons::X, 17.0, color, egui::FontFamily::Proportional);
-                close = resp.clicked();
+                close = close_button(ui);
             });
         });
         ui.add_space(8.0);
         if let Some(t) = tab {
             self.jam_tab = t;
         }
-        if close {
-            self.wants.push(Want::Queue);
-        }
         if in_jam && self.jam_tab {
             self.jam_panel(ui);
-            return;
+            return close;
         }
 
         let upcoming = self.upcoming();
@@ -98,7 +97,16 @@ impl App {
             }
             None => {}
         }
+        close
     }
+}
+
+pub fn close_button(ui: &mut egui::Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    pointer_on_hover(&resp);
+    let color = if resp.hovered() { look().text } else { look().text_dim };
+    ui::paint_icon(ui.painter(), rect.center(), icons::X, 17.0, color, egui::FontFamily::Proportional);
+    resp.clicked()
 }
 
 enum QueueClick {

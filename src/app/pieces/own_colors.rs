@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{pos2, vec2, Color32, Event, Mesh, PointerButton, Pos2, Rect, Shape, TextureId, Vec2};
 
 use super::super::test_app::{song, Drawn, TestApp};
+use super::Drawer;
 use super::super::{DeviceCode, Dialog, NowTab, SettingsTab, View as Page};
 use crate::jam::seal::SenderId;
 use crate::model::{ActivityMonth, CreditGroup, Lyrics, Rewind, SearchResults};
@@ -264,6 +265,23 @@ const SCENES: &[Scene] = &[
         settle(test);
         test.app.credits = Some(vec![CreditGroup { role: "Producer".into(), people: vec![("Ann".into(), Some(1)), ("Bo".into(), None)] }]);
     }),
+    ("queue in the drawer", |test| in_drawer(test, Drawer::Queue)),
+    ("lyrics in the drawer", |test| {
+        in_drawer(test, Drawer::Text);
+        test.app.lyrics = Some(Lyrics { plain: "First line\nSecond line".into(), synced: vec![] });
+    }),
+    ("credits in the drawer", |test| {
+        in_drawer(test, Drawer::Credits);
+        test.app.credits = Some(vec![CreditGroup { role: "Producer".into(), people: vec![("Ann".into(), Some(1)), ("Bo".into(), None)] }]);
+    }),
+    ("library in the drawer", |test| in_drawer(test, Drawer::Library)),
+    ("more", |test| {
+        // Only a window this small has the menu in every theme.
+        test.window = vec2(300.0, 500.0);
+        test.app.now_open = true;
+        let more = settle(test).texts(crate::ui::icons::DOTS_THREE).last().map(|place| place.center());
+        test.click(more.expect("the button"));
+    }),
     ("rewind", |test| {
         let months = (1..=12).map(|month| ActivityMonth { year: 2026, month, title: "May".into(), streams: u64::from(month) * 40, artists: vec![(Default::default(), 9)] });
         test.app.view = Page::Rewind;
@@ -317,6 +335,11 @@ const SCENES: &[Scene] = &[
         test.app.device_code = Some(DeviceCode { user_code: "ABCDE".into(), uri: "https://link.tidal.com/ABCDE".into(), uri_complete: None });
     }),
 ];
+
+fn in_drawer(test: &mut TestApp, what: Drawer) {
+    test.app.open_drawer(what);
+    settle(test);
+}
 
 fn settings(test: &mut TestApp, tab: SettingsTab) {
     test.app.settings_open = true;
@@ -434,7 +457,7 @@ fn a_cover_on_a_background_of_its_own_forgets_the_reflection_of_the_theme_before
 fn every_text_can_be_read_under_the_pointer() {
     let mut wrong = BTreeSet::new();
     for (theme, design) in themes().into_iter().take(3) {
-        for (scene, set) in SCENES.iter().filter(|(name, _)| ["songs", "library", "settings menu", "song menu", "equalizer on", "create", "sign-in code"].contains(name)) {
+        for (scene, set) in SCENES.iter().filter(|(name, _)| ["songs", "library", "queue in the drawer", "library in the drawer", "more", "settings menu", "song menu", "equalizer on", "create", "sign-in code"].contains(name)) {
             let mut test = TestApp::new(WINDOW);
             test.pick(design.clone());
             settle(&mut test);

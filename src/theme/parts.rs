@@ -59,6 +59,11 @@ words!(
 words!(LyricsStyle { Column = "column", Line = "line" });
 
 words!(
+    /// Lyrics or credits: in the `lyrics` column of the view, or in the drawer.
+    TabsStyle { Switch = "switch", Drawer = "drawer" }
+);
+
+words!(
     /// The colours of a [`Look`](super::Look).
     Role {
         Background = "background",
@@ -169,6 +174,7 @@ pub enum Options {
     Controls(Vec<Button>),
     Content(Rows),
     Lyrics(LyricsStyle),
+    Tabs(TabsStyle),
 }
 
 impl Piece {
@@ -267,7 +273,9 @@ impl<'a> Reader<'a> {
             Element::Content => {
                 Ok(Options::Content(section.get("rows").map_or(Ok(Rows::Text), |entry| self.word(entry, &[]))?))
             }
-            Element::Tabs => one_way("style", "switch", &["drawer"]),
+            Element::Tabs => {
+                Ok(Options::Tabs(section.get("style").map_or(Ok(TabsStyle::Switch), |entry| self.word(entry, &[]))?))
+            }
             Element::Lyrics => {
                 Ok(Options::Lyrics(section.get("style").map_or(Ok(LyricsStyle::Column), |entry| self.word(entry, &[]))?))
             }

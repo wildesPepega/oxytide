@@ -459,8 +459,15 @@ A theme may leave elements out. Their functions stay reachable:
 - No `nav`: the settings menu has an entry "Playlists" that opens the wall. In a
   theme without a `flood` background the wall fades in instead of flowing.
 
+An element is left out if it is not in the drawing on the screen, which can be a
+narrow one, or if its area is too small to use. If no `controls` have room for
+the "…" button, its entries are in the settings menu. In a view without
+`settings` they are under a "…" button in the top right corner.
+
 A theme is refused if it has no `content`, no `controls` with `play`, or neither
-`nav` with settings nor `settings`. In addition, Ctrl + , opens the settings in
+`nav` with settings nor `settings`. It is also refused if one of these, or a
+group with one of them, is in a column or row of size 0, in a narrow drawing as
+well. In addition, Ctrl + , opens the settings in
 every theme. This is a new shortcut.
 
 ### Colours and readability

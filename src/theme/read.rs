@@ -287,7 +287,7 @@ impl<'a> Reader<'a> {
             large_sizes: Vec::new(),
         };
         let mut wide = self.drawing(&mut walk, &section, None, 0)?;
-        self.check_required(&walk, &section, &wide)?;
+        self.check_required(&walk, &section, None, &wide)?;
         let mut narrow = self.narrow(&mut walk)?;
         if name == "main" {
             default_clicks(&mut wide);
@@ -327,9 +327,7 @@ impl<'a> Reader<'a> {
             }
             let wide = walk.section.clone();
             let drawing = self.drawing(walk, &wide, Some(&section), 0)?;
-            if section.get("layout").is_some() {
-                self.check_required(walk, &section, &drawing)?;
-            }
+            self.check_required(walk, &wide, Some(&section), &drawing)?;
             narrow.push((below, drawing));
         }
         narrow.sort_by(|(a, _), (b, _)| a.total_cmp(b));
@@ -337,21 +335,73 @@ impl<'a> Reader<'a> {
     }
 
     /// Without these a theme could lock the user out.
-    fn check_required(&self, walk: &Walk<'a>, section: &Section<'a>, drawing: &Drawing) -> Read<()> {
+    fn check_required(
+        &self,
+        walk: &Walk<'a>,
+        section: &Section<'a>,
+        narrow: Option<&Section<'a>>,
+        drawing: &Drawing,
+    ) -> Read<()> {
         if walk.name != "main" {
             return Ok(());
         }
-        let missing = if !has(drawing, &|piece| piece.element == Element::Content) {
-            "no \"content\""
-        } else if !has(drawing, &Piece::has_play) {
-            "no \"controls\" with a \"play\" button"
-        } else if !has(drawing, &|piece| matches!(piece.element, Element::Nav | Element::Settings)) {
-            "neither \"nav\" nor \"settings\""
-        } else {
-            return Ok(());
-        };
-        let at = section.get("layout").map_or(section.at, |layout| layout.key_at);
-        Err(self.problem(at, format!("{} has {missing}", section.path)))
+        type Test<'t> = &'t dyn Fn(&Piece) -> bool;
+        let required: [(&str, Test); 3] = [
+            ("no \"content\"", &|piece| piece.element == Element::Content),
+            ("no \"controls\" with a \"play\" button", &Piece::has_play),
+            ("neither \"nav\" nor \"settings\"", &|piece| matches!(piece.element, Element::Nav | Element::Settings)),
+        ];
+        for (missing, test) in required {
+            if !has(drawing, test) {
+                let section = narrow.unwrap_or(section);
+                let at = section.get("layout").map_or(section.at, |layout| layout.key_at);
+                return Err(self.problem(at, format!("{} has {missing}", section.path)));
+            }
+        }
+        required.into_iter().try_for_each(|(_, test)| self.check_room(walk, section, narrow, drawing, test))
+    }
+
+    /// One of the pieces that pass the `test` must not be in a track of size 0.
+    fn check_room(
+        &self,
+        walk: &Walk<'a>,
+        section: &Section<'a>,
+        narrow: Option<&Section<'a>>,
+        drawing: &Drawing,
+        test: &dyn Fn(&Piece) -> bool,
+    ) -> Read<()> {
+        let mut result = Ok(());
+        for cell in drawing.cells.iter().filter(|cell| cell_has(cell, test)) {
+            let tracks = [("column", "columns", &drawing.columns, &cell.columns), ("row", "rows", &drawing.rows, &cell.rows)];
+            let nothing = tracks.into_iter().find(|(.., sizes, own)| sizes[(*own).clone()].iter().all(Size::is_nothing));
+            let found = match (nothing, &cell.what) {
+                (Some((kind, key, _, own)), what) => {
+                    let own_entry = narrow.and_then(|narrow| narrow.get(key));
+                    let at = match (own_entry.or_else(|| section.get(key)), narrow.and_then(|narrow| narrow.get("layout"))) {
+                        (_, Some(layout)) if own_entry.is_none() => layout.key_at,
+                        (Some(entry), _) => self.items(entry)?[own.start].value_at(),
+                        (None, _) => section.at,
+                    };
+                    let nobody = match what {
+                        What::Piece(_) => "it".to_owned(),
+                        What::Group(inner, _) => format!("the \"{}\" in it", name_of(inner, test).unwrap_or_default()),
+                    };
+                    let text = format!("\"{}\" is in a {kind} of size 0, nobody could reach {nobody}", cell.name);
+                    Err(self.problem(at, text))
+                }
+                (None, What::Group(inner, _)) => {
+                    let table = walk.section.get(&cell.name).and_then(Entry::table);
+                    let section = Section { path: String::new(), table, at: walk.section.at };
+                    self.check_room(walk, &section, None, inner, test)
+                }
+                (None, What::Piece(_)) => Ok(()),
+            };
+            if found.is_ok() {
+                return found;
+            }
+            result = result.and(found);
+        }
+        result
     }
 
     /// `section` holds the drawing; what `narrow` says goes first.
@@ -535,6 +585,13 @@ pub fn cell_has(cell: &Cell, test: &dyn Fn(&Piece) -> bool) -> bool {
     }
 }
 
+fn name_of<'d>(drawing: &'d Drawing, test: &dyn Fn(&Piece) -> bool) -> Option<&'d str> {
+    drawing.cells.iter().find_map(|cell| match &cell.what {
+        What::Group(inner, _) => name_of(inner, test),
+        What::Piece(piece) => test(piece).then_some(cell.name.as_str()),
+    })
+}
+
 /// A click on a free spot of the player, or on a cover, opens the detail view if the file does not say otherwise.
 fn default_clicks(drawing: &mut Drawing) {
     for cell in &mut drawing.cells {
@@ -563,7 +620,7 @@ mod tests {
     use super::super::layout::{arrange, Align, Cell, Length, Size, What};
     use super::super::old;
     use super::super::parts::{
-        Button, Click, ColorName, Drag, Element, Font, LyricsStyle, Note, Options, Piece, Role, Rows, Style, TextSize,
+        Button, Click, ColorName, Drag, Element, Font, LyricsStyle, Note, Options, Piece, Role, Rows, Style, TabsStyle, TextSize,
     };
     use super::*;
 
@@ -881,6 +938,44 @@ settings
     }
 
     #[test]
+    fn what_a_theme_needs_must_have_room() {
+        let rows = |rows: &str| refused(&format!("{SMALL}rows = [{rows}]"));
+        assert_eq!(rows("\"0\", \"60\", \"44\""), "line 10: \"content\" is in a row of size 0, nobody could reach it");
+        assert_eq!(rows("\"1fr\",\n0,\n\"44\""), "line 11: \"controls\" is in a row of size 0, nobody could reach it");
+        for zero in ["\"0%\"", "\"0vh\"", "0.0", "\"clamp(0, 50%, 0)\"", "\"clamp(0, 0, 90)\""] {
+            assert_eq!(rows(&format!("\"1fr\", \"60\", {zero}")), "line 10: \"settings\" is in a row of size 0, nobody could reach it", "{zero}");
+        }
+        accepted("rows = [\"1fr\", \"clamp(10, 0, 90)\", \"auto\"]");
+        assert_eq!(refused(&format!("{SMALL}columns = [\"0vw\"]")), "line 10: \"content\" is in a column of size 0, nobody could reach it");
+
+        let bar = |more: &str| refused(&format!("{}{more}", SMALL.replace("controls", "bar")));
+        assert_eq!(
+            bar("rows = [\"1fr\", 0, 44]\n[main.bar]\nlayout = \"controls\""),
+            "line 10: \"bar\" is in a row of size 0, nobody could reach the \"controls\" in it"
+        );
+        assert_eq!(
+            bar("[main.bar]\nlayout = \"title controls\"\ncolumns = [\"1fr\", 0]"),
+            "line 12: \"controls\" is in a column of size 0, nobody could reach it"
+        );
+
+        let both = |more: &str| format!("{}{more}", SMALL.replace("settings", "settings\nsettings-2"));
+        read(&both("rows = [\"1fr\", 60, 0, 44]")).unwrap();
+        assert_eq!(refused(&both("rows = [\"1fr\", 60, 0, 0]")), "line 11: \"settings\" is in a row of size 0, nobody could reach it");
+        read(&SMALL.replace("settings", ".\nsettings").replace("controls", "controls\ncontrols")).unwrap();
+        accepted("[detail]\nlayout = \"controls\"\nrows = [0]");
+    }
+
+    #[test]
+    fn a_narrow_drawing_must_give_them_room_too() {
+        let own = "[[main.narrow]]\nbelow = 900\nrows = [\"1fr\", \"60\", \"0\"]";
+        assert_eq!(small_refused(own), "line 12: \"settings\" is in a row of size 0, nobody could reach it");
+        let wide = format!("{}rows = [\"1fr\", \"0\", \"44\", 60]\n", SMALL.replace("content\n", "content\ntitle\n"));
+        read(&wide).unwrap();
+        let layout = "[[main.narrow]]\nbelow = 900\nlayout = \"\"\"\ncontent\nsettings\ntitle\ncontrols\n\"\"\"";
+        assert_eq!(refused(&format!("{wide}{layout}")), "line 14: \"settings\" is in a row of size 0, nobody could reach it");
+    }
+
+    #[test]
     fn a_view_needs_the_page() {
         assert_eq!(refused(&SMALL.replace("content\n", "")), "line 5: [main] has no \"content\"");
         assert_eq!(refused("format = 2\nname = \"x\"\n[main]\npadding = 3"), "line 3: [main] needs a \"layout\"");
@@ -1015,7 +1110,6 @@ settings
             key("main.settings", "color = \"flood\"", "flood"),
             key("colors", "flood = \"#123\"", "flood"),
             ("[colors]\nrecipe = \"duo\"\ntext = \"flood\"".to_owned(), 12, "flood".to_owned()),
-            ("[detail]\nlayout = \"tabs\"\n[detail.tabs]\nstyle = \"drawer\"".to_owned(), 13, "drawer".to_owned()),
         ];
         for (more, line, word) in cases {
             assert_eq!(small_refused(&more), format!("line {line}: \"{word}\" needs a newer version of Oxytide"), "{more}");
@@ -1453,7 +1547,10 @@ settings
             cover("size = \"fit\"").unwrap_err().to_string(),
             "line 13: \"fit\" is not the size of a cover, leave \"size\" out and it fills its area"
         );
-        detail("tabs", "style = \"switch\"").unwrap();
+        let tabs = |line: &str| piece(&detail("tabs", line).unwrap().detail.wide, "tabs").options.clone();
+        assert_eq!(tabs(""), Options::Tabs(TabsStyle::Switch));
+        assert_eq!(tabs("style = \"switch\""), Options::Tabs(TabsStyle::Switch));
+        assert_eq!(tabs("style = \"drawer\""), Options::Tabs(TabsStyle::Drawer));
 
         let lyrics = |line: &str| piece(&detail("lyrics", line).unwrap().detail.wide, "lyrics").options.clone();
         assert_eq!(lyrics(""), Options::Lyrics(LyricsStyle::Column));

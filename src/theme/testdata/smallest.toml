@@ -1,0 +1,33 @@
+format = 2
+name = "Smallest"
+author = "oxytide"
+description = "Nothing but what a theme must have."
+
+[colors]
+source = "fixed"
+recipe = "duo"
+dark = "#20242b"
+mid = "#4f7f8f"
+light = "#e9ecef"
+
+[main]
+background = "dark"
+padding = 12
+columns = ["1fr"]
+rows = ["1fr", "60", "44"]
+layout = """
+content
+controls
+settings
+"""
+
+[main.controls]
+buttons = ["play"]
+
+[detail]
+background = "dark"
+padding = 12
+layout = "controls"
+
+[detail.controls]
+buttons = ["play"]

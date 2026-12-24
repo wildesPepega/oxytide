@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use eframe::egui::{pos2, vec2, Event, PointerButton, Rect, Shape, Vec2};
 
 use super::font_texture::TEXTURE_LIMIT;
+use super::Drawer;
 use crate::app::settings_view::SCALES;
 use crate::app::test_app::{Drawn, TestApp};
 use crate::model::Lyrics;
@@ -22,6 +23,8 @@ const LENGTHS: &[&str] = &["0", "0.3", "3", "12.5", "40", "900", "5vh", "3vw", "
 const COVERS: &[&str] = &["0", "1", "56", "620", "9999", "80%", "clamp(180, 5%, 620)", "clamp(90vw, 5, 3vh)"];
 const FONTS: &[&str] = &["text", "strong", "display"];
 const BUTTONS: &[&str] = &["shuffle", "previous", "next", "repeat", "like", "volume", "queue"];
+const DRAWERS: &[Option<Drawer>] =
+    &[None, None, Some(Drawer::Queue), Some(Drawer::Jam), Some(Drawer::Text), Some(Drawer::Credits), Some(Drawer::Library)];
 const WINDOWS: &[Vec2] = &[
     vec2(1440.0, 900.0), vec2(960.0, 600.0), vec2(3840.0, 500.0), vec2(480.0, 1400.0), vec2(300.0, 200.0), vec2(90.0, 60.0), vec2(1.0, 1.0),
 ];
@@ -72,8 +75,9 @@ impl Random {
         lines
     }
 
-    /// `layout`, `columns` and `rows` of a grid that holds all of `names`. Nothing may measure the `fitted` ones.
-    fn grid(&mut self, names: &[String], fitted: &[String]) -> String {
+    /// `layout`, `columns` and `rows` of a grid that holds all of `names`. Nothing may measure the `fitted` ones,
+    /// and the `needed` ones must have some room.
+    fn grid(&mut self, names: &[String], fitted: &[String], needed: &[String]) -> String {
         let columns = 1 + self.below(4);
         let rows = names.len().div_ceil(columns) + self.below(3);
         let mut cells = vec![vec!["."; columns]; rows];
@@ -97,7 +101,9 @@ impl Random {
         let layout: Vec<String> = cells.iter().map(|row| row.join(" ")).collect();
         let mut text = format!("layout = \"\"\"\n{}\n\"\"\"\n", layout.join("\n"));
         let measured: Vec<&String> = names.iter().filter(|name| !fitted.contains(name)).collect();
-        let allowed: Vec<&str> = SIZES.iter().copied().filter(|size| *size != "auto" || measured.len() == names.len()).collect();
+        let is_needed = names.iter().any(|name| needed.contains(name));
+        let mut allowed = SIZES.to_vec();
+        allowed.retain(|size| (*size != "auto" || measured.len() == names.len()) && (*size != "0" || !is_needed));
         for (key, count) in [("columns", columns), ("rows", rows)] {
             let sizes: Vec<String> = (0..count)
                 .map(|_| if !measured.is_empty() && self.one_in(6) { format!("\"auto({})\"", self.pick(&measured)) } else { format!("\"{}\"", self.pick(&allowed)) })
@@ -111,8 +117,10 @@ impl Random {
         ["column_gap", "row_gap"].map(|key| format!("{key} = \"{}\"\n", self.pick(LENGTHS))).concat()
     }
 
-    /// Puts some of `names` into groups. The sections of the groups go to `sections`.
-    fn group(&mut self, view: &str, names: Vec<String>, fitted: &[String], depth: usize, groups: &mut usize, sections: &mut String) -> Vec<String> {
+    /// Puts some of `names` into groups. The sections of the groups go to `sections`, and a group with something
+    /// `needed` is needed as well.
+    #[allow(clippy::too_many_arguments)]
+    fn group(&mut self, view: &str, names: Vec<String>, fitted: &[String], needed: &mut Vec<String>, depth: usize, groups: &mut usize, sections: &mut String) -> Vec<String> {
         let mut top = Vec::new();
         let mut rest = names;
         while !rest.is_empty() {
@@ -123,8 +131,11 @@ impl Random {
             }
             *groups += 1;
             let name = format!("group-{groups}");
-            let inner = self.group(view, taken, fitted, depth + 1, groups, sections);
-            *sections += &format!("[{view}.{name}]\n{}{}{}", self.grid(&inner, fitted), self.gaps(), self.style());
+            let inner = self.group(view, taken, fitted, needed, depth + 1, groups, sections);
+            if inner.iter().any(|name| needed.contains(name)) {
+                needed.push(name.clone());
+            }
+            *sections += &format!("[{view}.{name}]\n{}{}{}", self.grid(&inner, fitted, needed), self.gaps(), self.style());
             top.push(name);
         }
         top
@@ -145,6 +156,7 @@ impl Random {
                 format!("{text}show = {:?}\n", &notes[..self.below(4)])
             }
             "lyrics" if self.one_in(2) => format!("{text}style = \"line\"\n"),
+            "tabs" => format!("style = \"{}\"\n", self.pick(&["switch", "drawer"])),
             "content" => format!("rows = \"{}\"\n", self.pick(&["text", "covers"])),
             "controls" => {
                 let mut buttons = BUTTONS.to_vec();
@@ -185,12 +197,13 @@ impl Random {
         let mut texts: Vec<(f32, &str)> = [1.0, 10.5, 28.0, 100.0, large, 400.0].map(|size| (size, self.pick(FONTS))).into();
         texts.truncate(6 - fitted.len());
         let mut sections: String = names.iter().map(|name| self.element(view, name, &texts, &fitted)).collect();
-        let top = self.group(view, names, &fitted, 0, &mut 0, &mut sections);
+        let mut needed = ["content", "controls", "settings"].map(str::to_owned).to_vec();
+        let top = self.group(view, names, &fitted, &mut needed, 0, &mut 0, &mut sections);
         let background = self.pick(&["cover", "fluid", "accent 20%"]);
         let padding = self.pick(LENGTHS);
-        let mut text = format!("[{view}]\nbackground = \"{background}\"\npadding = \"{padding}\"\n{}{}", self.grid(&top, &fitted), self.gaps());
+        let mut text = format!("[{view}]\nbackground = \"{background}\"\npadding = \"{padding}\"\n{}{}", self.grid(&top, &fitted, &needed), self.gaps());
         if self.one_in(2) {
-            text += &format!("[[{view}.narrow]]\nbelow = 700\n{}", self.grid(&top, &fitted));
+            text += &format!("[[{view}.narrow]]\nbelow = 700\n{}", self.grid(&top, &fitted, &needed));
         }
         text + &sections
     }
@@ -231,12 +244,16 @@ fn a_hundred_odd_designs_can_be_drawn() {
             test.app.queue_open = random.one_in(2);
             test.app.now_open = random.one_in(2);
             test.app.cfg.sidebar_expanded = random.one_in(2);
+            test.app.profile_menu_open = false;
+            test.app.drawer = random.pick(DRAWERS);
             if round == 5 {
                 test.app.current = None;
             }
             test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, "Alpha".into()), (99.0, "Beta".into())] });
             let pointer = pos2(random.below(1 + test.window.x as usize) as f32, random.below(1 + test.window.y as usize) as f32);
             check(&test.press(pointer, PointerButton::Primary), &text);
+            // Only now, or the click could sign out or change to the WinAMP look.
+            test.app.profile_menu_open = random.one_in(3);
             check(&test.frame(vec![Event::PointerMoved(pointer)]), &text);
             let window = test.ctx.screen_rect().expand(0.01);
             let places = [test.app.rects.settings, test.app.rects.controls];

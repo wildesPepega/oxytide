@@ -20,13 +20,22 @@ impl App {
     /// Liked songs first, then the user's own playlists. Collapsed
     /// it shows only the covers; the button on top slides the names in.
     pub(super) fn piece_nav(&mut self, ui: &mut egui::Ui) {
+        self.library_panel(ui, self.sidebar_t, false);
+    }
+
+    /// `t` is how far it is open. In the drawer it always is, and cannot be folded.
+    pub(super) fn library_panel(&mut self, ui: &mut egui::Ui, t: f32, in_drawer: bool) {
         let l = look();
-        let t = self.sidebar_t;
         let mut want_create = false;
         // home, above the library itself
         let at_home = self.view == View::Playlists && self.open_playlist.is_none() && !self.now_open;
-        if home_row(ui, at_home, t) {
+        if top_row(ui, icons::HOUSE, "Home", at_home, t).clicked() {
             self.go_home();
+        }
+        if self.rects.missing.settings && !self.rects.missing.nav && !in_drawer {
+            let settings = top_row(ui, icons::GEAR, "Settings", false, t);
+            self.settings_menu_button(&settings);
+            self.news_dot(ui, settings.rect);
         }
         ui.add_space(2.0);
         let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
@@ -38,19 +47,24 @@ impl App {
         // appear when the library is open.
         let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
         let button = egui::vec2(36.0, 36.0);
-        let (icon, tip) = if self.cfg.sidebar_expanded {
-            (icons::CARET_DOUBLE_LEFT, "Collapse library")
-        } else {
-            (icons::CARET_DOUBLE_RIGHT, "Expand library")
-        };
-        let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + LIBRARY_COLLAPSED / 2.0, row.center().y), button);
-        let toggle = ui::round_icon_button(ui, ui.id().with("toggle"), chevron, icon).on_hover_text(tip).clicked();
+        let mut toggle = false;
+        let mut title = (row.left() + 8.0, "Playlists");
+        if !in_drawer {
+            let (icon, tip) = if self.cfg.sidebar_expanded {
+                (icons::CARET_DOUBLE_LEFT, "Collapse library")
+            } else {
+                (icons::CARET_DOUBLE_RIGHT, "Expand library")
+            };
+            let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + LIBRARY_COLLAPSED / 2.0, row.center().y), button);
+            toggle = ui::round_icon_button(ui, ui.id().with("toggle"), chevron, icon).on_hover_text(tip).clicked();
+            title = (chevron.right() + 10.0, "Your library");
+        }
         if t > 0.3 {
             let fade = |c: Color32| color::with_alpha(c, (((t - 0.3) / 0.7).clamp(0.0, 1.0) * 255.0) as u8);
             ui.painter().text(
-                egui::pos2(chevron.right() + 10.0, row.center().y),
+                egui::pos2(title.0, row.center().y),
                 egui::Align2::LEFT_CENTER,
-                "Your library",
+                title.1,
                 egui::FontId::proportional(15.0),
                 fade(l.text),
             );
@@ -125,7 +139,7 @@ impl App {
             // Collapsed sidebar: a click opens, a second click on the *same*
             // playlist plays. (egui's own double click ignores which widget
             // was hit, so quick clicks on two playlists would count.)
-            if matches!(action, PlAction::Open) && self.sidebar_t < 0.5 {
+            if matches!(action, PlAction::Open) && t < 0.5 {
                 let again = self
                     .lib_click
                     .as_ref()
@@ -150,12 +164,12 @@ fn art_rect(row: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(row.min + egui::vec2((LIBRARY_COLLAPSED - side) / 2.0, 6.0), egui::Vec2::splat(side))
 }
 
-/// The home entry at the top of the library: a tile like the covers below it, with its name when open.
-fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
+/// An entry at the top of the library: a tile like the covers below it, with its name when open.
+fn top_row(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, reveal: f32) -> egui::Response {
     let l = look();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
     pointer_on_hover(&resp);
-    let resp = if reveal < 0.5 { resp.on_hover_text("Home") } else { resp };
+    let resp = if reveal < 0.5 { resp.on_hover_text(label) } else { resp };
     let hovered = ui.rect_contains_pointer(rect);
     if active {
         ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
@@ -169,18 +183,18 @@ fn home_row(ui: &mut egui::Ui, active: bool, reveal: f32) -> bool {
     ui.painter().rect_filled(art, l.round(8.0), fill);
     ui.painter().rect_stroke(art, l.round(8.0), egui::Stroke::new(l.border, if active { color::with_alpha(l.accent, 140) } else { l.edge }), egui::StrokeKind::Inside);
     let (color, family) = if active { (l.accent, ui::fill_family()) } else { (l.text, egui::FontFamily::Proportional) };
-    ui::paint_icon(ui.painter(), art.center(), icons::HOUSE, 24.0, l.ink(color, under), family);
+    ui::paint_icon(ui.painter(), art.center(), icon, 24.0, l.ink(color, under), family);
     if reveal > 0.05 {
         let fade = color::with_alpha(if active { l.accent } else { l.text }, (reveal.clamp(0.0, 1.0) * 255.0) as u8);
         ui.painter().text(
             egui::pos2(art.right() + 10.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            "Home",
+            label,
             egui::FontId::proportional(15.0),
             fade,
         );
     }
-    resp.clicked()
+    resp
 }
 
 /// One entry of the library: cover (with play button on hover and the

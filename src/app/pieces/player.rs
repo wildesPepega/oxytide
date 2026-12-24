@@ -2,7 +2,8 @@
 
 use eframe::egui::{self, Color32, Rect, RichText, Vec2, WidgetText};
 
-use super::{corner, text_size, Want};
+use super::more::{ButtonRow, LEAST_SLIDER};
+use super::{corner, text_size, Drawer, Want};
 use crate::app::{artist_links, paint_cover_r, title_link, App, COVER_NOW};
 use crate::config::RepeatMode;
 use crate::model::format_duration;
@@ -195,25 +196,36 @@ impl App {
         own.sum::<f32>() + buttons.windows(2).map(|pair| gap(pair[0], pair[1])).sum::<f32>()
     }
 
-    pub(super) fn controls_size(&self, ui: &egui::Ui, buttons: &[Button], room: f32) -> Vec2 {
-        let width = self.buttons_width(ui, buttons);
-        if !buttons.contains(&Button::Volume) {
+    /// The same with the "…" button.
+    pub(super) fn row_width(&self, ui: &egui::Ui, row: &ButtonRow) -> f32 {
+        self.buttons_width(ui, &row.shown) + if row.has_menu { row.menu_gap() + ui::ICON_BUTTON } else { 0.0 }
+    }
+
+    pub(super) fn controls_size(&self, ui: &egui::Ui, name: &str, buttons: &[Button], room: f32) -> Vec2 {
+        let row = self.button_row(ui, name, buttons, room);
+        let width = self.row_width(ui, &row);
+        if !row.shown.contains(&Button::Volume) {
             return egui::vec2(width, ui::PLAY_BUTTON);
         }
         // How wide the speaker is depends on the interface size, how long the slider is does not.
         let others = width - self.speaker_width(ui) + SPEAKER;
         // 18 points stay free, so that the buttons do not reach the ones beside them.
-        let slider = (room - others - 18.0).clamp(50.0, 120.0);
+        let slider = (room - others - 18.0).clamp(LEAST_SLIDER, 120.0);
         egui::vec2(width + slider, ui::PLAY_BUTTON)
     }
 
-    pub(super) fn piece_controls(&mut self, ui: &mut egui::Ui, buttons: &[Button]) {
-        let slider_w = (ui.max_rect().width() - self.buttons_width(ui, buttons)).max(50.0);
+    pub(super) fn piece_controls(&mut self, ui: &mut egui::Ui, name: &str, buttons: &[Button]) {
+        let row = self.button_row(ui, name, buttons, ui.max_rect().width());
+        let slider_w = (ui.max_rect().width() - self.row_width(ui, &row)).max(LEAST_SLIDER);
         let from_right = ui.layout().prefer_right_to_left();
         ui.spacing_mut().item_spacing.x = 0.0;
-        let mut buttons = buttons.to_vec();
+        let mut buttons = row.shown.clone();
         if from_right {
             buttons.reverse();
+            if row.has_menu {
+                self.more_button(ui, name, &row);
+                ui.add_space(row.menu_gap());
+            }
         }
         for (i, button) in buttons.iter().enumerate() {
             if i > 0 {
@@ -222,8 +234,7 @@ impl App {
             match button {
                 Button::Shuffle => {
                     let shuffle_on = self.shuffle_on();
-                    let shuffle_tip = if shuffle_on { "Shuffle off" } else { "Shuffle on" };
-                    if icon_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(shuffle_tip).clicked() {
+                    if icon_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(shuffle_tip(shuffle_on)).clicked() {
                         self.wants.push(Want::Shuffle);
                     }
                 }
@@ -251,17 +262,12 @@ impl App {
                 }
                 Button::Repeat => {
                     let repeat = self.repeat_mode();
-                    let repeat_tip = match repeat {
-                        RepeatMode::Off => "Repeat: off",
-                        RepeatMode::All => "Repeat: all",
-                        RepeatMode::One => "Repeat: this track",
-                    };
                     if icon_button(
                         ui,
                         Icon::Repeat(repeat == RepeatMode::One),
                         repeat != RepeatMode::Off,
                     )
-                    .on_hover_text(repeat_tip)
+                    .on_hover_text(repeat_tip(repeat))
                     .clicked()
                     {
                         self.wants.push(Want::Repeat);
@@ -285,15 +291,20 @@ impl App {
                     self.volume_slider(ui, slider_w);
                 }
                 Button::Queue => {
-                    if icon_button(ui, Icon::Queue, self.queue_open).on_hover_text("Queue").clicked() {
+                    let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) } else { self.queue_open };
+                    if icon_button(ui, Icon::Queue, is_open).on_hover_text("Queue").clicked() {
                         self.wants.push(Want::Queue);
                     }
                 }
             }
         }
+        if row.has_menu && !from_right {
+            ui.add_space(row.menu_gap());
+            self.more_button(ui, name, &row);
+        }
     }
 
-    fn mute_button(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn mute_button(&mut self, ui: &mut egui::Ui) {
         let mute_tip = if self.cfg.volume <= 0.0 { "Unmute (M)" } else { "Mute (M)" };
         let speaker = ui
             .add(egui::Label::new(self.speaker()).sense(egui::Sense::click()))
@@ -304,7 +315,7 @@ impl App {
         }
     }
 
-    fn volume_slider(&mut self, ui: &mut egui::Ui, slider_w: f32) {
+    pub(super) fn volume_slider(&mut self, ui: &mut egui::Ui, slider_w: f32) {
         let mut vol = self.cfg.volume;
         let slider = thin_slider(ui, &mut vol, slider_w)
             .on_hover_text(format!("{} %", (self.cfg.volume * 100.0).round() as i32));
@@ -416,8 +427,20 @@ fn is_fitted(piece: &Piece) -> bool {
     matches!(piece.style.size, Some(TextSize::Fitted(_)))
 }
 
+pub fn shuffle_tip(is_on: bool) -> &'static str {
+    if is_on { "Shuffle off" } else { "Shuffle on" }
+}
+
+pub fn repeat_tip(repeat: RepeatMode) -> &'static str {
+    match repeat {
+        RepeatMode::Off => "Repeat: off",
+        RepeatMode::All => "Repeat: all",
+        RepeatMode::One => "Repeat: this track",
+    }
+}
+
 /// The room between two neighbours.
-fn gap(left: Button, right: Button) -> f32 {
+pub fn gap(left: Button, right: Button) -> f32 {
     match (left, right) {
         (Button::Like, _) | (_, Button::Like) => 12.0,
         (Button::Volume, _) | (_, Button::Volume) => 8.0,

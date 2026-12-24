@@ -394,6 +394,11 @@ pub struct App {
     import: Option<ImportState>,
     import_job: u64,
     queue_open: bool,
+    drawer: Option<pieces::Drawer>,
+    /// What the drawer shows, also while it slides out.
+    drawer_content: Option<pieces::Drawer>,
+    /// The cursor belongs in the search field as soon as a view is drawn.
+    search_wanted: bool,
     /// Sidebar animation: 0 = covers only, 1 = with names.
     sidebar_t: f32,
     /// The search field that has the recent searches open.
@@ -451,6 +456,7 @@ pub struct App {
     lyrics: Option<Lyrics>,
     credits: Option<Vec<CreditGroup>>,
     lyrics_view: crate::lyrics::View,
+    drawer_lyrics: crate::lyrics::View,
     viz: [f32; VIZ_BARS],
     viz_ref: f32,
     design: Arc<Design>,
@@ -670,6 +676,9 @@ impl App {
             import: None,
             import_job: 0,
             queue_open: false,
+            drawer: None,
+            drawer_content: None,
+            search_wanted: false,
             sidebar_t: 0.0,
             search_popup: None,
             search_popup_rect: egui::Rect::NOTHING,
@@ -687,6 +696,7 @@ impl App {
             lyrics: None,
             credits: None,
             lyrics_view: crate::lyrics::View::default(),
+            drawer_lyrics: crate::lyrics::View::default(),
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
             design: glass().clone(),
@@ -1919,7 +1929,8 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
             self.previous();
         }
-        if pressed(Modifiers::COMMAND, Key::F) || pressed(Modifiers::NONE, Key::Slash) {
+        let find = pressed(Modifiers::COMMAND, Key::F) || pressed(Modifiers::NONE, Key::Slash);
+        if find && self.user.is_some() && self.winamp.is_none() {
             self.focus_search(ctx);
         }
         if pressed(Modifiers::NONE, Key::ArrowRight) {
@@ -1936,6 +1947,16 @@ impl App {
         }
         if pressed(Modifiers::NONE, Key::M) {
             self.toggle_mute();
+        }
+        if self.user.is_none() || self.winamp.is_some() || self.dialog.is_some() || self.settings_open {
+            return;
+        }
+        if pressed(Modifiers::COMMAND, Key::Comma) {
+            self.open_settings();
+        }
+        if pressed(Modifiers::NONE, Key::F) && self.current.is_some() {
+            self.now_open = !self.now_open;
+            self.drawer = None;
         }
     }
 
@@ -1990,8 +2011,14 @@ impl App {
         }
     }
 
-    fn push_history(&mut self) {
+    /// Takes away what lies over the page.
+    fn show_page(&mut self) {
         self.now_open = false;
+        self.drawer = None;
+    }
+
+    fn push_history(&mut self) {
+        self.show_page();
         self.forward_history.clear();
         let here = self.current_loc();
         self.history.push(here);
@@ -2015,7 +2042,7 @@ impl App {
     }
 
     fn restore_loc(&mut self, loc: Loc) {
-        self.now_open = false;
+        self.show_page();
         self.search_pending = None;
         match loc {
             Loc::Search => {
@@ -2058,13 +2085,13 @@ impl App {
         if self.view != View::Search {
             self.push_history();
         }
-        self.now_open = false;
+        self.show_page();
         self.view = View::Search;
         self.open_playlist = None;
     }
 
     fn open_artist(&mut self, id: u64, hint: Option<Artist>) {
-        self.now_open = false;
+        self.show_page();
         if self.view == View::Artist && self.current_artist == Some(id) {
             return;
         }
@@ -2599,6 +2626,7 @@ impl App {
         self.cover3d = crate::cover3d::Cover3d::default();
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
+        self.drawer_lyrics.clear();
         self.remember_position();
         self.maybe_save();
         crate::fsx::trim_heap();
@@ -2745,6 +2773,7 @@ impl App {
     }
 
     fn logout(&mut self) {
+        self.drawer = None;
         self.jam_leave(None);
         self.cfg.access_token.clear();
         self.cfg.refresh_token.clear();
@@ -2799,6 +2828,13 @@ impl App {
         })
     }
 
+    fn open_settings(&mut self) {
+        // Leave the sound server alone at startup and pick up newly connected devices.
+        self.audio.send(AudioCmd::ListDevices);
+        self.settings_open = true;
+        self.profile_menu_open = false;
+    }
+
     /// Spotify-style profile dropdown at the settings button.
     fn profile_menu(&mut self, ctx: &egui::Context) {
         let l = look();
@@ -2812,6 +2848,8 @@ impl App {
         let mut open_winamp = false;
         let mut logout = false;
         let (mut open_jam, mut start_jam, mut join_jam) = (false, false, false);
+        let (mut go_home, mut open_library, mut search) = (false, false, false);
+        let has_extras = self.extras_in_settings();
         let (in_jam, connecting) = (self.in_jam(), self.jam_connecting());
         let button = self.rects.profile_menu_button.unwrap_or_else(|| self.settings_place(ctx));
         let (pos, corner) = beside(button, ctx.screen_rect());
@@ -2827,59 +2865,83 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(210.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.vertical(|ui| {
-                                ui.label(ui::strong(RichText::new(&name).size(15.0)));
-                                ui.label(RichText::new(format!("Region {country}")).size(12.0).color(l.text_dim));
+                        let height = (ctx.screen_rect().height() - 48.0).max(0.0);
+                        pieces::menu_scroll(height).show(ui, |ui| {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.label(ui::strong(RichText::new(&name).size(15.0)));
+                                    ui.label(RichText::new(format!("Region {country}")).size(12.0).color(l.text_dim));
+                                });
                             });
+                            ui.add_space(4.0);
+                            ui.separator();
+                            if self.rects.missing.nav {
+                                go_home = menu_item(ui, icons::HOUSE, "Home").clicked();
+                                open_library = menu_item(ui, icons::PLAYLIST, "Playlists").clicked();
+                            }
+                            if self.rects.missing.search {
+                                search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
+                            }
+                            // the year in review: in December only
+                            let (year, month) = today();
+                            if month == 12 {
+                                let label = format!("Your {year} Rewind");
+                                let item = menu_item(ui, icons::SPARKLE, &label);
+                                if self.cfg.rewind_seen != year {
+                                    let dot = egui::pos2(item.rect.right() - 14.0, item.rect.center().y);
+                                    ui.painter().circle_filled(dot, 4.0, l.accent);
+                                }
+                                if item.clicked() {
+                                    open_rewind = true;
+                                }
+                            }
+                            if in_jam {
+                                let label = if self.rects.missing.queue { "Open the jam" } else { "Jam" };
+                                open_jam = menu_item(ui, icons::USERS_THREE, label).clicked();
+                            } else if connecting {
+                                ui.add_enabled_ui(false, |ui| menu_item(ui, icons::USERS_THREE, "Connecting to the jam…"));
+                            } else {
+                                start_jam = menu_item(ui, icons::USERS_THREE, "Start a jam").clicked();
+                                join_jam = menu_item(ui, icons::SIGN_IN, "Join a jam").clicked();
+                            }
+                            if menu_item(ui, icons::GEAR, "Settings").clicked() {
+                                open_settings = true;
+                            }
+                            if menu_item(ui, icons::LIGHTNING, "WinAMP look").clicked() {
+                                open_winamp = true;
+                            }
+                            if menu_item(ui, icons::SIGN_OUT, "Sign out").clicked() {
+                                logout = true;
+                            }
+                            if has_extras {
+                                ui.separator();
+                                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| self.more_entries(ui, &[], true));
+                            }
                         });
-                        ui.add_space(4.0);
-                        ui.separator();
-                        // the year in review: in December only
-                        let (year, month) = today();
-                        if month == 12 {
-                            let label = format!("Your {year} Rewind");
-                            let item = menu_item(ui, icons::SPARKLE, &label);
-                            if self.cfg.rewind_seen != year {
-                                let dot = egui::pos2(item.rect.right() - 14.0, item.rect.center().y);
-                                ui.painter().circle_filled(dot, 4.0, l.accent);
-                            }
-                            if item.clicked() {
-                                open_rewind = true;
-                            }
-                        }
-                        if in_jam {
-                            open_jam = menu_item(ui, icons::USERS_THREE, "Jam").clicked();
-                        } else if connecting {
-                            ui.add_enabled_ui(false, |ui| menu_item(ui, icons::USERS_THREE, "Connecting to the jam…"));
-                        } else {
-                            start_jam = menu_item(ui, icons::USERS_THREE, "Start a jam").clicked();
-                            join_jam = menu_item(ui, icons::SIGN_IN, "Join a jam").clicked();
-                        }
-                        if menu_item(ui, icons::GEAR, "Settings").clicked() {
-                            open_settings = true;
-                        }
-                        if menu_item(ui, icons::LIGHTNING, "WinAMP look").clicked() {
-                            open_winamp = true;
-                        }
-                        if menu_item(ui, icons::SIGN_OUT, "Sign out").clicked() {
-                            logout = true;
-                        }
                     });
             });
-        let clicked_away = ctx.input(|i| {
-            i.pointer.any_pressed()
-                && i.pointer.interact_pos().is_some_and(|p| {
-                    !area.response.rect.contains(p) && !button.contains(p)
-                })
-        });
-        if open_settings {
-            // Leave the sound server alone at startup and pick up newly connected devices.
-            self.audio.send(AudioCmd::ListDevices);
-            self.settings_open = true;
+        // The song's menu among the extras opens beside this one.
+        let in_submenu = |p| has_extras && ctx.layer_id_at(p).is_some_and(|layer| layer.order == egui::Order::Foreground);
+        let clicked_away = ctx.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.any_pressed()))
+            .is_some_and(|p| !area.response.rect.contains(p) && !button.contains(p) && !in_submenu(p));
+        let stays = |want: &pieces::Want| matches!(want, pieces::Want::Volume(_) | pieces::Want::Mute | pieces::Want::Repeat);
+        if !self.wants.is_empty() {
+            self.profile_menu_open = self.wants.iter().all(stays);
+            self.carry_out_wants();
+        }
+        if go_home {
             self.profile_menu_open = false;
+            self.go_home();
+        } else if open_library {
+            self.profile_menu_open = false;
+            self.open_drawer(pieces::Drawer::Library);
+        } else if search {
+            self.profile_menu_open = false;
+            self.focus_search(ctx);
+        } else if open_settings {
+            self.open_settings();
         } else if open_winamp {
             self.profile_menu_open = false;
             self.enter_winamp(ctx);
@@ -2891,8 +2953,7 @@ impl App {
             self.logout();
         } else if open_jam {
             self.profile_menu_open = false;
-            self.queue_open = true;
-            self.jam_tab = true;
+            self.open_jam();
         } else if start_jam {
             self.profile_menu_open = false;
             self.dialog = Some(Dialog::JamStart { name: String::new(), server: self.cfg.jam_server().to_string(), direct: self.cfg.jam_direct });
@@ -3068,6 +3129,10 @@ impl App {
     fn search_view(&mut self, ui: &mut egui::Ui) {
         ui.heading("Search");
         ui.add_space(4.0);
+        if self.rects.missing.search {
+            self.page_search(ui);
+            ui.add_space(8.0);
+        }
 
         if self.search_loading {
             ui.horizontal(|ui| {
@@ -3627,7 +3692,7 @@ impl App {
     }
 
     fn open_playlist_from(&mut self, pl: &Playlist) {
-        self.now_open = false;
+        self.show_page();
         let cached = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
             .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()));
         let same = self.view == View::Playlists
@@ -4556,8 +4621,13 @@ impl eframe::App for App {
         self.tick();
         self.prepare_hovered(ctx);
         self.prefetch_covers();
-        if self.shows_detail() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() {
-            self.now_open = false;
+        // an open "…" menu closes by itself
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !self.rects.menu_open {
+            if self.drawer.is_none() {
+                self.now_open &= !self.shows_detail();
+            } else if !self.settings_open && self.dialog.is_none() {
+                self.drawer = None;
+            }
         }
         self.viz = if self.playing {
             viz_bars(&self.eq_shared.spectrum(), &mut self.viz_ref, ctx.input(|i| i.stable_dt))
@@ -4734,6 +4804,7 @@ impl eframe::App for App {
         }
 
         self.auto_search(ctx);
+        self.drawer_ui(ctx);
         self.dialog_ui(ctx);
         self.profile_menu(ctx);
         self.settings_modal(ctx);
@@ -4742,7 +4813,7 @@ impl eframe::App for App {
 
         let interval = if self.playing && self.settings_open && self.settings_tab == SettingsTab::Equalizer {
             33
-        } else if self.playing && self.now_open {
+        } else if self.playing && (self.now_open || self.drawer == Some(pieces::Drawer::Text)) {
             16
         } else if self.playing || self.login_busy || self.playlists_loading {
             150

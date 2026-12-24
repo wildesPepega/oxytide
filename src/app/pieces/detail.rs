@@ -7,14 +7,15 @@ use eframe::egui::{self, Galley, RichText, Vec2};
 
 use super::header::top_tile;
 use super::player::picture_size;
-use super::{corner, Want};
+use super::{corner, Drawer, Want};
 use crate::app::{paint_cover_r, App, NowTab, COVER_NOW};
 use crate::lyrics::active_line;
 use crate::model::{Artist, Track};
 use crate::net::Cmd;
 use crate::theme::layout::Align;
 use crate::theme::look;
-use crate::theme::parts::Piece;
+use crate::theme::parts::{Options, Piece, TabsStyle};
+use crate::theme::read::has;
 use crate::ui::{self, icons, pointer_on_hover};
 
 pub const CLOSE: f32 = 38.0;
@@ -40,10 +41,17 @@ impl App {
         }
     }
 
-    pub(super) fn piece_tabs(&mut self, ui: &mut egui::Ui) {
-        let selected = usize::from(self.now_tab != NowTab::Lyrics);
-        if let Some(i) = ui::segmented(ui, ui.id().with("tabs"), &TABS.map(|(label, _)| label), selected) {
-            self.now_tab = TABS[i].1;
+    pub(super) fn piece_tabs(&mut self, ui: &mut egui::Ui, style: TabsStyle) {
+        let drawers = [Drawer::Text, Drawer::Credits];
+        let selected = match style {
+            TabsStyle::Switch => Some(usize::from(self.now_tab != NowTab::Lyrics)),
+            TabsStyle::Drawer => drawers.iter().position(|drawer| self.drawer == Some(*drawer)),
+        };
+        let clicked = ui::segmented(ui, ui.id().with("tabs"), &TABS.map(|(label, _)| label), selected);
+        match (clicked, style) {
+            (Some(i), TabsStyle::Switch) => self.now_tab = TABS[i].1,
+            (Some(i), TabsStyle::Drawer) => self.open_drawer(drawers[i]),
+            (None, _) => {}
         }
     }
 
@@ -80,8 +88,22 @@ impl App {
     }
 
     pub(super) fn piece_lyrics(&mut self, ui: &mut egui::Ui) {
+        let detail = self.design.detail.drawing(ui.ctx().screen_rect().width());
+        // Another theme may have had a switch, and nothing here would lead back from the credits.
+        let has_switch = has(detail, &|piece| piece.options == Options::Tabs(TabsStyle::Switch));
+        self.track_info(ui, if has_switch { self.now_tab } else { NowTab::Lyrics });
+    }
+
+    /// The same with a scroll position of its own: a column with other lyrics can lie beside the drawer.
+    pub(super) fn drawer_info(&mut self, ui: &mut egui::Ui, tab: NowTab) {
+        std::mem::swap(&mut self.lyrics_view, &mut self.drawer_lyrics);
+        self.track_info(ui, tab);
+        std::mem::swap(&mut self.lyrics_view, &mut self.drawer_lyrics);
+    }
+
+    fn track_info(&mut self, ui: &mut egui::Ui, tab: NowTab) {
         self.load_track_info();
-        match self.now_tab {
+        match tab {
             NowTab::Lyrics => {
                 if let Some(t) = self.lyrics_panel(ui) {
                     self.seek(t);
@@ -102,6 +124,7 @@ impl App {
             self.lyrics = None;
             self.credits = None;
             self.lyrics_view.clear();
+            self.drawer_lyrics.clear();
             if let Some(track_id) = id {
                 self.net.send(Cmd::LoadTrackInfo { track_id });
             }

@@ -1,10 +1,12 @@
 //! Draws a view of a theme: the grid says where, and one function per element says what.
 
 mod detail;
+mod drawer;
 mod font_texture;
 mod header;
 mod large_text;
 mod library;
+mod more;
 #[cfg(test)]
 mod odd_designs;
 #[cfg(test)]
@@ -28,10 +30,13 @@ use crate::theme::parts::{Click, Drag, Element, Font, GroupStyle, LyricsStyle, O
 use crate::theme::read::{cell_has, has, View};
 use crate::ui;
 
+pub use drawer::Drawer;
 pub use header::HEADER_HEIGHT;
 pub use large_text::LargeText;
+pub use more::menu_scroll;
 pub use player::SeekDrag;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
+use more::{Extras, Missing};
 
 /// Without its padding.
 const QUEUE_WIDTH: f32 = 310.0;
@@ -48,6 +53,10 @@ pub struct PieceRects {
     pub controls: Option<Rect>,
     /// A cover has the effects.
     pub effects: bool,
+    pub missing: Missing,
+    extras: Extras,
+    /// A "…" menu is open.
+    pub menu_open: bool,
 }
 
 pub enum Want {
@@ -62,6 +71,8 @@ pub enum Want {
     Queue,
     Detail,
     Jam,
+    Open(Drawer),
+    Settings,
     Track(Box<(Track, TrackAction)>),
     Artist(Artist),
     Album(Album),
@@ -119,12 +130,8 @@ impl App {
             0.24,
             egui::emath::easing::cubic_in_out,
         );
-        let placed = arrange(drawing, area, area.size(), &mut |cell, room| match &cell.what {
-            // The size of the frame before would only cost room in the font texture.
-            What::Piece(piece) if is_fit(piece) => self.measure(ui, piece, room),
-            What::Piece(piece) => self.measure(ui, &self.sized(&cell.name, piece), room),
-            What::Group(..) => Vec2::ZERO,
-        });
+        let placed = self.arrange_with_menu(ui, drawing);
+        self.find_search(ui.ctx(), &placed);
         if self.fit_texts(ui.ctx(), &placed) {
             self.start_texture_anew(ui.ctx(), drawing);
         }
@@ -133,14 +140,23 @@ impl App {
         let ground = window_ground(view.background);
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
-        for want in std::mem::take(&mut self.wants) {
-            self.carry_out(want);
-        }
+        self.corner_tiles(ui, &placed);
+        self.carry_out_wants();
         if !ui.input(|i| i.pointer.any_down()) {
             // The seek bar may be gone before the mouse button is let go.
             self.scrubbing = false;
             self.seek_drag = None;
         }
+    }
+
+    fn arranged<'d>(&self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
+        let area = ui.max_rect();
+        arrange(drawing, area, area.size(), &mut |cell, room| match &cell.what {
+            // The size of the frame before would only cost room in the font texture.
+            What::Piece(piece) if is_fit(piece) => self.measure(ui, &cell.name, piece, room),
+            What::Piece(piece) => self.measure(ui, &cell.name, &self.sized(&cell.name, piece), room),
+            What::Group(..) => Vec2::ZERO,
+        })
     }
 
     /// Whether the font texture was emptied for them.
@@ -269,7 +285,7 @@ impl App {
                 }
                 What::Piece(piece) => {
                     let piece = &*self.sized(&cell.name, piece);
-                    let size = self.measure(ui, piece, rect.size());
+                    let size = self.measure(ui, &cell.name, piece, rect.size());
                     if size == Vec2::ZERO {
                         continue;
                     }
@@ -296,7 +312,7 @@ impl App {
                     let opens = around.click == Some(Click::Detail) && around.hovered;
                     with_look(element_look(piece.style.color, around.ground_at(rect)), || {
                         ui::use_look(&mut child);
-                        self.draw_piece(&mut child, piece, rect, opens);
+                        self.draw_piece(&mut child, &cell.name, piece, rect, opens);
                     });
                 }
             }
@@ -310,12 +326,12 @@ impl App {
         }
         let (cell, piece) = mirrored_cover(drawing)?;
         let rect = place_of(placed, cell)?;
-        let cover = content_rect(rect, self.measure(ui, piece, rect.size()), piece, ui.ctx().screen_rect().size());
+        let cover = content_rect(rect, self.measure(ui, &cell.name, piece, rect.size()), piece, ui.ctx().screen_rect().size());
         Some((crate::cover3d::floor_below(cover), mirror(ground, self.cover_ends)))
     }
 
     /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
-    fn draw_piece(&mut self, ui: &mut Ui, piece: &Piece, cell: Rect, opens: bool) {
+    fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool) {
         match (&piece.element, &piece.options) {
             (Element::Content, Options::Content(rows)) => self.piece_content(ui, cell, *rows),
             (Element::Nav, _) => self.piece_nav(ui),
@@ -327,7 +343,7 @@ impl App {
             (Element::Artist, _) => self.piece_artist(ui, piece),
             (Element::Time, _) => self.piece_time(ui, piece),
             (Element::Status, Options::Status(show)) => self.piece_status(ui, piece, show),
-            (Element::Controls, Options::Controls(buttons)) => self.piece_controls(ui, buttons),
+            (Element::Controls, Options::Controls(buttons)) => self.piece_controls(ui, name, buttons),
             (Element::Seek, _) => self.piece_seek(ui),
             (Element::Queue, _) => self.piece_queue(ui),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Column)) => self.piece_lyrics(ui),
@@ -335,14 +351,14 @@ impl App {
                 let room = inside(cell, &piece.style.padding, ui.ctx().screen_rect().size()).size();
                 self.piece_sung_line(ui, piece, room);
             }
-            (Element::Tabs, _) => self.piece_tabs(ui),
+            (Element::Tabs, Options::Tabs(style)) => self.piece_tabs(ui, *style),
             (Element::Close, _) => self.piece_close(ui),
-            (Element::Content | Element::Cover | Element::Status | Element::Controls | Element::Lyrics, _) => {}
+            (Element::Content | Element::Cover | Element::Status | Element::Controls | Element::Lyrics | Element::Tabs, _) => {}
         }
     }
 
     /// What an element needs with its padding; zero if there is nothing of it now.
-    fn measure(&self, ui: &Ui, piece: &Piece, room: Vec2) -> Vec2 {
+    fn measure(&self, ui: &Ui, name: &str, piece: &Piece, room: Vec2) -> Vec2 {
         let window = ui.ctx().screen_rect().size();
         let inner = inside(Rect::from_min_size(Pos2::ZERO, room), &piece.style.padding, window).size();
         let text = |text: WidgetText| {
@@ -369,7 +385,7 @@ impl App {
             (Element::Status, Options::Status(show)) => {
                 self.status_text(ui, piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
             }
-            (Element::Controls, Options::Controls(buttons)) => self.controls_size(ui, buttons, inner.x),
+            (Element::Controls, Options::Controls(buttons)) => self.controls_size(ui, name, buttons, inner.x),
             (Element::Seek, _) => vec2(inner.x, 20.0),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner),
             (Element::Lyrics, _) if self.current.is_some() => inner,
@@ -416,6 +432,20 @@ impl App {
         Around { click, hovered, drag, ..around }
     }
 
+    pub(super) fn carry_out_wants(&mut self) {
+        for want in std::mem::take(&mut self.wants) {
+            self.carry_out(want);
+        }
+    }
+
+    pub(super) fn open_jam(&mut self) {
+        if self.rects.missing.queue {
+            return self.open_drawer(Drawer::Jam);
+        }
+        self.queue_open = true;
+        self.jam_tab = true;
+    }
+
     fn carry_out(&mut self, want: Want) {
         match want {
             Want::Play => self.toggle_play(),
@@ -426,11 +456,14 @@ impl App {
             Want::Volume(vol) => self.set_volume(vol),
             Want::Mute => self.toggle_mute(),
             Want::Like(id, liked) => self.set_liked(id, liked),
+            Want::Queue if self.rects.missing.queue => self.open_drawer(Drawer::Queue),
             Want::Queue => self.queue_open = !self.queue_open,
             Want::Detail => self.now_open = !self.now_open,
-            Want::Jam => {
-                self.queue_open = true;
-                self.jam_tab = true;
+            Want::Jam => self.open_jam(),
+            Want::Open(what) => self.open_drawer(what),
+            Want::Settings => {
+                self.profile_menu_open = true;
+                self.profile_menu_button = None;
             }
             Want::Track(chosen) => self.apply_track_action(chosen.0, chosen.1),
             Want::Artist(artist) => self.open_artist(artist.id, Some(artist)),
@@ -493,13 +526,6 @@ fn section(ui: &Ui, name: &str, style: &Style, fill: Option<Color32>, ground: Gr
 /// The same in both views, so that a control stays one when the detail view opens around it.
 fn piece_id(name: &str) -> Id {
     Id::new(("piece", name))
-}
-
-fn first(drawing: &Drawing, element: Element) -> Option<&str> {
-    drawing.cells.iter().find_map(|cell| match &cell.what {
-        What::Group(inner, _) => first(inner, element),
-        What::Piece(piece) => (piece.element == element).then_some(cell.name.as_str()),
-    })
 }
 
 fn corner(radius: Option<f32>) -> CornerRadius {

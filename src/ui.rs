@@ -556,6 +556,7 @@ pub enum Icon {
     /// Repeat; `true` when repeating a single track.
     Repeat(bool),
     Queue,
+    More,
 }
 
 pub const ICON_BUTTON: f32 = 30.0;
@@ -565,9 +566,14 @@ pub const PLAY_ICON: f32 = PLAY_BUTTON * 0.46;
 
 /// A flat transport icon button.
 pub fn icon_button(ui: &mut Ui, icon: Icon, active: bool) -> Response {
-    let l = look();
-    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON), Sense::click());
+    let (_, resp) = ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON), Sense::click());
     pointer_on_hover(&resp);
+    paint_icon_button(ui, &resp, icon, active);
+    resp
+}
+
+pub fn paint_icon_button(ui: &Ui, resp: &Response, icon: Icon, active: bool) {
+    let l = look();
     let color = if active || resp.is_pointer_button_down_on() {
         l.accent
     } else if resp.hovered() {
@@ -582,9 +588,9 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, active: bool) -> Response {
         Icon::Repeat(true) => (icons::REPEAT_ONCE, bold_family()),
         Icon::Repeat(false) => (icons::REPEAT, bold_family()),
         Icon::Queue => (icons::QUEUE, bold_family()),
+        Icon::More => (icons::DOTS_THREE, bold_family()),
     };
-    paint_icon(ui.painter(), rect.center(), glyph, BUTTON_ICON, color, family);
-    resp
+    paint_icon(ui.painter(), resp.rect.center(), glyph, BUTTON_ICON, color, family);
 }
 
 /// A filled circle, as square as the theme's corners are.
@@ -807,7 +813,8 @@ pub fn segmented_size(ui: &Ui, labels: &[&str]) -> egui::Vec2 {
 }
 
 /// Tabs in one glass capsule; the highlight slides to the chosen one. Returns the index clicked.
-pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) -> Option<usize> {
+pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into<Option<usize>>) -> Option<usize> {
+    let selected = selected.into();
     let l = look();
     let font = FontId::proportional(SEGMENT);
     let widths = segment_widths(ui, labels);
@@ -831,21 +838,25 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
     // where the segments are now, so it moves along with a window that changes size at once
     // instead of catching up with it (or starting from where it was last time)
     let last = slots.len().saturating_sub(1);
-    let at = ui.ctx().animate_value_with_time(id.with("at"), selected.min(last) as f32, 0.18);
-    let mark = match (slots.get(at.floor() as usize), slots.get(at.ceil() as usize)) {
-        (Some(a), Some(b)) => {
-            let f = at - at.floor();
-            Rect::from_min_max(
-                egui::pos2(egui::lerp(a.left()..=b.left(), f), a.top()),
-                egui::pos2(egui::lerp(a.right()..=b.right(), f), a.bottom()),
-            )
+    let mark = selected.map_or(Rect::NOTHING, |selected| {
+        let at = ui.ctx().animate_value_with_time(id.with("at"), selected.min(last) as f32, 0.18);
+        match (slots.get(at.floor() as usize), slots.get(at.ceil() as usize)) {
+            (Some(a), Some(b)) => {
+                let f = at - at.floor();
+                Rect::from_min_max(
+                    egui::pos2(egui::lerp(a.left()..=b.left(), f), a.top()),
+                    egui::pos2(egui::lerp(a.right()..=b.right(), f), a.bottom()),
+                )
+            }
+            _ => rect,
         }
-        _ => rect,
-    };
-    let p = ui.painter();
+    });
     let mark_fill = with_alpha(lerp_color(l.panel_solid, l.accent, 0.34), 255);
-    p.rect_filled(mark, l.pill(mark.height()), mark_fill);
-    p.rect_stroke(mark, l.pill(mark.height()), Stroke::new(l.border, with_alpha(l.accent, 150)), egui::StrokeKind::Inside);
+    if selected.is_some() {
+        let p = ui.painter();
+        p.rect_filled(mark, l.pill(mark.height()), mark_fill);
+        p.rect_stroke(mark, l.pill(mark.height()), Stroke::new(l.border, with_alpha(l.accent, 150)), egui::StrokeKind::Inside);
+    }
 
     let mut clicked = None;
     for (i, (slot, label)) in slots.iter().zip(labels).enumerate() {
@@ -855,7 +866,7 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: usize) ->
             clicked = Some(i);
         }
         let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
-        let ink = if i == selected {
+        let ink = if selected == Some(i) {
             l.accent
         } else if resp.hovered() {
             l.text

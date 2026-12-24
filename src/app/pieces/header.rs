@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
-use super::{first, piece_id};
+use super::piece_id;
 use crate::app::{App, REWIND_CALL_AFTER, REWIND_CALL_FOR, SEARCH_HINTS};
 use crate::link;
+use crate::theme::layout::{Placed, What};
 use crate::theme::parts::Element;
 use crate::theme::{color, look, popup_look, with_look};
 use crate::ui::{self, icons, pointer_on_hover};
@@ -17,6 +18,9 @@ pub const SEARCH_ICON: f32 = 17.0;
 /// The house and the gear.
 pub const TOP_ICON: f32 = 21.0;
 const FIELD: &str = "field";
+const PAGE_FIELD: &str = "search_page_field";
+/// As wide as it gets in Glass.
+const PAGE_FIELD_WIDTH: f32 = 520.0;
 
 impl App {
     pub(super) fn piece_home(&mut self, ui: &mut egui::Ui) {
@@ -29,23 +33,49 @@ impl App {
         }
     }
 
-    /// Puts the cursor into the search field, the first if the view has several.
-    pub fn focus_search(&self, ctx: &egui::Context) {
-        let drawing = self.shown_view(&self.design).drawing(ctx.screen_rect().width());
-        let Some(name) = first(drawing, Element::Search) else { return };
-        let id = piece_id(name).with(FIELD);
-        if !ctx.memory(|m| m.has_focus(id)) {
+    /// Puts the cursor into the search field, the first if the view has several. Which one that is, the next
+    /// drawing of a view says.
+    pub fn focus_search(&mut self, ctx: &egui::Context) {
+        self.search_wanted = true;
+        ctx.request_repaint();
+    }
+
+    pub(super) fn find_search(&mut self, ctx: &egui::Context, placed: &[Placed]) {
+        if !std::mem::take(&mut self.search_wanted) {
+            return;
+        }
+        self.drawer = None;
+        let id = if !self.rects.missing.search {
+            let is_search = |placed: &&Placed| matches!(&placed.cell.what, What::Piece(piece) if piece.element == Element::Search);
+            placed.iter().find(is_search).map(|field| piece_id(&field.cell.name).with(FIELD))
+        } else if self.shows_detail() {
+            self.go_search();
+            return self.focus_search(ctx);
+        } else {
+            self.go_search();
+            Some(egui::Id::new(PAGE_FIELD))
+        };
+        if let Some(id) = id.filter(|id| !ctx.memory(|m| m.has_focus(*id))) {
             ctx.memory_mut(|m| m.request_focus(id));
         }
     }
 
     pub(super) fn piece_search(&mut self, ui: &mut egui::Ui) {
+        self.search_field(ui, ui.max_rect(), ui.id().with(FIELD));
+    }
+
+    /// For the top of the search page, if the view has no field.
+    pub fn page_search(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width().min(PAGE_FIELD_WIDTH);
+        let (field, _) = ui.allocate_exact_size(egui::vec2(width, HEADER_HEIGHT), egui::Sense::hover());
+        self.search_field(ui, field, egui::Id::new(PAGE_FIELD));
+    }
+
+    fn search_field(&mut self, ui: &mut egui::Ui, field: egui::Rect, search_id: egui::Id) {
         let l = look();
         // One field drawn by hand: egui's own frame is switched off, so the
         // field never shows a second outline when it gets focus.
-        let search_id = ui.id().with(FIELD);
         let in_detail = self.shows_detail();
-        let field = ui.max_rect();
         let focused = ui.ctx().memory(|m| m.has_focus(search_id));
         let hovered = ui.rect_contains_pointer(field);
         let border = if focused {
@@ -137,15 +167,10 @@ impl App {
         let id = ui.id().with("button");
         let resp = ui.interact(settings_tile, id, egui::Sense::click());
         pointer_on_hover(&resp);
-        let open = self.profile_menu_open && self.profile_menu_button.is_none_or(|button| button == id);
+        let open = self.settings_menu_button(&resp);
         let color = if open { l.accent } else { l.text };
         top_tile(ui, settings_tile, resp.hovered(), open, icons::GEAR, TOP_ICON, color, egui::FontFamily::Proportional);
-        if self.update.available.is_some() || self.rewind_waiting() {
-            // a new version is waiting, or the year's Rewind
-            let dot = settings_tile.right_top() + egui::vec2(-8.0, 8.0);
-            ui.painter().circle_filled(dot, 5.5, l.panel_solid);
-            ui.painter().circle_filled(dot, 4.0, l.accent);
-        }
+        self.news_dot(ui, settings_tile);
         if self.rewind_waiting() {
             // the Rewind is there: three rings go out from the button once after the start
             let t = self.window_opened.elapsed().as_secs_f32() - REWIND_CALL_AFTER;
@@ -160,14 +185,30 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_secs_f32(-t));
             }
         }
-        if resp.on_hover_text("Settings").clicked() {
+        resp.on_hover_text("Settings");
+    }
+
+    /// A new version is waiting, or the year's Rewind.
+    pub(super) fn news_dot(&self, ui: &egui::Ui, button: egui::Rect) {
+        if self.update.available.is_some() || self.rewind_waiting() {
+            let dot = button.right_top() + egui::vec2(-8.0, 8.0);
+            ui.painter().circle_filled(dot, 5.5, look().panel_solid);
+            ui.painter().circle_filled(dot, 4.0, look().accent);
+        }
+    }
+
+    /// Whether the menu of this button was open before the click that it may have got.
+    pub(super) fn settings_menu_button(&mut self, button: &egui::Response) -> bool {
+        let open = self.profile_menu_open && self.profile_menu_button.is_none_or(|id| id == button.id);
+        if button.clicked() {
             self.profile_menu_open = !open;
-            self.profile_menu_button = Some(id);
+            self.profile_menu_button = Some(button.id);
         }
-        self.rects.settings.get_or_insert(settings_tile);
-        if self.profile_menu_button == Some(id) {
-            self.rects.profile_menu_button = Some(settings_tile);
+        self.rects.settings.get_or_insert(button.rect);
+        if self.profile_menu_button == Some(button.id) {
+            self.rects.profile_menu_button = Some(button.rect);
         }
+        open
     }
 }
 

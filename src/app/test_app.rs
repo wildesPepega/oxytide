@@ -94,7 +94,7 @@ impl TestApp {
         self.app.frame_at = Instant::now() - Duration::from_secs(1);
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
-        Drawn { shapes: output.shapes, repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay }
+        Drawn { window: self.window, shapes: output.shapes, repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay }
     }
 
     pub fn click(&mut self, pos: Pos2) -> Drawn {
@@ -125,6 +125,7 @@ pub fn song(id: u64) -> Track {
 
 /// What a frame has painted.
 pub struct Drawn {
+    pub window: Vec2,
     pub shapes: Vec<egui::epaint::ClippedShape>,
     /// How soon the app wants to draw again.
     pub repaint: Duration,
@@ -136,8 +137,13 @@ impl Drawn {
         self.find(|painted| painted == text)
     }
 
+    /// The same for every text with `part` in it.
+    pub fn containing(&self, part: &str) -> Vec<Rect> {
+        self.find(|painted| painted.contains(part))
+    }
+
     pub fn contains(&self, text: &str) -> bool {
-        !self.find(|painted| painted.contains(text)).is_empty()
+        !self.containing(text).is_empty()
     }
 
     fn find(&self, wanted: impl Fn(&str) -> bool) -> Vec<Rect> {

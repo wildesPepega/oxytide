@@ -78,6 +78,25 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 **Signing in:** Oxytide shows a code and opens TIDAL's login page in your browser; confirm there, and you are in. Your password never touches Oxytide, and your login stays on your computer (`settings.json` in `~/.config/oxytide/`, `%APPDATA%\oxytide\` or `~/Library/Application Support/oxytide/`).
 
 <details>
+<summary><b>Keyboard</b></summary>
+
+| | |
+| --- | --- |
+| Space | Play / pause |
+| Ctrl + → / Ctrl + ← | Next / previous song |
+| → / ← | Seek 10 seconds forward / back |
+| ↑ / ↓ | Volume up / down |
+| M | Mute |
+| Ctrl + F or / | Search |
+| Ctrl + , | Settings |
+| F | Open or leave the full-screen player |
+| Esc | Close what is on top: a menu, the drawer, the full-screen player |
+
+The keys work anywhere in the window, except while you type in a field.
+
+</details>
+
+<details>
 <summary><b>Command line</b></summary>
 
 | | |
