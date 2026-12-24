@@ -136,6 +136,10 @@ Debug builds have a demo mode with made-up music: `OXYTIDE_DEMO=1`. Use throwawa
 
 Oxytide can be restyled with **themes**: small text files, no code. A theme can change a few colours, or be a whole design with its own arrangement, fonts and corners. *Copy this theme* in *Settings → Appearance* gives you one to start from, and changes show up when you save the file. [API.md](API.md#whole-designs) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has more themes.
 
+<p align="center">
+  <img src="docs/screenshots/board.jpg" width="70%" alt="Board, a theme file from the examples: light and square, with the player bar at the top and the playlists on the right">
+</p>
+
 Release notes, with what changed in each version, are on the [releases page](https://github.com/wildesPepega/oxytide/releases).
 
 ## Credits
