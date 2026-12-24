@@ -34,6 +34,7 @@ impl App {
     /// `opens`: the pointer is where a click opens the detail view.
     pub(super) fn piece_cover(&mut self, ui: &mut egui::Ui, piece: &Piece, effects: bool, opens: bool) {
         let cover_rect = ui.max_rect();
+        self.main_has_large_cover |= !self.shows_detail() && picture_size(cover_rect) != COVER_NOW;
         // there is one plate in space: of several covers with effects the first gets it
         match self.current.as_ref().filter(|_| effects && !self.rects.effects).cloned() {
             Some(track) => {
@@ -456,6 +457,7 @@ mod tests {
     use super::Note;
     use crate::app::test_app::{song, TestApp};
     use crate::app::App;
+    use crate::net::Cmd;
     use crate::theme::read::read;
     use crate::transition::TransitionMode;
     use crate::ui::icons;
@@ -773,6 +775,34 @@ mod tests {
         let [before, after] = wheel_beside_the_speaker(&mut test);
         assert!(after.top() < before.top(), "the menu did not scroll: {before:?}, {after:?}");
         assert_eq!(test.app.cfg.volume, 0.8);
+    }
+
+    fn asks_for(test: &mut TestApp, id: u64, size: u32) -> bool {
+        test.frame(vec![]);
+        test.frame(vec![]);
+        let wanted = song(id).cover_url(size).unwrap();
+        std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::Image(url) if *url == wanted)).count() == 1
+    }
+
+    #[test]
+    fn a_large_cover_in_the_main_view_has_the_next_one_fetched_early() {
+        for (cover, is_large) in [("size = 300", true), ("size = 300\neffects = true", true), ("size = 100", false)] {
+            let mut test = themed(&format!("columns = [\"1fr\", \"300\"]\nrows = [\"300\", \"44\"]\nlayout = \"\"\"\ncontent cover\ncontrols settings\n\"\"\"\n[main.cover]\n{cover}"));
+            assert_eq!(asks_for(&mut test, 3, 750), is_large, "{cover}");
+        }
+    }
+
+    #[test]
+    fn glass_fetches_the_next_large_cover_only_in_the_detail_view() {
+        for (window, scale) in [(WINDOW, 1.0), (vec2(960.0, 600.0), 1.25)] {
+            let mut test = TestApp::new(window / scale);
+            assert!(!asks_for(&mut test, 3, 750), "{window:?}");
+            test.app.now_open = true;
+            assert!(asks_for(&mut test, 3, 750), "{window:?}");
+            test.app.now_open = false;
+            test.app.queue_index = 2;
+            assert!(!asks_for(&mut test, 4, 750), "{window:?}, closed again");
+        }
     }
 
     #[test]

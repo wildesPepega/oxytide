@@ -467,6 +467,8 @@ pub struct App {
     fonts: theme_fonts::ThemeFonts,
     /// Where this frame has drawn what other things keep to.
     rects: pieces::PieceRects,
+    /// The last frame had the main view with a cover that shows the 750-pixel picture.
+    main_has_large_cover: bool,
     /// What waits until the whole view is drawn, such as clicks on the player. Closing the detail view,
     /// seeking and searching happen at once.
     wants: Vec<pieces::Want>,
@@ -711,6 +713,7 @@ impl App {
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
             rects: pieces::PieceRects::default(),
+            main_has_large_cover: false,
             wants: Vec::new(),
             draws_view: false,
             settings_tab: SettingsTab::Playback,
@@ -2270,7 +2273,7 @@ impl App {
         // the next song's covers too: its transition starts the moment it does
         if let Some(next) = self.peek_next().and_then(|(i, _)| self.queue.get(i)) {
             urls.extend(next.cover_url(COVER_NOW));
-            if self.now_open {
+            if self.now_open || self.main_has_large_cover && self.winamp.is_none() {
                 urls.extend(next.cover_url(750));
             }
         }
@@ -4819,6 +4822,7 @@ impl App {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 self.rects = pieces::PieceRects::default();
+                self.main_has_large_cover = false;
                 if self.user.is_some() {
                     self.draw_view(ui, view);
                 } else {
