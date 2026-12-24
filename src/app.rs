@@ -449,7 +449,8 @@ pub struct App {
     design: Arc<Design>,
     /// Where this frame has drawn what other things keep to.
     rects: pieces::PieceRects,
-    /// What was clicked in the view, for when all of it is drawn.
+    /// What waits until the whole view is drawn, such as clicks on the player. Closing the detail view,
+    /// seeking and searching happen at once.
     wants: Vec<pieces::Want>,
     settings_tab: SettingsTab,
     /// The theme files.

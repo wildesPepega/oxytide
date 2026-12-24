@@ -14,8 +14,8 @@ use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::look;
-use crate::theme::parts::{Button, Click, Element, Font, GroupStyle, Options, Piece, Style, TextSize};
-use crate::theme::read::{has, View};
+use crate::theme::parts::{Click, Element, Font, GroupStyle, Options, Piece, Style, TextSize};
+use crate::theme::read::{cell_has, has, View};
 use crate::ui;
 
 pub use header::HEADER_HEIGHT;
@@ -79,7 +79,8 @@ impl App {
             What::Piece(piece) => self.measure(ui, piece, room),
             What::Group(..) => Vec2::ZERO,
         });
-        self.rects.controls = drawing.cells.iter().find(|cell| has_play(cell)).and_then(|cell| place_of(&placed, cell));
+        let player = drawing.cells.iter().find(|cell| cell_has(cell, &Piece::has_play));
+        self.rects.controls = player.and_then(|cell| place_of(&placed, cell));
         self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, card: ui.clip_rect() });
         for want in std::mem::take(&mut self.wants) {
             self.carry_out(want);
@@ -338,14 +339,6 @@ fn aligned(room: Rect, size: Vec2, piece: &Piece) -> Rect {
 
 fn place_of(placed: &[Placed], cell: &Cell) -> Option<Rect> {
     placed.iter().find(|placed| placed.cell.name == cell.name).map(|placed| placed.rect)
-}
-
-fn has_play(cell: &Cell) -> bool {
-    let is_play = |piece: &Piece| matches!(&piece.options, Options::Controls(buttons) if buttons.contains(&Button::Play));
-    match &cell.what {
-        What::Group(inner, _) => has(inner, &is_play),
-        What::Piece(piece) => is_play(piece),
-    }
 }
 
 /// The smallest group around the title that has the song's cover too, or else just the smallest.

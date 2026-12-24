@@ -148,6 +148,12 @@ pub enum Options {
     Controls(Vec<Button>),
 }
 
+impl Piece {
+    pub fn has_play(&self) -> bool {
+        matches!(&self.options, Options::Controls(buttons) if buttons.contains(&Button::Play))
+    }
+}
+
 impl Style {
     pub fn plain(valign: Align) -> Self {
         Self {

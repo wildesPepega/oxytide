@@ -9,7 +9,7 @@ use toml::de::DeTable;
 use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What};
 use super::old::{self, CustomTheme};
 use super::parts::{
-    Button, Click, ColorRef, Element, GroupStyle, Options, Piece, Role, Shape, BORDER, LATER_COLORS, RADIUS,
+    Click, ColorRef, Element, GroupStyle, Piece, Role, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
 };
 use super::reader::{
     closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
@@ -76,6 +76,11 @@ const MAX_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 3;
 /// Each one reads and keeps all groups of the view again.
 const MAX_NARROW: usize = 8;
+/// Elements, and groups as well, in one drawing with its groups.
+const MAX_CELLS: usize = 64;
+/// egui keeps the letters of every size it has drawn in one texture, and large ones fill it quickly.
+const LARGE_TEXT: f32 = 100.0;
+const MAX_LARGE_SIZES: usize = 2;
 const GAP: RangeInclusive<f32> = 0.0..=64.0;
 
 const FILE_KEYS: &[&str] =
@@ -102,8 +107,13 @@ struct Walk<'a> {
     shape: Shape,
     /// In the current drawing with its groups.
     names: BTreeSet<String>,
+    /// Also in the current drawing.
+    elements: Vec<Element>,
+    groups: usize,
     /// In any drawing of the view.
     drawn: BTreeSet<String>,
+    /// Those above [`LARGE_TEXT`], also in any drawing of the view.
+    large_sizes: Vec<TextSize>,
 }
 
 impl<'a> Reader<'a> {
@@ -209,8 +219,16 @@ impl<'a> Reader<'a> {
             },
             None => Background::Cover,
         };
-        let mut walk =
-            Walk { name, section: section.clone(), shape, names: BTreeSet::new(), drawn: BTreeSet::new() };
+        let mut walk = Walk {
+            name,
+            section: section.clone(),
+            shape,
+            names: BTreeSet::new(),
+            elements: Vec::new(),
+            groups: 0,
+            drawn: BTreeSet::new(),
+            large_sizes: Vec::new(),
+        };
         let mut wide = self.drawing(&mut walk, &section, None, 0)?;
         self.check_required(&walk, &section, &wide)?;
         let mut narrow = self.narrow(&mut walk)?;
@@ -268,7 +286,7 @@ impl<'a> Reader<'a> {
         }
         let missing = if !has(drawing, &|piece| piece.element == Element::Content) {
             "no \"content\""
-        } else if !has(drawing, &|piece| matches!(&piece.options, Options::Controls(b) if b.contains(&Button::Play))) {
+        } else if !has(drawing, &Piece::has_play) {
             "no \"controls\" with a \"play\" button"
         } else if !has(drawing, &|piece| matches!(piece.element, Element::Nav | Element::Settings)) {
             "neither \"nav\" nor \"settings\""
@@ -289,6 +307,8 @@ impl<'a> Reader<'a> {
     ) -> Read<Drawing> {
         if depth == 0 {
             walk.names.clear();
+            walk.elements.clear();
+            walk.groups = 0;
         }
         let layout = narrow
             .and_then(|narrow| narrow.get("layout"))
@@ -371,8 +391,15 @@ impl<'a> Reader<'a> {
             if !has_place {
                 return Err(self.problem(at, format!("\"{name}\" has no place in {}", walk.section.path)));
             }
+            if element == Element::Content && walk.elements.contains(&element) {
+                return Err(self.problem(at, format!("\"{name}\" is a second \"content\", one is allowed")));
+            }
+            walk.elements.push(element);
+            self.check_count(at, name, "element", walk.elements.len())?;
             let section = section.unwrap_or(Section { path, table: None, at });
-            return self.piece(element, &section, walk.shape).map(What::Piece);
+            let piece = self.piece(element, &section, walk.shape)?;
+            self.check_large_text(walk, &section, &piece)?;
+            return Ok(What::Piece(piece));
         }
 
         let similar = closest(first, words_of::<Element>())
@@ -389,18 +416,46 @@ impl<'a> Reader<'a> {
         if depth == MAX_DEPTH {
             return Err(self.problem(at, format!("\"{name}\" is a group four deep, three are allowed")));
         }
+        walk.groups += 1;
+        self.check_count(at, name, "group", walk.groups)?;
         self.check_keys(&section, &[GRID_KEYS, STYLE_KEYS].concat())?;
         let style = self.style(&section, None, walk.shape)?;
         let inner = self.drawing(walk, &section, None, depth + 1)?;
         Ok(What::Group(Box::new(inner), GroupStyle(style)))
     }
+
+    fn check_count(&self, at: usize, name: &str, kind: &str, count: usize) -> Read<()> {
+        if count <= MAX_CELLS {
+            return Ok(());
+        }
+        Err(self.problem(at, format!("\"{name}\" is {kind} {count} of this drawing, {MAX_CELLS} are allowed")))
+    }
+
+    fn check_large_text(&self, walk: &mut Walk<'a>, section: &Section<'a>, piece: &Piece) -> Read<()> {
+        let (Some(size @ TextSize::Points(points)), Some(entry)) = (piece.style.size, section.get("size")) else {
+            return Ok(());
+        };
+        if points <= LARGE_TEXT || walk.large_sizes.contains(&size) {
+            return Ok(());
+        }
+        walk.large_sizes.push(size);
+        if walk.large_sizes.len() <= MAX_LARGE_SIZES {
+            return Ok(());
+        }
+        let text = format!("\"size\" is the third text size above {LARGE_TEXT} in this view, two are allowed");
+        Err(self.problem(entry.value_at(), text))
+    }
 }
 
 pub fn has(drawing: &Drawing, test: &dyn Fn(&Piece) -> bool) -> bool {
-    drawing.cells.iter().any(|cell| match &cell.what {
+    drawing.cells.iter().any(|cell| cell_has(cell, test))
+}
+
+pub fn cell_has(cell: &Cell, test: &dyn Fn(&Piece) -> bool) -> bool {
+    match &cell.what {
         What::Group(inner, _) => has(inner, test),
         What::Piece(piece) => test(piece),
-    })
+    }
 }
 
 /// A click on a free spot of the player, or on a cover, opens the detail view if the file does not say otherwise.
@@ -529,7 +584,8 @@ settings
 
     const WINDOWS: [(f32, f32); 4] = [(960.0, 600.0), (1080.0, 720.0), (1440.0, 900.0), (1920.0, 1080.0)];
 
-    /// Header, library, page, queue panel and player bar as `App::update` placed them before.
+    /// Glass's cards, 12 points from each other and from the edges: a header 44 high, a player bar 88 high,
+    /// and between them the library, 72 to 236 wide, the page and the queue panel, 330 wide.
     fn before(w: f32, h: f32, open: f32, queue: bool) -> [(&'static str, Rect); 5] {
         let g = 12.0;
         let header = Rect::from_min_max(pos2(g, g), pos2(w - g, g + 44.0));
@@ -580,7 +636,9 @@ settings
         }
     }
 
-    /// `mid_rect`, `left_rect` and `right_rect` as `player_bar` had them, and what it put into the middle.
+    /// The bar inside its padding of 18 and 10 points: a middle of 42 %, between 280 and 560 wide, with 16
+    /// points to the song on its left and the buttons on its right. In the middle of its height lie the
+    /// transport buttons, 42 high, and 2 points below them the seek bar, 20 high.
     fn player_bar_before(w: f32, h: f32) -> [(&'static str, Rect); 5] {
         let area = before(w, h, 0.0, false)[4].1.shrink2(vec2(18.0, 10.0));
         let h = area.height();
@@ -610,13 +668,16 @@ settings
         }
     }
 
-    /// `cover_rect`, `text_rect` and `right` as `now_playing_view` had them.
+    /// The card inside its padding of 26 and 18 points, below a row 51 high with the tabs. The cover is a square
+    /// in the left half, 20 points from its sides, at most 620, with 110 points of the height left for the
+    /// rest: 16 between it and the words, 76 for the words, and the padding around them. The lyrics start
+    /// 20 points into the right half.
     fn now_playing_before(w: f32, h: f32) -> [(&'static str, Rect); 3] {
         let [(_, header), .., (_, bar)] = before(w, h, 0.0, false);
         let card = Rect::from_min_max(pos2(12.0, header.bottom() + 12.0), pos2(w - 12.0, bar.top() - 12.0));
         let mut area = card.shrink2(vec2(8.0 + 18.0, 18.0));
-        // The row with the tabs, egui's space below it, and `add_space`.
-        area.min.y += 38.0 + 7.0 + 6.0;
+        // The tabs, and the room below them.
+        area.min.y += 38.0 + 13.0;
 
         let left_w = area.width() * 0.5;
         let size = (left_w - 40.0).min(area.height() - 110.0).clamp(180.0, 620.0);
@@ -1053,6 +1114,71 @@ settings
         assert_eq!(small_refused("[shape]\nborder = nan"), "line 11: \"border\" must be a number from 0 to 8");
         assert_eq!(small_refused("[shape]\nborder = \"1\""), "line 11: \"border\" must be a number from 0 to 8");
         assert_eq!(accepted("[shape]\nradius = 0x10\ngap = 1_0.5").shape, Shape { radius: 16.0, gap: 10.5, border: 1.0 });
+    }
+
+    #[test]
+    fn a_view_has_two_text_sizes_above_100() {
+        let sizes = |view: &str, sizes: &[f32]| -> String {
+            let section = |(i, size): (usize, &f32)| format!("[{view}.title-{i}]\nsize = {size}\n");
+            sizes.iter().enumerate().map(section).collect()
+        };
+        let detail = |layout: &str, all: &[f32]| small(&format!("[detail]\nlayout = \"{layout}\"\n{}", sizes("detail", all)));
+        let three = "title-0 title-1 title-2";
+        let problem = |line: usize| format!("line {line}: \"size\" is the third text size above 100 in this view, two are allowed");
+
+        assert_eq!(detail(three, &[400.0, 101.0, 100.5]).unwrap_err().to_string(), problem(17));
+        // They count in the order of the layout.
+        assert_eq!(detail("title-2 title-1 title-0", &[400.0, 101.0, 100.5]).unwrap_err().to_string(), problem(13));
+        detail(three, &[400.0, 101.0, 100.0]).unwrap();
+        detail(three, &[400.0, 101.0, 400.0]).unwrap();
+        detail("title-0 title-1", &[400.0, 300.0, 200.0]).unwrap();
+
+        let narrow = "layout = \"title-0 title-1\"\n[[detail.narrow]]\nbelow = 900\nlayout = \"title-2\"\n";
+        let with_narrow = |size| small(&format!("[detail]\n{narrow}{}", sizes("detail", &[400.0, 300.0, size])));
+        with_narrow(400.0).unwrap();
+        assert_eq!(with_narrow(200.0).unwrap_err().to_string(), problem(20));
+
+        let main = format!("{}{}", SMALL.replace("settings\n", "settings\ntitle-0\ntitle-1\n"), sizes("main", &[400.0, 300.0]));
+        read(&format!("{main}[detail]\nlayout = \"title-0 title-1\"\n{}", sizes("detail", &[200.0, 150.0]))).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_has_at_most_64_elements_and_64_groups() {
+        /// Eight in a row, starting in the line below `layout`.
+        fn grid(name: &str, count: usize) -> String {
+            let names: Vec<String> = (0..count.next_multiple_of(8)).map(|i| if i < count { format!("{name}-{i}") } else { ".".into() }).collect();
+            let rows: Vec<String> = names.chunks(8).map(|row| row.join(" ")).collect();
+            format!("layout = \"\"\"\n{}\n\"\"\"\n", rows.join("\n"))
+        }
+        let detail = |rest: String| small(&format!("[detail]\n{rest}"));
+        detail(grid("title", 64)).unwrap();
+        assert_eq!(
+            detail(grid("title", 65)).unwrap_err().to_string(),
+            "line 20: \"title-64\" is element 65 of this drawing, 64 are allowed"
+        );
+        let in_a_group = format!("layout = \"cover-1 group cover-2\"\n[detail.group]\n{}", grid("title", 63));
+        assert_eq!(detail(in_a_group).unwrap_err().to_string(), "line 11: \"cover-2\" is element 65 of this drawing, 64 are allowed");
+
+        let empty: String = (0..65).map(|i| format!("[detail.group-{i}]\nlayout = \".\"\n")).collect();
+        detail(format!("{}{empty}", grid("group", 64))).unwrap();
+        assert_eq!(
+            detail(format!("{}{empty}", grid("group", 65))).unwrap_err().to_string(),
+            "line 20: \"group-64\" is group 65 of this drawing, 64 are allowed"
+        );
+
+        detail(format!("{}[[detail.narrow]]\nbelow = 900\n{}", grid("title", 64), grid("artist", 64))).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_has_one_page() {
+        let twice = SMALL.replace("settings\n", "settings\ncontent-2\n");
+        assert_eq!(refused(&twice), "line 9: \"content-2\" is a second \"content\", one is allowed");
+        let groups = "[main.a]\nlayout = \"content-2\"\n[main.b]\nlayout = \"content\"";
+        assert_eq!(
+            refused(&format!("{}{groups}", SMALL.replace("content\n", "a\nb\n"))),
+            "line 14: \"content\" is a second \"content\", one is allowed"
+        );
+        accepted("[[main.narrow]]\nbelow = 900\nlayout = \"content-2 controls settings\"");
     }
 
     #[test]
