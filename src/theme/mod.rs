@@ -96,15 +96,17 @@ pub struct Ground {
     pub color: Color32,
     /// The darkest and the lightest it can get where the wallpaper shines through.
     range: [Color32; 2],
+    /// Whether the file wrote a colour of it although its recipe is "glass".
+    pub breaks_glass: bool,
 }
 
 impl Ground {
     pub fn flat(color: Color32) -> Self {
-        Self { color, range: [color; 2] }
+        Self { color, range: [color; 2], breaks_glass: false }
     }
 
     pub fn under(self, fill: Color32) -> Self {
-        Self { color: self.color.blend(fill), range: self.range.map(|color| color.blend(fill)) }
+        Self { color: self.color.blend(fill), range: self.range.map(|color| color.blend(fill)), ..self }
     }
 
     fn all(self) -> [Color32; 3] {
@@ -204,10 +206,19 @@ impl Look {
         look.shaped(*shape)
     }
 
-    /// The same look for what is drawn on `ground`. Glass chooses its colours so that they can be
-    /// read, and keeps them.
+    /// Glass chooses its colours so that they can be read on its own grounds, and keeps them there.
+    fn keeps_glass_on(&self, ground: Ground) -> bool {
+        self.duo.is_none() && !ground.breaks_glass
+    }
+
+    /// Whether `color` is one that Glass has not chosen.
+    fn breaks_glass(&self, color: ColorRef) -> bool {
+        self.duo.is_none() && (!matches!(color.base, ColorName::Role(_)) || color.opacity < 1.0)
+    }
+
+    /// The same look for what is drawn on `ground`.
     pub fn on(self, ground: Ground) -> Self {
-        if self.duo.is_none() {
+        if self.keeps_glass_on(ground) {
             return self;
         }
         let seen = |color| ground.color.blend(color);
@@ -264,6 +275,8 @@ impl Look {
             edge: visible(self.edge),
             menu_edge: visible(self.menu_edge),
             glare: color::lerp_color(ground.color, glare, share(glare.gamma_multiply(RAISED), &main)),
+            // From here on the controls have to be as careful as in a duo.
+            duo: self.duo.or(Some(Duo { dark: ground.color, mid: self.accent, light: text })),
             ..self
         }
     }
@@ -271,8 +284,10 @@ impl Look {
     /// The look for an element on `ground` that has a `color` of its own.
     pub fn element(self, color: Option<ColorRef>, ground: Ground) -> Self {
         let Some(color) = color else { return self.on(ground) };
-        let is_role_of_glass = self.duo.is_none() && matches!(color.base, ColorName::Role(_)) && color.opacity >= 1.0;
-        let legible = |text| if is_role_of_glass { text } else { color::readable_on(text, &ground.all()).unwrap_or(text) };
+        let keeps_glass = self.keeps_glass_on(ground);
+        let is_role_of_glass = keeps_glass && !self.breaks_glass(color);
+        let seen = if keeps_glass { [ground.color; 3] } else { ground.all() };
+        let legible = |text| if is_role_of_glass { text } else { color::readable_on(text, &seen).unwrap_or(text) };
         let text = legible(ground.color.blend(self.color(color)));
         let text_dim = legible(ground.color.blend(text.gamma_multiply(0.7)));
         Self { text, text_dim, ..self }.on(ground)
@@ -281,6 +296,11 @@ impl Look {
     /// `background` as opaque as the text on it needs, and what there is with it.
     fn fill_on(&self, background: ColorRef, ground: Ground) -> (Color32, Ground) {
         let fill = self.color(background);
+        let breaks_glass = (self.breaks_glass(background) && fill != Color32::TRANSPARENT) || (ground.breaks_glass && !fill.is_opaque());
+        let ground = Ground { breaks_glass, ..ground };
+        if self.keeps_glass_on(ground) {
+            return (fill, ground.under(fill));
+        }
         let fills = std::iter::once(fill).chain(color::denser(fill, f32::from(fill.a()) / 255.0));
         let mut grounds = fills.map(|fill| (fill, ground.under(fill)));
         grounds.find(|(_, ground)| ground.can_carry_text()).unwrap_or((fill, ground.under(fill)))
@@ -300,16 +320,15 @@ impl Look {
     /// The window behind everything else.
     fn ground(&self, background: Background) -> Ground {
         match background {
-            Background::Color(color) => Ground::flat(self.background.blend(self.color(color))),
-            Background::Cover | Background::Fluid if self.duo.is_some() => {
-                self.veiled(self.veil())
+            Background::Color(color) => {
+                Ground { breaks_glass: self.breaks_glass(color), ..Ground::flat(self.background.blend(self.color(color))) }
             }
-            Background::Cover | Background::Fluid => Ground::flat(self.background),
+            Background::Cover | Background::Fluid => self.veiled(if self.duo.is_some() { self.veil() } else { glass_veil() }),
         }
     }
 
     fn veiled(&self, veil: Color32) -> Ground {
-        Ground { color: self.background, range: [Color32::BLACK, Color32::WHITE].map(|wall| wall.blend(veil)) }
+        Ground { color: self.background, range: [Color32::BLACK, Color32::WHITE].map(|wall| wall.blend(veil)), breaks_glass: false }
     }
 
     /// What lies over the wallpaper of a duo: as thin as text on it allows, whatever the wallpaper is.
@@ -321,9 +340,12 @@ impl Look {
     /// The reflection of a cover with these `ends`: as strong as in Glass looks, but no stronger than
     /// the words on it allow.
     fn mirror(&self, ground: Ground, ends: &Ends) -> Mirror {
-        let Some(duo) = self.duo else { return Mirror { strength: 1.0, ground } };
+        if self.keeps_glass_on(ground) {
+            return Mirror { strength: 1.0, ground };
+        }
+        let mid = self.duo.map_or(self.accent, |duo| duo.mid);
         let mirror = (1..=20_u8).rev().map(|step| f32::from(step) / 20.0).find_map(|strength| {
-            let seen: Vec<_> = ground.mirroring(duo.mid, ends, strength).collect();
+            let seen: Vec<_> = ground.mirroring(mid, ends, strength).collect();
             if seen.iter().any(|seen| color::contrast(seen[0], ground.color) > MIRRORED) {
                 return None;
             }
@@ -478,6 +500,11 @@ pub fn fill_on(background: ColorRef, ground: Ground) -> (Color32, Ground) {
 /// What the window behind everything else can look like.
 pub fn window_ground(background: Background) -> Ground {
     kept(|kept| &mut kept.windows, background, || file_look().ground(background))
+}
+
+/// What lies over the wallpaper of Glass.
+pub fn glass_veil() -> Color32 {
+    Color32::from_rgba_unmultiplied(9, 10, 16, 105)
 }
 
 /// What lies over the wallpaper of a duo.
@@ -824,6 +851,61 @@ mod tests {
         let accent = ColorRef { base: ColorName::Role(Role::Accent), opacity: 1.0 };
         assert_eq!(glass.element(Some(accent), Ground::flat(Color32::WHITE)).text, glass.accent);
         assert_eq!(glass.element(None, Ground::flat(Color32::WHITE)), glass);
+    }
+
+    #[test]
+    fn glass_can_be_read_on_a_ground_of_the_file() {
+        let role = |role, opacity| ColorRef { base: ColorName::Role(role), opacity };
+        let white = |opacity| ColorRef { base: ColorName::Hex(Color32::WHITE), opacity };
+        for song in [Song::default(), Song { light: 1.0, accent: Color32::from_rgb(255, 230, 0), ..Song::default() }] {
+            with_file(Look::glass(song), || {
+                let wall = window_ground(Background::Cover);
+                let panel = fill_on(role(Role::Panel, 1.0), wall).1;
+                let of_the_file = [
+                    window_ground(Background::Color(white(1.0))),
+                    fill_on(white(1.0), wall).1,
+                    fill_on(white(0.3), wall).1,
+                    fill_on(white(0.3), panel).1,
+                    fill_on(hex(Color32::from_gray(0x80)), panel).1,
+                    fill_on(role(Role::Text, 0.9), wall).1,
+                    fill_on(role(Role::PanelClear, 1.0), fill_on(white(1.0), wall).1).1,
+                ];
+                for (at, ground) in of_the_file.into_iter().enumerate() {
+                    for color in [None, Some(role(Role::Accent, 1.0)), Some(hex(Color32::from_rgb(200, 60, 60)))] {
+                        let l = element_look(color, ground);
+                        for (name, text) in texts(&l) {
+                            for seen in ground.all() {
+                                assert!(color::contrast(text, seen) >= 4.5, "{at}: {name} {text:?} on {seen:?}, {color:?}");
+                            }
+                        }
+                        assert!(color::contrast(ground.color.blend(l.line), ground.color) >= 1.2, "{at}: {:?}", l.line);
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn glass_stays_as_it_is_on_its_own_grounds() {
+        let glass = Look::glass(Song::default());
+        with_file(glass, || {
+            for background in [Background::Cover, Background::Fluid, Background::Color(ColorRef { base: ColorName::Role(Role::Background), opacity: 1.0 })] {
+                let wall = window_ground(background);
+                let before = color::COMPARED.get();
+                assert_eq!(element_look(None, wall), glass);
+                for (name, role) in Role::WORDS {
+                    let (fill, ground) = fill_on(ColorRef { base: ColorName::Role(*role), opacity: 1.0 }, wall);
+                    assert_eq!((fill, element_look(None, ground)), (glass.role(*role), glass), "{name}");
+                }
+                assert_eq!(color::COMPARED.get(), before, "nothing to work out");
+                let nothing = ColorRef { base: ColorName::Hex(Color32::WHITE), opacity: 0.0 };
+                assert_eq!(fill_on(nothing, wall), (Color32::TRANSPARENT, wall));
+                let white = fill_on(hex(Color32::WHITE), wall).1;
+                let menu = fill_on(ColorRef { base: ColorName::Role(Role::PanelSolid), opacity: 1.0 }, white).1;
+                assert_eq!(element_look(None, menu), glass, "an opaque panel hides the ground of the file");
+            }
+            assert_eq!(popup_look(), glass);
+        });
     }
 
     #[test]

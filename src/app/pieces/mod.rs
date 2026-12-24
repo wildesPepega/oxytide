@@ -356,7 +356,7 @@ impl App {
 
     /// Where the large cover is mirrored on the card with this drawing, if it lies there.
     fn mirror_on(&self, ui: &Ui, drawing: &Drawing, placed: &[Placed], ground: Ground) -> Option<(Rect, Mirror)> {
-        if !self.cfg.cover_reflection || self.current.is_none() || file_look().duo.is_none() {
+        if !self.cfg.cover_reflection || self.current.is_none() || (file_look().duo.is_none() && !ground.breaks_glass) {
             return None;
         }
         let (cell, piece) = mirrored_cover(drawing)?;

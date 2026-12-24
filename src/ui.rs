@@ -251,7 +251,7 @@ pub fn paint_song_wallpaper(
         return;
     }
     // dim evenly, a little more towards the edges and the bottom
-    painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(9, 10, 16, 105));
+    painter.rect_filled(rect, 0.0, crate::theme::glass_veil());
     let mut shade = egui::Mesh::default();
     let mid = rect.top() + rect.height() * 0.45;
     shade.colored_vertex(egui::pos2(rect.left(), mid), Color32::TRANSPARENT);
