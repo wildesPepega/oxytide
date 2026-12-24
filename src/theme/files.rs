@@ -61,7 +61,7 @@ pub fn load(dir: &Path, id: &str) -> Result<(Design, String), Problem> {
     Ok((parse(id, &text)?, text))
 }
 
-fn parse(id: &str, text: &str) -> Result<Design, Problem> {
+pub(super) fn parse(id: &str, text: &str) -> Result<Design, Problem> {
     if text.len() > MAX_BYTES {
         return Err(Problem::of_file(TOO_LARGE));
     }
@@ -596,7 +596,7 @@ pub mod tests {
     fn a_copy_is_the_same_design_under_a_new_name() {
         let folder = Folder::new::<&str>("copy", &[]);
         let dir = folder.0.join("not/there/yet");
-        for (id, text) in [("glass-copy", GLASS_TEXT), ("whole-copy", NEW), ("mini-copy", OLD), ("board-copy", include_str!("testdata/board.toml"))] {
+        for (id, text) in [("glass-copy", GLASS_TEXT), ("whole-copy", NEW), ("mini-copy", OLD), ("board-copy", include_str!("../../examples/themes/board.toml"))] {
             let before = parse(id, text).unwrap();
             assert_eq!(copy(&dir, &before.name, text).unwrap(), id);
             let copy = copied(&dir, id);
@@ -668,12 +668,12 @@ pub mod tests {
     }
 
     #[test]
-    fn the_example_themes_are_valid() {
+    fn the_example_themes_have_no_problems_and_no_warnings() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/themes");
         let found = discover(&dir);
-        assert!(found.len() >= 3);
+        assert!(found.len() >= 4);
         for (id, found) in found {
-            assert!(matches!(found, Found::Design(_)), "{id}: {found:?}");
+            assert!(matches!(&found, Found::Design(design) if design.warnings.is_empty()), "{id}: {found:?}");
         }
     }
 }

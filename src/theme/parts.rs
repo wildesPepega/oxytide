@@ -56,6 +56,11 @@ words!(
     Rows { Text = "text", Covers = "covers" }
 );
 
+words!(
+    /// The library with its covers, folded or with names.
+    NavStyle { Covers = "covers" }
+);
+
 words!(LyricsStyle { Column = "column", Line = "line" });
 
 words!(
@@ -177,6 +182,24 @@ pub enum Options {
     Tabs(TabsStyle),
 }
 
+impl Element {
+    /// Besides the ones that others have too.
+    pub fn own_keys(self) -> &'static [&'static str] {
+        match self {
+            Element::Cover => &["size", "effects"],
+            Element::Status => &["show"],
+            Element::Controls => &["buttons"],
+            Element::Nav | Element::Tabs | Element::Lyrics => &["style"],
+            Element::Content => &["rows"],
+            _ => &[],
+        }
+    }
+
+    fn later_keys(self) -> &'static [&'static str] {
+        if self == Element::Nav { &["show"] } else { &[] }
+    }
+}
+
 impl Piece {
     pub fn has_play(&self) -> bool {
         matches!(&self.options, Options::Controls(buttons) if buttons.contains(&Button::Play))
@@ -218,15 +241,8 @@ impl<'a> Reader<'a> {
         if is_text {
             keys.extend(["font", "size"]);
         }
-        keys.extend_from_slice(match element {
-            Element::Cover => &["size", "effects"],
-            Element::Status => &["show"],
-            Element::Nav => &["show", "style"],
-            Element::Controls => &["buttons"],
-            Element::Tabs | Element::Lyrics => &["style"],
-            Element::Content => &["rows"],
-            _ => &[],
-        });
+        keys.extend(element.own_keys());
+        keys.extend(element.later_keys());
         self.check_keys(section, &keys)?;
 
         let mut style = self.style(section, Some(element), shape)?;
@@ -248,7 +264,9 @@ impl<'a> Reader<'a> {
     }
 
     fn options(&self, section: &Section<'a>, element: Element) -> Read<Options> {
-        let one_way = |key, now, later: &[&str]| self.only(section, key, now, later).map(|()| Options::None);
+        if let Some(entry) = element.later_keys().iter().find_map(|key| section.get(key)) {
+            return Err(self.later(entry.key_at, entry.key));
+        }
         match element {
             Element::Cover => {
                 let whole = Size::Fixed(Length::Percent(100.0));
@@ -266,10 +284,9 @@ impl<'a> Reader<'a> {
                     vec![Button::Shuffle, Button::Previous, Button::Play, Button::Next, Button::Repeat]
                 })))
             }
-            Element::Nav => match section.get("show") {
-                Some(entry) => Err(self.later(entry.key_at, entry.key)),
-                None => one_way("style", "covers", &["text"]),
-            },
+            Element::Nav => {
+                section.get("style").map_or(Ok(NavStyle::Covers), |entry| self.word(entry, &["text"])).map(|_| Options::None)
+            }
             Element::Content => {
                 Ok(Options::Content(section.get("rows").map_or(Ok(Rows::Text), |entry| self.word(entry, &[]))?))
             }

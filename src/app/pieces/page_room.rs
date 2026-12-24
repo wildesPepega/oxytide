@@ -79,7 +79,7 @@ pub mod tests {
     use crate::theme::old::CustomTheme;
     use crate::theme::read::{read, Design};
 
-    const BOARD: &str = include_str!("../../theme/testdata/board.toml");
+    const BOARD: &str = include_str!("../../../examples/themes/board.toml");
     const GLASS: &str = include_str!("../../theme/glass.toml");
     /// Half of the least button, and less than any whole one that moves into the "…" menu.
     const BUTTON: f32 = 15.0;

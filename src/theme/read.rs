@@ -120,10 +120,12 @@ const FILE_KEYS: &[&str] =
     &["format", "name", "author", "description", "colors", "fonts", "shape", "motion", "main", "detail"];
 const COLOR_KEYS: &[&str] = &["source", "recipe", "accent", "panel", "wallpaper", "light"];
 const FONT_KEYS: &[&str] = &["text", "strong", "display"];
+const FACE_KEYS: &[&str] = &["family", "weight"];
 /// As in CSS.
 const FONT_WEIGHT: RangeInclusive<f32> = 1.0..=1000.0;
 const LATER_FAMILIES: &[&str] = &["Unbounded", "Onest"];
 const SHAPE_KEYS: &[&str] = &["radius", "gap", "border"];
+const VIEW_KEYS: &[&str] = &["narrow", "background", "padding", "align", "valign"];
 const NARROW_KEYS: &[&str] = &["below", "layout", "columns", "rows"];
 /// Used where a file leaves all to the cover, and there is none.
 const DEFAULT_DUO: Duo = Duo {
@@ -142,6 +144,12 @@ pub fn read(text: &str) -> Result<Design, Problem> {
         .map_err(|error| reader.problem(error.span().map_or(0, |span| span.start), error.message()))?;
     reader.design(&Section { path: "a theme".to_owned(), table: Some(table.get_ref()), at: 0 })
 }
+
+words!(Source { Cover = "cover", Fixed = "fixed" });
+
+words!(Recipe { Glass = "glass", Duo = "duo" });
+
+words!(Wallpaper { Cover = "cover", Fluid = "fluid" });
 
 /// One view on its way through the drawings in it.
 struct Walk<'a> {
@@ -217,7 +225,7 @@ impl<'a> Reader<'a> {
         let family = section.get("family").ok_or_else(|| {
             self.problem(entry.key_at, format!("write \"{key}\" like {{ family = \"Default\", weight = 400 }}"))
         })?;
-        self.check_keys(&section, &["family", "weight"])?;
+        self.check_keys(&section, FACE_KEYS)?;
         let weight = section.get("weight").map(|entry| self.number(entry, FONT_WEIGHT)).transpose()?;
         let weight = weight.map_or(FontChoice::default().weight, |weight| weight as u16);
         let family = match self.string(family)? {
@@ -235,9 +243,6 @@ impl<'a> Reader<'a> {
     }
 
     fn colors(&mut self, file: &Section<'a>, [name, author, description]: [&str; 3]) -> Read<Colors> {
-        words!(Source { Cover = "cover", Fixed = "fixed" });
-        words!(Recipe { Glass = "glass", Duo = "duo" });
-
         let Some(section) = self.section(file, "colors", "[colors]")? else {
             return Ok(glass().colors.clone());
         };
@@ -333,10 +338,10 @@ impl<'a> Reader<'a> {
     fn view(&mut self, file: &Section<'a>, name: &'static str, shape: Shape) -> Read<Option<View>> {
         let Some(section) = self.section(file, name, &format!("[{name}]"))? else { return Ok(None) };
         let background = match section.get("background") {
-            Some(entry) => match self.string(entry)? {
-                "cover" => Background::Cover,
-                "fluid" => Background::Fluid,
-                _ => Background::Color(self.color(entry)?),
+            Some(entry) => match find(self.string(entry)?) {
+                Some(Wallpaper::Cover) => Background::Cover,
+                Some(Wallpaper::Fluid) => Background::Fluid,
+                None => Background::Color(self.color(entry)?),
             },
             None => Background::Cover,
         };
@@ -361,7 +366,7 @@ impl<'a> Reader<'a> {
         for entry in section.entries().filter(|e| e.table().is_some() && !walk.drawn.contains(e.key)) {
             self.warn(entry.key_at, format!("nothing in {} draws \"{}\"", section.path, entry.key));
         }
-        let own_keys = [GRID_KEYS, &["narrow", "background", "padding", "align", "valign"]].concat();
+        let own_keys = [GRID_KEYS, VIEW_KEYS].concat();
         for entry in section.entries().filter(|e| e.table().is_none()) {
             self.check_key(&section, entry, &own_keys)?;
         }
@@ -715,7 +720,7 @@ mod tests {
     use super::super::layout::{arrange, Align, Cell, Length, Size, What};
     use super::super::old;
     use super::super::parts::{
-        Button, Click, ColorName, Drag, Element, Font, LyricsStyle, Note, Options, Piece, Role, Rows, Style, TabsStyle, TextSize,
+        Button, Click, ColorName, Drag, Element, Font, LyricsStyle, NavStyle, Note, Options, Piece, Role, Rows, Style, TabsStyle, TextSize,
     };
     use super::*;
 
@@ -1880,9 +1885,94 @@ settings
         );
     }
 
+    const DOCUMENTATION: &str = include_str!("../../API.md");
+
+    /// Up to the next heading.
+    #[track_caller]
+    fn chapter(heading: &str) -> &'static str {
+        let (_, rest) = DOCUMENTATION.split_once(&format!("\n{heading}\n")).unwrap_or_else(|| panic!("no \"{heading}\""));
+        rest.split("\n#").next().unwrap_or(rest)
+    }
+
     #[test]
-    fn board_has_no_warnings() {
-        assert_eq!(warnings(&read(include_str!("testdata/board.toml")).unwrap()), Vec::<String>::new());
+    fn the_documentation_knows_every_key() {
+        let mut missing = Vec::new();
+        // The first cells say what a row is about.
+        let mut look_for = |heading: &str, about: &[&str], names: Vec<&str>, quote: &str| {
+            let is_about = |row: &&str| {
+                let mut cells = row.split('|').skip(1);
+                about.iter().all(|word| cells.next().is_some_and(|cell| cell.split('`').any(|name| name == *word)))
+            };
+            let rows: Vec<&str> = chapter(heading).lines().filter(|line| line.starts_with('|')).filter(is_about).collect();
+            for name in names {
+                // Without more to go by, the name itself has to be what the row is about.
+                let cell = |row: &str| if about.is_empty() { row.split('|').nth(1).unwrap_or_default().to_owned() } else { row.to_owned() };
+                if !rows.iter().any(|row| cell(row).split('`').any(|word| word == format!("{quote}{name}{quote}"))) {
+                    missing.push(format!("{heading} {about:?}: {name}"));
+                }
+            }
+        };
+        fn all<T: Word>() -> Vec<&'static str> {
+            words_of::<T>().collect()
+        }
+
+        let elements = "### Elements";
+        let everywhere = "### Keys for every element and group";
+        let duo = "#### The recipe `duo`";
+        for (heading, names) in [
+            ("## Whole designs", FILE_KEYS.to_vec()),
+            ("### The drawing", GRID_KEYS.to_vec()),
+            ("### The drawing", VIEW_KEYS.to_vec()),
+            ("### Small windows", NARROW_KEYS.to_vec()),
+            (elements, all::<Element>()),
+            (everywhere, STYLE_KEYS.to_vec()),
+            (everywhere, TEXT_KEYS.to_vec()),
+            ("### Shape", SHAPE_KEYS.to_vec()),
+            ("### Colours", vec!["source", "recipe"]),
+            (duo, all::<Shade>()),
+            (duo, all::<Role>()),
+            ("#### The recipe `glass`", COLOR_KEYS.iter().copied().filter(|key| !["source", "recipe"].contains(key)).collect()),
+            ("### Fonts", [FONT_KEYS, FACE_KEYS].concat()),
+        ] {
+            look_for(heading, &[], names, "");
+        }
+        for (name, element) in Element::WORDS {
+            look_for(elements, &[name], element.own_keys().to_vec(), "");
+            for key in element.own_keys() {
+                look_for(elements, &[name, key], vec![key], "");
+            }
+        }
+        for (heading, about, words) in [
+            ("### The drawing", &["background"][..], all::<Wallpaper>()),
+            ("### Colours", &["source"], all::<Source>()),
+            ("### Colours", &["recipe"], all::<Recipe>()),
+            (everywhere, &["align"], all::<Align>()),
+            (everywhere, &["valign"], all::<Align>()),
+            (everywhere, &["click"], all::<Click>()),
+            (everywhere, &["drag"], all::<Drag>()),
+            (everywhere, &["font"], all::<Font>()),
+            (elements, &["content", "rows"], all::<Rows>()),
+            (elements, &["nav", "style"], all::<NavStyle>()),
+            (elements, &["status", "show"], all::<Note>()),
+            (elements, &["controls", "buttons"], all::<Button>()),
+            (elements, &["lyrics", "style"], all::<LyricsStyle>()),
+            (elements, &["tabs", "style"], all::<TabsStyle>()),
+        ] {
+            look_for(heading, about, words, "\"");
+        }
+        assert_eq!(missing, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_examples_in_the_documentation_have_no_problems_and_no_warnings() {
+        let blocks = DOCUMENTATION.split("\n```toml\n").skip(1).map(|rest| rest.split("\n```").next().unwrap_or(rest));
+        let complete: Vec<&str> = blocks.filter(|text| text.lines().any(|line| line.starts_with("name = "))).collect();
+        let formats: Vec<bool> = complete.iter().map(|text| text.starts_with("format = 2\n")).collect();
+        assert_eq!(formats, [true, false], "a whole design and a colour theme");
+        for text in complete {
+            let design = super::super::files::parse("example", text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
+            assert_eq!(warnings(&design), Vec::<String>::new(), "{text}");
+        }
     }
 
     #[test]

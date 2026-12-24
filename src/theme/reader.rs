@@ -252,11 +252,6 @@ impl<'a> Reader<'a> {
         Ok(list)
     }
 
-    /// For a key that has one value so far.
-    pub fn only(&self, section: &Section<'a>, key: &str, now: &str, later: &[&str]) -> Read<()> {
-        section.get(key).map_or(Ok(()), |entry| self.pick(entry, &[now], later).map(drop))
-    }
-
     pub fn size(&self, entry: Entry<'a>) -> Read<Size> {
         let text = match (entry.value.get_ref(), entry.number()) {
             (DeValue::String(text), _) => text.to_string(),

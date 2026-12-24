@@ -2,7 +2,7 @@
 
 Everything you need to make **themes** for Oxytide and to read what it plays from other programs.
 
-- [Themes](#themes): colours in a small text file, no code. Five minutes.
+- [Themes](#themes): small text files, no code. A [whole design](#whole-designs) arranges everything itself, a [colour theme](#colour-themes) takes five minutes.
 - [Overlay API](#overlay-api): what plays now and next, as JSON from a small local web server, for stream overlays and other tools.
 
 Example themes to copy from are in [`examples/themes/`](examples/themes/).
@@ -11,7 +11,10 @@ Example themes to copy from are in [`examples/themes/`](examples/themes/).
 
 ## Themes
 
-A theme is one `.toml` file. It cannot run anything; it only changes colours.
+A theme is one `.toml` file. It cannot run anything, reach the network or read files outside the themes folder. There are two kinds:
+
+- A [whole design](#whole-designs) says `format = 2`. It decides where everything goes, and with which colours, fonts and corners.
+- A [colour theme](#colour-themes) has no `format`. It changes a few colours and keeps the arrangement of Glass, the built-in look.
 
 ### Where it goes
 
@@ -21,7 +24,394 @@ A theme is one `.toml` file. It cannot run anything; it only changes colours.
 | Windows | `%APPDATA%\oxytide\themes\`                       |
 | macOS   | `~/Library/Application Support/oxytide/themes/`   |
 
-*Settings → Appearance → Open folder* opens it. *Copy this theme* there puts a copy of the theme in use into the folder and picks it. When you save a change to the theme in use, Oxytide shows it within about two seconds. After adding a file yourself, press *Reload*, then pick the theme. The file name (without `.toml`) is the theme's id: small letters, digits, `-` and `_` only.
+The file name without `.toml` is the theme's id. It can have up to 40 small letters, digits, `-` and `_`.
+
+### Your first change
+
+1. Open *Settings → Appearance* and press *Copy this theme*. Oxytide writes a copy of the theme in use into the themes folder, picks it and opens the folder. If you were using Glass, the file is `glass-copy.toml`.
+2. Open the file in a text editor, find `radius = 16` under `[shape]` and make it `radius = 0`.
+3. Save. Within about two seconds, the cards and buttons in Oxytide have square corners.
+
+Oxytide looks at the theme in use, and at its fonts, once a second while its window is visible. If a change cannot be used, the last good design stays and a message names the line and the reason. The theme picker shows both until the file is right again. After a restart there is no last good design, so Oxytide shows Glass until then.
+
+After you add a file yourself, press *Reload* and pick the theme.
+
+---
+
+## Whole designs
+
+This is a complete theme. The cover, the song and the library are on the left, and the page has the rest:
+
+```toml
+format = 2
+name = "Side by side"
+description = "The song and the library on the left, the page on the right."
+
+[colors]
+source = "cover"          # follow the cover of the song
+recipe = "duo"            # make everything from three colours
+dark = "#12161c"          # these three are for grey covers
+mid = "#46708a"
+light = "#dbe6ec"
+
+[shape]
+radius = 6
+gap = 16                  # between the columns and rows of [main]
+border = 0
+
+[main]
+background = "dark"
+padding = 16
+columns = [260, "1fr"]
+rows = [44, "1fr"]
+layout = """
+side tools
+side content
+"""
+
+[main.side]
+columns = ["1fr"]
+rows = [260, "auto", "auto", 42, 20, "1fr"]
+row_gap = 8
+layout = """
+cover
+title
+artist
+controls
+seek
+nav
+"""
+
+[main.title]
+size = 20
+
+[main.controls]
+buttons = ["previous", "play", "next", "like"]
+
+[main.tools]
+columns = ["1fr", 44]
+column_gap = 8
+rows = ["1fr"]
+layout = "search settings"
+```
+
+It has no `[detail]`, so its full-screen player is the one from Glass, in the colours of this theme. [`examples/themes/board.toml`](examples/themes/board.toml) is a longer example that draws both views.
+
+`name` is required. If `[colors]`, `[fonts]`, `[shape]`, `[main]` or `[detail]` is missing, that whole section comes from Glass. A `[main]` or `[detail]` that is there needs a `layout`. Everything else has a default.
+
+| Key | What it is |
+|-----|------------|
+| `format` | `2` |
+| `name` | The name in the picker. Only the first 40 characters are used. |
+| `author` | Optional, shown when the mouse is over the name. |
+| `description` | Optional, shown in the same place. |
+| `colors` | [The colours](#colours) |
+| `fonts` | [The fonts](#fonts) |
+| `shape` | [Corners, gaps and borders](#shape) |
+| `motion` | For a later version. This one ignores it with a warning. |
+| `main` | The main view |
+| `detail` | The detail view, which is the full-screen player |
+
+### The drawing
+
+`layout` is a drawing of the view. Each line is a row and each word is a cell:
+
+```text
+player player player
+page   queue  nav
+```
+
+- A name in neighbouring cells makes one larger area, which has to be a rectangle. A `.` is an empty cell.
+- `columns` and `rows` have one size for each column and row. Without them, all get the same share of the room.
+- A name from the table of [elements](#elements) draws that element. Its options go into a section with its name, such as `[main.title]`.
+- Any other name is a **group**: a drawing inside the drawing. It needs a section with a `layout` of its own, such as `[main.player]`. The section always starts with the view, also for a group inside another group. A group can have a background and padding, which makes it a card. Groups can be three deep.
+- A name can be in a view once. To draw an element twice, add a word after a hyphen: `cover-large` is another `cover`, with its options in `[detail.cover-large]`. That also means that a group cannot have a name like `cover-box`. Only `content` cannot be drawn twice.
+
+Names have small letters, digits, `-` and `_`, and start with a letter. The keys in the tables below cannot be names of groups.
+
+Some elements share their state. Two `lyrics`, `tabs` or `close` always show the same thing, and two `nav` fold together. The tab that is chosen in `[detail]` also applies to `lyrics` in `[main]`.
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `layout` | The drawing | The file is refused. |
+| `columns` | A list with the width of each column | `"1fr"` for each |
+| `rows` | A list with the height of each row | `"1fr"` for each |
+| `column_gap` | The room between columns, as a length | `gap` from `[shape]` in `[main]` and `[detail]`, 0 in a group |
+| `row_gap` | The room between rows, as a length | The same |
+
+`[main]` and `[detail]` also take these:
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `background` | A [colour](#colours), `"cover"` (the blurred cover) or `"fluid"` (slowly drifting colours). With `source = "fixed"` both are made from the theme's colours, without the cover. | `"cover"` |
+| `padding` | The room between the edges of the window and the drawing | `0` |
+| `align`, `valign` | Where the drawing lies if it is smaller than the window: `"start"`, `"center"` or `"end"` | `"start"` |
+| `narrow` | [Other drawings for narrow windows](#small-windows) | None |
+
+### Sizes
+
+A length is a number of points, `vw`, `vh` or `%`. Columns and rows can have all of these sizes:
+
+| Size | Meaning |
+|------|---------|
+| `184` or `"184"` | Points. A point is one pixel if neither the screen nor the interface size in the settings is scaled. |
+| `"20vw"`, `"20vh"` | Per cent of the window's width or height |
+| `"42%"` | Per cent of the room inside the drawing that it is in |
+| `"1fr"` | A share of what is left. `"2fr"` gets twice as much as `"1fr"`. |
+| `"auto"` | As large as what is in it |
+| `"auto(cover-large)"` | As large as this one element or group of the same drawing, whatever else is there |
+| `"clamp(280, 42%, 560)"` | The smallest, the wanted and the largest length |
+
+`auto` is useful for text, and for things that come and go. An `auto` column with nothing in it takes no room, and neither does the gap beside it. That is how a closed queue disappears. Two rules are easy to miss:
+
+- `auto` measures only what lies alone in its column or row. A title that spans three columns makes none of them wider.
+- A group with an `fr` column belongs in an `fr` column itself, and the same goes for rows. `auto` counts only the fixed parts of such a group, and there is nothing left for its `fr` to share.
+
+`content`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width. Give them `fr` or a fixed size there.
+
+### Small windows
+
+`[[main.narrow]]` and `[[detail.narrow]]` give another drawing to narrow windows. A view can have eight of them.
+
+```toml
+[[main.narrow]]
+below = 900
+columns = ["1fr", "auto"]
+layout = """
+player player
+page   queue
+"""
+```
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `below` | The drawing is for windows narrower than this, from 1 to 10,000 points. If several fit, the smallest counts. | The file is refused. |
+| `layout`, `columns`, `rows` | As above | Taken from the main drawing |
+
+The groups and all other keys are the same as in the wide drawing. A `layout` with another number of columns or rows needs its own `columns` or `rows`.
+
+If the sizes of a drawing need more room than there is, they shrink together, so nothing ends up outside the window. In windows that are too small for a design, the fixed sizes, gaps and padding shrink further, so that the page and the play button keep their room. The page keeps 240 × 240 points, or half the window if that is less. The built-in Glass and colour themes never do this. A copy of Glass does, so the two can look different in a small window.
+
+If `controls` gets too narrow, its last buttons move into a "…" menu.
+
+### Elements
+
+| Name | Where | Options | What it is |
+|------|-------|---------|------------|
+| `content` | main, required | `rows` | The page: home, search, a playlist, an artist |
+| `nav` | main | `style` | Home and the library. It is 56 points wide, or 220 with the names, so it suits an `auto` column. |
+| `home` | both | | The button for the home page, 44 × 44 |
+| `search` | both | | The search field, 44 high |
+| `settings` | both | | The button for the settings menu, 44 × 44 |
+| `cover` | both | `size`, `effects` | The cover. It is always a square. |
+| `title` | both | | The title. A click on it opens the album. |
+| `artist` | both | | The artists. A click on one opens their page. |
+| `time` | both | | The position and the length, such as `1:12 / 3:40` |
+| `status` | both | `show` | Small notes about the song. It takes no room in an `auto` row while there is nothing to say. |
+| `controls` | both, required in main | `buttons` | The buttons for the player, 42 high |
+| `seek` | both | | The seek bar with its times, 20 high |
+| `lyrics` | both | `style` | The lyrics |
+| `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, and takes no room in an `auto` column while it is closed. |
+| `tabs` | detail | `style` | The switch between lyrics and credits |
+| `close` | detail | | The button that closes the detail view, 38 × 38 |
+
+`[main]` also needs `nav` or `settings`, because one of them has to lead to the settings.
+
+The options and their values:
+
+| Element | Option | Values | If left out |
+|---------|--------|--------|-------------|
+| `content` | `rows` | `"text"`: song rows as in Glass. `"covers"`: lower rows with smaller covers. | `"text"` |
+| `nav` | `style` | `"covers"`: the library with its covers | `"covers"` |
+| `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
+| `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
+| `status` | `show` | A list of `"quality"`, `"crossfade"` and `"jam"`, in the order you want | `["crossfade", "jam"]` |
+| `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
+| `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in up to two rows, and nothing while nobody sings. | `"column"` |
+| `tabs` | `style` | `"switch"`: changes what the `lyrics` beside it show. `"drawer"`: opens lyrics or credits in a drawer at the right edge. | `"switch"` |
+
+### Keys for every element and group
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `background` | A [colour](#colours) for the area | None |
+| `radius` | How round the corners are, from 0 to 64. Needs a `background`, except on a `cover`. | `radius` from `[shape]` |
+| `border` | The width of the border, from 0 to 8. Needs a `background`. | `border` from `[shape]` |
+| `border_color` | The colour of the border. Needs a `background`. | `edge` |
+| `padding` | The room inside the area: one length, two (top and bottom, sides) or four (top, right, bottom, left) | `0` |
+| `align` | `"start"` (left), `"center"` or `"end"` (right) | `"start"` |
+| `valign` | `"start"` (top), `"center"` or `"end"` (bottom) | `"center"` for an element, `"start"` for a group |
+| `click` | What a click on a free spot does: `"detail"` opens or closes the detail view, `"play"` plays or pauses, `"none"` does nothing | What the group around it does |
+| `drag` | `"seek"`: dragging moves through the song, and the width of the window is the whole song. `"none"`: nothing. | What the group around it does |
+
+Buttons and links always win over `click` and `drag`. In `[main]`, two things open the detail view without being told to: the outermost group around `controls`, and `cover`. A `click` on them, or on a group around them, takes the place of that.
+
+These keys are only for elements:
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `color` | The [colour](#colours) of text and icons. Not for `cover`. | `text`, and `text_dim` or `accent` for smaller things |
+| `font` | `"text"`, `"strong"` or `"display"`, see [Fonts](#fonts). Only for `title`, `artist`, `time`, `status` and `lyrics` with `style = "line"`. | `"strong"` for `title` and `lyrics`, otherwise `"text"` |
+| `size` | The text size from 1 to 400 points, for the same elements. `"fit"` is for `title`, `artist` and `time` only. | `title` 15, `artist` 13, `time` 11.5, `status` 10.5, `lyrics` 15 |
+
+### Large text
+
+`size = "fit"` makes a text as large as its area allows, from 12 to 400 points in steps of 4. Its column and row cannot be `auto`, because then each would ask the other for its size.
+
+- A view can have two different pairs of font and size above 100 points. Every element with `"fit"` counts as one, even if it ends up smaller.
+- Graphics cards have limited room for letters. If large text needs more than there is, the largest sizes get smaller until everything fits. This mostly happens on screens with a high resolution.
+- Large text can get smaller once during a song, when its lyrics arrive. From then on it keeps its size, whichever line is sung.
+- Sizes that round to the same number of pixels, such as `13` and `13.4` on many screens, get the same line height.
+
+### Shape
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `radius` | How round corners are, from 0 to 64. Buttons, fields and covers in lists follow it in proportion: 16 looks like Glass, 0 is square. | `16` |
+| `gap` | The room between the columns and rows of `[main]` and `[detail]`, from 0 to 64 | `12` |
+| `border` | The width of the lines around cards and controls, from 0 to 8 | `1` |
+
+A view that your file leaves out comes from Glass with the corners, gaps and borders that Glass gives its cards. `radius = 0` therefore leaves the cards and the large cover in the full-screen player round until your file has its own `[detail]`.
+
+### Colours
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `source` | `"cover"`: the colours follow the cover of the song. `"fixed"`: always the colours in the file. | `"cover"` |
+| `recipe` | `"duo"`: everything is made from three colours. `"glass"`: the way Glass does it, with an accent on dark glass. | `"glass"` |
+
+A colour is written `"#rgb"` or `"#rrggbb"`. Outside `[colors]`, it can also be the name of any role below, such as `background = "panel"`. With `duo` there are also `"dark"`, `"mid"` and `"light"`. An opacity can follow: `"light 80%"` or `"#a6e3a1 50%"`.
+
+#### The recipe `duo`
+
+It takes these colours, written with `#`:
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `dark` | The ground | Required with `"fixed"`, otherwise a dark violet |
+| `mid` | A colour between the two | Halfway between `dark` and `light` |
+| `light` | Text and icons | Required with `"fixed"`, otherwise a light violet |
+
+For a light theme, make `dark` the lighter one. It stays a light theme when its colours come from the cover. With `"cover"`, the three colours in the file are used for grey covers, when nothing plays, and when *Match the interface to the cover* is off in the settings.
+
+Each role below can be set in `[colors]` too, either with `#` or as `dark`, `mid` or `light` with an opacity. Each default comes from the three colours and never from another role: after `accent = "mid"`, `accent_dim` is still made from `light`.
+
+| Role | What it is for | Default with `duo` |
+|------|----------------|--------------------|
+| `background` | The ground behind everything | `dark` |
+| `text` | Text, and the play button | `light` |
+| `text_dim` | Less important text, such as artists | `light 80%` |
+| `text_weak` | Hints | `light 60%` |
+| `accent` | What is active, such as the song that plays and switches that are on | `light` |
+| `accent_dim` | The ground of selected text, and of the open playlist in the library | `light 27%` |
+| `on_accent` | Text and icons on the accent | `dark` |
+| `panel` | Panels | `dark` |
+| `panel_clear` | Panels that let more of the background through | `dark 60%` |
+| `panel_solid` | Menus, dialogs and drawers, always opaque | `dark` |
+| `card` | Cards, and rows under the mouse | `light 6%` |
+| `card_hover` | Buttons under the mouse | `light 12%` |
+| `line` | Lines, and the part of a song that is still to come | `light 14%` |
+| `edge` | The border of cards and controls | `light 16%` |
+| `glare` | The colour that controls are mixed with to stand out from the ground | `light` |
+| `menu_edge` | The border of a button while its menu is open | `light 30%` |
+| `code_ground` | The ground of code in release notes | `light 8%` |
+| `sign_in_text` | The label of the sign-in button | `dark` |
+| `danger` | Errors, and buttons that delete | `#f38ba8` |
+| `warn` | Warnings | `#f9e2af` |
+| `ok` | Things that worked | `#a6e3a1` |
+
+#### The recipe `glass`
+
+Its panels are always dark. The roles have the values of Glass and cannot be set, but their names work everywhere outside `[colors]`. It takes these keys, with the meaning that they have in a [colour theme](#colour-themes):
+
+| Key | What it is | If left out |
+|-----|------------|-------------|
+| `accent` | The accent colour, written with `#` | The green of Glass. Required with `"fixed"` or with one of the other three. |
+| `panel` | The tint of the panels, written with `#` | A very dark version of the accent |
+| `wallpaper` | A list of one to three colours for the soft background | Made from the accent |
+| `light` | How bright the background is, from 0 to 1. On a bright one, the panels are more opaque. | Worked out from the wallpaper |
+
+#### What is corrected
+
+If text has a contrast of less than 4.5 to the ground below it, Oxytide moves its colour towards black or white. A translucent background gets more opaque if no text colour could be read on it, and lines that could not be seen get stronger. So a colour on the screen can differ a little from the one in your file.
+
+### Fonts
+
+```toml
+[fonts]
+text = { family = "Inter-Regular.ttf" }
+strong = { family = "Inter-Bold.ttf" }
+display = { family = "Default" }
+```
+
+| Key | What it is |
+|-----|------------|
+| `text` | Normal text |
+| `strong` | Bold text, such as the title of the song |
+| `display` | Headings, and the large title in Glass |
+| `family` | `"Default"`, or the name of a `.ttf` or `.otf` file in the themes folder, without a path. Required for each font. |
+| `weight` | From 1 to 1000. It does nothing yet, so use one file per weight. A variable font is drawn in its default weight. |
+
+The file itself has to be in the themes folder. A link that leads out of it is refused, so that a theme cannot make Oxytide read other files.
+
+If a font cannot be used, Oxytide takes the default font and the theme picker says why. This is the case for files over 5 MB, damaged files, collections (`.ttc`), and fonts with extremely large, high or complicated letters. If only a few rare letters are far too large or complicated, the font is used without them and the picker names them. Letters that a font does not have come from the default font, and so do the icons. If the letters do not fit into the memory that the graphics card has for them, that screen gets the default font as well.
+
+### What a design leaves out
+
+A design does not need a place for everything. What it leaves out, or what has no room in the present window, can still be reached:
+
+| Not in the drawing | Where it is |
+|--------------------|-------------|
+| `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
+| `nav` | Home and *Playlists* are in the settings menu. The playlists open in a drawer. |
+| `settings` | In `nav`. If the main view has room for neither, in the "…" menu. |
+| `queue` | The queue button opens a drawer, also for the jam. |
+| `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. |
+| `close` | A tile in the top right corner |
+| A button of `controls` | In the "…" menu |
+| Anything that opens the detail view | *Full-screen player* in the "…" menu, or the key F |
+| The song with its menu | *Song* in the "…" menu |
+
+The "…" button is part of `controls`. If it has no room there, its entries are in the settings menu, or under a "…" tile in the top right corner if the view has no `settings`.
+
+Two keys work in every theme: Ctrl + , opens the settings, and F opens or closes the detail view while a song is loaded. Esc closes one thing per press: first a menu or dialog, then the drawer, then the detail view.
+
+### Problems and limits
+
+A file with a mistake is listed below the theme picker with the line and the reason, for example `line 24: "titel" is not an element, did you mean "title"?`. Smaller mistakes are only warnings, and the file is used.
+
+**Refused:**
+
+- Mistakes in the TOML, wrong values, and names that are neither an element nor a group
+- A `[main]` without `content`, without `controls` that have `play`, or without both `nav` and `settings`. This goes for each narrow drawing as well.
+- One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window
+- More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points or `fr`, or 10,000 `vw`, `vh` or `%`
+- Words that only a newer version knows: `flood`, `relief`, `timeline`, `levels`, `follow`, `playhead`, and in `nav` the key `show` and `style = "text"`
+
+**Only a warning:**
+
+- Keys that Oxytide does not know, so a theme for a newer version can work in an older one
+- Keys that do nothing where they are, such as `radius` without a `background`
+- Sections that no drawing uses
+- Fonts that cannot be used
+
+**Files:** a design can be 64 KB large, and a colour theme 16 KB. Only regular files count, and links to them. The picker lists the first 100 by name.
+
+With home-manager, a theme file can be a link into the Nix store, but a font has to be copied:
+
+```nix
+xdg.configFile."oxytide/themes/mine.toml".source = ./mine.toml;
+
+home.activation.oxytideFonts = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+  run install -Dm644 ${./Inter-Regular.ttf} "$HOME/.config/oxytide/themes/Inter-Regular.ttf"
+'';
+```
+
+---
+
+## Colour themes
+
+A file without `format` changes the colours of Glass and nothing else.
 
 ### Format
 
@@ -51,12 +441,12 @@ Colours are written `#rrggbb` or `#rgb`.
 
 ### What is corrected for you
 
-The text in Oxytide is light on dark glass, so themes cannot make the panels light. To keep everything readable:
+The text in Glass is light on dark panels, so a colour theme cannot make the panels light. A whole design can. To keep everything readable:
 
 - the **panel** colour is darkened if it is lighter than 20 % lightness;
 - the **accent** is lightened until it has a contrast of at least 4.5 against the glass (an accent is also used as text and as button fill).
 
-A file that cannot be used (a typo in a colour, a missing `accent`, …) is listed under the theme picker with the reason.
+A file that cannot be used (a typo in a colour, a missing `accent`, …) is listed under the theme picker with the line and the reason.
 
 ### Tips
 
@@ -123,4 +513,4 @@ A song is loaded:
 
 ## Versions
 
-Themes have no version: unknown keys are ignored, so a theme written today keeps working. The overlay API only ever gains fields.
+A whole design names its version with `format = 2`, and a colour theme has none. Keys that a version does not know never stop a theme from working: a whole design gets a warning, a colour theme nothing. The overlay API only ever gains fields.

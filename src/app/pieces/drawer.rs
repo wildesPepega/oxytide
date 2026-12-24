@@ -120,7 +120,7 @@ mod tests {
     use crate::theme::test_fonts::{largest, sized_boxes};
     use crate::ui::icons;
 
-    const BOARD: &str = include_str!("../../theme/testdata/board.toml");
+    const BOARD: &str = include_str!("../../../examples/themes/board.toml");
     const SMALLEST: &str = include_str!("../../theme/testdata/smallest.toml");
     const MORE: &str = icons::DOTS_THREE;
     const ALL_BUTTONS: &str = "[\"previous\", \"play\", \"next\", \"shuffle\", \"repeat\", \"like\", \"queue\", \"volume\"]";

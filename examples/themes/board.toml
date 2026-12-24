@@ -6,18 +6,21 @@ description = "Ink on paper: square, dense, the song on top."
 [colors]
 source = "fixed"
 recipe = "duo"
-# The ground, the colour of what is active, and the ink.
+# In a light theme "dark" is the paper and "light" the ink. One red marks everything that is active.
 dark = "#f3eee2"
 mid = "#b8321a"
 light = "#17150f"
 accent = "mid"
 panel = "dark"
 
+# The borders keep things apart, so there are no gaps.
 [shape]
 radius = 0
 gap = 0
 border = 2
 
+# The song has the whole width, so that even a long title is large. The queue and the library are on the
+# right, only as wide as they need to be, and the page gets the rest.
 [main]
 background = "dark"
 columns = ["1fr", "auto", "auto"]
@@ -27,7 +30,7 @@ player player player
 page   queue  nav
 """
 
-# A click opens the detail view, and a drag anywhere up here moves through the song.
+# The seek bar is small, so a drag anywhere up here moves through the song as well.
 [main.player]
 background = "panel"
 click = "detail"
@@ -54,6 +57,7 @@ font = "display"
 size = "fit"
 valign = "center"
 
+# The artist and the status take the room of their texts. The sung line gets what is between them.
 [main.facts]
 columns = ["auto", "1fr", "auto"]
 column_gap = 18
@@ -82,6 +86,7 @@ column_gap = 14
 rows = ["1fr"]
 layout = "controls seek"
 
+# In a narrow window the last buttons move into the "…" menu, so the volume, which also has keys, is last.
 [main.controls]
 buttons = ["previous", "play", "next", "shuffle", "repeat", "like", "queue", "volume"]
 valign = "center"
@@ -128,6 +133,7 @@ background = "card_hover"
 border = 0
 padding = [12, 8]
 
+# Here the page needs the room of the library. The settings menu has the playlists then.
 [[main.narrow]]
 below = 900
 columns = ["1fr", "auto"]
@@ -136,6 +142,7 @@ player player
 page   queue
 """
 
+# The words are on the left where the eye starts, and the cover is as large as the window allows.
 [detail]
 background = "dark"
 padding = 24

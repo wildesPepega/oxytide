@@ -41,7 +41,7 @@
 **Looks**
 
 - **Full-screen player:** the cover is a 3D plate that tilts towards your mouse and is mirrored on the floor below. A new song takes over the cover with one of a dozen effects, from a gentle wave to an explosion. Synced lyrics and credits sit beside it.
-- **Colours from the cover:** accent, panels and menus take the colours of the playing cover. You can also use a theme file of your own.
+- **Colours from the cover:** accent, panels and menus take the colours of the playing cover. You can also use a [theme of your own](API.md#themes), from a few colours to a whole design.
 - **Animated covers** play in the full-screen player when TIDAL has a video for the album.
 
 **On your desktop**
@@ -134,7 +134,7 @@ Debug builds have a demo mode with made-up music: `OXYTIDE_DEMO=1`. Use throwawa
 
 ## Themes and API
 
-Oxytide can be restyled with **themes**: colour files, no code. [API.md](API.md) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has themes to start from. Pick one in *Settings → Appearance*.
+Oxytide can be restyled with **themes**: small text files, no code. A theme can change a few colours, or be a whole design with its own arrangement, fonts and corners. *Copy this theme* in *Settings → Appearance* gives you one to start from, and changes show up when you save the file. [API.md](API.md#whole-designs) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has more themes.
 
 Release notes, with what changed in each version, are on the [releases page](https://github.com/wildesPepega/oxytide/releases).
 
