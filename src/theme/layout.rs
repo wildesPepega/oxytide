@@ -82,6 +82,38 @@ pub enum What {
     Piece(Piece),
 }
 
+impl Drawing {
+    pub fn tracks(&self, is_row: bool) -> &[Size] {
+        if is_row { &self.rows } else { &self.columns }
+    }
+
+    /// Like [`Piece::fills`].
+    fn fills(&self, is_row: bool) -> bool {
+        let sizes = self.tracks(is_row);
+        let is_measured = |cell: &Cell| sizes.iter().enumerate().any(|(track, size)| size.is_measured_by(track, &cell.name, cell.tracks(is_row)));
+        sizes.iter().any(Size::is_share) || self.cells.iter().any(|cell| is_measured(cell) && cell.fills(is_row))
+    }
+
+    /// Whether everything would have the room it needs, and no more, if all tracks were `auto`.
+    pub fn can_be_auto(&self, is_row: bool) -> bool {
+        let has_own_cell = |track: usize| self.cells.iter().any(|cell| *cell.tracks(is_row) == (track..track + 1));
+        (0..self.tracks(is_row).len()).all(has_own_cell) && !self.cells.iter().any(|cell| cell.fills(is_row))
+    }
+}
+
+impl Cell {
+    pub fn tracks(&self, is_row: bool) -> &Range<usize> {
+        if is_row { &self.rows } else { &self.columns }
+    }
+
+    fn fills(&self, is_row: bool) -> bool {
+        match &self.what {
+            What::Group(inner, _) => inner.fills(is_row),
+            What::Piece(piece) => piece.fills(is_row),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Placed<'a> {
     pub cell: &'a Cell,
@@ -149,6 +181,11 @@ impl Size {
             }
             Size::Fr(_) | Size::Auto | Size::AutoOf(_) => None,
         }
+    }
+
+    /// Whether it grows with the room around it without an end.
+    pub fn is_share(&self) -> bool {
+        matches!(self, Size::Fr(_)) || self.fixed(f32::MAX, Vec2::ZERO).is_some_and(|size| size > MOST_POINTS)
     }
 
     pub fn is_measured_by(&self, track: usize, name: &str, tracks: &Range<usize>) -> bool {

@@ -637,13 +637,22 @@ impl<'a> Reader<'a> {
         for cell in cells {
             let What::Group(inner, _) = &cell.what else { continue };
             let Ok(Some(section)) = self.section(&walk.section, &cell.name, &format!("[{}.{}]", walk.name, cell.name)) else { continue };
-            let tracks = [("row", "rows", rows, &cell.rows, inner.rows.len()), ("column", "columns", columns, &cell.columns, inner.columns.len())];
-            for (kind, key, sizes, own, count) in tracks {
-                if section.get(key).is_none() && sizes.iter().enumerate().any(|(track, size)| size.is_measured_by(track, &cell.name, own)) {
-                    let sizes = vec!["\"auto\""; count].join(", ");
-                    let text = format!("{} has no \"{key}\", so it takes all the room of its \"auto\" {kind}; write {key} = [{sizes}]", section.path);
-                    self.warn(section.at, text);
+            for (is_row, kind, key, sizes) in [(true, "row", "rows", rows), (false, "column", "columns", columns)] {
+                let is_measured = sizes.iter().enumerate().any(|(track, size)| size.is_measured_by(track, &cell.name, cell.tracks(is_row)));
+                if section.get(key).is_some() || !is_measured {
+                    continue;
                 }
+                let count = inner.tracks(is_row).len();
+                let advice = if inner.can_be_auto(is_row) {
+                    format!("write {key} = [{}]", vec!["\"auto\""; count].join(", "))
+                } else if has(inner, &|piece| piece.element == Element::Content) {
+                    format!("give the {kind} \"1fr\" instead")
+                } else {
+                    let points = if is_row { (50 * count).max(100) } else { (100 * count).max(300) };
+                    format!("give the {kind} a size in points instead, such as {points}")
+                };
+                let text = format!("{} has no \"{key}\", so it takes all the room of its \"auto\" {kind}; {advice}", section.path);
+                self.warn(section.at, text);
             }
         }
     }
@@ -1932,6 +1941,15 @@ settings
         }
         let narrow = format!("{}[[main.narrow]]\nbelow = 700\n{auto}\n", main("rows = [\"1fr\", \"100\"]", two));
         assert_eq!(found(&narrow).len(), 1, "only the narrow drawing has the \"auto\"");
+
+        let advice = |text: &str| -> Vec<String> { found(text).iter().filter_map(|text| Some(text.split_once("; ")?.1.to_owned())).collect() };
+        let column = "columns = [\"auto\"]\nrows = [\"1fr\", 90]";
+        let wide = main(column, "layout = \"\"\"\nsearch search\ncontrols settings\n\"\"\"");
+        assert_eq!(advice(&wide), ["give the column a size in points instead, such as 300"], "two \"auto\" would be narrow for the search");
+        let page = "format = 2\nname = \"Test\"\n[main]\ncolumns = [\"auto\"]\nlayout = \"bar\"\n[main.bar]\nlayout = \"\"\"\ncontent content\ncontrols settings\n\"\"\"";
+        assert_eq!(advice(page), ["give the column \"1fr\" instead"]);
+        let rows = main(auto, "layout = \"\"\"\ncover\ntitle\nartist\ntime\nseek\nstatus\ncontrols\nsettings\n\"\"\"");
+        assert_eq!(advice(&rows), ["give the row a size in points instead, such as 400"], "100 would be 12.5 for each");
     }
 
     const DOCUMENTATION: &str = include_str!("../../API.md");

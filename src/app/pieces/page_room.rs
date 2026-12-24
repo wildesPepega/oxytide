@@ -77,7 +77,9 @@ pub mod tests {
     use super::App;
     use crate::app::test_app::TestApp;
     use crate::theme::old::CustomTheme;
+    use crate::theme::parts::Element;
     use crate::theme::read::{read, Design};
+    use crate::theme::reader::Word;
 
     const BOARD: &str = include_str!("../../../examples/themes/board.toml");
     const GLASS: &str = include_str!("../../theme/glass.toml");
@@ -146,6 +148,83 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    /// Reads a warning about a group in an `auto` track and does what it says.
+    fn advised(text: &str, group: &str, warning: &str) -> String {
+        let (_, advice) = warning.split_once("; ").unwrap_or_else(|| panic!("no advice: {warning}"));
+        if let Some(line) = advice.strip_prefix("write ") {
+            return text.replace(&format!("[{group}]\n"), &format!("[{group}]\n{line}\n"));
+        }
+        let size = if advice.contains("\"1fr\"") { Some("\"1fr\"") } else { advice.split_once("such as ").map(|(_, size)| size) };
+        let size = size.unwrap_or_else(|| panic!("what to write? {warning}"));
+        text.replacen("\"auto\"", size, 1)
+    }
+
+    #[test]
+    fn a_group_that_is_changed_as_the_warning_says_leaves_room() {
+        let elements = Element::WORDS.iter().map(|(name, _)| (format!("{name}-x"), String::new()));
+        let more = [
+            ("title-x", "size = \"fit\""),
+            ("cover-x", "size = 60"),
+            ("cover-x", "size = \"20vw\""),
+            ("cover-x", "size = \"50%\""),
+            ("cover-x", "size = \"100%\""),
+            ("cover-x", "size = \"clamp(40, 50%, 200)\""),
+            ("lyrics-x", "style = \"line\""),
+            ("inner", "layout = \"title artist\""),
+            ("inner", "layout = \"\"\"\ntitle\nartist\n\"\"\""),
+            ("inner", "layout = \"title artist\"\ncolumns = [\"auto\", \"auto\"]\nrows = [\"auto\"]"),
+            ("inner", "layout = \"title seek\"\ncolumns = [\"auto\", \"auto\"]\nrows = [\"auto\"]"),
+            ("inner", "layout = \"title artist\"\ncolumns = [\"50%\", \"50%\"]\nrows = [\"50%\"]"),
+        ];
+        let cases: Vec<(String, String)> = elements.chain(more.map(|(name, keys)| (name.to_owned(), keys.to_owned()))).collect();
+        let mut wrong = vec![];
+        for (name, keys) in cases {
+            for key in ["columns", "rows"] {
+                let is_wide = key == "columns";
+                let of_detail = ["tabs-x", "close-x"].contains(&name.as_str());
+                let view = if of_detail { "detail" } else { "main" };
+                let rest = match name.as_str() { "content-x" => "cover-y", _ if of_detail => "lyrics-y", _ => "content" };
+                let between = if is_wide { " " } else { "\n" };
+                let [outer, inner] = [vec![rest, "bar"], vec![&name, "controls", "settings"]].map(|names| names.join(between));
+                let text = format!(
+                    "format = 2\nname = \"Test\"\n[{view}]\n{key} = [\"1fr\", \"auto\"]\nlayout = \"\"\"\n{outer}\n\"\"\"\n[{view}.bar]\nlayout = \"\"\"\n{inner}\n\"\"\"\n[{view}.{name}]\n{keys}\n"
+                );
+                let warned = |text: &str| -> Vec<String> {
+                    let design = read(text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
+                    design.warnings.iter().map(ToString::to_string).collect()
+                };
+                let warnings = warned(&text);
+                assert_eq!(warnings.len(), 1, "{warnings:?}\n{text}");
+                let group = format!("{view}.bar");
+                let changed = advised(&text, &group, &warnings[0]);
+                assert_eq!(warned(&changed), Vec::<String>::new(), "{changed}");
+                let places = |text: &str| {
+                    let mut test = TestApp::new(vec2(1440.0, 900.0));
+                    test.pick(read(text).unwrap());
+                    test.app.now_open = of_detail;
+                    test.app.queue_open = true;
+                    for _ in 0..10 {
+                        test.frame(vec![]);
+                    }
+                    test.app.rects.unscaled.clone()
+                };
+                let size = |places: &[(String, Rect)], name: &str| {
+                    let size = places.iter().find(|(other, _)| other == name).map_or(Vec2::ZERO, |(_, rect)| rect.size());
+                    if is_wide { size.x } else { size.y }
+                };
+                let [before, after] = [&text, &changed].map(|text| places(text));
+                let full = if is_wide { 1440.0 } else { 900.0 };
+                if size(&before, "bar") < full * 0.95 {
+                    wrong.push(format!("{name} {keys:?} {key}: warned of without a reason, {}", size(&before, "bar")));
+                }
+                if size(&after, "bar") > full * 0.6 || ["controls", "settings"].iter().any(|name| size(&after, name) < 20.0) {
+                    wrong.push(format!("{name} {keys:?} {key}: {after:?} after {}", warnings[0]));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

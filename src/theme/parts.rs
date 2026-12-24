@@ -205,6 +205,17 @@ impl Piece {
         matches!(&self.options, Options::Controls(buttons) if buttons.contains(&Button::Play))
     }
 
+    /// Whether it gets as high (`is_row`) or as wide as its area, whatever that is.
+    pub fn fills(&self, is_row: bool) -> bool {
+        match (self.element, &self.options) {
+            (Element::Content, _) | (Element::Lyrics, Options::Lyrics(LyricsStyle::Column)) => true,
+            (Element::Cover, Options::Cover { size, .. }) => size.is_share(),
+            (Element::Search | Element::Seek, _) => !is_row,
+            (Element::Nav | Element::Queue, _) => is_row,
+            _ => self.style.size == Some(TextSize::Fit),
+        }
+    }
+
     pub fn font(&self) -> Font {
         let default = if matches!(self.element, Element::Title | Element::Lyrics) { Font::Strong } else { Font::Text };
         self.style.font.unwrap_or(default)
