@@ -102,9 +102,9 @@ It has no `[detail]`, so its full-screen player is the one from Glass, in the co
 | Key | What it is |
 |-----|------------|
 | `format` | `2` |
-| `name` | The name in the picker. Only the first 40 characters are used. |
-| `author` | Optional, shown when the mouse is over the name. |
-| `description` | Optional, shown in the same place. |
+| `name` | The name in the picker, up to 40 characters. The rest of a longer one is cut off. |
+| `author` | Optional, up to 60 characters, shown when the mouse is over the name. |
+| `description` | Optional, up to 200 characters, shown in the same place. |
 | `colors` | [The colours](#colours) |
 | `fonts` | [The fonts](#fonts) |
 | `shape` | [Corners, gaps and borders](#shape) |
@@ -127,7 +127,7 @@ page   queue  nav
 - Any other name is a **group**: a drawing inside the drawing. It needs a section with a `layout` of its own, such as `[main.player]`. The section always starts with the view, also for a group inside another group. A group can have a background and padding, which makes it a card. Groups can be three deep.
 - A name can be in a view once. To draw an element twice, add a word after a hyphen: `cover-large` is another `cover`, with its options in `[detail.cover-large]`. That also means that a group cannot have a name like `cover-box`. Only `content` cannot be drawn twice.
 
-Names have small letters, digits, `-` and `_`, and start with a letter. The keys in the tables below cannot be names of groups.
+Names have small letters, digits, `-` and `_`, and start with a letter. These keys cannot be names of groups: `layout`, `columns`, `rows`, `column_gap`, `row_gap`, `narrow`, `background`, `radius`, `border`, `border_color`, `padding`, `align`, `valign`, `click`, `drag`, `color`, `font` and `size`.
 
 Some elements share their state. Two `lyrics`, `tabs` or `close` always show the same thing, and two `nav` fold together. The tab that is chosen in `[detail]` also applies to `lyrics` in `[main]`.
 
@@ -162,10 +162,11 @@ A length is a number of points, `vw`, `vh` or `%`. Columns and rows can have all
 | `"auto(cover-large)"` | As large as this one element or group of the same drawing, whatever else is there |
 | `"clamp(280, 42%, 560)"` | The smallest, the wanted and the largest length |
 
-`auto` is useful for text, and for things that come and go. An `auto` column with nothing in it takes no room, and neither does the gap beside it. That is how a closed queue disappears. Two rules are easy to miss:
+`auto` is useful for text, and for things that come and go. An `auto` column with nothing in it takes no room, and neither does the gap beside it. That is how a closed queue disappears. Three rules are easy to miss:
 
 - `auto` measures only what lies alone in its column or row. A title that spans three columns makes none of them wider.
-- A group with an `fr` column belongs in an `fr` column itself, and the same goes for rows. `auto` counts only the fixed parts of such a group, and there is nothing left for its `fr` to share.
+- In an `auto` row, a group with an `fr` row takes all the room that is left, and everything else has to shrink. Rows that you leave out are `"1fr"`, so a group in an `auto` row needs `rows` of its own, such as `rows = ["auto", "auto"]`. The same goes for columns. Oxytide warns you if they are missing.
+- `auto` columns get their room from left to right. With `columns = ["auto", "1fr", "auto"]`, a long title in the first column leaves almost nothing for the other two. Put the title into the `fr` column.
 
 `content`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width. Give them `fr` or a fixed size there.
 
@@ -199,19 +200,19 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 | Name | Where | Options | What it is |
 |------|-------|---------|------------|
 | `content` | main, required | `rows` | The page: home, search, a playlist, an artist |
-| `nav` | main | `style` | Home and the library. It is 56 points wide, or 220 with the names, so it suits an `auto` column. |
+| `nav` | main | `style` | Home and the library. It is 56 points wide, or 220 with the names, plus its `padding`, so it suits an `auto` column. |
 | `home` | both | | The button for the home page, 44 × 44 |
 | `search` | both | | The search field, 44 high |
 | `settings` | both | | The button for the settings menu, 44 × 44 |
 | `cover` | both | `size`, `effects` | The cover. It is always a square. |
 | `title` | both | | The title. A click on it opens the album. |
-| `artist` | both | | The artists. A click on one opens their page. |
+| `artist` | both | | The artists, at least 30 high unless the `size` is `"fit"`. A click on one opens their page. |
 | `time` | both | | The position and the length, such as `1:12 / 3:40` |
 | `status` | both | `show` | Small notes about the song. It takes no room in an `auto` row while there is nothing to say. |
 | `controls` | both, required in main | `buttons` | The buttons for the player, 42 high |
 | `seek` | both | | The seek bar with its times, 20 high |
 | `lyrics` | both | `style` | The lyrics |
-| `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, and takes no room in an `auto` column while it is closed. |
+| `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, plus its `padding`, and takes no room in an `auto` column while it is closed. |
 | `tabs` | detail | `style` | The switch between lyrics and credits |
 | `close` | detail | | The button that closes the detail view, 38 × 38 |
 
@@ -236,7 +237,7 @@ The options and their values:
 |-----|------------|-------------|
 | `background` | A [colour](#colours) for the area | None |
 | `radius` | How round the corners are, from 0 to 64. Needs a `background`, except on a `cover`. | `radius` from `[shape]` |
-| `border` | The width of the border, from 0 to 8. Needs a `background`. | `border` from `[shape]` |
+| `border` | The width of the border, from 0 to 8. Needs a `background`. It is painted inside the area, over the `padding`, and takes no room of its own. | `border` from `[shape]` |
 | `border_color` | The colour of the border. Needs a `background`. | `edge` |
 | `padding` | The room inside the area: one length, two (top and bottom, sides) or four (top, right, bottom, left) | `0` |
 | `align` | `"start"` (left), `"center"` or `"end"` (right) | `"start"` |
@@ -289,7 +290,7 @@ It takes these colours, written with `#`:
 | Key | What it is | If left out |
 |-----|------------|-------------|
 | `dark` | The ground | Required with `"fixed"`, otherwise a dark violet |
-| `mid` | A colour between the two | Halfway between `dark` and `light` |
+| `mid` | A colour between the two | Halfway between `dark` and `light`, or another violet if the file has neither |
 | `light` | Text and icons | Required with `"fixed"`, otherwise a light violet |
 
 For a light theme, make `dark` the lighter one. It stays a light theme when its colours come from the cover. With `"cover"`, the three colours in the file are used for grey covers, when nothing plays, and when *Match the interface to the cover* is off in the settings.
@@ -335,6 +336,8 @@ Its panels are always dark. The roles have the values of Glass and cannot be set
 
 If text has a contrast of less than 4.5 to the ground below it, Oxytide moves its colour towards black or white. A translucent background gets more opaque if no text colour could be read on it, and lines that could not be seen get stronger. So a colour on the screen can differ a little from the one in your file.
 
+With `glass`, this happens on every ground that has a colour of your own, such as `"#ffffff"` or `"panel 50%"`. On the cover, and on roles without an opacity, Glass keeps its colours. Only a `color` of your own is corrected there.
+
 ### Fonts
 
 ```toml
@@ -358,7 +361,7 @@ If a font cannot be used, Oxytide takes the default font and the theme picker sa
 
 ### What a design leaves out
 
-A design does not need a place for everything. What it leaves out, or what has no room in the present window, can still be reached:
+A design does not need a place for everything. The functions that it leaves out, or that have no room in the present window, can still be reached:
 
 | Not in the drawing | Where it is |
 |--------------------|-------------|
@@ -368,6 +371,7 @@ A design does not need a place for everything. What it leaves out, or what has n
 | `queue` | The queue button opens a drawer, also for the jam. |
 | `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. |
 | `close` | A tile in the top right corner |
+| `seek` | The left and right arrow keys move 10 seconds. Dragging works in areas with `drag = "seek"`. |
 | A button of `controls` | In the "…" menu |
 | Anything that opens the detail view | *Full-screen player* in the "…" menu, or the key F |
 | The song with its menu | *Song* in the "…" menu |
@@ -383,6 +387,10 @@ A file with a mistake is listed below the theme picker with the line and the rea
 **Refused:**
 
 - Mistakes in the TOML, wrong values, and names that are neither an element nor a group
+- A `format` other than `2`, or no `name`
+- An element in a view that it is not for, or a second `content`
+- A group four deep, a ninth narrow drawing, or two narrow drawings with the same `below`
+- `size = "fit"` in an `auto` column or row, or a third pair of font and size above 100 points
 - A `[main]` without `content`, without `controls` that have `play`, or without both `nav` and `settings`. This goes for each narrow drawing as well.
 - One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window
 - More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points or `fr`, or 10,000 `vw`, `vh` or `%`
@@ -393,6 +401,7 @@ A file with a mistake is listed below the theme picker with the line and the rea
 - Keys that Oxytide does not know, so a theme for a newer version can work in an older one
 - Keys that do nothing where they are, such as `radius` without a `background`
 - Sections that no drawing uses
+- A group without `rows` in an `auto` row, or without `columns` in an `auto` column
 - Fonts that cannot be used
 
 **Files:** a design can be 64 KB large, and a colour theme 16 KB. Only regular files count, and links to them. The picker lists the first 100 by name.
@@ -403,7 +412,7 @@ With home-manager, a theme file can be a link into the Nix store, but a font has
 xdg.configFile."oxytide/themes/mine.toml".source = ./mine.toml;
 
 home.activation.oxytideFonts = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-  run install -Dm644 ${./Inter-Regular.ttf} "$HOME/.config/oxytide/themes/Inter-Regular.ttf"
+  run install -Dm644 ${./Inter-Regular.ttf} "${config.xdg.configHome}/oxytide/themes/Inter-Regular.ttf"
 '';
 ```
 
@@ -513,4 +522,4 @@ A song is loaded:
 
 ## Versions
 
-A whole design names its version with `format = 2`, and a colour theme has none. Keys that a version does not know never stop a theme from working: a whole design gets a warning, a colour theme nothing. The overlay API only ever gains fields.
+A whole design names its version with `format = 2`, and a colour theme has none. Oxytide ignores keys that it does not know, in a whole design with a warning. A few words that are planned for later versions are refused instead, see [Problems and limits](#problems-and-limits). The overlay API only ever gains fields.
