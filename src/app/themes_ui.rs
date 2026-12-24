@@ -43,14 +43,16 @@ impl App {
                 };
                 self.themes.put(id, found);
             }
-            News::Copied(Ok((id, design))) => {
+            News::Copied { chosen, copy: Ok((id, design)) } => {
                 self.toast(format!("Copied to {id}.toml"));
                 self.themes.put(id.clone(), Found::Design(design));
-                self.cfg.theme = id;
-                self.touch();
+                if self.cfg.theme == chosen {
+                    self.cfg.theme = id;
+                    self.touch();
+                }
                 open_url(&self.themes.dir.to_string_lossy());
             }
-            News::Copied(Err(why)) => self.toast(format!("Could not copy the theme: {why}")),
+            News::Copied { copy: Err(why), .. } => self.toast(format!("Could not copy the theme: {why}")),
             News::Created(Ok(())) => open_url(&self.themes.dir.to_string_lossy()),
             News::Created(Err(why)) => self.toast(format!("Could not open the themes folder: {why}")),
         }
@@ -95,7 +97,7 @@ impl App {
         row_below(ui, "Theme files", &found, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui::glass_button(ui, icons::COPY, "Copy this theme").clicked() {
-                    is_taken = self.themes.copy();
+                    is_taken = self.themes.copy(&self.cfg.theme);
                 }
                 if ui::glass_button(ui, icons::ARROW_CLOCKWISE, "Reload").clicked() {
                     is_taken = self.themes.read(&self.cfg.theme);

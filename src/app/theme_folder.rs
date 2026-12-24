@@ -16,8 +16,8 @@ enum Job {
     Read { dir: PathBuf, chosen: String },
     Watch { dir: PathBuf, id: String, known: Option<Found> },
     Look(Instant),
-    /// Without an id, the built-in design.
-    Copy { dir: PathBuf, id: Option<String> },
+    /// Without an id, the built-in design. `chosen` comes back with the answer.
+    Copy { dir: PathBuf, id: Option<String>, chosen: String },
     Create(PathBuf),
 }
 
@@ -25,7 +25,8 @@ pub enum News {
     Read(Vec<(String, Found)>),
     /// There is another version of the theme with this id.
     Looked(Option<(String, Result<Arc<Design>, Problem>)>),
-    Copied(Result<(String, Arc<Design>), String>),
+    /// `chosen` was the choice when it was asked for.
+    Copied { chosen: String, copy: Result<(String, Arc<Design>), String> },
     Created(Result<(), String>),
 }
 
@@ -71,9 +72,11 @@ impl Themes {
     }
 
     /// Of the theme in use.
-    pub fn copy(&mut self) -> bool {
-        let id = self.own.as_ref().map(|(id, _)| id.clone());
-        self.start(Job::Copy { dir: self.dir.clone(), id })
+    pub fn copy(&mut self, chosen: &str) -> bool {
+        // Until the first search has ended, the built-in design stands in for the chosen one.
+        let id = if self.is_starting { Some(chosen).filter(|id| files::is_valid(id)) } else { self.own() };
+        let id = id.map(str::to_owned);
+        self.start(Job::Copy { dir: self.dir.clone(), id, chosen: chosen.to_owned() })
     }
 
     pub fn create_folder(&mut self) -> bool {
@@ -231,7 +234,7 @@ fn work_on(job: Job, watch: &mut Option<Watch>) -> Option<News> {
             return None;
         }
         Job::Look(now) => News::Looked(watch.as_mut().and_then(|watch| Some((watch.id().to_owned(), watch.check(now)?)))),
-        Job::Copy { dir, id } => News::Copied(copy(&dir, id.as_deref(), watch.as_ref())),
+        Job::Copy { dir, id, chosen } => News::Copied { chosen, copy: copy(&dir, id.as_deref(), watch.as_ref()) },
         Job::Create(dir) => News::Created(fsx::create_private_dir(&dir).map_err(|error| error.to_string())),
     })
 }
@@ -308,10 +311,58 @@ mod tests {
         let mut test = TestApp::new(vec2(960.0, 600.0));
         test.app.themes = Themes::load_from(folder.0.clone(), "", Duration::ZERO);
         assert!(test.app.themes.is_waiting() && test.app.themes.found.is_empty());
-        assert!(test.app.themes.copy(), "nobody has clicked before");
+        assert!(test.app.themes.copy(""), "nobody has clicked before");
         assert!(!test.app.themes.read(""), "one is enough");
         test.wait_for_themes();
         assert_eq!((test.app.cfg.theme.as_str(), test.app.themes.found.len()), ("glass-copy", 101));
+        OPENED.with_borrow_mut(std::mem::take);
+    }
+
+    #[test]
+    fn a_copy_at_a_slow_start_is_one_of_the_chosen_theme() {
+        for (chosen, copy) in [("own", "own-copy"), (GLASS, "glass-copy")] {
+            let folder = Folder::new("slow-copy", &[("own.toml", OWN)]);
+            for i in 0..99 {
+                fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
+            }
+            let mut test = TestApp::new(vec2(960.0, 600.0));
+            test.app.cfg.theme = chosen.into();
+            test.app.themes = Themes::load_from(folder.0.clone(), chosen, Duration::ZERO);
+            assert!(test.app.themes.found.is_empty() && test.app.themes.copy(chosen));
+            test.wait_for_themes();
+            assert_eq!(test.app.cfg.theme, copy);
+            assert_eq!(test.app.design, find_design(&folder, copy));
+        }
+        OPENED.with_borrow_mut(std::mem::take);
+    }
+
+    #[track_caller]
+    fn find_design(folder: &Folder, id: &str) -> Arc<Design> {
+        match find(&folder.0, id) {
+            Found::Design(design) => design,
+            Found::Problem(why) => panic!("{id}: {why}"),
+        }
+    }
+
+    #[test]
+    fn a_pick_made_during_a_copy_stays() {
+        for (pick, stays) in [("two", "two"), (GLASS, GLASS), ("own", "own-copy")] {
+            let folder = Folder::new("pick-during-copy", &[("own.toml", OWN), ("two.toml", OWN)]);
+            let mut test = TestApp::new(vec2(960.0, 600.0));
+            test.app.themes = Themes::new(folder.0.clone());
+            test.app.themes.found = discover(&folder.0);
+            test.app.cfg.theme = "own".into();
+            let mut worker = ByHand::new(&mut test.app.themes);
+            test.app.follow_chosen_theme(&test.ctx);
+            assert!(test.app.themes.copy("own"));
+            test.app.cfg.theme = pick.into();
+            test.app.follow_chosen_theme(&test.ctx);
+            while worker.work() {}
+            test.app.follow_chosen_theme(&test.ctx);
+            assert_eq!(test.app.cfg.theme, stays);
+            assert_eq!(test.app.toast.as_ref().unwrap().0, "Copied to own-copy.toml");
+            assert!(test.app.themes.usable().iter().any(|(id, _)| *id == "own-copy"), "it can be picked");
+        }
         OPENED.with_borrow_mut(std::mem::take);
     }
 
@@ -345,7 +396,6 @@ mod tests {
         fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
     }
 
-    /// The random orders below come across this only once in many thousands.
     #[test]
     fn a_theme_picked_again_during_a_look_does_not_keep_what_that_look_brings() {
         let folder = Folder::new("picked-again", &[("own.toml", OWN)]);
@@ -429,7 +479,7 @@ mod tests {
                     }
                     3 => format!("remove: {}", fs::remove_file(&file).is_ok()),
                     4 => format!("reload: {}", test.app.themes.read(&test.app.cfg.theme.clone())),
-                    5 if any(4) == 0 => format!("copy: {}", test.app.themes.copy()),
+                    5 if any(4) == 0 => format!("copy: {}", test.app.themes.copy(&test.app.cfg.theme.clone())),
                     5 | 6 => {
                         test.app.cfg.theme = ["own", GLASS][any(2)].into();
                         format!("pick {}", test.app.cfg.theme)
