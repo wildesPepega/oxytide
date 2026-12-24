@@ -420,23 +420,35 @@ mod tests {
 
     #[test]
     fn sizes_that_a_text_measures_shrink_last() {
-        let theme = |title: u32| {
-            format!(
-                "rows = [\"1fr\", \"60\", \"auto\"]\npadding = 0\nrow_gap = 0\nlayout = \"content\\nbar\\ntitle\"\n\
-                 [main.title]\nsize = {title}\n[main.bar]\nlayout = \"controls settings\""
-            )
-        };
-        let mut test = themed(&theme(100));
-        test.window = vec2(960.0, 400.0);
-        settled(&mut test);
-        let [page, play] = rooms(&test);
-        assert!(page.y >= 199.0 && play.y == 60.0, "it has room: {page:?}, {play:?}");
+        // The size of the title, the height of the bar, and what the title keeps of its own height.
+        for (size, bar, keeps_all) in [(100, 60, true), (100, 200, true), (250, 200, false)] {
+            let mut test = themed(&format!(
+                "rows = [\"1fr\", {bar}, \"auto\"]\npadding = 0\nrow_gap = 0\nlayout = \"content\\nbar\\ntitle\"\n\
+                 [main.title]\nsize = {size}\n[main.bar]\nlayout = \"controls settings\""
+            ));
+            let title = |test: &mut TestApp| settled(test).texts("Song 2").last().map_or(0.0, |text| test.window.y - text.top());
+            let own = title(&mut test);
+            test.window = vec2(960.0, 400.0);
+            let now = title(&mut test);
+            let [page, play] = rooms(&test);
+            assert!(page.y >= 199.0 && play.y >= 29.0, "{size}, {bar}: {page:?}, {play:?}");
+            assert_eq!((now - own).abs() < 1.0, keeps_all, "{size}, {bar}: {now} of {own}");
+        }
+    }
 
-        let mut test = themed(&theme(250));
-        test.window = vec2(960.0, 400.0);
-        settled(&mut test);
-        let [page, play] = rooms(&test);
-        assert!(page.y >= 199.0 && play.y >= 29.0, "the title gets less: {page:?}, {play:?}");
+    #[test]
+    fn the_queue_opens_where_a_smaller_drawing_has_room_for_it() {
+        for detail in [false, true] {
+            let mut test = with(
+                &SMALLEST
+                    .replace("columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]", "columns = [\"1fr\", \"auto\"]\nrows = [\"1fr\", 450, 450]")
+                    .replace("content\ncontrols\nsettings", "content queue\ncontrols controls\nsettings settings"),
+                WINDOW,
+            );
+            test.app.now_open = detail;
+            more(&mut test, "Queue");
+            assert_eq!((test.app.queue_open, test.app.drawer), (true, None), "{detail}");
+        }
     }
 
     #[test]
@@ -681,7 +693,8 @@ mod tests {
         let plus = settled(&mut test).texts(icons::PLUS)[0].center();
         test.frame(vec![Event::PointerMoved(plus)]);
         let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
-        assert!(drawn.contains("New playlist"));
+        let tooltip = only(&drawn, "New playlist");
+        assert_eq!(drawn.containing("").last(), Some(&tooltip), "nothing is painted over it");
     }
 
     #[test]
