@@ -35,7 +35,7 @@ pub use drawer::Drawer;
 pub use font_texture::{empty as empty_texture, used_rows, TEXTURE_LIMIT};
 pub use header::HEADER_HEIGHT;
 pub use large_text::LargeText;
-pub use more::menu_scroll;
+pub use more::{menu_scroll, shows_context_menu};
 pub use page_room::PageRoom;
 pub use player::SeekDrag;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};

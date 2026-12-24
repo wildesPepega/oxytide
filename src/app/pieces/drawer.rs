@@ -686,6 +686,68 @@ mod tests {
     }
 
     #[test]
+    fn a_search_can_be_typed_at_once_with_the_drawer_open() {
+        type Find = fn(&mut TestApp);
+        let ways: [(&str, Find); 3] = [
+            ("Ctrl + F", |test| {
+                key(test, Key::F, Modifiers::COMMAND);
+            }),
+            ("/", |test| {
+                key(test, Key::Slash, Modifiers::NONE);
+            }),
+            ("the settings menu", |test| {
+                test.app.profile_menu_open = true;
+                choose(test, "Search");
+            }),
+        ];
+        let mut tried = 0;
+        for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Board", || with(BOARD, WINDOW)), ("smallest", smallest)] {
+            for what in [Drawer::Library, Drawer::Queue] {
+                for detail in [false, true] {
+                    // Only a theme without a field has the entry.
+                    for (way, find) in &ways[..if theme == "smallest" { 3 } else { 2 }] {
+                        let case = format!("{way} in {theme} over {what:?}, detail view: {detail}");
+                        let mut test = start();
+                        test.app.now_open = detail;
+                        test.app.open_drawer(what);
+                        settled(&mut test);
+                        assert_eq!(test.app.drawer, Some(what), "{case}");
+                        find(&mut test);
+                        test.frame(vec![Event::Text("neon".into())]);
+                        assert_eq!((test.app.search_query.as_str(), test.app.drawer), ("neon", None), "{case}");
+                        tried += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(tried, 28);
+    }
+
+    #[test]
+    fn escape_closes_a_context_menu_and_nothing_under_it() {
+        let mut test = smallest();
+        test.app.open_drawer(Drawer::Library);
+        let row = settled(&mut test).texts("Evening").last().unwrap().center();
+        test.press(row, PointerButton::Secondary);
+        assert!(settled(&mut test).contains("Edit details"));
+        let drawn = key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!((drawn.contains("Edit details"), test.app.drawer), (false, Some(Drawer::Library)));
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!(test.app.drawer, None);
+
+        test.app.open_drawer(Drawer::Library);
+        settled(&mut test);
+        test.press(row, PointerButton::Secondary);
+        settled(&mut test);
+        test.app.drawer = None;
+        settled(&mut test);
+        test.app.open_drawer(Drawer::Queue);
+        settled(&mut test);
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        assert_eq!(test.app.drawer, None, "a menu that went away with its playlist closes nothing");
+    }
+
+    #[test]
     fn tooltips_show_above_the_drawer() {
         let mut test = smallest();
         test.app.library_downloads = false;

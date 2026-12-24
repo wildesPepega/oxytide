@@ -4647,8 +4647,8 @@ impl App {
         self.tick();
         self.prepare_hovered(ctx);
         self.prefetch_covers();
-        // dialogs and an open "…" menu close by themselves
-        let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open;
+        // dialogs and open menus close by themselves
+        let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
                 self.profile_menu_open = false;

@@ -1,6 +1,6 @@
 //! What the drawing on the screen has no room for, and the "…" menu that has it instead.
 
-use eframe::egui::menu::BarState;
+use eframe::egui::menu::{BarState, MenuRoot};
 use eframe::egui::{self, pos2, vec2, Button as Entry, Rect, RichText, Ui, UiBuilder, Vec2};
 
 use super::header::top_tile;
@@ -427,6 +427,13 @@ impl App {
         };
         placed.iter().filter_map(area).filter(|rect| rect.is_positive()).collect()
     }
+}
+
+/// `Context::is_context_menu_open` stays true if what the menu belongs to is gone.
+pub fn shows_context_menu(ctx: &egui::Context) -> bool {
+    let bar = BarState::load(ctx, egui::Id::new("__egui::context_menu"));
+    let layer = |menu: &MenuRoot| egui::LayerId::new(egui::Order::Foreground, menu.id.with("__menu"));
+    bar.as_ref().is_some_and(|menu| ctx.memory(|memory| memory.areas().visible_last_frame(&layer(menu))))
 }
 
 pub fn menu_scroll(height: f32) -> egui::ScrollArea {
