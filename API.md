@@ -168,7 +168,7 @@ A length is a number of points, `vw`, `vh` or `%`. Columns and rows can have all
 - In an `auto` row, a group with an `fr` row takes all the room that is left, and everything else has to shrink. Rows that you leave out are `"1fr"`, so a group in an `auto` row needs `rows` of its own, such as `rows = ["auto", "auto"]`. The same goes for columns. Oxytide warns you if they are missing.
 - `auto` columns get their room from left to right. With `columns = ["auto", "1fr", "auto"]`, a long title in the first column leaves almost nothing for the other two. Put the title into the `fr` column.
 
-`content`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width. Give them `fr` or a fixed size there.
+`content`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width. Give their column or row `fr` or a fixed size. The same goes for a group with one of them in it, or with a text that has `size = "fit"`.
 
 ### Small windows
 
@@ -336,7 +336,7 @@ Its panels are always dark. The roles have the values of Glass and cannot be set
 
 If text has a contrast of less than 4.5 to the ground below it, Oxytide moves its colour towards black or white. A translucent background gets more opaque if no text colour could be read on it, and lines that could not be seen get stronger. So a colour on the screen can differ a little from the one in your file.
 
-With `glass`, this happens on every ground that has a colour of your own, such as `"#ffffff"` or `"panel 50%"`. On the cover, and on roles without an opacity, Glass keeps its colours. Only a `color` of your own is corrected there.
+With `glass`, this happens on every ground that has a colour of your own: one written with `#`, a role with an opacity, such as `"panel 50%"`, or a role that Glass does not use as a ground, such as `"accent"` or `"text"`. Its own grounds are the cover, `background`, `panel`, `panel_clear`, `panel_solid`, `card`, `card_hover` and `code_ground`. There Glass keeps its colours, unless a colour of yours shines through, and corrects only a `color` of your own.
 
 ### Fonts
 
