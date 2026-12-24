@@ -278,12 +278,6 @@ pub struct Lyrics {
     pub synced: Vec<(f64, String)>,
 }
 
-impl Lyrics {
-    pub fn is_empty(&self) -> bool {
-        self.plain.trim().is_empty() && self.synced.is_empty()
-    }
-}
-
 /// One credit role (Composer, Producer, …) and the people in it.
 #[derive(Debug, Clone, Default)]
 pub struct CreditGroup {

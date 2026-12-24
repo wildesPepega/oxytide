@@ -133,6 +133,7 @@ impl App {
 
     /// Lyrics with the currently sung line highlighted; returns a clicked line's time.
     fn lyrics_panel(&mut self, ui: &mut egui::Ui) -> Option<f64> {
+        let is_timed = self.set_timed_lines();
         let Some(lyrics) = &self.lyrics else {
             ui.add_space(40.0);
             ui.horizontal(|ui| {
@@ -141,13 +142,13 @@ impl App {
             });
             return None;
         };
-        if lyrics.is_empty() {
+        if !is_timed && lyrics.plain.trim().is_empty() {
             ui.add_space(40.0);
             ui.label(RichText::new("No lyrics available for this track.").size(16.0).color(look().text_dim));
             return None;
         }
 
-        if lyrics.synced.is_empty() {
+        if !is_timed {
             egui::ScrollArea::vertical().id_salt("lyrics_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(ui.available_height() * 0.2);
                 for line in lyrics.plain.lines() {
@@ -157,20 +158,19 @@ impl App {
             });
             return None;
         }
-        self.set_timed_lines();
         let time = self.lyric_time();
         self.lyrics_view.depth = self.cfg.lyric_depth;
         self.lyrics_view.show(ui, time, self.playing && !self.finished)
     }
 
-    /// Whether the song has any.
+    /// Whether the song has any with a time that can be.
     fn set_timed_lines(&mut self) -> bool {
         let Some(lyrics) = self.lyrics.as_ref().filter(|lyrics| !lyrics.synced.is_empty()) else { return false };
         let id = self.current.as_ref().map_or(0, |t| t.id);
         if self.lyrics_view.track != Some(id) {
             self.lyrics_view.set(id, &lyrics.synced, self.duration);
         }
-        true
+        !self.lyrics_view.lines.is_empty()
     }
 
     /// Before a view that shows the sung line: says which one it is, and draws again when the next one starts.
@@ -772,6 +772,27 @@ mod tests {
                 column.click(place.center());
                 let position = column.app.position;
                 assert!(std::time::Duration::try_from_secs_f64(position.max(0.0)).is_ok(), "{odd}: at {position}");
+            }
+        }
+    }
+
+    #[test]
+    fn lyrics_without_a_possible_time_are_shown_as_plain_text() {
+        for odd in [f64::INFINITY, f64::NAN, 1e21, 90_000.0] {
+            for (plain, shown) in [("Plain words\nand more", "Plain words"), ("", "No lyrics available for this track.")] {
+                let lyrics = Some(Lyrics { plain: plain.into(), synced: vec![(odd, "Alpha".into()), (odd, "Beta".into())] });
+                let mut column = glass();
+                column.app.now_open = true;
+                column.app.info_for = Some(2);
+                column.app.lyrics = lyrics.clone();
+                column.frame(vec![]);
+                let drawn = column.frame(vec![]);
+                assert_eq!(drawn.texts(shown).len(), 1, "{odd}, \"{plain}\"");
+                assert!(!drawn.contains("Alpha"), "{odd}");
+
+                let mut line = sung();
+                line.app.lyrics = lyrics;
+                assert_eq!(line_at(&mut line, 100.0), (0.0, None), "{odd}");
             }
         }
     }
