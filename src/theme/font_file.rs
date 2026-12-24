@@ -9,7 +9,7 @@ use ab_glyph::{Font as _, FontRef, GlyphId};
 use eframe::egui::epaint::text::Fonts;
 use eframe::egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 
-use super::font_steps::check_steps;
+use super::font_steps::{check_outlines, check_steps};
 
 /// In font sizes, across and up or down. In no texture that a graphics card can have, the largest text of
 /// the app is wider then or fills more than half of it, which is where egui panics.
@@ -53,9 +53,10 @@ pub fn clean(file: &[u8]) -> Checked<Vec<u8>> {
     }
     // Each with one of its letters, to name it.
     let glyphs: BTreeMap<u16, char> = letters.iter().rev().map(|(letter, glyph)| (*glyph, *letter)).collect();
-    check_steps(&tables, glyphs.keys().copied())?;
+    check_steps(&tables, &letters)?;
     check_lines(&font)?;
     check_sizes(&font, &glyphs)?;
+    check_outlines(&font, &letters)?;
 
     let letters = letter_list(&letters);
     let pairs = pair_list(pairs, &font);
@@ -265,6 +266,8 @@ mod tests {
     use super::*;
 
     const BOX: [i16; 4] = [20, -180, 980, 780];
+    /// Five steps like any other, but next to no length.
+    const DOT: [i16; 4] = [0, 0, 5, 5];
 
     #[track_caller]
     fn refused(font: &[u8]) -> String {
@@ -283,7 +286,7 @@ mod tests {
         // Each has ten times as many boxes as the one before. Enough for the limit, but not for the memory.
         let glyphs: Vec<Vec<u8>> = std::iter::once(outline(&[BOX])).chain((1..6).map(|below| made_of(&[below; 10]))).collect();
         assert_eq!(refused(&true_type(&letters(6), &glyphs)), TOO_COMPLICATED);
-        assert!(clean(&true_type(&letters(3), &glyphs)).is_ok());
+        assert!(clean(&true_type(&letters(2), &glyphs)).is_ok());
         // Empty and cut off parts before the others do not hide them.
         let hidden = [vec![outline(&[BOX]), vec![], vec![0, 0]], (3..13).map(|below| made_of(&[2, 3, 1, below, below, below])).collect()].concat();
         assert_eq!(refused(&true_type(&letters(13), &hidden)), TOO_COMPLICATED);
@@ -314,24 +317,45 @@ mod tests {
 
     #[test]
     fn one_letter_cannot_have_any_number_of_points() {
-        assert!(clean(&true_type(&letters(1), &[outline(&[BOX; 1900])])).is_ok());
-        assert_eq!(refused(&true_type(&letters(1), &[outline(&[BOX; 2100])])), TOO_COMPLICATED);
+        assert!(clean(&true_type(&letters(1), &[outline(&[DOT; 890])])).is_ok());
+        assert_eq!(refused(&true_type(&letters(1), &[outline(&[DOT; 910])])), TOO_COMPLICATED);
         // Moves start where the box before has ended.
-        let same = [short(0), short(-960), vec![21], short(960), short(960), short(-960), vec![6]].concat();
+        let same = [short(0), short(-5), vec![21], short(5), short(5), short(-5), vec![6]].concat();
         let font = |boxes: usize| cff(&letters(1), &[[drawn_box(), same.repeat(boxes), vec![14]].concat()], &[], &[], false);
-        assert!(clean(&font(1400)).is_ok());
-        assert_eq!(refused(&font(1500)), TOO_COMPLICATED);
+        assert!(clean(&font(630)).is_ok());
+        assert_eq!(refused(&font(650)), TOO_COMPLICATED);
     }
 
     #[test]
     fn many_letters_cannot_take_forever() {
-        let large = outline(&[BOX; 1900]);
-        let glyphs = vec![made_of(&[1200]); 1199].into_iter().chain([large]).collect::<Vec<_>>();
-        assert_eq!(refused(&true_type(&letters(1200), &glyphs)), TOO_COMPLICATED);
-        assert!(clean(&true_type(&letters(500), &[vec![outline(&[BOX; 1900])], vec![made_of(&[1]); 499]].concat())).is_ok());
+        let glyphs = vec![made_of(&[2500]); 2499].into_iter().chain([outline(&[DOT; 890])]).collect::<Vec<_>>();
+        assert_eq!(refused(&true_type(&letters(2500), &glyphs)), TOO_COMPLICATED);
 
         let every: Vec<(char, u16)> = ('\0'..='\u{3ffff}').map(|letter| (letter, 1)).collect();
         assert_eq!(refused(&true_type(&every, &[outline(&[BOX])])), TOO_COMPLICATED);
+    }
+
+    #[test]
+    fn the_letters_of_a_screen_count_together() {
+        const TOO_MANY: &str = "it has too many large or complicated letters";
+        // All letters share one outline, which egui does not know.
+        let same = |rects: &[[i16; 4]]| true_type(&letters(5000).into_iter().map(|(letter, _)| (letter, 1)).collect::<Vec<_>>(), &[outline(rects)]);
+        assert!(clean(&same(&[DOT; 199])).is_ok());
+        assert_eq!(refused(&same(&[DOT; 201])), TOO_MANY);
+        // Only the heaviest ones count.
+        let few = |heavy: usize| true_type(&letters(5000).into_iter().map(|(letter, at)| (letter, if usize::from(at) <= heavy { 1 } else { 2 })).collect::<Vec<_>>(), &[outline(&[DOT; 890]), outline(&[BOX])]);
+        assert!(clean(&few(44)).is_ok());
+        assert_eq!(refused(&few(45)), TOO_MANY);
+
+        // Few steps, but lines as long as 20 font sizes in each.
+        let long = |lines: usize| vec![[0, 0, 7000, 100]; lines];
+        assert!(clean(&true_type(&letters(1), &[outline(&long(6))])).is_ok());
+        assert_eq!(refused(&true_type(&letters(1), &[outline(&long(8))])), TOO_COMPLICATED);
+        assert!(clean(&same(&long(2))).is_ok());
+        assert_eq!(refused(&same(&long(3))), TOO_MANY);
+
+        assert!(clean(&same(&[[0, 0, 1700, 1700]])).is_ok());
+        assert_eq!(refused(&same(&[[0, 0, 1800, 1800]])), TOO_MANY);
     }
 
     #[test]

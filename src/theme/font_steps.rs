@@ -1,26 +1,49 @@
-//! How much work it is to draw a glyph: the points and calls that lead to its outline, counted without
-//! drawing it.
+//! How much work it is to draw the letters of a font: the points and calls that lead to an outline, counted
+//! without following them, and how long and large the outline is.
+//!
+//! The limits are about twice what the 419 fonts need that one computer had, but for single letters.
+
+use std::collections::BTreeMap;
+
+use ab_glyph::{Font as _, FontRef, GlyphId, OutlineCurve, Point};
 
 use super::font_file::{u16_at, Bytes, Checked, Tables, TOO_COMPLICATED, UNREADABLE};
 
-/// Points and calls in one letter. No letter in 370 common fonts has more than 4,005.
-const LETTER_STEPS: usize = 10_000;
+/// Points and calls in one letter. The most in those fonts are 4,005.
+const LETTER_STEPS: usize = 4_500;
 /// The same for all letters. A file of 5 MB has about two million.
 const FONT_STEPS: usize = 10_000_000;
+/// The heaviest letters count together as well, about as many as a screen can show. egui draws each of them
+/// again in every size, also where letters share an outline.
+const SCREEN: usize = 200;
+/// Up to 104,700 in those fonts.
+const SCREEN_STEPS: f32 = 200_000.0;
+/// How long an outline is, in font sizes. That is what counts in large sizes. Up to 48, and 3,690 on a screen.
+const LETTER_LENGTH: f32 = 100.0;
+const SCREEN_LENGTH: f32 = 7_500.0;
+/// The boxes around the outlines, in squares of the font size. Up to 262.
+const SCREEN_AREA: f32 = 600.0;
+
+const TOO_MUCH: &str = "it has too many large or complicated letters";
 
 /// Letters can be made of others, and those of others again. A few bytes are enough for more points than
 /// fit into memory.
-pub fn check_steps(tables: &Tables, glyphs: impl Iterator<Item = u16>) -> Checked<()> {
+pub fn check_steps(tables: &Tables, letters: &[(char, u16)]) -> Checked<()> {
     let mut left = FONT_STEPS;
-    let check = |count: &dyn Fn(u16, &mut Steps) -> Result<(), Stop>| {
-        for glyph in glyphs {
+    let mut counted = BTreeMap::new();
+    let mut check = |count: &dyn Fn(u16, &mut Steps) -> Result<(), Stop>| {
+        for (_, glyph) in letters {
+            if counted.contains_key(glyph) {
+                continue;
+            }
             let mut steps = Steps(LETTER_STEPS.min(left));
             let before = steps.0;
-            match count(glyph, &mut steps) {
+            match count(*glyph, &mut steps) {
                 Ok(()) | Err(Stop::Broken) => left -= before - steps.0,
                 Err(Stop::TooMany) => return Err(TOO_COMPLICATED.to_owned()),
                 Err(Stop::Outdated) => return Err("it is built in an outdated way".to_owned()),
             }
+            counted.insert(*glyph, (before - steps.0) as f32);
         }
         Ok(())
     };
@@ -28,11 +51,42 @@ pub fn check_steps(tables: &Tables, glyphs: impl Iterator<Item = u16>) -> Checke
         let loca = tables.get(b"loca").ok_or(UNREADABLE)?;
         let is_long = tables.get(b"head").and_then(|head| u16_at(head, 50)) == Some(1);
         let outlines = TrueType { glyf, loca, is_long };
-        check(&|glyph, steps| outlines.count(glyph, 0, steps))
+        check(&|glyph, steps| outlines.count(glyph, 0, steps))?;
     } else {
         let outlines = tables.get(b"CFF ").and_then(|cff| Cff::read(cff)).ok_or(UNREADABLE)?;
-        check(&|glyph, steps| outlines.count(glyph, steps))
+        check(&|glyph, steps| outlines.count(glyph, steps))?;
     }
+    check_screen(letters, SCREEN_STEPS, |glyph| counted[&glyph])
+}
+
+/// `work` is that of a glyph.
+fn check_screen(letters: &[(char, u16)], most: f32, work: impl Fn(u16) -> f32) -> Checked<()> {
+    let mut heaviest: Vec<f32> = letters.iter().map(|(_, glyph)| work(*glyph)).collect();
+    heaviest.sort_unstable_by(|a, b| b.total_cmp(a));
+    if heaviest.iter().take(SCREEN).sum::<f32>() > most { Err(TOO_MUCH.to_owned()) } else { Ok(()) }
+}
+
+/// For a font whose steps were counted.
+pub fn check_outlines(font: &FontRef, letters: &[(char, u16)]) -> Checked<()> {
+    let size = font.units_per_em().ok_or(UNREADABLE)?;
+    let line = |points: &[Point]| points.windows(2).map(|pair| (pair[1].x - pair[0].x).abs() + (pair[1].y - pair[0].y).abs()).sum::<f32>();
+    let length_and_area = |glyph: u16| {
+        let Some(outline) = font.outline(GlyphId(glyph)) else { return (0.0, 0.0) };
+        let lengths = outline.curves.iter().map(|curve| match *curve {
+            OutlineCurve::Line(a, b) => line(&[a, b]),
+            OutlineCurve::Quad(a, b, c) => line(&[a, b, c]),
+            OutlineCurve::Cubic(a, b, c, d) => line(&[a, b, c, d]),
+        });
+        (lengths.sum::<f32>() / size, (outline.bounds.width() * outline.bounds.height()).abs() / size / size)
+    };
+    let mut work = BTreeMap::new();
+    for (_, glyph) in letters {
+        if work.entry(*glyph).or_insert_with(|| length_and_area(*glyph)).0 > LETTER_LENGTH {
+            return Err(TOO_COMPLICATED.to_owned());
+        }
+    }
+    check_screen(letters, SCREEN_LENGTH, |glyph| work[&glyph].0)?;
+    check_screen(letters, SCREEN_AREA, |glyph| work[&glyph].1)
 }
 
 /// How many are left.
@@ -361,8 +415,6 @@ impl<'a> Program<'a> {
 
 #[cfg(test)]
 mod tests {
-    use ab_glyph::{Font as _, FontRef, GlyphId};
-
     use super::super::font_file::tables;
     use super::super::test_fonts::{made_of, outline, outlined, true_type};
     use super::*;
