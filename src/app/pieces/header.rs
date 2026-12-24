@@ -203,7 +203,10 @@ impl App {
             self.profile_menu_open = !open;
             self.profile_menu_button = Some(button.id);
         }
-        self.rects.settings.get_or_insert(button.rect);
+        let visible = button.interact_rect;
+        if visible.is_positive() {
+            self.rects.settings.get_or_insert(visible);
+        }
         if self.profile_menu_button == Some(button.id) {
             self.rects.profile_menu_button = Some(button.rect);
         }

@@ -48,7 +48,7 @@ const SCROLL_BAR_REACH: f32 = 18.0;
 
 #[derive(Default)]
 pub struct PieceRects {
-    /// The first settings button.
+    /// What can be seen of the first settings button.
     pub settings: Option<Rect>,
     /// The settings button that was clicked last.
     pub profile_menu_button: Option<Rect>,
@@ -843,6 +843,14 @@ mod tests {
         let open = test.app.rects.settings.unwrap();
         // The button starts its column, and only the queue makes that one wider.
         assert_eq!((closed.right(), open.left()), (WINDOW.x, WINDOW.x - 310.0));
+    }
+
+    #[test]
+    fn a_settings_button_without_room_is_not_the_first() {
+        let mut test = themed("columns = [\"1fr\", \"240\"]\nrows = [0, \"1fr\", \"88\"]\nlayout = \"\"\"\nnav nav\ncontent nav-2\ncontrols nav-2\n\"\"\"");
+        test.frame(vec![]);
+        let settings = test.app.rects.settings.unwrap();
+        assert!(settings.left() >= WINDOW.x - 252.0, "{settings:?} belongs to the library that nobody can see");
     }
 
     #[test]
