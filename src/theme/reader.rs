@@ -230,7 +230,8 @@ impl<'a> Reader<'a> {
         }
         let elsewhere = [GRID_KEYS, STYLE_KEYS, TEXT_KEYS, OPTION_KEYS].concat();
         let is_section = entry.table().is_some();
-        let place = section.view().filter(|_| is_section).map(|view| format!(", write it as [{view}.{key}]"));
+        let can_be_named = is_section && key != "narrow" && !elsewhere.contains(&key);
+        let place = section.view().filter(|_| can_be_named).map(|view| format!(", write it as [{view}.{key}]"));
         let similar = || closest(key, known.iter().copied()).map(|word| format!(", did you mean \"{word}\"?"));
         let hint = place.or_else(similar);
         let text = if elsewhere.contains(&key) && !(is_section && hint.is_some()) {

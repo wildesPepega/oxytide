@@ -647,7 +647,7 @@ impl<'a> Reader<'a> {
                 let is_alone = depth == 0 && sizes.len() == 1;
                 let advice = if inner.can_be_auto(is_row) {
                     format!("write {key} = [{}]", vec!["\"auto\""; inner.tracks(is_row).len()].join(", "))
-                } else if is_alone || has(inner, &|piece| piece.is_large(is_row)) {
+                } else if is_alone || has(inner, &|piece| piece.is_large(is_row) && (depth == 0 || piece.element == Element::Content)) {
                     format!("give the {kind} \"1fr\" instead")
                 } else {
                     format!("give the {kind} a size in points instead, enough for all that is in the group")
@@ -1183,6 +1183,8 @@ settings
         for (section, warning) in [
             ("[main.bar.title]", "\"title\" is not a key of [main.bar], write it as [main.title]"),
             ("[main.bar.inner]", "\"inner\" is not a key of [main.bar], write it as [main.inner]"),
+            ("[main.controls.rows]", "\"rows\" does nothing in [main.controls]"),
+            ("[main.bar.narrow]", "\"narrow\" is not a key of [main.bar]"),
             ("[main.controls.time]", "\"time\" is not a key of [main.controls], write it as [main.time]"),
             ("[color]", "\"color\" is not a key of a theme, did you mean \"colors\"?"),
             ("[font]", "\"font\" is not a key of a theme, did you mean \"fonts\"?"),
@@ -1982,6 +1984,14 @@ settings
 
         let detail = |outer: &str, more: &str| format!("format = 2\nname = \"Test\"\n[detail]\n{outer}\n[detail.bar]\nlayout = \"\"\"\ncover\ntitle\ncontrols\n\"\"\"\n{more}");
         assert_eq!(advice(&detail("rows = [\"auto\"]\nlayout = \"bar\"", "")), ["give the row \"1fr\" instead"], "it fills the window, as it should");
+        let nested = |filling: &str, page: &str| {
+            let text = format!("format = 2\nname = \"Test\"\n[main]\n{auto}\nlayout = \"\"\"\n{page}\nouter\n\"\"\"\n[main.outer]\nrows = [\"auto\"]\nlayout = \"bar\"\n");
+            advice(&format!("{text}[main.bar]\nlayout = \"\"\"\n{filling}\ncontrols\nsettings\n\"\"\""))
+        };
+        for filling in ["nav", "queue", "lyrics"] {
+            assert_eq!(nested(filling, "content"), [format!("give the row {POINTS}")], "{filling}");
+        }
+        assert_eq!(nested("content", "title"), ["give the row \"1fr\" instead"]);
         // Around this one is another "auto", which would then take everything.
         let deeper = detail("rows = [\"auto\", \"1fr\"]\nlayout = \"\"\"\nouter\nlyrics\n\"\"\"", "[detail.outer]\nrows = [\"auto\"]\nlayout = \"bar\"");
         assert_eq!(advice(&deeper), [format!("give the row {POINTS}")]);
