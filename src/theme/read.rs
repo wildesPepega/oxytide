@@ -528,6 +528,7 @@ impl<'a> Reader<'a> {
             cells.push(Cell { name, columns, rows, what });
         }
         self.check_fitted(walk, &cells, &columns, &rows)?;
+        self.warn_of_shares(walk, &cells, &columns, &rows);
         Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells, fitted: [None, None] })
     }
 
@@ -629,6 +630,22 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         Err(self.problem(at, format!("\"{name}\" is {kind} {count} of this drawing, {MAX_CELLS} are allowed")))
+    }
+
+    /// Sizes that are left out are `1fr`, and an `auto` track gives those all there is.
+    fn warn_of_shares(&mut self, walk: &Walk<'a>, cells: &[Cell], columns: &[Size], rows: &[Size]) {
+        for cell in cells {
+            let What::Group(inner, _) = &cell.what else { continue };
+            let Ok(Some(section)) = self.section(&walk.section, &cell.name, &format!("[{}.{}]", walk.name, cell.name)) else { continue };
+            let tracks = [("row", "rows", rows, &cell.rows, inner.rows.len()), ("column", "columns", columns, &cell.columns, inner.columns.len())];
+            for (kind, key, sizes, own, count) in tracks {
+                if section.get(key).is_none() && sizes.iter().enumerate().any(|(track, size)| size.is_measured_by(track, &cell.name, own)) {
+                    let sizes = vec!["\"auto\""; count].join(", ");
+                    let text = format!("{} has no \"{key}\", so it takes all the room of its \"auto\" {kind}; write {key} = [{sizes}]", section.path);
+                    self.warn(section.at, text);
+                }
+            }
+        }
     }
 
     /// An `auto` track is as large as what is in it, and a fitted text as large as its track.
@@ -1885,6 +1902,38 @@ settings
         );
     }
 
+    #[test]
+    fn a_group_in_an_auto_track_needs_sizes_of_its_own() {
+        let main = |tracks: &str, bar: &str| {
+            format!("format = 2\nname = \"Test\"\n[main]\n{tracks}\nlayout = \"\"\"\ncontent\nbar\n\"\"\"\n[main.bar]\n{bar}\n")
+        };
+        let found = |text: &str| warnings(&read(text).unwrap_or_else(|problem| panic!("{problem}\n{text}")));
+        let two = "layout = \"\"\"\ncontrols\nsettings\n\"\"\"";
+        let line = |text: &str| text.lines().position(|line| line == "[main.bar]").unwrap() + 1;
+
+        let text = main("rows = [\"1fr\", \"auto\"]", two);
+        let expected = format!("line {}: [main.bar] has no \"rows\", so it takes all the room of its \"auto\" row; write rows = [\"auto\", \"auto\"]", line(&text));
+        for text in [text.replace("\"auto\"]", "\"auto(bar)\"]"), text] {
+            assert_eq!(found(&text), [expected.as_str()]);
+        }
+
+        let text = main("columns = [\"auto\"]\nrows = [\"1fr\", \"60\"]", "layout = \"controls settings\"");
+        let expected = format!("line {}: [main.bar] has no \"columns\", so it takes all the room of its \"auto\" column; write columns = [\"auto\", \"auto\"]", line(&text));
+        assert_eq!(found(&text), [expected]);
+
+        let auto = "rows = [\"1fr\", \"auto\"]";
+        for fine in [
+            main(auto, &format!("rows = [\"auto\", \"auto\"]\n{two}")),
+            main(auto, &format!("rows = [\"1fr\", \"1fr\"]\n{two}")),
+            main("rows = [\"1fr\", \"100\"]", two),
+            main("", two),
+        ] {
+            assert_eq!(found(&fine), Vec::<String>::new(), "{fine}");
+        }
+        let narrow = format!("{}[[main.narrow]]\nbelow = 700\n{auto}\n", main("rows = [\"1fr\", \"100\"]", two));
+        assert_eq!(found(&narrow).len(), 1, "only the narrow drawing has the \"auto\"");
+    }
+
     const DOCUMENTATION: &str = include_str!("../../API.md");
 
     /// Up to the next heading.
@@ -1897,7 +1946,7 @@ settings
     #[test]
     fn the_documentation_knows_every_key() {
         let mut missing = Vec::new();
-        // The first cells say what a row is about.
+        // The first cells say what a row is about, and the one after them has its values.
         let mut look_for = |heading: &str, about: &[&str], names: Vec<&str>, quote: &str| {
             let is_about = |row: &&str| {
                 let mut cells = row.split('|').skip(1);
@@ -1905,8 +1954,7 @@ settings
             };
             let rows: Vec<&str> = chapter(heading).lines().filter(|line| line.starts_with('|')).filter(is_about).collect();
             for name in names {
-                // Without more to go by, the name itself has to be what the row is about.
-                let cell = |row: &str| if about.is_empty() { row.split('|').nth(1).unwrap_or_default().to_owned() } else { row.to_owned() };
+                let cell = |row: &&str| row.split('|').nth(about.len() + 1).unwrap_or_default().to_owned();
                 if !rows.iter().any(|row| cell(row).split('`').any(|word| word == format!("{quote}{name}{quote}"))) {
                     missing.push(format!("{heading} {about:?}: {name}"));
                 }
@@ -1938,9 +1986,6 @@ settings
         }
         for (name, element) in Element::WORDS {
             look_for(elements, &[name], element.own_keys().to_vec(), "");
-            for key in element.own_keys() {
-                look_for(elements, &[name, key], vec![key], "");
-            }
         }
         for (heading, about, words) in [
             ("### The drawing", &["background"][..], all::<Wallpaper>()),
