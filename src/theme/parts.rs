@@ -1,0 +1,313 @@
+//! What a drawing is made of: the elements, their style and their options, and how a file says them.
+
+use std::ops::RangeInclusive;
+
+use eframe::egui::Color32;
+
+use super::layout::{Align, Length, Size};
+use super::old::parse_hex;
+use super::reader::{find, words, Entry, Read, Reader, Section, Word, STYLE_KEYS};
+
+pub const RADIUS: RangeInclusive<f32> = 0.0..=64.0;
+pub const BORDER: RangeInclusive<f32> = 0.0..=8.0;
+const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
+/// The colours of the recipe "duo", and the background that needs it.
+pub const LATER_COLORS: &[&str] = &["dark", "mid", "light", "flood"];
+
+words!(Element {
+    Content = "content",
+    Nav = "nav",
+    Home = "home",
+    Search = "search",
+    Settings = "settings",
+    Cover = "cover",
+    Title = "title",
+    Artist = "artist",
+    Time = "time",
+    Status = "status",
+    Controls = "controls",
+    Seek = "seek",
+    Lyrics = "lyrics",
+    Queue = "queue",
+    Tabs = "tabs",
+    Close = "close",
+});
+
+words!(Font { Text = "text", Strong = "strong", Display = "display" });
+
+words!(Click { Detail = "detail", Play = "play", None = "none" });
+
+words!(Drag { Seek = "seek", None = "none" });
+
+words!(Button {
+    Shuffle = "shuffle",
+    Previous = "previous",
+    Play = "play",
+    Next = "next",
+    Repeat = "repeat",
+    Like = "like",
+    Volume = "volume",
+    Queue = "queue",
+});
+
+words!(Note { Crossfade = "crossfade", Jam = "jam" });
+
+words!(
+    /// The colours of a [`Look`](super::Look).
+    Role {
+        Background = "background",
+        OnAccent = "on_accent",
+        Text = "text",
+        TextDim = "text_dim",
+        TextWeak = "text_weak",
+        Card = "card",
+        CardHover = "card_hover",
+        Line = "line",
+        Edge = "edge",
+        Glare = "glare",
+        Accent = "accent",
+        AccentDim = "accent_dim",
+        Panel = "panel",
+        PanelClear = "panel_clear",
+        PanelSolid = "panel_solid",
+        Danger = "danger",
+        Warn = "warn",
+        Ok = "ok",
+        MenuEdge = "menu_edge",
+        CodeGround = "code_ground",
+        SignInText = "sign_in_text",
+    }
+);
+
+/// What a file says once for all backgrounds and gaps.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shape {
+    pub radius: f32,
+    pub gap: f32,
+    pub border: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ColorName {
+    Hex(Color32),
+    Role(Role),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ColorRef {
+    pub base: ColorName,
+    /// 0 to 1, on top of the opacity the colour has itself.
+    pub opacity: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TextSize {
+    Points(f32),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Style {
+    pub font: Option<Font>,
+    pub size: Option<TextSize>,
+    pub color: Option<ColorRef>,
+    pub background: Option<ColorRef>,
+    pub border_color: Option<ColorRef>,
+    /// Set if there is a `background`, and always for a cover.
+    pub radius: Option<f32>,
+    /// Set if there is a `background`.
+    pub border: Option<f32>,
+    /// Top, right, bottom, left.
+    pub padding: [Length; 4],
+    pub align: Align,
+    pub valign: Align,
+    /// `None` leaves the click to the group around it, `Some(Click::None)` swallows it.
+    pub click: Option<Click>,
+    pub drag: Option<Drag>,
+}
+
+/// Padding and alignment are the same as in the group's [`Drawing`](super::layout::Drawing).
+#[derive(Clone, PartialEq, Debug)]
+pub struct GroupStyle(pub Style);
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Piece {
+    pub element: Element,
+    pub style: Style,
+    pub options: Options,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Options {
+    None,
+    Cover {
+        /// The longest side, never `auto` or `fr`; `%` is of the smaller side of the room, and a cover
+        /// does not get larger than that.
+        size: Size,
+        effects: bool,
+    },
+    Status(Vec<Note>),
+    Controls(Vec<Button>),
+}
+
+impl Piece {
+    pub fn has_play(&self) -> bool {
+        matches!(&self.options, Options::Controls(buttons) if buttons.contains(&Button::Play))
+    }
+}
+
+impl Style {
+    pub fn plain(valign: Align) -> Self {
+        Self {
+            font: None,
+            size: None,
+            color: None,
+            background: None,
+            border_color: None,
+            radius: None,
+            border: None,
+            padding: [Length::Points(0.0); 4],
+            align: Align::Start,
+            valign,
+            click: None,
+            drag: None,
+        }
+    }
+}
+
+impl<'a> Reader<'a> {
+    pub fn piece(&mut self, element: Element, section: &Section<'a>, shape: Shape) -> Read<Piece> {
+        let is_text = matches!(element, Element::Title | Element::Artist | Element::Time | Element::Status);
+        let mut keys = STYLE_KEYS.to_vec();
+        if element != Element::Cover {
+            keys.push("color");
+        }
+        if is_text {
+            keys.extend(["font", "size"]);
+        }
+        keys.extend_from_slice(match element {
+            Element::Cover => &["size", "effects"],
+            Element::Status => &["show"],
+            Element::Nav => &["show", "style"],
+            Element::Controls => &["buttons"],
+            Element::Tabs | Element::Lyrics => &["style"],
+            Element::Content => &["rows"],
+            _ => &[],
+        });
+        self.check_keys(section, &keys)?;
+
+        let mut style = self.style(section, Some(element), shape)?;
+        if element != Element::Cover {
+            style.color = section.get("color").map(|entry| self.color(entry)).transpose()?;
+        }
+        if is_text {
+            style.font = section.get("font").map(|entry| self.word(entry, &[])).transpose()?;
+            style.size = section.get("size").map(|entry| self.text_size(entry)).transpose()?;
+        }
+        let options = self.options(section, element)?;
+        Ok(Piece { element, style, options })
+    }
+
+    fn options(&self, section: &Section<'a>, element: Element) -> Read<Options> {
+        let one_way = |key, now, later: &[&str]| self.only(section, key, now, later).map(|()| Options::None);
+        match element {
+            Element::Cover => {
+                let whole = Size::Fixed(Length::Percent(100.0));
+                let size = section.get("size").map_or(Ok(whole), |entry| self.cover_size(entry))?;
+                let effects = section.get("effects").map_or(Ok(false), |entry| self.boolean(entry))?;
+                Ok(Options::Cover { size, effects })
+            }
+            Element::Status => {
+                let notes = section.get("show").map(|entry| self.words(entry, &["quality"])).transpose()?;
+                Ok(Options::Status(notes.unwrap_or_else(|| vec![Note::Crossfade, Note::Jam])))
+            }
+            Element::Controls => {
+                let buttons = section.get("buttons").map(|entry| self.words(entry, &[])).transpose()?;
+                Ok(Options::Controls(buttons.unwrap_or_else(|| {
+                    vec![Button::Shuffle, Button::Previous, Button::Play, Button::Next, Button::Repeat]
+                })))
+            }
+            Element::Nav => match section.get("show") {
+                Some(entry) => Err(self.later(entry.key_at, entry.key)),
+                None => one_way("style", "covers", &["text"]),
+            },
+            Element::Content => one_way("rows", "text", &["covers"]),
+            Element::Tabs => one_way("style", "switch", &["drawer"]),
+            Element::Lyrics => one_way("style", "column", &["line"]),
+            _ => Ok(Options::None),
+        }
+    }
+
+    /// `element` is `None` for a group.
+    pub fn style(&mut self, section: &Section<'a>, element: Option<Element>, shape: Shape) -> Read<Style> {
+        let plain = Style::plain(if element.is_some() { Align::Center } else { Align::Start });
+        let (padding, align, valign) = self.placement(section, plain.valign)?;
+        let background = section.get("background").map(|entry| self.color(entry)).transpose()?;
+        let border_color = section.get("border_color").map(|entry| self.color(entry)).transpose()?;
+        let radius = section.get("radius").map_or(Ok(shape.radius), |entry| self.number(entry, RADIUS))?;
+        let border = section.get("border").map_or(Ok(shape.border), |entry| self.number(entry, BORDER))?;
+        let is_filled = background.is_some();
+        let is_round = is_filled || element == Some(Element::Cover);
+        for (key, counts) in [("radius", is_round), ("border", is_filled), ("border_color", is_filled)] {
+            if let Some(entry) = section.get(key).filter(|_| !counts) {
+                self.warn(entry.key_at, format!("\"{key}\" does nothing without a \"background\""));
+            }
+        }
+        Ok(Style {
+            background,
+            border_color: border_color.filter(|_| is_filled),
+            radius: is_round.then_some(radius),
+            border: is_filled.then_some(border),
+            padding,
+            align,
+            valign,
+            click: section.get("click").map(|entry| self.word(entry, &[])).transpose()?,
+            drag: section.get("drag").map(|entry| self.word(entry, &[])).transpose()?,
+            ..plain
+        })
+    }
+
+    fn text_size(&self, entry: Entry<'a>) -> Read<TextSize> {
+        match entry.value.get_ref().as_str() {
+            Some("fit") => Err(self.later(entry.value_at(), "fit")),
+            _ => self.number(entry, TEXT_SIZE).map(TextSize::Points),
+        }
+    }
+
+    fn cover_size(&self, entry: Entry<'a>) -> Read<Size> {
+        if entry.value.get_ref().as_str() == Some("fit") {
+            return Err(self.later(entry.value_at(), "fit"));
+        }
+        match self.size(entry)? {
+            size @ (Size::Fixed(_) | Size::Clamp(..)) => Ok(size),
+            _ => {
+                let example = "write it like 56, \"80%\" or \"clamp(180, 50%, 620)\"";
+                let text = format!("\"{}\" is not the size of a cover, {example}", self.string(entry)?);
+                Err(self.problem(entry.value_at(), text))
+            }
+        }
+    }
+
+    pub fn color(&self, entry: Entry<'a>) -> Read<ColorRef> {
+        let text = self.string(entry)?;
+        let (name, opacity) = match text.trim().split_once(char::is_whitespace) {
+            Some((name, opacity)) => (name, percent(opacity.trim())),
+            None => (text.trim(), Some(1.0)),
+        };
+        if LATER_COLORS.contains(&name) {
+            return Err(self.later(entry.value_at(), name));
+        }
+        let hex = || parse_hex(name).ok().map(ColorName::Hex);
+        match (find(name).map(ColorName::Role).or_else(hex), opacity) {
+            (Some(base), Some(opacity)) => Ok(ColorRef { base, opacity }),
+            _ => {
+                let example = "write it like \"#a6e3a1\" or \"accent 80%\"";
+                Err(self.problem(entry.value_at(), format!("\"{text}\" is not a colour, {example}")))
+            }
+        }
+    }
+}
+
+fn percent(text: &str) -> Option<f32> {
+    let share: f32 = text.strip_suffix('%')?.parse().ok()?;
+    (0.0..=100.0).contains(&share).then_some(share / 100.0)
+}

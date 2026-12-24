@@ -186,6 +186,11 @@ impl Audio {
         Self { tx: cmd_tx, rx: ev_rx }
     }
 
+    #[cfg(test)]
+    pub fn silent() -> Self {
+        Self { tx: mpsc::channel().0, rx: mpsc::channel().1 }
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }

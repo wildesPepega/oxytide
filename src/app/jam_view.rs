@@ -12,6 +12,7 @@ use crate::jam::direct::Path;
 use crate::jam::room::{Member, Settings};
 use crate::jam::seal::SenderId;
 use crate::jam::JamCmd;
+use crate::theme::color;
 use crate::theme::look;
 use crate::ui::{self, icons};
 
@@ -261,7 +262,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     egui::Frame::new()
-                        .fill(ui::with_alpha(l.warn, 28))
+                        .fill(color::with_alpha(l.warn, 28))
                         .corner_radius(l.round(12.0))
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
@@ -326,7 +327,7 @@ impl App {
                 }
                 if creator && m.sender != me {
                     let k = egui::Rect::from_center_size(egui::pos2(rect.right() - 20.0, y), egui::vec2(28.0, 28.0));
-                    let kr = ui.interact(k, egui::Id::new(("jam_kick", m.sender)), egui::Sense::click());
+                    let kr = ui.interact(k, ui.id().with(("jam_kick", m.sender)), egui::Sense::click());
                     pointer_on_hover(&kr);
                     let color = if kr.hovered() { l.danger } else { l.text_dim };
                     ui::paint_icon(ui.painter(), k.center(), icons::USER_MINUS, 16.0, color, egui::FontFamily::Proportional);

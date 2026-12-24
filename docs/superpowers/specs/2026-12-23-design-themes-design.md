@@ -360,20 +360,28 @@ playhead = "34%"
   elements share one card. Groups can be nested three deep.
 - Every name may appear once per view. To show an element twice, add a word after
   a hyphen: `cover-large` is a second `cover` with its own section
-  `[detail.cover-large]`.
+  `[detail.cover-large]`. Only `content` cannot be drawn twice.
+- A drawing with its groups has at most 64 elements and 64 groups. Each narrow
+  drawing counts on its own.
 - `columns` and `rows` give one size per column and row: a number (points), `vw`,
   `vh`, `%` of the surrounding drawing, `auto` (as large as the element needs),
+  `auto(cover-large)` (as large as that one element needs, whatever else is there),
   `fr` (a share of what is left), or `clamp(280, 42%, 560)` with a smallest,
   a wanted and a largest size.
+- `auto` measures what lies in that column or row alone. An element that covers
+  several is not measured. An empty group with a column of 180 therefore means
+  "at least 180 wide".
 - A column or row that is `auto` and empty takes no room, and neither does the gap
   next to it. A closed queue panel disappears this way.
+- A cover is never larger than its area. In a low window Glass's large cover
+  shrinks, but the words below it keep 180 points of width, or the room there is.
 - An element is clipped to its area. Only `relief` may paint beyond it, below the
   other elements. Text that does not fit ends in "…".
 - `[[main.narrow]]` and `[[detail.narrow]]` give another drawing below a width:
   `below = 1100` plus its own `columns`, `rows` and `layout`. What is not given is
-  taken from the main drawing. Flood brings one for less than 900 points (no
-  cover column) and one for less than 640 (no `nav`; its entries move into a menu
-  button).
+  taken from the main drawing. A view can have at most 8 of them. Flood brings one
+  for less than 900 points (no cover column) and one for less than 640 (no `nav`;
+  its entries move into a menu button).
 - If the fixed sizes do not fit the window, they shrink in proportion, so nothing
   ever ends up outside. If `controls` still gets too little room, it moves its
   last buttons into a "…" menu.
@@ -382,16 +390,18 @@ playhead = "34%"
 
 Every group and every element can have `click` (`"detail"`, `"play"` or `"none"`)
 and `drag` (`"seek"` or `"none"`). They apply where nothing inside handles the
-mouse itself, such as a button or a link. If a file says nothing, `cover` has
-`click = "detail"` in the main view, and so does the group that contains
-`controls`. A theme in which nothing opens the detail view is allowed; the "…"
-menu and the key F open it in every theme. F is a new shortcut.
+mouse itself, such as a button or a link. If a file says nothing, two things in
+the main view have `click = "detail"`: the outermost group around `controls`, and
+`cover`. Neither gets it inside a group that already has a `click`. A theme in
+which nothing opens the detail view is allowed; the "…" menu and the key F open
+it in every theme. F is a new shortcut.
 
 ### What a file may leave out
 
 `name` is required. A missing `[colors]`, `[fonts]`, `[shape]`, `[motion]`,
-`[main]` or `[detail]` is taken from Flood as a whole. If `[main]` or `[detail]`
-is there, it needs a `layout`. All other keys have a default value, listed in
+`[main]` or `[detail]` is taken from the default theme as a whole. That is Glass
+until the last step makes it Flood, so a file that should always look the same
+has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All other keys have a default value, listed in
 `API.md`.
 
 ### Elements
@@ -413,7 +423,9 @@ is there, it needs a `layout`. All other keys have a default value, listed in
 | `close` | | yes | Closes the detail view |
 
 Every element takes the common keys `font`, `size`, `color`, `background`,
-`radius`, `border`, `padding`, `align` and `valign`. `background` in `[main]` and
+`radius`, `border`, `padding`, `align` and `valign`. A text `size` is at most 400
+points, and a view with its narrow drawings has at most two different sizes above
+100, because every large size costs a lot of memory. `background` in `[main]` and
 `[detail]` is a colour, `flood` (main only), `cover` (the blurred cover) or
 `fluid` (today's drifting gradient).
 
@@ -439,14 +451,17 @@ every theme. This is a new shortcut.
 ### Colours and readability
 
 A colour is `#rgb`, `#rrggbb`, or one of `dark`, `mid`, `light`, each optionally
-followed by an opacity such as `80%`. Light themes are allowed in format 2.
+followed by an opacity such as `80%`. Outside `[colors]`, every name from there
+works too, for example `background = "panel"`. Light themes are allowed in
+format 2.
 
 `recipe = "glass"` is today's way to get colours from a cover: an accent, a dark
 tint for the panels and three colours for the wallpaper, with panels that get
-more opaque on bright covers. It gives the names `accent`, `panel`, `text`,
-`text_dim` and `wallpaper` instead of `dark`, `mid` and `light`, and takes the
-keys of today's `[colors]` for `source = "fixed"`. Glass uses it, so its colours
-are exactly the current ones. `flood` as a background needs `duo`.
+more opaque on bright covers. It gives the names `accent`, `panel`, `text` and
+`text_dim` instead of `dark`, `mid` and `light`, and takes the keys of today's
+`[colors]` for `source = "fixed"`. One of these keys, `wallpaper`, cannot be used
+as a colour elsewhere, because it holds up to three. Glass uses this recipe, so
+its colours are exactly the current ones. `flood` as a background needs `duo`.
 
 Text colours are moved towards black or white until their contrast to the ground
 below them is at least 4.5. For Flood this is checked on both sides of the front.
@@ -684,11 +699,14 @@ default only in the last one.
 1. **Probe, thrown away afterwards:** colour swap, opening and relief in egui with
    the real frame cost, and frame callbacks on Wayland. Done, see "Probe results".
 2. Roles for colours, fonts and shapes. The app looks the same as before.
-3. The format, the grid and the elements. Glass becomes a file, and the picker,
-   reloading and copying arrive.
+3. The format, the grid and the elements, in two pull requests. In the first,
+   Glass becomes a file and nothing looks different. The second lets users write
+   such files, with the picker, reloading, copying, the drawer and a description
+   in `API.md`.
 4. Flood's main view with the wall of covers, selectable.
 5. The detail view with relief, timeline, queue level and waveforms.
-6. Flood as default, `API.md`, README with new pictures, example themes.
+6. Flood as default, the rest of `API.md`, README with new pictures, more example
+   themes.
 
 ## How we know it works
 

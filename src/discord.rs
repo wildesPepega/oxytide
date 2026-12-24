@@ -116,6 +116,11 @@ impl Discord {
         Self { tx }
     }
 
+    #[cfg(test)]
+    pub fn silent() -> Self {
+        Self { tx: mpsc::channel().0 }
+    }
+
     pub fn send(&self, cmd: DiscordCmd) {
         let _ = self.tx.send(cmd);
     }

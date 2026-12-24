@@ -3,8 +3,9 @@
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Response, RichText, Sense, Ui};
 
+use crate::theme::color::{self, with_alpha};
 use crate::theme::look;
-use crate::ui::{self, with_alpha};
+use crate::ui;
 
 /// A soft round glow: opaque in the middle, nothing at the edge.
 pub fn orb(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
@@ -14,8 +15,8 @@ pub fn orb(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
 /// Colour clouds that drift around slowly (in the colours of the theme).
 pub fn backdrop(painter: &egui::Painter, rect: Rect, time: f32) {
     let a = look().accent;
-    let (h, s, l) = ui::to_hsl(a);
-    let shifted = |dh: f32| ui::from_hsl((h + dh).rem_euclid(1.0), s.max(0.45), l.clamp(0.4, 0.62));
+    let (h, s, l) = color::to_hsl(a);
+    let shifted = |dh: f32| color::from_hsl((h + dh).rem_euclid(1.0), s.max(0.45), l.clamp(0.4, 0.62));
     let colors = [a, shifted(0.12), shifted(-0.1), shifted(0.5)];
     let size = rect.width().max(rect.height());
     for (i, color) in colors.iter().enumerate() {
@@ -50,8 +51,8 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
         ui::pointer_on_hover(&resp);
     }
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.15);
-    let base = if enabled { l.accent } else { ui::lerp_color(l.panel_solid, l.accent, 0.35) };
-    let fill = ui::lerp_color(base, l.glare, 0.16 * hover);
+    let base = if enabled { l.accent } else { color::lerp_color(l.panel_solid, l.accent, 0.35) };
+    let fill = color::lerp_color(base, l.glare, 0.16 * hover);
     let p = ui.painter();
     if enabled {
         // a halo that grows when hovered
@@ -59,7 +60,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
         p.rect_filled(halo, l.pill(halo.height()), with_alpha(l.accent, (12.0 + 26.0 * hover) as u8));
     }
     p.rect_filled(rect, l.pill(rect.height()), fill);
-    let dark = if ui::luminance(fill) > 0.5 { Color32::from_rgb(14, 15, 22) } else { Color32::WHITE };
+    let dark = if color::luminance(fill) > 0.5 { l.sign_in_text } else { Color32::WHITE };
     p.text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(16.0), dark);
     resp
 }
@@ -98,7 +99,7 @@ pub fn code_tiles(ui: &mut Ui, code: &str) {
     for (i, c) in chars.iter().enumerate() {
         let min = rect.min + egui::vec2(i as f32 * (tile.x + gap), 0.0);
         let r = Rect::from_min_size(min, tile);
-        p.rect_filled(r, l.round(11.0), ui::lerp_color(l.panel_solid, l.accent, 0.10));
+        p.rect_filled(r, l.round(11.0), color::lerp_color(l.panel_solid, l.accent, 0.10));
         p.rect_stroke(r, l.round(11.0), egui::Stroke::new(l.border, with_alpha(l.accent, 110)), egui::StrokeKind::Inside);
         p.text(r.center(), egui::Align2::CENTER_CENTER, c, FontId::monospace(30.0), l.accent);
     }

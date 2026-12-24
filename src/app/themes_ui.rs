@@ -1,12 +1,15 @@
 //! The theme files in the interface: which one is in use, and the picker in
 //! *Settings → Appearance → Theme*.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, RichText};
 
 use super::settings_kit::{divider, row, row_below};
 use super::{App, pill, ui, icons, open_url};
 use crate::theme::look;
-use crate::theme_file::{self, CustomTheme};
+use crate::theme::old::{self, CustomTheme};
+use crate::theme::read::{glass, Colors, Design};
 
 /// The theme files found in the themes folder, and the ones that could not be read.
 pub struct Themes {
@@ -16,7 +19,7 @@ pub struct Themes {
 
 impl Themes {
     pub fn load() -> Self {
-        let (list, problems) = theme_file::discover(&theme_file::themes_dir());
+        let (list, problems) = old::discover(&old::themes_dir());
         Self { list, problems }
     }
 }
@@ -28,6 +31,14 @@ impl App {
             return None;
         }
         self.themes.list.iter().find(|t| t.id == self.cfg.theme)
+    }
+
+    pub(super) fn follow_chosen_theme(&mut self) {
+        let Colors::Glass { fixed, .. } = &self.design.colors;
+        let chosen = self.custom_theme();
+        if chosen != fixed.as_ref() {
+            self.design = Arc::new(chosen.map_or_else(|| glass().clone(), |theme| Design::with_old_colors(theme.clone())));
+        }
     }
 
     /// The rows of *Settings → Appearance → Theme*.
@@ -72,7 +83,7 @@ impl App {
                 self.themes = Themes::load();
             }
             if ui::glass_button(ui, icons::FOLDER_OPEN, "Open folder").clicked() {
-                let dir = theme_file::themes_dir();
+                let dir = old::themes_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 open_url(&dir.to_string_lossy());
             }
@@ -85,7 +96,7 @@ mod tests {
     #[test]
     fn the_example_themes_are_valid() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("themes");
-        let (themes, problems) = crate::theme_file::discover(&dir);
+        let (themes, problems) = crate::theme::old::discover(&dir);
         assert!(problems.is_empty(), "{problems:?}");
         assert!(themes.len() >= 3);
     }

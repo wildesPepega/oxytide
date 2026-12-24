@@ -241,15 +241,22 @@ pub struct Cover3d {
     pub reflection: bool,
     /// A rainbow foil sheen that follows the mouse.
     pub holo: bool,
+    /// The corner radius a theme gives the cover.
+    pub radius: f32,
 }
 
 impl Default for Cover3d {
     fn default() -> Self {
-        Self { gpu: Arc::new(Mutex::new(GpuState::Idle)), anim: Anim::default(), tilt: egui::Vec2::ZERO, hover: 0.0, light: egui::vec2(0.3, 0.25), #[cfg(debug_assertions)] debug_pointer: None, reflection: false, holo: false }
+        Self { gpu: Arc::new(Mutex::new(GpuState::Idle)), anim: Anim::default(), tilt: egui::Vec2::ZERO, hover: 0.0, light: egui::vec2(0.3, 0.25), #[cfg(debug_assertions)] debug_pointer: None, reflection: false, holo: false, radius: 0.0 }
     }
 }
 
 impl Cover3d {
+    /// How round the plate's corners are, as a fraction of its edge: 0.06 with the radius of 14 in Glass.
+    pub fn corner(&self) -> f32 {
+        (0.06 * (self.radius / 14.0)).min(0.5)
+    }
+
     /// The player is not on screen: the next time it opens, show the song without a flood.
     pub fn reset(&mut self) {
         self.anim.reset();
@@ -393,7 +400,7 @@ impl Cover3d {
             floor_px: 0.0,
             cut_ramp,
             holo: if self.holo { 1.0 } else { 0.0 },
-            corner: (0.06 * crate::theme::look().radius / 16.0).min(0.5),
+            corner: self.corner(),
         };
         let state = self.gpu.clone();
         ui.painter().add(egui::PaintCallback {

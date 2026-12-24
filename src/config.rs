@@ -335,7 +335,10 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        // demo runs (screenshots) work on made-up settings: they must never replace the real ones
+        // tests and demo runs (screenshots) work on made-up settings: they must never replace the real ones
+        if cfg!(test) {
+            return;
+        }
         #[cfg(debug_assertions)]
         if crate::demo::enabled() {
             return;
