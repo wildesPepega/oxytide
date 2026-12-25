@@ -2,7 +2,7 @@
 
 #![cfg_attr(not(test), expect(dead_code, reason = "nothing draws the timeline yet"))]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::envelope::Envelope;
 use crate::lyrics::smoothstep;
@@ -116,24 +116,40 @@ impl Axis {
     }
 }
 
-/// The entries of the queue that are on both axes. The id alone does not name one, because a queue may hold a
-/// song more than once, and neither does the index, which shifts when a song before it is added or removed.
+/// The songs that are on an axis exactly once, by id.
+fn single(axis: &Axis) -> HashMap<u64, &Span> {
+    let mut songs = HashMap::new();
+    for span in &axis.spans {
+        songs.entry(span.id).and_modify(|song| *song = None).or_insert(Some(span));
+    }
+    songs.into_iter().filter_map(|(id, song)| Some((id, song?))).collect()
+}
+
+/// The entries of the queue that are on both axes. A song that is on both exactly once is itself. One that
+/// repeats goes by its index, as the one edit of the queue has shifted it that explains the most entries.
+/// In a queue that has not changed the index is enough.
 fn shared<'a>(before: &'a Axis, after: &'a Axis) -> Vec<(&'a Span, &'a Span)> {
     let places: HashMap<usize, &Span> = after.spans.iter().map(|span| (span.index, span)).collect();
     let shifted = |song: &Span, shift: isize| {
         let span = places.get(&song.index.checked_add_signed(shift)?).copied()?;
         (span.id == song.id).then_some(span)
     };
-    // the last song tells an advance from a removal where the same song fills the queue
-    let is_same_queue = before.spans.last().is_some_and(|last| places.contains_key(&last.index))
-        && before.spans.iter().all(|song| places.get(&song.index).is_none_or(|span| span.id == song.id));
+    let (once_before, once_after) = (single(before), single(after));
+    let itself = |song: &Span| once_before.get(&song.id).and(once_after.get(&song.id)).copied();
+
+    // An axis ends before a long queue does, so two copies of a song can be on one axis each: the indices have to
+    // outnumber such pairs. The last song tells an advance from a removal where the same song fills the queue.
+    let same: Vec<_> = before.spans.iter().filter_map(|song| Some((song, shifted(song, 0)?))).collect();
+    let elsewhere = before.spans.iter().filter(|song| itself(song).is_some_and(|span| span.index != song.index)).count();
+    if before.spans.last().is_some_and(|last| places.contains_key(&last.index))
+        && before.spans.iter().all(|song| places.get(&song.index).is_none_or(|span| span.id == song.id))
+        && same.len() > elsewhere
+    {
+        return same;
+    }
+
     let current = before.spans.get(before.current).zip(after.spans.get(after.current)).filter(|(old, new)| old.id == new.id);
     let current = current.map(|(old, new)| (old.index, new.index as isize - old.index as isize));
-    let mut shifts = vec![0];
-    if !is_same_queue {
-        shifts.extend([-1, 1]);
-        shifts.extend(current.map(|(_, shift)| shift));
-    }
     // the shift of an entry if those from `from` on have shifted by `by`
     let shift_of = |index: usize, (from, by): (usize, isize)| {
         if index >= from {
@@ -150,8 +166,8 @@ fn shared<'a>(before: &'a Axis, after: &'a Axis) -> Vec<(&'a Span, &'a Span)> {
     by_index.sort_unstable_by_key(|song| song.index);
     let count = |songs: &[&Span], shift| songs.iter().filter(|song| shifted(song, shift).is_some()).count();
     let mut edit = (usize::MAX, 0);
-    let mut best = (count(&by_index, 0), keeps_current(edit));
-    for &shift in &shifts[1..] {
+    let mut best = (same.len(), keeps_current(edit));
+    for shift in [-1, 1].into_iter().chain(current.map(|(_, shift)| shift)) {
         let mut behind = count(&by_index, shift);
         let mut ahead = 0;
         let mut kept = by_index.iter().peekable();
@@ -166,27 +182,13 @@ fn shared<'a>(before: &'a Axis, after: &'a Axis) -> Vec<(&'a Span, &'a Span)> {
             behind -= usize::from(shifted(song, shift).is_some());
         }
     }
-    let mut taken = HashSet::new();
-    let mut pairs: Vec<Option<&Span>> = Vec::with_capacity(before.spans.len());
-    for song in &before.spans {
-        let pair = shift_of(song.index, edit).and_then(|shift| shifted(song, shift));
-        taken.extend(pair.map(|span| span.index));
-        pairs.push(pair);
+    let pair = |song: &Span| itself(song).or_else(|| shifted(song, shift_of(song.index, edit)?));
+    let pairs: Vec<_> = before.spans.iter().filter_map(|song| Some((song, pair(song)?))).collect();
+    if !pairs.is_empty() {
+        return pairs;
     }
-    // a song that was moved shifts only the ones between its two places
-    for shift in shifts {
-        for (song, pair) in before.spans.iter().zip(&mut pairs) {
-            if pair.is_none() {
-                *pair = shifted(song, shift).filter(|span| taken.insert(span.index));
-            }
-        }
-    }
-    if taken.is_empty() {
-        for (song, pair) in before.spans.iter().zip(&mut pairs) {
-            *pair = after.spans.iter().filter(|span| span.id == song.id).min_by_key(|span| span.index.abs_diff(song.index));
-        }
-    }
-    before.spans.iter().zip(pairs).filter_map(|(song, pair)| Some((song, pair?))).collect()
+    let nearest = |song: &Span| after.spans.iter().filter(|span| span.id == song.id).min_by_key(|span| span.index.abs_diff(song.index));
+    before.spans.iter().filter_map(|song| Some((song, nearest(song)?))).collect()
 }
 
 /// Natural logarithms of points per second.
@@ -1222,6 +1224,49 @@ mod tests {
         assert_still("moved", &mut view, &before, &after, &[(4, 3), (5, 4), (6, 5), (7, 6), (8, 7)], &now(10.0), zooms);
     }
 
+    /// A queue of songs of different lengths, as far as its axis shows it.
+    fn axis_of(ids: &[u64], current: usize) -> Axis {
+        let first = current.saturating_sub(1);
+        let songs: Vec<_> = ids.iter().enumerate().skip(first).map(|(i, &id)| (i, id, 100.0 + (id * id * 7) as f64)).collect();
+        Axis::new(&songs, current - first)
+    }
+
+    /// How far the view moves along the axis while it shows the current song, and how far that song does,
+    /// if it is still on the axis.
+    fn ways(before: &Axis, after: &Axis) -> (Option<f64>, Option<f64>) {
+        let mut view = View { shown: Some(10.0), ..View::default() };
+        view.follow_song(before, after);
+        let id = before.spans[before.current].id;
+        let own = after.spans.iter().find(|span| span.id == id).map(|span| span.start);
+        (view.shown.map(|shown| shown - 10.0), own)
+    }
+
+    #[test]
+    fn a_sorted_queue_is_followed_by_the_song_shown() {
+        let (way, own) = ways(&axis_of(&[1, 2, 3, 4], 2), &axis_of(&[3, 2, 1, 4], 1));
+        assert_eq!(way, own);
+    }
+
+    #[test]
+    fn a_replaced_queue_that_agrees_in_one_place_is_followed_by_the_song_shown() {
+        let (way, own) = ways(&axis_of(&[1, 2, 3], 1), &axis_of(&[4, 5, 3, 1, 2, 6], 3));
+        assert_eq!(way, own);
+    }
+
+    #[test]
+    fn a_queue_of_different_songs_is_followed_in_every_order() {
+        for order in 0..5_usize.pow(5) {
+            let ids: Vec<u64> = (0..5).map(|i| (order / 5_usize.pow(i) % 5) as u64 + 1).collect();
+            if (1..=5).any(|id| !ids.contains(&id)) {
+                continue;
+            }
+            for (old, new) in (0..5).flat_map(|old| (0..5).map(move |new| (old, new))) {
+                let (way, own) = ways(&axis_of(&[1, 2, 3, 4, 5], old), &axis_of(&ids, new));
+                assert!(own.is_none() || way == own, "{ids:?} from {old} to {new}: {way:?} for {own:?}");
+            }
+        }
+    }
+
     /// Every queue of up to seven places with two songs: each removal, and each click on another entry.
     #[test]
     fn no_queue_of_two_songs_jumps() {
@@ -1263,7 +1308,7 @@ mod tests {
     /// The axis ends before the queue does, so that every change of song brings new entries at its end.
     #[test]
     fn a_long_queue_of_repeated_songs_does_not_jump() {
-        for (period, clicked) in [(1, 2), (1, 30), (100, 101)] {
+        for (period, clicked) in [(1, 2), (1, 30), (100, 101), (155, 10)] {
             let ids: Vec<u64> = (0..400).map(|i| i % period).collect();
             let before = entries(&ids, &(0..152).collect::<Vec<_>>(), 1);
             let after = entries(&ids, &(clicked - 1..clicked + 151).collect::<Vec<_>>(), 1);
