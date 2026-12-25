@@ -82,7 +82,7 @@ impl App {
             if let Some(last) = self.stage.song.as_ref().map(|song| song.id).filter(|last| *last != track.id) {
                 // another queue is there if the last song is not at its place any more
                 let last_place = last_place.filter(|place| self.song_at(*place).is_some_and(|song| song.id == last));
-                self.stage.change(&track, last_place.is_none_or(|last| place > last));
+                self.stage.change(&track, last_place.is_none_or(|last| place >= last));
             }
             self.stage.step(ui::glide_time(&ctx), goal);
         }
@@ -484,6 +484,15 @@ pub mod tests {
         (test.app.queue_index, test.app.current) = (0, Some(song(7)));
         test.frame(vec![]);
         assert!(cover(&test, 7).center.x > 1000.0);
+    }
+
+    #[test]
+    fn a_song_that_the_queue_does_not_know_of_yet_comes_from_the_right() {
+        let mut test = relief(RELIEF);
+        test.app.current = Some(song(3));
+        test.frame(vec![]);
+        assert_eq!(test.app.queue_index, 1);
+        assert!(cover(&test, 3).center.x > 1000.0);
     }
 
     #[test]

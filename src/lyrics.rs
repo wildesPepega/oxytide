@@ -415,7 +415,7 @@ mod tests {
     /// The lines of the demo and 200 sets of lines from very close to far apart, each with places on a ribbon.
     fn ribbons() -> Vec<(Vec<Line>, Vec<f32>)> {
         let mut dice = Dice(1);
-        let mut sets = vec![build(&crate::demo::lyrics(), 215.0)];
+        let mut sets = vec![build(&crate::demo::lyrics_with(true), 215.0)];
         for _ in 0..200 {
             let mut at = dice.roll() * 3.0;
             let count = 1 + (dice.roll() * 30.0) as usize;
@@ -627,7 +627,7 @@ mod tests {
                 assert!(fit >= 95 || font == 9.0, "{fit} of 100 at {zoom} and {font}, {pace} s a word");
             }
         }
-        let demo = build(&crate::demo::lyrics(), 215.0);
+        let demo = build(&crate::demo::lyrics_with(true), 215.0);
         let natural: Vec<f32> = demo.iter().flat_map(|line| &line.words).map(|word| 55.0 * word.len() as f32).collect();
         let times: Vec<(f64, f64)> = demo.iter().filter_map(|line| line.sung.clone()).flatten().collect();
         assert_eq!(natural.len(), times.len());
@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn the_demo_gives_every_word_a_time() {
-        let lyrics = crate::demo::lyrics();
+        let lyrics = crate::demo::lyrics_with(true);
         let lines = build(&lyrics, 215.0);
         assert!(lines.iter().all(|line| line.sung.is_some() != line.words.is_empty()), "{lines:?}");
         for line in &lines {

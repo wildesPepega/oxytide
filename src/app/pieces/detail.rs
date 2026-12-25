@@ -164,7 +164,10 @@ impl App {
 
     /// Whether the song has any with a time that can be.
     fn set_timed_lines(&mut self) -> bool {
-        let Some(lyrics) = self.lyrics.as_ref().filter(|lyrics| !lyrics.synced.is_empty()) else { return false };
+        let Some(lyrics) = self.lyrics.as_ref().filter(|lyrics| !lyrics.synced.is_empty()) else {
+            self.lyrics_view.clear();
+            return false;
+        };
         let id = self.current.as_ref().map_or(0, |t| t.id);
         if self.lyrics_view.track != Some(id) || self.lyrics_view.rev != self.lyrics_rev {
             self.lyrics_view.set(id, self.lyrics_rev, lyrics, self.duration);
@@ -910,6 +913,41 @@ pub mod tests {
         assert!(repaint(150.07, true).0 > 0.1, "the next one has started");
         assert!(is_about(0.06, repaint(20.0, true)), "before the first line");
         assert!(repaint(150.01, false).0 > 0.1, "paused");
+    }
+
+    fn answer(test: &mut TestApp, synced: &[(f64, &str)], plain: &str) {
+        let lyrics = Lyrics { word_times: Vec::new(), plain: plain.into(), synced: synced.iter().map(|(at, line)| (*at, (*line).into())).collect() };
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics }).unwrap();
+        test.frame(vec![]);
+        test.frame(vec![]);
+    }
+
+    #[test]
+    fn lyrics_without_times_leave_nothing_of_the_timed_ones_before() {
+        let mut test = sung();
+        test.app.position = 100.0;
+        answer(&mut test, &[(0.0, "Alpha"), (99.0, "Beta")], "");
+        assert_eq!(test.app.lyrics_view.lines.len(), 2);
+        assert!(test.app.lyrics_view.letters.contains('B'));
+        answer(&mut test, &[], "Only words");
+        assert!(test.app.lyrics_view.lines.is_empty() && test.app.lyrics_view.letters.is_empty());
+        answer(&mut test, &[(0.0, "Gamma")], "");
+        assert_eq!(test.app.lyrics_view.lines[0].words, ["Gamma"]);
+    }
+
+    #[test]
+    fn a_second_answer_reaches_the_drawer_and_the_view_behind_it() {
+        let mut test = detailed("layout = \"lyrics\"\n");
+        test.app.open_drawer(super::super::Drawer::Text);
+        let first = |view: &crate::lyrics::View| view.lines.first().map(|line| line.words.join(" "));
+        for line in ["One", "Two"] {
+            answer(&mut test, &[(0.0, line), (150.0, "Later")], "");
+            let views = [&test.app.lyrics_view, &test.app.drawer_lyrics].map(first);
+            assert_eq!(views, [Some(line.to_owned()), Some(line.to_owned())]);
+        }
+        answer(&mut test, &[], "Only words");
+        assert_eq!([&test.app.lyrics_view, &test.app.drawer_lyrics].map(first), [None, None]);
+        assert_eq!(test.frame(vec![]).texts("Only words").len(), 2);
     }
 
     #[test]

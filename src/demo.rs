@@ -297,7 +297,11 @@ fn artist_page(id: u64) -> ArtistPage {
 }
 
 /// `OXYTIDE_DEMO_LYRICS=lines`: without times for the words, as TIDAL delivers them.
-pub(crate) fn lyrics() -> Lyrics {
+fn lyrics() -> Lyrics {
+    lyrics_with(std::env::var_os("OXYTIDE_DEMO_LYRICS").is_none_or(|mode| mode != "lines"))
+}
+
+pub(crate) fn lyrics_with(has_word_times: bool) -> Lyrics {
     const LINES: &[&str] = &[
         "The city hums its low electric tune",
         "while I count the lights along the avenue",
@@ -336,8 +340,7 @@ pub(crate) fn lyrics() -> Lyrics {
         };
         line.split_whitespace().map(word).collect()
     };
-    let is_timed = std::env::var_os("OXYTIDE_DEMO_LYRICS").is_none_or(|mode| mode != "lines");
-    let word_times = if is_timed { synced.iter().enumerate().map(words_of).collect() } else { Vec::new() };
+    let word_times = if has_word_times { synced.iter().enumerate().map(words_of).collect() } else { Vec::new() };
     Lyrics { plain, synced, word_times }
 }
 
