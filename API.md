@@ -213,8 +213,13 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 | `seek` | both | | The seek bar with its times, 20 high |
 | `lyrics` | both | `style` | The lyrics |
 | `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, plus its `padding`, and takes no room in an `auto` column while it is closed. |
+| `relief` | detail | | The cover as a landscape of blocks, drawn below the rest of the view. For now it is the flat cover. |
+| `timeline` | detail | `playhead` | The waveform of the songs in the queue. It needs `levels` in the same drawing. It is not drawn yet and takes no room. |
+| `levels` | detail | | The switch for the zoom of the `timeline`. It is not drawn yet and takes no room. |
 | `tabs` | detail | `style` | The switch between lyrics and credits |
 | `close` | detail | | The button that closes the detail view, 38 × 38 |
+
+`relief`, `timeline` and `levels` can each be in a drawing once.
 
 `[main]` also needs `nav` or `settings`, because one of them has to lead to the settings. A `nav` whose `show` has no `"settings"` does not count.
 
@@ -235,6 +240,7 @@ The options and their values:
 | `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
 | `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
+| `timeline` | `playhead` | Where the playhead stands while the waveform moves under it, as a share of the width from `"20%"` to `"50%"` | `"34%"` |
 | `tabs` | `style` | `"switch"`: changes what the `lyrics` beside it show. `"drawer"`: opens lyrics or credits in a drawer at the right edge. | `"switch"` |
 
 ### Keys for every element and group
@@ -481,14 +487,14 @@ A file with a mistake is listed below the theme picker with the line and the rea
 - Mistakes in the TOML, wrong values, and names that are neither an element nor a group
 - Sections and lists that are nested more than 16 levels deep
 - A `format` other than `2`, or no `name`
-- An element in a view that it is not for, or a second `content`
+- An element in a view that it is not for, or a second `content`, `relief`, `timeline` or `levels`
+- A `timeline` in a drawing without `levels`
 - A group four deep, a ninth narrow drawing, or two narrow drawings with the same `below`
 - `size = "fit"` in an `auto` column or row, or a third pair of font and size above 100 points
 - A `[main]` without `content`, without `controls` that have `play`, or without a way to the settings, which is `settings` or a `nav` that shows `"settings"`. This goes for each narrow drawing as well.
 - One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window
 - More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points or `fr`, or 10,000 `vw`, `vh` or `%`
 - `background = "flood"` in `[detail]`, or without `recipe = "duo"`
-- The elements `relief`, `timeline` and `levels` and the key `playhead`, which are planned for a newer version
 
 **Only a warning:**
 

@@ -15,6 +15,8 @@ pub const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
 const NAME_SIZE: RangeInclusive<f32> = 1.0..=64.0;
 /// The background that is no colour.
 pub const FLOOD: &str = "flood";
+const PLAYHEAD: f32 = 0.34;
+const PLAYHEAD_SHARES: RangeInclusive<f32> = 0.2..=0.5;
 
 words!(Element {
     Content = "content",
@@ -31,6 +33,9 @@ words!(Element {
     Seek = "seek",
     Lyrics = "lyrics",
     Queue = "queue",
+    Relief = "relief",
+    Timeline = "timeline",
+    Levels = "levels",
     Tabs = "tabs",
     Close = "close",
 });
@@ -213,6 +218,10 @@ pub enum Options {
     },
     Lyrics(LyricsStyle),
     Tabs(TabsStyle),
+    Timeline {
+        /// Its share of the width, where it stands still.
+        playhead: f32,
+    },
 }
 
 impl Element {
@@ -226,6 +235,7 @@ impl Element {
             Element::Tabs | Element::Lyrics => &["style"],
             Element::Content => &["rows", "size"],
             Element::Time => &["follow"],
+            Element::Timeline => &["playhead"],
             _ => &[],
         }
     }
@@ -245,6 +255,7 @@ impl Piece {
     pub fn fills(&self, is_row: bool) -> bool {
         self.is_large(is_row)
             || match (self.element, &self.options) {
+                (Element::Relief, _) => true,
                 (Element::Cover, Options::Cover { size, .. }) => size.is_share(),
                 (Element::Search | Element::Seek, _) => !is_row,
                 _ => self.style.size == Some(TextSize::Fit),
@@ -368,6 +379,10 @@ impl<'a> Reader<'a> {
                 }
                 Ok(Options::Time { follows_flood: follow.is_some() && is_flooded })
             }
+            Element::Timeline => {
+                let playhead = section.get("playhead").map_or(Ok(PLAYHEAD), |entry| self.playhead(entry))?;
+                Ok(Options::Timeline { playhead })
+            }
             Element::Content => {
                 Ok(Options::Content(section.get("rows").map_or(Ok(Rows::Text), |entry| self.word(entry))?))
             }
@@ -420,6 +435,14 @@ impl<'a> Reader<'a> {
             }
             _ => self.number(entry, TEXT_SIZE).map(TextSize::Points),
         }
+    }
+
+    fn playhead(&self, entry: Entry<'a>) -> Read<f32> {
+        let share = entry.value.get_ref().as_str().and_then(percent);
+        share.filter(|share| PLAYHEAD_SHARES.contains(share)).ok_or_else(|| {
+            let text = "\"playhead\" must be a share of the width from \"20%\" to \"50%\", such as \"34%\"";
+            self.problem(entry.value_at(), text)
+        })
     }
 
     fn cover_size(&self, entry: Entry<'a>) -> Read<Size> {

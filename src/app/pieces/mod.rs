@@ -380,7 +380,10 @@ impl App {
     fn draw_cells(&mut self, ui: &mut Ui, drawing: &Drawing, around: Around) {
         let window = ui.ctx().screen_rect().size();
         let downwards = Layout::top_down(egui::Align::Min);
-        for cell in &drawing.cells {
+        // The relief reaches over the rest of its view, so it is drawn first and lies below.
+        let has_relief = |cell: &&Cell| cell_has(cell, &|piece| piece.element == Element::Relief);
+        let others = drawing.cells.iter().filter(|cell| !has_relief(cell));
+        for cell in drawing.cells.iter().filter(has_relief).chain(others) {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
@@ -488,6 +491,9 @@ impl App {
             (Element::Search, _) => self.piece_search(ui),
             (Element::Settings, _) => self.piece_settings(ui),
             (Element::Cover, Options::Cover { effects, .. }) => self.piece_cover(ui, piece, *effects, opens),
+            // Until the blocks are there.
+            (Element::Relief, _) => self.piece_cover(ui, piece, false, opens),
+            (Element::Timeline | Element::Levels, _) => {}
             (Element::Title, _) => self.piece_title(ui, piece),
             (Element::Artist, _) => self.piece_artist(ui, piece),
             (Element::Time, _) => {
@@ -528,6 +534,7 @@ impl App {
                 let side = inner.min_elem();
                 Vec2::splat(size.fixed(side, window).map_or(side, |size| size.min(side)))
             }
+            (Element::Relief, _) => Vec2::splat(inner.min_elem()),
             (Element::Title, _) => text(self.title_text(ui, piece)),
             (Element::Artist, _) => self.artist_size(ui, piece).min(vec2(inner.x, f32::INFINITY)),
             (Element::Time, _) => self.time_size(ui, piece, inner.x).map_or(Vec2::ZERO, |size| with_a_hair(size, inner.x)),
@@ -704,8 +711,12 @@ fn corner(radius: Option<f32>) -> CornerRadius {
     CornerRadius::same(radius.unwrap_or(look().radius).round() as u8)
 }
 
-/// The cover with a reflection and a shadow, which spill over what surrounds it.
+/// The relief, and the cover with a reflection and a shadow, spill over what surrounds them.
 fn reaches_beyond_itself(piece: &Piece) -> bool {
+    piece.element == Element::Relief || casts_reflection(piece)
+}
+
+fn casts_reflection(piece: &Piece) -> bool {
     matches!(piece.options, Options::Cover { effects: true, .. }) && piece.style.background.is_none()
 }
 
@@ -714,7 +725,7 @@ fn mirrored_cover(drawing: &Drawing) -> Option<(&Cell, &Piece)> {
     drawing.cells.iter().find_map(|cell| match &cell.what {
         What::Group(inner, GroupStyle(style)) if style.background.is_none() => mirrored_cover(inner),
         What::Group(..) => None,
-        What::Piece(piece) => reaches_beyond_itself(piece).then_some((cell, piece)),
+        What::Piece(piece) => casts_reflection(piece).then_some((cell, piece)),
     })
 }
 

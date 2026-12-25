@@ -383,6 +383,52 @@ mod tests {
         std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::Image(url) if url == large))
     }
 
+    /// Where the picture `id` and the text `text` are among the shapes, and what the picture is clipped to.
+    fn picture_and_text(drawn: &Drawn, id: TextureId, text: &str) -> (usize, Rect, usize) {
+        let picture = drawn.shapes.iter().position(|clipped| {
+            matches!(&clipped.shape, Shape::Rect(shape) if shape.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == id))
+        });
+        let word = drawn.shapes.iter().position(|clipped| matches!(&clipped.shape, Shape::Text(shape) if shape.galley.text() == text));
+        let picture = picture.expect("no picture");
+        (picture, drawn.shapes[picture].clip_rect, word.expect("no text"))
+    }
+
+    #[test]
+    fn a_relief_is_the_flat_cover_below_the_rest() {
+        // Beside each, what its cell alone would not let it paint on: the window, or else the card.
+        let layouts = [
+            ("layout = \"title relief\"\n", vec2(1400.0, 890.0)),
+            ("layout = \"title bar\"\n[detail.bar]\nbackground = \"#123456\"\nlayout = \"relief\\nlevels\\ntimeline\"\n", vec2(700.0, 800.0)),
+        ];
+        for (layout, reach) in layouts {
+            let mut test = detailed(layout);
+            let picture = load(&mut test, 2, 750);
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            let (cover, clip, title) = picture_and_text(&drawn, picture, "Song 2");
+            assert!(cover < title, "{layout}");
+            assert!(clip.width() > reach.x && clip.height() > reach.y, "{layout}: {clip:?}");
+            assert_eq!(effects(&drawn), Vec::<Rect>::new(), "{layout}");
+        }
+    }
+
+    #[test]
+    fn a_relief_is_not_mirrored_on_the_card() {
+        let text = "format = 2\nname = \"Test\"\n[detail]\nlayout = \"relief cover\"\n[detail.cover]\neffects = true\n";
+        let design = read(text).unwrap();
+        let mirrored = super::super::mirrored_cover(&design.detail.wide);
+        assert_eq!(mirrored.map(|(cell, _)| cell.name.as_str()), Some("cover"));
+    }
+
+    #[test]
+    fn the_close_button_stays_in_the_corner_over_a_relief() {
+        let corner = |name: &str| {
+            let mut test = detailed(&format!("layout = \"{name}\"\n[detail.{name}]\nalign = \"end\"\nvalign = \"start\"\n"));
+            only(&test.frame(vec![]), icons::ARROWS_IN_SIMPLE)
+        };
+        assert_eq!(corner("relief"), corner("cover"));
+    }
+
     #[test]
     fn controls_have_the_same_ids_in_both_views() {
         for start in [false, true] {

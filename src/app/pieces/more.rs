@@ -454,7 +454,7 @@ impl App {
     fn controls_on_screen(&self, ui: &Ui, placed: &[Placed]) -> Vec<Rect> {
         let window = ui.ctx().screen_rect().size();
         let area = |Placed { cell, rect }: &Placed| match &cell.what {
-            What::Piece(piece) if !matches!(piece.element, Element::Content | Element::Lyrics | Element::Cover | Element::Status | Element::Time) => {
+            What::Piece(piece) if !matches!(piece.element, Element::Content | Element::Lyrics | Element::Cover | Element::Relief | Element::Status | Element::Time) => {
                 let size = self.measure(ui, &cell.name, &self.sized(&cell.name, piece), rect.size());
                 (size != Vec2::ZERO).then(|| content_rect(*rect, size, piece, window))
             }
