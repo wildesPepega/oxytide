@@ -5667,10 +5667,12 @@ fn artist_links<T: Into<egui::WidgetText>>(
                 ui.label(text(ui, ", "));
             }
             let rest = if i + 1 < artists.len() { ", …" } else { "" };
-            let with_rest = Some(format!("{}{rest}", artist.name))
-                .filter(|name| with_dots && text_width(ui, text(ui, name)) > ui.available_width());
-            let is_last = with_rest.is_some();
-            let label = egui::Label::new(text(ui, with_rest.as_ref().unwrap_or(&artist.name))).sense(egui::Sense::click());
+            let name = text_width(ui, text(ui, &artist.name));
+            let is_last = with_dots && name + text_width(ui, text(ui, rest)) > ui.available_width();
+            // Only a name that fits gets the rest: of a large text, `text` leaves out what cannot be seen, and it
+            // knows that only for the name alone.
+            let shown = if is_last && name <= ui.available_width() { text(ui, &format!("{}{rest}", artist.name)) } else { text(ui, &artist.name) };
+            let label = egui::Label::new(shown).sense(egui::Sense::click());
             let resp = ui.add(if is_last { label.truncate() } else { label });
             pointer_on_hover(&resp);
             if resp.hovered() {

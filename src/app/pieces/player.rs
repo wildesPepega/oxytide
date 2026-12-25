@@ -110,7 +110,7 @@ impl App {
     pub(super) fn piece_artist(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         ui.spacing_mut().interact_size.y = self.artist_size(ui, piece).y.min(ui.max_rect().height());
         if let Some(track) = &self.current {
-            let artist = artist_links(ui, &track.artist_list(), false, |ui, name| self.artist_text(ui, piece, name));
+            let artist = artist_links(ui, &track.artist_list(), self.front.is_some(), |ui, name| self.artist_text(ui, piece, name));
             self.wants.extend(artist.map(Want::Artist));
         }
     }

@@ -1017,6 +1017,47 @@ mod tests {
     }
 
     #[test]
+    fn a_long_artist_ends_in_dots_below_the_large_title_of_flood() {
+        const LONG: &str = "The Saffron Drive Orchestra and Choir of the Northern Harbour Cities and the Islands beyond them, \
+                            with the Brass Band of the Old Lighthouse and everyone who came along";
+        let playing = |mut test: TestApp, artists: &[&str]| {
+            let track = test.app.current.as_mut().unwrap();
+            let named = |(id, name): (u64, &&str)| crate::model::Artist { id, name: (*name).into(), ..track.artist.clone().unwrap() };
+            let artists: Vec<_> = (50..).zip(artists).map(named).collect();
+            track.artist = artists.first().cloned();
+            track.artists = Some(artists);
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            let cell = place(&test, "artist");
+            let names: Vec<(String, bool, Rect)> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if cell.contains(text.visual_bounding_rect().left_center() + vec2(1.0, 0.0)) => {
+                    Some((text.galley.text().to_owned(), text.galley.elided, text.visual_bounding_rect()))
+                }
+                _ => None,
+            }).collect();
+            (test, cell, names)
+        };
+        for window in [WINDOW, vec2(1000.0, 1200.0), vec2(960.0, 600.0), vec2(480.0, 800.0)] {
+            for artists in [&[LONG][..], &["Neon", LONG], &["Neon", LONG, "Third"]] {
+                let (mut test, cell, names) = playing(flood(window), artists);
+                let (text, is_cut_off, shown) = names.last().unwrap_or_else(|| panic!("no name in {window:?}"));
+                assert!(text.starts_with(LONG) && *is_cut_off, "{names:?} in {window:?}");
+                assert!(shown.right() <= cell.right() + 1.0, "{names:?} leave {cell:?} in {window:?}");
+                assert_eq!(names.len(), if artists.len() == 1 { 1 } else { 3 }, "{names:?} in {window:?}");
+                while test.commands.try_recv().is_ok() {}
+                test.click(shown.right_center() - vec2(3.0, 0.0));
+                let id = if artists.len() == 1 { 50 } else { 51 };
+                let asked = std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, crate::net::Cmd::LoadArtist { id: of, .. } if of == id));
+                assert!(asked, "a click on {shown:?} in {window:?}");
+            }
+        }
+        let (_, _, names) = playing(flood(WINDOW), &["Neon Orchard", "Third"]);
+        assert_eq!(names.iter().map(|(name, is_cut_off, _)| (name.as_str(), *is_cut_off)).collect::<Vec<_>>(), [("Neon Orchard", false), (", ", false), ("Third", false)]);
+        let (_, _, names) = playing(glass(), &[LONG]);
+        assert!(!names[0].1, "Glass stays as it is");
+    }
+
+    #[test]
     fn a_name_that_is_cut_off_still_leads_to_its_artist() {
         let mut test = flood(vec2(1000.0, 1200.0));
         test.open_songs(4);
