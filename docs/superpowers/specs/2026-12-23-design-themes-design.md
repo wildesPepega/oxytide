@@ -437,7 +437,7 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | `status` | yes | yes | Quality, crossfade, jam; `show` picks the parts |
 | `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue. `style` is `round` (fields around the buttons, as in Glass) or `plain` (icons of 21 points in fields of 42, without circles) |
 | `seek` | yes | yes | The classic seek bar with times |
-| `lyrics` | yes | yes | `style` is `line` (the sung line in up to two rows, no room while nobody sings) or `column` (today's view) |
+| `lyrics` | yes | yes | `style` is `line` (the sung line in as many rows as fit, no room while nobody sings; an `auto` row asks for two at most) or `column` (today's view) |
 | `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
 | `relief`, `timeline`, `levels` | | yes | As described above |
 | `tabs` | | yes | Lyrics text and credits. `style` is `switch` (as today, for a `lyrics` column beside it) or `drawer` |
@@ -677,10 +677,12 @@ While zooming, scale them too instead of laying out the text at every size,
 because each new size fills egui's font texture. For the same reason the title's
 fitted size is rounded to steps of 4 points.
 
-**Live values.** Run the analyser every 1024 samples and smooth between two
-results in the interface. The bass value is kept for 0.77 seconds for the rings.
-The equaliser page and the WinAMP look read the same analyser and must look the
-same as before, so its smoothing factors, which apply per run, are adjusted.
+**Live values.** Run the analyser every 1024 samples, and every 2048 from
+88.2 kHz on, where that is often enough. Smooth between two results in the
+interface. The bass value is kept for 0.77 seconds for the rings. The equaliser
+page and the WinAMP look read the same analyser and must look the same as before,
+so they keep a value of their own every 2048 samples. The smoothing for the front
+depends on time and is equally fast at every sample rate.
 
 **Structure.** `src/app.rs` has more than 7,500 lines. New code goes into its own
 modules:

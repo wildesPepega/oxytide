@@ -232,7 +232,7 @@ The options and their values:
 | `status` | `show` | A list of `"quality"`, `"crossfade"` and `"jam"`, in the order you want | `["crossfade", "jam"]` |
 | `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
-| `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in up to two rows, and nothing while nobody sings. | `"column"` |
+| `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
 | `tabs` | `style` | `"switch"`: changes what the `lyrics` beside it show. `"drawer"`: opens lyrics or credits in a drawer at the right edge. | `"switch"` |
 
 ### Keys for every element and group

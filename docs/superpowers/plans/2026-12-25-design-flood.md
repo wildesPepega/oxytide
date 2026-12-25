@@ -49,7 +49,7 @@ Part A is usable on its own, and the moving edge of the wall builds on the shade
 
 ## What changes outside Flood
 
-- Task 1: all timed redraws come as often as the code asks for. Today egui draws them 1/60 second early, so the lyrics in the full-screen player run at up to 144 frames per second instead of 60, and lists with moving bars at 60 instead of 30. The spec asks for this under "Motion and CPU".
+- Task 1: all timed redraws come as often as the code asks for. Today egui draws them 1/60 second early, so lists with moving bars run at 60 frames per second instead of 30, and the full-screen player without timed lyrics at up to 144 instead of 60. With timed lyrics it asks for the next frame at once while music plays, so nothing changes there. The spec asks for this under "Motion and CPU".
 - Task 4: the song rows of Board (decision 5).
 - Task 10: three more entries in the menu of a playlist (decision 8).
 
