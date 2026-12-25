@@ -15,8 +15,12 @@ const LONGEST: f64 = 24.0 * 60.0 * 60.0;
 const LINE_ZOOM: f32 = 235.0;
 /// The share of the width left of the row on the queue level.
 const MARGIN: f64 = 0.032;
-/// How far behind, in seconds, the view glides instead of being there at once.
+/// How far off, in seconds, the view begins to glide instead of being there at once.
 const JUMP: f64 = 1.5;
+/// A position that is corrected by this much, in seconds, is still the song playing on.
+const CORRECTION: f64 = 0.05;
+/// Points that are not seen.
+const UNSEEN: f64 = 0.25;
 const ROW_HOLD: f64 = 4.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -164,6 +168,8 @@ pub struct View {
     /// the playhead would jump at a song change. `None` until the view is open.
     followed: Option<Zooms>,
     shown: Option<f64>,
+    /// The real time of the last frame, while the shown time glides to it.
+    chased: Option<f64>,
     row: Option<f64>,
     moved_at: Option<f64>,
     wish: Wish,
@@ -232,13 +238,19 @@ impl View {
         }
 
         let time = if now.time.is_finite() { now.time } else { 0.0 };
-        self.shown = Some(match self.shown {
-            Some(shown) if !now.is_dragged && (time - shown).abs() >= JUMP => {
-                moves = true;
-                shown + (time - shown) * f64::from(share_of_way(6.0, dt))
-            }
-            _ => time,
+        let behind = self.shown.filter(|shown| !now.is_dragged && (self.chased.is_some() || (time - shown).abs() >= JUMP));
+        let mut left = behind.map_or(0.0, |shown| {
+            moves = true;
+            // the distance runs out and the song playing on is no part of it: chasing the time would stay behind
+            let (moved, frame) = (time - self.chased.unwrap_or(shown), f64::from(dt));
+            let played = if (-CORRECTION..=frame + CORRECTION).contains(&moved) { moved } else { moved.clamp(0.0, frame) };
+            (shown + played - time) * (1.0 - f64::from(share_of_way(6.0, dt)))
         });
+        if left.abs() * f64::from(self.points_per_second()) < UNSEEN {
+            left = 0.0;
+        }
+        self.chased = (left != 0.0).then_some(time);
+        self.shown = Some(time + left);
 
         if self.moved_at.is_some_and(|at| now.clock - at >= ROW_HOLD) {
             self.moved_at = None;
@@ -249,8 +261,7 @@ impl View {
             Some(row) if row != place => {
                 moves = true;
                 let next = row + (place - row) * f64::from(share_of_way(5.0, dt));
-                // a quarter of a point is not seen
-                if (place - next).abs() * f64::from(self.points_per_second()) < 0.25 { place } else { next }
+                if (place - next).abs() * f64::from(self.points_per_second()) < UNSEEN { place } else { next }
             }
             _ => place,
         });
@@ -322,27 +333,31 @@ impl View {
 
     /// To be called when the current song changes, because the axis counts from its start.
     pub fn follow_song(&mut self, before: &Axis, after: &Axis) {
-        // how far the song at `time` has moved along the axis
-        let way = |time: f64| {
-            let song = before.spans.iter().rfind(|span| span.start <= time).or_else(|| before.spans.first())?;
-            Some(after.find(song)?.start - song.start)
-        };
-        let shown_way = self.shown.and_then(way);
+        // how far a song has moved along the axis
+        let way = |song: &Span| Some(after.find(song)?.start - song.start);
+        let shown_way = self.shown.and_then(|shown| {
+            let off = |song: &Span| (song.start - shown).max(shown - song.start - song.length).max(0.0);
+            let shared = before.spans.iter().filter_map(|song| Some((off(song), way(song)?)));
+            shared.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, way)| way)
+        });
         if let Some(row) = self.row {
-            // one point in: a row that was dragged to a song may end a hair before it
-            self.row = Some(match way(row + f64::from(self.points_per_second().recip())) {
-                Some(way) => row + way,
-                None => match shown_way {
-                    // the left song of a row at its place drops off the axis with every song: it glides on
-                    Some(way) if self.moved_at.is_none() => row + way,
-                    _ => {
-                        self.moved_at = None;
-                        after.own_place()
-                    }
+            let way = if self.moved_at.is_some() {
+                // one point in: a row that was dragged to a song may end a hair before it
+                let left = row + f64::from(self.points_per_second().recip());
+                before.spans.iter().rfind(|span| span.start <= left).or_else(|| before.spans.first()).and_then(way)
+            } else {
+                shown_way
+            };
+            self.row = Some(way.map_or_else(
+                || {
+                    self.moved_at = None;
+                    after.own_place()
                 },
-            });
+                |way| row + way,
+            ));
         }
         self.shown = self.shown.zip(shown_way).map(|(shown, way)| shown + way);
+        self.chased = self.chased.zip(shown_way).map(|(time, way)| time + way);
     }
 }
 
@@ -733,7 +748,8 @@ mod tests {
 
         let far = now(150.0);
         assert!(view.step(1.0 / 60.0, &far, &axis, zooms));
-        let expected = 51.4 + (150.0 - 51.4) * (1.0 - (-0.1_f64).exp());
+        // the frame counts as a sixtieth of the song playing on
+        let expected = 150.0 - (150.0 - 51.4 - 1.0 / 60.0) * (-0.1_f64).exp();
         assert!((shown(&view, &far) - expected).abs() < 1e-3, "{}", shown(&view, &far));
         settle(&mut view, &far, &axis, zooms);
         assert!((shown(&view, &far) - 150.0).abs() < 1e-3);
@@ -741,6 +757,87 @@ mod tests {
         let dragged = Now { is_dragged: true, ..now(-100.0) };
         view.step(1.0 / 60.0, &dragged, &axis, zooms);
         assert!((shown(&view, &dragged) + 100.0).abs() < 1e-3);
+    }
+
+    /// A frame of a playing song: the second it has reached and the second shown.
+    fn play(view: &mut View, time: &mut f64, dt: f32, axis: &Axis, zooms: Zooms) -> (f64, bool) {
+        *time += f64::from(dt);
+        let moves = view.step(dt, &Now { has_lyrics: true, ..now(*time) }, axis, zooms);
+        (view.shown.expect("a shown time"), moves)
+    }
+
+    #[test]
+    fn a_far_seek_runs_out_on_the_playing_song() {
+        let axis = axis(&[200.0; 3], 1);
+        for fps in [60.0, 30.0] {
+            for level in [Level::Song, Level::Lyrics] {
+                for (from, to) in [(50.0, 150.0), (150.0, 50.0), (50.0, 51.6)] {
+                    let case = format!("{level:?} from {from} to {to} at {fps}");
+                    let start = Now { has_lyrics: true, ..now(from) };
+                    let (mut view, zooms) = settled(Wish::Level(level), &start, &axis);
+                    // a quarter of a point, the most that the last step may add
+                    let unseen = 0.26 / f64::from(view.points_per_second());
+                    let dt = 1.0 / fps as f32;
+                    let mut time = to;
+                    let mut lag = from - to;
+                    let mut way = f64::INFINITY;
+                    let mut frames = 0;
+                    loop {
+                        let (shown, moves) = play(&mut view, &mut time, dt, &axis, zooms);
+                        let left = shown - time;
+                        let gone = (lag - left).abs();
+                        assert!(left * lag >= 0.0 && left.abs() <= lag.abs(), "{case}: {lag} to {left}");
+                        assert!(gone <= way + unseen, "{case}: a step of {gone} after one of {way}");
+                        (lag, way) = (left, gone);
+                        frames += 1;
+                        assert!(frames < 600, "{case}: still {lag} s away");
+                        if !moves {
+                            break;
+                        }
+                    }
+                    assert_eq!(lag, 0.0, "{case}");
+                    for _ in 0..30 {
+                        let (shown, moves) = play(&mut view, &mut time, dt, &axis, zooms);
+                        assert_eq!((shown, moves), (time, false), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_in_the_middle_of_a_glide_goes_on_from_the_place_shown() {
+        let axis = axis(&[200.0; 3], 1);
+        let dt = 1.0 / 60.0;
+        // far, near, back and a little back
+        for second in [190.0_f64, 0.4, -100.0, -0.4] {
+            let start = Now { has_lyrics: true, ..now(50.0) };
+            let (mut view, zooms) = settled(Wish::Level(Level::Lyrics), &start, &axis);
+            let mut time = 150.0;
+            let mut shown = 50.0;
+            for _ in 0..10 {
+                shown = play(&mut view, &mut time, dt, &axis, zooms).0;
+            }
+            time = if second.abs() < 1.0 { time + second } else { second };
+            let distance = (time - shown).abs();
+            let next = play(&mut view, &mut time, dt, &axis, zooms).0;
+            let most = distance * (1.0 - (-0.1_f64).exp()) + 2.0 * f64::from(dt);
+            assert!((next - shown).abs() <= most, "{second}: {shown} to {next}");
+        }
+    }
+
+    #[test]
+    fn a_position_that_is_corrected_now_and_then_does_not_keep_the_view_gliding() {
+        let axis = axis(&[200.0; 3], 1);
+        let start = Now { has_lyrics: true, ..now(50.0) };
+        let (mut view, zooms) = settled(Wish::Level(Level::Lyrics), &start, &axis);
+        let dt = 1.0 / 60.0;
+        let mut time = 150.0;
+        let frames = (0..600).take_while(|i| {
+            time += if i % 2 == 0 { 0.004 } else { -0.004 };
+            play(&mut view, &mut time, dt, &axis, zooms).1
+        });
+        assert!(frames.count() < 180);
     }
 
     /// The x of the left end of a song.
@@ -794,6 +891,55 @@ mod tests {
         let zooms = self::zooms(WIDTH, &after, None);
         settle(&mut view, &start, &after, zooms);
         assert!(close(left_of(&view, &after, 2, &start, zooms), 46.08));
+    }
+
+    #[test]
+    fn a_jump_over_several_songs_glides() {
+        let all: Vec<u64> = (1..=14).collect();
+        // five songs ahead of song 3, and three back from song 8
+        for (old, new) in [(3, 8), (8, 5)] {
+            let before = queue(&all[old - 2..], 1);
+            let after = queue(&all[new - 2..], 1);
+            let shared: Vec<u64> = all[old.max(new) - 2..].to_vec();
+            let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+            let places = |view: &View, axis: &Axis, now: &Now, zooms: Zooms| {
+                let head = view.playhead_x(now, zooms);
+                shared.iter().map(|&id| left_of(view, axis, id, now, zooms)).chain([head]).collect::<Vec<_>>()
+            };
+            let was = places(&view, &before, &now(10.0), zooms);
+
+            view.follow_song(&before, &after);
+            let mut time = 0.0;
+            let mut last = places(&view, &after, &now(time), zooms);
+            assert!(was.iter().zip(&last).all(|(a, b)| close(*a, *b)), "{old} to {new}: {was:?} to {last:?}");
+
+            let zooms = self::zooms(WIDTH, &after, None);
+            // the row travels the songs between the old and the new place
+            let way = (old.min(new)..old.max(new)).map(|id| 99 + id).sum::<usize>() as f32 * zooms.queue.exp();
+            for frame in 0.. {
+                let (_, moves) = play(&mut view, &mut time, 1.0 / 60.0, &after, zooms);
+                let is = places(&view, &after, &now(time), zooms);
+                assert!(last.iter().zip(&is).all(|(a, b)| (a - b).abs() < way * 0.2), "{old} to {new}, frame {frame}: {last:?} to {is:?}");
+                last = is;
+                assert!(frame < 600, "{old} to {new}");
+                // the playhead goes on with the song
+                if !moves {
+                    break;
+                }
+            }
+            assert!(close(left_of(&view, &after, new as u64 - 1, &now(time), zooms), 46.08), "{old} to {new}");
+        }
+    }
+
+    #[test]
+    fn the_way_is_measured_by_the_shared_song_nearest_to_the_place_shown() {
+        let before = queue(&[1, 2, 3, 4, 5], 3);
+        // song 4, which is shown, is gone; its neighbour and a song far from it are not
+        let after = queue(&[5, 9, 1], 1);
+        let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+        let was = left_of(&view, &before, 5, &now(10.0), zooms);
+        view.follow_song(&before, &after);
+        assert!(close(left_of(&view, &after, 5, &now(0.0), zooms), was));
     }
 
     #[test]
