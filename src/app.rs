@@ -1945,7 +1945,10 @@ impl App {
                 self.start_current();
             }
             // already at the beginning of the queue: play this track again from its start
-            None if self.finished || self.loading.is_some() => self.start_current(),
+            None if self.finished || self.loading.is_some() => {
+                self.forget_pending_music();
+                self.start_current();
+            }
             None => self.seek(0.0),
         }
     }

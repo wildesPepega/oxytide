@@ -2154,7 +2154,10 @@ mod tests {
     #[test]
     fn other_music_by_hand_takes_the_place_of_a_list_that_waits() {
         type Step = (&'static str, bool, fn(&mut TestApp));
-        let steps: [Step; 10] = [
+        fn at_first_song(test: &mut TestApp) {
+            (test.app.queue_index, test.app.current, test.app.position) = (0, Some(song(1)), 1.0);
+        }
+        let steps: [Step; 13] = [
             ("a song", true, |test| test.app.apply_track_action(song(9), TrackAction::Play)),
             ("a list", true, |test| test.app.play_tracks(vec![song(8), song(9)], 0, None)),
             ("a song of the queue", true, |test| test.app.queue_jump(3)),
@@ -2174,6 +2177,20 @@ mod tests {
                 test.app.toggle_play();
             }),
             ("back to the start", false, |test| test.app.previous()),
+            ("previous on a finished first song", true, |test| {
+                at_first_song(test);
+                (test.app.playing, test.app.finished) = (false, true);
+                test.app.previous();
+            }),
+            ("previous on a first song that loads", true, |test| {
+                at_first_song(test);
+                test.app.loading = Some(1);
+                test.app.previous();
+            }),
+            ("previous on a first song that plays", false, |test| {
+                at_first_song(test);
+                test.app.previous();
+            }),
         ];
         for (what, is_other, step) in steps {
             for entry in ["Play", "Shuffle"] {
