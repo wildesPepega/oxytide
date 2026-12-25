@@ -198,14 +198,19 @@ The mouse on the waveform: a click jumps to that position, also into another
 song. Dragging seeks. On Song and Lyrics the waveform is dragged along under the
 playhead, on Queue the playhead follows the mouse.
 
-The view opens on Lyrics if the song has timed lyrics, otherwise on Song.
+The view opens on Lyrics if the song has timed lyrics, otherwise on Song. This
+is decided again when lyrics arrive or the song changes, until the user picks a
+level. A picked level stays while the view is open; picked Lyrics shows Song for
+a song without timed lyrics. A drag seeks when the mouse button is let go.
 
 **The queue level replaces the queue panel in Flood.** The mouse on the covers: a
-click plays that song, or pauses if it is the current one. Dragging moves the row
-sideways. Pointing at a cover shows a button to remove it, and a "Clear" button
-empties the queue. Up to nine songs fit into the window (the one before, the
-current one and the next seven). Dragging reaches the rest, up to the 150 songs
-the queue panel shows today.
+click plays that song, or pauses if it is the current one. Dragging the covers
+moves the row sideways, and so does a horizontal wheel; dragging the waveform
+seeks as on the other levels. Pointing at a cover shows a button to remove it,
+and a "Clear" button at the top right of the timeline empties the queue. Up to
+nine songs fit into the window (the one before, the current one and the next
+seven). Dragging reaches the rest, up to the 150 songs the queue panel shows
+today. The queue button opens the detail view on this level.
 
 **Everything else from today's full-screen player** opens in a drawer from the
 right, 360 points wide. Two buttons next to the zoom levels open it: "Text" for
@@ -236,7 +241,15 @@ marks for held notes.
 
 The data type for lyrics gets an optional list of word times per line. No source
 fills it in this project. Until one does, the word mode is covered by tests and
-by the demo mode only. Word times are never estimated from line times.
+by the demo mode only. Word times are never estimated from line times. A source
+for word times (LRCLIB) is a pull request of its own after step 6.
+
+Lyrics can arrive a second time while the song plays, from another source. The
+view then lays them out anew and shows the line for the present time.
+
+Tried in the mockup and rejected: lyrics that run faster and slower than the
+waveform, words of visibly different sizes, "_" lines for held notes, and
+spreading a line evenly over its duration.
 
 A song without timed lyrics shows only the waveform, and the Lyrics level is
 greyed out.
@@ -256,6 +269,20 @@ is thrown away. Downloaded songs are read from disk instead.
   the part ahead is a thin line.
 - On the queue level, songs whose values are not known are plain blocks.
 - *Settings → Appearance → Waveform of the whole song* switches it off.
+
+Settled while planning step 5:
+
+- The waveform that builds up while a song plays comes from the decoder of the
+  playing song. It costs no traffic and is kept in every theme.
+- The loader asks TIDAL for the lowest quality only. If that fails, it does not
+  fall back to a better one, and it does not try that song again in this run.
+  It is one stream request per song, like the one the app sends when the pointer
+  rests on a song.
+- The loader uses a quarter of one processor core. Songs longer than 20 minutes
+  and songs without a length are not loaded.
+- On the queue level, saved songs in view are read from disk as well.
+- Nothing is loaded in the demo mode (its waveforms are made up), in a hidden
+  window, or with the detail view closed. Offline, only saved songs are read.
 
 ## Theme files
 
@@ -439,7 +466,7 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | `seek` | yes | yes | The classic seek bar with times |
 | `lyrics` | yes | yes | `style` is `line` (the sung line in as many rows as fit, no room while nobody sings; an `auto` row asks for two at most) or `column` (today's view) |
 | `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
-| `relief`, `timeline`, `levels` | | yes | As described above |
+| `relief`, `timeline`, `levels` | | yes | As described above. Each at most once in a drawing, and a drawing with a `timeline` needs `levels`. In a view with `levels` the first button of `tabs` reads "Text". |
 | `tabs` | | yes | Lyrics text and credits. `style` is `switch` (as today, for a `lyrics` column beside it) or `drawer` |
 | `close` | | yes | Closes the detail view |
 
@@ -663,6 +690,13 @@ draw the copy on top outside the opening. The copy is taken anew for every frame
 With a single picture from the start, the wave in it would not match the moving
 front when the view closes.
 
+Step 5 builds it another way, because two views in one frame would register the
+pieces they share twice. One view is copied once and the other is drawn live.
+While opening, the copy is the main view and the detail view is live. While
+closing, the copy is the detail view and the main view is live, so the closing
+edges meet the moving front. The playhead glides from the front when the view
+opens and does not glide back when it closes.
+
 **Relief.** One instanced draw call in a paint callback, as in `src/cover3d.rs`.
 It draws into its own framebuffer with depth and 4× multisampling, which is then
 drawn into the window. `NativeOptions` stays as it is, no block has to be sorted,
@@ -671,6 +705,12 @@ and about 135 MB in a 4K window, so the target is no larger than the relief need
 and is freed when the detail view closes. Its centre is measured on the window; an
 area cut off at the top must not push the relief down. Without OpenGL 3.3 or
 ES 3.0, or if the multisampled framebuffer is not complete, the cover stands flat.
+
+Step 5 adds two limits. The target has at most 2.4 million pixels (about 86 MB);
+a larger relief is drawn smaller and stretched, which only reaches 4K windows.
+And the relief steps down by itself: if frames come later than 22 ms while 60 a
+second are asked for, it draws 44 × 44 blocks, then drops the multisampling.
+A target that is not complete goes the same way before the cover stands flat.
 
 **Stretched words.** Take the triangles of the laid-out text and scale their `x`.
 While zooming, scale them too instead of laying out the text at every size,
@@ -692,7 +732,7 @@ modules:
 | `src/theme/` | Reading, checking and watching theme files; replaces `src/theme_file.rs` |
 | `src/theme/layout.rs` | From a drawing and a window size to rectangles, without egui's `Ui` |
 | `src/app/pieces/` | One function per element |
-| `src/flood.rs`, `src/relief.rs`, `src/timeline.rs` | The effects |
+| `src/flood.rs`, `src/relief.rs`, `src/timeline.rs` | The effects (`src/flood_gl.rs` and `src/relief_gl.rs` hold their OpenGL parts) |
 | `src/envelope.rs` | Loading and keeping whole-song waveforms |
 
 Fixed sizes and colours in the interface code (about 380 places) become roles
@@ -748,7 +788,9 @@ slightly more than today's full-screen player, which would need 2.3 to 2.5 % at 
 frames per second. The detail view only comes out ahead because it draws less
 often. The probe has fewer controls than the finished views will have, and we have
 not tried slower graphics cards. An integrated one has to be measured before
-step 5.
+step 5. The probe's machine has none switched on, so step 5 measures on one
+before its first pull request if it can be had, and otherwise says in that pull
+request that the relief's step-down was only tried on a software renderer.
 
 - **Colour swap.** Plain areas on both sides of the front are correct to within 2
   of 255 at 100 % and 150 % interface size and during a song change. The edges of
@@ -797,7 +839,9 @@ default only in the last one.
    such files, with the picker, reloading, copying, the drawer and a description
    in `API.md`.
 4. Flood's main view with the wall of covers, selectable.
-5. The detail view with relief, timeline, queue level and waveforms.
+5. The detail view with relief, timeline, queue level and waveforms, in three
+   pull requests: relief and timeline, then the queue level, then the loading of
+   whole-song waveforms. Plan: `docs/superpowers/plans/2026-12-25-design-detail.md`.
 6. Flood as default, the rest of `API.md`, README with new pictures, more example
    themes.
 
