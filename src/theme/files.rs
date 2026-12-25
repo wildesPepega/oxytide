@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::old;
-use super::read::{glass, read, Design, MAX_BYTES};
+use super::read::{flood, glass, read, Design, MAX_BYTES};
 use super::reader::{self, Problem, Reader};
 use crate::fsx;
 
@@ -17,6 +17,7 @@ const MAX_NAME: usize = 40;
 const TOO_LARGE: &str = "the file is larger than 64 KB";
 /// A file's id has no colon, so the two never clash.
 pub const GLASS: &str = "builtin:glass";
+pub const FLOOD: &str = "builtin:flood";
 
 #[derive(Clone, Debug)]
 pub enum Found {
@@ -73,6 +74,9 @@ fn right_name(name: &str) -> String {
 
 /// The theme with this id.
 pub fn find(dir: &Path, id: &str) -> Found {
+    if let Some(design) = builtin(id) {
+        return Found::Design(design.clone());
+    }
     match load(dir, id) {
         Ok((design, _)) => Found::Design(Arc::new(design)),
         Err(problem) => Found::Problem(problem.to_string()),
@@ -336,13 +340,21 @@ fn id_for(name: &str) -> String {
     words.map(str::to_ascii_lowercase).collect::<Vec<_>>().join("-")
 }
 
+fn builtin(id: &str) -> Option<&'static Arc<Design>> {
+    match id {
+        GLASS => Some(glass()),
+        FLOOD => Some(flood()),
+        _ => None,
+    }
+}
+
 /// The design with this id, or the default.
 pub fn choose(id: &str, found: &[(String, Found)]) -> Arc<Design> {
     let own = found.iter().find_map(|(other, found)| match found {
         Found::Design(design) if other == id => Some(design),
         _ => None,
     });
-    own.unwrap_or_else(|| glass()).clone()
+    own.or_else(|| builtin(id)).unwrap_or_else(|| glass()).clone()
 }
 
 #[cfg(test)]
@@ -539,6 +551,16 @@ pub mod tests {
             assert!(Arc::ptr_eq(&choose(id, &found), glass()), "{id}");
         }
         assert!(Arc::ptr_eq(&choose("own", &found), &own));
+    }
+
+    #[test]
+    fn the_built_in_designs_are_found_without_a_folder() {
+        for (id, design) in [(GLASS, glass()), (FLOOD, flood())] {
+            assert!(Arc::ptr_eq(&choose(id, &[]), design), "{id}");
+            assert!(matches!(find(Path::new("/nowhere/at/all"), id), Found::Design(found) if Arc::ptr_eq(&found, design)), "{id}");
+        }
+        assert!(flood().warnings.is_empty(), "{:?}", flood().warnings);
+        assert_eq!((flood().name.as_str(), flood().makes_room), ("Flood", true));
     }
 
     const SECOND: Duration = Duration::from_secs(1);

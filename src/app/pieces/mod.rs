@@ -14,6 +14,7 @@ mod own_colors;
 mod page_room;
 mod player;
 mod queue;
+mod text_nav;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -26,9 +27,9 @@ use eframe::egui::{
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
-use crate::theme::{element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
-use crate::theme::parts::{Click, Drag, Element, Font, GroupStyle, LyricsStyle, Options, Piece, Rows, Style, TextSize};
-use crate::theme::read::{cell_has, has, View};
+use crate::theme::{edge_on, element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
+use crate::theme::parts::{Click, Drag, Element, Font, GroupStyle, LyricsStyle, NavStyle, Options, Piece, Rows, Style, TextSize};
+use crate::theme::read::{cell_has, has, Background, View};
 use crate::ui;
 
 pub use drawer::Drawer;
@@ -163,6 +164,7 @@ impl App {
             self.rects.places = page_room::places(&placed);
         }
         self.find_search(ui.ctx(), &placed);
+        self.front = (view.background == Background::Flood).then(|| self.shown_share() * area.width());
         if self.fit_texts(ui.ctx(), &placed) {
             self.start_texture_anew(ui.ctx(), drawing);
         }
@@ -332,7 +334,13 @@ impl App {
                     if fill.is_some() {
                         self.rects.own_grounds.extend(around.ground.breaks_glass.then_some(rect));
                     }
-                    let content = content_rect(rect, size, piece, window);
+                    let mut content = content_rect(rect, size, piece, window);
+                    if let Some(front) = self.front.filter(|_| piece.options == Options::Time { follows_flood: true }) {
+                        let room = inside(rect, &piece.style.padding, window);
+                        let width = (size.x - (rect.width() - room.width())).min(room.width());
+                        let left = (front - width / 2.0).clamp(room.left(), room.right() - width);
+                        content = Rect::from_x_y_ranges(left..=left + width, content.y_range());
+                    }
                     let layout = match piece.element {
                         // Added up from the left, their places are a hair off. At 125 % that moves the speaker by a pixel.
                         Element::Controls if piece.style.align == Align::End => Layout::right_to_left(egui::Align::Center),
@@ -375,7 +383,11 @@ impl App {
     /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
     fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool) {
         match (&piece.element, &piece.options) {
-            (Element::Content, Options::Content(rows)) => self.piece_content(ui, cell, *rows),
+            (Element::Content, Options::Content(rows)) => {
+                self.name_size = piece.style.size.map(|_| points(piece));
+                self.piece_content(ui, cell, *rows);
+            }
+            (Element::Nav, Options::Nav { style: NavStyle::Text, show }) => self.piece_text_nav(ui, show),
             (Element::Nav, _) => self.piece_nav(ui),
             (Element::Home, _) => self.piece_home(ui),
             (Element::Search, _) => self.piece_search(ui),
@@ -383,9 +395,12 @@ impl App {
             (Element::Cover, Options::Cover { effects, .. }) => self.piece_cover(ui, piece, *effects, opens),
             (Element::Title, _) => self.piece_title(ui, piece),
             (Element::Artist, _) => self.piece_artist(ui, piece),
-            (Element::Time, _) => self.piece_time(ui, piece),
+            (Element::Time, _) => {
+                let room = inside(cell, &piece.style.padding, ui.ctx().screen_rect().size());
+                self.piece_time(ui, piece, room.width());
+            }
             (Element::Status, Options::Status(show)) => self.piece_status(ui, piece, show),
-            (Element::Controls, Options::Controls { buttons, .. }) => self.piece_controls(ui, name, buttons),
+            (Element::Controls, Options::Controls { buttons, style }) => self.piece_controls(ui, name, buttons, *style),
             (Element::Seek, _) => self.piece_seek(ui),
             (Element::Queue, _) => self.piece_queue(ui),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Column)) => self.piece_lyrics(ui),
@@ -410,6 +425,7 @@ impl App {
         };
         let as_high_as_the_room = |width: f32| vec2(width + (room.x - inner.x), room.y);
         let size = match (&piece.element, &piece.options) {
+            (Element::Nav, Options::Nav { style: NavStyle::Text, .. }) => return as_high_as_the_room(text_nav::WIDTH),
             (Element::Nav, _) => {
                 return as_high_as_the_room(LIBRARY_COLLAPSED + (LIBRARY_EXPANDED - LIBRARY_COLLAPSED) * self.sidebar_t);
             }
@@ -423,11 +439,11 @@ impl App {
             }
             (Element::Title, _) => text(self.title_text(ui, piece)),
             (Element::Artist, _) => self.artist_size(ui, piece).min(vec2(inner.x, f32::INFINITY)),
-            (Element::Time, _) => self.time_text(ui, piece).map_or(Vec2::ZERO, text),
+            (Element::Time, _) => self.time_text(ui, piece, inner.x).map_or(Vec2::ZERO, text),
             (Element::Status, Options::Status(show)) => {
                 self.status_text(ui, piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
             }
-            (Element::Controls, Options::Controls { buttons, .. }) => self.controls_size(ui, name, buttons, inner.x),
+            (Element::Controls, Options::Controls { buttons, style }) => self.controls_size(ui, name, buttons, *style, inner.x),
             (Element::Seek, _) => vec2(inner.x, 20.0),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner),
             (Element::Lyrics, _) if self.current.is_some() => inner,
@@ -544,7 +560,7 @@ fn section(ui: &Ui, name: &str, style: &Style, fill: Option<Color32>, ground: Gr
     let l = file_look();
     let clip = if let Some(fill) = fill {
         let radius = corner(style.radius);
-        let edge = style.border_color.map_or_else(|| element_look(None, ground).edge, |color| l.color(color));
+        let edge = edge_on(style.border_color, ground);
         ui.painter().rect_filled(rect, radius, fill);
         ui.painter().rect_stroke(rect, radius, egui::Stroke::new(style.border.unwrap_or(l.border), edge), egui::StrokeKind::Inside);
         // clip at the vertical padding, so scrolled content never runs into the
@@ -598,7 +614,8 @@ fn content_rect(cell: Rect, size: Vec2, piece: &Piece, window: Vec2) -> Rect {
 
 /// Where an element of `size` lies in its room.
 fn aligned(room: Rect, size: Vec2, piece: &Piece) -> Rect {
-    let is_text = matches!(piece.element, Element::Title | Element::Artist | Element::Time | Element::Status);
+    let is_text = matches!(piece.element, Element::Title | Element::Artist | Element::Time | Element::Status)
+        || matches!(piece.options, Options::Nav { style: NavStyle::Text, .. });
     let along = |room: Rangef, length: f32, align: Align| {
         let length = length.min(room.span());
         let start = match align {
@@ -717,7 +734,7 @@ mod tests {
     use super::super::{App, View as Page};
     use crate::model::{ArtistPage, SearchResults};
     use crate::net::Cmd;
-    use crate::theme::files::Found;
+    use crate::theme::files::{Found, FLOOD};
     use crate::theme::old::CustomTheme;
     use crate::theme::parts::{ColorName, ColorRef, Shade};
     use crate::theme::read::{read, Background, Design};
@@ -745,6 +762,117 @@ mod tests {
         test
     }
 
+    /// With its fonts, and once everything that moves has arrived.
+    pub fn flood(window: egui::Vec2) -> TestApp {
+        let mut test = TestApp::new(window);
+        test.app.cfg.theme = FLOOD.into();
+        test.frame(vec![]);
+        test.wait_for_fonts();
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        test
+    }
+
+    pub fn place(test: &TestApp, name: &str) -> Rect {
+        test.app.rects.places.iter().find(|(own, _)| own == name).unwrap_or_else(|| panic!("there is no {name}")).1
+    }
+
+    #[test]
+    fn the_time_goes_with_the_front_and_stays_in_its_cell() {
+        for window in [WINDOW, vec2(1800.0, 640.0), vec2(960.0, 600.0)] {
+            let mut test = flood(window);
+            for share in [0.0, 0.5, 1.0_f32] {
+                test.app.position = 200.0 * f64::from(share);
+                test.frame(vec![]);
+                let time = only(&test.frame(vec![]), &test.app.time().unwrap());
+                let cell = place(&test, "time");
+                let front = share * window.x;
+                let half = time.width() / 2.0;
+                let wanted = front.clamp(cell.left() + half, cell.right() - half);
+                assert!((time.center().x - wanted).abs() < 1.5, "{window:?}, {share}: {time:?} in {cell:?}");
+            }
+        }
+        let mut test = glass();
+        assert_eq!(test.app.front, None);
+        test.app.cfg.theme = FLOOD.into();
+        test.frame(vec![]);
+        assert_eq!(test.app.front, Some(720.0));
+        test.app.current = None;
+        test.app.duration = 0.0;
+        test.frame(vec![]);
+        assert_eq!(test.app.front, Some(0.0), "without a song");
+    }
+
+    #[test]
+    fn a_time_without_enough_room_is_the_place_in_the_song_alone() {
+        for (window, shown) in [(WINDOW, "1:40 / 3:20"), (vec2(480.0, 300.0), "1:40")] {
+            let mut test = flood(window);
+            test.app.current.as_mut().unwrap().artist.as_mut().unwrap().name = "Saffron Drive".into();
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            assert_eq!(drawn.containing("1:40"), drawn.texts(shown), "{window:?}");
+            assert_eq!(drawn.texts(shown).len(), 1, "{window:?}");
+        }
+    }
+
+    #[test]
+    fn the_icons_of_flood_end_where_the_cover_does() {
+        for window in [WINDOW, vec2(1800.0, 640.0), vec2(960.0, 600.0)] {
+            let mut test = flood(window);
+            let last = only(&test.frame(vec![]), crate::ui::icons::QUEUE);
+            let cover = place(&test, "cover");
+            // The drawing in the icon ends 2 points before the icon.
+            assert!((last.right() - cover.right()).abs() < 2.5, "{last:?}, {cover:?}");
+        }
+    }
+
+    #[test]
+    fn the_note_about_being_offline_covers_nothing_in_flood() {
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(480.0, 300.0)] {
+            let mut test = flood(window);
+            test.app.offline = true;
+            test.open_songs(4);
+            for _ in 0..3 {
+                test.frame(vec![]);
+            }
+            let drawn = test.frame(vec![]);
+            let note = only(&drawn, "Offline · downloads play");
+            let below: Vec<Rect> = drawn.containing("").into_iter().filter(|text| *text != note && text.intersects(note)).collect();
+            assert!(below.is_empty(), "{note:?} on {below:?} in {window:?}");
+        }
+    }
+
+    #[test]
+    fn a_song_row_has_title_and_artist_on_one_line() {
+        let mut test = flood(WINDOW);
+        test.open_songs(4);
+        let long = "A title that is so long that nobody could ever read all of it in one row of a list of songs, not even in a wide window";
+        test.app.open_playlist.as_mut().unwrap().tracks[2].title = long.into();
+        test.frame(vec![]);
+        let drawn = test.frame(vec![]);
+        let page = place(&test, "content");
+        let [short, artist] = ["Song 4", "Artist 4"].map(|text| only(&drawn, text));
+        assert!((short.center().y - artist.center().y).abs() < 3.0, "{short:?}, {artist:?}");
+        assert!((7.0..16.0).contains(&(artist.left() - short.right())), "{short:?}, {artist:?}");
+
+        let covers: Vec<Rect> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(shape) if shape.rect.size() == egui::Vec2::splat(36.0) => Some(shape.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(covers.len(), 4);
+        assert!(covers.windows(2).all(|two| two[1].top() - two[0].top() == 46.0), "{covers:?}");
+        assert!((covers[3].center().y - short.center().y).abs() < 3.0, "{covers:?}, {short:?}");
+
+        let title = only(&drawn, long);
+        let next = only(&drawn, "Artist 3");
+        // The heart begins 107 points before the right edge.
+        let room = page.right() - 107.0 - title.left();
+        assert!(title.width() > 0.5 * room && title.width() <= 0.6 * room, "{title:?} in {room}");
+        assert!(next.left() > title.right() && next.right() < page.right() - 107.0, "{next:?}");
+        assert!(!drawn.contains("Album 3") && drawn.texts("4").is_empty(), "neither album nor number");
+    }
+
     #[track_caller]
     pub fn only(drawn: &Drawn, text: &str) -> Rect {
         let found = drawn.texts(text);
@@ -753,26 +881,19 @@ mod tests {
     }
 
     #[test]
-    fn a_flooded_view_lies_on_the_dark_colour_until_there_is_a_flood() {
-        const FLOODED: &str = include_str!("../../theme/testdata/flooded.toml");
+    fn a_flooded_view_lies_on_the_dark_colour() {
         for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(480.0, 300.0)] {
-            let drawn = |background: &str| {
-                let text = FLOODED.replacen("background = \"flood\"", &format!("background = \"{background}\""), 1);
-                let mut test = TestApp::new(window);
-                test.app.cfg.fluid_backdrop = true;
-                test.pick(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
-                for _ in 0..30 {
-                    test.frame(vec![]);
-                }
-                test.frame(vec![]).shapes
-            };
-            let shapes = drawn("flood");
-            let ground = shapes.iter().find_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect) if rect.rect.size() == window => Some(rect.fill),
+            let mut test = TestApp::new(window);
+            test.app.cfg.fluid_backdrop = true;
+            test.pick(read(include_str!("../../theme/testdata/flooded.toml")).unwrap_or_else(|problem| panic!("{problem}")));
+            for _ in 0..30 {
+                test.frame(vec![]);
+            }
+            let grounds: Vec<Color32> = test.frame(vec![]).shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.rect.size() == window && rect.fill != Color32::TRANSPARENT => Some(rect.fill),
                 _ => None,
-            });
-            assert_eq!(ground, Some(Color32::from_rgb(0x1b, 0x10, 0x30)), "{window:?}");
-            assert!(shapes == drawn("dark"), "{window:?}");
+            }).collect();
+            assert_eq!(grounds, [Color32::from_rgb(0x1b, 0x10, 0x30)], "{window:?}");
         }
     }
 
@@ -1287,10 +1408,10 @@ mod tests {
         let asked = covers_asked(&mut test);
         assert!((shown..=shown + 1).contains(&asked.len()), "{} covers for {shown} songs", asked.len());
 
-        // Down by 200 songs of 46 points and the 7 between two of them
+        // Down by 200 songs
         let middle = pos2(700.0, 400.0);
         test.frame(vec![Event::PointerMoved(middle)]);
-        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -200.0 * 53.0), modifiers: Default::default() };
+        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -200.0 * 46.0), modifiers: Default::default() };
         test.frame(vec![Event::PointerMoved(middle), wheel]);
         for _ in 0..60 {
             test.frame(vec![]);
@@ -1315,7 +1436,7 @@ mod tests {
             }).collect();
             let artists = [3, 4].map(|id| only(&drawn, &format!("Artist {id}")));
             let title = only(&drawn, "Song 3");
-            assert!(title.bottom() <= artists[0].top() + 2.0, "{title:?} {artists:?}");
+            assert_eq!(title.bottom() <= artists[0].top() + 2.0, main.contains("text"), "{title:?} {artists:?}");
             ((artists[1].top() - artists[0].top()).round(), covers.first().copied())
         };
         type Open = (&'static str, fn(&mut TestApp));
@@ -1334,9 +1455,9 @@ mod tests {
                 test.app.artist_pages.insert(7, page, 1);
             }),
         ];
-        // 7 points are free between two rows.
         for (page, set) in pages {
-            assert_eq!(rows(ROWS_WITH_COVERS, set), (46.0 + 7.0, Some(36.0)), "{page}");
+            assert_eq!(rows(ROWS_WITH_COVERS, set), (46.0, Some(36.0)), "{page}");
+            // 7 points are free between two of these.
             assert_eq!(rows(&ROWS_WITH_COVERS.replace("covers", "text"), set), (54.0 + 7.0, Some(40.0)), "{page}");
         }
     }

@@ -108,6 +108,14 @@ pub fn glass() -> &'static Arc<Design> {
     })
 }
 
+pub fn flood() -> &'static Arc<Design> {
+    static FLOOD: OnceLock<Arc<Design>> = OnceLock::new();
+    FLOOD.get_or_init(|| match read(include_str!("flood.toml")) {
+        Ok(design) => Arc::new(design),
+        Err(problem) => panic!("flood.toml, {problem}"),
+    })
+}
+
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 3;
 /// Each one reads and keeps all groups of the view again.

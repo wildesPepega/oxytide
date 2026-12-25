@@ -223,6 +223,11 @@ impl Duo {
         self.outwards(own).find(|text| grounds.iter().all(|ground| self.is_readable_on_both_sides(*text, *ground)))
     }
 
+    /// Which of `dark` and `light` has more contrast to `color`.
+    pub fn further_from(self, color: Color32) -> Color32 {
+        if contrast(self.dark, color) > contrast(self.light, color) { self.dark } else { self.light }
+    }
+
     /// The ground closest to `color` on the line that `dark` or `light` can be read on, on both sides.
     /// It keeps a ground that it gave before, so that what is painted and what text is chosen for are the same.
     pub fn ground(self, color: Color32) -> Color32 {
@@ -232,13 +237,6 @@ impl Duo {
         let carries_text = |ground: &Color32| [self.dark, self.light].iter().any(|text| self.is_readable_on_both_sides(*text, *ground));
         std::iter::once(own).chain(self.outwards(self.share(own))).find(carries_text).unwrap_or(self.dark)
     }
-}
-
-/// `text` for the ground `dark` of a flood, where it can also be read once the front has gone over it.
-/// If the two are too close for that, it is `light`; [`Duo::apart`] keeps them from being so.
-#[cfg_attr(not(test), expect(dead_code, reason = "Flood's pages will be drawn with it"))]
-pub fn readable_on_both(text: Color32, duo: Duo) -> Color32 {
-    duo.readable_on_both_sides(text, &[duo.dark]).unwrap_or(duo.light)
 }
 
 /// The colours of the cover if it has any, as light or dark a theme as the file's `fixed` ones.
@@ -594,13 +592,13 @@ pub mod tests {
             }
             for opacity in [0.2, 0.4, 0.6, 0.8, 1.0] {
                 for text in [duo.light, duo.mid, duo.dark, next()] {
-                    let seen = readable_on_both(text.gamma_multiply(opacity), duo);
+                    let seen = duo.readable_on_both_sides(text.gamma_multiply(opacity), &[duo.dark]).unwrap();
                     let both = [contrast(seen, duo.dark), contrast(swapped(duo, seen), duo.light)];
                     assert!(both.iter().all(|contrast| *contrast >= READABLE), "{both:?} for {text:?} at {opacity} in {duo:?}");
                     assert!(beside(duo, seen) <= 1.0, "{seen:?} in {duo:?}");
                 }
             }
-            assert_eq!(readable_on_both(duo.light, duo), duo.light);
+            assert_eq!(duo.readable_on_both_sides(duo.light, &[duo.dark]), Some(duo.light));
         }
     }
 

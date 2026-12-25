@@ -75,6 +75,8 @@ pub struct Look {
     pub border: f32,
     /// Only with the recipe "duo".
     pub duo: Option<Duo>,
+    /// The flood can come over what is drawn with it. Red, yellow and green are no colours of their own there.
+    pub is_flooded: bool,
 }
 
 /// How far controls go towards the glare under the pointer, at most.
@@ -179,6 +181,7 @@ impl Look {
             gap: 12.0,
             border: 1.0,
             duo: None,
+            is_flooded: false,
         }
     }
 
@@ -294,7 +297,6 @@ impl Look {
 
     /// The same look where the flood can come, after [`Look::on`]: only `dark`, `light` and what lies between
     /// them, because the flood swaps the two and could not swap anything else.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Flood's pages will be drawn with it"))]
     pub fn in_flood(self) -> Self {
         let Some(duo) = self.duo.map(Duo::apart) else { return self };
         let background = duo.ground(self.background);
@@ -302,8 +304,8 @@ impl Look {
             [self.card, self.card_hover, self.code_ground, self.accent_dim, background.blend(self.glare)].map(|fill| duo.on_axis(fill));
         let with_cards = [Color32::TRANSPARENT, card, card_hover].map(|card| background.blend(card));
         let legible = |text, grounds: &[Color32]| {
-            let further = if color::contrast(duo.dark, grounds[0]) > color::contrast(duo.light, grounds[0]) { duo.dark } else { duo.light };
-            duo.readable_on_both_sides(text, grounds).or_else(|| duo.readable_on_both_sides(text, &grounds[..1])).unwrap_or(further)
+            let on_the_first = || duo.readable_on_both_sides(text, &grounds[..1]);
+            duo.readable_on_both_sides(text, grounds).or_else(on_the_first).unwrap_or_else(|| duo.further_from(grounds[0]))
         };
         let [text, text_dim, text_weak, accent, danger, warn, ok] =
             [self.text, self.text_dim, self.text_weak, self.accent, duo.light, duo.light, duo.light].map(|text| legible(text, &with_cards));
@@ -338,6 +340,7 @@ impl Look {
             code_ground: thinned(code_ground, &all),
             sign_in_text,
             duo: Some(Duo { mid: duo.on_axis(duo.mid), ..duo }),
+            is_flooded: true,
             ..self
         }
     }
@@ -381,6 +384,16 @@ impl Look {
 
     /// `color` where it can be read on `fill`.
     pub fn ink(&self, color: Color32, fill: Color32) -> Color32 {
+        match self.duo.filter(|_| self.is_flooded) {
+            Some(duo) => kept(|kept| &mut kept.flooded_inks, (duo, [color, fill]), || {
+                duo.readable_on_both_sides(color, &[fill]).unwrap_or_else(|| duo.further_from(fill))
+            }),
+            None => self.ink_on_cover(color, fill),
+        }
+    }
+
+    /// The same on a cover, which the flood leaves as it is.
+    pub fn ink_on_cover(&self, color: Color32, fill: Color32) -> Color32 {
         if self.duo.is_some() { kept(|kept| &mut kept.inks, [color, fill], || color::readable(color, fill)) } else { color }
     }
 
@@ -531,6 +544,7 @@ struct Kept {
     veils: Vec<((), Color32)>,
     mirrors: Vec<((Ground, Ends), Mirror)>,
     inks: Vec<([Color32; 2], Color32)>,
+    flooded_inks: Vec<((Duo, [Color32; 2]), Color32)>,
 }
 
 /// Of each kind. Only what changes in every frame, such as a control under the pointer, gets there.
@@ -553,7 +567,17 @@ fn kept<K: PartialEq, V: Copy>(list: impl Fn(&mut Kept) -> &mut Vec<(K, V)>, key
 
 /// The look for an element on `ground`, with a `color` of its own or without.
 pub fn element_look(color: Option<ColorRef>, ground: Ground) -> Look {
-    kept(|kept| &mut kept.elements, (color, ground), || file_look().element(color, ground))
+    kept(|kept| &mut kept.elements, (color, ground), || {
+        let own = file_look().element(color, ground);
+        if ground.is_flooded { own.in_flood() } else { own }
+    })
+}
+
+/// The edge of a background, which can have a `color` of its own.
+pub fn edge_on(color: Option<ColorRef>, ground: Ground) -> Color32 {
+    let look = element_look(None, ground);
+    let Some(own) = color.map(|color| file_look().color(color)) else { return look.edge };
+    look.duo.filter(|_| ground.is_flooded).map_or(own, |duo| duo.on_axis(own))
 }
 
 /// The look for menus and dialogs.
@@ -854,6 +878,29 @@ mod tests {
             let thin = shade(Shade::Light, 0.05);
             assert_eq!(fill_on(thin, window_ground(Background::Flood)).0, VIOLET.light.gamma_multiply(0.05), "it can stay as it is");
         });
+    }
+
+    #[test]
+    fn what_is_chosen_while_drawing_in_the_flood_lies_between_the_two() {
+        let mut next = color::tests::colours(14);
+        for duo in color::tests::duos().into_iter().step_by(23) {
+            with_file(Look::duo(duo, &Roles::new(), &SHAPE), || {
+                let l = element_look(None, window_ground(Background::Flood));
+                assert!(l.is_flooded && !popup_look().is_flooded);
+                let own = l.duo.unwrap();
+                let fills = [0.0, 0.3, 0.5, 0.7, 1.0].map(|share| color::lerp_color(own.dark, own.light, share));
+                for fill in fills.into_iter().chain([l.background.blend(l.accent_dim), l.lit(l.accent, 0.25)]) {
+                    for color in [l.text, l.accent, l.on_accent, next()] {
+                        let ink = l.ink(color, fill);
+                        assert!(color::tests::beside(own, ink) <= 1.0, "{ink:?} on {fill:?} in {own:?}");
+                        let best = [own.dark, own.light].map(|end| color::contrast(end, fill)).into_iter().fold(0.0, f32::max);
+                        assert!(color::contrast(ink, fill) >= color::READABLE.min(best) - 0.1, "{ink:?} on {fill:?} in {own:?}");
+                    }
+                }
+                let cover = next();
+                assert!(color::contrast(l.ink_on_cover(l.accent, cover), cover) >= color::READABLE);
+            });
+        }
     }
 
     #[test]

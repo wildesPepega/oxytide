@@ -398,6 +398,10 @@ pub struct App {
     large_text: pieces::LargeText,
     /// How the page shows its songs.
     rows: Rows,
+    /// The size of the page's name, if the file has one.
+    name_size: Option<f32>,
+    /// How far from the left the flood reaches: to the place in the song. `None` in a view without one.
+    front: Option<f32>,
 
     devices: Vec<OutputDevice>,
     settings_open: bool,
@@ -694,6 +698,8 @@ impl App {
             seek_drag: None,
             large_text: pieces::LargeText::default(),
             rows: Rows::Text,
+            name_size: None,
+            front: None,
             devices: Vec::new(),
             settings_open: false,
             import: None,
@@ -2934,7 +2940,7 @@ impl App {
                                 go_home = menu_item(ui, icons::HOUSE, "Home").clicked();
                                 open_library = menu_item(ui, icons::PLAYLIST, "Playlists").clicked();
                             }
-                            if self.rects.missing.search {
+                            if self.rects.missing.search_entry {
                                 search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
                             }
                             // the year in review: in December only
@@ -3179,8 +3185,24 @@ impl App {
         }
     }
 
+    fn heading(&self, text: &str) -> RichText {
+        let heading = RichText::new(text).heading();
+        if let Some(size) = self.name_size { heading.size(size) } else { heading }
+    }
+
+    /// Whether a page adapts to a narrow room. In a theme without a `size` for its names it looks as it
+    /// always did, and runs out of the window.
+    fn page_adapts(&self) -> bool {
+        self.name_size.is_some()
+    }
+
+    /// `width`, or less if the page does not have it with `beside` next to it.
+    fn up_to(&self, ui: &egui::Ui, width: f32, beside: f32) -> f32 {
+        if self.page_adapts() { width.min(ui.available_width() - beside).max(80.0) } else { width }
+    }
+
     fn search_view(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Search");
+        ui.label(self.heading("Search"));
         ui.add_space(4.0);
         if self.rects.missing.search {
             self.page_search(ui);
@@ -3213,7 +3235,7 @@ impl App {
 
         // tabs
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        side_by_side(ui, self.page_adapts(), |ui| {
             for (tab, label, count) in [
                 (SearchTab::All, "All", usize::MAX),
                 (SearchTab::Tracks, "Tracks", results.tracks.len()),
@@ -3345,7 +3367,7 @@ impl App {
         }
 
         ui.horizontal(|ui| {
-            ui.heading("Home");
+            ui.label(self.heading("Home"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if action_button(ui, icons::ARROW_CLOCKWISE, "Refresh", false).clicked() {
                     self.playlists_loading = true;
@@ -3792,7 +3814,7 @@ impl App {
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add_space(8.0);
-                ui.label(ui::display(RichText::new(&open.title).size(24.0)));
+                ui.label(ui::display(RichText::new(&open.title).size(self.name_size.unwrap_or(24.0))));
                 if !open.creator.is_empty() {
                     ui.label(RichText::new(&open.creator).color(look().text_weak));
                 }
@@ -3805,7 +3827,7 @@ impl App {
                 let count = if rows.len() == open.tracks.len() { format!("{} tracks", open.tracks.len()) } else { format!("{} of {} tracks", rows.len(), open.tracks.len()) };
                 ui.label(RichText::new(count).color(look().text_weak).size(12.0));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                side_by_side(ui, self.page_adapts(), |ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
                     }
@@ -3878,7 +3900,9 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let hint = format!("{}  Filter songs", icons::MAGNIFYING_GLASS);
-            ui::glass_input(ui, egui::Id::new("list_filter"), &mut self.list_filter, &hint, 280.0, 1, 14.0);
+            // "Sort: Length" and the button that clears the field.
+            let width = self.up_to(ui, 280.0, 180.0);
+            ui::glass_input(ui, egui::Id::new("list_filter"), &mut self.list_filter, &hint, width, 1, 14.0);
             if !self.list_filter.is_empty() {
                 let clear = ui.add(egui::Button::new(RichText::new(icons::X).size(15.0).color(look().text_dim)).frame(false));
                 pointer_on_hover(&clear);
@@ -3992,20 +4016,42 @@ impl App {
             return;
         };
         let mut pick_year = None;
-        ui.horizontal(|ui| {
-            ui.label(ui::display(RichText::new(format!("Your {} in music", rewind.year)).size(26.0)));
-            if self.rewind_loading {
-                ui::spinner(ui, egui::Spinner::new());
+        let mut year_pill = |ui: &mut egui::Ui, y: i32| {
+            if pill(ui, &y.to_string(), y == rewind.year, 58.0).clicked() && y != rewind.year {
+                pick_year = Some(y);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for y in rewind.years.iter().rev() {
-                    let label = y.to_string();
-                    if pill(ui, &label, *y == rewind.year, 58.0).clicked() && *y != rewind.year {
-                        pick_year = Some(*y);
-                    }
+        };
+        let size = self.name_size.unwrap_or(26.0);
+        let name = format!("Your {} in music", rewind.year);
+        let years_below = self.page_adapts() && {
+            let name = ui.painter().layout_no_wrap(name.clone(), egui::FontId::new(size, ui::display_family()), look().text);
+            name.size().x + rewind.years.len() as f32 * 66.0 + 40.0 > ui.available_width()
+        };
+        let name = ui::display(RichText::new(name).size(size));
+        if years_below {
+            ui.label(name);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for y in &rewind.years {
+                    year_pill(ui, *y);
+                }
+                if self.rewind_loading {
+                    ui::spinner(ui, egui::Spinner::new());
                 }
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                if self.rewind_loading {
+                    ui::spinner(ui, egui::Spinner::new());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for y in rewind.years.iter().rev() {
+                        year_pill(ui, *y);
+                    }
+                });
+            });
+        }
         if let Some(y) = pick_year {
             self.open_rewind(Some(y));
             return;
@@ -4165,12 +4211,13 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(ui::strong(RichText::new("IMPORT SPOTIFY PLAYLIST").size(11.5).color(l.accent)));
                 ui.add_space(2.0);
-                ui::glass_input(ui, egui::Id::new("import_title"), &mut st.title, "", 380.0, 1, 21.0);
+                let width = self.up_to(ui, 380.0, 0.0);
+                ui::glass_input(ui, egui::Id::new("import_title"), &mut st.title, "", width, 1, 21.0);
                 ui.add_space(4.0);
                 if done < total {
                     ui.add(
                         ui::progress(done as f32 / total.max(1) as f32)
-                            .desired_width(380.0)
+                            .desired_width(width)
                             .fill(l.accent),
                     );
                     ui.label(
@@ -4187,7 +4234,7 @@ impl App {
                     );
                 }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                side_by_side(ui, self.page_adapts(), |ui| {
                     let ready = done == total && selected > 0 && !st.title.trim().is_empty();
                     ui.add_enabled_ui(ready, |ui| {
                         if action_button(ui, icons::PLUS, &format!("Create as TIDAL playlist ({selected})"), true)
@@ -4208,11 +4255,9 @@ impl App {
         });
         if total >= 100 {
             ui.add_space(6.0);
-            ui.label(
-                RichText::new("Spotify returns at most 100 tracks – the playlist may be longer.")
-                    .size(12.5)
-                    .color(l.warn),
-            );
+            let note = "Spotify returns at most 100 tracks – the playlist may be longer.";
+            let note = if l.is_flooded { format!("{}  {note}", icons::WARNING) } else { note.to_owned() };
+            ui.label(RichText::new(note).size(12.5).color(l.warn));
         }
         ui.add_space(8.0);
         ui.separator();
@@ -4267,7 +4312,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(26.0);
                 ui.label(ui::strong(RichText::new("ARTIST").size(11.5).color(look().accent)));
-                ui.label(ui::display(RichText::new(&artist.name).size(34.0)));
+                ui.label(ui::display(RichText::new(&artist.name).size(self.name_size.unwrap_or(34.0))));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if !page.top_tracks.is_empty()
@@ -4482,7 +4527,10 @@ impl App {
         }
         // beside the settings button, on the side with the room for it
         let button = self.settings_place(ctx);
-        let (pos, side) = if button.center().x > ctx.screen_rect().center().x {
+        let (pos, side) = if button.width() > HEADER_HEIGHT {
+            // The word in a text nav, with other words above and below it and the page beside it.
+            (egui::pos2(button.left(), ctx.screen_rect().top() + 2.0), egui::Align2::LEFT_TOP)
+        } else if button.center().x > ctx.screen_rect().center().x {
             (button.left_center() - egui::vec2(14.0, 0.0), egui::Align2::RIGHT_CENTER)
         } else {
             (button.right_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER)
@@ -5336,13 +5384,15 @@ fn track_row(
     action: &mut Option<(Track, TrackAction)>,
 ) -> egui::Response {
     let l = look();
-    // the heights of the row, of its cover and of the artist, and the room above the title
-    let (height, cover_side, artist_height, above) = match ctx.rows {
-        Rows::Text => (54.0, 40.0, ui.spacing().interact_size.y, 7.0),
-        Rows::Covers => (46.0, 36.0, 17.0, 5.0),
+    let (rect, resp) = match ctx.rows {
+        Rows::Text => ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click()),
+        Rows::Covers => {
+            let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+            let row = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
+            ui.spacing_mut().item_spacing.y = gap;
+            row
+        }
     };
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
     // an open menu stays while its song scrolls out of view
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
         if ctx.rows == Rows::Text {
@@ -5362,82 +5412,15 @@ fn track_row(
         // the app gets the song ready in case it is clicked (see `prepare_hovered`)
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(HOVERED_TRACK), track.id));
     }
-    let painter = ui.painter();
-    if is_current {
-        ui::paint_current_row(painter, rect);
-    } else if hovered {
-        painter.rect_filled(rect, l.round(10.0), l.card);
-    }
     let mid = rect.center().y;
-    let num_pos = egui::pos2(rect.left() + 24.0, mid);
-    if is_current {
-        playing_bars(ui, num_pos, 16.0, l.accent, &ctx.bars, ctx.playing);
-    } else if hovered {
-        ui::paint_icon(painter, num_pos, icons::PLAY, 15.0, l.text, ui::fill_family());
-    } else {
-        painter.text(
-            num_pos,
-            egui::Align2::CENTER_CENTER,
-            format!("{number}"),
-            egui::FontId::proportional(12.5),
-            l.text_dim,
-        );
-    }
-    let cover_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 68.0, mid),
-        egui::Vec2::splat(cover_side),
-    );
-    paint_cover(ui, textures, url.as_deref(), cover_rect);
-
-    // wide rows get a separate album column
-    let text_left = rect.left() + 100.0;
-    let text_right = (rect.right() - 118.0).max(text_left + 1.0);
-    let wide = rect.width() > 720.0;
-    let title_right = if wide {
-        text_left + (text_right - text_left) * 0.58
-    } else {
-        text_right
+    let (artist, length_right, length_font) = match ctx.rows {
+        Rows::Text => (text_row(ui, textures, url.as_deref(), rect, number, track, is_current, hovered, ctx), rect.right() - 14.0, egui::FontId::monospace(12.5)),
+        Rows::Covers => (cover_row(ui, textures, url.as_deref(), &resp, track, is_current), rect.right(), egui::FontId::proportional(COVER_ROW_SMALL)),
     };
-    let text_rect = egui::Rect::from_min_max(
-        egui::pos2(text_left, rect.top() + above),
-        egui::pos2(title_right, rect.bottom() - above),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    child.spacing_mut().item_spacing.y = 1.0;
-    child.spacing_mut().interact_size.y = artist_height;
-    let title = RichText::new(&track.title).size(14.5);
-    let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
-    child.add(egui::Label::new(title).truncate());
-    if let Some(artist) = artist_links(&mut child, &track.artist_list(), |_, name| RichText::new(name).size(12.5).color(l.text_dim)) {
+    if let Some(artist) = artist {
         *action = Some((track.clone(), TrackAction::OpenArtist(artist)));
     }
-
-    if wide {
-        let album_rect = egui::Rect::from_min_max(
-            egui::pos2(title_right + 16.0, rect.top()),
-            egui::pos2(text_right, rect.bottom()),
-        );
-        let mut album_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(album_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        album_ui.add(
-            egui::Label::new(RichText::new(track.album_title()).size(12.5).color(l.text_dim)).truncate(),
-        );
-    }
-
-    ui.painter().text(
-        egui::pos2(rect.right() - 14.0, mid),
-        egui::Align2::RIGHT_CENTER,
-        track.duration_label(),
-        egui::FontId::monospace(12.5),
-        l.text_dim,
-    );
+    ui.painter().text(egui::pos2(length_right, mid), egui::Align2::RIGHT_CENTER, track.duration_label(), length_font, l.text_dim);
 
     // like heart (visible on hover or when liked)
     let liked = ctx.liked.contains(&track.id);
@@ -5470,6 +5453,124 @@ fn track_row(
     }
     ui.set_opacity(opacity);
     resp
+}
+
+/// The artist beside the title, and the length, in a row with `rows = "covers"`.
+const COVER_ROW_SMALL: f32 = 14.5;
+
+/// What lies left of the heart with `rows = "covers"`: the title and the artist on one line. Answers which
+/// artist was clicked.
+fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &egui::Response, track: &Track, is_current: bool) -> Option<Artist> {
+    const TITLE: f32 = 16.5;
+    let l = look();
+    let (rect, mid) = (row.rect, row.rect.center().y);
+    paint_cover(ui, textures, cover, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, mid), egui::Vec2::splat(36.0)));
+
+    let (left, right) = (rect.left() + 50.0, rect.right() - 118.0);
+    let room = (right - left).max(1.0);
+    let title = RichText::new(&track.title).size(TITLE);
+    let title = if is_current { ui::strong(title.color(l.accent)) } else { title.color(l.text) };
+    let title = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Truncate), room * 0.6, egui::TextStyle::Body);
+    let baseline = |galley: &egui::Galley| galley.rows.first().and_then(|row| row.glyphs.first()).map_or(galley.size().y, |glyph| glyph.pos.y);
+    let title_rect = egui::Rect::from_min_size(egui::pos2(left, mid - title.size().y / 2.0), title.size());
+    let line = title_rect.top() + baseline(&title);
+    ui.new_child(egui::UiBuilder::new().max_rect(title_rect)).add(egui::Label::new(title));
+    if row.hovered() {
+        underline(ui, title_rect);
+    }
+
+    let name = ui.painter().layout_no_wrap("A".into(), egui::FontId::proportional(COVER_ROW_SMALL), l.text_dim);
+    let top = line - baseline(&name);
+    let artists = egui::Rect::from_min_max(egui::pos2(title_rect.right() + 9.0, top), egui::pos2(right, top + name.size().y));
+    if !artists.is_positive() {
+        return None;
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(artists));
+    child.spacing_mut().interact_size.y = artists.height();
+    artist_links(&mut child, &track.artist_list(), |_, name| RichText::new(name).size(COVER_ROW_SMALL).color(l.text_dim))
+}
+
+/// What lies left of the heart with `rows = "text"`: the number, the cover, the title above the artist, and the
+/// album if there is room. Answers which artist was clicked.
+#[allow(clippy::too_many_arguments)]
+fn text_row(
+    ui: &mut egui::Ui,
+    textures: &Textures,
+    cover: Option<&str>,
+    rect: egui::Rect,
+    number: usize,
+    track: &Track,
+    is_current: bool,
+    hovered: bool,
+    ctx: &TrackCtx,
+) -> Option<Artist> {
+    let l = look();
+    let painter = ui.painter();
+    if is_current {
+        ui::paint_current_row(painter, rect);
+    } else if hovered {
+        painter.rect_filled(rect, l.round(10.0), l.card);
+    }
+    let mid = rect.center().y;
+    let num_pos = egui::pos2(rect.left() + 24.0, mid);
+    if is_current {
+        playing_bars(ui, num_pos, 16.0, l.accent, &ctx.bars, ctx.playing);
+    } else if hovered {
+        ui::paint_icon(painter, num_pos, icons::PLAY, 15.0, l.text, ui::fill_family());
+    } else {
+        painter.text(
+            num_pos,
+            egui::Align2::CENTER_CENTER,
+            format!("{number}"),
+            egui::FontId::proportional(12.5),
+            l.text_dim,
+        );
+    }
+    let cover_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 68.0, mid),
+        egui::vec2(40.0, 40.0),
+    );
+    paint_cover(ui, textures, cover, cover_rect);
+
+    // wide rows get a separate album column
+    let text_left = rect.left() + 100.0;
+    let text_right = (rect.right() - 118.0).max(text_left + 1.0);
+    let wide = rect.width() > 720.0;
+    let title_right = if wide {
+        text_left + (text_right - text_left) * 0.58
+    } else {
+        text_right
+    };
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top() + 7.0),
+        egui::pos2(title_right, rect.bottom() - 7.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.spacing_mut().item_spacing.y = 1.0;
+    let title = RichText::new(&track.title).size(14.5);
+    let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
+    child.add(egui::Label::new(title).truncate());
+    let artist = artist_links(&mut child, &track.artist_list(), |_, name| RichText::new(name).size(12.5).color(l.text_dim));
+
+    if wide {
+        let album_rect = egui::Rect::from_min_max(
+            egui::pos2(title_right + 16.0, rect.top()),
+            egui::pos2(text_right, rect.bottom()),
+        );
+        let mut album_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(album_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        album_ui.add(
+            egui::Label::new(RichText::new(track.album_title()).size(12.5).color(l.text_dim)).truncate(),
+        );
+    }
+    artist
 }
 
 /// The small mark of a song's download beside its length.
@@ -5717,7 +5818,7 @@ fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: egui::Corn
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
     }
     painter.add(egui::Shape::mesh(mesh));
-    let heart = look().ink(look().on_accent, color_at(rect.center(), 0));
+    let heart = look().ink_on_cover(look().on_accent, color_at(rect.center(), 0));
     ui::paint_icon(painter, rect.center(), icons::HEART, rect.width() * 0.46, heart, ui::fill_family());
 }
 
@@ -5822,6 +5923,10 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
     }
 }
 
+fn side_by_side(ui: &mut egui::Ui, wraps: bool, add: impl FnOnce(&mut egui::Ui)) {
+    if wraps { ui.horizontal_wrapped(add) } else { ui.horizontal(add) };
+}
+
 /// A square media card (album, playlist, mix) or a round one (artist).
 fn media_card(
     ui: &mut egui::Ui,
@@ -5839,10 +5944,12 @@ fn media_card(
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, img + 74.0), egui::Sense::click());
     pointer_on_hover(&resp);
     let hovered = ui.rect_contains_pointer(rect);
-    if hovered {
+    // In the flood there is no card, and the cover begins where the texts and song rows do.
+    let inset = if l.is_flooded { 0.0 } else { 16.0 };
+    if hovered && !l.is_flooded {
         ui.painter().rect_filled(rect, l.round(14.0), l.card);
     }
-    let art = egui::Rect::from_min_size(rect.min + egui::vec2(16.0, 14.0), egui::vec2(img, img));
+    let art = egui::Rect::from_min_size(rect.min + egui::vec2(inset, 14.0), egui::vec2(img, img));
     if liked {
         paint_liked_art(ui.painter(), art, l.round(12.0), 0);
     } else {
@@ -5862,8 +5969,8 @@ fn media_card(
     }
 
     let text_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 16.0, art.bottom() + 8.0),
-        egui::pos2(rect.right() - 12.0, rect.bottom() - 4.0),
+        egui::pos2(art.left(), art.bottom() + 8.0),
+        egui::pos2(art.right() + 4.0, rect.bottom() - 4.0),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()

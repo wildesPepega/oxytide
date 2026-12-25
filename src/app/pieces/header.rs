@@ -191,8 +191,12 @@ impl App {
     }
 
     /// A new version is waiting, or the year's Rewind.
+    pub(super) fn has_news(&self) -> bool {
+        self.update.available.is_some() || self.rewind_waiting()
+    }
+
     pub(super) fn news_dot(&self, ui: &egui::Ui, button: egui::Rect) {
-        if self.update.available.is_some() || self.rewind_waiting() {
+        if self.has_news() {
             let dot = button.right_top() + egui::vec2(-8.0, 8.0);
             ui.painter().circle_filled(dot, 5.5, look().panel_solid);
             ui.painter().circle_filled(dot, 4.0, look().accent);

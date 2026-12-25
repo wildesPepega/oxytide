@@ -605,6 +605,20 @@ pub enum Icon {
     More,
 }
 
+impl Icon {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Prev => icons::SKIP_BACK,
+            Self::Next => icons::SKIP_FORWARD,
+            Self::Shuffle => icons::SHUFFLE,
+            Self::Repeat(true) => icons::REPEAT_ONCE,
+            Self::Repeat(false) => icons::REPEAT,
+            Self::Queue => icons::QUEUE,
+            Self::More => icons::DOTS_THREE,
+        }
+    }
+}
+
 pub const ICON_BUTTON: f32 = 30.0;
 pub const BUTTON_ICON: f32 = ICON_BUTTON * 0.68;
 pub const PLAY_BUTTON: f32 = 42.0;
@@ -627,16 +641,39 @@ pub fn paint_icon_button(ui: &Ui, resp: &Response, icon: Icon, active: bool) {
     } else {
         l.text_dim
     };
-    let (glyph, family) = match icon {
-        Icon::Prev => (icons::SKIP_BACK, fill_family()),
-        Icon::Next => (icons::SKIP_FORWARD, fill_family()),
-        Icon::Shuffle => (icons::SHUFFLE, bold_family()),
-        Icon::Repeat(true) => (icons::REPEAT_ONCE, bold_family()),
-        Icon::Repeat(false) => (icons::REPEAT, bold_family()),
-        Icon::Queue => (icons::QUEUE, bold_family()),
-        Icon::More => (icons::DOTS_THREE, bold_family()),
-    };
-    paint_icon(ui.painter(), resp.rect.center(), glyph, BUTTON_ICON, color, family);
+    let family = if matches!(icon, Icon::Prev | Icon::Next) { fill_family() } else { bold_family() };
+    paint_icon(ui.painter(), resp.rect.center(), icon.glyph(), BUTTON_ICON, color, family);
+}
+
+/// The side of a [`plain_button`].
+pub const PLAIN_BUTTON: f32 = 42.0;
+pub const PLAIN_ICON: f32 = 21.0;
+
+/// An icon without a circle. What is on has a line below it, because in two colours nothing else would tell;
+/// a heart is filled instead.
+pub fn plain_button(ui: &mut Ui, icon: &str, is_on: bool) -> Response {
+    let (_, resp) = ui.allocate_exact_size(egui::Vec2::splat(PLAIN_BUTTON), Sense::click());
+    paint_plain_button(ui, &resp, icon, is_on);
+    resp
+}
+
+pub fn paint_plain_button(ui: &Ui, resp: &Response, icon: &str, is_on: bool) {
+    let l = look();
+    let center = resp.rect.center();
+    if resp.enabled() {
+        pointer_on_hover(resp);
+        if resp.is_pointer_button_down_on() || resp.hovered() {
+            disc(ui.painter(), center, PLAIN_BUTTON / 2.0, if resp.is_pointer_button_down_on() { l.accent_dim } else { l.card_hover });
+        }
+    }
+    let is_heart = icon == icons::HEART;
+    let family = if is_heart && !is_on { FontFamily::Proportional } else { fill_family() };
+    let color = if !resp.enabled() { l.text_weak } else if is_on { l.accent } else { l.text };
+    paint_icon(ui.painter(), center, icon, PLAIN_ICON, color, family);
+    if is_on && !is_heart {
+        let line = Rect::from_center_size(center + egui::vec2(0.0, 15.0), egui::vec2(12.0, 2.0));
+        ui.painter().rect_filled(line, 0.0, color);
+    }
 }
 
 /// A filled circle, as square as the theme's corners are.

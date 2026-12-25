@@ -4,12 +4,12 @@ use eframe::egui::menu::{BarState, MenuRoot};
 use eframe::egui::{self, pos2, vec2, Button as Entry, Rect, RichText, Ui, UiBuilder, Vec2};
 
 use super::header::top_tile;
-use super::player::gap;
-use super::{beside, content_rect, detail, family, points, Drawer, Want};
+use super::player::{gap, side};
+use super::{beside, content_rect, detail, family, points, text_nav, Drawer, Want};
 use crate::app::{track_menu, App, TrackCtx};
 use crate::config::RepeatMode;
 use crate::theme::layout::{arrange, inside, Cell, Drawing, Placed, Size, What};
-use crate::theme::parts::{Button, Click, Element, GroupStyle, LyricsStyle, NavPart, Options, Piece, TabsStyle};
+use crate::theme::parts::{Button, Click, ControlsStyle, Element, GroupStyle, LyricsStyle, NavPart, NavStyle, Options, Piece, TabsStyle};
 use crate::theme::read::has;
 use crate::theme::reader::Word;
 use crate::theme::{look, popup_look, with_look};
@@ -35,7 +35,10 @@ const TILE_GAP: f32 = 8.0;
 /// library belong to the main view, also while the detail view is open.
 #[derive(Default)]
 pub struct Missing {
+    /// No field, so the search page has one.
     pub search: bool,
+    /// And nothing in the main view leads to that page.
+    pub search_entry: bool,
     pub queue: bool,
     /// Home or the playlists.
     pub nav: bool,
@@ -62,8 +65,8 @@ impl Missing {
 
     /// What does not depend on which of the two is shown.
     #[cfg(test)]
-    pub fn of_the_views(&self) -> [bool; 4] {
-        [self.search, self.queue, self.nav, self.text]
+    pub fn of_the_views(&self) -> [bool; 5] {
+        [self.search, self.search_entry, self.queue, self.nav, self.text]
     }
 }
 
@@ -107,23 +110,24 @@ pub struct ButtonRow {
     pub shown: Vec<Button>,
     hidden: Vec<Button>,
     pub has_menu: bool,
+    pub style: ControlsStyle,
 }
 
 impl ButtonRow {
     /// The room before "…".
     pub fn menu_gap(&self) -> f32 {
-        self.shown.last().map_or(0.0, |last| gap(*last, Button::Queue))
+        self.shown.last().map_or(0.0, |last| gap(self.style, *last, Button::Queue))
     }
 }
 
 impl App {
-    pub(super) fn button_row(&self, ui: &Ui, name: &str, buttons: &[Button], room: f32) -> ButtonRow {
+    pub(super) fn button_row(&self, ui: &Ui, name: &str, buttons: &[Button], style: ControlsStyle, room: f32) -> ButtonRow {
         let has_extras = self.rects.extras.are_in(name);
         let fits = |row: &ButtonRow| {
             let slider = if row.shown.contains(&Button::Volume) { LEAST_SLIDER } else { 0.0 };
             self.row_width(ui, row) + slider <= room + HAIR
         };
-        let mut row = ButtonRow { shown: buttons.to_vec(), hidden: Vec::new(), has_menu: has_extras };
+        let mut row = ButtonRow { shown: buttons.to_vec(), hidden: Vec::new(), has_menu: has_extras, style };
         while !fits(&row) {
             let Some(last) = row.shown.iter().rposition(|button| *button != Button::Play) else {
                 row.has_menu = false;
@@ -164,9 +168,9 @@ impl App {
     fn rows<'a>(&'a self, ui: &'a Ui, placed: &'a [Placed]) -> impl Iterator<Item = (&'a str, ButtonRow)> {
         let window = ui.ctx().screen_rect().size();
         placed.iter().filter_map(move |Placed { cell, rect }| {
-            let What::Piece(Piece { options: Options::Controls { buttons, .. }, style, .. }) = &cell.what else { return None };
+            let What::Piece(Piece { options: Options::Controls { buttons, style: look }, style, .. }) = &cell.what else { return None };
             let room = inside(*rect, &style.padding, window).size();
-            (room.y >= LEAST.y).then(|| (cell.name.as_str(), self.button_row(ui, &cell.name, buttons, room.x)))
+            (room.y >= LEAST.y).then(|| (cell.name.as_str(), self.button_row(ui, &cell.name, buttons, *look, room.x)))
         })
     }
 
@@ -196,7 +200,16 @@ impl App {
             queue = has_room(&opened, LEAST_QUEUE, &element(Element::Queue));
             self.queue_open = false;
         }
-        let nav_has = |part: NavPart| has_room(in_main, LEAST_NAV, &|piece| piece.leads_to(part));
+        let covers = has_room(in_main, LEAST_NAV, &|piece| matches!(piece.options, Options::Nav { style: NavStyle::Covers, .. }));
+        let words_have = |part: NavPart| {
+            in_main.iter().any(|Placed { cell, rect }| match &cell.what {
+                What::Piece(Piece { options: Options::Nav { style: NavStyle::Text, show }, style, .. }) => {
+                    text_nav::room_for(show, part).is_some_and(|least| is_enough(inside(*rect, &style.padding, window).size(), least))
+                }
+                _ => false,
+            })
+        };
+        let nav_has = |part: NavPart| covers || words_have(part);
         let settings = has_room(placed, LEAST, &element(Element::Settings));
         let settings_in_nav = !settings && nav_has(NavPart::Settings);
 
@@ -211,8 +224,10 @@ impl App {
             .flat_map(|(_, row)| if row.has_menu { [row.shown, row.hidden].concat() } else { row.shown })
             .collect();
         let buttons = Button::WORDS.iter().map(|(_, button)| *button);
+        let search = !has_room(in_main, LEAST_SEARCH, &element(Element::Search));
         Missing {
-            search: !has_room(in_main, LEAST_SEARCH, &element(Element::Search)),
+            search,
+            search_entry: search && !words_have(NavPart::Search),
             queue: !queue,
             nav: !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists)),
             settings: !settings,
@@ -265,9 +280,13 @@ impl App {
     pub(super) fn more_button(&mut self, ui: &mut Ui, name: &str, row: &ButtonRow) {
         // Of its own, or the menu would close when a button before it comes or goes.
         let id = ui.id().with("more");
-        let (_, rect) = ui.allocate_space(Vec2::splat(ui::ICON_BUTTON));
+        let (_, rect) = ui.allocate_space(Vec2::splat(side(row.style)));
         let button = ui.interact(rect, id, egui::Sense::click());
-        ui::paint_icon_button(ui, &button, Icon::More, Menu::load(ui.ctx(), id).bar.is_some());
+        let is_open = Menu::load(ui.ctx(), id).bar.is_some();
+        match row.style {
+            ControlsStyle::Round => ui::paint_icon_button(ui, &button, Icon::More, is_open),
+            ControlsStyle::Plain => ui::paint_plain_button(ui, &button, Icon::More.glyph(), is_open),
+        }
         let has_extras = self.rects.extras.are_in(name);
         self.more_menu(&button, &row.hidden, has_extras);
     }
