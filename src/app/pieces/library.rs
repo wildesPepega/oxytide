@@ -32,7 +32,7 @@ impl App {
         if top_row(ui, icons::HOUSE, "Home", at_home, t).clicked() {
             self.go_home();
         }
-        if self.rects.missing.settings && !self.rects.missing.nav && !in_drawer {
+        if self.rects.missing.settings_in_nav && !in_drawer {
             let settings = top_row(ui, icons::GEAR, "Settings", false, t);
             self.settings_menu_button(&settings);
             self.news_dot(ui, settings.rect);

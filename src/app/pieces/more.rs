@@ -9,7 +9,7 @@ use super::{beside, content_rect, detail, family, points, Drawer, Want};
 use crate::app::{track_menu, App, TrackCtx};
 use crate::config::RepeatMode;
 use crate::theme::layout::{arrange, inside, Cell, Drawing, Placed, Size, What};
-use crate::theme::parts::{Button, Click, Element, GroupStyle, LyricsStyle, Options, Piece, TabsStyle};
+use crate::theme::parts::{Button, Click, Element, GroupStyle, LyricsStyle, NavPart, Options, Piece, TabsStyle};
 use crate::theme::read::has;
 use crate::theme::reader::Word;
 use crate::theme::{look, popup_look, with_look};
@@ -37,9 +37,12 @@ const TILE_GAP: f32 = 8.0;
 pub struct Missing {
     pub search: bool,
     pub queue: bool,
+    /// Home or the playlists.
     pub nav: bool,
     /// In the view that is shown.
     pub settings: bool,
+    /// They are missing, and `nav` has them.
+    pub settings_in_nav: bool,
     pub close: bool,
     /// Lyrics or credits, in the detail view.
     text: bool,
@@ -161,7 +164,7 @@ impl App {
     fn rows<'a>(&'a self, ui: &'a Ui, placed: &'a [Placed]) -> impl Iterator<Item = (&'a str, ButtonRow)> {
         let window = ui.ctx().screen_rect().size();
         placed.iter().filter_map(move |Placed { cell, rect }| {
-            let What::Piece(Piece { options: Options::Controls(buttons), style, .. }) = &cell.what else { return None };
+            let What::Piece(Piece { options: Options::Controls { buttons, .. }, style, .. }) = &cell.what else { return None };
             let room = inside(*rect, &style.padding, window).size();
             (room.y >= LEAST.y).then(|| (cell.name.as_str(), self.button_row(ui, &cell.name, buttons, room.x)))
         })
@@ -193,8 +196,9 @@ impl App {
             queue = has_room(&opened, LEAST_QUEUE, &element(Element::Queue));
             self.queue_open = false;
         }
-        let nav = has_room(in_main, LEAST_NAV, &element(Element::Nav));
+        let nav_has = |part: NavPart| has_room(in_main, LEAST_NAV, &|piece| piece.leads_to(part));
         let settings = has_room(placed, LEAST, &element(Element::Settings));
+        let settings_in_nav = !settings && nav_has(NavPart::Settings);
 
         let tabs = detail::tabs_size(ui) * vec2(LEAST_TABS, 0.5);
         let tabs = |style: TabsStyle| has_room(in_detail_view, tabs, &|piece| piece.options == Options::Tabs(style));
@@ -210,13 +214,14 @@ impl App {
         Missing {
             search: !has_room(in_main, LEAST_SEARCH, &element(Element::Search)),
             queue: !queue,
-            nav: !nav,
+            nav: !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists)),
             settings: !settings,
+            settings_in_nav,
             close: in_detail && !has_room(placed, LEAST, &element(Element::Close)),
             text: !text,
             detail: !in_detail && !opens_detail(drawing, placed, None),
             song: !song,
-            settings_menu: !in_detail && !settings && !nav,
+            settings_menu: !in_detail && !settings && !settings_in_nav,
             buttons: buttons.filter(|button| !offered.contains(button)).collect(),
         }
     }

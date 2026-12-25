@@ -11,7 +11,10 @@ use super::reader::{find, words, Entry, Problem, Read, Reader, Section, Word, ST
 pub const RADIUS: RangeInclusive<f32> = 0.0..=64.0;
 pub const BORDER: RangeInclusive<f32> = 0.0..=8.0;
 pub const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
-pub const LATER_COLORS: &[&str] = &["flood"];
+/// The name of a page. A theme's own fonts have room for letters as large as this in the font texture.
+const NAME_SIZE: RangeInclusive<f32> = 1.0..=64.0;
+/// The background that is no colour.
+pub const FLOOD: &str = "flood";
 
 words!(Element {
     Content = "content",
@@ -57,9 +60,27 @@ words!(
 );
 
 words!(
-    /// The library with its covers, folded or with names.
-    NavStyle { Covers = "covers" }
+    /// The library with its covers, folded or with names, or only words.
+    NavStyle { Covers = "covers", Text = "text" }
 );
+
+words!(
+    /// What a `nav` of words leads to. The library is a few playlists of it.
+    NavPart {
+        Home = "home",
+        Search = "search",
+        Playlists = "playlists",
+        Settings = "settings",
+        Library = "library",
+    }
+);
+
+words!(
+    /// Fields around the buttons, or only icons.
+    ControlsStyle { Round = "round", Plain = "plain" }
+);
+
+words!(Follow { Flood = "flood" });
 
 words!(LyricsStyle { Column = "column", Line = "line" });
 
@@ -176,8 +197,20 @@ pub enum Options {
         effects: bool,
     },
     Status(Vec<Note>),
-    Controls(Vec<Button>),
+    Controls {
+        buttons: Vec<Button>,
+        style: ControlsStyle,
+    },
     Content(Rows),
+    Nav {
+        style: NavStyle,
+        /// All of them with [`NavStyle::Covers`].
+        show: Vec<NavPart>,
+    },
+    Time {
+        /// It goes with the front of the flood.
+        follows_flood: bool,
+    },
     Lyrics(LyricsStyle),
     Tabs(TabsStyle),
 }
@@ -188,21 +221,24 @@ impl Element {
         match self {
             Element::Cover => &["size", "effects"],
             Element::Status => &["show"],
-            Element::Controls => &["buttons"],
-            Element::Nav | Element::Tabs | Element::Lyrics => &["style"],
-            Element::Content => &["rows"],
+            Element::Controls => &["buttons", "style"],
+            Element::Nav => &["style", "show"],
+            Element::Tabs | Element::Lyrics => &["style"],
+            Element::Content => &["rows", "size"],
+            Element::Time => &["follow"],
             _ => &[],
         }
-    }
-
-    fn later_keys(self) -> &'static [&'static str] {
-        if self == Element::Nav { &["show"] } else { &[] }
     }
 }
 
 impl Piece {
     pub fn has_play(&self) -> bool {
-        matches!(&self.options, Options::Controls(buttons) if buttons.contains(&Button::Play))
+        matches!(&self.options, Options::Controls { buttons, .. } if buttons.contains(&Button::Play))
+    }
+
+    /// Whether this is a `nav` with that part in it.
+    pub fn leads_to(&self, part: NavPart) -> bool {
+        matches!(&self.options, Options::Nav { show, .. } if show.contains(&part))
     }
 
     /// Whether it gets as high (`is_row`) or as wide as its area, whatever that is.
@@ -250,7 +286,8 @@ impl Style {
 }
 
 impl<'a> Reader<'a> {
-    pub fn piece(&mut self, element: Element, section: &Section<'a>, shape: Shape) -> Read<Piece> {
+    /// `is_flooded`: the view has the flood behind it.
+    pub fn piece(&mut self, element: Element, section: &Section<'a>, shape: Shape, is_flooded: bool) -> Read<Piece> {
         let can_fit = matches!(element, Element::Title | Element::Artist | Element::Time);
         let is_text = can_fit || matches!(element, Element::Status | Element::Lyrics);
         let mut keys = STYLE_KEYS.to_vec();
@@ -261,7 +298,6 @@ impl<'a> Reader<'a> {
             keys.extend(["font", "size"]);
         }
         keys.extend(element.own_keys());
-        keys.extend(element.later_keys());
         self.check_keys(section, &keys)?;
 
         let mut style = self.style(section, Some(element), shape)?;
@@ -269,10 +305,13 @@ impl<'a> Reader<'a> {
             style.color = section.get("color").map(|entry| self.color(entry)).transpose()?;
         }
         if is_text {
-            style.font = section.get("font").map(|entry| self.word(entry, &[])).transpose()?;
+            style.font = section.get("font").map(|entry| self.word(entry)).transpose()?;
             style.size = section.get("size").map(|entry| self.text_size(entry, can_fit)).transpose()?;
         }
-        let options = self.options(section, element)?;
+        if element == Element::Content {
+            style.size = section.get("size").map(|entry| self.number(entry, NAME_SIZE)).transpose()?.map(TextSize::Points);
+        }
+        let options = self.options(section, element, is_flooded)?;
         if options == Options::Lyrics(LyricsStyle::Column) {
             for entry in ["font", "size"].into_iter().filter_map(|key| section.get(key)) {
                 self.warn(entry.key_at, format!("\"{}\" does nothing in {} without style = \"line\"", entry.key, section.path));
@@ -282,38 +321,61 @@ impl<'a> Reader<'a> {
         Ok(Piece { element, style, options })
     }
 
-    fn options(&self, section: &Section<'a>, element: Element) -> Read<Options> {
-        if let Some(entry) = element.later_keys().iter().find_map(|key| section.get(key)) {
-            return Err(self.later(entry.key_at, entry.key));
-        }
+    fn options(&mut self, section: &Section<'a>, element: Element, is_flooded: bool) -> Read<Options> {
+        let path = &section.path;
         match element {
             Element::Cover => {
                 let whole = Size::Fixed(Length::Percent(100.0));
                 let size = section.get("size").map_or(Ok(whole), |entry| self.cover_size(entry))?;
                 let effects = section.get("effects").map_or(Ok(false), |entry| self.boolean(entry))?;
-                Ok(Options::Cover { size, effects })
+                if let Some(entry) = section.get("effects").filter(|_| effects && is_flooded) {
+                    let text = format!("\"effects\" does nothing in {path} while [main] has background = \"flood\"");
+                    self.warn(entry.key_at, text);
+                }
+                Ok(Options::Cover { size, effects: effects && !is_flooded })
             }
             Element::Status => {
-                let notes = section.get("show").map(|entry| self.words(entry, &[])).transpose()?;
+                let notes = section.get("show").map(|entry| self.words(entry)).transpose()?;
                 Ok(Options::Status(notes.unwrap_or_else(|| vec![Note::Crossfade, Note::Jam])))
             }
             Element::Controls => {
-                let buttons = section.get("buttons").map(|entry| self.words(entry, &[])).transpose()?;
-                Ok(Options::Controls(buttons.unwrap_or_else(|| {
+                let buttons = section.get("buttons").map(|entry| self.words(entry)).transpose()?;
+                let buttons = buttons.unwrap_or_else(|| {
                     vec![Button::Shuffle, Button::Previous, Button::Play, Button::Next, Button::Repeat]
-                })))
+                });
+                let style = section.get("style").map_or(Ok(ControlsStyle::Round), |entry| self.word(entry))?;
+                Ok(Options::Controls { buttons, style })
             }
             Element::Nav => {
-                section.get("style").map_or(Ok(NavStyle::Covers), |entry| self.word(entry, &["text"])).map(|_| Options::None)
+                let style = section.get("style").map_or(Ok(NavStyle::Covers), |entry| self.word(entry))?;
+                let show = section.get("show").map(|entry| Ok((entry, self.words(entry)?))).transpose()?;
+                let all = || NavPart::WORDS.iter().map(|(_, part)| *part).collect();
+                let show = match show {
+                    Some((entry, _)) if style == NavStyle::Covers => {
+                        self.warn(entry.key_at, format!("\"show\" does nothing in {path} without style = \"text\""));
+                        all()
+                    }
+                    Some((_, show)) => show,
+                    None => all(),
+                };
+                Ok(Options::Nav { style, show })
+            }
+            Element::Time => {
+                let follow = section.get("follow").map(|entry| self.word(entry).map(|Follow::Flood| entry)).transpose()?;
+                if let Some(entry) = follow.filter(|_| !is_flooded) {
+                    let needed = if section.view() == Some("main") { " without background = \"flood\" in [main]" } else { "" };
+                    self.warn(entry.key_at, format!("\"follow\" does nothing in {path}{needed}"));
+                }
+                Ok(Options::Time { follows_flood: follow.is_some() && is_flooded })
             }
             Element::Content => {
-                Ok(Options::Content(section.get("rows").map_or(Ok(Rows::Text), |entry| self.word(entry, &[]))?))
+                Ok(Options::Content(section.get("rows").map_or(Ok(Rows::Text), |entry| self.word(entry))?))
             }
             Element::Tabs => {
-                Ok(Options::Tabs(section.get("style").map_or(Ok(TabsStyle::Switch), |entry| self.word(entry, &[]))?))
+                Ok(Options::Tabs(section.get("style").map_or(Ok(TabsStyle::Switch), |entry| self.word(entry))?))
             }
             Element::Lyrics => {
-                Ok(Options::Lyrics(section.get("style").map_or(Ok(LyricsStyle::Column), |entry| self.word(entry, &[]))?))
+                Ok(Options::Lyrics(section.get("style").map_or(Ok(LyricsStyle::Column), |entry| self.word(entry))?))
             }
             _ => Ok(Options::None),
         }
@@ -342,8 +404,8 @@ impl<'a> Reader<'a> {
             padding,
             align,
             valign,
-            click: section.get("click").map(|entry| self.word(entry, &[])).transpose()?,
-            drag: section.get("drag").map(|entry| self.word(entry, &[])).transpose()?,
+            click: section.get("click").map(|entry| self.word(entry)).transpose()?,
+            drag: section.get("drag").map(|entry| self.word(entry)).transpose()?,
             ..plain
         })
     }
@@ -388,15 +450,19 @@ impl<'a> Reader<'a> {
         self.problem(at, format!("\"{word}\" needs recipe = \"duo\" in [colors]"))
     }
 
+    pub fn flood_is_no_color(&self, at: usize) -> Problem {
+        self.problem(at, format!("\"{FLOOD}\" is only a background of [main]"))
+    }
+
     fn color_of(&self, entry: Entry<'a>, role: impl Fn(&str) -> Option<ColorName>, example: &str) -> Read<ColorRef> {
         let text = self.string(entry)?;
+        if text == FLOOD {
+            return Err(self.flood_is_no_color(entry.value_at()));
+        }
         let (name, opacity) = match text.trim().split_once(char::is_whitespace) {
             Some((name, opacity)) => (name, percent(opacity.trim())),
             None => (text.trim(), Some(1.0)),
         };
-        if LATER_COLORS.contains(&name) {
-            return Err(self.later(entry.value_at(), name));
-        }
         let shade = find(name).map(ColorName::Shade);
         if shade.is_some() && !self.duo {
             return Err(self.needs_duo(entry.value_at(), name));

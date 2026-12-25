@@ -173,6 +173,51 @@ impl Duo {
     pub fn wallpaper(self) -> [Color32; 3] {
         [self.mid, lerp_color(self.mid, self.light, 0.35), lerp_color(self.mid, self.dark, 0.5)]
     }
+
+    /// The colour closest to `color` on the line from `dark` to `light`, and as opaque.
+    pub fn on_axis(self, color: Color32) -> Color32 {
+        lerp_color(self.dark, self.light, self.share(solid(color))).gamma_multiply(f32::from(color.a()) / 255.0)
+    }
+
+    /// Where on that line it is: 0 at `dark`, 1 at `light`.
+    fn share(self, color: Color32) -> f32 {
+        let from_dark = |color: Color32| {
+            let channel = |of: fn(&Color32) -> u8| f32::from(of(&color)) - f32::from(of(&self.dark));
+            [channel(Color32::r), channel(Color32::g), channel(Color32::b)]
+        };
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let line = from_dark(self.light);
+        let length = dot(line, line);
+        if length > 0.0 { (dot(from_dark(color), line) / length).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// The same with a `light` that can be read on `dark`. A file can have two that are hardly different.
+    pub fn apart(self) -> Self {
+        Self { light: readable(self.light, self.dark), ..self }
+    }
+
+    /// The colour closest to `text` on the line that can be read on all `grounds`, and still if both are
+    /// swapped as the flood does it.
+    pub fn readable_on_both_sides(self, text: Color32, grounds: &[Color32]) -> Option<Color32> {
+        let swapped = |color| lerp_color(self.light, self.dark, self.share(color));
+        let can_be_read = |text: Color32| {
+            let other = swapped(text);
+            grounds.iter().all(|ground| contrast(text, *ground) >= READABLE && contrast(other, swapped(*ground)) >= READABLE)
+        };
+        let own = self.share(grounds.first().map_or(text, |ground| ground.blend(text)));
+        (0..=100_u8)
+            .map(|step| f32::from(step) / 100.0)
+            .flat_map(|step| [own + step, own - step])
+            .map(|share| lerp_color(self.dark, self.light, share.clamp(0.0, 1.0)))
+            .find(|text| can_be_read(*text))
+    }
+}
+
+/// `text` for the ground `dark` of a flood, where it can also be read once the front has gone over it.
+/// If the two are too close for that, it is `light`; [`Duo::apart`] keeps them from being so.
+#[cfg_attr(not(test), expect(dead_code, reason = "Flood's pages will be drawn with it"))]
+pub fn readable_on_both(text: Color32, duo: Duo) -> Color32 {
+    duo.readable_on_both_sides(text, &[duo.dark]).unwrap_or(duo.light)
 }
 
 /// The colours of the cover if it has any, as light or dark a theme as the file's `fixed` ones.
@@ -403,15 +448,19 @@ pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+fn solid(color: Color32) -> Color32 {
+    let full = |channel: u8| (u32::from(channel) * 255 / u32::from(color.a()).max(1)).min(255) as u8;
+    Color32::from_rgb(full(color.r()), full(color.g()), full(color.b()))
+}
+
 /// `color` more and more opaque than `opacity`, up to fully.
 pub fn denser(color: Color32, opacity: f32) -> impl Iterator<Item = Color32> {
-    let full = |channel: u8| (u32::from(channel) * 255 / u32::from(color.a()).max(1)).min(255) as u8;
-    let solid = Color32::from_rgb(full(color.r()), full(color.g()), full(color.b()));
+    let solid = solid(color);
     (1..=20_u8).map(move |step| solid.gamma_multiply(opacity + (1.0 - opacity) * f32::from(step) / 20.0))
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::theme::{look, Look};
 
@@ -461,7 +510,7 @@ mod tests {
     }
 
     /// Always the same colours, for any `seed` but zero.
-    fn colours(mut seed: u64) -> impl FnMut() -> Color32 {
+    pub fn colours(mut seed: u64) -> impl FnMut() -> Color32 {
         move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -483,6 +532,73 @@ mod tests {
             assert!((0.075..=0.165).contains(&dark), "{palette:?} {duo:?}");
             assert!((mid - (dark + light) / 2.0).abs() < 0.01, "{palette:?} {duo:?}");
         }
+    }
+
+    /// How far `color` is beside the line from `dark` to `light`, in the channel where it is furthest.
+    pub fn beside(duo: Duo, color: Color32) -> f32 {
+        let channels = |color: Color32| [color.r(), color.g(), color.b()].map(f32::from);
+        let [dark, light, color] = [duo.dark, duo.light, color].map(channels);
+        let off = |t: f32| (0..3).map(|i| (dark[i] + (light[i] - dark[i]) * t - color[i]).abs()).fold(0.0, f32::max);
+        (0..=1000_u16).map(|step| off(f32::from(step) / 1000.0)).fold(f32::INFINITY, f32::min)
+    }
+
+    /// 500 of any colours, among them some that are hardly apart, and as many from covers and on the way
+    /// from one song to the next.
+    pub fn duos() -> Vec<Duo> {
+        let mut next = colours(11);
+        let any: Vec<Duo> = (0..500).map(|_| Duo { dark: next(), mid: next(), light: next() }).collect();
+        let covers: Vec<Duo> = (0..800).filter_map(|_| duo_for([next(), next(), next()])).take(500).collect();
+        assert_eq!(covers.len(), 500);
+        let greys = [(0, 0), (118, 125), (125, 118), (255, 254)].map(|(dark, light)| Duo { dark: Color32::from_gray(dark), mid: Color32::from_gray(120), light: Color32::from_gray(light) });
+        let glides: Vec<Duo> = covers.windows(2).zip(&any).map(|(two, by)| lerp_duo(two[0], Duo { dark: two[1].light, light: two[1].dark, ..two[1] }, f32::from(by.dark.r()) / 255.0)).collect();
+        [any, covers, glides, greys.to_vec()].concat()
+    }
+
+    #[test]
+    fn text_can_be_read_on_both_sides_of_the_front() {
+        let mut next = colours(12);
+        for own in duos() {
+            let duo = own.apart();
+            assert_eq!(duo.dark, own.dark);
+            if contrast(own.light, own.dark) >= READABLE {
+                assert_eq!(duo, own);
+            }
+            let swap = |a: u8, b: u8, c: u8| (i16::from(a) + i16::from(b) - i16::from(c)).clamp(0, 255) as u8;
+            let swapped = |c: Color32| {
+                Color32::from_rgb(swap(duo.dark.r(), duo.light.r(), c.r()), swap(duo.dark.g(), duo.light.g(), c.g()), swap(duo.dark.b(), duo.light.b(), c.b()))
+            };
+            for opacity in [0.2, 0.4, 0.6, 0.8, 1.0] {
+                for text in [duo.light, duo.mid, duo.dark, next()] {
+                    let seen = readable_on_both(text.gamma_multiply(opacity), duo);
+                    let both = [contrast(seen, duo.dark), contrast(swapped(seen), duo.light)];
+                    assert!(both.iter().all(|contrast| *contrast >= READABLE - 0.05), "{both:?} for {text:?} at {opacity} in {duo:?}");
+                    assert!(beside(duo, seen) <= 1.0, "{seen:?} in {duo:?}");
+                }
+            }
+            assert_eq!(readable_on_both(duo.light, duo), duo.light);
+        }
+    }
+
+    #[test]
+    fn a_colour_is_moved_to_the_line_and_stays_as_opaque() {
+        let duo = Duo { dark: Color32::from_rgb(0x1b, 0x10, 0x30), mid: Color32::from_rgb(0x5b, 0x3f, 0x9e), light: Color32::from_rgb(0xd9, 0xc8, 0xff) };
+        assert_eq!([duo.on_axis(duo.dark), duo.on_axis(duo.light)], [duo.dark, duo.light]);
+        assert_eq!([Color32::BLACK, Color32::WHITE].map(|color| duo.on_axis(color)), [duo.dark, duo.light]);
+        assert_eq!(duo.on_axis(Color32::TRANSPARENT), Color32::TRANSPARENT);
+        assert!(beside(duo, Color32::RED) > 50.0 && beside(duo, duo.on_axis(Color32::RED)) <= 1.0);
+        for color in [duo.light, Color32::RED] {
+            for step in 1..=20_u8 {
+                let thin = color.gamma_multiply(f32::from(step) / 20.0);
+                assert_eq!(duo.on_axis(thin).a(), thin.a());
+            }
+        }
+        for step in 1..=50_u8 {
+            let thin = duo.light.gamma_multiply(f32::from(step) / 50.0);
+            let [before, after] = [thin, duo.on_axis(thin)].map(|color| duo.dark.blend(color));
+            assert!(color_dist(before, after) < 3.0, "{thin:?}: {before:?} became {after:?}");
+        }
+        let nothing = Duo { light: duo.dark, ..duo };
+        assert_eq!(nothing.on_axis(Color32::RED), duo.dark);
     }
 
     #[test]

@@ -4852,7 +4852,7 @@ impl App {
         let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(eframe::egui::TextureHandle::id);
         let backdrop = use_cover_backdrop;
         let view = self.shown_view(&design);
-        if let Background::Color(_) = view.background {
+        if let Background::Color(_) | Background::Flood = view.background {
             let ground = theme::window_ground(view.background);
             ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, ground.color);
         } else {

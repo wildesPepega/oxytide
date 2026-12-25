@@ -136,6 +136,14 @@ mod tests {
         with(SMALLEST, WINDOW)
     }
 
+    /// [`SMALLEST`] with other `rows` in place of its settings, and a `nav` that only shows these parts.
+    fn with_text_nav(rows: &str, heights: &str, show: &str) -> String {
+        SMALLEST
+            .replacen("\nsettings\n", &format!("\n{rows}\n"), 1)
+            .replacen("\"44\"", heights, 1)
+            .replacen("[detail]", &format!("[main.nav]\nstyle = \"text\"\nshow = [{show}]\n[detail]"), 1)
+    }
+
     /// Its page would be 0 points high without smaller rows.
     fn squeezed(window: Vec2) -> TestApp {
         let row = window.y / 2.0;
@@ -386,8 +394,10 @@ mod tests {
     #[test]
     fn the_smallest_theme_reaches_everything() {
         type Start = fn() -> TestApp;
-        let themes: [(&str, Start); 4] = [
+        let themes: [(&str, Start); 6] = [
             ("smallest", smallest),
+            ("a nav with nothing but the settings", || with(&with_text_nav("nav", "\"300\"", "\"settings\""), WINDOW)),
+            ("a nav with nothing", || with(&with_text_nav("settings\nnav", "\"44\", \"300\"", ""), WINDOW)),
             ("squeezed", || squeezed(WINDOW)),
             ("high lines", || smallest().in_font(sized_boxes(500, 2000))),
             ("wide letters", || smallest().in_font(sized_boxes(1000, 1200))),
@@ -1158,6 +1168,31 @@ mod tests {
         test.frame(vec![Event::Text("neon".into())]);
         assert!(!test.app.now_open);
         assert_eq!(test.app.search_query, "neon", "it goes to the field of the main view");
+    }
+
+    #[test]
+    fn what_a_nav_leaves_out_is_missing() {
+        let missing = |rows: &str, heights: &str, show: &str, window: Vec2| {
+            let test = with(&with_text_nav(rows, heights, show), window);
+            let missing = &test.app.rects.missing;
+            (missing.nav, missing.settings, missing.settings_in_nav)
+        };
+        for (show, is_missing) in [
+            ("\"home\", \"search\", \"playlists\", \"settings\", \"library\"", false),
+            ("\"home\", \"playlists\"", false),
+            ("\"home\", \"library\"", true),
+            ("\"playlists\", \"library\"", true),
+            ("", true),
+        ] {
+            assert_eq!(missing("settings\nnav", "\"44\", \"300\"", show, WINDOW), (is_missing, false, false), "{show}");
+        }
+        assert_eq!(missing("nav", "\"300\"", "\"home\", \"settings\"", WINDOW), (true, true, true));
+        // Without room for them, the settings are in the "…" menu.
+        for (rows, heights, show) in [("nav", "\"100\"", "\"settings\""), ("settings\nnav", "\"2\", \"300\"", "\"home\"")] {
+            let mut test = with(&with_text_nav(rows, heights, show), WINDOW);
+            assert!(test.app.rects.missing.settings && !test.app.rects.missing.settings_in_nav, "{rows}");
+            assert!(more(&mut test, "Settings").contains("Sign out"), "{rows}");
+        }
     }
 
     #[test]

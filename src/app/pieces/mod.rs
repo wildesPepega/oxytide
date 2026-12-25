@@ -385,7 +385,7 @@ impl App {
             (Element::Artist, _) => self.piece_artist(ui, piece),
             (Element::Time, _) => self.piece_time(ui, piece),
             (Element::Status, Options::Status(show)) => self.piece_status(ui, piece, show),
-            (Element::Controls, Options::Controls(buttons)) => self.piece_controls(ui, name, buttons),
+            (Element::Controls, Options::Controls { buttons, .. }) => self.piece_controls(ui, name, buttons),
             (Element::Seek, _) => self.piece_seek(ui),
             (Element::Queue, _) => self.piece_queue(ui),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Column)) => self.piece_lyrics(ui),
@@ -427,7 +427,7 @@ impl App {
             (Element::Status, Options::Status(show)) => {
                 self.status_text(ui, piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
             }
-            (Element::Controls, Options::Controls(buttons)) => self.controls_size(ui, name, buttons, inner.x),
+            (Element::Controls, Options::Controls { buttons, .. }) => self.controls_size(ui, name, buttons, inner.x),
             (Element::Seek, _) => vec2(inner.x, 20.0),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner),
             (Element::Lyrics, _) if self.current.is_some() => inner,
@@ -749,6 +749,30 @@ mod tests {
         let found = drawn.texts(text);
         assert_eq!(found.len(), 1, "\"{text}\" at {found:?}");
         found[0]
+    }
+
+    #[test]
+    fn a_flooded_view_lies_on_the_dark_colour_until_there_is_a_flood() {
+        const FLOODED: &str = include_str!("../../theme/testdata/flooded.toml");
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(480.0, 300.0)] {
+            let drawn = |background: &str| {
+                let text = FLOODED.replacen("background = \"flood\"", &format!("background = \"{background}\""), 1);
+                let mut test = TestApp::new(window);
+                test.app.cfg.fluid_backdrop = true;
+                test.pick(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
+                for _ in 0..30 {
+                    test.frame(vec![]);
+                }
+                test.frame(vec![]).shapes
+            };
+            let shapes = drawn("flood");
+            let ground = shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.rect.size() == window => Some(rect.fill),
+                _ => None,
+            });
+            assert_eq!(ground, Some(Color32::from_rgb(0x1b, 0x10, 0x30)), "{window:?}");
+            assert!(shapes == drawn("dark"), "{window:?}");
+        }
     }
 
     #[test]

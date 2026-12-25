@@ -1,0 +1,92 @@
+format = 2
+name = "Flooded"
+author = "test"
+description = "Every word that belongs to the flood."
+
+[colors]
+source = "cover"
+recipe = "duo"
+dark = "#1b1030"
+mid = "#5b3f9e"
+light = "#d9c8ff"
+panel = "mid 40%"
+text_dim = "light 80%"
+
+[fonts]
+display = { family = "Unbounded", weight = 700 }
+text = { family = "Onest", weight = 400 }
+strong = { family = "Onest", weight = 700 }
+
+[shape]
+radius = 0
+gap = 0
+border = 0
+
+[motion]
+amount = 0.5
+
+[main]
+background = "flood"
+padding = ["5vh", "3.2vw", "14", "3.2vw"]
+columns = ["190", "1fr", "30vh"]
+rows = ["30vh", "1fr", "auto"]
+column_gap = "40"
+layout = """
+nav  content cover
+nav  content lyrics
+foot foot    foot
+"""
+
+[main.nav]
+style = "text"
+show = ["home", "search", "playlists", "settings", "library"]
+
+[main.content]
+rows = "covers"
+size = 34
+
+[main.lyrics]
+style = "line"
+size = 19
+
+[main.foot]
+click = "detail"
+drag = "seek"
+columns = ["auto", "auto", "1fr", "auto"]
+rows = ["25vh", "48"]
+layout = """
+title  title  title title
+artist status time  controls
+"""
+
+[main.title]
+font = "display"
+size = "fit"
+
+[main.status]
+show = ["jam"]
+
+[main.time]
+follow = "flood"
+
+[main.controls]
+style = "plain"
+buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue"]
+
+[[main.narrow]]
+below = 900
+columns = ["190", "1fr"]
+rows = ["1fr", "auto"]
+layout = """
+nav  content
+foot foot
+"""
+
+[[main.narrow]]
+below = 640
+columns = ["1fr", "44"]
+rows = ["1fr", "auto"]
+layout = """
+content settings
+foot    foot
+"""
