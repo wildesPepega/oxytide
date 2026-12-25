@@ -62,6 +62,8 @@ pub struct Flood {
     at: f32,
     /// How far the waves have risen, from 0 to 1.
     live: f32,
+    /// How strongly the front moves with the music, on its way to [`Now::amount`]: this is before [`smooth`].
+    strength: f32,
     time: f32,
     run_out: Option<RunOut>,
     moves: bool,
@@ -106,8 +108,12 @@ impl Flood {
             }
         }
         let plays = now.playing && place.is_some();
-        let (rise, amount) = (since / SWELL, within_one(now.amount));
-        self.live = (self.live + if plays && amount > 0.0 { rise } else { -rise }).clamp(0.0, 1.0);
+        let (step, amount) = (since / SWELL, within_one(now.amount));
+        let wanted = before_smooth(amount);
+        // Without waves nobody sees it change.
+        self.strength = if self.live > 0.0 { towards(self.strength, wanted, step) } else { wanted };
+        let amount = if self.strength == wanted { amount } else { smooth(self.strength) };
+        self.live = towards(self.live, if plays { 1.0 } else { 0.0 }, step);
         let goal = place.unwrap_or(0.0);
         if self.run_out.is_none() {
             self.duo = Some(now.ground);
@@ -312,6 +318,15 @@ fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// What [`smooth`] makes `value` of.
+fn before_smooth(value: f32) -> f32 {
+    0.5 - ((1.0 - 2.0 * value).asin() / 3.0).sin()
+}
+
+fn towards(from: f32, to: f32, step: f32) -> f32 {
+    if (to - from).abs() <= step { to } else { from + step.copysign(to - from) }
+}
+
 #[cfg(test)]
 mod tests {
     use eframe::egui::{pos2, vec2, Color32};
@@ -386,8 +401,11 @@ mod tests {
             let furthest = (0..900).map(|_| reach(&flood.step(song(1, 0.5), FRAME, SCREEN, &pulse))).fold(0.0, f32::max);
             assert!((most * 0.9..=most + 1e-3).contains(&furthest), "{furthest} of {most}");
         }
-        let half = Now { amount: 0.5, ..song(1, 0.5) };
-        assert!(reach(&settled(0.5, true, &loud()).step(half, FRAME, SCREEN, &loud())) <= 58.0 * 0.82);
+        let half = || Now { amount: 0.5, ..song(1, 0.5) };
+        let mut flood = settled(0.5, true, &loud());
+        run(&mut flood, 1.1, FRAME, &loud(), half);
+        let furthest = (0..900).map(|_| reach(&flood.step(half(), FRAME, SCREEN, &loud()))).fold(0.0, f32::max);
+        assert!((58.0 * 0.82 * 0.9..=58.0 * 0.82 + 1e-3).contains(&furthest), "{furthest}");
     }
 
     #[test]
@@ -450,6 +468,48 @@ mod tests {
         let first = flood.step(song(1, 0.5), FRAME, SCREEN, &loud());
         assert!(reach(&first) < 5.0, "{}", reach(&first));
         assert!(reach(&run(&mut flood, 1.0, FRAME, &loud(), || song(1, 0.5))) > 40.0);
+    }
+
+    #[test]
+    fn another_amount_moves_the_front_no_further_than_the_music_does() {
+        let furthest = |tide: &Tide, last: &Tide| tide.edge.iter().zip(last.edge).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let of = |amount: f32| Now { amount, ..song(1, 0.5) };
+        let paused_at = |amount: f32| Now { amount, ..paused(1, 0.5) };
+        for frame in [1.0 / 60.0, FRAME, 1.0 / 15.0] {
+            let mut flood = settled(0.5, true, &loud());
+            let mut last = flood.step(of(1.0), frame, SCREEN, &loud());
+            let mut most = 0.0_f32;
+            for _ in 0..(40.0 / frame) as usize {
+                let tide = flood.step(of(1.0), frame, SCREEN, &loud());
+                most = most.max(furthest(&tide, &last));
+                last = tide;
+            }
+            // the amounts, and how many seconds each of them holds
+            for (amounts, seconds) in [(&[0.0, 1.0][..], 1.5), (&[0.3, 1.0, 0.6], 1.5), (&[0.0, 1.0, 0.4], 0.3), (&[0.0, 1.0], 0.07)] {
+                for (i, amount) in amounts.iter().cycle().take(40).enumerate() {
+                    for _ in 0..(seconds / frame).ceil() as usize {
+                        let tide = flood.step(of(*amount), frame, SCREEN, &loud());
+                        let step = furthest(&tide, &last);
+                        assert!(step <= most + 0.01, "{step} after {amount}, number {i} of {amounts:?}, and {most} from the music");
+                        last = tide;
+                    }
+                }
+                run(&mut flood, 1.5, frame, &loud(), || of(1.0));
+                last = flood.step(of(1.0), frame, SCREEN, &loud());
+            }
+
+            let half = run(&mut flood, 0.5, frame, &loud(), || of(0.0));
+            assert!(!is_straight(&half) && half.moves);
+            assert!(is_straight(&run(&mut flood, 0.6, frame, &loud(), || of(0.0))));
+
+            run(&mut flood, 1.5, frame, &loud(), || of(1.0));
+            let mut tide = flood.step(paused_at(0.0), frame, SCREEN, &loud());
+            for _ in 0..(1.1 / frame) as usize {
+                assert!(tide.moves || is_straight(&tide), "nobody would draw the rest");
+                tide = flood.step(paused_at(0.0), frame, SCREEN, &loud());
+            }
+            assert!(is_straight(&tide) && !tide.moves);
+        }
     }
 
     #[test]

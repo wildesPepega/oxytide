@@ -134,7 +134,7 @@ Debug builds have a demo mode with made-up music: `OXYTIDE_DEMO=1`. Use throwawa
 
 ## Themes and API
 
-Oxytide can be restyled with **themes**: small text files, no code. A theme can change a few colours, or be a whole design with its own arrangement, fonts and corners. Two designs are built in: Glass, the look Oxytide starts with, and **Flood**, which shows the window in two colours from the cover. In Flood, the light one floods the window from the left as the song goes on, and its edge moves with the music. *Settings → Appearance → Motion* makes the edge a straight line. Flood needs OpenGL 3.3 or OpenGL ES 3.0 and looks like Glass without it.
+Oxytide can be restyled with **themes**: small text files, no code. A theme can change a few colours, or be a whole design with its own arrangement, fonts and corners. Two designs are built in: Glass, the look Oxytide starts with, and **Flood**, which shows the window in two colours from the cover. In Flood, the light one floods the window from the left as the song goes on, and its edge moves with the music. With *Settings → Appearance → Motion* on *Calm*, the edge is a straight line. Flood needs OpenGL 3.3 or OpenGL ES 3.0 and looks like Glass without it.
 
 *Copy this theme* in *Settings → Appearance* gives you one to start from, and changes show up when you save the file. [API.md](API.md#whole-designs) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has more themes.
 

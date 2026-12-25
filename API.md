@@ -374,7 +374,7 @@ This is a small complete theme with a flood:
 ```toml
 format = 2
 name = "High tide"
-description = "The song floods the window, with the way around on the left."
+description = "The song floods the window, with the menu on the left."
 
 [colors]
 source = "cover"
@@ -482,7 +482,7 @@ A file with a mistake is listed below the theme picker with the line and the rea
 - An element in a view that it is not for, or a second `content`
 - A group four deep, a ninth narrow drawing, or two narrow drawings with the same `below`
 - `size = "fit"` in an `auto` column or row, or a third pair of font and size above 100 points
-- A `[main]` without `content`, without `controls` that have `play`, or without both `nav` and `settings`. This goes for each narrow drawing as well.
+- A `[main]` without `content`, without `controls` that have `play`, or without a way to the settings, which is `settings` or a `nav` that shows `"settings"`. This goes for each narrow drawing as well.
 - One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window
 - More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points or `fr`, or 10,000 `vw`, `vh` or `%`
 - `background = "flood"` in `[detail]`, or without `recipe = "duo"`

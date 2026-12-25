@@ -43,7 +43,8 @@ pub fn pace(sight: Sight, is_detail: bool, moves: bool) -> Duration {
 /// The shortest time between two frames on Wayland, where the app draws without vsync (see `main`): no
 /// faster than a screen can show.
 const SCREEN_GAP: Duration = Duration::from_micros(6_900);
-/// The same with a flood, which has a price: egui draws at every movement of the mouse.
+/// The shortest time with a flood, on every system: egui draws at every movement of the mouse, and each
+/// frame has its price.
 const FLOOD_GAP: Duration = Duration::from_micros(16_667);
 
 /// Whether the window is minimized. On macOS egui goes on saying so when the user has restored it.

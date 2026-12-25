@@ -830,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_flood_does_not_move() {
+    fn a_hidden_flood_is_drawn_twice_a_second() {
         let mut test = in_blue(flood(WINDOW));
         test.app.window_hidden = true;
         assert_eq!((frames_in_a_second(&mut test, 0), test.app.sight()), (2, Sight::Hidden));
