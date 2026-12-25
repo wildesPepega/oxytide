@@ -175,7 +175,7 @@ mod tests {
         test.app.now_open = true;
         settled(test);
         test.app.info_for = Some(2);
-        test.app.lyrics = Some(Lyrics { plain: "Alpha\nBeta".into(), synced: vec![] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: "Alpha\nBeta".into(), synced: vec![] });
         test.app.credits = Some(vec![CreditGroup { role: "Composer".into(), people: vec![("Clara".into(), Some(7))] }]);
         settled(test);
     }

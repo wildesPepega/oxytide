@@ -296,7 +296,8 @@ fn artist_page(id: u64) -> ArtistPage {
     }
 }
 
-fn lyrics() -> Lyrics {
+/// `OXYTIDE_DEMO_LYRICS=lines`: without times for the words, as TIDAL delivers them.
+pub(crate) fn lyrics() -> Lyrics {
     const LINES: &[&str] = &[
         "The city hums its low electric tune",
         "while I count the lights along the avenue",
@@ -325,7 +326,19 @@ fn lyrics() -> Lyrics {
     ];
     let synced: Vec<(f64, String)> = LINES.iter().enumerate().map(|(i, l)| (8.0 + i as f64 * 6.5, (*l).to_string())).collect();
     let plain = LINES.join("\n");
-    Lyrics { plain, synced }
+    let words_of = |(i, (start, line)): (usize, &(f64, String))| {
+        let next = synced.get(i + 1).map_or(f64::INFINITY, |&(at, _)| at);
+        let mut at = *start;
+        let word = |word: &str| {
+            let from = at.min(next);
+            at = from + 0.18 + 0.05 * word.chars().count() as f64;
+            (from, at.min(next))
+        };
+        line.split_whitespace().map(word).collect()
+    };
+    let is_timed = std::env::var_os("OXYTIDE_DEMO_LYRICS").is_none_or(|mode| mode != "lines");
+    let word_times = if is_timed { synced.iter().enumerate().map(words_of).collect() } else { Vec::new() };
+    Lyrics { plain, synced, word_times }
 }
 
 fn credits() -> Vec<CreditGroup> {

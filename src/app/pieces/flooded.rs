@@ -865,7 +865,7 @@ mod tests {
     /// The lyrics in the drawer go to a line 20 further on: the part of the way done in the first frame, and
     /// the seconds until 90 % of it are. With `is_woken`, the first frame comes from outside, as after a media key.
     fn glide(mut test: TestApp, has_focus: bool, playing: bool, is_woken: bool) -> (f32, f64) {
-        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: (0..40).map(|i| (f64::from(i) * 5.0, format!("Line {i}"))).collect() });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: (0..40).map(|i| (f64::from(i) * 5.0, format!("Line {i}"))).collect() });
         test.app.info_for = Some(2);
         test.app.open_drawer(Drawer::Text);
         test.app.position = 12.0;

@@ -562,7 +562,7 @@ mod tests {
         test.app.current = Some(Track { title: text.into(), artists: Some(artists.to_vec()), artist: None, ..song(2) });
         test.app.lyrics_view.clear();
         test.app.info_for = Some(2);
-        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, text.to_lowercase())] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, text.to_lowercase())] });
     }
 
     /// The same as long as egui has not started anew.
@@ -725,7 +725,7 @@ mod tests {
                     for title in [TITLES[1], "Bohemian Rhapsody", TITLES[0]] {
                         say(&mut test, title);
                         let synced = if is_timed { vec![(0.0, latin.clone())] } else { Vec::new() };
-                        test.app.lyrics = Some(Lyrics { plain: latin.clone(), synced });
+                        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: latin.clone(), synced });
                         test.app.drawer_lyrics.clear();
                         for _ in 0..20 {
                             test.frame(vec![]);
@@ -794,7 +794,7 @@ mod tests {
                 (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
                 say(&mut test, "Bohemian Rhapsody");
                 let synced = lines.iter().enumerate().map(|(i, line)| (10.0 * i as f64, (*line).into())).collect();
-                test.app.lyrics = Some(Lyrics { plain: String::new(), synced });
+                test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced });
                 test.app.playing = false;
                 let mut at = |line: usize| {
                     test.app.position = 10.0 * line as f64 + 5.0;

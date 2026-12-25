@@ -262,7 +262,7 @@ const SCENES: &[Scene] = &[
     ("lyrics", |test| {
         test.app.now_open = true;
         settle(test);
-        test.app.lyrics = Some(Lyrics { plain: "First line\nSecond line".into(), synced: vec![] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: "First line\nSecond line".into(), synced: vec![] });
     }),
     ("credits", |test| {
         test.app.now_open = true;
@@ -273,7 +273,7 @@ const SCENES: &[Scene] = &[
     ("queue in the drawer", |test| in_drawer(test, Drawer::Queue)),
     ("lyrics in the drawer", |test| {
         in_drawer(test, Drawer::Text);
-        test.app.lyrics = Some(Lyrics { plain: "First line\nSecond line".into(), synced: vec![] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: "First line\nSecond line".into(), synced: vec![] });
     }),
     ("credits in the drawer", |test| {
         in_drawer(test, Drawer::Credits);

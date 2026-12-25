@@ -120,6 +120,7 @@ impl App {
         if self.info_for != id {
             self.info_for = id;
             self.lyrics = None;
+            self.lyrics_rev += 1;
             self.credits = None;
             self.lyrics_view.clear();
             self.drawer_lyrics.clear();
@@ -165,8 +166,8 @@ impl App {
     fn set_timed_lines(&mut self) -> bool {
         let Some(lyrics) = self.lyrics.as_ref().filter(|lyrics| !lyrics.synced.is_empty()) else { return false };
         let id = self.current.as_ref().map_or(0, |t| t.id);
-        if self.lyrics_view.track != Some(id) {
-            self.lyrics_view.set(id, &lyrics.synced, self.duration);
+        if self.lyrics_view.track != Some(id) || self.lyrics_view.rev != self.lyrics_rev {
+            self.lyrics_view.set(id, self.lyrics_rev, lyrics, self.duration);
         }
         !self.lyrics_view.lines.is_empty()
     }
@@ -324,7 +325,7 @@ mod tests {
     use crate::app::View as Page;
     use crate::audio::{Audio, AudioEv};
     use crate::model::{CreditGroup, Lyrics};
-    use crate::net::Cmd;
+    use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::ui::{display_family, icons};
 
@@ -334,7 +335,7 @@ mod tests {
         test.app.now_open = true;
         test.app.playing = false;
         test.frame(vec![]);
-        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: [(0.0, "Alpha"), (99.0, "Beta"), (150.0, "Gamma")].map(|(at, line)| (at, line.into())).into() });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: [(0.0, "Alpha"), (99.0, "Beta"), (150.0, "Gamma")].map(|(at, line)| (at, line.into())).into() });
         test.app.credits = Some(vec![CreditGroup { role: "Composer".into(), people: vec![("Clara".into(), Some(7)), ("Robert".into(), None)] }]);
         test.frame(vec![]);
         test
@@ -725,7 +726,7 @@ mod tests {
     fn sung() -> TestApp {
         let mut test = themed("columns = [\"1fr\"]\nrows = [\"auto\", \"44\", \"1fr\", \"88\"]\nrow_gap = 0\nlayout = \"\"\"\nlyrics\nsettings\ncontent\ncontrols\n\"\"\"\n[main.lyrics]\nstyle = \"line\"\nsize = 20");
         let lines = [(20.0, "Alpha"), (99.0, "Beta"), (150.0, ""), (160.0, "Gamma")];
-        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: lines.map(|(at, line)| (at, line.into())).into() });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: lines.map(|(at, line)| (at, line.into())).into() });
         test
     }
 
@@ -739,8 +740,36 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_that_come_again_replace_the_first_ones() {
+        let send = |test: &mut TestApp, lines: &[(f64, &str)]| {
+            let synced = lines.iter().map(|&(at, line)| (at, line.into())).collect();
+            test.events.send(Ev::Lyrics { track_id: 2, lyrics: Lyrics { synced, ..Lyrics::default() } }).unwrap();
+        };
+        let mut test = sung();
+        test.app.lyrics = None;
+        line_at(&mut test, 100.0);
+        send(&mut test, &[(0.0, "Alpha"), (99.0, "Beta")]);
+        assert_eq!(line_at(&mut test, 100.0).1, Some("Beta"));
+        send(&mut test, &[(0.0, "Zulu"), (50.0, "Yankee"), (99.5, "Gamma")]);
+        assert_eq!(line_at(&mut test, 100.0).1, Some("Gamma"));
+        assert_eq!(test.app.lyrics_view.sung, Some(2));
+
+        let mut column = glass();
+        column.app.playing = false;
+        column.app.now_open = true;
+        column.frame(vec![]);
+        send(&mut column, &[(0.0, "Alpha"), (99.0, "Beta")]);
+        column.frame(vec![]);
+        assert!(column.frame(vec![]).contains("Beta"));
+        send(&mut column, &[(0.0, "Gamma")]);
+        column.frame(vec![]);
+        let drawn = column.frame(vec![]);
+        assert!(drawn.contains("Gamma") && !drawn.contains("Beta"));
+    }
+
+    #[test]
     fn the_sung_line_takes_no_room_without_timed_lyrics() {
-        for lyrics in [None, Some(Lyrics::default()), Some(Lyrics { plain: "Alpha\nBeta".into(), synced: vec![] })] {
+        for lyrics in [None, Some(Lyrics::default()), Some(Lyrics { word_times: Vec::new(), plain: "Alpha\nBeta".into(), synced: vec![] })] {
             let mut test = sung();
             test.app.lyrics_view.clear();
             test.app.lyrics = lyrics;
@@ -786,7 +815,7 @@ mod tests {
     fn a_long_line_in_a_row_of_its_own_height_asks_for_two() {
         let words = "word ".repeat(400);
         let mut test = sung();
-        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, words.clone())] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, words.clone())] });
         let line = only(&test.frame(vec![]), words.trim());
         assert_eq!((line.height() / 20.0).round() as usize, 2, "{line:?}");
         assert!(test.app.rects.settings.unwrap().top() < 60.0);
@@ -797,7 +826,7 @@ mod tests {
         let words = "word ".repeat(80);
         for (rows, height) in [(1, 30), (2, 60), (3, 200)] {
             let mut test = themed(&format!("columns = [\"1fr\"]\nrows = [\"{height}\", \"44\", \"1fr\", \"88\"]\nrow_gap = 0\nlayout = \"\"\"\nlyrics\nsettings\ncontent\ncontrols\n\"\"\"\n[main.lyrics]\nstyle = \"line\"\nsize = 20\nalign = \"center\""));
-            test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, words.clone())] });
+            test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, words.clone())] });
             let drawn = test.frame(vec![]);
             let line = only(&drawn, words.trim());
             assert!(line.left() >= 0.0 && line.right() <= WINDOW.x && line.bottom() <= height as f32, "{line:?}");
@@ -810,7 +839,7 @@ mod tests {
     fn lyrics_with_impossible_times_are_shown_all_the_same() {
         const ODD: [f64; 7] = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MAX, 1e21, -1.0, 90_000.0];
         for odd in ODD {
-            let lyrics = Some(Lyrics { plain: String::new(), synced: vec![(20.0, "Alpha".into()), (odd, "Odd".into())] });
+            let lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(20.0, "Alpha".into()), (odd, "Odd".into())] });
             let mut line = sung();
             line.app.lyrics = lyrics.clone();
             let drawn = line.frame(vec![]);
@@ -836,7 +865,7 @@ mod tests {
     fn lyrics_without_a_possible_time_are_shown_as_plain_text() {
         for odd in [f64::INFINITY, f64::NAN, 1e21, 90_000.0] {
             for (plain, shown) in [("Plain words\nand more", "Plain words"), ("", "No lyrics available for this track.")] {
-                let lyrics = Some(Lyrics { plain: plain.into(), synced: vec![(odd, "Alpha".into()), (odd, "Beta".into())] });
+                let lyrics = Some(Lyrics { word_times: Vec::new(), plain: plain.into(), synced: vec![(odd, "Alpha".into()), (odd, "Beta".into())] });
                 let mut column = glass();
                 column.app.now_open = true;
                 column.app.info_for = Some(2);

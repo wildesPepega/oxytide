@@ -287,7 +287,7 @@ fn a_hundred_odd_designs_can_be_drawn() {
                 test.app.current = None;
             }
             test.app.wall = Wall { is_open: random.one_in(2), t: random.pick(&[0.0, 0.5, 1.0]), ..Default::default() };
-            test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, "Alpha".into()), (99.0, "Beta".into())] });
+            test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (99.0, "Beta".into())] });
             let pointer = pos2(random.below(1 + test.window.x as usize) as f32, random.below(1 + test.window.y as usize) as f32);
             check(&test.press(pointer, PointerButton::Primary), &text);
             // Only now, or the click could sign out or change to the WinAMP look.

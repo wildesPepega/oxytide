@@ -1072,7 +1072,7 @@ mod tests {
             let mut test = flood(window);
             let line = "just the pulse of a song that carries us through";
             test.app.lyrics_view.clear();
-            test.app.lyrics = Some(crate::model::Lyrics { plain: String::new(), synced: vec![(0.0, line.into())] });
+            test.app.lyrics = Some(crate::model::Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, line.into())] });
             test.frame(vec![]);
             let drawn = test.frame(vec![]);
             let is_cut_off = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {

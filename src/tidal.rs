@@ -968,7 +968,7 @@ impl TidalClient {
             .get("subtitles")
             .and_then(Value::as_str)
             .map_or_default(parse_synced_lyrics);
-        Ok(Lyrics { plain, synced })
+        Ok(Lyrics { plain, synced, word_times: Vec::new() })
     }
 
     /// Songwriters, performers, producers and engineers of a track.

@@ -160,7 +160,7 @@ mod tests {
         let views: [(&str, Open); 4] = [
             ("lyrics", |app| {
                 (app.now_open, app.info_for) = (true, Some(2));
-                app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, "Alpha".into()), (150.0, "Beta".into())] });
+                app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (150.0, "Beta".into())] });
             }),
             ("a spinner", |app| (app.now_open, app.lyrics) = (true, None)),
             ("a fluid backdrop", |app| app.cfg.fluid_backdrop = true),

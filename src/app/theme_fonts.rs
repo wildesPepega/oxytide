@@ -446,7 +446,7 @@ size = 40
         let (mut test, folder) = with_fonts("measured-again", &[("text.ttf", real()), ("strong.ttf", real())], &fit);
         let lines = |test: &mut TestApp| {
             (test.app.now_open, test.app.info_for) = (true, Some(2));
-            test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, "iiii iiii iiii".into()), (150.0, "iiii".into())] });
+            test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "iiii iiii iiii".into()), (150.0, "iiii".into())] });
             test.frame(vec![]);
             let drawn = test.frame(vec![]);
             test.app.now_open = false;
@@ -502,7 +502,7 @@ size = 40
                     let synced: Vec<(f64, String)> = (0..200).map(line).collect();
                     // All of it is laid out in every frame. No song has more different letters than this.
                     let plain = synced[..20].iter().map(|(_, line)| format!("{line}\n")).collect::<String>().repeat(10);
-                    test.app.lyrics = Some(Lyrics { plain, synced: if round % 2 == 0 { synced } else { Vec::new() } });
+                    test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain, synced: if round % 2 == 0 { synced } else { Vec::new() } });
                     look(&mut test, "the main view");
                     test.app.now_open = true;
                     look(&mut test, "the detail view");
@@ -620,7 +620,7 @@ size = 40
         test.app.current = Some(song(2));
         (test.app.now_open, test.app.info_for) = (true, Some(2));
         let plain = (0..20).map(|line| words(line, 1000) + "\n").collect();
-        test.app.lyrics = Some(Lyrics { plain, synced: Vec::new() });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain, synced: Vec::new() });
         test.frame(vec![]);
         assert!(!has_own(&test));
         assert!(problems(&mut test).contains("do not fit into the font texture"));
@@ -649,7 +649,7 @@ size = 40
                 test.app.current = Some(song(2));
                 (test.app.now_open, test.app.info_for) = (true, Some(2));
                 let plain = (0..60).map(|line| words(line, 20) + "\n").collect();
-                test.app.lyrics = Some(Lyrics { plain, synced: Vec::new() });
+                test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain, synced: Vec::new() });
                 test.frame(vec![]);
                 test.frame(vec![]);
                 own += usize::from(has_own(&test));

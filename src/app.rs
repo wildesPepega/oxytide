@@ -483,6 +483,8 @@ pub struct App {
     now_tab: NowTab,
     info_for: Option<u64>,
     lyrics: Option<Lyrics>,
+    /// Raised with every change of `lyrics`: a song can get a second answer.
+    lyrics_rev: u64,
     credits: Option<Vec<CreditGroup>>,
     lyrics_view: crate::lyrics::View,
     drawer_lyrics: crate::lyrics::View,
@@ -744,6 +746,7 @@ impl App {
             now_tab: NowTab::Lyrics,
             info_for: None,
             lyrics: None,
+            lyrics_rev: 0,
             credits: None,
             lyrics_view: crate::lyrics::View::default(),
             drawer_lyrics: crate::lyrics::View::default(),
@@ -1078,6 +1081,7 @@ impl App {
                 Ev::Lyrics { track_id, lyrics } => {
                     if self.info_for == Some(track_id) {
                         self.lyrics = Some(lyrics);
+                        self.lyrics_rev += 1;
                     }
                 }
                 Ev::Credits { track_id, groups } => {
