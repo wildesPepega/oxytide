@@ -163,7 +163,7 @@ fn corners(area: Rect, info: &egui::PaintCallbackInfo) -> [Pos2; 4] {
     [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| Pos2::new(x as f32, (height - y) as f32) / info.pixels_per_point)
 }
 
-fn window(info: &egui::PaintCallbackInfo) -> [i32; 2] {
+pub fn window(info: &egui::PaintCallbackInfo) -> [i32; 2] {
     info.screen_size_px.map(|side| i32::try_from(side).unwrap_or(0))
 }
 
@@ -278,7 +278,7 @@ impl Shared {
 }
 
 /// Leaves nothing of ours bound for egui.
-unsafe fn let_go(gl: &glow::Context) {
+pub unsafe fn let_go(gl: &glow::Context) {
     unsafe {
         gl.bind_vertex_array(None);
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
@@ -291,7 +291,7 @@ unsafe fn let_go(gl: &glow::Context) {
 }
 
 /// The first of the errors that OpenGL has noted, and none is left after it.
-fn check(gl: &glow::Context) -> Result<(), String> {
+pub fn check(gl: &glow::Context) -> Result<(), String> {
     let mut first = Ok(());
     // A lost context reports the same one for ever.
     for _ in 0..8 {
@@ -304,14 +304,16 @@ fn check(gl: &glow::Context) -> Result<(), String> {
     first
 }
 
-enum Made {
+pub enum Made {
     Program(glow::Program),
     Vertices(glow::VertexArray),
     Points(glow::Buffer),
     Texture(glow::Texture),
+    Pixels(glow::Renderbuffer),
+    Frame(glow::Framebuffer),
 }
 
-unsafe fn delete(gl: &glow::Context, made: Vec<Made>) {
+pub unsafe fn delete(gl: &glow::Context, made: Vec<Made>) {
     for one in made {
         unsafe {
             match one {
@@ -319,6 +321,8 @@ unsafe fn delete(gl: &glow::Context, made: Vec<Made>) {
                 Made::Vertices(vertices) => gl.delete_vertex_array(vertices),
                 Made::Points(points) => gl.delete_buffer(points),
                 Made::Texture(texture) => gl.delete_texture(texture),
+                Made::Pixels(pixels) => gl.delete_renderbuffer(pixels),
+                Made::Frame(frame) => gl.delete_framebuffer(frame),
             }
         }
     }
@@ -531,7 +535,7 @@ unsafe fn make_room(gl: &glow::Context, [width, height]: [i32; 2]) {
 }
 
 /// A new one, bound, whose pixels are read as they are.
-unsafe fn texture(gl: &glow::Context) -> Result<glow::Texture, String> {
+pub unsafe fn texture(gl: &glow::Context) -> Result<glow::Texture, String> {
     unsafe {
         let texture = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));

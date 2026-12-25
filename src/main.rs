@@ -62,6 +62,8 @@ mod mpris;
 mod net;
 mod presence;
 mod pulse;
+mod relief;
+mod relief_gl;
 mod scrobble;
 mod overlay;
 mod system;

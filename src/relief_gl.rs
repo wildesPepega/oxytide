@@ -1,0 +1,627 @@
+//! Draws the covers as fields of blocks. Each goes into a target with depth of its own first, because the
+//! window has neither depth nor smooth edges.
+
+#![expect(dead_code, reason = "nothing draws the relief yet")]
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use eframe::egui;
+use eframe::egui_glow;
+use eframe::glow::{self, HasContext};
+
+use crate::cover3d::{compile, shader_header};
+use crate::flood_gl::{check, delete, let_go, texture, window, Made};
+use crate::pulse::BANDS;
+use crate::relief::{self, share, target, Cover, Rung, CAMERA, HEIGHT, MOST_PIXELS, RINGS};
+
+pub use crate::flood_gl::State;
+
+/// Belongs to one window.
+#[derive(Default)]
+pub struct Painter(Arc<Mutex<Shared>>);
+
+#[derive(Default)]
+struct Shared {
+    state: State,
+    gpu: Option<Gpu>,
+    has_failed: bool,
+    /// What the log has already.
+    said: Vec<String>,
+}
+
+pub struct Frame {
+    /// The last one lies on top.
+    pub covers: Vec<(Cover, egui::TextureId)>,
+    pub rings: [f32; RINGS],
+    pub bands: [f32; BANDS],
+    pub rung: Rung,
+}
+
+fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Painter {
+    /// `Failed`: the shaders do not compile.
+    pub fn state(&self) -> State {
+        lock(&self.0).state
+    }
+
+    /// Whether a target was incomplete or OpenGL reported an error since the last call.
+    pub fn take_failure(&self) -> bool {
+        std::mem::take(&mut lock(&self.0).has_failed)
+    }
+
+    #[cfg(test)]
+    pub fn set_state(&self, state: State) {
+        lock(&self.0).state = state;
+    }
+
+    #[cfg(test)]
+    pub fn fail_target(&self) {
+        lock(&self.0).has_failed = true;
+    }
+
+    /// Compiles the shaders in a paint callback without drawing.
+    pub fn prepare(&self, painter: &egui::Painter) {
+        if self.state() == State::Untried {
+            self.draw_on(painter, painter.ctx().screen_rect(), |shared, painter, _| shared.prepare(painter.gl()));
+        }
+    }
+
+    /// The covers stand where they say, and only the clip rectangle of `painter` cuts them. `area` is what
+    /// egui takes as the place of all of them.
+    pub fn paint(&self, painter: &egui::Painter, area: egui::Rect, frame: Frame) {
+        self.draw_on(painter, area, move |shared, painter, info| shared.draw(painter, info, &frame));
+    }
+
+    /// Deletes the target; the program stays.
+    pub fn free(&self, painter: &egui::Painter) {
+        if lock(&self.0).gpu.as_ref().is_none_or(|gpu| gpu.target.is_none()) {
+            return;
+        }
+        self.draw_on(painter, painter.ctx().screen_rect(), |shared, painter, _| {
+            if let Some(gpu) = &mut shared.gpu {
+                // SAFETY: as in `Shared::try_draw`.
+                unsafe { gpu.forget_target(painter.gl()) };
+            }
+        });
+    }
+
+    fn draw_on(&self, painter: &egui::Painter, rect: egui::Rect, draw: impl Fn(&mut Shared, &egui_glow::Painter, &egui::PaintCallbackInfo) + Send + Sync + 'static) {
+        let shared = self.0.clone();
+        let ctx = painter.ctx().clone();
+        let callback = move |info: egui::PaintCallbackInfo, painter: &egui_glow::Painter| {
+            let mut shared = lock(&shared);
+            let before = (shared.state, shared.has_failed);
+            draw(&mut shared, painter, &info);
+            // the app arranges the next frame without what has failed
+            if before != (shared.state, shared.has_failed) && (shared.state == State::Failed || shared.has_failed) {
+                ctx.request_repaint();
+            }
+        };
+        painter.add(egui::PaintCallback { rect, callback: Arc::new(egui_glow::CallbackFn::new(callback)) });
+    }
+}
+
+/// The left, bottom, width and height in the window's pixels of what is seen of a cover.
+fn place(cover: &Cover, info: &egui::PaintCallbackInfo) -> Option<[i32; 4]> {
+    let values = [cover.center.x, cover.center.y, cover.size, cover.tilt, cover.pitch, cover.yaw, cover.rise];
+    if cover.size <= 0.0 || !values.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let bounds = cover.bounds() * info.pixels_per_point;
+    let clip = info.clip_rect_in_pixels();
+    // a pixel more, for the smooth edge
+    let left = (bounds.left().floor() as i32).saturating_sub(1).max(clip.left_px);
+    let right = (bounds.right().ceil() as i32).saturating_add(1).min(clip.left_px + clip.width_px);
+    let top = (bounds.top().floor() as i32).saturating_sub(1).max(clip.top_px);
+    let bottom = (bounds.bottom().ceil() as i32).saturating_add(1).min(clip.top_px + clip.height_px);
+    let height = window(info)[1];
+    (left < right && top < bottom).then(|| [left, height - bottom, right - left, bottom - top])
+}
+
+fn pixels([width, height]: [u32; 2]) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
+/// How large the target is for covers that need `wanted`. A cover that glides or turns needs another size
+/// in every frame, so there is some room, and a target that is there stays if it is not far too large.
+fn room(there: [u32; 2], wanted: [u32; 2]) -> [u32; 2] {
+    let most = (2 * pixels(wanted) + (1 << 16)).min(u64::from(MOST_PIXELS));
+    let fits = |size: &[u32; 2]| size[0] >= wanted[0] && size[1] >= wanted[1] && pixels(*size) <= most;
+    let round = wanted.map(|side| side.next_multiple_of(64));
+    let both = [round[0].max(there[0]), round[1].max(there[1])];
+    [there, both, round].into_iter().find(fits).unwrap_or(wanted)
+}
+
+struct Placed<'a> {
+    cover: &'a Cover,
+    texture: glow::Texture,
+    place: [i32; 4],
+}
+
+impl Shared {
+    fn say(&mut self, why: String) {
+        if !self.said.contains(&why) {
+            log::warn!("could not draw the relief: {why}");
+            self.said.push(why);
+        }
+    }
+
+    fn prepare(&mut self, gl: &glow::Context) {
+        if self.state != State::Untried {
+            return;
+        }
+        // an error from before is not one of the relief
+        let _ = check(gl);
+        let made = Gpu::new(gl);
+        // SAFETY: as in `try_draw`.
+        unsafe { let_go(gl) };
+        match made {
+            Ok(gpu) => {
+                self.gpu = Some(gpu);
+                self.state = State::Works;
+            }
+            Err(why) => {
+                self.say(why);
+                self.state = State::Failed;
+            }
+        }
+    }
+
+    fn draw(&mut self, painter: &egui_glow::Painter, info: &egui::PaintCallbackInfo, frame: &Frame) {
+        let covers: Vec<Placed> = frame
+            .covers
+            .iter()
+            .filter_map(|(cover, texture)| Some(Placed { cover, place: place(cover, info)?, texture: painter.texture(*texture)? }))
+            .collect();
+        let gl = painter.gl();
+        self.prepare(gl);
+        if covers.is_empty() {
+            return;
+        }
+        let Some(gpu) = &mut self.gpu else { return };
+        if let Err(why) = gpu.try_draw(gl, info, frame, &covers) {
+            // the target can be what failed
+            // SAFETY: as in `try_draw`.
+            unsafe { gpu.forget_target(gl) };
+            self.say(why);
+            self.has_failed = true;
+        }
+    }
+}
+
+struct Target {
+    made: Vec<Made>,
+    size: [u32; 2],
+    samples: i32,
+    /// With depth. The same as `flat` without multisampling.
+    drawn: glow::Framebuffer,
+    flat: glow::Framebuffer,
+    picture: glow::Texture,
+}
+
+impl Target {
+    fn new(gl: &glow::Context, size: [u32; 2], samples: i32) -> Result<Self, String> {
+        let mut made = Vec::new();
+        match Self::make(gl, size, samples, &mut made) {
+            Ok(target) => Ok(Self { made, ..target }),
+            Err(why) => {
+                // SAFETY: as in `Gpu::try_draw`.
+                unsafe { delete(gl, made) };
+                Err(why)
+            }
+        }
+    }
+
+    fn make(gl: &glow::Context, size: [u32; 2], samples: i32, made: &mut Vec<Made>) -> Result<Self, String> {
+        let [width, height] = size.map(|side| side as i32);
+        // SAFETY: as in `Gpu::try_draw`.
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            let picture = texture(gl)?;
+            made.push(Made::Texture(picture));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            // a cover that is drawn smaller is stretched
+            for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, filter, glow::LINEAR as i32);
+            }
+            let mut framebuffer = || {
+                let framebuffer = gl.create_framebuffer()?;
+                made.push(Made::Frame(framebuffer));
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                Ok::<_, String>(framebuffer)
+            };
+            let flat = framebuffer()?;
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(picture), 0);
+            let mut drawn = flat;
+            let mut attachments = vec![(glow::DEPTH_ATTACHMENT, glow::DEPTH_COMPONENT24)];
+            if samples > 0 {
+                complete(gl)?;
+                drawn = framebuffer()?;
+                attachments.push((glow::COLOR_ATTACHMENT0, glow::RGBA8));
+            }
+            for (attachment, format) in attachments {
+                let pixels = gl.create_renderbuffer()?;
+                made.push(Made::Pixels(pixels));
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(pixels));
+                gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, samples, format, width, height);
+                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(pixels));
+            }
+            complete(gl)?;
+            check(gl)?;
+            Ok(Self { made: Vec::new(), size, samples, drawn, flat, picture })
+        }
+    }
+}
+
+unsafe fn complete(gl: &glow::Context) -> Result<(), String> {
+    match unsafe { gl.check_framebuffer_status(glow::FRAMEBUFFER) } {
+        glow::FRAMEBUFFER_COMPLETE => Ok(()),
+        status => Err(format!("the target is incomplete ({status:#06x})")),
+    }
+}
+
+/// What drawing into the target changes. egui does not bind the framebuffers again after a callback.
+struct Outside {
+    drawn: Option<glow::Framebuffer>,
+    read: Option<glow::Framebuffer>,
+    is_clipped: bool,
+}
+
+impl Outside {
+    unsafe fn new(gl: &glow::Context) -> Self {
+        unsafe {
+            Self {
+                drawn: gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+                read: gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
+                is_clipped: gl.is_enabled(glow::SCISSOR_TEST),
+            }
+        }
+    }
+
+    /// Back to the window, blended as egui blends.
+    unsafe fn enter(&self, gl: &glow::Context) {
+        unsafe {
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.drawn);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.read);
+            if self.is_clipped {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            gl.disable(glow::DEPTH_TEST);
+            gl.enable(glow::BLEND);
+        }
+    }
+}
+
+struct Gpu {
+    /// All of it but the target.
+    made: Vec<Made>,
+    blocks: glow::Program,
+    show: glow::Program,
+    vertices: glow::VertexArray,
+    target: Option<Target>,
+}
+
+/// The corners of a block and its sides: 0 the top, 1 left and right, 2 front and back. The bottom is
+/// never seen.
+fn block() -> Vec<f32> {
+    let sides: [(f32, [[u8; 3]; 4]); 5] = [
+        (0.0, [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]),
+        (1.0, [[0, 0, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1]]),
+        (1.0, [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]]),
+        (2.0, [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]),
+        (2.0, [[0, 1, 0], [1, 1, 0], [1, 1, 1], [0, 1, 1]]),
+    ];
+    let mut vertices = Vec::new();
+    for (side, corners) in sides {
+        for corner in [0, 1, 2, 0, 2, 3] {
+            vertices.extend(corners[corner].map(f32::from));
+            vertices.push(side);
+        }
+    }
+    vertices
+}
+
+impl Gpu {
+    fn new(gl: &glow::Context) -> Result<Self, String> {
+        let mut made = Vec::new();
+        match Self::make(gl, &mut made) {
+            Ok(gpu) => Ok(Self { made, ..gpu }),
+            Err(why) => {
+                // SAFETY: as in `try_draw`.
+                unsafe {
+                    let_go(gl);
+                    delete(gl, made);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    fn make(gl: &glow::Context, made: &mut Vec<Made>) -> Result<Self, String> {
+        let header = shader_header(gl)?;
+        // egui decides the same way whether a texture gives linear values
+        let is_linear = gl.version().is_embedded || gl.supported_extensions().iter().any(|name| name.contains("sRGB"));
+        let [rest, bass, own] = HEIGHT;
+        let numbers = format!("const float REST = {rest:?}, BASS = {bass:?}, OWN = {own:?}, CAMERA = {CAMERA:?};\nconst int RINGS = {RINGS}, BANDS = {BANDS};\n");
+        // SAFETY: as in `try_draw`.
+        unsafe {
+            let mut program = |vertex: &str, fragment: &str| {
+                let program = compile(gl, header, vertex, fragment)?;
+                made.push(Made::Program(program));
+                Ok::<_, String>(program)
+            };
+            let blocks = program(&format!("{numbers}{GAMMA}{BLOCKS}"), &format!("{GAMMA}{COLOR}"))?;
+            let show = program(QUAD, SHOW)?;
+            gl.use_program(Some(blocks));
+            gl.uniform_1_i32(gl.get_uniform_location(blocks, "u_cover").as_ref(), 0);
+            gl.uniform_1_i32(gl.get_uniform_location(blocks, "u_is_linear").as_ref(), i32::from(is_linear));
+            gl.use_program(Some(show));
+            gl.uniform_1_i32(gl.get_uniform_location(show, "u_picture").as_ref(), 0);
+
+            let vertices = gl.create_vertex_array()?;
+            made.push(Made::Vertices(vertices));
+            let points = gl.create_buffer()?;
+            made.push(Made::Points(points));
+            gl.bind_vertex_array(Some(vertices));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(points));
+            let corners: Vec<u8> = block().into_iter().flat_map(f32::to_ne_bytes).collect();
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &corners, glow::STATIC_DRAW);
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 4, glow::FLOAT, false, 0, 0);
+            check(gl)?;
+            Ok(Self { made: Vec::new(), blocks, show, vertices, target: None })
+        }
+    }
+
+    unsafe fn forget_target(&mut self, gl: &glow::Context) {
+        if let Some(target) = self.target.take() {
+            unsafe { delete(gl, target.made) };
+        }
+    }
+
+    fn try_draw(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo, frame: &Frame, covers: &[Placed]) -> Result<(), String> {
+        let _ = check(gl);
+        // SAFETY: egui calls this with its context current, and the objects are from this context.
+        unsafe {
+            let outside = Outside::new(gl);
+            let drawn = self.draw(gl, info, frame, covers, &outside);
+            outside.enter(gl);
+            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            let_go(gl);
+            let egui = info.viewport_in_pixels();
+            gl.viewport(egui.left_px, egui.from_bottom_px, egui.width_px, egui.height_px);
+            let rest = check(gl);
+            drawn.and(rest)
+        }
+    }
+
+    unsafe fn draw(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo, frame: &Frame, covers: &[Placed], outside: &Outside) -> Result<(), String> {
+        let largest = covers.iter().fold([0, 0], |[width, height], placed| {
+            let [_, _, w, h] = placed.place;
+            [w.unsigned_abs().max(width), h.unsigned_abs().max(height)]
+        });
+        let (wanted, shrink) = target(largest);
+        unsafe {
+            self.make_room(gl, wanted, frame.rung.samples())?;
+            let Some(target) = &self.target else { return Ok(()) };
+            gl.use_program(Some(self.blocks));
+            gl.uniform_1_f32_slice(gl.get_uniform_location(self.blocks, "u_rings[0]").as_ref(), &frame.rings.map(share));
+            gl.uniform_1_f32_slice(gl.get_uniform_location(self.blocks, "u_bands[0]").as_ref(), &frame.bands.map(share));
+            gl.bind_vertex_array(Some(self.vertices));
+            for placed in covers {
+                let [_, _, width, height] = placed.place;
+                let small = |side: i32, most: u32| ((side as f32 * shrink).round() as i32).clamp(1, most as i32);
+                let size = [small(width, target.size[0]), small(height, target.size[1])];
+                self.fill(gl, info, placed, target, size);
+                outside.enter(gl);
+                check(gl)?;
+                self.show(gl, placed.place, target, size);
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn make_room(&mut self, gl: &glow::Context, wanted: [u32; 2], samples: i32) -> Result<(), String> {
+        let there = self.target.as_ref().filter(|target| target.samples == samples).map_or([0, 0], |target| target.size);
+        let size = room(there, wanted);
+        if size != there {
+            unsafe { self.forget_target(gl) };
+            self.target = Some(Target::new(gl, size, samples)?);
+        }
+        Ok(())
+    }
+
+    /// Draws a cover into the corner of the target.
+    unsafe fn fill(&self, gl: &glow::Context, info: &egui::PaintCallbackInfo, placed: &Placed, target: &Target, [width, height]: [i32; 2]) {
+        let Placed { cover, texture, place } = placed;
+        let [left, bottom, seen_width, seen_height] = place.map(|side| side as f32);
+        let scale = cover.scale() * info.pixels_per_point;
+        let center = cover.center * info.pixels_per_point;
+        let from_bottom = info.screen_size_px[1] as f32 - center.y;
+        let side = cover.blocks.clamp(1, relief::BLOCKS) as i32;
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.drawn));
+            gl.viewport(0, 0, width, height);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.enable(glow::DEPTH_TEST);
+            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0; 4]);
+            gl.clear_buffer_f32_slice(glow::DEPTH, 0, &[1.0]);
+
+            gl.use_program(Some(self.blocks));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+            let at = |name| gl.get_uniform_location(self.blocks, name);
+            gl.uniform_1_i32(at("u_side").as_ref(), side);
+            gl.uniform_1_f32(at("u_rise").as_ref(), share(cover.rise));
+            gl.uniform_2_f32(at("u_yaw").as_ref(), cover.yaw.cos(), cover.yaw.sin());
+            gl.uniform_2_f32(at("u_pitch").as_ref(), cover.pitch.cos(), cover.pitch.sin());
+            gl.uniform_2_f32(at("u_zoom").as_ref(), 2.0 * scale / seen_width, 2.0 * scale / seen_height);
+            let middle = |center: f32, from: f32, length: f32| (center - from) * 2.0 / length - 1.0;
+            gl.uniform_2_f32(at("u_middle").as_ref(), middle(center.x, left, seen_width), middle(from_bottom, bottom, seen_height));
+            gl.draw_arrays_instanced(glow::TRIANGLES, 0, 30, side * side);
+
+            if target.drawn != target.flat {
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target.flat));
+                gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            }
+        }
+    }
+
+    /// Draws what [`Self::fill`] has left there into the window.
+    unsafe fn show(&self, gl: &glow::Context, [left, bottom, seen_width, seen_height]: [i32; 4], target: &Target, size: [i32; 2]) {
+        unsafe {
+            gl.viewport(left, bottom, seen_width, seen_height);
+            gl.use_program(Some(self.show));
+            gl.bind_texture(glow::TEXTURE_2D, Some(target.picture));
+            gl.uniform_2_f32(gl.get_uniform_location(self.show, "u_drawn").as_ref(), size[0] as f32, size[1] as f32);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+    }
+}
+
+const GAMMA: &str = "
+uniform bool u_is_linear;
+uniform sampler2D u_cover;
+vec3 color_of(vec4 texel) {
+    vec3 c = texel.rgb;
+    return u_is_linear ? mix(c * 12.92, 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)) : c;
+}
+";
+
+const BLOCKS: &str = "
+layout(location = 0) in vec4 a_corner;
+uniform int u_side;
+uniform float u_rise;
+// each the cosine and the sine
+uniform vec2 u_yaw;
+uniform vec2 u_pitch;
+uniform vec2 u_zoom;
+uniform vec2 u_middle;
+uniform float u_rings[RINGS];
+uniform float u_bands[BANDS];
+out vec3 v_block;
+out vec2 v_place;
+out float v_shade;
+void main() {
+    vec2 block = vec2(gl_InstanceID % u_side, gl_InstanceID / u_side);
+    vec2 middle = (block + 0.5) / float(u_side);
+    vec3 color = color_of(textureLod(u_cover, middle, 0.0));
+    float light = clamp(dot(color, vec3(0.3, 0.59, 0.11)), 0.0, 1.0);
+    float ring = u_rings[int(length(middle - 0.5) * 1.414 * 46.0)];
+    float band = u_bands[min(int(light * float(BANDS)), BANDS - 1)];
+    float height = u_rise * (REST + BASS * ring * (0.3 + light) + OWN * band * light);
+
+    vec2 p = (block + 0.5 + (a_corner.xy - 0.5) * mix(1.0, 0.9, u_rise)) / float(u_side) * 2.0 - 1.0;
+    p = vec2(p.x * u_yaw.x + p.y * u_yaw.y, p.x * u_yaw.y - p.y * u_yaw.x);
+    float z = a_corner.z * height;
+    float up = p.y * u_pitch.x + z * u_pitch.y;
+    float away = CAMERA + p.y * u_pitch.y - z * u_pitch.x;
+    // from 0.5 to 10 in front of the eye
+    gl_Position = vec4(vec2(p.x, up) * u_zoom + u_middle * away, (away * 8.4 - 8.0) / 7.6, away);
+
+    v_shade = a_corner.w < 0.5 ? 1.0 + height * 0.9 : (a_corner.w < 1.5 ? 0.62 : 0.4);
+    v_block = color * v_shade;
+    v_place = (block + a_corner.xy) / float(u_side);
+}
+";
+
+const COLOR: &str = "
+uniform float u_rise;
+in vec3 v_block;
+in vec2 v_place;
+in float v_shade;
+out vec4 o_color;
+void main() {
+    vec3 cover = color_of(texture(u_cover, v_place)) * v_shade;
+    o_color = vec4(mix(cover, v_block, smoothstep(0.0, 0.25, u_rise)), 1.0);
+}
+";
+
+const QUAD: &str = "
+out vec2 v_place;
+void main() {
+    v_place = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    gl_Position = vec4(v_place * 2.0 - 1.0, 0.0, 1.0);
+}
+";
+
+const SHOW: &str = "
+uniform sampler2D u_picture;
+uniform vec2 u_drawn;
+in vec2 v_place;
+out vec4 o_color;
+void main() {
+    vec2 place = clamp(v_place * u_drawn, vec2(0.5), u_drawn - 0.5);
+    o_color = texture(u_picture, place / vec2(textureSize(u_picture, 0)));
+}
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relief::{cover, Scene};
+    use eframe::egui::{Pos2, Rect, Vec2};
+
+    #[test]
+    fn a_new_painter_is_untried() {
+        let painter = Painter::default();
+        assert_eq!(painter.state(), State::Untried);
+        assert!(!painter.take_failure());
+    }
+
+    #[test]
+    fn a_failure_is_told_once() {
+        let painter = Painter::default();
+        painter.fail_target();
+        assert!(painter.take_failure());
+        assert!(!painter.take_failure());
+    }
+
+    fn info(clip_rect: Rect) -> egui::PaintCallbackInfo {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        egui::PaintCallbackInfo { viewport, clip_rect, pixels_per_point: 1.25, screen_size_px: [1800, 1125] }
+    }
+
+    fn flat() -> Cover {
+        let scene = Scene { window: Vec2::new(1440.0, 900.0), focus: 0.0, nearness: 1.0, far: 0.0, live: 0.0, mouse: Vec2::ZERO, time: 0.0 };
+        cover(&scene, 0.0, 0.0, None, Rung::Fine)
+    }
+
+    #[test]
+    fn a_cover_is_drawn_only_where_it_is_seen() {
+        let everything = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        // 430.92 points around 720 and 328.5
+        assert_eq!(place(&flat(), &info(everything)), Some([629, 444, 542, 541]));
+        let half = Rect::from_min_max(Pos2::ZERO, Pos2::new(720.0, 900.0));
+        assert_eq!(place(&flat(), &info(half)), Some([629, 444, 271, 541]));
+        for gone in [Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 900.0)), Rect::NOTHING] {
+            assert_eq!(place(&flat(), &info(gone)), None);
+        }
+    }
+
+    #[test]
+    fn a_cover_without_a_place_is_left_out() {
+        let everything = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert_eq!(place(&Cover { center: Pos2::new(bad, 1.0), ..flat() }, &info(everything)), None);
+            assert_eq!(place(&Cover { yaw: bad, ..flat() }, &info(everything)), None);
+        }
+        assert_eq!(place(&Cover { size: 0.0, ..flat() }, &info(everything)), None);
+        assert_eq!(place(&Cover { size: 1e30, ..flat() }, &info(everything)), Some([0, 0, 1800, 1125]));
+    }
+
+    #[test]
+    fn the_target_is_not_made_anew_for_every_size() {
+        let first = room([0, 0], [700, 500]);
+        assert_eq!(first, [704, 512]);
+        assert_eq!(room(first, [650, 480]), first);
+        assert_eq!(room(first, [650, 520]), [704, 576]);
+        assert_eq!(room(first, [100, 80]), [128, 128]);
+        assert_eq!(room([0, 0], [1600, 1500]), [1600, 1500]);
+        assert!(pixels(room([2000, 1200], [1200, 1900])) <= u64::from(MOST_PIXELS));
+    }
+}
