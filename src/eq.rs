@@ -12,6 +12,7 @@
 //! allocating or waiting for a lock: the coefficients are designed by whoever changes the settings
 //! and picked up with `try_lock`. [`EqShared`] is the bridge to the UI.
 
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -475,6 +476,18 @@ impl Target {
     }
 }
 
+/// What one run of the analyser has found.
+pub struct Run {
+    /// When the middle of what it looked at is heard, in seconds after [`crate::audio::epoch`].
+    pub heard_at: f64,
+    /// Like [`EqShared::spectrum`], which only every second run changes.
+    pub spectrum: [f32; SPEC_BINS],
+}
+
+/// How many wait for the interface. The sound card asks for 2048 to 8192 frames at once, so up to
+/// eight come together.
+const RUNS: usize = 16;
+
 /// Runtime-shared EQ state: settings from the UI, meters and spectrum back.
 pub struct EqShared {
     settings: Mutex<EqSettings>,
@@ -484,6 +497,7 @@ pub struct EqShared {
     peak: AtomicU32,
     reduction: AtomicU32,
     spectrum: Mutex<[f32; SPEC_BINS]>,
+    runs: Mutex<VecDeque<Run>>,
     wave: Mutex<[f32; WAVE_POINTS]>,
     /// Left/right balance, -1 (left only) … 1 (right only), as f32 bits.
     balance: AtomicU32,
@@ -501,6 +515,7 @@ impl EqShared {
             peak: AtomicU32::new(0),
             reduction: AtomicU32::new(0),
             spectrum: Mutex::new([-100.0; SPEC_BINS]),
+            runs: Mutex::new(VecDeque::with_capacity(RUNS)),
             wave: Mutex::new([0.0; WAVE_POINTS]),
             balance: AtomicU32::new(0.0_f32.to_bits()),
         })
@@ -550,6 +565,21 @@ impl EqShared {
         self.spectrum.lock().map_or([-100.0; SPEC_BINS], |s| *s)
     }
 
+    /// Called while the sound card waits: neither waits for a lock nor allocates.
+    pub fn add_run(&self, run: Run) {
+        if let Ok(mut runs) = self.runs.try_lock() {
+            if runs.len() == RUNS {
+                runs.pop_front();
+            }
+            runs.push_back(run);
+        }
+    }
+
+    /// The runs since the last call, the oldest first.
+    pub fn take_runs(&self) -> Vec<Run> {
+        self.runs.lock().map_or_else(|_| Vec::new(), |mut runs| runs.drain(..).collect())
+    }
+
     /// The latest few milliseconds of the output, -1 … 1.
     pub fn wave(&self) -> [f32; WAVE_POINTS] {
         self.wave.lock().map_or([0.0; WAVE_POINTS], |w| *w)
@@ -567,12 +597,20 @@ impl EqShared {
         if let Ok(mut s) = self.spectrum.lock() {
             *s = [-100.0; SPEC_BINS];
         }
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.clear();
+        }
     }
 }
 
 // ------------------------------------------------------------------ analyser
 
 const FFT_SIZE: usize = 4096;
+const HOP: usize = 1024;
+/// How much of a new value a run takes over, if it is higher or lower than the last one. The meters
+/// follow every second run, and two of the others do together what one of theirs does.
+const METERS: [f32; 2] = [0.6, 0.18];
+const EVERY_RUN: [f32; 2] = [0.367_544_47, 0.094_461_486];
 
 struct Analyzer {
     ring: Vec<f32>,
@@ -581,7 +619,10 @@ struct Analyzer {
     window: Vec<f32>,
     re: Vec<f32>,
     im: Vec<f32>,
+    meters: [f32; SPEC_BINS],
     smooth: [f32; SPEC_BINS],
+    /// The next run is one for the meters.
+    is_for_meters: bool,
     sample_rate: f32,
 }
 
@@ -597,22 +638,30 @@ impl Analyzer {
             window,
             re: vec![0.0; FFT_SIZE],
             im: vec![0.0; FFT_SIZE],
+            meters: [-100.0; SPEC_BINS],
             smooth: [-100.0; SPEC_BINS],
+            is_for_meters: false,
             sample_rate,
         }
     }
 
-    fn push(&mut self, mono: f32, shared: &EqShared) {
+    /// `heard_at` is asked for if the sample ends a run.
+    fn push(&mut self, mono: f32, shared: &EqShared, heard_at: impl FnOnce() -> f64) {
         self.ring[self.pos] = mono;
         self.pos = (self.pos + 1) % FFT_SIZE;
         self.since_fft += 1;
-        if self.since_fft >= FFT_SIZE / 2 {
+        if self.since_fft >= HOP {
             self.since_fft = 0;
-            self.analyse(shared);
+            self.analyse(shared, heard_at());
         }
     }
 
-    fn analyse(&mut self, shared: &EqShared) {
+    fn forget(&mut self) {
+        self.ring.fill(0.0);
+        self.smooth = [-100.0; SPEC_BINS];
+    }
+
+    fn analyse(&mut self, shared: &EqShared, heard_at: f64) {
         for i in 0..FFT_SIZE {
             self.re[i] = self.ring[(self.pos + i) % FFT_SIZE] * self.window[i];
             self.im[i] = 0.0;
@@ -624,7 +673,7 @@ impl Analyzer {
         let df = self.sample_rate / FFT_SIZE as f32;
         let ratio = (MAX_FREQ / MIN_FREQ).powf(1.0 / SPEC_BINS as f32);
         let mut f_lo = MIN_FREQ;
-        for bin in 0..SPEC_BINS {
+        let levels: [f32; SPEC_BINS] = std::array::from_fn(|_| {
             let f_hi = f_lo * ratio;
             let k_lo = (f_lo / df).floor() as usize;
             let k_hi = ((f_hi / df).ceil() as usize).min(FFT_SIZE / 2 - 1);
@@ -633,13 +682,20 @@ impl Analyzer {
                 let m = (self.re[k] * self.re[k] + self.im[k] * self.im[k]).sqrt() * norm;
                 mag = mag.max(m);
             }
-            let db = (20.0 * mag.max(1e-6).log10()).clamp(-100.0, 6.0);
-            let s = &mut self.smooth[bin];
-            *s = if db > *s { *s + (db - *s) * 0.6 } else { *s + (db - *s) * 0.18 };
             f_lo = f_hi;
+            (20.0 * mag.max(1e-6).log10()).clamp(-100.0, 6.0)
+        });
+
+        approach(&mut self.smooth, &levels, EVERY_RUN);
+        shared.add_run(Run { heard_at, spectrum: self.smooth });
+
+        self.is_for_meters = !self.is_for_meters;
+        if self.is_for_meters {
+            return;
         }
+        approach(&mut self.meters, &levels, METERS);
         if let Ok(mut out) = shared.spectrum.try_lock() {
-            *out = self.smooth;
+            *out = self.meters;
         }
         if let Ok(mut wave) = shared.wave.try_lock() {
             let start = self.pos + FFT_SIZE - WAVE_SPAN;
@@ -647,6 +703,12 @@ impl Analyzer {
                 *point = self.ring[(start + j * WAVE_SPAN / WAVE_POINTS) % FFT_SIZE];
             }
         }
+    }
+}
+
+fn approach(values: &mut [f32; SPEC_BINS], levels: &[f32; SPEC_BINS], [rise, fall]: [f32; 2]) {
+    for (value, level) in values.iter_mut().zip(levels) {
+        *value += (level - *value) * if level > value { rise } else { fall };
     }
 }
 
@@ -778,6 +840,8 @@ pub struct EqChain {
     meter_count: u32,
     /// Gains of the left and right channel (the balance).
     sides: [f32; 2],
+    /// The first frame of the output's buffer and when it is heard.
+    buffer: (u64, f64),
 }
 
 impl EqChain {
@@ -802,6 +866,7 @@ impl EqChain {
             meter_hold: 0.0,
             meter_count: 0,
             sides: [1.0; 2],
+            buffer: (0, 0.0),
         }
     }
 
@@ -825,8 +890,23 @@ impl EqChain {
         self.goal = target;
     }
 
-    /// Process one stereo frame in place.
-    pub fn process(&mut self, frame: &mut [f32; 2]) {
+    pub fn sample_rate(&self) -> f32 {
+        self.analyzer.sample_rate
+    }
+
+    /// A buffer begins with output frame `index`, which is heard `heard_at` seconds after
+    /// [`crate::audio::epoch`].
+    pub fn begin(&mut self, index: u64, heard_at: f64) {
+        self.buffer = (index, heard_at);
+    }
+
+    /// Another song or place follows after a pause: no [`Run`] shows what was played before it.
+    pub fn forget(&mut self) {
+        self.analyzer.forget();
+    }
+
+    /// Process one stereo frame in place, the output's frame `index`.
+    pub fn process(&mut self, frame: &mut [f32; 2], index: u64) {
         if self.check == 0 {
             self.refresh();
             let balance = f32::from_bits(self.shared.balance.load(Ordering::Relaxed));
@@ -871,7 +951,11 @@ impl EqChain {
             *s = s.clamp(-1.0, 1.0);
             peak = peak.max(s.abs());
         }
-        self.analyzer.push(f32::midpoint(frame[0], frame[1]), &self.shared);
+        let (first, heard_at) = self.buffer;
+        let rate = f64::from(self.analyzer.sample_rate);
+        self.analyzer.push(f32::midpoint(frame[0], frame[1]), &self.shared, || {
+            heard_at + ((index + 1).saturating_sub(first) as f64 - FFT_SIZE as f64 / 2.0) / rate
+        });
         self.meter_peak = self.meter_peak.max(peak);
         self.meter_count += 1;
         if self.meter_count >= 1024 {
@@ -902,21 +986,21 @@ mod tests {
         // loud with the boost: the limiter works
         for i in 0..48_000 {
             let mut frame = [signal(i), signal(i + 1)];
-            chain.process(&mut frame);
+            chain.process(&mut frame, 0);
         }
         eq.enabled = false;
         shared.update(&eq);
         // the ramp, and the limiter's release
         for i in 0..96_000 {
             let mut frame = [signal(i), signal(i + 1)];
-            chain.process(&mut frame);
+            chain.process(&mut frame, 0);
         }
         let input: Vec<[f32; 2]> = (0..4_800).map(|i| [signal(i), signal(i + 3)]).collect();
         let output: Vec<[f32; 2]> = input
             .iter()
             .map(|f| {
                 let mut f = *f;
-                chain.process(&mut f);
+                chain.process(&mut f, 0);
                 f
             })
             .collect();
@@ -1012,5 +1096,113 @@ mod tests {
         let eq: EqSettings = serde_json::from_str(json).unwrap();
         assert!(eq.enabled);
         assert_eq!(eq.bands.len(), NUM_BANDS);
+    }
+
+    /// Four of the meters' bins after every 2048 samples of a full tone of 440 Hz that ends after half a second.
+    fn meters_of_a_tone() -> Vec<[f32; 4]> {
+        let shared = EqShared::new(EqSettings::default());
+        let mut analyzer = Analyzer::new(48_000.0);
+        let mut values = Vec::new();
+        for i in 0..25 * 2048 {
+            let sample = if i < 24_000 { (2.0 * PI * 440.0 * f64::from(i) / 48_000.0).sin() as f32 } else { 0.0 };
+            analyzer.push(sample, &shared, || 0.0);
+            if (i + 1) % 2048 == 0 {
+                values.push([30, 53, 80, 110].map(|bin| shared.spectrum()[bin]));
+            }
+        }
+        values
+    }
+
+    /// What they were when the analyser ran only every 2048 samples.
+    const METERS_OF_A_TONE: [[f32; 4]; 25] = [
+        [-60.8, -43.9, -76.7, -94.1],
+        [-66.8, -18.2, -80.9, -95.1],
+        [-72.2, -8.0, -84.3, -96.0],
+        [-76.2, -3.9, -87.2, -96.7],
+        [-79.8, -2.3, -89.5, -97.3],
+        [-82.5, -1.6, -91.4, -97.8],
+        [-84.8, -1.3, -92.9, -98.2],
+        [-86.8, -1.2, -94.2, -98.5],
+        [-88.2, -1.2, -95.2, -98.8],
+        [-89.7, -1.2, -96.1, -99.0],
+        [-90.5, -1.2, -96.8, -99.2],
+        [-65.9, -1.2, -84.3, -99.3],
+        [-48.2, -3.3, -71.5, -94.8],
+        [-57.5, -20.7, -76.6, -95.8],
+        [-65.2, -35.0, -80.8, -96.5],
+        [-71.4, -46.7, -84.3, -97.2],
+        [-76.6, -56.3, -87.1, -97.7],
+        [-80.8, -64.1, -89.4, -98.1],
+        [-84.2, -70.6, -91.3, -98.4],
+        [-87.1, -75.9, -92.9, -98.7],
+        [-89.4, -80.2, -94.2, -98.9],
+        [-91.3, -83.8, -95.2, -99.1],
+        [-92.9, -86.7, -96.1, -99.3],
+        [-94.2, -89.1, -96.8, -99.4],
+        [-95.2, -91.1, -97.4, -99.5],
+    ];
+
+    #[test]
+    fn twice_as_many_runs_look_the_same_to_the_meters() {
+        let differences = meters_of_a_tone().into_iter().zip(METERS_OF_A_TONE).flat_map(|(now, then)| [0, 1, 2, 3].map(|i| (now[i] - then[i]).abs()));
+        let largest = differences.fold(0.0, f32::max);
+        assert!(largest < 0.1, "{largest} dB");
+        for (once, twice) in METERS.into_iter().zip(EVERY_RUN) {
+            assert!(((1.0 - twice).powi(2) - (1.0 - once)).abs() < 1e-6);
+        }
+    }
+
+    /// Feeds output frames `indices` with a full tone or silence.
+    fn feed(chain: &mut EqChain, indices: std::ops::Range<u64>, is_loud: bool) {
+        for index in indices {
+            let sample = if is_loud { (index as f32 * 0.01).sin() * 0.9 } else { 0.0 };
+            chain.process(&mut [sample; 2], index);
+        }
+    }
+
+    #[test]
+    fn each_run_says_when_its_middle_is_heard() {
+        let shared = EqShared::new(EqSettings::default());
+        let mut chain = EqChain::new(shared.clone(), 48_000);
+        chain.begin(5000, 2.0);
+        feed(&mut chain, 5000..5000 + 1024, true);
+        // paused within the buffer: these frames never came
+        feed(&mut chain, 7000..7000 + 1024, true);
+        chain.begin(10_000, 3.0);
+        feed(&mut chain, 10_000..10_000 + 1024, true);
+        let times: Vec<f64> = shared.take_runs().iter().map(|run| run.heard_at).collect();
+        let expected = [2.0 - 1024.0 / 48_000.0, 2.0 + 976.0 / 48_000.0, 3.0 - 1024.0 / 48_000.0];
+        assert!(times.len() == 3 && times.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{times:?}, not {expected:?}");
+        assert!(shared.take_runs().is_empty());
+    }
+
+    #[test]
+    fn runs_that_nobody_takes_do_not_pile_up() {
+        let shared = EqShared::new(EqSettings::default());
+        let mut chain = EqChain::new(shared.clone(), 48_000);
+        chain.begin(0, 1.0);
+        feed(&mut chain, 0..100 * 1024, true);
+        let runs = shared.take_runs();
+        assert_eq!(runs.len(), 16);
+        assert!((runs[15].heard_at - (1.0 + 98.0 * 1024.0 / 48_000.0)).abs() < 1e-6, "{}", runs[15].heard_at);
+        feed(&mut chain, 0..2048, true);
+        shared.clear_meters();
+        assert!(shared.take_runs().is_empty());
+    }
+
+    #[test]
+    fn what_was_forgotten_is_in_no_run_and_the_meters_fall_as_ever() {
+        let shared = EqShared::new(EqSettings::default());
+        let mut analyzer = Analyzer::new(48_000.0);
+        let loudest = |spectrum: [f32; SPEC_BINS]| spectrum.into_iter().fold(-100.0, f32::max);
+        (0..20 * 1024 + 300).for_each(|i| analyzer.push((i as f32 * 0.01).sin(), &shared, || 0.0));
+        assert!(shared.take_runs().iter().any(|run| loudest(run.spectrum) > -10.0));
+        let before = loudest(shared.spectrum());
+        analyzer.forget();
+        (0..2 * 1024).for_each(|_| analyzer.push(0.0, &shared, || 0.0));
+        let runs = shared.take_runs();
+        assert!(runs.len() == 2 && runs.iter().all(|run| loudest(run.spectrum) == -100.0));
+        let expected = before + (-100.0 - before) * 0.18;
+        assert!((loudest(shared.spectrum()) - expected).abs() < 0.1, "{} dB, not {expected}", loudest(shared.spectrum()));
     }
 }

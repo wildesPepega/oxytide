@@ -58,6 +58,7 @@ mod nav;
 mod mpris;
 mod net;
 mod presence;
+mod pulse;
 mod scrobble;
 mod overlay;
 mod system;

@@ -35,6 +35,7 @@ use crate::link;
 use crate::nav::shuffle_with;
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, SearchResults, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
+use crate::pulse::Pulse;
 use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
@@ -470,6 +471,8 @@ pub struct App {
     drawer_lyrics: crate::lyrics::View,
     viz: [f32; VIZ_BARS],
     viz_ref: f32,
+    /// Bass and bands, by the time since [`crate::audio::epoch`] at which they are heard.
+    pulse: Pulse,
     design: Arc<Design>,
     fonts: theme_fonts::ThemeFonts,
     /// Where this frame has drawn what other things keep to.
@@ -719,6 +722,7 @@ impl App {
             drawer_lyrics: crate::lyrics::View::default(),
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
+            pulse: Pulse::default(),
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
             rects: pieces::PieceRects::default(),
@@ -4663,6 +4667,16 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn follow_music(&mut self) {
+        #[cfg(debug_assertions)]
+        if crate::demo::is_silent() {
+            crate::demo::play(&mut self.pulse, self.current.as_ref().map_or(0, |track| track.id), self.position);
+            return;
+        }
+        let now = self.frame_at.saturating_duration_since(crate::audio::epoch()).as_secs_f64();
+        self.pulse.follow(now, &self.eq_shared.take_runs());
+    }
+
     fn draw(&mut self, ctx: &egui::Context) {
         // no vsync there (see `main`): do not draw faster than a screen can show
         if on_wayland() {
@@ -4705,6 +4719,7 @@ impl App {
         } else {
             [0.0; VIZ_BARS]
         };
+        self.follow_music();
         #[cfg(debug_assertions)]
         if self.shot.play {
             self.viz = [0.9, 0.55, 0.75, 0.4, 0.6];
@@ -6375,7 +6390,7 @@ mod debug_shot {
                 }
             }
             // without a real stream nothing feeds the meters: the demo moves them itself
-            let fake_meters = crate::demo::enabled() && self.playing && std::env::var_os("OXYTIDE_DEMO_STREAM").is_none();
+            let fake_meters = crate::demo::is_silent() && self.playing;
             if fake_meters {
                 // moving bars on the "playing" indicators
                 let t = started.elapsed().as_secs_f32();
@@ -6759,6 +6774,24 @@ mod tests {
         let (often, seldom) = (fallen(20, 0.0165), fallen(10, 0.033));
         assert!((often - 4.0 * 0.33).abs() < 0.01 && (often - seldom).abs() < 0.01, "{often} and {seldom} dB");
         assert!(fallen(1, 0.5) <= 4.0 / 60.0 + 0.01, "it jumps after a pause");
+    }
+
+    #[test]
+    fn the_app_follows_the_music_without_drawing_more_often() {
+        let mut test = test_app::TestApp::new(egui::vec2(1080.0, 720.0));
+        test.open_songs(4);
+        // until what comes to an end by itself no longer draws at full speed
+        for _ in 0..60 {
+            test.frame(vec![]);
+        }
+        let now = crate::audio::epoch().elapsed().as_secs_f64();
+        for ago in [0.5, 0.45, 0.4, 0.35, 0.3, 0.25] {
+            test.app.eq_shared.add_run(crate::eq::Run { heard_at: now - ago, spectrum: [-20.0; crate::eq::SPEC_BINS] });
+        }
+        let repaint = test.frame(vec![]).repaint;
+        assert!(test.app.pulse.kick(0.25) > 0.3, "{}", test.app.pulse.kick(0.25));
+        // as the playing bars ask for it
+        assert!(repaint > Duration::from_millis(32), "{repaint:?}");
     }
 
     #[test]

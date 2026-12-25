@@ -224,16 +224,19 @@ impl Mixer {
         }
     }
 
-    /// A callback begins; the output frame it begins with.
-    fn begin(&self) -> u64 {
+    /// A callback begins, `at_ns` after the epoch: its buffer of `buffer` frames is heard
+    /// `latency_ns` later.
+    fn begin(&mut self, at_ns: u64, latency_ns: u64, buffer: u64) -> ClockSnap {
         self.clock.begin();
-        self.index
+        let snap = ClockSnap { frames: self.index, at_ns, latency_ns, buffer };
+        let rate = self.eq.sample_rate() as u32;
+        self.eq.begin(self.index, at_ns.saturating_add(super::latency_ns(snap, rate)) as f64 / 1e9);
+        snap
     }
 
-    /// The callback that began at frame `start` is done: its buffer of `buffer` frames is heard
-    /// `latency_ns` after the callback ran (`at_ns` after the epoch).
-    fn end(&self, start: u64, at_ns: u64, latency_ns: u64, buffer: u64) {
-        self.clock.end(ClockSnap { frames: start, at_ns, latency_ns, buffer });
+    /// The callback that began with `snap` is done.
+    fn end(&self, snap: ClockSnap) {
+        self.clock.end(snap);
     }
 
     fn retire(&mut self, slot: Slot) {
@@ -273,6 +276,7 @@ impl Mixer {
                     // a planned start begins it exactly where it was put
                     if self.paused {
                         self.pause_gain = 0.0;
+                        self.eq.forget();
                     }
                     if let Some(old) = self.current.replace(slot) {
                         self.retire(old);
@@ -401,7 +405,7 @@ impl Mixer {
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed)) * self.pause_gain;
         mix[0] *= volume;
         mix[1] *= volume;
-        self.eq.process(&mut mix);
+        self.eq.process(&mut mix, i);
         mix
     }
 
@@ -499,7 +503,7 @@ where
                 let latency_ns = stamp.playback.duration_since(&stamp.callback).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(0));
                 // set when the stream was opened, so this only reads it
                 let at_ns = EPOCH.get().map_or(0, |e| u64::try_from(Instant::now().saturating_duration_since(*e).as_nanos()).unwrap_or(0).max(1));
-                let start = mixer.begin();
+                let snap = mixer.begin(at_ns, latency_ns, (out.len() / channels) as u64);
                 mixer.commands();
                 for frame in out.chunks_exact_mut(channels) {
                     let [l, r] = mixer.frame();
@@ -514,7 +518,7 @@ where
                     }
                 }
                 mixer.publish();
-                mixer.end(start, at_ns, latency_ns, (out.len() / channels) as u64);
+                mixer.end(snap);
             },
             move |e| {
                 if broken.load(Ordering::Relaxed) {
@@ -619,14 +623,19 @@ mod tests {
 
     /// A mixer without a device, with a deck of `frames` frames of full-scale samples.
     fn mixer(frames: usize) -> (Mixer, rtrb::Producer<MixCmd>, Arc<OutClock>) {
+        let (mixer, tx, clock, _) = mixer_of(frames, |_| 0.5);
+        (mixer, tx, clock)
+    }
+
+    fn mixer_of(frames: usize, sample: fn(usize) -> f32) -> (Mixer, rtrb::Producer<MixCmd>, Arc<OutClock>, Arc<EqShared>) {
         let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(64);
         let (ev_tx, _ev_rx) = rtrb::RingBuffer::new(64);
         let clock = Arc::new(OutClock::default());
         let eq = crate::eq::EqShared::new(crate::eq::EqSettings::default());
-        let mut m = Mixer::new(cmd_rx, ev_tx, Arc::new(AtomicU32::new(1.0f32.to_bits())), Arc::new(AtomicBool::new(true)), EqChain::new(eq, 48_000), clock.clone());
+        let mut m = Mixer::new(cmd_rx, ev_tx, Arc::new(AtomicU32::new(1.0f32.to_bits())), Arc::new(AtomicBool::new(true)), EqChain::new(eq.clone(), 48_000), clock.clone());
         let (mut producer, consumer) = rtrb::RingBuffer::new(frames * 2);
-        for _ in 0..frames * 2 {
-            let _ = producer.push(0.5f32);
+        for i in 0..frames * 2 {
+            let _ = producer.push(sample(i / 2));
         }
         let status = Arc::new(crate::audio::decode::Status::default());
         let slot = Slot::new(1, consumer, Arc::new(AtomicU64::new(0)), status, 1.0);
@@ -636,7 +645,7 @@ mod tests {
         let _ = tx.push(MixCmd::Pause(true));
         let _ = tx.push(MixCmd::Start(slot));
         m.commands();
-        (m, tx, clock)
+        (m, tx, clock, eq)
     }
 
     #[test]
@@ -693,15 +702,80 @@ mod tests {
     fn each_callback_stamps_the_clock() {
         let (mut m, _tx, clock) = mixer(8192);
         for at in [1_000_000_000, 1_010_000_000] {
-            let start = m.begin();
+            let snap = m.begin(at, 21_000_000, 512);
             for _ in 0..512 {
                 m.frame();
             }
             m.publish();
-            m.end(start, at, 21_000_000, 512);
+            m.end(snap);
         }
         // the last buffer began at frame 512
         assert_eq!(clock.read(), ClockSnap { frames: 512, at_ns: 1_010_000_000, latency_ns: 21_000_000, buffer: 512 });
+    }
+
+    /// 60 Hz.
+    fn bass(frame: usize) -> f32 {
+        (frame as f32 * 60.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.8
+    }
+
+    #[test]
+    fn a_beat_is_dated_by_when_it_is_heard() {
+        // no latency reported: a buffer's length stands in
+        for (reported, latency) in [(60_000_000, 0.06), (0, 2048.0 / 48_000.0)] {
+            let (mut m, mut tx, _, eq) = mixer_of(48_000, |frame| if frame < 10_000 { 0.0 } else { bass(frame) });
+            let _ = tx.push(MixCmd::Pause(false));
+            let mut pulse = crate::pulse::Pulse::default();
+            for callback in 0..10 {
+                let at_ns = 1_000_000_000 + callback * 2048 * 1_000_000_000 / 48_000;
+                let snap = m.begin(at_ns, reported, 2048);
+                m.commands();
+                (0..2048).for_each(|_| {
+                    m.frame();
+                });
+                m.publish();
+                m.end(snap);
+                pulse.follow(at_ns as f64 / 1e9, &eq.take_runs());
+            }
+            let heard = 1.0 + latency + 10_000.0 / 48_000.0;
+            let mut seen = heard - 0.2;
+            loop {
+                pulse.follow(seen, &[]);
+                if pulse.kick(0.0) > 0.5 || seen > heard + 0.3 {
+                    break;
+                }
+                seen += 0.001;
+            }
+            assert!((0.0..0.03).contains(&(seen - heard)), "seen {} s after it was heard", seen - heard);
+        }
+    }
+
+    #[test]
+    fn a_song_put_in_during_a_pause_starts_without_the_beats_of_the_last_one() {
+        let loudest = |eq: &EqShared| eq.take_runs().iter().flat_map(|run| run.spectrum).fold(-100.0, f32::max);
+        let (mut m, mut tx, _, eq) = mixer_of(48_000, bass);
+        let run = |m: &mut Mixer| {
+            let snap = m.begin(1_000_000_000, 0, 8192);
+            m.commands();
+            (0..8192).for_each(|_| {
+                m.frame();
+            });
+            m.end(snap);
+        };
+        let _ = tx.push(MixCmd::Pause(false));
+        run(&mut m);
+        assert!(loudest(&eq) > -40.0);
+        let _ = tx.push(MixCmd::Pause(true));
+        run(&mut m);
+        let _ = loudest(&eq);
+        // a silent song
+        let (mut producer, consumer) = rtrb::RingBuffer::new(32_768);
+        while producer.push(0.0f32).is_ok() {}
+        let _ = tx.push(MixCmd::Start(Slot::new(2, consumer, Arc::default(), Arc::default(), 1.0)));
+        let _ = tx.push(MixCmd::Pause(false));
+        run(&mut m);
+        // the limiter still had the last 2 ms of the fade
+        let heard = loudest(&eq);
+        assert!(heard < -50.0, "{heard} dB");
     }
 
     #[test]

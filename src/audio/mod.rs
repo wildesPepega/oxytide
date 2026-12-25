@@ -44,6 +44,7 @@ pub use decode::tests::wav as test_wav;
 #[cfg(test)]
 pub use stream::tests::serve as test_server;
 use decode::Feed;
+pub use output::epoch;
 use output::{ClockSnap, MixCmd, MixEv, Output, Slot};
 
 /// How loud a song is mastered (from TIDAL), for volume normalization.
