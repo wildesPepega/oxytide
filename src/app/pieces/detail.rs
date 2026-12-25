@@ -59,9 +59,6 @@ impl App {
     pub(super) fn cover_with_effects(&mut self, ui: &mut egui::Ui, piece: &Piece, track: &Track) {
         let cover_rect = ui.max_rect();
         let big = track.cover_url(picture_size(cover_rect));
-        if let Some(url) = &big {
-            self.request_cover(url);
-        }
         let url = match &big {
             Some(u) if self.textures.contains_key(u) => Some(u.clone()),
             _ => track.cover_url(COVER_NOW),
@@ -118,7 +115,7 @@ impl App {
     }
 
     /// Asks for the lyrics and credits of a song that has not been shown yet.
-    fn load_track_info(&mut self) {
+    pub(super) fn load_track_info(&mut self) {
         let id = self.current.as_ref().map(|t| t.id);
         if self.info_for != id {
             self.info_for = id;

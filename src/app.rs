@@ -141,6 +141,11 @@ fn overlay_brief(t: &Track) -> crate::overlay::Brief {
 enum PlAction {
     Open,
     Play,
+    Shuffle,
+    /// To the end of the queue.
+    Queue,
+    /// Keep it for offline, or let it go.
+    Download(bool),
     Share(ShareTarget),
     /// Title, description and cover.
     Edit,
@@ -164,6 +169,8 @@ struct CardState {
     own: bool,
     /// Albums and artists can be shared as a linkhop link.
     shareable: bool,
+    /// Whether it is kept for offline, or `None` if it cannot be.
+    download: Option<bool>,
     bars: [f32; VIZ_BARS],
 }
 
@@ -312,7 +319,8 @@ pub struct App {
     list_sort: ListSort,
     liked_ids: HashSet<u64>,
     playing_from: Option<String>,
-    pending_play: Option<String>,
+    /// What to do with playlists as soon as their songs are there, in the order it was chosen.
+    pending: Vec<(Playlist, PlAction)>,
     /// Saved songs, for playing without a connection.
     downloads: crate::download::Downloads,
     /// Requests fail for lack of a connection: only saved songs play.
@@ -412,6 +420,8 @@ pub struct App {
     drawer: Option<pieces::Drawer>,
     /// What the drawer shows, also while it slides out.
     drawer_content: Option<pieces::Drawer>,
+    wall: pieces::Wall,
+    pointed: Option<pieces::Pointed>,
     /// The cursor belongs in the search field as soon as a view is drawn.
     search_wanted: bool,
     /// Sidebar animation: 0 = covers only, 1 = with names.
@@ -648,7 +658,7 @@ impl App {
             list_sort: ListSort::Original,
             liked_ids: HashSet::new(),
             playing_from: None,
-            pending_play: None,
+            pending: Vec::new(),
             downloads,
             offline: false,
             offline_probe: Instant::now(),
@@ -713,6 +723,7 @@ impl App {
             queue_open: false,
             drawer: None,
             drawer_content: None,
+            wall: pieces::Wall::default(),
             search_wanted: false,
             sidebar_t: 0.0,
             search_popup: None,
@@ -740,6 +751,7 @@ impl App {
             rects: pieces::PieceRects::default(),
             main_has_large_cover: false,
             wants: Vec::new(),
+            pointed: None,
             draws_view: false,
             settings_tab: SettingsTab::Playback,
             themes,
@@ -966,9 +978,8 @@ impl App {
                         self.liked_count = Some(tracks.len());
                         self.liked_ids = tracks.iter().map(|t| t.id).collect();
                     }
-                    if self.pending_play.as_deref() == Some(uuid.as_str()) {
-                        self.pending_play = None;
-                        self.play_collection_tracks(tracks.clone(), Some(uuid.clone()));
+                    for (pl, action) in self.take_pending(&uuid) {
+                        self.use_tracks(&pl, action, tracks.clone());
                     }
                     if let Some(open) = &mut self.open_playlist {
                         if open.uuid == uuid {
@@ -977,6 +988,7 @@ impl App {
                         }
                     }
                 }
+                Ev::TracksFailed { uuid, message } => self.tracks_failed(&uuid, message),
                 Ev::AlbumMeta { id, meta } => self.album_meta_known(id, meta),
                 Ev::ArtistPicture { id, picture } => self.artist_picture_known(id, picture),
                 Ev::PreloadFailed { track_id } => self.preload_failed(track_id),
@@ -1107,26 +1119,28 @@ impl App {
                         self.toast("Your TIDAL session has expired. Please sign in again.".into());
                     }
                 }
-                Ev::Error(message) => {
-                    // (not `self.loading`: an unrelated failure, say of a search, must not drop the
-                    // song that is loading right now; a failed stream comes as `StreamFailed`)
-                    if self.import.as_ref().is_some_and(|s| !s.loaded) {
-                        // reading the playlist failed: leave the import view
-                        self.import = None;
-                        if self.view == View::Import {
-                            self.go_back();
-                        }
-                    }
-                    self.login_busy = false;
-                    self.playlists_loading = false;
-                    self.search_loading = false;
-                    if let Some(open) = &mut self.open_playlist {
-                        open.loading = false;
-                    }
-                    self.toast(message);
-                }
+                Ev::Error(message) => self.request_failed(message),
             }
         }
+    }
+
+    fn request_failed(&mut self, message: String) {
+        // (not `self.loading`: an unrelated failure, say of a search, must not drop the
+        // song that is loading right now; a failed stream comes as `StreamFailed`)
+        if self.import.as_ref().is_some_and(|s| !s.loaded) {
+            // reading the playlist failed: leave the import view
+            self.import = None;
+            if self.view == View::Import {
+                self.go_back();
+            }
+        }
+        self.login_busy = false;
+        self.playlists_loading = false;
+        self.search_loading = false;
+        if let Some(open) = &mut self.open_playlist {
+            open.loading = false;
+        }
+        self.toast(message);
     }
 
     fn handle_audio_events(&mut self) {
@@ -1366,9 +1380,13 @@ impl App {
     }
 
     fn play_tracks(&mut self, tracks: Vec<Track>, index: usize, source: Option<String>) {
-        if tracks.is_empty() {
-            return;
+        if !tracks.is_empty() {
+            self.forget_pending_music();
+            self.start_tracks(tracks, index, source);
         }
+    }
+
+    fn start_tracks(&mut self, tracks: Vec<Track>, index: usize, source: Option<String>) {
         if self.in_jam() {
             return self.jam_play(tracks, index);
         }
@@ -1387,8 +1405,12 @@ impl App {
     /// Start a whole playlist/album from its beginning, or, with shuffle on,
     /// from a random track.
     fn play_collection_tracks(&mut self, tracks: Vec<Track>, source: Option<String>) {
-        let start = if self.shuffle_on() { random_below(tracks.len()) } else { 0 };
+        let start = self.start_among(tracks.len());
         self.play_tracks(tracks, start, source);
+    }
+
+    fn start_among(&self, count: usize) -> usize {
+        if self.shuffle_on() { random_below(count) } else { 0 }
     }
 
     fn set_liked(&mut self, track_id: u64, liked: bool) {
@@ -1413,11 +1435,9 @@ impl App {
         match action {
             TrackAction::Play => self.play_single(track),
             TrackAction::SetLiked(liked) => self.set_liked(track.id, liked),
-            TrackAction::AddToPlaylist { uuid, title } => self.net.send(Cmd::AddToPlaylist {
-                uuid,
-                title,
-                track_id: track.id,
-            }),
+            TrackAction::AddToPlaylist { uuid, title } => {
+                self.net.send(Cmd::AddToPlaylist { uuid, title, track_id: track.id });
+            }
             TrackAction::Share(target) => {
                 self.share_url(format!("https://tidal.com/track/{}", track.id), target);
             }
@@ -1470,7 +1490,7 @@ impl App {
     /// Play one track on its own; TIDAL's radio then keeps the music going.
     fn play_single(&mut self, track: Track) {
         if self.in_jam() {
-            return self.jam_play(vec![track], 0);
+            return self.play_tracks(vec![track], 0, None);
         }
         self.radio_for = Some(track.id);
         self.net.send(Cmd::Radio { track_id: track.id });
@@ -1516,6 +1536,26 @@ impl App {
         }
     }
 
+    /// Puts a whole playlist at the end of the queue, or plays it if there is no queue.
+    fn queue_all(&mut self, tracks: Vec<Track>, source: Option<String>) {
+        if self.in_jam() {
+            return self.jam_insert(tracks, false);
+        }
+        if self.queue.is_empty() {
+            // Not chosen to be heard at once: a list that waits to be played still comes.
+            let start = self.start_among(tracks.len());
+            return self.start_tracks(tracks, start, source);
+        }
+        let from = self.queue.len();
+        let was_shuffled = self.shuffled();
+        self.queue.extend(tracks);
+        if was_shuffled {
+            self.shuffle_in(from);
+        } else if self.cfg.shuffle {
+            self.rebuild_shuffle(self.queue_index);
+        }
+    }
+
     /// Drop an upcoming track (never the current one).
     fn queue_remove(&mut self, idx: usize) {
         if idx == self.queue_index || idx >= self.queue.len() {
@@ -1551,6 +1591,7 @@ impl App {
         if idx >= self.queue.len() {
             return;
         }
+        self.forget_pending_music();
         if self.in_jam() {
             return self.jam_jump(idx);
         }
@@ -1854,6 +1895,9 @@ impl App {
         }
         match self.nav().next() {
             Some((i, pos)) => {
+                if !auto {
+                    self.forget_pending_music();
+                }
                 if let Some(pos) = pos {
                     self.shuffle_pos = pos;
                 }
@@ -1893,6 +1937,7 @@ impl App {
         }
         match self.nav().previous() {
             Some((i, pos)) => {
+                self.forget_pending_music();
                 if let Some(pos) = pos {
                     self.shuffle_pos = pos;
                 }
@@ -1900,7 +1945,10 @@ impl App {
                 self.start_current();
             }
             // already at the beginning of the queue: play this track again from its start
-            None if self.finished || self.loading.is_some() => self.start_current(),
+            None if self.finished || self.loading.is_some() => {
+                self.forget_pending_music();
+                self.start_current();
+            }
             None => self.seek(0.0),
         }
     }
@@ -1911,6 +1959,9 @@ impl App {
         }
         if self.current.is_none() {
             return;
+        }
+        if !self.playing {
+            self.forget_pending_music();
         }
         if self.finished {
             self.start_current();
@@ -2004,7 +2055,7 @@ impl App {
         }
         if pressed(Modifiers::NONE, Key::F) && self.current.is_some() {
             let opens = !self.now_open;
-            self.show_page();
+            self.show_view();
             self.now_open = opens;
         }
     }
@@ -2062,6 +2113,12 @@ impl App {
 
     /// Takes away what lies over the page.
     fn show_page(&mut self) {
+        self.close_wall();
+        self.show_view();
+    }
+
+    /// Takes away what lies over the main view.
+    fn show_view(&mut self) {
         self.now_open = false;
         self.drawer = None;
         self.profile_menu_open = false;
@@ -2087,6 +2144,8 @@ impl App {
         if let Some(loc) = self.history.pop() {
             self.forward_history.push(self.current_loc());
             self.restore_loc(loc);
+        } else if !self.shows_detail() {
+            self.close_wall();
         }
     }
 
@@ -2111,9 +2170,10 @@ impl App {
                 self.open_playlist = None;
             }
             Loc::Playlist(open) => {
-                self.request_collection(&open.uuid);
+                let uuid = open.uuid.clone();
                 self.open_playlist = Some(open);
                 self.view = View::Playlists;
+                self.request_collection(&uuid);
             }
             Loc::Import(job) if self.import.as_ref().is_some_and(|state| state.job == job) => {
                 self.view = View::Import;
@@ -2143,6 +2203,7 @@ impl App {
         }
         // Not `show_page`: a search starts a moment after the last letter and closes no menu opened since.
         (self.now_open, self.drawer) = (false, None);
+        self.close_wall();
         self.view = View::Search;
         self.open_playlist = None;
     }
@@ -2309,20 +2370,21 @@ impl App {
                 urls.extend(next.cover_url(750));
             }
         }
-        urls.extend(self.playlists.iter().filter_map(super::model::Playlist::cover_url));
-        for (_, list) in &self.home {
-            urls.extend(list.iter().filter_map(super::model::Playlist::cover_url));
+        // An open wall asks for those in sight, and more than there is room for would push them out.
+        if self.wall.t < 1.0 {
+            urls.extend(self.playlists.iter().filter_map(super::model::Playlist::cover_url));
+            for (_, list) in &self.home {
+                urls.extend(list.iter().filter_map(super::model::Playlist::cover_url));
+            }
         }
         if let Some(open) = &self.open_playlist {
             urls.extend(open.cover.clone());
-            let songs = if self.rows == Rows::Text { 60 } else { 0 };
-            urls.extend(open.tracks.iter().take(songs).filter_map(|t| t.cover_url(COVER_ROW)));
+            urls.extend(open.tracks.iter().take(60).filter_map(|t| t.cover_url(COVER_ROW)));
         }
         if self.view == View::Artist {
             if let Some(page) = self.current_artist.and_then(|id| self.artist_pages.get(&id)) {
                 urls.extend(page.artist.picture_url(320));
-                let songs = if self.rows == Rows::Text { 10 } else { 0 };
-                urls.extend(page.top_tracks.iter().take(songs).filter_map(|t| t.cover_url(COVER_ROW)));
+                urls.extend(page.top_tracks.iter().take(10).filter_map(|t| t.cover_url(COVER_ROW)));
                 for list in [&page.albums, &page.eps, &page.singles, &page.compilations] {
                     urls.extend(list.iter().take(24).filter_map(|a| a.cover_url(320)));
                 }
@@ -2881,6 +2943,8 @@ impl App {
 
     fn logout(&mut self) {
         self.drawer = None;
+        self.wall = pieces::Wall::default();
+        self.pending.clear();
         self.jam_leave(None);
         self.cfg.access_token.clear();
         self.cfg.refresh_token.clear();
@@ -3043,7 +3107,7 @@ impl App {
             self.go_home();
         } else if open_library {
             self.profile_menu_open = false;
-            self.open_drawer(pieces::Drawer::Library);
+            self.open_wall();
         } else if search {
             self.profile_menu_open = false;
             self.focus_search(ctx);
@@ -3519,30 +3583,101 @@ impl App {
             .collect()
     }
 
-    fn request_collection(&self, uuid: &str) {
-        if uuid == LIKED_UUID {
-            self.net.send(Cmd::LoadFavorites);
-        } else {
-            self.net.send(Cmd::LoadPlaylist { uuid: uuid.to_string() });
+    fn request_collection(&mut self, uuid: &str) {
+        let cmd = if uuid == LIKED_UUID { Cmd::LoadFavorites } else { Cmd::LoadPlaylist { uuid: uuid.to_string() } };
+        if !self.net.send(cmd) {
+            self.tracks_failed(uuid, "too much is going on, try again in a moment".into());
         }
     }
 
-    /// Start (or pause/resume) a whole playlist, album or mix.
-    fn play_collection(&mut self, pl: &Playlist) {
-        if self.playing_from.as_deref() == Some(pl.uuid.as_str()) {
-            self.toggle_play();
+    fn tracks_failed(&mut self, uuid: &str, message: String) {
+        let waiting = self.take_pending(uuid);
+        self.request_failed(match waiting.first() {
+            Some((pl, _)) => format!("Could not load “{}”: {message}", pl.title),
+            None => message,
+        });
+    }
+
+    fn take_pending(&mut self, uuid: &str) -> Vec<(Playlist, PlAction)> {
+        self.pending.extract_if(.., |(pl, _)| pl.uuid == uuid).collect()
+    }
+
+    /// Music that is started by hand is what the user wants to hear, not a list that is still to come.
+    fn forget_pending_music(&mut self) {
+        self.pending.retain(|(_, action)| !matches!(action, PlAction::Play | PlAction::Shuffle));
+    }
+
+    /// Does what needs the songs of a playlist, album or mix, at once or as soon as they are loaded.
+    fn with_tracks_of(&mut self, pl: Playlist, action: PlAction) {
+        let is_requested = self.pending.iter().any(|(waiting, _)| waiting.uuid == pl.uuid);
+        if matches!(action, PlAction::Play | PlAction::Shuffle) {
+            self.forget_pending_music();
+        }
+        let known = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
+            .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()))
+            .filter(|tracks| !tracks.is_empty());
+        // What was read may be old, and what is kept follows only what is loaded.
+        let is_wanted = known.is_none() || (matches!(action, PlAction::Download(_)) && !self.offline);
+        if known.is_none() && !self.pending.iter().any(|(waiting, what)| waiting.uuid == pl.uuid && *what == action) {
+            self.pending.push((pl.clone(), action));
+        }
+        if is_wanted && !is_requested {
+            self.request_collection(&pl.uuid);
+        }
+        if let Some(tracks) = known {
+            self.use_tracks(&pl, action, tracks);
+        }
+    }
+
+    fn use_tracks(&mut self, pl: &Playlist, action: PlAction, mut tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            if action != PlAction::Play {
+                self.toast(format!("“{}” has no songs", pl.title));
+            }
             return;
         }
-        if let Some(tracks) = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
-            .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()))
-        {
-            if !tracks.is_empty() {
-                self.play_collection_tracks(tracks, Some(pl.uuid.clone()));
-                return;
+        let source = Some(pl.uuid.clone());
+        match action {
+            PlAction::Shuffle => {
+                if self.in_jam() && self.jam_room_for(tracks.len()) == 0 {
+                    return;
+                }
+                if !self.shuffle_on() {
+                    self.toggle_shuffle();
+                }
+                if self.in_jam() {
+                    // A jam plays what is added in the order it comes in, also with shuffle on.
+                    shuffle_with(&mut tracks, clock_seed());
+                    self.play_tracks(tracks, 0, source);
+                } else {
+                    self.play_collection_tracks(tracks, source);
+                }
             }
+            PlAction::Queue => {
+                // First, because a jam may have something to say about it.
+                self.toast("Added to queue".into());
+                self.queue_all(tracks, source);
+            }
+            PlAction::Download(_) => self.keep_collection(&pl.uuid, &pl.title, pl.cover_url(), tracks),
+            _ => self.play_collection_tracks(tracks, source),
         }
-        self.pending_play = Some(pl.uuid.clone());
-        self.request_collection(&pl.uuid);
+    }
+
+    fn keep_collection(&mut self, uuid: &str, title: &str, cover: Option<String>, tracks: Vec<Track>) {
+        self.downloads.keep(crate::download::store::Collection {
+            kind: collection_kind(uuid).into(),
+            id: uuid.into(),
+            title: title.into(),
+            cover,
+            tracks,
+        });
+        self.toast(format!("Downloading “{title}”"));
+    }
+
+    fn forget_collection(&mut self, uuid: &str) {
+        self.pending.retain(|(pl, action)| pl.uuid != uuid || !matches!(action, PlAction::Download(_)));
+        self.downloads.forget(collection_kind(uuid), uuid);
+        self.toast("Download removed".into());
     }
 
     fn apply_pl_action(&mut self, pl: Playlist, action: PlAction) {
@@ -3559,7 +3694,9 @@ impl App {
                     self.share_url(format!("https://tidal.com/{kind}/{id}"), target);
                 }
             }
-            PlAction::Play => self.play_collection(&pl),
+            PlAction::Play if self.playing_from.as_ref() == Some(&pl.uuid) => self.toggle_play(),
+            PlAction::Download(false) => self.forget_collection(&pl.uuid),
+            PlAction::Play | PlAction::Shuffle | PlAction::Queue | PlAction::Download(true) => self.with_tracks_of(pl, action),
             PlAction::Edit => {
                 self.cover_preview = None;
                 let current = pl.cover_url();
@@ -3787,6 +3924,7 @@ impl App {
             }
             Some(Dialog::Delete { uuid, .. }) => {
                 self.playlists.retain(|p| p.uuid != uuid);
+                self.take_pending(&uuid);
                 if self.open_playlist.as_ref().is_some_and(|o| o.uuid == uuid) {
                     self.open_playlist = None;
                 }
@@ -3810,6 +3948,7 @@ impl App {
             playing: self.playing,
             own: self.playlists.iter().any(|p| p.uuid == uuid),
             shareable: uuid.starts_with("album:") || uuid.starts_with("artist:"),
+            download: (self.downloads.signed_in() && !uuid.starts_with("artist:")).then(|| self.downloads.collection(collection_kind(uuid), uuid).is_some()),
             bars: self.viz,
         }
     }
@@ -3996,8 +4135,7 @@ impl App {
             Some((saved, total)) => {
                 let (icon, label) = if saved >= total { (icons::CHECK_CIRCLE, "Downloaded".to_string()) } else { (icons::DOWNLOAD_SIMPLE, format!("Downloading {saved}/{total}")) };
                 if action_button(ui, icon, &label, false).on_hover_text("Click to remove the download").clicked() {
-                    self.downloads.forget(kind, &open.uuid);
-                    self.toast("Download removed".into());
+                    self.forget_collection(&open.uuid);
                 }
                 if saved < total {
                     ui::repaint_in(ui.ctx(), Duration::from_millis(500));
@@ -4005,14 +4143,7 @@ impl App {
             }
             None => {
                 if !open.loading && !open.tracks.is_empty() && action_button(ui, icons::DOWNLOAD_SIMPLE, "Download", false).clicked() {
-                    self.downloads.keep(crate::download::store::Collection {
-                        kind: kind.into(),
-                        id: open.uuid.clone(),
-                        title: open.title.clone(),
-                        cover: open.cover.clone(),
-                        tracks: open.tracks.clone(),
-                    });
-                    self.toast(format!("Downloading “{}”", open.title));
+                    self.keep_collection(&open.uuid, &open.title, open.cover.clone(), open.tracks.clone());
                 }
             }
         }
@@ -4027,6 +4158,7 @@ impl App {
     }
 
     fn open_rewind(&mut self, year: Option<i32>) {
+        self.show_page();
         if self.view != View::Rewind {
             self.push_history();
         }
@@ -4764,6 +4896,7 @@ impl eframe::App for App {
         self.follow_chosen_theme(ctx);
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
+            self.tidy_flood(ctx);
             self.check_font_texture(ctx);
         }
     }
@@ -4810,10 +4943,12 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
                 self.profile_menu_open = false;
-            } else if self.drawer.is_none() {
-                self.now_open &= !self.shows_detail();
-            } else {
+            } else if self.drawer.is_some() {
                 self.drawer = None;
+            } else if self.shows_detail() {
+                self.now_open = false;
+            } else {
+                self.close_wall();
             }
         }
         self.viz = if self.playing {
@@ -5463,9 +5598,7 @@ fn track_row(
     };
     // an open menu stays while its song scrolls out of view
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
-        if ctx.rows == Rows::Text {
-            want_cover_ahead(ui, rect, track, want);
-        }
+        want_cover_ahead(ui, rect, track, want);
         return resp;
     }
     let url = track.cover_url(COVER_ROW);
@@ -5870,6 +6003,13 @@ fn liked_art(ui: &mut egui::Ui, size: f32) -> egui::Response {
     resp
 }
 
+/// The font texture keeps every size that a letter was drawn in. A tile of the wall can be large and changes
+/// with the window, so its heart grows in steps and ends at 200 pixels.
+fn heart_size(cover: f32, pixels_per_point: f32) -> f32 {
+    let size = cover * 0.46;
+    if size <= 67.0 { size } else { ((size / 8.0).floor() * 8.0).min(200.0 / pixels_per_point) }
+}
+
 /// The "liked songs" tile (the wallpaper's colours) with a heart, with rounded corners
 /// like every other cover (so hover overlays line up with it).
 /// `dim`: black overlay strength (0‥255), baked into the colours so it covers
@@ -5920,7 +6060,7 @@ fn paint_liked_art(ui: &egui::Ui, rect: egui::Rect, radius: egui::CornerRadius, 
     }
     painter.add(egui::Shape::mesh(mesh));
     let heart = look().ink_on_cover(look().on_accent, color_at(rect.center(), 0));
-    ui::paint_icon(painter, rect.center(), icons::HEART, rect.width() * 0.46, heart, ui::fill_family());
+    ui::paint_icon(painter, rect.center(), icons::HEART, heart_size(rect.width(), ui.pixels_per_point()), heart, ui::fill_family());
 }
 
 /// Round play/pause button drawn over covers.
@@ -5996,9 +6136,19 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
         *action = Some(PlAction::Play);
         ui.close_menu();
     }
-    if ui.button(format!("{}  Open", icons::FOLDER_OPEN)).clicked() {
-        *action = Some(PlAction::Open);
-        ui.close_menu();
+    let mut entry = |icon: &str, label: &str, chosen: PlAction| {
+        if ui.button(format!("{icon}  {label}")).clicked() {
+            *action = Some(chosen);
+            ui.close_menu();
+        }
+    };
+    entry(icons::SHUFFLE, "Shuffle", PlAction::Shuffle);
+    entry(icons::PLUS, "Add to queue", PlAction::Queue);
+    entry(icons::FOLDER_OPEN, "Open", PlAction::Open);
+    match st.download {
+        Some(true) => entry(icons::TRASH, "Remove download", PlAction::Download(false)),
+        Some(false) => entry(icons::DOWNLOAD_SIMPLE, "Download", PlAction::Download(true)),
+        None => {}
     }
     if st.shareable {
         ui.separator();
@@ -6368,6 +6518,8 @@ mod debug_shot {
         pub profile: bool,
         /// `OXYTIDE_SHOT_SIDEBAR=open|closed`
         pub sidebar: Option<bool>,
+        /// `OXYTIDE_SHOT_WALL=<0..1>`: open the wall this far.
+        pub wall: Option<f32>,
         pub started: Option<Instant>,
         pub requested: bool,
         pub prepared: bool,
@@ -6393,6 +6545,7 @@ mod debug_shot {
                 artist: std::env::var("OXYTIDE_SHOT_ARTIST").ok().and_then(|v| v.parse().ok()),
                 profile: std::env::var("OXYTIDE_SHOT_PROFILE").is_ok(),
                 sidebar: std::env::var("OXYTIDE_SHOT_SIDEBAR").ok().map(|v| v == "open"),
+                wall: std::env::var("OXYTIDE_SHOT_WALL").ok().and_then(|v| v.parse().ok()),
                 ..Default::default()
             }
         }
@@ -6485,6 +6638,7 @@ mod debug_shot {
                 self.now_open = self.shot.now;
                 self.queue_open = self.shot.queue;
                 self.profile_menu_open = self.shot.profile;
+                self.wall.is_open |= self.shot.wall.is_some();
                 // `OXYTIDE_SHOT_JAMTAB`: the queue panel on its jam tab (once a jam is on)
                 self.jam_tab = std::env::var_os("OXYTIDE_SHOT_JAMTAB").is_some();
                 match std::env::var("OXYTIDE_SHOT_DIALOG").as_deref() {

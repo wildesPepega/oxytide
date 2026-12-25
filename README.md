@@ -90,7 +90,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | Ctrl + F or / | Search |
 | Ctrl + , | Settings |
 | F | Open or leave the full-screen player |
-| Esc | Close what is on top: a menu, the drawer, the full-screen player |
+| Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists |
 
 The keys work anywhere in the window, except while you type in a field.
 
@@ -137,6 +137,10 @@ Debug builds have a demo mode with made-up music: `OXYTIDE_DEMO=1`. Use throwawa
 Oxytide can be restyled with **themes**: small text files, no code. A theme can change a few colours, or be a whole design with its own arrangement, fonts and corners. Two designs are built in: Glass, the look Oxytide starts with, and **Flood**, which shows the window in two colours from the cover. In Flood, the light one floods the window from the left as the song goes on, and its edge moves with the music. With *Settings → Appearance → Motion* on *Calm*, the edge is a straight line. Flood needs OpenGL 3.3 or OpenGL ES 3.0 and looks like Glass without it.
 
 *Copy this theme* in *Settings → Appearance* gives you one to start from, and changes show up when you save the file. [API.md](API.md#whole-designs) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has more themes.
+
+<p align="center">
+  <img src="docs/screenshots/flood-playlists.jpg" width="70%" alt="Flood with the playlists open as a wall of covers; the large title names the one under the mouse">
+</p>
 
 <p align="center">
   <img src="docs/screenshots/board.jpg" width="70%" alt="Board, a theme file from the examples: light and square, with the player bar at the top and the playlists on the right">

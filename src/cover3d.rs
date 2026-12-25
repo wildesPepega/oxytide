@@ -1440,7 +1440,10 @@ pub unsafe fn compile(gl: &glow::Context, header: &str, vertex: &str, fragment: 
             gl.compile_shader(shader);
             if !gl.get_shader_compile_status(shader) {
                 let log = gl.get_shader_info_log(shader);
-                gl.delete_shader(shader);
+                shaders.push(shader);
+                for shader in shaders {
+                    gl.delete_shader(shader);
+                }
                 gl.delete_program(program);
                 return Err(format!("shader error: {log}"));
             }

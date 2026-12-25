@@ -542,8 +542,11 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// This installation's key (`cache.key` next to the settings), made on first use.
+/// This installation's key (`cache.key` next to the settings), made on first use. Tests have one of their own.
 fn install_key() -> Option<[u8; 32]> {
+    if cfg!(test) {
+        return Some([7; 32]);
+    }
     let path = dirs::config_dir()?.join("oxytide").join("cache.key");
     if let Ok(bytes) = crate::fsx::read_limited(&path, 64) {
         if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {

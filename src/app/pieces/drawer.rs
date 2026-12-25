@@ -17,7 +17,6 @@ pub enum Drawer {
     Jam,
     Text,
     Credits,
-    Library,
 }
 
 impl App {
@@ -80,18 +79,13 @@ impl App {
         ui::use_look(&mut ui);
         ui.set_clip_rect(panel.shrink2(vec2(2.0, PADDING.y)).intersect(ui.clip_rect()));
         let ui = &mut ui;
-        let title = match what {
+        let (title, tab) = match what {
             Drawer::Queue | Drawer::Jam => return self.queue_panel(ui),
-            Drawer::Text => "Lyrics",
-            Drawer::Credits => "Credits",
-            Drawer::Library => "Your library",
+            Drawer::Text => ("Lyrics", NowTab::Lyrics),
+            Drawer::Credits => ("Credits", NowTab::Credits),
         };
         let close = drawer_header(ui, title);
-        match what {
-            Drawer::Text => self.drawer_info(ui, NowTab::Lyrics),
-            Drawer::Credits => self.drawer_info(ui, NowTab::Credits),
-            Drawer::Queue | Drawer::Jam | Drawer::Library => self.library_panel(ui, 1.0, true),
-        }
+        self.drawer_info(ui, tab);
         close
     }
 }
@@ -519,7 +513,7 @@ mod tests {
     fn the_drawer_can_be_closed_with_the_widest_letters() {
         let mut test = smallest().in_font(largest());
         open_detail(&mut test);
-        for what in [Drawer::Queue, Drawer::Jam, Drawer::Text, Drawer::Credits, Drawer::Library] {
+        for what in [Drawer::Queue, Drawer::Jam, Drawer::Text, Drawer::Credits] {
             if what == Drawer::Jam {
                 test.app.join_silent_jam();
             }
@@ -828,7 +822,7 @@ mod tests {
     #[test]
     fn the_keyboard_stays_in_the_open_drawer() {
         let drawer = LayerId::new(Order::Middle, Id::new("drawer_area"));
-        for what in [Drawer::Queue, Drawer::Library, Drawer::Credits, Drawer::Text] {
+        for what in [Drawer::Queue, Drawer::Credits, Drawer::Text] {
             let mut test = with(BOARD, WINDOW);
             assert_eq!(tab(&mut test).map(|layer| layer.order), Some(Order::Background), "{what:?}");
             test.app.open_drawer(what);
@@ -850,22 +844,14 @@ mod tests {
     #[test]
     fn what_lies_above_the_drawer_has_the_keyboard() {
         type Open = fn(&mut TestApp);
-        let above: [(&str, Open, bool); 4] = [
+        let above: [(&str, Open, bool); 3] = [
             ("settings", |test| test.app.settings_open = true, true),
             ("dialog", |test| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() }), true),
             ("settings menu", |test| test.app.profile_menu_open = true, false),
-            (
-                "menu of a playlist",
-                |test| {
-                    let row = settled(test).texts("Evening").last().unwrap().center();
-                    test.press(row, PointerButton::Secondary);
-                },
-                false,
-            ),
         ];
         for (name, open, is_alone) in above {
             let mut test = smallest();
-            test.app.open_drawer(Drawer::Library);
+            test.app.open_drawer(Drawer::Queue);
             settled(&mut test);
             open(&mut test);
             settled(&mut test);
@@ -873,7 +859,7 @@ mod tests {
             assert!(layers.contains(&Order::Foreground), "{name}: {layers:?}");
             assert_eq!(!layers.contains(&Order::Middle), is_alone, "{name}: {layers:?}");
             assert!(!layers.contains(&Order::Background), "{name}: {layers:?}");
-            assert_eq!(test.app.drawer, Some(Drawer::Library), "{name}");
+            assert_eq!(test.app.drawer, Some(Drawer::Queue), "{name}");
         }
     }
 
@@ -894,7 +880,7 @@ mod tests {
         ];
         let mut tried = 0;
         for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Board", || with(BOARD, WINDOW)), ("smallest", smallest)] {
-            for what in [Drawer::Library, Drawer::Queue] {
+            for what in [Drawer::Jam, Drawer::Queue] {
                 for detail in [false, true] {
                     // Only a theme without a field has the entry.
                     for (way, find) in &ways[..if theme == "smallest" { 3 } else { 2 }] {
@@ -918,20 +904,26 @@ mod tests {
     #[test]
     fn escape_closes_a_context_menu_and_nothing_under_it() {
         let mut test = smallest();
-        test.app.open_drawer(Drawer::Library);
-        let row = settled(&mut test).texts("Evening").last().unwrap().center();
-        test.press(row, PointerButton::Secondary);
+        let on_wall = |test: &mut TestApp| {
+            test.app.open_wall();
+            for _ in 0..4 {
+                settled(test);
+            }
+            settled(test).texts("Evening").last().unwrap().center()
+        };
+        let tile = on_wall(&mut test);
+        test.press(tile, PointerButton::Secondary);
         assert!(settled(&mut test).contains("Edit details"));
         let drawn = key(&mut test, Key::Escape, Modifiers::NONE);
-        assert_eq!((drawn.contains("Edit details"), test.app.drawer), (false, Some(Drawer::Library)));
+        assert!(!drawn.contains("Edit details") && test.app.wall.is_open);
         key(&mut test, Key::Escape, Modifiers::NONE);
-        assert_eq!(test.app.drawer, None);
+        assert!(!test.app.wall.is_open);
 
-        test.app.open_drawer(Drawer::Library);
+        let tile = on_wall(&mut test);
+        test.press(tile, PointerButton::Secondary);
         settled(&mut test);
-        test.press(row, PointerButton::Secondary);
-        settled(&mut test);
-        test.app.drawer = None;
+        test.app.close_wall();
+        test.app.playlists.clear();
         settled(&mut test);
         test.app.open_drawer(Drawer::Queue);
         settled(&mut test);
@@ -942,12 +934,12 @@ mod tests {
     #[test]
     fn tooltips_show_above_the_drawer() {
         let mut test = smallest();
-        test.app.library_downloads = false;
-        test.app.open_drawer(Drawer::Library);
-        let plus = settled(&mut test).texts(icons::PLUS)[0].center();
-        test.frame(vec![Event::PointerMoved(plus)]);
+        test.app.join_silent_jam();
+        test.app.open_drawer(Drawer::Jam);
+        let copy = settled(&mut test).texts(icons::COPY)[0].center();
+        test.frame(vec![Event::PointerMoved(copy)]);
         let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
-        let tooltip = only(&drawn, "New playlist");
+        let tooltip = only(&drawn, "Copy the code");
         assert_eq!(drawn.containing("").last(), Some(&tooltip), "nothing is painted over it");
     }
 
@@ -1038,7 +1030,7 @@ mod tests {
 
     #[test]
     fn the_drawer_closes_with_its_button_and_a_click_beside_it() {
-        for what in [Drawer::Queue, Drawer::Jam, Drawer::Text, Drawer::Credits, Drawer::Library] {
+        for what in [Drawer::Queue, Drawer::Jam, Drawer::Text, Drawer::Credits] {
             let mut test = smallest();
             test.app.open_drawer(what);
             let close = settled(&mut test).texts(icons::X)[0].center();
@@ -1063,7 +1055,7 @@ mod tests {
         let empty = pos2(700.0, 800.0);
         for (from, stays) in [(empty, false), (pos2(1300.0, 800.0), true)] {
             let mut test = themed(bar);
-            test.app.open_drawer(Drawer::Library);
+            test.app.open_drawer(Drawer::Text);
             settled(&mut test);
             test.frame(vec![Event::PointerMoved(from)]);
             press(&mut test, from, true);
@@ -1075,7 +1067,7 @@ mod tests {
             settled(&mut test);
             assert_eq!((test.app.position, test.app.now_open), (100.0, false), "{from:?}");
 
-            test.app.open_drawer(Drawer::Library);
+            test.app.open_drawer(Drawer::Text);
             settled(&mut test);
             test.click(from);
             assert_eq!((test.app.position, test.app.now_open), (100.0, false), "{from:?}");
@@ -1098,7 +1090,7 @@ mod tests {
 
     #[test]
     fn the_drawer_with_lyrics_goes_with_the_song() {
-        for (what, stays) in [(Drawer::Text, false), (Drawer::Credits, false), (Drawer::Queue, true), (Drawer::Library, true)] {
+        for (what, stays) in [(Drawer::Text, false), (Drawer::Credits, false), (Drawer::Queue, true)] {
             let mut test = smallest();
             test.app.open_drawer(what);
             settled(&mut test);
@@ -1109,12 +1101,19 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_board_keeps_its_library_in_the_drawer() {
-        let mut test = with(BOARD, vec2(860.0, 640.0));
-        settings_menu(&mut test, "Playlists");
-        assert_eq!(test.app.drawer, Some(Drawer::Library));
-        let drawn = settled(&mut test);
-        assert!(!drawn.contains(icons::CARET_DOUBLE_LEFT) && !drawn.contains(icons::CARET_DOUBLE_RIGHT), "nothing to fold there");
+    fn without_nav_the_settings_menu_opens_the_wall() {
+        for (design, window) in [(SMALLEST, WINDOW), (BOARD, vec2(860.0, 640.0))] {
+            let mut test = with(design, window);
+            settings_menu(&mut test, "Playlists");
+            assert!(test.app.wall.is_open && !test.app.profile_menu_open, "{window:?}");
+            settings_menu(&mut test, "Playlists");
+            assert!(test.app.wall.is_open, "it opens the wall and never closes it");
+
+            open_detail(&mut test);
+            test.app.profile_menu_open = true;
+            choose(&mut test, "Playlists");
+            assert!(test.app.wall.is_open && !test.app.now_open, "{window:?}, from the detail view");
+        }
 
         let mut test = with(BOARD, vec2(960.0, 640.0));
         assert!(choose(&mut test, icons::GEAR).texts("Playlists").is_empty(), "it is in the theme there");

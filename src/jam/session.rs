@@ -140,7 +140,14 @@ impl Jam {
     /// A jam of which nothing is ever heard, for tests.
     #[cfg(test)]
     pub fn silent() -> Self {
-        Self { cmds: mpsc::channel(1).0, events: sync_channel(1).1, latest: Arc::default() }
+        Self::watched().0
+    }
+
+    /// The same, and what it is asked for comes out of the receiver.
+    #[cfg(test)]
+    pub fn watched() -> (Self, mpsc::Receiver<JamCmd>) {
+        let (cmds, asked) = mpsc::channel(256);
+        (Self { cmds, events: sync_channel(1).1, latest: Arc::default() }, asked)
     }
 
     pub fn send(&self, cmd: JamCmd) {

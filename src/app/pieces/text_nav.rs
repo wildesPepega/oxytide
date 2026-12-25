@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, pos2, vec2, FontId, Response, Sense, Stroke, Ui, Vec2};
 
-use super::Drawer;
+use super::Want;
 use crate::app::{playlist_menu, App, PlAction, View};
 use crate::theme::parts::NavPart;
 use crate::theme::{look, popup_look, with_look};
@@ -32,23 +32,24 @@ impl App {
     pub(super) fn piece_text_nav(&mut self, ui: &mut Ui, show: &[NavPart]) {
         egui::ScrollArea::vertical().id_salt("nav_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            let on_page = !self.wall.is_open;
             for part in show {
                 match part {
                     NavPart::Home => {
-                        let is_shown = self.view == View::Playlists && self.open_playlist.is_none();
+                        let is_shown = on_page && self.view == View::Playlists && self.open_playlist.is_none();
                         if entry(ui, "Home", is_shown).clicked() {
                             self.go_home();
                         }
                     }
                     NavPart::Search => {
-                        if entry(ui, "Search", self.view == View::Search).clicked() {
+                        if entry(ui, "Search", on_page && self.view == View::Search).clicked() {
                             self.go_search();
                             self.focus_search(ui.ctx());
                         }
                     }
                     NavPart::Playlists => {
-                        if entry(ui, "Playlists", false).clicked() {
-                            self.open_drawer(Drawer::Library);
+                        if entry(ui, "Playlists", self.wall.is_open).clicked() {
+                            self.wants.push(Want::Wall);
                         }
                     }
                     NavPart::Settings => {
@@ -72,7 +73,8 @@ impl App {
         ui.add_space(GAP);
         let mut chosen = None;
         for playlist in self.known_playlists(LISTED) {
-            let is_shown = self.view == View::Playlists && self.open_playlist.as_ref().is_some_and(|open| open.uuid == playlist.uuid);
+            let on_page = self.view == View::Playlists && !self.wall.is_open;
+            let is_shown = on_page && self.open_playlist.as_ref().is_some_and(|open| open.uuid == playlist.uuid);
             let name = entry(ui, &playlist.title, is_shown);
             let mut action = name.clicked().then_some(PlAction::Open);
             let state = self.card_state(&playlist.uuid);
@@ -113,7 +115,6 @@ mod tests {
     use eframe::egui::{vec2, Event, PointerButton, Rect};
 
     use super::super::tests::{flood, place, themed, WINDOW};
-    use super::super::Drawer;
     use crate::app::test_app::{Drawn, TestApp};
     use crate::app::View as Page;
     use crate::model::Playlist;
@@ -166,8 +167,7 @@ mod tests {
         assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("List 4"));
 
         choose(&mut test, "Playlists");
-        assert_eq!(test.app.drawer, Some(Drawer::Library));
-        test.app.drawer = None;
+        assert!(test.app.wall.is_open && test.app.drawer.is_none());
 
         let settings = entry(&mut test, "Settings").center();
         test.click(settings);

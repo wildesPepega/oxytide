@@ -781,14 +781,28 @@ pub fn play_button(ui: &mut Ui, playing: bool) -> Response {
     resp
 }
 
+/// What an [`action_button`] takes up that has all the room it needs.
+pub fn action_button_size(ui: &Ui, icon: &str, label: &str) -> egui::Vec2 {
+    action_button_in(ui, icon, label, f32::INFINITY)
+}
+
+fn action_button_in(ui: &Ui, icon: &str, label: &str, room: f32) -> egui::Vec2 {
+    let beside = 32.0 + if icon.is_empty() { 0.0 } else { 24.0 };
+    let width = one_line(ui.painter(), label, 14.0, look().text, room - beside).size().x;
+    egui::vec2(width + beside, 36.0)
+}
+
 /// A rounded text button with an optional leading icon.
 pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
+    action_button_with(ui, Sense::click(), icon, label, primary)
+}
+
+pub fn action_button_with(ui: &mut Ui, sense: Sense, icon: &str, label: &str, primary: bool) -> Response {
     let l = look();
     let icon_w = if icon.is_empty() { 0.0 } else { 24.0 };
     let room = ui.max_rect().width() - icon_w - 32.0;
-    let width = one_line(ui.painter(), label, 14.0, l.text, room).size().x;
-    let size = egui::vec2(width + icon_w + 32.0, 36.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let size = action_button_in(ui, icon, label, ui.max_rect().width());
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
     let enabled = ui.is_enabled();
     if enabled {
         pointer_on_hover(&resp);

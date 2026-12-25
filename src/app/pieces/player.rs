@@ -34,7 +34,7 @@ impl App {
     /// `opens`: the pointer is where a click opens the detail view.
     pub(super) fn piece_cover(&mut self, ui: &mut egui::Ui, piece: &Piece, effects: bool, opens: bool) {
         let cover_rect = ui.max_rect();
-        self.main_has_large_cover |= !self.shows_detail() && picture_size(cover_rect) != COVER_NOW;
+        self.load_cover(cover_rect);
         // there is one plate in space: of several covers with effects the first gets it
         match self.current.as_ref().filter(|_| effects && !self.rects.effects).cloned() {
             Some(track) => {
@@ -56,13 +56,19 @@ impl App {
         }
     }
 
+    /// What a cover of this size needs, for the song that plays and the next one.
+    pub(super) fn load_cover(&mut self, cover: Rect) {
+        let size = picture_size(cover);
+        self.main_has_large_cover |= !self.shows_detail() && size != COVER_NOW;
+        if let Some(url) = self.current.as_ref().and_then(|t| t.cover_url(size)) {
+            self.request_cover(&url);
+        }
+    }
+
     fn flat_cover(&mut self, ui: &egui::Ui, piece: &Piece) {
         let cover_rect = ui.max_rect();
         // the old cover stays until the new one is loaded: no empty square in between
         let cover_url = self.current.as_ref().and_then(|t| t.cover_url(picture_size(cover_rect)));
-        if let Some(url) = &cover_url {
-            self.request_cover(url);
-        }
         let small = self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW));
         if cover_url.is_none() {
             self.shown_covers.remove(&ui.id());
@@ -74,6 +80,9 @@ impl App {
     }
 
     pub(super) fn title(&self) -> String {
+        if let Some(pointed) = &self.pointed {
+            return pointed.title.clone();
+        }
         self.current.as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone())
     }
 
@@ -83,7 +92,8 @@ impl App {
 
     pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         let title = self.title_text(ui, piece);
-        self.wants.extend(title_link(ui, title, self.current.as_ref()).map(Want::Album));
+        let track = self.current.as_ref().filter(|_| self.pointed.is_none());
+        self.wants.extend(title_link(ui, title, track).map(Want::Album));
     }
 
     fn artist_text(&self, ui: &egui::Ui, piece: &Piece, name: &str) -> WidgetText {
@@ -92,13 +102,16 @@ impl App {
 
     /// The names, and the commas between them.
     pub(super) fn artist_parts(&self) -> Vec<String> {
+        if let Some(pointed) = &self.pointed {
+            return Vec::from_iter((!pointed.note.is_empty()).then(|| pointed.note.clone()));
+        }
         let artists = self.current.as_ref().map(crate::model::Track::artist_list).unwrap_or_default();
         let commas = artists.iter().skip(1).map(|_| ", ".to_string());
         artists.iter().map(|artist| artist.name.clone()).chain(commas).collect()
     }
 
     pub(super) fn artist_size(&self, ui: &egui::Ui, piece: &Piece) -> Vec2 {
-        if self.current.is_none() {
+        if self.current.is_none() && self.pointed.is_none() {
             return Vec2::ZERO;
         }
         self.artist_parts().iter().map(|text| text_size(ui, self.artist_text(ui, piece, text), f32::INFINITY)).fold(
@@ -109,7 +122,10 @@ impl App {
 
     pub(super) fn piece_artist(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         ui.spacing_mut().interact_size.y = self.artist_size(ui, piece).y.min(ui.max_rect().height());
-        if let Some(track) = &self.current {
+        if let Some(pointed) = &self.pointed {
+            let note = self.artist_text(ui, piece, &pointed.note);
+            ui.horizontal(|ui| ui.add(egui::Label::new(note).truncate()));
+        } else if let Some(track) = &self.current {
             let artist = artist_links(ui, &track.artist_list(), self.front.is_some(), |ui, name| self.artist_text(ui, piece, name));
             self.wants.extend(artist.map(Want::Artist));
         }

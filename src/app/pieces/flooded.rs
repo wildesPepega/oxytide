@@ -6,7 +6,9 @@ use eframe::egui::{self, LayerId};
 
 use super::App;
 use crate::config::Motion;
-use crate::flood::{mesh, Flood, Hole, Now, Tide};
+#[cfg(debug_assertions)]
+use crate::flood::Shore;
+use crate::flood::{mesh, Flood, Hole, Now, Side, Tide};
 use crate::flood_gl::{Frame, Painter, State, SOFT};
 use crate::theme::color::Duo;
 use crate::theme::file_look;
@@ -34,7 +36,10 @@ pub struct Flooded {
     pub pictures: Option<std::path::PathBuf>,
     /// Those of this frame.
     #[cfg(test)]
-    holes: Vec<Hole>,
+    pub(super) holes: Vec<Hole>,
+    /// The floods of this frame, each with its covers.
+    #[cfg(test)]
+    pub(super) sides: Vec<(Side, Vec<Hole>)>,
 }
 
 struct Sought {
@@ -135,11 +140,17 @@ impl App {
         place
     }
 
+    /// Once a frame, whatever has been drawn: a wall that moved before may have left with its design.
+    pub(in crate::app) fn tidy_flood(&mut self, ctx: &egui::Context) {
+        self.flooded.painter.free_page(&ctx.layer_painter(LayerId::background()));
+    }
+
     /// Goes over everything that the view has painted, and below what lies above it.
-    pub(super) fn paint_flood(&mut self, ctx: &egui::Context, tide: &Tide, holes: &[Hole]) {
+    pub(super) fn paint_flood(&mut self, ctx: &egui::Context, tide: &Tide, floods: Vec<(Side, Vec<Hole>)>) {
         #[cfg(test)]
         {
-            self.flooded.holes = holes.to_vec();
+            self.flooded.holes = floods.iter().flat_map(|(_, holes)| holes.clone()).collect();
+            self.flooded.sides = floods.clone();
         }
         let screen = ctx.screen_rect();
         // Without shaders the window is arranged differently, so that has to be known before a song plays.
@@ -147,20 +158,35 @@ impl App {
         let Some(ground) = ground().filter(|_| is_needed) else { return };
         #[cfg(debug_assertions)]
         if let Some(folder) = self.flooded.pictures.take() {
-            describe(&folder, ctx, tide, holes, ground);
+            describe(&folder, ctx, tide, &floods, ground);
             self.flooded.painter.keep_pictures(folder);
         }
-        let mesh = mesh(&tide.edge.map(|x| x + SOFT), screen, holes);
-        self.flooded.painter.flood(&ctx.layer_painter(LayerId::background()), Frame { screen, edge: tide.edge, mesh, ground, flood: tide.flood });
+        for (side, holes) in floods {
+            let mesh = mesh(&tide.edge.map(|x| x + SOFT), screen, &holes);
+            self.flooded.painter.flood(&ctx.layer_painter(LayerId::background()), Frame { screen, edge: tide.edge, mesh, side, ground, flood: tide.flood });
+        }
     }
 }
 
 /// Writes down where the flood is, for a script that checks the pictures of this frame.
 #[cfg(debug_assertions)]
-fn describe(folder: &std::path::Path, ctx: &egui::Context, tide: &Tide, holes: &[Hole], ground: Duo) {
+fn describe(folder: &std::path::Path, ctx: &egui::Context, tide: &Tide, floods: &[(Side, Vec<Hole>)], ground: Duo) {
     let duo = |duo: Duo|[duo.dark, duo.light].map(|color| [color.r(), color.g(), color.b()]);
     let rect = |rect: egui::Rect| [rect.left(), rect.top(), rect.right(), rect.bottom()];
     let size = ctx.screen_rect().size() * ctx.pixels_per_point();
+    let floods = floods.iter().map(|(side, holes)| {
+        let (name, shore) = match side {
+            Side::Everywhere => ("everywhere", None),
+            Side::LeftOf(shore) => ("left", Some(shore)),
+            Side::RightOf(shore) => ("right", Some(shore)),
+        };
+        let tiles = |shore: &Shore| shore.tiles.iter().map(|tile| rect(*tile)).collect::<Vec<_>>();
+        serde_json::json!({
+            "side": name,
+            "wall": shore.map(|shore| serde_json::json!({ "area": rect(shore.area), "edge": shore.edge.to_vec(), "mirrored": shore.mirrored, "tiles": tiles(shore) })),
+            "holes": holes.iter().map(|hole| serde_json::json!({ "rect": rect(hole.rect), "radius": hole.radius, "clip": rect(hole.clip) })).collect::<Vec<_>>(),
+        })
+    });
     let text = serde_json::json!({
         "size": [size.x.round(), size.y.round()],
         "pixels_per_point": ctx.pixels_per_point(),
@@ -168,7 +194,7 @@ fn describe(folder: &std::path::Path, ctx: &egui::Context, tide: &Tide, holes: &
         "edge": tide.edge.to_vec(),
         "ground": duo(ground),
         "flood": duo(tide.flood),
-        "holes": holes.iter().map(|hole| serde_json::json!({ "rect": rect(hole.rect), "radius": hole.radius, "clip": rect(hole.clip) })).collect::<Vec<_>>(),
+        "floods": floods.collect::<Vec<_>>(),
     });
     if let Err(error) = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(folder.join("flood.json"), text.to_string())) {
         log::warn!("{}: {error}", folder.display());

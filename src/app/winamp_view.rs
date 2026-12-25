@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Vec2};
 
+use super::pieces::Wall;
 use super::{open_url, App};
 use crate::config::{RepeatMode, VisMode};
 use crate::model::format_duration;
@@ -534,6 +535,7 @@ impl App {
         self.profile_menu_open = false;
         self.show_page();
         self.drawer_content = None;
+        self.wall = Wall::default();
         self.winamp = Some(Box::new(view));
         if !self.cfg.winamp.enabled {
             self.cfg.winamp.enabled = true;
@@ -866,6 +868,7 @@ impl App {
                     return true;
                 }
                 if self.finished {
+                    self.forget_pending_music();
                     self.start_current();
                 } else if view.stopped || !self.playing {
                     self.toggle_play();

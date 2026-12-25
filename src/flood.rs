@@ -35,6 +35,26 @@ pub struct Hole {
     pub clip: Rect,
 }
 
+/// Where a wall ends that flows in over `area`.
+#[derive(Clone)]
+pub struct Shore {
+    pub area: Rect,
+    pub edge: Edge,
+    /// The wall comes from the right: left and right change places.
+    pub mirrored: bool,
+    /// What lies over both the wall and the page.
+    pub tiles: Vec<Rect>,
+}
+
+/// Which part of the view a flood covers. While a wall flows in, one flood covers the wall and one the page,
+/// each without its own covers. All that lies outside the wall's area belongs to `RightOf`.
+#[derive(Clone)]
+pub enum Side {
+    Everywhere,
+    LeftOf(Shore),
+    RightOf(Shore),
+}
+
 pub struct Now {
     pub song: Option<u64>,
     /// The part of the song that has been played. Without a length it is not a number.
@@ -150,6 +170,33 @@ pub fn displacement(y: f32, height: f32, time: f32, live: f32, pulse: &Pulse) ->
     let band = lerp(loudness(band)..=loudness(band + 1.0), smooth(6.0 * share - band));
     let reach = live * (12.0 + 60.0 * pulse.kick(0.35 * share) + 44.0 * band);
     0.5 * reach * (0.021 * y + 2.1 * time).sin() + 0.32 * reach * (0.052 * y - 3.3 * time).sin()
+}
+
+/// Where the wall over `area` ends when `t` of its time has passed, with the waves of the front.
+fn wall_edge(area: Rect, t: f32, mirrored: bool, tide: &Tide) -> Edge {
+    let (from, to) = if mirrored { (area.right(), area.left()) } else { (area.left(), area.right()) };
+    let place = lerp(from..=to, smooth(t));
+    let waves = smooth(4.0 * t.min(1.0 - t));
+    tide.edge.map(|x| place + (x - tide.front) * waves)
+}
+
+impl Shore {
+    /// The wall over `area` when `t` of its time has passed.
+    pub fn new(area: Rect, t: f32, mirrored: bool, tide: &Tide) -> Self {
+        Self { area, edge: wall_edge(area, t, mirrored, tide), mirrored, tiles: Vec::new() }
+    }
+
+    /// Whether `place` lies on the wall's side of the edge.
+    pub fn is_on_wall(&self, place: Pos2, screen: Rect) -> bool {
+        (place.x < edge_at(&self.edge, screen, place.y)) != self.mirrored
+    }
+}
+
+/// The place of an edge at the height `y` of the `screen`.
+fn edge_at(edge: &Edge, screen: Rect, y: f32) -> f32 {
+    let row = within_one((y - screen.top()) / screen.height()) * (EDGE_POINTS - 1) as f32;
+    let above = (row as usize).min(EDGE_POINTS - 2);
+    lerp(edge[above]..=edge[above + 1], row - above as f32)
 }
 
 /// One side of a hole or of the flood, between two heights.
@@ -761,6 +808,37 @@ mod tests {
         flood.step(song(9, 0.5), f32::INFINITY, SCREEN, &loud());
         let [one, two] = [0, 1].map(|_| flood.step(song(9, 0.5), FRAME, SCREEN, &loud()));
         assert!(one.edge != two.edge, "the waves stand still");
+    }
+
+    #[test]
+    fn the_edge_of_a_wall_goes_from_one_side_to_the_other_with_the_waves_of_the_front() {
+        let area = Rect::from_min_max(pos2(190.0, 0.0), pos2(1440.0, 600.0));
+        let tide = settled(0.3, true, &loud()).step(song(1, 0.3), FRAME, SCREEN, &loud());
+        assert!(reach(&tide) > 20.0);
+        for (mirrored, from, to) in [(false, 190.0, 1440.0), (true, 1440.0, 190.0)] {
+            assert!(wall_edge(area, 0.0, mirrored, &tide).iter().all(|x| *x == from));
+            assert!(wall_edge(area, 1.0, mirrored, &tide).iter().all(|x| *x == to));
+            let middle = wall_edge(area, 0.5, mirrored, &tide);
+            for (x, front) in middle.iter().zip(tide.edge) {
+                assert!((x - 815.0 - (front - tide.front)).abs() < 1e-2, "{x} at {front}");
+            }
+            let mut last = wall_edge(area, 0.0, mirrored, &tide);
+            for step in 1..=60 {
+                let edge = wall_edge(area, step as f32 / 60.0, mirrored, &tide);
+                let most = edge.iter().zip(last).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(most < 50.0, "{most} in step {step}");
+                last = edge;
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_has_a_place_at_every_height() {
+        let edge = slanted(100.0, 1000.0);
+        for (y, wanted) in [(-5.0, 100.0), (0.0, 100.0), (450.0, 550.0), (451.0, 551.0), (900.0, 1000.0), (2000.0, 1000.0)] {
+            let x = edge_at(&edge, SCREEN, y);
+            assert!((x - wanted).abs() < 0.1, "{x} at {y}");
+        }
     }
 
     fn hole(rect: Rect, radius: f32) -> Hole {

@@ -16,6 +16,7 @@ mod page_room;
 mod player;
 mod queue;
 mod text_nav;
+mod wall;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -26,6 +27,7 @@ use eframe::egui::{
 };
 
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
+use crate::flood::{Shore, Side};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::{edge_on, element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
@@ -41,6 +43,8 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, CLOSE};
+pub use wall::{Pointed, Wall};
+use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
 
@@ -91,6 +95,7 @@ pub enum Want {
     Detail,
     Jam,
     Open(Drawer),
+    Wall,
     Settings,
     Track(Box<(Track, TrackAction)>),
     Artist(Artist),
@@ -104,6 +109,10 @@ pub enum Want {
 #[derive(Clone, Copy)]
 struct Around<'a> {
     placed: &'a [Placed<'a>],
+    /// The cells below an open wall.
+    hidden: &'a [&'a str],
+    /// The cells below a wall that flows in, and its area. What they paint beyond it would lie beside the wall.
+    below: Option<(&'a [&'a str], Rect)>,
     /// The group with the song's menu.
     menu: Option<&'a str>,
     /// What a click does that nothing takes, and whether the pointer is where it would.
@@ -142,7 +151,13 @@ impl App {
             self.time_lyrics(ui.ctx());
         }
         self.settle_fonts(ui.ctx(), drawing);
-        let (texts, fitted) = (self.texts_with_a_size(drawing), has(drawing, &is_fit));
+        self.forget_pointed_without_wall();
+        let (mut texts, fitted) = (self.texts_with_a_size(drawing), has(drawing, &is_fit));
+        let pointed = self.pointed.take();
+        if pointed.is_some() {
+            // The song is measured too.
+            texts.extend(self.texts_with_a_size(drawing));
+        }
         if self.large_text.limit(ui.ctx(), texts, fitted) {
             self.start_texture_anew(ui.ctx(), drawing);
         }
@@ -162,6 +177,8 @@ impl App {
         if made.is_some() {
             placed = self.arrange_with_menu(ui, drawing);
         }
+        self.pointed = pointed;
+        let placed = self.arrange_pointed(ui, drawing, placed);
         #[cfg(test)]
         {
             self.rects.needed = page_room::found(&placed, ui.ctx().screen_rect().size());
@@ -179,12 +196,55 @@ impl App {
         self.rects.own_grounds.extend(ground.breaks_glass.then(|| ui.ctx().screen_rect()));
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draws_view = true;
-        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
-        self.corner_tiles(ui, &placed);
+        let window = ui.ctx().screen_rect().size();
+        let flows = tide.is_some() && self.flooded.painter.can_keep();
+        let wall = self.step_wall(ui.ctx(), flows).then(|| Covered::find(area, window, drawing, &placed)).flatten();
+        if let Some(wall) = wall.as_ref().filter(|_| self.wall.t < 1.0) {
+            self.take_keyboard_from(ui, wall.area);
+        }
+        let hidden = wall.as_ref().filter(|_| self.wall.t == 1.0).map_or(&[][..], |wall| &wall.names);
+        let nav = placed.iter().find(|placed| matches!(&placed.cell.what, What::Piece(piece) if piece.element == Element::Nav));
+        let moving = wall.as_ref().filter(|_| flows && self.wall.t < 1.0).zip(tide.as_ref());
+        let mut shore = moving.map(|(wall, tide)| {
+            let is_mirrored = nav.is_some_and(|nav| nav.rect.left() >= wall.area.right() - 1.0);
+            Shore::new(wall.area, self.wall.t, is_mirrored, tide)
+        });
+        let below = moving.map(|(wall, _)| (&wall.names[..], wall.area));
+        self.wall.has_pointer = shore.as_ref().map_or(self.wall.is_open, |shore| {
+            // egui matches a tap with the frame before it, which had no pointer. There the wall has to block the page.
+            ui.ctx().pointer_latest_pos().is_none_or(|pointer| shore.is_on_wall(pointer, ui.ctx().screen_rect()))
+        });
+        // The page is drawn first, and the first scroll area under the pointer takes the wheel.
+        let is_over_wall = |wall: &Covered| self.wall.has_pointer && ui.rect_contains_pointer(wall.area);
+        let wheel = wall.as_ref().filter(|wall| is_over_wall(wall)).map(|_| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
+        self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
+        if let Some(wheel) = wheel {
+            ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
+        }
+        let mut of_page = self.take_holes();
+        let corners = self.corner_places(ui, &placed);
+        if let Some(wall) = &wall {
+            let taken: Vec<Rect> = corners.iter().map(|(tile, _)| *tile).collect();
+            if shore.is_some() {
+                self.flooded.painter.keep(ui.painter(), wall.area);
+            }
+            self.draw_wall(ui, wall, ground, &taken, shore.is_some());
+            if let Some(shore) = &mut shore {
+                shore.tiles = taken;
+                self.flooded.painter.curtain(ui.painter(), shore.clone());
+            }
+        }
+        let of_wall = self.take_holes();
+        self.corner_tiles(ui, &corners);
         self.draws_view = false;
-        let holes = self.take_holes();
         if let Some(tide) = &tide {
-            self.paint_flood(ui.ctx(), tide, &holes);
+            let floods = if let Some(shore) = shore {
+                vec![(Side::LeftOf(shore.clone()), of_wall), (Side::RightOf(shore), of_page)]
+            } else {
+                of_page.extend(of_wall);
+                vec![(Side::Everywhere, of_page)]
+            };
+            self.paint_flood(ui.ctx(), tide, floods);
         }
         self.carry_out_wants();
         if !ui.input(|i| i.pointer.any_down()) {
@@ -324,7 +384,9 @@ impl App {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
-                    let (mut around, fill) = self.click_area(ui, &cell.name, style, rect, around).on(style, rect);
+                    let is_hidden = around.hidden.contains(&cell.name.as_str());
+                    let around = if is_hidden { around } else { self.click_area(ui, &cell.name, style, rect, around) };
+                    let (mut around, fill) = around.on(style, rect);
                     let mut child = section(ui, &cell.name, style, fill, around.ground, rect, inside(rect, &style.padding, window), downwards);
                     if fill.is_some() {
                         self.rects.own_grounds.extend(around.ground.breaks_glass.then_some(rect));
@@ -333,6 +395,7 @@ impl App {
                     }
                     self.draw_cells(&mut child, inner, around);
                 }
+                What::Piece(piece) if around.hidden.contains(&cell.name.as_str()) => self.load_for_hidden(ui, &cell.name, piece, rect),
                 What::Piece(piece) => {
                     let piece = &*self.sized(&cell.name, piece);
                     let size = self.drawn_size(ui, &cell.name, piece, rect.size());
@@ -371,6 +434,9 @@ impl App {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
                         child.set_clip_rect(around.card);
                     }
+                    if let Some((_, area)) = around.below.filter(|(names, _)| names.contains(&cell.name.as_str())) {
+                        child.set_clip_rect(child.clip_rect().intersect(area));
+                    }
                     if matches!(piece.options, Options::Cover { effects: true, .. }) {
                         self.cover3d.mirrored = mirror(around.ground, self.cover_ends).strength;
                     }
@@ -381,6 +447,20 @@ impl App {
                     });
                 }
             }
+        }
+    }
+
+    /// So that everything is there when the wall over this piece goes away. `cell` is the whole area.
+    fn load_for_hidden(&mut self, ui: &Ui, name: &str, piece: &Piece, cell: Rect) {
+        match (&piece.element, &piece.options) {
+            (Element::Lyrics, _) => self.load_track_info(),
+            (Element::Cover, _) => {
+                let size = self.drawn_size(ui, name, piece, cell.size());
+                if size != Vec2::ZERO {
+                    self.load_cover(content_rect(cell, size, piece, ui.ctx().screen_rect().size()));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -549,6 +629,8 @@ impl App {
             Want::Detail => self.now_open = !self.now_open,
             Want::Jam => self.open_jam(),
             Want::Open(what) => self.open_drawer(what),
+            Want::Wall if self.wall.is_open => self.close_wall(),
+            Want::Wall => self.open_wall(),
             Want::Settings => {
                 self.profile_menu_open = true;
                 self.profile_menu_button = None;
@@ -1658,6 +1740,10 @@ mod tests {
             .collect()
     }
 
+    fn covers_of(songs: std::ops::RangeInclusive<u64>) -> std::collections::BTreeSet<String> {
+        songs.filter_map(|id| song(id).cover_url(crate::app::COVER_ROW)).collect()
+    }
+
     #[test]
     fn rows_with_covers_draw_only_what_is_in_view() {
         let mut test = themed(ROWS_WITH_COVERS);
@@ -1666,8 +1752,8 @@ mod tests {
         let drawn = test.frame(vec![]);
         let shown = (1..=500).filter(|id| !drawn.texts(&format!("Artist {id}")).is_empty()).count();
         assert!((5..=18).contains(&shown), "{shown} songs");
-        let asked = covers_asked(&mut test);
-        assert!((shown..=shown + 1).contains(&asked.len()), "{} covers for {shown} songs", asked.len());
+        let mut asked = covers_asked(&mut test);
+        assert_eq!(asked, covers_of(1..=60), "the first songs of the list");
 
         // Down by 200 songs
         let middle = pos2(700.0, 400.0);
@@ -1677,11 +1763,37 @@ mod tests {
         for _ in 0..60 {
             test.frame(vec![]);
         }
-        let passed = covers_asked(&mut test).len();
-        assert!((shown..5 * shown).contains(&passed), "{passed} covers on the way past 200 songs");
+        asked.append(&mut covers_asked(&mut test));
         let drawn = test.frame(vec![]);
-        let first = (1..=500).find(|id| !drawn.texts(&format!("Song {id}")).is_empty() && *id != 2).unwrap();
-        assert!((190..=200).contains(&first), "{first}");
+        let seen: Vec<u64> = (3..=500).filter(|id| !drawn.texts(&format!("Song {id}")).is_empty()).collect();
+        let (first, last) = (seen[0], seen[seen.len() - 1]);
+        assert!((190..=200).contains(&first) && seen.len() <= 18, "{seen:?}");
+        // 800 points are 17 rows.
+        assert!(asked.is_superset(&covers_of(first - 17..=last + 17)), "{asked:?} around {seen:?}");
+        assert!(asked.is_disjoint(&covers_of(last + 20..=500)), "{asked:?} around {seen:?}");
+    }
+
+    #[test]
+    fn the_first_covers_of_a_page_are_loaded_before_it_can_be_seen() {
+        for rows in ["covers", "text"] {
+            let asked = |set: fn(&mut TestApp)| {
+                let mut test = themed(&ROWS_WITH_COVERS.replace("covers", rows));
+                test.app.now_open = true;
+                set(&mut test);
+                covers_asked(&mut test);
+                test.frame(vec![]);
+                covers_asked(&mut test)
+            };
+            let list = asked(|test| test.open_songs(100));
+            assert_eq!(list, covers_of(1..=60), "a list, {rows}");
+            let artist = asked(|test| {
+                test.app.view = Page::Artist;
+                test.app.current_artist = Some(7);
+                let page = ArtistPage { top_tracks: (1..=40).map(song).collect(), done: true, ..Default::default() };
+                test.app.artist_pages.insert(7, page, 1);
+            });
+            assert_eq!(artist, covers_of(1..=10), "an artist, {rows}");
+        }
     }
 
     #[test]

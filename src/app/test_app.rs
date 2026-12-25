@@ -16,7 +16,7 @@ use crate::discord::Discord;
 use crate::download::Downloads;
 use crate::eq::EqShared;
 use crate::model::{Playlist, Track};
-use crate::net::{Cmd, Net};
+use crate::net::{Cmd, Ev, Net};
 use crate::scrobble::Scrobbler;
 use crate::theme::files::tests::Folder;
 use crate::theme::files::{Found, Watch};
@@ -27,6 +27,8 @@ pub struct TestApp {
     pub app: App,
     /// What the app asked of the network.
     pub commands: Receiver<Cmd>,
+    /// What the network answers.
+    pub events: std::sync::mpsc::Sender<Ev>,
     pub ctx: egui::Context,
     pub window: Vec2,
     pub pixels_per_point: f32,
@@ -43,20 +45,25 @@ pub struct TestApp {
     pub is_live: bool,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
+    /// Goes away with the app.
+    _downloads: Folder,
 }
 
 impl TestApp {
     /// Signed in, with two playlists, in the middle of the second of four songs.
     pub fn new(window: Vec2) -> Self {
         let cfg = Settings { check_updates: false, discord: false, media_keys: false, ..Settings::default() };
-        let (net, commands) = Net::silent();
+        let (net, commands, events) = Net::silent();
+        static APPS: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("oxytide-downloads-{}-{}", std::process::id(), APPS.fetch_add(1, Ordering::Relaxed));
+        let downloads = Folder(std::env::temp_dir().join(name));
         let parts = Parts {
             net,
             audio: Audio::silent(),
             eq_shared: EqShared::new(cfg.eq.clone()),
             discord: Discord::silent(),
             scrobbler: Scrobbler::silent(),
-            downloads: Downloads::new(Some(std::env::temp_dir().join("oxytide-no-downloads"))),
+            downloads: Downloads::new(Some(downloads.0.clone())),
             link_rx: std::sync::mpsc::channel().1,
             themes: Themes::new(std::env::temp_dir().join("oxytide-no-themes")),
         };
@@ -77,6 +84,7 @@ impl TestApp {
         Self {
             app,
             commands,
+            events,
             ctx,
             window,
             pixels_per_point: 1.0,
@@ -87,6 +95,7 @@ impl TestApp {
             step: 0.1,
             is_live: false,
             looked: Instant::now() + Duration::from_secs(3600),
+            _downloads: downloads,
         }
     }
 
@@ -183,6 +192,7 @@ impl TestApp {
             font_images: sent.map(|image| image.size()).collect(),
             shapes: output.shapes,
             repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            events: output.platform_output.events,
         }
     }
 
@@ -220,6 +230,8 @@ pub struct Drawn {
     pub font_images: Vec<[usize; 2]>,
     /// How soon the app wants to draw again.
     pub repaint: Duration,
+    /// What a screen reader is told.
+    pub events: Vec<egui::output::OutputEvent>,
 }
 
 impl Drawn {
@@ -258,6 +270,7 @@ impl Drawn {
 
 mod tests {
     use super::*;
+    use crate::download::store::Collection;
 
     #[test]
     fn a_frame_shows_the_song_and_asks_for_its_cover() {
@@ -267,6 +280,19 @@ mod tests {
         let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
         let mut asked = std::iter::from_fn(|| test.commands.try_recv().ok());
         assert!(asked.any(|cmd| matches!(cmd, Cmd::Image(url) if url == cover)));
+    }
+
+    #[test]
+    fn what_one_test_downloads_is_not_there_in_another() {
+        let [mut one, mut other] = [(); 2].map(|()| TestApp::new(egui::vec2(1080.0, 720.0)));
+        one.app.downloads.sign_in(1);
+        one.app.downloads.keep(Collection { kind: "playlist".into(), id: "kept".into(), title: "Kept".into(), cover: None, tracks: vec![song(5)] });
+        other.app.downloads.sign_in(1);
+        assert!(other.app.downloads.signed_in() && other.app.downloads.progress("playlist", "kept").is_none());
+        let folder = one.app.downloads.dir().to_owned();
+        assert!(folder.exists());
+        drop(one);
+        assert!(!folder.exists());
     }
 
     #[test]

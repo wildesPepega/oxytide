@@ -240,13 +240,13 @@ fn has_theme_fonts(ctx: &egui::Context) -> bool {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use eframe::egui::{vec2, Color32, FontFamily, FontId, Shape};
+    use eframe::egui::{vec2, Color32, Event, FontFamily, FontId, Shape};
 
     use super::super::pieces::Drawer;
     use super::super::test_app::{song, Drawn, TestApp};
     use super::super::SettingsTab;
     use super::*;
-    use crate::model::{Lyrics, Track};
+    use crate::model::{Lyrics, Playlist, Track};
     use crate::theme::files::tests::Folder;
     use crate::theme::read::read;
     use crate::theme::test_fonts::{boxes, edited, outline, outlined, real, sized_boxes, true_type};
@@ -507,11 +507,23 @@ size = 40
                     test.app.now_open = true;
                     look(&mut test, "the detail view");
                     test.app.now_open = false;
-                    for what in [Drawer::Queue, Drawer::Text, Drawer::Library] {
+                    for what in [Drawer::Queue, Drawer::Text] {
                         test.app.open_drawer(what);
                         look(&mut test, &format!("{what:?} in the drawer"));
                     }
                     test.app.drawer = None;
+                    let list = |n: usize| Playlist { uuid: format!("p{n}"), title: words((round as usize * 40 + n) * 3 + 2, 40), ..Default::default() };
+                    test.app.playlists = (0..40).map(list).collect();
+                    test.app.open_wall();
+                    look(&mut test, "the wall");
+                    let name = test.app.playlists[0].title.clone();
+                    let at = test.frame(vec![]).texts(&name)[0].center();
+                    test.frame(vec![Event::PointerMoved(at)]);
+                    look(&mut test, "a name on the wall");
+                    assert_eq!(test.app.pointed.as_ref().map(|pointed| pointed.title.as_str()), Some(name.as_str()), "{case}");
+                    test.frame(vec![Event::PointerGone]);
+                    test.app.close_wall();
+                    look(&mut test, "the wall closes");
                 }
                 if side >= 8192 {
                     assert!(has_own(&test), "the theme's fonts are not used: {case}");

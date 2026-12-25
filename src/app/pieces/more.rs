@@ -415,17 +415,24 @@ impl App {
         self.rects.extras == Extras::Homeless && !self.rects.missing.settings
     }
 
-    /// The buttons that the app puts into the corner of a view itself.
-    pub(super) fn corner_tiles(&mut self, ui: &mut Ui, placed: &[Placed]) {
+    /// Where the app puts buttons into the corner of a view itself, and with which icons.
+    pub(super) fn corner_places(&self, ui: &Ui, placed: &[Placed]) -> Vec<(Rect, &'static str)> {
         let more = self.rects.extras == Extras::Homeless && self.rects.missing.settings;
         let tiles = [(self.rects.missing.close, icons::ARROWS_IN_SIMPLE), (more, icons::DOTS_THREE)];
         if tiles.iter().all(|(is_there, _)| !is_there) {
-            return;
+            return Vec::new();
         }
         let mut taken = self.controls_on_screen(ui, placed);
-        for (_, icon) in tiles.into_iter().filter(|(is_there, _)| *is_there) {
+        let icons = tiles.into_iter().filter_map(|(is_there, icon)| is_there.then_some(icon));
+        icons.map(|icon| {
             let tile = free_corner(ui.max_rect(), &taken);
             taken.push(tile);
+            (tile, icon)
+        }).collect()
+    }
+
+    pub(super) fn corner_tiles(&mut self, ui: &mut Ui, places: &[(Rect, &'static str)]) {
+        for &(tile, icon) in places {
             with_look(popup_look(), || {
                 let mut ui = ui.new_child(UiBuilder::new().id_salt(("corner", icon)).max_rect(tile));
                 ui::use_look(&mut ui);
