@@ -8,7 +8,7 @@ use crate::app::sight::Sight;
 use crate::app::{App, COVER_NOW};
 use crate::config::Motion;
 use crate::model::Track;
-use crate::relief::{self, Scene};
+use crate::relief::{self, Cover, Rung, Scene};
 use crate::relief_gl::{Frame, State};
 use crate::theme::parts::{Element, Piece};
 use crate::theme::read::{has, View};
@@ -42,6 +42,8 @@ impl App {
 
         let pass = ctx.cumulative_pass_nr();
         let opens = self.stage.pass.replace(pass).is_none_or(|last| pass > last + 1);
+        let place = self.place();
+        let last_place = self.stage.place.replace(place);
         if self.stage.painter.take_failure() {
             self.stage.ladder.failed();
         }
@@ -74,13 +76,13 @@ impl App {
             self.shown_covers.insert(ui.id(), url);
         }
 
-        let last = self.stage.song.as_ref().map(|song| song.id);
         if opens {
             self.stage.settle(&track, goal);
         } else {
-            if let Some(last) = last.filter(|last| *last != track.id) {
-                let is_later = !self.comes_later(last);
-                self.stage.change(&track, is_later);
+            if let Some(last) = self.stage.song.as_ref().map(|song| song.id).filter(|last| *last != track.id) {
+                // another queue is there if the last song is not at its place any more
+                let last_place = last_place.filter(|place| self.song_at(*place).is_some_and(|song| song.id == last));
+                self.stage.change(&track, last_place.is_none_or(|last| place > last));
             }
             self.stage.step(ui::glide_time(&ctx), goal);
         }
@@ -89,25 +91,7 @@ impl App {
         }
 
         (scene.focus, scene.mouse) = (self.stage.focus, self.stage.mouse);
-        let mut covers = Vec::new();
-        #[cfg(test)]
-        self.stage.drawn.clear();
-        for away in self.stage.places() {
-            let song = if away == 0 { Some(&track) } else { self.stage.passing(away).or_else(|| self.neighbour(away).filter(|song| !self.stage.is_passing(song.id))) };
-            let Some(song) = song.cloned() else { continue };
-            let cover = relief::cover(&scene, away as f32, self.stage.risen(away, song.id), None, rung);
-            if away == 0 {
-                self.click_relief(ui, cover.body(), song.id);
-                covers.push((cover, picture));
-            } else {
-                if let Some(url) = song.cover_url(COVER_NOW).filter(|_| self.loaded_cover(&song).is_none()) {
-                    self.request_cover(&url);
-                }
-                covers.extend(self.relief_picture(&ctx, &song).map(|picture| (cover, picture)));
-            }
-            #[cfg(test)]
-            self.stage.drawn.push((song.id, cover));
-        }
+        let covers = self.place_covers(ui, &scene, rung, (&track, picture));
         let middle = Pos2::new(screen.center().x, risen.center.y);
         let half = covers.iter().fold(Vec2::splat(1.0), |half, (cover, _)| {
             let bounds = cover.bounds();
@@ -116,6 +100,34 @@ impl App {
         let (rings, bands) = (relief::rings(&self.pulse, goal.amount), relief::bands(&self.pulse, goal.amount));
         self.stage.painter.paint(ui.painter(), Rect::from_center_size(middle, half * 2.0), Frame { covers, rings, bands, rung, time });
         self.stage.is_painted = true;
+    }
+
+    /// All that can be seen, the `current` one last and with its click.
+    fn place_covers(&mut self, ui: &egui::Ui, scene: &Scene, rung: Rung, current: (&Track, TextureId)) -> Vec<(Cover, TextureId)> {
+        let mut covers = Vec::new();
+        #[cfg(test)]
+        self.stage.drawn.clear();
+        for away in self.stage.places() {
+            let song = if away == 0 {
+                Some(current.0)
+            } else {
+                self.stage.passing(away).or_else(|| self.neighbour(away).filter(|song| !self.stage.is_passing(song.id)))
+            };
+            let Some(song) = song.cloned() else { continue };
+            let cover = relief::cover(scene, away as f32, self.stage.risen(away, song.id), None, rung);
+            if away == 0 {
+                self.click_relief(ui, cover.body(), song.id);
+                covers.push((cover, current.1));
+            } else {
+                if let Some(url) = song.cover_url(COVER_NOW).filter(|_| self.loaded_cover(&song).is_none()) {
+                    self.request_cover(&url);
+                }
+                covers.extend(self.relief_picture(ui.ctx(), &song).map(|picture| (cover, picture)));
+            }
+            #[cfg(test)]
+            self.stage.drawn.push((song.id, cover));
+        }
+        covers
     }
 
     /// Once a frame, whatever has been drawn: the detail view may have been closed.
@@ -140,17 +152,19 @@ impl App {
         }
     }
 
-    /// The song that many places from the current one in the order they play in.
-    fn neighbour(&self, away: i32) -> Option<&Track> {
-        let from = |at: usize| at.checked_add_signed(away as isize);
-        let index = if self.shuffled() { *self.shuffle_order.get(from(self.shuffle_pos)?)? } else { from(self.queue_index)? };
+    /// Where the current song is in the order they play in.
+    fn place(&self) -> usize {
+        if self.shuffled() { self.shuffle_pos } else { self.queue_index }
+    }
+
+    fn song_at(&self, place: usize) -> Option<&Track> {
+        let index = if self.shuffled() { *self.shuffle_order.get(place)? } else { place };
         self.queue.get(index)
     }
 
-    /// Whether a song is only found after the current one. Those next to it count first.
-    fn comes_later(&self, song: u64) -> bool {
-        let is_there = |away: i32| self.neighbour(away).map(|track| track.id == song);
-        is_there(-1) != Some(true) && (1..).map_while(is_there).any(|is_it| is_it)
+    /// The song that many places from the current one.
+    fn neighbour(&self, away: i32) -> Option<&Track> {
+        self.song_at(self.place().checked_add_signed(away as isize)?)
     }
 
     fn loaded_cover(&self, track: &Track) -> Option<String> {
@@ -422,6 +436,54 @@ pub mod tests {
             frames(&mut test, 240);
             assert_eq!((cover(&test, to).center.x, cover(&test, to).rise), (720.0, 1.0));
         }
+    }
+
+    #[test]
+    fn a_song_that_comes_back_while_it_leaves_is_drawn_once() {
+        let mut test = relief(RELIEF);
+        for to in [3, 4, 2] {
+            play(&mut test, to);
+            for _ in 0..6 {
+                test.frame(vec![]);
+                let mut ids: Vec<u64> = test.app.stage.drawn.iter().map(|(id, _)| *id).collect();
+                ids.sort_unstable();
+                assert!(ids.windows(2).all(|two| two[0] != two[1]), "to {to}: {ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_comes_from_its_side_in_the_order_of_play() {
+        let from = |queue: &[u64], shuffled: Option<Vec<usize>>, places: [usize; 2]| {
+            let mut test = relief(RELIEF);
+            test.app.queue = queue.iter().map(|id| song(*id)).collect();
+            test.app.cfg.shuffle = shuffled.is_some();
+            test.app.shuffle_order = shuffled.unwrap_or_default();
+            for place in places {
+                test.app.shuffle_pos = place;
+                test.app.queue_index = if test.app.cfg.shuffle { test.app.shuffle_order[place] } else { place };
+                test.app.current = Some(test.app.queue[test.app.queue_index].clone());
+                frames(&mut test, if place == places[0] { 240 } else { 1 });
+            }
+            let current = test.app.current.as_ref().unwrap().id;
+            // the current song is drawn last
+            assert_eq!(test.app.stage.drawn.last().unwrap().0, current);
+            (test.app.stage.drawn.last().unwrap().1.center.x - 720.0).signum()
+        };
+        assert_eq!([from(&[2, 3, 2], None, [2, 1]), from(&[2, 3, 2], None, [0, 1])], [-1.0, 1.0]);
+        assert_eq!([from(&[2, 3, 2, 4], None, [2, 1]), from(&[3, 2, 4, 3], None, [1, 3])], [-1.0, 1.0]);
+        let order = || Some(vec![2, 1, 0]);
+        assert_eq!([from(&[2, 3, 2], order(), [2, 1]), from(&[2, 3, 2], order(), [0, 1])], [-1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_new_queue_comes_from_the_right() {
+        let mut test = relief(RELIEF);
+        test.app.queue = vec![song(7), song(8)];
+        load(&mut test, 7, 750);
+        (test.app.queue_index, test.app.current) = (0, Some(song(7)));
+        test.frame(vec![]);
+        assert!(cover(&test, 7).center.x > 1000.0);
     }
 
     #[test]

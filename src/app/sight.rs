@@ -43,9 +43,9 @@ pub fn pace(sight: Sight, is_detail: bool, moves: bool) -> Duration {
 /// The shortest time between two frames on Wayland, where the app draws without vsync (see `main`): no
 /// faster than a screen can show.
 const SCREEN_GAP: Duration = Duration::from_micros(6_900);
-/// The shortest time with a flood, on every system: egui draws at every movement of the mouse, and each
-/// frame has its price.
-const FLOOD_GAP: Duration = Duration::from_micros(16_667);
+/// The shortest time with a flood or a relief, on every system: egui draws at every movement of the mouse,
+/// and each frame has its price.
+const EFFECT_GAP: Duration = Duration::from_micros(16_667);
 
 /// Whether the window is minimized. On macOS egui goes on saying so when the user has restored it.
 #[derive(Default)]
@@ -71,7 +71,7 @@ impl App {
     /// The time that passes between two frames at least, whatever asks for them.
     pub(super) fn shortest_gap(&self, on_wayland: bool) -> Duration {
         let of_screen = if on_wayland { SCREEN_GAP } else { Duration::ZERO };
-        if self.front.is_some() { FLOOD_GAP } else { of_screen }
+        if self.front.is_some() || self.stage.is_open { EFFECT_GAP } else { of_screen }
     }
 
     /// Once at the start of each frame.
@@ -160,17 +160,38 @@ mod tests {
         assert_eq!([sight(None), sight(Some("picture.png")), sight(None)], [Sight::Hidden, Sight::Full, Sight::Hidden]);
     }
 
+    fn open_relief(app: &mut App) {
+        let design = read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"relief\"\n").unwrap();
+        (app.now_open, app.themes.found, app.cfg.theme) = (true, vec![("test".into(), Found::Design(Arc::new(design)))], "test".into());
+        let cover = app.current.as_ref().unwrap().cover_url(750).unwrap();
+        let texture = app.egui_ctx.as_ref().unwrap().load_texture("cover", ColorImage::example(), TextureOptions::LINEAR);
+        app.textures.insert(&cover, texture, 4);
+    }
+
+    #[test]
+    fn the_mouse_over_a_relief_draws_at_most_sixty_times() {
+        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
+        test.frame(vec![]);
+        let of_glass = [true, false].map(|on_wayland| test.app.shortest_gap(on_wayland));
+        assert_eq!(of_glass, [SCREEN_GAP, Duration::ZERO]);
+        open_relief(&mut test.app);
+        test.frame(vec![]);
+        assert_eq!([true, false].map(|on_wayland| test.app.shortest_gap(on_wayland)), [Duration::from_micros(16_667); 2]);
+        test.app.now_open = false;
+        test.frame(vec![]);
+        assert_eq!([true, false].map(|on_wayland| test.app.shortest_gap(on_wayland)), of_glass);
+        test.app.now_open = true;
+        test.frame(vec![]);
+        test.app.cfg.winamp.enabled = true;
+        test.frame(vec![]);
+        assert_eq!(test.app.shortest_gap(false), Duration::ZERO, "the WinAMP look has no relief");
+    }
+
     #[test]
     fn nothing_moves_in_a_hidden_window_while_music_plays() {
         type Open = fn(&mut App);
         let views: [(&str, Open); 5] = [
-            ("a relief", |app| {
-                let design = read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"relief\"\n").unwrap();
-                (app.now_open, app.themes.found, app.cfg.theme) = (true, vec![("test".into(), Found::Design(Arc::new(design)))], "test".into());
-                let cover = app.current.as_ref().unwrap().cover_url(750).unwrap();
-                let texture = app.egui_ctx.as_ref().unwrap().load_texture("cover", ColorImage::example(), TextureOptions::LINEAR);
-                app.textures.insert(&cover, texture, 4);
-            }),
+            ("a relief", open_relief),
             ("lyrics", |app| {
                 (app.now_open, app.info_for) = (true, Some(2));
                 app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (150.0, "Beta".into())] });

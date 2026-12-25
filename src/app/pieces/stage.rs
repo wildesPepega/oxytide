@@ -33,8 +33,12 @@ pub struct Stage {
     pub asked: bool,
     /// The pass in which it was last drawn.
     pub pass: Option<u64>,
+    /// Whether this frame shows a view with a relief.
+    pub is_open: bool,
     /// The one in the middle in the last frame.
     pub song: Option<Track>,
+    /// Where that one was in the order of play.
+    pub place: Option<usize>,
     /// Songs that were in the middle and are on their way out, each at its place from the current one. The
     /// queue can have others there.
     passing: Vec<(i32, Track)>,
@@ -72,6 +76,7 @@ fn follow(value: &mut f32, goal: f32, rate: f32, dt: f32, near: f32) -> bool {
 impl Stage {
     pub fn begin_frame(&mut self) {
         self.asked = std::mem::take(&mut self.moves);
+        self.is_open = false;
     }
 
     /// Everything is where it belongs.
@@ -100,8 +105,9 @@ impl Stage {
         for (away, _) in &mut self.passing {
             *away -= way;
         }
-        self.passing.retain(|(away, _)| *away != 0);
         self.focus -= way as f32;
+        let focus = self.focus;
+        self.passing.retain(|(away, passing)| *away != 0 && passing.id != song.id && (*away as f32 - focus).abs() <= REACH);
     }
 
     pub fn step(&mut self, dt: f32, goal: Goal) {
@@ -223,6 +229,20 @@ mod tests {
         assert_eq!(stage.focus, before + 1.0);
         assert!(stage.passing(0).is_none() && stage.passing(-1).is_none());
         assert_eq!(stage.passing(1).map(|song| song.id), Some(3));
+    }
+
+    #[test]
+    fn many_quick_skips_leave_a_handful_of_songs() {
+        for (seconds, count) in [(1.0, 300), (0.1, 300), (1.0 / 60.0, 300)] {
+            let mut stage = stage(PLAYS);
+            for id in 3..3 + count {
+                stage.change(&song(id), true);
+                steps(&mut stage, seconds, PLAYS);
+                assert!(stage.passing.len() <= 4, "{} after {id}, {seconds} s each", stage.passing.len());
+            }
+            // with quicker skips the view is still further back
+            assert!(seconds < 1.0 || stage.passing(-1).is_some_and(|song| song.id == 1 + count));
+        }
     }
 
     #[test]

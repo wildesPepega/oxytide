@@ -179,6 +179,12 @@ fn room(there: [u32; 2], seen: [u32; 2], has_rested: bool) -> ([u32; 2], f32) {
     let both = [round[0].max(there[0]), round[1].max(there[1])];
     // a cover that has begun to grow will go on
     let more = [0, 1].map(|side| both[side].max((there[side] * 27 / 20).next_multiple_of(64)));
+    let more = if pixels(more) > limit {
+        let by = (limit as f64 / pixels(both) as f64).sqrt().max(1.0);
+        both.map(|side| (f64::from(side) * by) as u32)
+    } else {
+        more
+    };
     let shrink = |size: [u32; 2]| (size[0] as f32 / seen[0] as f32).min(size[1] as f32 / seen[1] as f32).min(1.0);
     let can_stay = pixels(both) > limit && pixels(there) <= most && shrink(there) >= SOFTEST * least;
     let size = if can_stay { there } else { [there, more, both, round].into_iter().find(fits).unwrap_or(wanted) };
@@ -730,7 +736,9 @@ mod tests {
 
     #[test]
     fn a_song_change_or_a_pause_makes_few_targets() {
-        for window in [Vec2::new(1440.0, 900.0), Vec2::new(2560.0, 1440.0), Vec2::new(3840.0, 2160.0)] {
+        // from 2560 × 1600 on, a cover that rises comes near the limit
+        for (width, height) in [(1440.0, 900.0), (2560.0, 1440.0), (2560.0, 1600.0), (2880.0, 1800.0), (3000.0, 2000.0), (3840.0, 2160.0)] {
+            let window = Vec2::new(width, height);
             let (mut there, mut rest) = ([0, 0], Rest::default());
             let mut counts = Vec::new();
             for (event, frames) in covers_of_a_glide(window) {
@@ -742,8 +750,7 @@ mod tests {
                     counts.push(("opened while paused, then on", targets_of(window, &mut there, &mut rest, &frames[1..])));
                 }
             }
-            println!("{window}: {counts:?}");
-            assert!(counts.iter().all(|(_, made)| *made <= 3), "{window}: {counts:?}");
+            assert!(counts.iter().all(|(_, made)| *made <= 2), "{window}: {counts:?}");
         }
     }
 

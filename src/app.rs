@@ -5068,6 +5068,7 @@ impl App {
             ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
         }
         let has_relief = self.shows_detail() && pieces::has_relief(view, ctx.screen_rect().width());
+        self.stage.is_open = has_relief;
         if has_relief {
             ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
         }
