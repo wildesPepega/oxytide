@@ -104,6 +104,9 @@ impl Painter {
     }
 }
 
+/// In pixels. A cover that reaches further is nonsense, and its numbers can overflow on the card.
+const FURTHEST: f32 = 1e6;
+
 /// The left, bottom, width and height in the window's pixels of what is seen of a cover.
 fn place(cover: &Cover, info: &egui::PaintCallbackInfo) -> Option<[i32; 4]> {
     let values = [cover.center.x, cover.center.y, cover.size, cover.tilt, cover.pitch, cover.yaw, cover.rise];
@@ -111,6 +114,9 @@ fn place(cover: &Cover, info: &egui::PaintCallbackInfo) -> Option<[i32; 4]> {
         return None;
     }
     let bounds = cover.bounds() * info.pixels_per_point;
+    if [bounds.left(), bounds.right(), bounds.top(), bounds.bottom()].iter().any(|side| side.abs() > FURTHEST) {
+        return None;
+    }
     let clip = info.clip_rect_in_pixels();
     // a pixel more, for the smooth edge
     let left = (bounds.left().floor() as i32).saturating_sub(1).max(clip.left_px);
@@ -125,14 +131,23 @@ fn pixels([width, height]: [u32; 2]) -> u64 {
     u64::from(width) * u64::from(height)
 }
 
-/// How large the target is for covers that need `wanted`. A cover that glides or turns needs another size
-/// in every frame, so there is some room, and a target that is there stays if it is not far too large.
-fn room(there: [u32; 2], wanted: [u32; 2]) -> [u32; 2] {
+/// How much smaller than the limit asks for a cover may be drawn, so that its target can stay.
+const SOFTEST: f32 = 0.9;
+
+/// How large the target is for covers that take up `seen`, and how much smaller they are drawn. A cover
+/// that glides or turns takes up another size in every frame, so there is some room, and a target that is
+/// `there` stays if it is not far too large. Where [`MOST_PIXELS`] leaves no room, the covers are fitted
+/// into the one that is there.
+fn room(there: [u32; 2], seen: [u32; 2]) -> ([u32; 2], f32) {
+    let (wanted, least) = target(seen);
     let most = (2 * pixels(wanted) + (1 << 16)).min(u64::from(MOST_PIXELS));
     let fits = |size: &[u32; 2]| size[0] >= wanted[0] && size[1] >= wanted[1] && pixels(*size) <= most;
     let round = wanted.map(|side| side.next_multiple_of(64));
     let both = [round[0].max(there[0]), round[1].max(there[1])];
-    [there, both, round].into_iter().find(fits).unwrap_or(wanted)
+    let shrink = |size: [u32; 2]| (size[0] as f32 / seen[0] as f32).min(size[1] as f32 / seen[1] as f32).min(1.0);
+    let can_stay = pixels(both) > u64::from(MOST_PIXELS) && pixels(there) <= most && shrink(there) >= SOFTEST * least;
+    let size = if can_stay { there } else { [there, both, round].into_iter().find(fits).unwrap_or(wanted) };
+    (size, shrink(size))
 }
 
 struct Placed<'a> {
@@ -250,13 +265,14 @@ impl Target {
                 gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(pixels));
             }
             complete(gl)?;
-            check(gl)?;
             Ok(Self { made: Vec::new(), size, samples, drawn, flat, picture })
         }
     }
 }
 
 unsafe fn complete(gl: &glow::Context) -> Result<(), String> {
+    // a card that refuses the storage also calls the target incomplete, which does not tell why
+    check(gl).map_err(|why| format!("no target: {why}"))?;
     match unsafe { gl.check_framebuffer_status(glow::FRAMEBUFFER) } {
         glow::FRAMEBUFFER_COMPLETE => Ok(()),
         status => Err(format!("the target is incomplete ({status:#06x})")),
@@ -403,9 +419,8 @@ impl Gpu {
             let [_, _, w, h] = placed.place;
             [w.unsigned_abs().max(width), h.unsigned_abs().max(height)]
         });
-        let (wanted, shrink) = target(largest);
         unsafe {
-            self.make_room(gl, wanted, frame.rung.samples())?;
+            let shrink = self.make_room(gl, largest, frame.rung.samples())?;
             let Some(target) = &self.target else { return Ok(()) };
             gl.use_program(Some(self.blocks));
             gl.uniform_1_f32_slice(gl.get_uniform_location(self.blocks, "u_rings[0]").as_ref(), &frame.rings.map(share));
@@ -424,14 +439,15 @@ impl Gpu {
         Ok(())
     }
 
-    unsafe fn make_room(&mut self, gl: &glow::Context, wanted: [u32; 2], samples: i32) -> Result<(), String> {
+    /// Answers how much smaller the covers have to be drawn.
+    unsafe fn make_room(&mut self, gl: &glow::Context, seen: [u32; 2], samples: i32) -> Result<f32, String> {
         let there = self.target.as_ref().filter(|target| target.samples == samples).map_or([0, 0], |target| target.size);
-        let size = room(there, wanted);
+        let (size, shrink) = room(there, seen);
         if size != there {
             unsafe { self.forget_target(gl) };
             self.target = Some(Target::new(gl, size, samples)?);
         }
-        Ok(())
+        Ok(shrink)
     }
 
     /// Draws a cover into the corner of the target.
@@ -613,17 +629,60 @@ mod tests {
             assert_eq!(place(&Cover { rise: bad, ..flat() }, &info(everything)), None);
         }
         assert_eq!(place(&Cover { size: 0.0, ..flat() }, &info(everything)), None);
-        assert_eq!(place(&Cover { size: 1e30, ..flat() }, &info(everything)), Some([0, 0, 1800, 1125]));
+        assert_eq!(place(&Cover { size: 1e4, ..flat() }, &info(everything)), Some([0, 0, 1800, 1125]));
+        for huge in [1e8, 1e38, f32::MAX] {
+            assert_eq!(place(&Cover { size: huge, ..flat() }, &info(everything)), None, "{huge}");
+            assert_eq!(place(&Cover { size: 1e4, center: Pos2::new(huge, 300.0), ..flat() }, &info(everything)), None, "{huge}");
+        }
     }
 
     #[test]
     fn the_target_is_not_made_anew_for_every_size() {
-        let first = room([0, 0], [700, 500]);
+        let first = room([0, 0], [700, 500]).0;
         assert_eq!(first, [704, 512]);
-        assert_eq!(room(first, [630, 440]), first);
-        assert_eq!(room(first, [500, 520]), [704, 576]);
-        assert_eq!(room(first, [100, 80]), [128, 128]);
-        assert_eq!(room([0, 0], [1600, 1500]), [1600, 1500]);
-        assert!(pixels(room([2000, 1200], [1200, 1900])) <= u64::from(MOST_PIXELS));
+        assert_eq!(room(first, [630, 440]), (first, 1.0));
+        assert_eq!(room(first, [500, 520]), ([704, 576], 1.0));
+        assert_eq!(room(first, [100, 80]), ([128, 128], 1.0));
+        assert_eq!(room([0, 0], [1600, 1500]), ([1600, 1500], 1.0));
+        assert!(pixels(room([2000, 1200], [1200, 1900]).0) <= u64::from(MOST_PIXELS));
+    }
+
+    /// Draws the current cover in windows of these sizes, one frame after the other, and counts the targets.
+    fn targets(windows: impl Iterator<Item = (f32, f32)>, mouse: impl Fn(f32) -> Vec2) -> usize {
+        let mut there = [0, 0];
+        let mut made = 0;
+        for (frame, (width, height)) in windows.enumerate() {
+            let window = Vec2::new(width, height);
+            let time = frame as f32 / 60.0;
+            let scene = Scene { window, focus: 0.0, nearness: 1.0, far: 0.0, mouse: mouse(time), time: f64::from(time) };
+            let clip_rect = Rect::from_min_size(Pos2::ZERO, window);
+            let info = egui::PaintCallbackInfo { viewport: clip_rect, clip_rect, pixels_per_point: 1.0, screen_size_px: [width as u32, height as u32] };
+            let [_, _, wide, high] = place(&cover(&scene, 0.0, 1.0, None, Rung::Fine), &info).unwrap();
+            let seen = [wide.unsigned_abs(), high.unsigned_abs()];
+            let (size, shrink) = room(there, seen);
+            assert!(pixels(size) <= u64::from(MOST_PIXELS), "{size:?}");
+            let least = SOFTEST * target(seen).1;
+            assert!((least..=1.0).contains(&shrink), "{shrink} of {least} in {window}");
+            assert!((0..2).all(|side| seen[side] as f32 * shrink <= size[side] as f32 + 0.5), "{seen:?} by {shrink} in {size:?}");
+            made += usize::from(size != there);
+            there = size;
+        }
+        made
+    }
+
+    #[test]
+    fn a_large_window_keeps_its_target() {
+        let sizes = [(1440.0, 900.0), (2560.0, 1440.0), (2880.0, 1800.0), (3200.0, 1800.0), (3440.0, 1440.0), (3840.0, 2100.0), (3840.0, 2160.0), (5120.0, 2880.0)];
+        let still = sizes.map(|size| targets(std::iter::repeat_n(size, 3600), |_| Vec2::ZERO));
+        let slow = sizes.map(|size| targets(std::iter::repeat_n(size, 3600), |time| Vec2::new((time * 0.7).sin(), (time * 0.45).sin())));
+        let fast = sizes.map(|size| targets(std::iter::repeat_n(size, 3600), |time| Vec2::new((time * 3.0).sin(), (time * 4.1).cos())));
+        assert!([still, slow, fast].as_flattened().iter().all(|made| *made <= 6), "{still:?} {slow:?} {fast:?}");
+    }
+
+    #[test]
+    fn a_window_that_is_resized_makes_few_targets() {
+        let step = |step: u16| (1440.0 + f32::from(step) * 20.0, 900.0 + f32::from(step) * 10.5);
+        let made = targets((0..=120).chain((0..120).rev()).map(step), |time| Vec2::splat((time * 3.0).sin()));
+        assert!(made <= 30, "{made}");
     }
 }

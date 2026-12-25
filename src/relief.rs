@@ -160,10 +160,10 @@ impl Ladder {
     pub fn opened(&mut self, now: f64) {
         self.forget_gaps();
         let wait = (RETRY * 2.0_f64.powi(self.lost)).min(LONGEST_RETRY);
-        if self.rung != self.best && now - self.stepped_down >= wait {
-            self.rung = self.rung.higher();
+        if self.tried.is_some() {
             self.tried = Some(now);
-        } else if self.tried.is_some() {
+        } else if self.rung != self.best && now - self.stepped_down >= wait {
+            self.rung = self.rung.higher();
             self.tried = Some(now);
         }
     }
@@ -560,6 +560,20 @@ mod tests {
         ladder.opened(now + 60.0);
         let now = fall(&mut ladder, LATE, now + 60.0);
         retry(&mut ladder, 2.0 * RETRY, now);
+    }
+
+    #[test]
+    fn one_rung_is_tried_at_a_time() {
+        let mut ladder = Ladder::default();
+        let now = frames(&mut ladder, 240, LATE, 0.0);
+        assert_eq!(ladder.rung(), Some(Rung::Plain));
+        for second in [0.0, 1.0, 400.0] {
+            ladder.opened(now + RETRY + second);
+            assert_eq!(ladder.rung(), Some(Rung::Coarse), "after {second}");
+        }
+        let now = frames(&mut ladder, 660, GOOD, now + RETRY + 400.0);
+        ladder.opened(now);
+        assert_eq!(ladder.rung(), Some(Rung::Fine));
     }
 
     #[test]
