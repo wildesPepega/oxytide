@@ -176,6 +176,7 @@ mod tests {
     use super::super::theme_folder::Themes;
     use super::super::{SettingsTab, OPENED};
     use super::*;
+    use crate::config::Motion;
     use crate::theme::files::tests::Folder;
     use crate::theme::popup_look;
     use crate::theme::read::{read, Colors, Design, FLOOD_TEXT, GLASS_TEXT};
@@ -207,6 +208,20 @@ mod tests {
 
     fn toast(test: &TestApp) -> &str {
         test.app.toast.as_ref().map_or("", |(text, _)| text)
+    }
+
+    #[test]
+    fn motion_can_be_set_whatever_the_theme_is() {
+        for theme in ["", FLOOD] {
+            let (mut test, _folder) = settings::<&str>("motion", &[], theme);
+            assert!(test.frame(vec![]).contains("MOTION"), "{theme}");
+            assert_eq!(test.app.cfg.motion, Motion::Full);
+            test.app.dirty = false;
+            click(&mut test, "Calm");
+            assert_eq!((test.app.cfg.motion, test.app.dirty), (Motion::Calm, true), "{theme}");
+            click(&mut test, "Full");
+            assert_eq!(test.app.cfg.motion, Motion::Full);
+        }
     }
 
     #[test]

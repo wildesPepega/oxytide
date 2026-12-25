@@ -380,7 +380,7 @@ impl App {
     pub(super) fn jam_previous(&mut self) {
         let Some((expect, pos)) = self.jam_current() else { return };
         if pos > 3.0 {
-            self.jam_seek(0.0);
+            self.seek(0.0);
         } else {
             self.jam_op(Op::Prev { expect });
         }

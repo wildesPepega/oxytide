@@ -106,8 +106,8 @@ impl Flood {
             }
         }
         let plays = now.playing && place.is_some();
-        let rise = since / SWELL;
-        self.live = (self.live + if plays { rise } else { -rise }).clamp(0.0, 1.0);
+        let (rise, amount) = (since / SWELL, within_one(now.amount));
+        self.live = (self.live + if plays && amount > 0.0 { rise } else { -rise }).clamp(0.0, 1.0);
         let goal = place.unwrap_or(0.0);
         if self.run_out.is_none() {
             self.duo = Some(now.ground);
@@ -116,7 +116,7 @@ impl Flood {
                 self.at = goal;
             }
         }
-        let live = smooth(self.live) * rest * within_one(now.amount);
+        let live = smooth(self.live) * rest * amount;
         self.time = (self.time + dt) % PERIOD;
         self.moves = self.run_out.is_some() || self.at != goal || live > 0.0 || plays;
 
@@ -440,6 +440,16 @@ mod tests {
             assert!(step < 20.0, "{step} in frame {frame}");
             last = tide;
         }
+    }
+
+    #[test]
+    fn waves_that_are_allowed_again_rise_from_nothing() {
+        let mut flood = Flood::default();
+        let calm = || Now { amount: 0.0, ..song(1, 0.5) };
+        assert!(is_straight(&run(&mut flood, 3.0, FRAME, &loud(), calm)));
+        let first = flood.step(song(1, 0.5), FRAME, SCREEN, &loud());
+        assert!(reach(&first) < 5.0, "{}", reach(&first));
+        assert!(reach(&run(&mut flood, 1.0, FRAME, &loud(), || song(1, 0.5))) > 40.0);
     }
 
     #[test]

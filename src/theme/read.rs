@@ -2247,25 +2247,7 @@ settings
         ] {
             look_for(heading, about, words, "\"");
         }
-        // The documentation gets these together with the design that needs them.
-        let expected = [
-            "## Whole designs [\"motion\"]: amount",
-            "### Elements [\"content\"]: size",
-            "### Elements [\"nav\"]: show",
-            "### Elements [\"time\"]: follow",
-            "### Elements [\"controls\"]: style",
-            "### The drawing [\"background\"]: flood",
-            "### Elements [\"nav\", \"style\"]: text",
-            "### Elements [\"nav\", \"show\"]: home",
-            "### Elements [\"nav\", \"show\"]: search",
-            "### Elements [\"nav\", \"show\"]: playlists",
-            "### Elements [\"nav\", \"show\"]: settings",
-            "### Elements [\"nav\", \"show\"]: library",
-            "### Elements [\"time\", \"follow\"]: flood",
-            "### Elements [\"controls\", \"style\"]: round",
-            "### Elements [\"controls\", \"style\"]: plain",
-        ];
-        assert_eq!(missing, expected);
+        assert_eq!(missing, Vec::<String>::new());
     }
 
     #[test]
@@ -2273,7 +2255,7 @@ settings
         let blocks = DOCUMENTATION.split("\n```toml\n").skip(1).map(|rest| rest.split("\n```").next().unwrap_or(rest));
         let complete: Vec<&str> = blocks.filter(|text| text.lines().any(|line| line.starts_with("name = "))).collect();
         let formats: Vec<bool> = complete.iter().map(|text| text.starts_with("format = 2\n")).collect();
-        assert_eq!(formats, [true, false], "a whole design and a colour theme");
+        assert_eq!(formats, [true, true, false], "a whole design, one with a flood and a colour theme");
         for text in complete {
             let design = super::super::files::parse("example", text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
             assert_eq!(warnings(&design), Vec::<String>::new(), "{text}");

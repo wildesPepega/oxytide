@@ -39,6 +39,8 @@ pub struct TestApp {
     time: f64,
     /// The seconds from one frame to the next.
     pub step: f64,
+    /// The app waits between two frames as it does in a window.
+    pub is_live: bool,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
 }
@@ -83,6 +85,7 @@ impl TestApp {
             viewport: egui::ViewportInfo::default(),
             time: 0.0,
             step: 0.1,
+            is_live: false,
             looked: Instant::now() + Duration::from_secs(3600),
         }
     }
@@ -169,7 +172,9 @@ impl TestApp {
         let viewport = egui::ViewportInfo { native_pixels_per_point: Some(self.pixels_per_point), ..self.viewport.clone() };
         input.viewports.insert(input.viewport_id, viewport);
         // On Wayland, the app would sleep until a screen is ready for the next frame.
-        self.app.frame_at = Instant::now() - Duration::from_secs(1);
+        if !self.is_live {
+            self.app.frame_at = Instant::now() - Duration::from_secs(1);
+        }
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
         let sent = output.textures_delta.set.iter().map(|(_, delta)| &delta.image).filter(|image| matches!(image, egui::ImageData::Font(_)));

@@ -40,6 +40,12 @@ pub fn pace(sight: Sight, is_detail: bool, moves: bool) -> Duration {
     }
 }
 
+/// The shortest time between two frames on Wayland, where the app draws without vsync (see `main`): no
+/// faster than a screen can show.
+const SCREEN_GAP: Duration = Duration::from_micros(6_900);
+/// The same with a flood, which has a price: egui draws at every movement of the mouse.
+const FLOOD_GAP: Duration = Duration::from_micros(16_667);
+
 /// Whether the window is minimized. On macOS egui goes on saying so when the user has restored it.
 #[derive(Default)]
 pub(super) struct Minimized {
@@ -59,6 +65,12 @@ impl Minimized {
 impl App {
     pub fn sight(&self) -> Sight {
         self.sight
+    }
+
+    /// The time that passes between two frames at least, whatever asks for them.
+    pub(super) fn shortest_gap(&self, on_wayland: bool) -> Duration {
+        let of_screen = if on_wayland { SCREEN_GAP } else { Duration::ZERO };
+        if self.front.is_some() { FLOOD_GAP } else { of_screen }
     }
 
     /// Once at the start of each frame.

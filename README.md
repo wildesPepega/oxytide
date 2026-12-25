@@ -134,7 +134,9 @@ Debug builds have a demo mode with made-up music: `OXYTIDE_DEMO=1`. Use throwawa
 
 ## Themes and API
 
-Oxytide can be restyled with **themes**: small text files, no code. A theme can change a few colours, or be a whole design with its own arrangement, fonts and corners. *Copy this theme* in *Settings → Appearance* gives you one to start from, and changes show up when you save the file. [API.md](API.md#whole-designs) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has more themes.
+Oxytide can be restyled with **themes**: small text files, no code. A theme can change a few colours, or be a whole design with its own arrangement, fonts and corners. Two designs are built in: Glass, the look Oxytide starts with, and **Flood**, which shows the window in two colours from the cover. In Flood, the light one floods the window from the left as the song goes on, and its edge moves with the music. *Settings → Appearance → Motion* makes the edge a straight line. Flood needs OpenGL 3.3 or OpenGL ES 3.0 and looks like Glass without it.
+
+*Copy this theme* in *Settings → Appearance* gives you one to start from, and changes show up when you save the file. [API.md](API.md#whole-designs) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has more themes.
 
 <p align="center">
   <img src="docs/screenshots/board.jpg" width="70%" alt="Board, a theme file from the examples: light and square, with the player bar at the top and the playlists on the right">
@@ -148,6 +150,7 @@ Release notes, with what changed in each version, are on the [releases page](htt
 - **[linkhop](https://github.com/paul-wtf/linkhop) by [paul-wtf](https://github.com/paul-wtf)**: the link conversion service Oxytide uses to open and share links across TIDAL, Spotify and YouTube. Thank you!
 - [egui / eframe](https://github.com/emilk/egui), [symphonia](https://github.com/pdeljanov/Symphonia), [rubato](https://github.com/HEnquist/rubato), [rtrb](https://github.com/mgeier/rtrb), [cpal](https://github.com/RustAudio/cpal), [RustCrypto](https://github.com/RustCrypto) (XChaCha20-Poly1305, HKDF), [x11rb](https://github.com/psychon/x11rb), [wayland-rs](https://github.com/Smithay/wayland-rs), [discord-rich-presence](https://crates.io/crates/discord-rich-presence), [souvlaki](https://github.com/Sinono3/souvlaki), [ksni](https://github.com/iovxw/ksni), [tray-icon](https://github.com/tauri-apps/tray-icon), [Phosphor icons](https://phosphoricons.com/) and [reqwest](https://github.com/seanmonstar/reqwest), and [OpenH264](https://github.com/cisco/openh264) (via the [openh264](https://crates.io/crates/openh264) crate, built from source) with the [mp4](https://crates.io/crates/mp4) crate for the animated covers. H.264 can be subject to patent licensing in some countries; if that matters to you, build without the animated covers (see *Build from source*).
 - **[Radiant Lyrics](https://radiant-lyrics.org) by [meowarex](https://github.com/meowarex/TidaLuna-Plugins)**: the *Wave* cover transition (a glowing wave with ripples sweeping across the cover) is a port of its cover swap shader, which in turn is based on the DJ cover transitions by [visiuun](https://github.com/visiuun/tidaluna-plugins). Based on [Radiant Lyrics](https://radiant-lyrics.org) by meowarex. Thank you!
+- The fonts of the Flood theme: Unbounded by the [Web3 Foundation](https://web3.foundation/) and [Onest](https://github.com/googlefonts/onest) by The Onest Project Authors, both under the SIL Open Font License. The licence texts are in [`assets/fonts/`](assets/fonts/).
 - The TIDAL name and logo belong to TIDAL.
 
 ## License

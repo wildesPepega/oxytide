@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, LayerId};
 
 use super::App;
+use crate::config::Motion;
 use crate::flood::{mesh, Flood, Hole, Now, Tide};
 use crate::flood_gl::{Frame, Painter, State, SOFT};
 use crate::theme::color::Duo;
@@ -40,6 +41,9 @@ struct Sought {
     song: Option<u64>,
     position: f64,
     at: Instant,
+    /// The seconds of music since then, up to the last frame, and when that was.
+    played: f64,
+    seen: Instant,
 }
 
 /// The two colours that a view with a flood is painted in, as [`crate::theme::Look::in_flood`] has them.
@@ -54,7 +58,8 @@ impl App {
     }
 
     pub(in crate::app) fn note_seek(&mut self, position: f64) {
-        self.flooded.sought = Some(Sought { song: self.song_id(), position, at: Instant::now() });
+        let now = Instant::now();
+        self.flooded.sought = Some(Sought { song: self.song_id(), position, at: now, played: 0.0, seen: now });
     }
 
     /// A song starts, which can be the same one again.
@@ -90,7 +95,10 @@ impl App {
             is_dragged: self.scrubbing,
             playing: self.playing && !self.finished,
             ground,
-            amount: self.design.motion,
+            amount: match self.cfg.motion {
+                Motion::Full => self.design.motion,
+                Motion::Calm => 0.0,
+            },
         };
         let tide = self.flooded.flood.step(now, dt, ctx.screen_rect(), &self.pulse);
         self.flooded.moves = Some(tide.moves);
@@ -115,10 +123,13 @@ impl App {
         }
         let song = self.song_id();
         let sought = self.flooded.sought.take().filter(|sought| sought.song == song && sought.at.elapsed() < SEEK);
-        let Some(sought) = sought else { return self.position };
-        let since = if self.playing { sought.at.elapsed().as_secs_f64() } else { 0.0 };
+        let Some(mut sought) = sought else { return self.position };
+        let since = std::mem::replace(&mut sought.seen, Instant::now()).elapsed();
+        if self.playing {
+            sought.played += since.as_secs_f64();
+        }
         // a stream that has to load first stands at the place that was sought
-        let is_there = (sought.position - 1.0..=sought.position + since + 1.0).contains(&self.position);
+        let is_there = (sought.position - 1.0..=sought.position + sought.played + 1.0).contains(&self.position);
         let place = if is_there { self.position } else { sought.position };
         self.flooded.sought = Some(sought);
         place
@@ -168,7 +179,7 @@ fn describe(folder: &std::path::Path, ctx: &egui::Context, tide: &Tide, holes: &
 mod tests {
     use std::time::Duration;
 
-    use eframe::egui::{vec2, Color32, ColorImage, Event, Modifiers, MouseWheelUnit, Rect, Shape, TextureOptions};
+    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Modifiers, MouseWheelUnit, Rect, Shape, TextureOptions};
 
     use super::super::drawer::Drawer;
     use super::super::own_colors::cover_arrives;
@@ -176,8 +187,11 @@ mod tests {
     use super::*;
     use crate::animcover::Covers;
     use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::app::sight::Sight;
     use crate::app::{PlAction, View, COVER_NOW, COVER_ROW};
     use crate::audio::{Audio, AudioEv};
+    use crate::config::Motion;
+    use crate::jam::room::{Entry, Play, Room};
     use crate::model::{ActivityMonth, Artist, Rewind};
     use crate::theme::color::duo_for;
     use crate::theme::files::FLOOD;
@@ -601,7 +615,9 @@ mod tests {
 
     /// As if the last seek had been this long ago.
     fn wait_after_seek(test: &mut TestApp, millis: u64) {
-        test.app.flooded.sought.as_mut().expect("a place that was sought").at -= Duration::from_millis(millis);
+        let sought = test.app.flooded.sought.as_mut().expect("a place that was sought");
+        sought.at -= Duration::from_millis(millis);
+        sought.seen -= Duration::from_millis(millis);
     }
 
     #[test]
@@ -621,7 +637,7 @@ mod tests {
         let mut test = flood(WINDOW);
         test.app.seek(180.0);
         frames(&mut test, 20);
-        for (position, millis) in [(180.0, 1200), (100.0, 0), (180.0, 0), (180.0, 1000)] {
+        for (position, millis) in [(180.0, 1200), (100.0, 0), (180.0, 0)] {
             test.app.position = position;
             wait_after_seek(&mut test, millis);
             for _ in 0..10 {
@@ -635,6 +651,42 @@ mod tests {
         test.app.position = 180.5;
         frames(&mut test, 10);
         assert!((front(&test) - 1299.6).abs() < 1.0, "it plays now, a little late: {}", front(&test));
+    }
+
+    #[test]
+    fn a_pause_soon_after_a_seek_leaves_the_front_where_it_is() {
+        let mut test = flood(WINDOW);
+        test.app.seek(180.0);
+        frames(&mut test, 20);
+        wait_after_seek(&mut test, 1500);
+        test.app.position = 181.5;
+        frames(&mut test, 20);
+        let there = front(&test);
+        assert!((there - 1306.8).abs() < 1.0, "{there}");
+        test.app.playing = false;
+        for _ in 0..10 {
+            test.frame(vec![]);
+            assert!((front(&test) - there).abs() < 0.5, "{} after {there}", front(&test));
+        }
+        test.app.position = 100.0;
+        frames(&mut test, 10);
+        assert!((front(&test) - 1296.0).abs() < 1.0, "an old report: {}", front(&test));
+    }
+
+    #[test]
+    fn back_to_the_start_in_a_jam_is_a_place_that_was_sought() {
+        let mut test = flood(WINDOW);
+        test.app.join_silent_jam();
+        let mut room = Room::new();
+        room.queue.push(Entry { id: ([1; 8], 1), track: song(2), added_by: [1; 8], duration_ms: None });
+        room.play = Play::Paused { entry: ([1; 8], 1), pos: 100.0 };
+        test.app.jam.as_mut().unwrap().room = std::sync::Arc::new(room);
+        test.app.seek(180.0);
+        frames(&mut test, 20);
+        assert!((front(&test) - 1296.0).abs() < 1.0);
+        test.app.previous();
+        frames(&mut test, 20);
+        assert!(front(&test) < 5.0, "{}", front(&test));
     }
 
     #[test]
@@ -723,6 +775,94 @@ mod tests {
         test.app.now_open = true;
         let repaint = frames(&mut test, 30).repaint;
         assert!(repaint < Duration::from_millis(20), "in the detail view after it: {repaint:?}");
+    }
+
+    /// Draws for a second as egui does: at each of so many movements of the mouse, and when the app has asked for it.
+    fn frames_in_a_second(test: &mut TestApp, movements: u32) -> u32 {
+        let mut due = test.frame(vec![]).repaint.as_secs_f64();
+        let (mut now, mut moved, mut drawn) = (0.0, 0, 0);
+        loop {
+            let movement = |moved: u32| f64::from(moved) / f64::from(movements);
+            let next = if moved < movements { due.min(movement(moved)) } else { due }.max(now + test.app.shortest_gap(true).as_secs_f64());
+            if next > 1.0 {
+                return drawn;
+            }
+            let mut events = Vec::new();
+            while moved < movements && movement(moved) <= next {
+                events.push(Event::PointerMoved(pos2(300.0 + moved as f32, 400.0)));
+                moved += 1;
+            }
+            test.step = next - now;
+            (now, due) = (next, next + test.frame(events).repaint.as_secs_f64());
+            drawn += 1;
+        }
+    }
+
+    #[test]
+    fn calm_is_a_straight_front_that_still_moves_on() {
+        let mut test = flood(WINDOW);
+        frames(&mut test, 30);
+        let ctx = test.ctx.clone();
+        let tide = |test: &mut TestApp| {
+            frames(test, 20);
+            test.app.step_flood(&ctx, Background::Flood).unwrap()
+        };
+        let is_straight = |tide: &Tide| tide.edge.iter().all(|x| *x == tide.front);
+        assert!(!is_straight(&tide(&mut test)), "Full is what a new user has");
+        test.app.cfg.motion = Motion::Calm;
+        for (position, wanted) in [(100.0, 720.0), (150.0, 1080.0)] {
+            test.app.position = position;
+            let tide = tide(&mut test);
+            assert!(is_straight(&tide) && (tide.front - wanted).abs() < 1.0, "{} at {position} s", tide.front);
+        }
+    }
+
+    #[test]
+    fn a_settled_flood_asks_for_two_frames_a_second() {
+        let mut test = in_blue(flood(WINDOW));
+        assert!((29..=31).contains(&frames_in_a_second(&mut test, 0)), "while music plays");
+        test.app.playing = false;
+        frames_in_a_second(&mut test, 0);
+        frames_in_a_second(&mut test, 0);
+        assert_eq!(frames_in_a_second(&mut test, 0), 2);
+        let repaint = test.frame(vec![]).repaint;
+        assert!(repaint.abs_diff(Duration::from_millis(500)) <= Duration::from_millis(1), "{repaint:?}");
+    }
+
+    #[test]
+    fn a_hidden_flood_does_not_move() {
+        let mut test = in_blue(flood(WINDOW));
+        test.app.window_hidden = true;
+        assert_eq!((frames_in_a_second(&mut test, 0), test.app.sight()), (2, Sight::Hidden));
+        play(&mut test, 3);
+        assert_eq!(frames_in_a_second(&mut test, 0), 2, "while the last flood runs out");
+        test.app.window_hidden = false;
+        assert!((29..=31).contains(&frames_in_a_second(&mut test, 0)));
+    }
+
+    #[test]
+    fn moving_the_mouse_draws_at_most_sixty_times() {
+        let mut test = in_blue(flood(WINDOW));
+        let drawn = frames_in_a_second(&mut test, 144);
+        assert!((55..=61).contains(&drawn), "{drawn}");
+        test.app.playing = false;
+        frames_in_a_second(&mut test, 144);
+        let drawn = frames_in_a_second(&mut test, 1000);
+        assert!((55..=61).contains(&drawn), "{drawn} while nothing plays");
+        assert!(frames_in_a_second(&mut glass(), 144) > 130, "Glass is drawn as before");
+        test.app.cfg.winamp.enabled = true;
+        test.frame(vec![]);
+        assert_eq!(test.app.shortest_gap(false), Duration::ZERO, "the WinAMP look has no flood");
+    }
+
+    #[test]
+    fn the_app_waits_between_two_frames_with_a_flood() {
+        let mut test = flood(WINDOW);
+        test.is_live = true;
+        test.frame(vec![]);
+        let start = Instant::now();
+        frames(&mut test, 6);
+        assert!(start.elapsed() >= 6 * Duration::from_micros(16_600), "{:?}", start.elapsed());
     }
 
     #[test]

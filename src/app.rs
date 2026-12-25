@@ -4781,10 +4781,8 @@ impl App {
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
-        // no vsync there (see `main`): do not draw faster than a screen can show
-        if on_wayland() {
-            std::thread::sleep(FRAME_GAP.saturating_sub(self.frame_at.elapsed()));
-        }
+        std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
+        self.front = None;
         self.frame_at = Instant::now();
         self.find_sight(ctx);
         ui::set_least_gap(ctx, Duration::ZERO);
@@ -5081,8 +5079,6 @@ impl Textures {
     }
 }
 
-/// The shortest time between two frames on Wayland.
-const FRAME_GAP: Duration = Duration::from_micros(6_900);
 /// Windows can hide a window and show it again as it was, macOS hides the whole app; elsewhere
 /// going to the tray closes it. On both the tray icon needs the event loop, which a closed window
 /// would end.

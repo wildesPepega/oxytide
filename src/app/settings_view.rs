@@ -12,7 +12,7 @@ use super::pieces::{close_button, title_before, CLOSE};
 use super::settings_kit::{divider, note, page_header, row, row_below, section, switch_row};
 use super::{ellipsize, human_bytes, open_url, App, SettingsTab, UpdateStatus};
 use crate::audio::AudioCmd;
-use crate::config::StreamQuality;
+use crate::config::{Motion, StreamQuality};
 use crate::discord::DiscordCmd;
 use crate::net::Cmd;
 use crate::theme::color;
@@ -507,6 +507,17 @@ impl App {
     fn appearance_page(&mut self, ui: &mut Ui) {
         page_header(ui, "Appearance", "Colours, covers and lyrics.");
         section(ui, "Theme", |ui| self.theme_settings(ui));
+
+        section(ui, "Motion", |ui| {
+            const MOTIONS: [(Motion, &str); 2] = [(Motion::Full, "Full"), (Motion::Calm, "Calm")];
+            let chosen = MOTIONS.iter().position(|(motion, _)| *motion == self.cfg.motion);
+            let help = "In themes with a flood, its edge moves with the music; with Calm it is a straight line that only follows the position in the song.";
+            let picked = row_below(ui, "Movement with the music", help, |ui| ui::segmented(ui, egui::Id::new("motion"), &MOTIONS.map(|(_, l)| l), chosen));
+            if let Some(i) = picked.filter(|i| MOTIONS[*i].0 != self.cfg.motion) {
+                self.cfg.motion = MOTIONS[i].0;
+                self.touch();
+            }
+        });
 
         section(ui, "Size", |ui| {
             let chosen = SCALES
