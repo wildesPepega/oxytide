@@ -43,6 +43,8 @@ pub struct TestApp {
     pub is_live: bool,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
+    /// Goes away with the app.
+    _downloads: Folder,
 }
 
 impl TestApp {
@@ -50,13 +52,16 @@ impl TestApp {
     pub fn new(window: Vec2) -> Self {
         let cfg = Settings { check_updates: false, discord: false, media_keys: false, ..Settings::default() };
         let (net, commands) = Net::silent();
+        static APPS: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("oxytide-downloads-{}-{}", std::process::id(), APPS.fetch_add(1, Ordering::Relaxed));
+        let downloads = Folder(std::env::temp_dir().join(name));
         let parts = Parts {
             net,
             audio: Audio::silent(),
             eq_shared: EqShared::new(cfg.eq.clone()),
             discord: Discord::silent(),
             scrobbler: Scrobbler::silent(),
-            downloads: Downloads::new(Some(std::env::temp_dir().join("oxytide-no-downloads"))),
+            downloads: Downloads::new(Some(downloads.0.clone())),
             link_rx: std::sync::mpsc::channel().1,
             themes: Themes::new(std::env::temp_dir().join("oxytide-no-themes")),
         };
@@ -87,6 +92,7 @@ impl TestApp {
             step: 0.1,
             is_live: false,
             looked: Instant::now() + Duration::from_secs(3600),
+            _downloads: downloads,
         }
     }
 
@@ -258,6 +264,7 @@ impl Drawn {
 
 mod tests {
     use super::*;
+    use crate::download::store::Collection;
 
     #[test]
     fn a_frame_shows_the_song_and_asks_for_its_cover() {
@@ -267,6 +274,19 @@ mod tests {
         let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
         let mut asked = std::iter::from_fn(|| test.commands.try_recv().ok());
         assert!(asked.any(|cmd| matches!(cmd, Cmd::Image(url) if url == cover)));
+    }
+
+    #[test]
+    fn what_one_test_downloads_is_not_there_in_another() {
+        let [mut one, mut other] = [(); 2].map(|()| TestApp::new(egui::vec2(1080.0, 720.0)));
+        one.app.downloads.sign_in(1);
+        one.app.downloads.keep(Collection { kind: "playlist".into(), id: "kept".into(), title: "Kept".into(), cover: None, tracks: vec![song(5)] });
+        other.app.downloads.sign_in(1);
+        assert!(other.app.downloads.signed_in() && other.app.downloads.progress("playlist", "kept").is_none());
+        let folder = one.app.downloads.dir().to_owned();
+        assert!(folder.exists());
+        drop(one);
+        assert!(!folder.exists());
     }
 
     #[test]
