@@ -154,6 +154,13 @@ impl HeadButton {
             Self::Close => (icons::X, "Close"),
         }
     }
+
+    fn tooltip(self, has_label: bool) -> Option<&'static str> {
+        match self {
+            Self::Import => Some("Import a Spotify playlist: paste its link into the search"),
+            _ => (!has_label).then_some(self.label().1),
+        }
+    }
 }
 
 impl App {
@@ -276,12 +283,15 @@ impl App {
             let (icon, label) = button.label();
             let is_on = *button == HeadButton::OnlyDownloads && self.library_downloads;
             let mut child = ui.new_child(UiBuilder::new().id_salt(label).max_rect(*place));
-            let is_clicked = if has_labels {
-                ui::action_button(&mut child, icon, label, is_on).clicked()
+            let mut response = if has_labels {
+                ui::action_button(&mut child, icon, label, is_on)
             } else {
-                ui::plain_button(&mut child, icon, is_on).on_hover_text(label).clicked()
+                ui::plain_button(&mut child, icon, is_on)
             };
-            if is_clicked {
+            if let Some(tooltip) = button.tooltip(has_labels) {
+                response = response.on_hover_text(tooltip);
+            }
+            if response.clicked() {
                 match button {
                     HeadButton::Create => self.dialog = Some(Dialog::Create { text: String::new() }),
                     HeadButton::Import => self.ask_for_link(ui.ctx()),
@@ -296,6 +306,7 @@ impl App {
     /// An import starts with a link in the search field.
     fn ask_for_link(&mut self, ctx: &egui::Context) {
         self.search_query.clear();
+        self.search_pending = None;
         self.perform_search(false);
         self.search_hint = SEARCH_HINTS.iter().position(|hint| hint.starts_with("Paste")).unwrap_or(self.search_hint);
         self.go_search();
@@ -680,6 +691,27 @@ mod tests {
         press(&mut test, "Close");
         assert!(!test.app.wall.is_open && test.app.wall.t == 0.0);
         assert!(test.app.view == Page::Playlists && test.app.open_playlist.is_none());
+    }
+
+    #[test]
+    fn import_says_what_it_does_and_the_field_what_comes_next() {
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(480.0, 300.0)] {
+            let mut test = opened(flood(window));
+            test.app.search_query = "neon".into();
+            test.app.results = Some(crate::model::SearchResults::default());
+            let drawn = settled(&mut test);
+            let button = on_wall(&test, &drawn, icons::ARROW_SQUARE_IN).center();
+            test.frame(vec![Event::PointerMoved(button)]);
+            assert!(settled(&mut test).contains("Import a Spotify playlist: paste its link into the search"), "in {window:?}");
+
+            test.app.search_pending = Some(std::time::Instant::now());
+            test.click(button);
+            let drawn = settled(&mut test);
+            assert!(test.app.view == Page::Search && test.app.results.is_none() && test.app.search_pending.is_none());
+            let hint = only(&drawn, SEARCH_HINTS[test.app.search_hint]);
+            let page = place(&test, "content");
+            assert!(hint.left() > page.left() + 40.0 && hint.right() < page.right(), "{hint:?} in {page:?}");
+        }
     }
 
     #[test]

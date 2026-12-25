@@ -564,7 +564,7 @@ fn flood_draws_only_its_two_colours() {
                 let duo = file_look().duo.expect("the look of a duo").apart();
                 let mut covers: Vec<Rect> = test.app.rects.places.iter().filter(|(name, _)| name == "cover" && test.app.wall.t < 1.0).map(|(_, cover)| *cover).collect();
                 // They lie above the flood.
-                let notes = ["Offline · downloads play", "Pause (Space)"].map(|note| drawn.texts(note));
+                let notes = ["Offline · downloads play", "Pause (Space)", "Import a Spotify playlist: paste its link into the search"].map(|note| drawn.texts(note));
                 covers.extend(notes.iter().flatten().map(|note| note.expand2(vec2(40.0, 20.0))));
                 for (clip, shape) in flat(&drawn) {
                     let whole = shape.visual_bounding_rect();
