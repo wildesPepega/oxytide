@@ -563,10 +563,11 @@ fn flood_draws_only_its_two_colours() {
                 let drawn = test.frame(vec![]);
                 let duo = file_look().duo.expect("the look of a duo").apart();
                 let mut covers: Vec<Rect> = test.app.rects.places.iter().filter(|(name, _)| name == "cover" && test.app.wall.t < 1.0).map(|(_, cover)| *cover).collect();
-                // They lie above the flood.
-                let notes = ["Offline · downloads play", "Pause (Space)", "Make a TIDAL playlist from a Spotify one: paste its link into the search"].map(|note| drawn.texts(note));
-                covers.extend(notes.iter().flatten().map(|note| note.expand2(vec2(40.0, 20.0))));
-                for (clip, shape) in flat(&drawn) {
+                // It lies above the flood, so its text is made readable without staying on the line.
+                let note: Vec<Rect> = drawn.texts("Offline · downloads play").iter().map(|note| note.expand2(vec2(40.0, 20.0))).collect();
+                // Only the shadow of a tooltip, which is above the flood as well.
+                let is_soft = |shape: &Shape| matches!(shape, Shape::Rect(shape) if shape.blur_width > 0.0);
+                for (clip, shape) in flat(&drawn).into_iter().filter(|(_, shape)| !is_soft(shape)) {
                     let whole = shape.visual_bounding_rect();
                     let area = whole.intersect(clip);
                     if !area.is_positive() || covers.iter().any(|cover| cover.contains(area.center())) {
@@ -580,7 +581,11 @@ fn flood_draws_only_its_two_colours() {
                     if matches!(shape, Shape::Rect(square) if square.rect.width() > 100.0 && square.rect.width() == square.rect.height()) {
                         covers.push(whole);
                     }
+                    let is_note = note.iter().any(|note| note.contains(area.center()));
                     for color in painted_colours(shape) {
+                        if is_note && color == look().text_dim {
+                            continue;
+                        }
                         let off = beside(duo, duo.dark.blend(color));
                         if off > 2.0 {
                             let what = if let Shape::Text(text) = shape { text.galley.text().to_owned() } else { format!("{area:?}") };
