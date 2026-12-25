@@ -302,17 +302,17 @@ mod tests {
         });
         test.click(evening);
         assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("Evening"));
-        assert!(test.app.pending.is_none(), "one click only opens it");
+        assert!(test.app.pending.is_empty(), "one click only opens it");
         test.click(evening);
-        assert!(matches!(&test.app.pending, Some((playlist, PlAction::Play)) if playlist.uuid == "Evening"), "the second one plays it");
+        assert!(matches!(&test.app.pending[..], [(playlist, PlAction::Play)] if playlist.uuid == "Evening"), "the second one plays it");
 
-        test.app.pending = None;
+        test.app.pending.clear();
         test.click(evening);
         if let Some((_, at)) = &mut test.app.lib_click {
             *at -= Duration::from_millis(500);
         }
         test.click(evening);
-        assert!(test.app.pending.is_none(), "two slow clicks open it twice");
+        assert!(test.app.pending.is_empty(), "two slow clicks open it twice");
         assert!(std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "Evening")));
 
         assert!(test.press(evening, PointerButton::Secondary).contains("Edit details"));
@@ -333,7 +333,7 @@ mod tests {
             test.events.send(Ev::TracksFailed { uuid: "Evening".into(), message: "no route".into() }).unwrap();
             test.frame(vec![]);
             assert!(!test.app.open_playlist.as_ref().unwrap().loading && !test.app.playlists_loading);
-            assert!(test.app.pending.is_none());
+            assert!(test.app.pending.is_empty());
             let shown = test.app.toast.as_ref().map(|(text, _)| text.as_str());
             assert_eq!(shown, Some(if waits { "Could not load “Evening”: no route" } else { "no route" }));
         }
@@ -342,6 +342,6 @@ mod tests {
         test.app.with_tracks_of(evening, PlAction::Queue);
         test.events.send(Ev::SessionExpired).unwrap();
         test.frame(vec![]);
-        assert!(test.app.pending.is_none() && test.app.user.is_none());
+        assert!(test.app.pending.is_empty() && test.app.user.is_none());
     }
 }

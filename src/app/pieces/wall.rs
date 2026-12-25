@@ -539,7 +539,7 @@ mod tests {
     use crate::flood::{Hole, Shore, Side, EDGE_POINTS};
     use crate::flood_gl::State;
     use crate::app::test_app::{song, Drawn, TestApp};
-    use crate::app::{Dialog, Loc, PlAction, View as Page, LIKED_UUID, SEARCH_HINTS};
+    use crate::app::{Dialog, Loc, PlAction, TrackAction, View as Page, LIKED_UUID, SEARCH_HINTS};
     use crate::download::store::Collection;
     use crate::model::Playlist;
     use crate::net::{Cmd, Ev};
@@ -712,7 +712,7 @@ mod tests {
         let play = play_button(cover_of(&mut test, "Evening"));
         test.click(play);
         assert!(asked(&mut test).iter().any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "Evening")));
-        assert!(matches!(&test.app.pending, Some((playlist, PlAction::Play)) if playlist.uuid == "Evening"));
+        assert!(matches!(&test.app.pending[..], [(playlist, PlAction::Play)] if playlist.uuid == "Evening"));
         assert!(test.app.wall.is_open && test.app.open_playlist.is_none());
 
         // While a song loads, the app itself remembers whether it is to play.
@@ -1941,7 +1941,7 @@ mod tests {
                     assert_eq!(queued(test), [1, 2, 3, 4], "before the songs are there");
                     answer(test, "Evening", 11..=30);
                 }
-                assert!(test.app.pending.is_none());
+                assert!(test.app.pending.is_empty());
             };
             let songs: Vec<u64> = (11..=30).collect();
 
@@ -2004,27 +2004,12 @@ mod tests {
             let mut test = opened(flood(WINDOW));
             test.app.downloads.sign_in(1);
             choose(&mut test, "Evening", entry);
-            assert!(test.app.pending.is_some());
             test
         };
         for entry in ["Shuffle", "Add to queue", "Download"] {
             let mut test = waiting(entry);
-            choose(&mut test, "Morning", "Add to queue");
-            answer(&mut test, "Evening", 11..=30);
-            assert_eq!(queued(&test), [1, 2, 3, 4], "{entry}: the second choice counts");
-            assert!(test.app.downloads.collections().is_empty());
-            answer(&mut test, "Morning", 41..=42);
-            assert_eq!(queued(&test), [1, 2, 3, 4, 41, 42], "{entry}");
-
-            let mut test = waiting(entry);
-            keep(&mut test, "Morning", 41..=42);
-            choose(&mut test, "Morning", "Add to queue");
-            answer(&mut test, "Evening", 11..=30);
-            assert_eq!(queued(&test), [1, 2, 3, 4, 41, 42], "{entry}: so does one that needs no waiting");
-
-            let mut test = waiting(entry);
             fail(&mut test, "Morning");
-            assert!(test.app.pending.is_some(), "{entry}: another list");
+            assert_eq!(toast(&test), "no route", "{entry}: another list");
             fail(&mut test, "Evening");
             assert_eq!(toast(&test), "Could not load “Evening”: no route", "{entry}");
             answer(&mut test, "Evening", 11..=30);
@@ -2047,6 +2032,225 @@ mod tests {
             assert!(test.app.playlists.iter().all(|playlist| playlist.uuid != "Evening"));
             answer(&mut test, "Evening", 11..=30);
             assert_eq!(queued(&test), [1, 2, 3, 4], "{entry}: deleted");
+        }
+    }
+
+    fn lists_asked_for(test: &mut TestApp) -> Vec<String> {
+        asked(test).into_iter().filter_map(|cmd| if let Cmd::LoadPlaylist { uuid } = cmd { Some(uuid) } else { None }).collect()
+    }
+
+    fn downloaded(test: &TestApp) -> Vec<String> {
+        test.app.downloads.collections().iter().map(|kept| kept.title.clone()).collect()
+    }
+
+    fn signed_in() -> TestApp {
+        let mut test = opened(flood(WINDOW));
+        test.app.downloads.sign_in(1);
+        asked(&mut test);
+        test
+    }
+
+    #[test]
+    fn downloads_and_queue_entries_wait_side_by_side() {
+        let mut test = signed_in();
+        for name in ["Evening", "Morning"] {
+            for entry in ["Download", "Add to queue", "Add to queue"] {
+                choose(&mut test, name, entry);
+            }
+        }
+        assert_eq!(lists_asked_for(&mut test), ["Evening", "Morning"], "each list once");
+        answer(&mut test, "Morning", 41..=42);
+        assert_eq!((queued(&test), downloaded(&test)), (vec![1, 2, 3, 4, 41, 42], vec!["Morning".to_owned()]));
+        answer(&mut test, "Evening", 11..=12);
+        assert_eq!(queued(&test), [1, 2, 3, 4, 41, 42, 11, 12], "in the order they are loaded");
+        assert_eq!(downloaded(&test).len(), 2);
+        answer(&mut test, "Evening", 11..=12);
+        assert_eq!(queued(&test).len(), 8, "only once");
+    }
+
+    #[test]
+    fn of_play_and_shuffle_only_the_last_one_waits() {
+        for first in ["Play", "Shuffle"] {
+            for second in ["Play", "Shuffle"] {
+                let mut test = signed_in();
+                choose(&mut test, "Evening", "Download");
+                choose(&mut test, "Evening", first);
+                choose(&mut test, "Morning", second);
+                answer(&mut test, "Evening", 11..=30);
+                assert_eq!((queued(&test), downloaded(&test).len()), (vec![1, 2, 3, 4], 1), "{first}, {second}");
+                answer(&mut test, "Morning", 41..=42);
+                assert_eq!((queued(&test), test.app.cfg.shuffle), (vec![41, 42], second == "Shuffle"), "{first}, {second}");
+            }
+        }
+    }
+
+    #[test]
+    fn choices_for_one_list_are_done_in_their_order() {
+        for (entries, songs) in [(["Add to queue", "Play"], vec![11, 12]), (["Play", "Add to queue"], vec![11, 12, 11, 12])] {
+            let mut test = signed_in();
+            for entry in entries {
+                choose(&mut test, "Evening", entry);
+            }
+            assert_eq!(lists_asked_for(&mut test), ["Evening"]);
+            answer(&mut test, "Evening", 11..=12);
+            assert_eq!(queued(&test), songs, "{entries:?}");
+        }
+    }
+
+    #[test]
+    fn a_choice_that_needs_no_waiting_leaves_the_others_alone() {
+        for entry in ["Pause", "Remove download", "Add to queue"] {
+            let mut test = signed_in();
+            for waiting in ["Download", "Shuffle"] {
+                choose(&mut test, "Evening", waiting);
+            }
+            keep(&mut test, "Morning", 41..=42);
+            if entry == "Pause" {
+                test.app.playing_from = Some("Morning".into());
+            }
+            choose(&mut test, "Morning", entry);
+            answer(&mut test, "Evening", 11..=30);
+            assert_eq!(test.app.playing_from.as_deref(), Some("Evening"), "{entry}");
+            assert!(downloaded(&test).contains(&"Evening".into()), "{entry}");
+        }
+
+        let mut test = signed_in();
+        choose(&mut test, "Evening", "Download");
+        choose(&mut test, "Evening", "Add to queue");
+        let evening = test.app.playlists[1].clone();
+        test.app.apply_pl_action(evening, PlAction::Download(false));
+        answer(&mut test, "Evening", 11..=12);
+        assert_eq!((queued(&test), downloaded(&test).len()), (vec![1, 2, 3, 4, 11, 12], 0), "its own download does not wait any longer");
+    }
+
+    #[test]
+    fn everything_that_waits_for_a_list_ends_with_it() {
+        let waiting = || {
+            let mut test = signed_in();
+            for name in ["Evening", "Morning"] {
+                choose(&mut test, name, "Download");
+                choose(&mut test, name, "Add to queue");
+            }
+            test
+        };
+        let answer_all = |test: &mut TestApp| {
+            answer(test, "Evening", 11..=12);
+            answer(test, "Morning", 41..=42);
+            (queued(test), downloaded(test).len())
+        };
+        let mut test = waiting();
+        fail(&mut test, "Evening");
+        assert_eq!(toast(&test), "Could not load “Evening”: no route");
+        assert_eq!(answer_all(&mut test), (vec![1, 2, 3, 4, 41, 42], 1), "failed");
+
+        let mut test = waiting();
+        choose(&mut test, "Evening", "Delete");
+        let button = settled(&mut test).texts("Delete").last().unwrap().center();
+        test.click(button);
+        assert_eq!(answer_all(&mut test), (vec![1, 2, 3, 4, 41, 42], 1), "deleted");
+
+        let mut test = waiting();
+        test.events.send(Ev::SessionExpired).unwrap();
+        test.frame(vec![]);
+        assert_eq!(answer_all(&mut test), (vec![], 0), "signed out");
+    }
+
+    #[test]
+    fn other_music_by_hand_takes_the_place_of_a_list_that_waits() {
+        type Step = (&'static str, bool, fn(&mut TestApp));
+        let steps: [Step; 8] = [
+            ("a song", true, |test| test.app.apply_track_action(song(9), TrackAction::Play)),
+            ("a list", true, |test| test.app.play_tracks(vec![song(8), song(9)], 0, None)),
+            ("a song of the queue", true, |test| test.app.queue_jump(3)),
+            ("next", true, |test| test.app.advance(false)),
+            ("previous", true, |test| {
+                test.app.position = 1.0;
+                test.app.previous();
+            }),
+            ("the end of a song", false, |test| test.app.advance(true)),
+            ("pause", false, |test| test.app.toggle_play()),
+            ("back to the start", false, |test| test.app.previous()),
+        ];
+        for (what, is_other, step) in steps {
+            for entry in ["Play", "Shuffle"] {
+                let mut test = signed_in();
+                choose(&mut test, "Evening", entry);
+                choose(&mut test, "Morning", "Add to queue");
+                choose(&mut test, "Morning", "Download");
+                step(&mut test);
+                answer(&mut test, "Morning", 41..=42);
+                assert!(queued(&test).ends_with(&[41, 42]) && downloaded(&test).len() == 1, "{what}, {entry}");
+                answer(&mut test, "Evening", 11..=30);
+                assert_eq!(test.app.playing_from.as_deref() != Some("Evening"), is_other, "{what}, {entry}");
+            }
+        }
+
+        let mut test = signed_in();
+        (test.app.queue, test.app.queue_index, test.app.current) = (Vec::new(), 0, None);
+        choose(&mut test, "Evening", "Play");
+        choose(&mut test, "Morning", "Add to queue");
+        answer(&mut test, "Morning", 41..=42);
+        assert_eq!(queued(&test), [41, 42]);
+        answer(&mut test, "Evening", 11..=12);
+        assert_eq!(queued(&test), [11, 12], "a list that starts by itself is not chosen by hand");
+    }
+
+    #[test]
+    fn a_request_that_is_not_taken_has_failed() {
+        let mut test = signed_in();
+        let fill = |test: &TestApp| while test.app.net.send(Cmd::LoadHome) {};
+        fill(&test);
+        choose(&mut test, "Evening", "Download");
+        assert!(toast(&test).starts_with("Could not load “Evening”: "), "{}", toast(&test));
+        asked(&mut test);
+        answer(&mut test, "Evening", 11..=12);
+        assert!(downloaded(&test).is_empty());
+
+        fill(&test);
+        let evening = test.app.playlists[1].clone();
+        test.app.open_playlist_from(&evening);
+        assert!(!test.app.open_playlist.as_ref().unwrap().loading);
+        test.app.open_playlist.as_mut().unwrap().loading = true;
+        let open = test.app.open_playlist.clone().unwrap();
+        test.app.restore_loc(crate::app::Loc::Playlist(open));
+        assert!(!test.app.open_playlist.as_ref().unwrap().loading, "on the way back");
+    }
+
+    #[test]
+    fn a_hostile_name_can_be_pointed_at() {
+        let names = [
+            "All the songs that I wanted to hear again before the end of the year ".repeat(40),
+            "W".repeat(5000),
+            "夜に聴きたい静かな曲と雨の日の音楽".into(),
+            "夜".repeat(3000),
+            "One\nTwo\r\nThree\n\n\nFour".into(),
+            "\n\n\n".into(),
+            "أغاني المساء مع الأصدقاء".into(),
+            "\u{202e}\u{200b}\u{301}\u{301}\u{301}".into(),
+        ];
+        for (theme, start) in [("Flood", flood as fn(Vec2) -> TestApp), ("Board", board)] {
+            for title in ["Song 2", "東京の夜", "Ночь"] {
+                for (n, name) in names.iter().enumerate() {
+                    let case = format!("{theme}, {title}, name {n}");
+                    let mut test = start(WINDOW);
+                    test.app.playlists = vec![Playlist { uuid: "own".into(), title: name.clone(), number_of_tracks: Some(3), ..Default::default() }];
+                    test.app.current = Some(crate::model::Track { title: title.into(), ..song(2) });
+                    let mut test = opened(test);
+                    let wall = place(&test, "wall");
+                    let liked = cover_of(&mut test, "Liked Songs");
+                    test.frame(vec![Event::PointerMoved(liked.center() + vec2(liked.width() + super::GAP, 0.0))]);
+                    let mut drawn = settled(&mut test);
+                    let pointed = test.app.pointed.as_ref().map(|pointed| pointed.title.as_str());
+                    assert_eq!(pointed, Some(name.as_str()), "{case}");
+                    assert_eq!(place(&test, "wall"), wall, "{case}");
+                    assert_eq!(texts_in(&test, &drawn, "artist"), ["3 songs"], "{case}");
+                    let full = test.ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+                    assert!(full < 1.0, "the font texture is full: {case}");
+                    test.frame(vec![Event::PointerGone]);
+                    drawn = settled(&mut test);
+                    assert_eq!(texts_in(&test, &drawn, "title"), [title], "{case}");
+                }
+            }
         }
     }
 

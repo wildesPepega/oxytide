@@ -308,13 +308,16 @@ impl Net {
         (Self { tx, rx, _rt: rt }, commands, events)
     }
 
-    pub fn send(&self, cmd: Cmd) {
-        if let Err(e) = self.tx.try_send(cmd) {
+    /// Answers whether the request was taken. If not, no event will ever come of it.
+    pub fn send(&self, cmd: Cmd) -> bool {
+        let sent = self.tx.try_send(cmd);
+        if let Err(e) = &sent {
             log::warn!("network worker busy, request dropped: {}", match e {
                 tmpsc::error::TrySendError::Full(_) => "queue full",
                 tmpsc::error::TrySendError::Closed(_) => "worker gone",
             });
         }
+        sent.is_ok()
     }
 
     pub fn try_recv(&self) -> Option<Ev> {

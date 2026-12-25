@@ -312,7 +312,7 @@ impl App {
     }
 
     /// The room's free places; a toast if `wanted` does not fit.
-    fn jam_room_for(&mut self, wanted: usize) -> usize {
+    pub(super) fn jam_room_for(&mut self, wanted: usize) -> usize {
         let free = self.jam.as_ref().map_or(0, |j| MAX_QUEUE.saturating_sub(j.room.queue.len()));
         if wanted > free {
             self.toast(if free == 0 { format!("The jam's queue is full ({MAX_QUEUE} songs)") } else { format!("Only {free} of the songs fit into the jam's queue") });
@@ -373,6 +373,7 @@ impl App {
 
     pub(super) fn jam_next(&mut self) {
         if let Some((expect, _)) = self.jam_current() {
+            self.forget_pending_music();
             self.jam_op(Op::Next { expect });
         }
     }
@@ -382,6 +383,7 @@ impl App {
         if pos > 3.0 {
             self.seek(0.0);
         } else {
+            self.forget_pending_music();
             self.jam_op(Op::Prev { expect });
         }
     }
@@ -855,7 +857,66 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::test_app::{song, TestApp};
+    use crate::app::PlAction;
     use crate::jam::room::Entry;
+    use crate::model::Playlist;
+    use crate::net::Ev;
+
+    fn evening() -> Playlist {
+        Playlist { uuid: "Evening".into(), title: "Evening".into(), ..Default::default() }
+    }
+
+    /// In a jam with so many songs, of which the second one is paused.
+    fn in_jam(songs: u32) -> (TestApp, impl FnMut() -> Vec<Op>) {
+        let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
+        let (jam, mut asked) = Jam::watched();
+        test.app.jam_opened(jam, Code::from_bytes([7; 10]), None, SenderId::default(), false);
+        let entry = |n| Entry { id: (SenderId::default(), n), track: song(n.into()), added_by: SenderId::default(), duration_ms: None };
+        let room = Room { queue: (1..=songs).map(entry).collect(), play: Play::Paused { entry: (SenderId::default(), 2), pos: 1.0 }, ..Room::new() };
+        test.app.jam.as_mut().unwrap().room = Arc::new(room);
+        let ops = move || std::iter::from_fn(|| asked.try_recv().ok()).filter_map(|cmd| if let JamCmd::Op(op) = cmd { Some(op) } else { None }).collect();
+        (test, ops)
+    }
+
+    #[test]
+    fn shuffle_leaves_a_full_jam_as_it_is() {
+        let (mut test, mut ops) = in_jam(MAX_QUEUE as u32);
+        test.app.use_tracks(&evening(), PlAction::Shuffle, (11..=30).map(song).collect());
+        let asked = ops();
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(test.app.toast.as_ref().unwrap().0.contains("full"));
+
+        let (mut test, mut ops) = in_jam(3);
+        test.app.use_tracks(&evening(), PlAction::Shuffle, (11..=30).map(song).collect());
+        let asked = ops();
+        let [Op::SetShuffle { on: true, .. }, Op::Add { entries, .. }, Op::PlayEntry { entry, .. }] = &asked[..] else { panic!("{asked:?}") };
+        assert_eq!((entries.len(), entries[0].0), (20, entry.1), "it plays from the first song it adds");
+        let order: Vec<u64> = entries.iter().map(|(_, track)| track.id).collect();
+        assert!(!order.is_sorted(), "{order:?}");
+    }
+
+    #[test]
+    fn other_music_by_hand_in_a_jam_takes_the_place_of_a_list_that_waits() {
+        type Step = (&'static str, bool, fn(&mut TestApp));
+        let steps: [Step; 6] = [
+            ("a song", true, |test| test.app.play_single(song(9))),
+            ("a song of the queue", true, |test| test.app.queue_jump(0)),
+            ("next", true, |test| test.app.advance(false)),
+            ("previous", true, |test| test.app.previous()),
+            ("the end of a song", false, |test| test.app.advance(true)),
+            ("pause", false, |test| test.app.toggle_play()),
+        ];
+        for (what, is_other, step) in steps {
+            let (mut test, mut ops) = in_jam(3);
+            test.app.with_tracks_of(evening(), PlAction::Play);
+            step(&mut test);
+            ops();
+            test.events.send(Ev::PlaylistTracks { uuid: "Evening".into(), tracks: vec![song(11)] }).unwrap();
+            test.app.handle_net_events();
+            assert_eq!(ops().is_empty(), is_other, "{what}");
+        }
+    }
 
     #[test]
     fn the_log_says_what_is_done_but_not_with_what() {

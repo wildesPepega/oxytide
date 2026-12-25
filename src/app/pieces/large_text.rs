@@ -354,7 +354,7 @@ mod tests {
     use super::{LargeText, TRIED};
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{App, View};
-    use crate::model::{Artist, ArtistPage, Lyrics, SearchResults, Track};
+    use crate::model::{Artist, ArtistPage, Lyrics, Playlist, SearchResults, Track};
     use crate::net::Cmd;
     use crate::theme::read::read;
     use crate::transition::TransitionMode;
@@ -732,6 +732,32 @@ mod tests {
                             assert_room(&test, &case);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_wall_shows_fits_into_the_font_texture_beside_large_text() {
+        for (side, pixels_per_point) in [(2048, 1.0), (2048, 2.0), (8192, 4.0), (16384, 2.0), (16384, 4.0)] {
+            for name in [TITLES[1], "Bohemian Rhapsody", "Ночь после дождя и песни до утра"] {
+                let case = format!("{side} wide, {pixels_per_point} pixels per point, {name}");
+                let mut test = without_queue();
+                (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
+                test.app.playlists = vec![Playlist { uuid: "own".into(), title: name.into(), number_of_tracks: Some(3), ..Default::default() }];
+                say(&mut test, TITLES[0]);
+                test.app.open_wall();
+                let mut at = None;
+                for n in 0..40 {
+                    let drawn = test.frame(at.filter(|_| n == 20).map(Event::PointerMoved).into_iter().collect());
+                    at = drawn.texts(name).first().map(Rect::center);
+                    assert_room(&test, &case);
+                }
+                assert_eq!(test.app.pointed.as_ref().map(|pointed| pointed.title.as_str()), Some(name), "{case}");
+                test.app.close_wall();
+                for _ in 0..20 {
+                    test.frame(vec![]);
+                    assert_room(&test, &case);
                 }
             }
         }

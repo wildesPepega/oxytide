@@ -363,7 +363,7 @@ fn in_every_odd_design_the_wall_opens_plays_and_closes() {
             assert!(test.app.wall.t == 1.0 && test.app.rects.places.iter().any(|(name, _)| name == "wall"), "{window:?}: no wall in\n{text}");
             let play = play_on_wall(&mut test, "Qq").unwrap_or_else(|| panic!("{window:?}: nothing to play in\n{text}"));
             check(&test.click(play), &text);
-            assert!(matches!(&test.app.pending, Some((list, PlAction::Play)) if list.uuid == "own"), "{window:?}: {play:?} does not play in\n{text}");
+            assert!(matches!(&test.app.pending[..], [(list, PlAction::Play)] if list.uuid == "own"), "{window:?}: {play:?} does not play in\n{text}");
             let wall = test.app.rects.places.iter().find(|(name, _)| name == "wall").unwrap().1;
             let drawn = test.frame(vec![]);
             let close = drawn.containing(icons::X).into_iter().map(|close| close.center()).find(|close| wall.contains(*close));

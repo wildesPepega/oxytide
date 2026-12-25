@@ -319,8 +319,8 @@ pub struct App {
     list_sort: ListSort,
     liked_ids: HashSet<u64>,
     playing_from: Option<String>,
-    /// What to do with a playlist as soon as its songs are there.
-    pending: Option<(Playlist, PlAction)>,
+    /// What to do with playlists as soon as their songs are there, in the order it was chosen.
+    pending: Vec<(Playlist, PlAction)>,
     /// Saved songs, for playing without a connection.
     downloads: crate::download::Downloads,
     /// Requests fail for lack of a connection: only saved songs play.
@@ -658,7 +658,7 @@ impl App {
             list_sort: ListSort::Original,
             liked_ids: HashSet::new(),
             playing_from: None,
-            pending: None,
+            pending: Vec::new(),
             downloads,
             offline: false,
             offline_probe: Instant::now(),
@@ -978,7 +978,7 @@ impl App {
                         self.liked_count = Some(tracks.len());
                         self.liked_ids = tracks.iter().map(|t| t.id).collect();
                     }
-                    if let Some((pl, action)) = self.pending.take_if(|(pl, _)| pl.uuid == uuid) {
+                    for (pl, action) in self.take_pending(&uuid) {
                         self.use_tracks(&pl, action, tracks.clone());
                     }
                     if let Some(open) = &mut self.open_playlist {
@@ -988,10 +988,7 @@ impl App {
                         }
                     }
                 }
-                Ev::TracksFailed { uuid, message } => {
-                    let waiting = self.pending.take_if(|(pl, _)| pl.uuid == uuid);
-                    self.request_failed(waiting.map_or(message.clone(), |(pl, _)| format!("Could not load “{}”: {message}", pl.title)));
-                }
+                Ev::TracksFailed { uuid, message } => self.tracks_failed(&uuid, message),
                 Ev::AlbumMeta { id, meta } => self.album_meta_known(id, meta),
                 Ev::ArtistPicture { id, picture } => self.artist_picture_known(id, picture),
                 Ev::PreloadFailed { track_id } => self.preload_failed(track_id),
@@ -1383,9 +1380,13 @@ impl App {
     }
 
     fn play_tracks(&mut self, tracks: Vec<Track>, index: usize, source: Option<String>) {
-        if tracks.is_empty() {
-            return;
+        if !tracks.is_empty() {
+            self.forget_pending_music();
+            self.start_tracks(tracks, index, source);
         }
+    }
+
+    fn start_tracks(&mut self, tracks: Vec<Track>, index: usize, source: Option<String>) {
         if self.in_jam() {
             return self.jam_play(tracks, index);
         }
@@ -1404,8 +1405,12 @@ impl App {
     /// Start a whole playlist/album from its beginning, or, with shuffle on,
     /// from a random track.
     fn play_collection_tracks(&mut self, tracks: Vec<Track>, source: Option<String>) {
-        let start = if self.shuffle_on() { random_below(tracks.len()) } else { 0 };
+        let start = self.start_among(tracks.len());
         self.play_tracks(tracks, start, source);
+    }
+
+    fn start_among(&self, count: usize) -> usize {
+        if self.shuffle_on() { random_below(count) } else { 0 }
     }
 
     fn set_liked(&mut self, track_id: u64, liked: bool) {
@@ -1430,11 +1435,9 @@ impl App {
         match action {
             TrackAction::Play => self.play_single(track),
             TrackAction::SetLiked(liked) => self.set_liked(track.id, liked),
-            TrackAction::AddToPlaylist { uuid, title } => self.net.send(Cmd::AddToPlaylist {
-                uuid,
-                title,
-                track_id: track.id,
-            }),
+            TrackAction::AddToPlaylist { uuid, title } => {
+                self.net.send(Cmd::AddToPlaylist { uuid, title, track_id: track.id });
+            }
             TrackAction::Share(target) => {
                 self.share_url(format!("https://tidal.com/track/{}", track.id), target);
             }
@@ -1487,7 +1490,7 @@ impl App {
     /// Play one track on its own; TIDAL's radio then keeps the music going.
     fn play_single(&mut self, track: Track) {
         if self.in_jam() {
-            return self.jam_play(vec![track], 0);
+            return self.play_tracks(vec![track], 0, None);
         }
         self.radio_for = Some(track.id);
         self.net.send(Cmd::Radio { track_id: track.id });
@@ -1539,7 +1542,9 @@ impl App {
             return self.jam_insert(tracks, false);
         }
         if self.queue.is_empty() {
-            return self.play_collection_tracks(tracks, source);
+            // Not chosen to be heard at once: a list that waits to be played still comes.
+            let start = self.start_among(tracks.len());
+            return self.start_tracks(tracks, start, source);
         }
         let from = self.queue.len();
         let was_shuffled = self.shuffled();
@@ -1586,6 +1591,7 @@ impl App {
         if idx >= self.queue.len() {
             return;
         }
+        self.forget_pending_music();
         if self.in_jam() {
             return self.jam_jump(idx);
         }
@@ -1889,6 +1895,9 @@ impl App {
         }
         match self.nav().next() {
             Some((i, pos)) => {
+                if !auto {
+                    self.forget_pending_music();
+                }
                 if let Some(pos) = pos {
                     self.shuffle_pos = pos;
                 }
@@ -1928,6 +1937,7 @@ impl App {
         }
         match self.nav().previous() {
             Some((i, pos)) => {
+                self.forget_pending_music();
                 if let Some(pos) = pos {
                     self.shuffle_pos = pos;
                 }
@@ -2154,9 +2164,10 @@ impl App {
                 self.open_playlist = None;
             }
             Loc::Playlist(open) => {
-                self.request_collection(&open.uuid);
+                let uuid = open.uuid.clone();
                 self.open_playlist = Some(open);
                 self.view = View::Playlists;
+                self.request_collection(&uuid);
             }
             Loc::Import(job) if self.import.as_ref().is_some_and(|state| state.job == job) => {
                 self.view = View::Import;
@@ -2929,7 +2940,7 @@ impl App {
     fn logout(&mut self) {
         self.drawer = None;
         self.wall = pieces::Wall::default();
-        self.pending = None;
+        self.pending.clear();
         self.jam_leave(None);
         self.cfg.access_token.clear();
         self.cfg.refresh_token.clear();
@@ -3568,28 +3579,49 @@ impl App {
             .collect()
     }
 
-    fn request_collection(&self, uuid: &str) {
-        if uuid == LIKED_UUID {
-            self.net.send(Cmd::LoadFavorites);
-        } else {
-            self.net.send(Cmd::LoadPlaylist { uuid: uuid.to_string() });
+    fn request_collection(&mut self, uuid: &str) {
+        let cmd = if uuid == LIKED_UUID { Cmd::LoadFavorites } else { Cmd::LoadPlaylist { uuid: uuid.to_string() } };
+        if !self.net.send(cmd) {
+            self.tracks_failed(uuid, "too much is going on, try again in a moment".into());
         }
+    }
+
+    fn tracks_failed(&mut self, uuid: &str, message: String) {
+        let waiting = self.take_pending(uuid);
+        self.request_failed(match waiting.first() {
+            Some((pl, _)) => format!("Could not load “{}”: {message}", pl.title),
+            None => message,
+        });
+    }
+
+    fn take_pending(&mut self, uuid: &str) -> Vec<(Playlist, PlAction)> {
+        self.pending.extract_if(.., |(pl, _)| pl.uuid == uuid).collect()
+    }
+
+    /// Music that is started by hand is what the user wants to hear, not a list that is still to come.
+    fn forget_pending_music(&mut self) {
+        self.pending.retain(|(_, action)| !matches!(action, PlAction::Play | PlAction::Shuffle));
     }
 
     /// Does what needs the songs of a playlist, album or mix, at once or as soon as they are loaded.
     fn with_tracks_of(&mut self, pl: Playlist, action: PlAction) {
-        self.pending = None;
+        let is_requested = self.pending.iter().any(|(waiting, _)| waiting.uuid == pl.uuid);
+        if matches!(action, PlAction::Play | PlAction::Shuffle) {
+            self.forget_pending_music();
+        }
         let known = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
             .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()))
             .filter(|tracks| !tracks.is_empty());
-        let is_known = known.is_some();
         // What was read may be old, and what is kept follows only what is loaded.
-        if !is_known || (matches!(action, PlAction::Download(_)) && !self.offline) {
+        let is_wanted = known.is_none() || (matches!(action, PlAction::Download(_)) && !self.offline);
+        if known.is_none() && !self.pending.iter().any(|(waiting, what)| waiting.uuid == pl.uuid && *what == action) {
+            self.pending.push((pl.clone(), action));
+        }
+        if is_wanted && !is_requested {
             self.request_collection(&pl.uuid);
         }
-        match known {
-            Some(tracks) => self.use_tracks(&pl, action, tracks),
-            None => self.pending = Some((pl, action)),
+        if let Some(tracks) = known {
+            self.use_tracks(&pl, action, tracks);
         }
     }
 
@@ -3603,6 +3635,9 @@ impl App {
         let source = Some(pl.uuid.clone());
         match action {
             PlAction::Shuffle => {
+                if self.in_jam() && self.jam_room_for(tracks.len()) == 0 {
+                    return;
+                }
                 if !self.shuffle_on() {
                     self.toggle_shuffle();
                 }
@@ -3636,6 +3671,7 @@ impl App {
     }
 
     fn forget_collection(&mut self, uuid: &str) {
+        self.pending.retain(|(pl, action)| pl.uuid != uuid || !matches!(action, PlAction::Download(_)));
         self.downloads.forget(collection_kind(uuid), uuid);
         self.toast("Download removed".into());
     }
@@ -3654,14 +3690,8 @@ impl App {
                     self.share_url(format!("https://tidal.com/{kind}/{id}"), target);
                 }
             }
-            PlAction::Play if self.playing_from.as_ref() == Some(&pl.uuid) => {
-                self.pending = None;
-                self.toggle_play();
-            }
-            PlAction::Download(false) => {
-                self.pending = None;
-                self.forget_collection(&pl.uuid);
-            }
+            PlAction::Play if self.playing_from.as_ref() == Some(&pl.uuid) => self.toggle_play(),
+            PlAction::Download(false) => self.forget_collection(&pl.uuid),
             PlAction::Play | PlAction::Shuffle | PlAction::Queue | PlAction::Download(true) => self.with_tracks_of(pl, action),
             PlAction::Edit => {
                 self.cover_preview = None;
@@ -3890,7 +3920,7 @@ impl App {
             }
             Some(Dialog::Delete { uuid, .. }) => {
                 self.playlists.retain(|p| p.uuid != uuid);
-                self.pending.take_if(|(pl, _)| pl.uuid == uuid);
+                self.take_pending(&uuid);
                 if self.open_playlist.as_ref().is_some_and(|o| o.uuid == uuid) {
                     self.open_playlist = None;
                 }
