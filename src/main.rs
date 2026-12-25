@@ -37,6 +37,8 @@ mod download;
 #[cfg(target_os = "linux")]
 mod egl;
 mod eq;
+#[cfg_attr(not(test), expect(dead_code, reason = "the shader for the flood is the first to use it"))]
+mod flood;
 mod fsx;
 mod http;
 mod import;
