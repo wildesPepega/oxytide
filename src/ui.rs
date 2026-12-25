@@ -1441,6 +1441,8 @@ mod theme_tests {
         assert_eq!(ctx.style().visuals.widgets.open.bg_stroke, Stroke::new(1.0_f32, Color32::RED));
     }
 
+    // egui has `Style::debug` only there.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_spinner_says_what_it_is() {
         let ctx = egui::Context::default();
