@@ -3,7 +3,6 @@
 //! TIDAL times whole lines, and so does this view.
 
 use std::collections::BTreeSet;
-
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect};

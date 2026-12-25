@@ -449,6 +449,7 @@ pub struct App {
     system: System,
     /// The window is hidden (in the tray).
     window_hidden: bool,
+    minimized: sight::Minimized,
     sight: Sight,
     /// When the last frame began.
     frame_at: Instant,
@@ -739,6 +740,7 @@ impl App {
             cover_preview: None,
             system: System::new(),
             window_hidden: false,
+            minimized: sight::Minimized::default(),
             sight: Sight::Full,
             frame_at: Instant::now(),
             hidden_at: Instant::now(),
@@ -4699,7 +4701,7 @@ impl App {
             }
         }
         self.viz = if self.playing {
-            viz_bars(&self.eq_shared.spectrum(), &mut self.viz_ref, ctx.input(|i| i.stable_dt))
+            viz_bars(&self.eq_shared.spectrum(), &mut self.viz_ref, ui::frame_time(ctx))
         } else {
             [0.0; VIZ_BARS]
         };
@@ -6736,6 +6738,27 @@ mod tests {
         navigation_input(&mut input, |button| navigations.push(button));
         assert_eq!(input.events, ordinary);
         assert_eq!(navigations, [egui::PointerButton::Extra2, egui::PointerButton::Extra1]);
+    }
+
+    #[test]
+    fn the_gain_of_the_playing_bars_falls_equally_fast_however_often_they_are_drawn() {
+        let fallen = |frames: u32, step: f64| {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.open_songs(4);
+            // until what comes to an end by itself no longer draws at full speed
+            for _ in 0..60 {
+                test.frame(vec![]);
+            }
+            test.step = step;
+            test.app.viz_ref = -40.0;
+            for _ in 0..frames {
+                assert!(!test.frame(vec![]).repaint.is_zero(), "it is drawn at full speed");
+            }
+            -40.0 - test.app.viz_ref
+        };
+        let (often, seldom) = (fallen(20, 0.0165), fallen(10, 0.033));
+        assert!((often - 4.0 * 0.33).abs() < 0.01 && (often - seldom).abs() < 0.01, "{often} and {seldom} dB");
+        assert!(fallen(1, 0.5) <= 4.0 / 60.0 + 0.01, "it jumps after a pause");
     }
 
     #[test]

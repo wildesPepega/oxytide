@@ -568,6 +568,12 @@ pub fn repaint_in(ctx: &egui::Context, after: Duration) {
     ctx.request_repaint_after(after.saturating_add(taken_off));
 }
 
+/// The seconds since the last frame, for what moves at a speed of its own and is drawn with [`repaint_in`]:
+/// egui's `stable_dt` is always 1/60 there. A pause counts as one such frame, so that nothing jumps after it.
+pub fn frame_time(ctx: &egui::Context) -> f32 {
+    ctx.input(|input| if input.unstable_dt <= 0.1 { input.unstable_dt } else { input.predicted_dt })
+}
+
 /// egui draws its own at full speed, in a hidden window as well.
 pub fn spinner(ui: &mut Ui, spinner: egui::Spinner) -> Response {
     let is_seen = !is_hidden(ui.ctx());

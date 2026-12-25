@@ -806,17 +806,21 @@ mod tests {
         }
         let mut repaint = |position: f64, playing: bool| {
             test.app.position = position;
-            test.app.position_at = std::time::Instant::now();
+            let start = std::time::Instant::now();
+            test.app.position_at = start;
             test.app.playing = playing;
-            test.frame(vec![]).repaint.as_secs_f32()
+            let delay = test.frame(vec![]).repaint.as_secs_f32();
+            (delay, delay + start.elapsed().as_secs_f32())
         };
-        let between = repaint(100.0, true);
+        // The song goes on while the frame is drawn.
+        let is_about = |wanted: f32, (delay, with_frame): (f32, f32)| delay < wanted + 0.001 && with_frame > wanted - 0.001;
+        let between = repaint(100.0, true).0;
         assert!(between > 0.1, "{between}");
         // The time of the lyrics is 60 ms behind that of the song.
-        assert!((0.0..0.051).contains(&repaint(150.01, true)));
-        assert!(repaint(150.07, true) > 0.1, "the next one has started");
-        assert!((0.0..0.061).contains(&repaint(20.0, true)), "before the first line");
-        assert!(repaint(150.01, false) > 0.1, "paused");
+        assert!(is_about(0.05, repaint(150.01, true)));
+        assert!(repaint(150.07, true).0 > 0.1, "the next one has started");
+        assert!(is_about(0.06, repaint(20.0, true)), "before the first line");
+        assert!(repaint(150.01, false).0 > 0.1, "paused");
     }
 
     #[test]

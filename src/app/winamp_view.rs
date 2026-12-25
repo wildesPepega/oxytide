@@ -695,7 +695,7 @@ impl App {
         leave |= self.winamp_keys(ctx, &mut view);
 
         // the visualisation
-        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        let dt = crate::ui::frame_time(ctx);
         #[allow(unused_mut)]
         let mut target = if self.playing && self.cfg.winamp.vis == VisMode::Spectrum { spectrum_bars(&self.eq_shared.spectrum()) } else { [0.0; BARS] };
         // screenshots: a made-up spectrum (the demo plays nothing)
@@ -1550,6 +1550,7 @@ fn eq_label(freq: f32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_app::TestApp;
     use super::*;
 
     #[test]
@@ -1588,6 +1589,31 @@ mod tests {
         bins[119] = -6.0;
         let bars = spectrum_bars(&bins);
         assert!(bars[0] > 15.0 && bars[18] > 13.0 && bars[9] == 0.0);
+    }
+
+    /// How far a bar and its peak fall in so many frames that come so many seconds apart.
+    fn fallen(frames: u32, step: f64) -> (f32, f32) {
+        let mut test = TestApp::new(vec2(275.0, 232.0));
+        test.app.cfg.winamp.enabled = true;
+        test.step = step;
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        let view = test.app.winamp.as_mut().unwrap();
+        (view.bars, view.peaks, view.peak_speed) = ([16.0; BARS], [16.0; BARS], [0.0; BARS]);
+        for _ in 0..frames {
+            assert!(!test.frame(vec![]).repaint.is_zero(), "it is drawn at full speed");
+        }
+        let view = test.app.winamp.as_ref().unwrap();
+        (16.0 - view.bars[0], 16.0 - view.peaks[0])
+    }
+
+    #[test]
+    fn bars_fall_equally_fast_however_often_they_are_drawn() {
+        let (often, seldom) = (fallen(20, 0.0165), fallen(10, 0.033));
+        assert!((often.0 - 45.0 * 0.33).abs() < 0.01 && (often.0 - seldom.0).abs() < 0.01, "bars: {often:?}, {seldom:?}");
+        assert!((often.1 - seldom.1).abs() < 0.2, "peaks: {often:?}, {seldom:?}");
+        assert!(fallen(1, 0.5).0 <= 45.0 / 60.0 + 0.01, "they jump after a pause");
     }
 
     #[test]

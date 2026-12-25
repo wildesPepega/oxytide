@@ -41,8 +41,23 @@ pub fn pace(sight: Sight, is_detail: bool, moves: bool) -> Duration {
     }
 }
 
+/// Whether the window is minimized. On macOS egui goes on saying so when the user has restored it.
+#[derive(Default)]
+pub(super) struct Minimized {
+    had_focus: bool,
+    is_restored: bool,
+}
+
+impl Minimized {
+    fn update(&mut self, is_said: bool, has_focus: bool) -> bool {
+        let got_focus = has_focus && !self.had_focus;
+        self.is_restored = is_said && (self.is_restored || got_focus);
+        self.had_focus = has_focus;
+        is_said && !has_focus && !self.is_restored
+    }
+}
+
 impl App {
-    /// As it was at the start of this frame.
     pub fn sight(&self) -> Sight {
         self.sight
     }
@@ -54,6 +69,7 @@ impl App {
         #[cfg(not(target_os = "linux"))]
         let is_covered = None;
         let (is_minimized, has_focus) = ctx.input(|input| (input.viewport().minimized == Some(true), input.viewport().focused != Some(false)));
+        let is_minimized = self.minimized.update(is_minimized, has_focus);
         let sight = Sight::new(self.window_hidden || is_minimized, is_covered, has_focus);
         if sight != self.sight {
             log::debug!("the window is {sight:?}");
@@ -91,6 +107,23 @@ mod tests {
         for is_covered in [None, Some(false), Some(true)] {
             assert_eq!(sights(true, is_covered), [Sight::Hidden; 2]);
         }
+    }
+
+    #[test]
+    fn a_restored_window_is_seen_although_egui_still_calls_it_minimized() {
+        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
+        let mut sight = |is_minimized, has_focus| {
+            (test.viewport.minimized, test.viewport.focused) = (Some(is_minimized), Some(has_focus));
+            test.frame(vec![]);
+            test.app.sight()
+        };
+        assert_eq!([sight(false, true), sight(false, false)], [Sight::Full, Sight::Unknown]);
+        sight(false, true);
+        // the focus goes a moment later
+        assert_eq!([sight(true, true), sight(true, false), sight(true, false)], [Sight::Full, Sight::Hidden, Sight::Hidden]);
+        // on macOS egui says it until the app itself restores the window
+        assert_eq!([sight(true, true), sight(true, false)], [Sight::Full, Sight::Unknown]);
+        assert_eq!([sight(false, false), sight(true, false)], [Sight::Unknown, Sight::Hidden]);
     }
 
     #[test]
