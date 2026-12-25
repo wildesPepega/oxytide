@@ -18,7 +18,7 @@ pub const SEARCH_ICON: f32 = 17.0;
 /// The house and the gear.
 pub const TOP_ICON: f32 = 21.0;
 const FIELD: &str = "field";
-pub const PAGE_FIELD: &str = "search_page_field";
+const PAGE_FIELD: &str = "search_page_field";
 /// As wide as it gets in Glass.
 const PAGE_FIELD_WIDTH: f32 = 520.0;
 

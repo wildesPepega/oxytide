@@ -5,11 +5,10 @@ use std::time::Duration;
 
 use eframe::egui::emath::easing::cubic_in_out;
 use eframe::egui::{
-    self, pos2, vec2, Color32, FontId, Id, Rect, Response, RichText, ScrollArea, Sense, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2,
-    WidgetInfo, WidgetText, WidgetType,
+    self, pos2, vec2, Color32, FontId, Id, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui,
+    UiBuilder, Vec2, WidgetInfo, WidgetText, WidgetType,
 };
 
-use super::header::PAGE_FIELD;
 use super::{place_of, points, SCROLL_BAR_REACH};
 use crate::app::{
     overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, PlAction, Textures, View, LIKED_UUID,
@@ -235,10 +234,9 @@ impl App {
     }
 
     /// While the wall moves over `area`, the keyboard could set off something there that nobody sees.
-    /// Only a search that closes the wall already has its field.
     pub(super) fn take_keyboard_from(&self, ui: &Ui, area: Rect) {
         let Some(id) = ui.memory(egui::Memory::focused) else { return };
-        if !self.wall.is_open && id == Id::new(PAGE_FIELD) {
+        if !self.wall.is_open && egui::TextEdit::load_state(ui.ctx(), id).is_some() {
             return;
         }
         let Some(response) = ui.ctx().read_response(id) else { return };
@@ -538,6 +536,9 @@ impl Tile {
         } else {
             paint_cover_r(ui, textures, playlist.cover_url().as_deref(), self.cover, l.round(12.0));
         }
+        if response.has_focus() {
+            ui.painter().rect_stroke(self.cover, l.round(12.0), Stroke::new(2.0_f32, l.accent), StrokeKind::Outside);
+        }
 
         let radius = (self.cover.width() * 0.3).min(20.0);
         let button = self.cover.right_bottom() - Vec2::splat(radius * 1.3);
@@ -577,7 +578,7 @@ impl Tile {
 mod tests {
     use eframe::egui::epaint::ClippedShape;
     use eframe::egui::output::OutputEvent;
-    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Id, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, TextureOptions, Vec2};
+    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Id, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, StrokeKind, TextureOptions, Vec2};
 
     use super::super::tests::{flood, only, place, themed, WINDOW};
     use super::super::Drawer;
@@ -1178,6 +1179,53 @@ mod tests {
         assert!(test.app.wall.t > 0.0, "it can still be seen");
         assert!(drawn.contains("Add to queue"), "the menu of the song");
         assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("Morning"));
+    }
+
+    #[test]
+    fn a_field_clicked_while_the_wall_closes_keeps_the_keyboard() {
+        let mut test = flood(WINDOW);
+        test.open_songs(4);
+        let field = settled(&mut test).containing("Filter songs")[0].center();
+        let mut test = opened(test);
+        test.app.close_wall();
+        test.step = 0.05;
+        while test.app.wall.t > 0.1 {
+            test.frame(vec![]);
+        }
+        test.step = 0.001;
+        test.click(field);
+        assert!(test.app.wall.t > 0.0, "the wall is already gone");
+        asked(&mut test);
+        let volume = test.app.cfg.volume;
+        for (key_of, letter) in [(Key::F, "f"), (Key::M, "m"), (Key::Space, " ")] {
+            test.frame(vec![key(key_of, Modifiers::NONE), Event::Text(letter.into())]);
+        }
+        test.step = 0.1;
+        settled(&mut test);
+        test.frame(vec![Event::Text("d".into())]);
+        assert_eq!(test.app.list_filter, "fm d");
+        assert!(!test.app.now_open && test.app.cfg.volume == volume, "a letter was a shortcut");
+        assert!(asked(&mut test).is_empty());
+    }
+
+    #[test]
+    fn only_the_tile_with_the_keyboard_is_marked() {
+        let mut test = opened(flood(WINDOW));
+        let covers = ["Morning", "Evening"].map(|name| cover_of(&mut test, name));
+        let marks = |test: &mut TestApp| {
+            let drawn = settled(test);
+            let mark = |clipped: &ClippedShape| match &clipped.shape {
+                Shape::Rect(shape) if shape.stroke.width == 2.0 && shape.stroke_kind == StrokeKind::Outside => Some(shape.rect),
+                _ => None,
+            };
+            drawn.shapes.iter().filter_map(mark).collect::<Vec<_>>()
+        };
+        assert!(marks(&mut test).is_empty());
+        for (name, cover) in ["Morning", "Evening"].into_iter().zip(covers) {
+            presses(&mut test, Modifiers::NONE, name);
+            let marked = marks(&mut test);
+            assert!(marked.len() == 1 && (marked[0].center() - cover.center()).length() < 1.0, "{name}: {marked:?} for {cover:?}");
+        }
     }
 
     #[test]
