@@ -67,6 +67,7 @@ mod overlay;
 mod system;
 mod theme;
 mod tidal;
+mod timeline;
 mod transition;
 mod ui;
 mod update;
