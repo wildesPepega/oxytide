@@ -288,7 +288,8 @@ mod tests {
 
     use super::super::tests::{glass, place};
     use crate::app::PlAction;
-    use crate::net::Cmd;
+    use crate::model::Playlist;
+    use crate::net::{Cmd, Ev};
 
     #[test]
     fn a_collapsed_glass_library_works_as_before() {
@@ -316,5 +317,31 @@ mod tests {
 
         assert!(test.press(evening, PointerButton::Secondary).contains("Edit details"));
         assert!(!test.app.wall.is_open);
+    }
+
+    #[test]
+    fn a_list_that_fails_ends_the_loading_in_glass_too() {
+        let evening = Playlist { uuid: "Evening".into(), title: "Evening".into(), ..Default::default() };
+        for waits in [false, true] {
+            let mut test = glass();
+            test.app.open_playlist_from(&evening);
+            assert!(test.app.open_playlist.as_ref().unwrap().loading);
+            test.app.playlists_loading = true;
+            if waits {
+                test.app.with_tracks_of(evening.clone(), PlAction::Queue);
+            }
+            test.events.send(Ev::TracksFailed { uuid: "Evening".into(), message: "no route".into() }).unwrap();
+            test.frame(vec![]);
+            assert!(!test.app.open_playlist.as_ref().unwrap().loading && !test.app.playlists_loading);
+            assert!(test.app.pending.is_none());
+            let shown = test.app.toast.as_ref().map(|(text, _)| text.as_str());
+            assert_eq!(shown, Some(if waits { "Could not load “Evening”: no route" } else { "no route" }));
+        }
+
+        let mut test = glass();
+        test.app.with_tracks_of(evening, PlAction::Queue);
+        test.events.send(Ev::SessionExpired).unwrap();
+        test.frame(vec![]);
+        assert!(test.app.pending.is_none() && test.app.user.is_none());
     }
 }

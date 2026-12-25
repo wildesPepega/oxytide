@@ -1235,6 +1235,22 @@ fn tracks_failed(uuid: String) -> impl FnOnce(String) -> Ev {
 }
 
 #[cfg(test)]
+mod failure_tests {
+    use super::{send_failure, tracks_failed, Ev};
+
+    #[test]
+    fn a_failed_list_is_told_once() {
+        let told = |error: anyhow::Error| {
+            let (sender, events) = std::sync::mpsc::channel();
+            send_failure(&sender, &error, tracks_failed("a".into()));
+            events.try_iter().collect::<Vec<Ev>>()
+        };
+        assert!(matches!(&told(anyhow::anyhow!("no route"))[..], [Ev::TracksFailed { uuid, message }] if uuid == "a" && message == "no route"));
+        assert!(matches!(&told(crate::tidal::SessionExpired.into())[..], [Ev::SessionExpired]));
+    }
+}
+
+#[cfg(test)]
 mod picture_tests {
     use super::picture_key;
 
