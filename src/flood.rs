@@ -17,7 +17,8 @@ const RUN_OUT: f32 = 1.1;
 const SWELL: f32 = 1.0;
 /// The time constant with which the front follows a jump.
 const FOLLOW: f32 = 0.1;
-/// A longer time between two frames was a pause, while the front moves and while it rests.
+/// What begins after a longer time than this without a frame starts with `FIRST_STEP`, or it would
+/// jump: while the front moves, only the change to another song, and out of rest everything.
 const PAUSE: f32 = 0.2;
 const REST: f32 = 0.1;
 const FIRST_STEP: f32 = 1.0 / 60.0;
@@ -74,8 +75,8 @@ impl Flood {
     /// `dt` is the real time since the last step, however long it was. Song, playing position and
     /// `ground` change in the same step.
     pub fn step(&mut self, now: Now, dt: f32, screen: Rect, pulse: &Pulse) -> Tide {
-        let longest = if self.moves { PAUSE } else { REST };
-        let dt = if dt > longest { FIRST_STEP } else { dt.max(0.0) };
+        let begins = if self.moves { dt > PAUSE && now.song != self.song && self.run_out.is_none() } else { dt > REST };
+        let dt = if begins { FIRST_STEP } else { near(dt).max(0.0) };
         let place = (now.song.is_some() && now.share.is_finite() && now.share >= 0.0).then(|| now.share.min(1.0));
         let (left, width) = (near(screen.left()), near(screen.width()).max(0.0));
 
@@ -534,6 +535,94 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_window_keeps_the_pace() {
+        for frame in [0.21, 0.5] {
+            let after = |playing, next: fn() -> Now| {
+                let mut flood = settled(0.5, playing, &loud());
+                let tide = run(&mut flood, 3.0, frame, &loud(), next);
+                (tide, flood.live)
+            };
+            let (tide, live) = after(true, || song(2, 0.1));
+            assert!(tide.flood == NEW && (tide.front - 144.0).abs() < 0.5 && live == 1.0, "new song, {frame}: {} {live}", tide.front);
+            let (tide, _) = after(true, || paused(1, 0.5));
+            assert!(is_straight(&tide) && !tide.moves, "pause, {frame}: {}", reach(&tide));
+            let (tide, live) = after(false, || song(1, 0.5));
+            assert!(tide.moves && live == 1.0, "resumed, {frame}: {live}");
+            for playing in [true, false] {
+                let (tide, _) = after(playing, if playing { || song(1, 0.9) } else { || paused(1, 0.9) });
+                assert!((tide.front - 1296.0).abs() < 0.5, "seek, {frame}: {}", tide.front);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_song_in_a_hidden_window_starts_with_a_short_step() {
+        let first = |dt| settled(0.5, true, &loud()).step(song(2, 0.0), dt, SCREEN, &loud());
+        let (long, short) = (first(0.5), first(1.0 / 60.0));
+        assert!(long.flood == OLD && long.front == short.front && long.edge == short.edge);
+    }
+
+    #[test]
+    fn songs_skipped_in_a_hidden_window_do_not_hold_up_the_run_out() {
+        let mut flood = settled(0.5, true, &quiet());
+        let floods: Vec<Duo> = (2..6).map(|id| flood.step(song(id, 0.0), 0.5, SCREEN, &quiet()).flood).collect();
+        // 1/60, 0.52, 1.02 and 1.52 seconds
+        assert!(floods == [OLD, OLD, OLD, NEW], "{floods:?}");
+    }
+
+    #[test]
+    fn a_frame_of_several_seconds_ends_the_run_out() {
+        let mut flood = settled(0.5, true, &quiet());
+        assert!(run(&mut flood, 0.5, FRAME, &quiet(), || song(2, 0.1)).flood == OLD);
+        let tide = flood.step(song(2, 0.1), 4.0, SCREEN, &quiet());
+        assert!(tide.flood == NEW && (tide.front - 144.0).abs() < 0.5, "{}", tide.front);
+    }
+
+    #[test]
+    fn a_change_of_song_makes_no_jump_at_a_low_frame_rate() {
+        for frame in [FRAME, 1.0 / 15.0, 0.15] {
+            let mut flood = settled(0.95, true, &loud());
+            let mut last = flood.step(song(1, 0.95), frame, SCREEN, &loud());
+            for i in 0..(3.0 / frame) as usize {
+                let tide = flood.step(song(2, 0.0), frame, SCREEN, &loud());
+                let step = tide.edge.iter().zip(last.edge).map(|(a, b)| (a - b).abs()).fold((tide.front - last.front).abs(), f32::max);
+                assert!(step <= 0.3 * SCREEN.width(), "{step} in frame {i} of {frame}");
+                last = tide;
+            }
+        }
+    }
+
+    #[test]
+    fn going_back_to_the_first_song_does_not_turn_the_run_out_round() {
+        let mut flood = settled(0.6, true, &loud());
+        let mut last = run(&mut flood, 0.5, FRAME, &loud(), || song(2, 0.0));
+        for frame in 0..17 {
+            let tide = flood.step(song(1, 0.4), FRAME, SCREEN, &loud());
+            assert!(tide.front < last.front, "{} after {} in frame {frame}", tide.front, last.front);
+            last = tide;
+        }
+        assert!(last.edge.iter().all(|x| *x < 10.0), "{}", last.front);
+        let tide = run(&mut flood, 2.0, FRAME, &loud(), || song(1, 0.4));
+        assert!(tide.flood == OLD && (tide.front - 576.0).abs() < 0.5, "{}", tide.front);
+    }
+
+    #[test]
+    fn a_pause_does_not_stop_the_run_out() {
+        let mut flood = settled(0.6, true, &loud());
+        let mut last = run(&mut flood, 0.5, FRAME, &loud(), || song(2, 0.0));
+        for frame in 0..17 {
+            let tide = flood.step(paused(2, 0.25), FRAME, SCREEN, &loud());
+            assert!(tide.flood == OLD && tide.moves && tide.front < last.front, "{} after {} in frame {frame}", tide.front, last.front);
+            last = tide;
+        }
+        for _ in 0..60 {
+            last = flood.step(paused(2, 0.25), FRAME, SCREEN, &loud());
+            assert!(last.flood == OLD || is_straight(&last));
+        }
+        assert!(last.flood == NEW && (last.front - 360.0).abs() < 0.5 && !last.moves, "{}", last.front);
+    }
+
+    #[test]
     fn a_song_without_a_length_has_no_flood() {
         for share in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1] {
             let mut flood = Flood::default();
@@ -598,6 +687,9 @@ mod tests {
         }
         // and it still works
         assert!((run(&mut flood, 3.0, FRAME, &quiet(), || song(9, 0.5)).front - 720.0).abs() < 0.5);
+        flood.step(song(9, 0.5), f32::INFINITY, SCREEN, &loud());
+        let [one, two] = [0, 1].map(|_| flood.step(song(9, 0.5), FRAME, SCREEN, &loud()));
+        assert!(one.edge != two.edge, "the waves stand still");
     }
 
     fn hole(rect: Rect, radius: f32) -> Hole {
