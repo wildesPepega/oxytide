@@ -565,9 +565,26 @@ pub fn set_least_gap(ctx: &egui::Context, gap: Duration) {
     ctx.data_mut(|data| data.insert_temp(least_gap_id(), gap));
 }
 
+/// The times of the last two frames that asked for the next one at once, the later one last.
+#[derive(Clone, Copy, Default)]
+struct MovedAt([Option<f64>; 2]);
+
+fn moved_at_id() -> egui::Id {
+    egui::Id::new("moved-at")
+}
+
 /// Draws the window again after this time, or at once if it is zero. For everything that keeps moving: in a
 /// hidden window and in the flood it comes less often.
 pub fn repaint_in(ctx: &egui::Context, after: Duration) {
+    if after.is_zero() {
+        let now = Some(ctx.input(|input| input.time));
+        ctx.data_mut(|data| {
+            let MovedAt(times) = data.get_temp_mut_or_default(moved_at_id());
+            if times[1] != now {
+                *times = [times[1], now];
+            }
+        });
+    }
     let after = after.max(ctx.data(|data| data.get_temp(least_gap_id())).unwrap_or_default());
     let after = if is_hidden(ctx) { after.max(IDLE_REPAINT) } else { after };
     if after.is_zero() {
@@ -583,6 +600,19 @@ pub fn repaint_in(ctx: &egui::Context, after: Duration) {
 /// egui's `stable_dt` is always 1/60 there. A pause counts as one such frame, so that nothing jumps after it.
 pub fn frame_time(ctx: &egui::Context) -> f32 {
     ctx.input(|input| if input.unstable_dt <= 0.1 { input.unstable_dt } else { input.predicted_dt })
+}
+
+/// The seconds since the last frame, for what glides to a goal, asks [`repaint_in`] for the next frame at once
+/// and rests in between. Like egui's `stable_dt` it is one frame of 1/60 s after a rest, but it is also right
+/// where the next frame comes later than asked for. At most 0.2, because a window without focus may get a frame
+/// every 150 ms.
+pub fn glide_time(ctx: &egui::Context) -> f32 {
+    let MovedAt(times) = ctx.data(|data| data.get_temp(moved_at_id())).unwrap_or_default();
+    ctx.input(|input| {
+        let last_frame = input.time - f64::from(input.unstable_dt);
+        let has_moved = times.into_iter().flatten().any(|at| (at - last_frame).abs() < 1e-3);
+        if has_moved { input.unstable_dt } else { input.stable_dt }.min(0.2)
+    })
 }
 
 pub fn spinner(ui: &mut Ui) -> Response {
@@ -1261,6 +1291,42 @@ mod repaint_tests {
             repaint_in(ctx, Duration::from_millis(33));
         });
         assert_about(is_back, Duration::from_millis(33));
+    }
+
+    #[test]
+    fn a_glide_takes_its_time_however_often_it_is_drawn() {
+        // the glide times of frames at these moments, each of which asks for the next one at once
+        let times = |gap: Duration, moments: &[f64]| -> Vec<f32> {
+            let ctx = egui::Context::default();
+            let frame = |time: &f64| {
+                let mut seconds = 0.0;
+                let _ = ctx.run(egui::RawInput { time: Some(*time), ..Default::default() }, |ctx| {
+                    set_least_gap(ctx, gap);
+                    repaint_in(ctx, Duration::ZERO);
+                    seconds = glide_time(ctx);
+                    repaint_in(ctx, Duration::ZERO);
+                });
+                seconds
+            };
+            moments.iter().map(frame).collect()
+        };
+        for gap in [0, 33].map(Duration::from_millis) {
+            let found = times(gap, &[5.0, 5.01, 5.043, 5.193, 9.0]);
+            let wanted = [1.0 / 60.0, 0.01, 0.033, 0.15, 0.2];
+            assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-4), "{found:?} with {gap:?}");
+        }
+
+        let ctx = egui::Context::default();
+        // egui itself asks for the second frame at once
+        let [.., after_a_rest] = [1.0, 2.0, 3.0, 4.0].map(|time| {
+            let mut seconds = 0.0;
+            let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                repaint_in(ctx, Duration::from_millis(500));
+                seconds = glide_time(ctx);
+            });
+            seconds
+        });
+        assert_eq!(after_a_rest, 1.0 / 60.0);
     }
 
     #[test]

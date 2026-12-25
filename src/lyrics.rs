@@ -100,6 +100,11 @@ impl View {
         *self = Self::default();
     }
 
+    #[cfg(test)]
+    pub fn scroll(&self) -> f32 {
+        self.scroll
+    }
+
     /// When the words have other widths.
     pub fn forget_layout(&mut self) {
         self.layout.clear();
@@ -137,7 +142,7 @@ impl View {
         ui.allocate_rect(rect, egui::Sense::hover());
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
-        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let dt = ui::glide_time(&ctx);
         let inner = Rect::from_min_max(rect.min + egui::vec2(TEXT_INSET, 0.0), rect.max - egui::vec2(24.0, 0.0));
         if (inner.width() - self.layout_width).abs() > 0.5 || self.layout.len() != self.lines.len() {
             self.lay_out(ui, inner.width());

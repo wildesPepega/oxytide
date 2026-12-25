@@ -192,7 +192,7 @@ mod tests {
     use crate::audio::{Audio, AudioEv};
     use crate::config::Motion;
     use crate::jam::room::{Entry, Play, Room};
-    use crate::model::{ActivityMonth, Artist, Rewind};
+    use crate::model::{ActivityMonth, Artist, Lyrics, Rewind};
     use crate::theme::color::duo_for;
     use crate::theme::files::FLOOD;
     use crate::theme::look;
@@ -795,6 +795,74 @@ mod tests {
             test.step = next - now;
             (now, due) = (next, next + test.frame(events).repaint.as_secs_f64());
             drawn += 1;
+        }
+    }
+
+    /// Draws when it was asked for, and says when the next frame is.
+    fn frame_after(test: &mut TestApp, due: Duration) -> Duration {
+        test.step = due.max(test.app.shortest_gap(true)).as_secs_f64();
+        test.frame(vec![]).repaint
+    }
+
+    #[test]
+    fn the_backdrop_of_another_song_fades_in_its_time_with_a_flood_in_view() {
+        for (name, mut test) in [("Glass", glass()), ("Flood", flood(WINDOW))] {
+            frames(&mut test, 30);
+            test.app.wall_t = 0.0;
+            let (mut due, mut passed) = (Duration::ZERO, 0.0);
+            while test.app.wall_t < 1.0 && passed < 5.0 {
+                due = frame_after(&mut test, due);
+                passed += test.step;
+            }
+            let wanted = f64::from(test.app.bg_glide.secs());
+            assert!((passed - wanted).abs() < 0.1, "{passed} s instead of {wanted} in {name}");
+        }
+    }
+
+    /// The lyrics in the drawer go to a line 20 further on: the part of the way done in the first frame, and
+    /// the seconds until 90 % of it are.
+    fn glide(mut test: TestApp, has_focus: bool, playing: bool) -> (f32, f64) {
+        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: (0..40).map(|i| (f64::from(i) * 5.0, format!("Line {i}"))).collect() });
+        test.app.info_for = Some(2);
+        test.app.open_drawer(Drawer::Text);
+        test.app.position = 12.0;
+        test.app.playing = playing;
+        test.viewport.focused = Some(has_focus);
+        let mut due = Duration::ZERO;
+        for _ in 0..600 {
+            due = frame_after(&mut test, due);
+        }
+        let from = test.app.drawer_lyrics.scroll();
+        test.app.position = 112.0;
+        let (mut passed, mut places) = (0.0, Vec::new());
+        while passed < 4.0 {
+            due = frame_after(&mut test, due);
+            passed += if places.is_empty() { 0.0 } else { test.step };
+            places.push((passed, test.app.drawer_lyrics.scroll() - from));
+        }
+        let way = places[places.len() - 1].1;
+        assert!(way > 500.0, "{way}");
+        (places[0].1 / way, places.iter().find(|(_, done)| done / way > 0.9).unwrap().0)
+    }
+
+    #[test]
+    fn lyrics_glide_over_a_flood_as_fast_as_in_glass() {
+        for playing in [true, false] {
+            for has_focus in [true, false] {
+                let (in_glass, in_flood) = (glide(glass(), has_focus, playing).1, glide(flood(WINDOW), has_focus, playing).1);
+                assert!((0.3..0.42).contains(&in_glass), "{in_glass} s in Glass, focus {has_focus}, playing {playing}");
+                // without focus a frame comes every 150 ms
+                let late = if has_focus { 0.05 } else { 0.2 };
+                assert!((in_flood - in_glass).abs() < late, "{in_flood} s and {in_glass} s in Glass, focus {has_focus}, playing {playing}");
+            }
+        }
+    }
+
+    #[test]
+    fn lyrics_do_not_jump_when_they_start_to_glide_after_a_rest() {
+        for (name, test) in [("Glass", glass()), ("Flood", flood(WINDOW))] {
+            let first = glide(test, true, false).0;
+            assert!(first < 0.15, "{first} of the way at once in {name}");
         }
     }
 

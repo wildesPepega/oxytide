@@ -4892,7 +4892,6 @@ impl App {
         };
         // a theme with fixed colours has no blurred cover behind it
         let use_cover_backdrop = self.cfg.cover_backdrop && from_cover;
-        let dt = ctx.input(|i| i.stable_dt).min(0.1);
         // The colours glide to the next song's over as long as its cover transition (the
         // crossfade, if there is one) and start with the song, not when the cover arrives.
         let now = ctx.input(|i| i.time);
@@ -4960,7 +4959,7 @@ impl App {
             self.wall_t = 0.0;
         }
         if self.wall_t < 1.0 {
-            self.wall_t = (self.wall_t + dt / self.bg_glide.secs().max(0.8)).min(1.0);
+            self.wall_t = (self.wall_t + ui::glide_time(ctx) / self.bg_glide.secs().max(0.8)).min(1.0);
             ui::repaint_in(ctx, Duration::ZERO);
         }
         let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(eframe::egui::TextureHandle::id);
