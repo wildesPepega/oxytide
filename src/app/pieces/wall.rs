@@ -19,7 +19,8 @@ use crate::theme::read::cell_has;
 use crate::theme::{element_look, fill_on, look, popup_look, with_look, Ground};
 use crate::ui::{self, icons, pointer_on_hover};
 
-const SECONDS: f32 = 0.24;
+const FADE_SECONDS: f32 = 0.24;
+const FLOW_SECONDS: f32 = 1.0;
 const BACKGROUND: ColorRef = ColorRef { base: ColorName::Role(Role::Background), opacity: 1.0 };
 /// Between two tiles.
 const GAP: f32 = 18.0;
@@ -38,6 +39,8 @@ pub struct Wall {
     pub is_open: bool,
     /// How far it has come, at an even speed: 0 is closed, 1 is open.
     pub t: f32,
+    /// Whether the pointer is over the wall and not over the page.
+    pub has_pointer: bool,
 }
 
 /// The part of `view` around the `page` that a wall can cover without touching what is to `keep`.
@@ -183,15 +186,15 @@ impl App {
         }
     }
 
-    /// Answers whether anything of it can be seen.
-    pub(super) fn step_wall(&mut self, ctx: &egui::Context) -> bool {
+    /// Answers whether anything of it can be seen. It `flows` in or fades.
+    pub(super) fn step_wall(&mut self, ctx: &egui::Context, flows: bool) -> bool {
         let goal = self.wall.goal();
         if self.shows_detail() {
             self.wall.t = goal;
             return false;
         }
         if self.wall.t != goal {
-            let step = ui::glide_time(ctx) / SECONDS;
+            let step = ui::glide_time(ctx) / if flows { FLOW_SECONDS } else { FADE_SECONDS };
             self.wall.t = if self.wall.is_open { (self.wall.t + step).min(1.0) } else { (self.wall.t - step).max(0.0) };
         }
         #[cfg(debug_assertions)]
@@ -203,7 +206,7 @@ impl App {
     }
 
     /// `ground` is what lies below the whole view, and `taken` what the app draws over the wall.
-    pub(super) fn draw_wall(&mut self, ui: &Ui, covered: &Covered, ground: Ground, taken: &[Rect]) {
+    pub(super) fn draw_wall(&mut self, ui: &Ui, covered: &Covered, ground: Ground, taken: &[Rect], flows: bool) {
         let (fill, ground) = fill_on(BACKGROUND, ground);
         self.rects.own_grounds.extend(ground.breaks_glass.then_some(covered.area));
         #[cfg(test)]
@@ -211,9 +214,11 @@ impl App {
         let builder = UiBuilder::new().layer_id(ui.layer_id()).max_rect(covered.inside).style(ui.style().clone());
         let mut wall = Ui::new(ui.ctx().clone(), Id::new("wall"), builder);
         wall.set_clip_rect(covered.area.intersect(ui.clip_rect()));
-        wall.set_opacity(cubic_in_out(self.wall.t));
+        if !flows {
+            wall.set_opacity(cubic_in_out(self.wall.t));
+        }
         wall.painter().rect_filled(covered.area, 0.0, fill);
-        if self.wall.is_open {
+        if self.wall.has_pointer {
             wall.interact(covered.area, wall.id().with("ground"), Sense::click_and_drag());
         }
         let page = self.sized(covered.page.0, covered.page.1);
@@ -284,7 +289,7 @@ impl App {
             let (icon, label) = button.label();
             let is_on = *button == HeadButton::OnlyDownloads && self.library_downloads;
             let mut child = ui.new_child(UiBuilder::new().id_salt(label).max_rect(*place));
-            let sense = if self.wall.is_open { Sense::click() } else { Sense::hover() };
+            let sense = if self.wall.has_pointer { Sense::click() } else { Sense::hover() };
             let mut response = if has_labels {
                 ui::action_button_with(&mut child, sense, icon, label, is_on)
             } else {
@@ -327,7 +332,7 @@ impl App {
         let pitch = side + NAME_GAP + name_height + GAP;
         let rows = all.len().div_ceil(per_row);
         let open = self.open_playlist.as_ref().filter(|_| self.view == View::Playlists).map(|open| open.uuid.as_str());
-        let takes_clicks = self.wall.is_open;
+        let takes_clicks = self.wall.has_pointer;
         let (mut chosen, mut want) = (None, Vec::new());
 
         let mut ui = ui.new_child(UiBuilder::new().max_rect(room.with_max_x(room.right() + reach)));
@@ -453,6 +458,9 @@ mod tests {
     use super::super::tests::{flood, only, place, themed, WINDOW};
     use super::super::Drawer;
     use super::{tiles, wall_area, Wall};
+    use crate::config::Motion;
+    use crate::flood::{Hole, Side, EDGE_POINTS};
+    use crate::flood_gl::State;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{Dialog, Loc, View as Page, LIKED_UUID, SEARCH_HINTS};
     use crate::download::store::Collection;
@@ -470,8 +478,15 @@ mod tests {
         test
     }
 
+    /// Flood on a graphics card that cannot copy the page.
+    fn fading() -> TestApp {
+        let test = flood(WINDOW);
+        test.app.flooded.painter.fail_to_keep();
+        test
+    }
+
     fn settled(test: &mut TestApp) -> Drawn {
-        for _ in 0..5 {
+        for _ in 0..14 {
             test.frame(vec![]);
         }
         test.frame(vec![])
@@ -952,7 +967,7 @@ mod tests {
     #[test]
     fn the_page_below_the_wall_gets_no_clicks() {
         for opens in [false, true] {
-            let mut test = flood(WINDOW);
+            let mut test = fading();
             test.open_songs(40);
             test.app.playlists = lists(60);
             settled(&mut test);
@@ -989,7 +1004,7 @@ mod tests {
 
     #[test]
     fn a_button_of_the_page_is_dead_while_the_wall_opens() {
-        let mut test = flood(WINDOW);
+        let mut test = fading();
         let refresh = only(&settled(&mut test), "Refresh").center();
         let reloads = |test: &mut TestApp| {
             asked(test);
@@ -1005,7 +1020,7 @@ mod tests {
 
     #[test]
     fn a_wheel_turned_while_the_wall_opens_does_not_scroll_the_page() {
-        let mut test = flood(WINDOW);
+        let mut test = fading();
         test.open_songs(40);
         let before = only(&settled(&mut test), "Song 3").top();
         let at = place(&test, "content").center();
@@ -1025,7 +1040,7 @@ mod tests {
 
     #[test]
     fn a_closing_wall_leaves_the_clicks_to_the_page() {
-        let mut test = flood(WINDOW);
+        let mut test = fading();
         test.open_songs(4);
         test.app.playlists = lists(40);
         let song = only(&settled(&mut test), "Song 4").center();
@@ -1051,7 +1066,7 @@ mod tests {
         test.open_songs(4);
         settled(&mut test);
         asked(&mut test);
-        test.app.wall = Wall { is_open: true, t: 1.0 };
+        test.app.wall = Wall { is_open: true, t: 1.0, ..Default::default() };
         test.app.playlists = lists(1000);
         let mut seen = std::collections::BTreeSet::new();
         for scrolled in [0.0, 20_000.0] {
@@ -1113,9 +1128,295 @@ mod tests {
         assert!(!drawn.contains("Refresh"), "the page is still drawn");
     }
 
+    /// The covers of the page, the large one and some playlists are there.
+    fn with_pictures(mut test: TestApp) -> TestApp {
+        test.app.playlists = lists(40);
+        let mut urls: Vec<String> = test.app.playlists.iter().filter_map(Playlist::cover_url).collect();
+        urls.extend(song(2).cover_url(320));
+        urls.extend(song(2).cover_url(750));
+        for url in urls {
+            let texture = test.ctx.load_texture(url.clone(), ColorImage::new([1, 1], Color32::RED), TextureOptions::LINEAR);
+            test.app.textures.insert(&url, texture, 4);
+        }
+        settled(&mut test);
+        test
+    }
+
+    /// Moves the wall in small steps until it has come this far.
+    fn halfway(test: &mut TestApp, t: f32) -> Drawn {
+        test.step = 0.01;
+        test.app.open_wall();
+        for _ in 0..200 {
+            let drawn = test.frame(vec![]);
+            if test.app.wall.t >= t {
+                return drawn;
+            }
+        }
+        panic!("the wall stands at {}", test.app.wall.t);
+    }
+
+    /// Where the shaders draw, in the order of the shapes.
+    fn callbacks(drawn: &Drawn) -> Vec<Rect> {
+        drawn.shapes.iter().filter_map(|clipped| if let Shape::Callback(callback) = &clipped.shape { Some(callback.rect) } else { None }).collect()
+    }
+
+    fn seen_holes(holes: &[Hole]) -> Vec<Rect> {
+        holes.iter().map(|hole| hole.rect.intersect(hole.clip)).filter(|hole| hole.is_positive()).collect()
+    }
+
     #[test]
-    fn the_wall_comes_and_goes_in_a_quarter_of_a_second() {
+    fn the_wall_is_open_after_a_second() {
         let mut test = flood(WINDOW);
+        settled(&mut test);
+        for step in [0.01, 0.033, 0.066] {
+            test.step = step;
+            for opens in [true, false] {
+                if opens { test.app.open_wall() } else { test.app.close_wall() }
+                let goal = if opens { 1.0 } else { 0.0 };
+                let mut seconds = 0.0;
+                while test.app.wall.t != goal {
+                    assert!(seconds < 1.3, "it stands at {}", test.app.wall.t);
+                    test.frame(vec![]);
+                    seconds += step;
+                }
+                assert!((0.9..=1.2).contains(&seconds), "{seconds} s in steps of {step}");
+            }
+        }
+
+        halfway(&mut test, 0.4);
+        for _ in 0..3 {
+            for opens in [false, true] {
+                let before = test.app.wall.t;
+                if opens { test.app.open_wall() } else { test.app.close_wall() }
+                test.frame(vec![]);
+                let step = test.app.wall.t - before;
+                assert!(step.abs() < 0.02 && (step > 0.0) == opens, "{step} at {before}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_window_or_a_slow_frame_does_not_make_the_wall_jump() {
+        let mut test = flood(WINDOW);
+        halfway(&mut test, 0.3);
+        test.step = 3.0;
+        let before = test.app.wall.t;
+        test.frame(vec![]);
+        assert!(test.app.wall.t > before && test.app.wall.t <= before + 0.2 + 1e-3, "{} after {before}", test.app.wall.t);
+        test.app.window_hidden = true;
+        test.step = 0.5;
+        for _ in 0..8 {
+            test.frame(vec![]);
+        }
+        assert_eq!(test.app.wall.t, 1.0);
+    }
+
+    #[test]
+    fn a_moving_wall_has_two_floods_and_a_still_one_has_one() {
+        let mut test = with_pictures(flood(WINDOW));
+        let cover = place(&test, "cover");
+        let is_cover = |hole: &Rect| (hole.center() - cover.center()).length() < 1.0;
+        let still = |test: &mut TestApp, has_wall: bool| {
+            let drawn = settled(test);
+            assert_eq!(callbacks(&drawn), [Rect::from_min_size(Pos2::ZERO, WINDOW)], "one flood and no copy");
+            let [(Side::Everywhere, holes)] = &test.app.flooded.sides[..] else { panic!("not one flood") };
+            let holes = seen_holes(holes);
+            assert!(!holes.is_empty() && holes.iter().any(is_cover) != has_wall, "{holes:?}");
+        };
+        still(&mut test, false);
+        for closes in [false, true] {
+            halfway(&mut test, 0.5);
+            if closes {
+                test.app.close_wall();
+            }
+            let drawn = test.frame(vec![]);
+            let (wall, screen) = (place(&test, "wall"), Rect::from_min_size(Pos2::ZERO, WINDOW));
+            assert_eq!(callbacks(&drawn), [wall, wall, screen, screen], "keep, curtain and two floods");
+            let place_of = |text: &str| drawn.shapes.iter().position(|clipped| matches!(&clipped.shape, Shape::Text(shape) if shape.galley.text() == text)).unwrap();
+            let copies: Vec<usize> = drawn.shapes.iter().enumerate().filter(|(_, clipped)| matches!(clipped.shape, Shape::Callback(_))).map(|(at, _)| at).collect();
+            assert!(place_of("Refresh") < copies[0] && (copies[0]..copies[1]).contains(&place_of("New playlist")), "the page, its copy, the wall, the curtain");
+            let [(Side::LeftOf { area, edge, mirrored: false }, of_wall), (Side::RightOf { area: same_area, edge: same_edge, mirrored: false }, of_page)] = &test.app.flooded.sides[..] else {
+                panic!("not a flood on each side")
+            };
+            assert!(*area == wall && *same_area == wall && edge == same_edge);
+            let (of_wall, of_page) = (seen_holes(of_wall), seen_holes(of_page));
+            assert!(of_wall.len() > 5 && of_wall.iter().all(|hole| wall.contains_rect(*hole) && !is_cover(hole)), "{of_wall:?}");
+            assert!(of_page.iter().any(is_cover) && of_page.iter().all(|hole| !of_wall.contains(hole)), "{of_page:?}");
+        }
+        test.step = 0.1;
+        test.app.open_wall();
+        still(&mut test, true);
+    }
+
+    #[test]
+    fn nothing_of_the_page_looks_out_from_under_a_moving_wall() {
+        let mut test = flood(WINDOW);
+        test.open_songs(40);
+        settled(&mut test);
+        let drawn = halfway(&mut test, 0.5);
+        let wall = place(&test, "wall");
+        // not song 2, which is in the big title too
+        let is_song = |shape: &Shape| matches!(shape, Shape::Text(text) if ["Song 3", "Song 4"].contains(&text.galley.text()));
+        let clips: Vec<Rect> = drawn.shapes.iter().filter(|clipped| is_song(&clipped.shape)).map(|clipped| clipped.clip_rect).collect();
+        assert!(!clips.is_empty() && clips.iter().all(|clip| wall.contains_rect(*clip)), "{clips:?} in {wall:?}");
+    }
+
+    #[test]
+    fn a_wall_comes_from_the_side_where_the_nav_is() {
+        let flooded = |columns: &str, rows: &str, layout: &str| {
+            let text = format!("format = 2\nname = \"Test\"\n[colors]\nrecipe = \"duo\"\n[main]\nbackground = \"flood\"\ncolumns = {columns}\nrows = {rows}\nlayout = \"{layout}\"\n");
+            let mut test = TestApp::new(WINDOW);
+            test.pick(read(&format!("{text}[main.nav]\nstyle = \"text\"\n")).unwrap_or_else(|problem| panic!("{problem}")));
+            settled(&mut test);
+            test
+        };
+        for (mut test, from_right) in [
+            (flooded("[\"190\", \"1fr\"]", "[\"1fr\", \"88\"]", "nav content\\ncontrols controls"), false),
+            (flooded("[\"1fr\", \"190\"]", "[\"1fr\", \"88\"]", "content nav\\ncontrols controls"), true),
+            (flooded("[\"1fr\"]", "[\"300\", \"1fr\", \"88\"]", "nav\\ncontent\\ncontrols"), false),
+        ] {
+            halfway(&mut test, 0.05);
+            let wall = place(&test, "wall");
+            let Some((Side::LeftOf { edge, mirrored, .. }, _)) = test.app.flooded.sides.first() else { panic!("the wall does not flow") };
+            assert_eq!(*mirrored, from_right);
+            let start = if from_right { wall.right() } else { wall.left() };
+            assert!(edge.iter().all(|x| (x - start).abs() < 40.0), "{edge:?} in {wall:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_flood_the_wall_fades() {
+        let own_flood = || {
+            let mut test = TestApp::new(WINDOW);
+            test.pick(read(crate::theme::read::FLOOD_TEXT).unwrap());
+            test.wait_for_fonts();
+            settled(&mut test);
+            test
+        };
+        let without_shaders = own_flood();
+        without_shaders.app.flooded.painter.set_state(State::Failed);
+        for mut test in [board(WINDOW), without_shaders] {
+            settled(&mut test);
+            test.step = 0.02;
+            test.app.open_wall();
+            for _ in 0..6 {
+                assert_eq!(callbacks(&test.frame(vec![])), []);
+            }
+            assert!(test.app.wall.t > 0.3 && test.app.wall.t < 0.7, "{}", test.app.wall.t);
+        }
+
+        let mut test = own_flood();
+        halfway(&mut test, 0.3);
+        test.app.flooded.painter.fail_to_keep();
+        let before = test.app.wall.t;
+        let drawn = test.frame(vec![]);
+        assert_eq!(callbacks(&drawn).len(), 1, "only the flood");
+        assert!(matches!(test.app.flooded.sides[..], [(Side::Everywhere, _)]));
+        let t = test.app.wall.t;
+        assert!(t > before && t < before + 0.1, "{t} after {before}");
+        assert_eq!(settled(&mut test).texts("New playlist").len(), 1);
+    }
+
+    #[test]
+    fn calm_motion_has_a_straight_edge() {
+        let edge_in = |motion: Motion| {
+            let mut test = flood(WINDOW);
+            test.app.cfg.motion = motion;
+            settled(&mut test);
+            halfway(&mut test, 0.5);
+            let Some((Side::LeftOf { edge, .. }, _)) = test.app.flooded.sides.first() else { panic!("the wall does not flow") };
+            *edge
+        };
+        let is_straight = |edge: [f32; EDGE_POINTS]| edge.iter().all(|x| *x == edge[0]);
+        assert!(is_straight(edge_in(Motion::Calm)));
+        assert!(!is_straight(edge_in(Motion::Full)));
+    }
+
+    #[test]
+    fn clicks_and_the_wheel_go_to_what_can_be_seen() {
+        for closes in [false, true] {
+            let mut test = flood(WINDOW);
+            test.open_songs(40);
+            test.app.playlists = lists(60);
+            settled(&mut test);
+            halfway(&mut test, 0.5);
+            if closes {
+                test.app.close_wall();
+            }
+            test.step = 0.001;
+            let drawn = test.frame(vec![]);
+            let (wall, page) = (place(&test, "wall"), place(&test, "content"));
+            let row = drawn.texts("Song 4").into_iter().next().unwrap().center().y;
+            let (on_wall, on_page) = (pos2(page.left() + 30.0, row), pos2(page.right() - 180.0, row));
+            assert!(on_wall.x < wall.center().x - 40.0 && on_page.x > wall.center().x + 40.0);
+
+            let drawn = test.press(on_page, PointerButton::Secondary);
+            assert!(drawn.contains("Add to queue"), "the menu of the song");
+            test.frame(vec![escape()]);
+            let first = |drawn: &Drawn, text: &str| drawn.texts(text)[0].top();
+            let before = test.frame(vec![]);
+            // egui's smooth scrolling takes longer than the wall may move here
+            let mut turn = |at: Pos2| {
+                let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -40.0), modifiers: Modifiers::NONE };
+                test.step = 0.01;
+                for events in std::iter::once(vec![Event::PointerMoved(at), wheel]).chain((0..30).map(|_| vec![])) {
+                    test.app.wall.t = 0.5;
+                    test.frame(events);
+                }
+                test.step = 0.001;
+                test.frame(vec![])
+            };
+            let after = turn(on_page);
+            assert!(first(&before, "Song 4") - first(&after, "Song 4") > 20.0, "the page scrolls");
+            assert_eq!(first(&turn(on_wall), "Song 4"), first(&after, "Song 4"), "the page stays");
+
+            let drawn = test.press(on_wall, PointerButton::Secondary);
+            assert!(drawn.contains("Edit details") && !drawn.contains("Add to queue"), "the menu of the playlist");
+        }
+    }
+
+    #[test]
+    fn a_wall_that_moves_survives_what_happens_meanwhile() {
+        let mut test = flood(WINDOW);
+        let edge = |test: &TestApp| match test.app.flooded.sides.first() {
+            Some((Side::LeftOf { area, edge, .. }, _)) => (edge[64] - area.left()) / area.width(),
+            _ => panic!("the wall does not flow"),
+        };
+        test.app.cfg.motion = Motion::Calm;
+        settled(&mut test);
+        halfway(&mut test, 0.5);
+        let before = edge(&test);
+        test.window = vec2(1000.0, 650.0);
+        test.frame(vec![]);
+        assert!((edge(&test) - before).abs() < 0.03, "{} after {before}", edge(&test));
+        (test.app.queue_index, test.app.current, test.app.position) = (2, Some(song(3)), 0.0);
+        test.frame(vec![]);
+        assert!((edge(&test) - before).abs() < 0.06);
+
+        test.app.now_open = true;
+        assert!(callbacks(&test.frame(vec![])).len() < 4 && test.app.wall.t == 1.0);
+        test.app.now_open = false;
+        test.frame(vec![]);
+        assert!(matches!(test.app.flooded.sides[..], [(Side::Everywhere, _)]));
+
+        test.app.close_wall();
+        test.frame(vec![]);
+        test.pick(read(BOARD).unwrap());
+        let drawn = test.frame(vec![]);
+        assert_eq!(callbacks(&drawn), []);
+    }
+
+    #[test]
+    fn a_moving_wall_is_drawn_no_more_than_sixty_times_a_second() {
+        let mut test = flood(WINDOW);
+        let drawn = halfway(&mut test, 0.3);
+        let gap = drawn.repaint.as_secs_f32();
+        assert!((0.0166..0.04).contains(&gap), "{gap}");
+    }
+
+    #[test]
+    fn a_wall_that_fades_comes_and_goes_in_a_quarter_of_a_second() {
+        let mut test = board(WINDOW);
         test.app.playing = false;
         settled(&mut test);
         test.step = 0.02;

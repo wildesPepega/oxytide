@@ -27,6 +27,7 @@ use eframe::egui::{
 };
 
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
+use crate::flood::{edge_at, wall_edge, Side};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::{edge_on, element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
@@ -110,6 +111,8 @@ struct Around<'a> {
     placed: &'a [Placed<'a>],
     /// The cells below an open wall.
     hidden: &'a [&'a str],
+    /// The cells below a wall that flows in, and its area. What they paint beyond it would lie beside the wall.
+    below: Option<(&'a [&'a str], Rect)>,
     /// The group with the song's menu.
     menu: Option<&'a str>,
     /// What a click does that nothing takes, and whether the pointer is where it would.
@@ -186,26 +189,48 @@ impl App {
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draws_view = true;
         let window = ui.ctx().screen_rect().size();
-        let wall = self.step_wall(ui.ctx()).then(|| Covered::find(area, window, drawing, &placed)).flatten();
+        let flows = tide.is_some() && self.flooded.painter.can_keep();
+        let wall = self.step_wall(ui.ctx(), flows).then(|| Covered::find(area, window, drawing, &placed)).flatten();
         let hidden = wall.as_ref().filter(|_| self.wall.t == 1.0).map_or(&[][..], |wall| &wall.names);
+        let nav = placed.iter().find(|placed| matches!(&placed.cell.what, What::Piece(piece) if piece.element == Element::Nav));
+        let from_right = |wall: &Covered| nav.is_some_and(|nav| nav.rect.left() >= wall.area.right() - 1.0);
+        let moving = wall.as_ref().filter(|_| flows && self.wall.t < 1.0).zip(tide.as_ref());
+        let shore = moving.map(|(wall, tide)| (wall_edge(wall.area, self.wall.t, from_right(wall), tide), from_right(wall)));
+        let below = moving.map(|(wall, _)| (&wall.names[..], wall.area));
+        self.wall.has_pointer = self.wall.is_open;
+        if let (Some((edge, mirrored)), Some(pointer)) = (&shore, ui.ctx().pointer_latest_pos()) {
+            self.wall.has_pointer = (pointer.x < edge_at(edge, ui.ctx().screen_rect(), pointer.y)) != *mirrored;
+        }
         // The page is drawn first, and the first scroll area under the pointer takes the wheel.
-        let is_over_wall = |wall: &Covered| self.wall.is_open && ui.rect_contains_pointer(wall.area);
+        let is_over_wall = |wall: &Covered| self.wall.has_pointer && ui.rect_contains_pointer(wall.area);
         let wheel = wall.as_ref().filter(|wall| is_over_wall(wall)).map(|_| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
-        self.draw_cells(ui, drawing, Around { placed: &placed, hidden, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
+        self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
         if let Some(wheel) = wheel {
             ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
         }
-        let mut holes = self.take_holes();
+        let mut of_page = self.take_holes();
         let corners = self.corner_places(ui, &placed);
         if let Some(wall) = &wall {
             let taken: Vec<Rect> = corners.iter().map(|(tile, _)| *tile).collect();
-            self.draw_wall(ui, wall, ground, &taken);
-            holes.extend(self.take_holes());
+            if shore.is_some() {
+                self.flooded.painter.keep(ui.painter(), wall.area);
+            }
+            self.draw_wall(ui, wall, ground, &taken, shore.is_some());
+            if let Some((edge, mirrored)) = shore {
+                self.flooded.painter.curtain(ui.painter(), wall.area, edge, mirrored);
+            }
         }
+        let of_wall = self.take_holes();
         self.corner_tiles(ui, &corners);
         self.draws_view = false;
         if let Some(tide) = &tide {
-            self.paint_flood(ui.ctx(), tide, &holes);
+            let floods = if let (Some(Covered { area, .. }), Some((edge, mirrored))) = (wall, shore) {
+                vec![(Side::LeftOf { area, edge, mirrored }, of_wall), (Side::RightOf { area, edge, mirrored }, of_page)]
+            } else {
+                of_page.extend(of_wall);
+                vec![(Side::Everywhere, of_page)]
+            };
+            self.paint_flood(ui.ctx(), tide, floods);
         }
         self.carry_out_wants();
         if !ui.input(|i| i.pointer.any_down()) {
@@ -392,6 +417,9 @@ impl App {
                     if reaches_beyond_itself(piece) {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
                         child.set_clip_rect(around.card);
+                    }
+                    if let Some((_, area)) = around.below.filter(|(names, _)| names.contains(&cell.name.as_str())) {
+                        child.set_clip_rect(child.clip_rect().intersect(area));
                     }
                     if matches!(piece.options, Options::Cover { effects: true, .. }) {
                         self.cover3d.mirrored = mirror(around.ground, self.cover_ends).strength;

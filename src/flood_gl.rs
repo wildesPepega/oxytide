@@ -1,4 +1,5 @@
-//! Draws the flood: swaps the two colours of everything that egui has painted left of the front.
+//! Draws the flood: swaps the two colours of everything that egui has painted left of the front. And keeps
+//! the page over a wall that flows in.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -7,7 +8,7 @@ use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 
 use crate::cover3d::{compile, shader_header};
-use crate::flood::{Edge, EDGE_POINTS};
+use crate::flood::{Edge, Side, EDGE_POINTS};
 use crate::theme::color::Duo;
 
 /// How many points beyond the edge the mesh has to reach. The shader smooths the front over a pixel
@@ -19,6 +20,7 @@ pub struct Frame {
     pub screen: Rect,
     pub edge: Edge,
     pub mesh: Vec<Pos2>,
+    pub side: Side,
     /// The two colours that egui has painted with.
     pub ground: Duo,
     /// What the flood shows instead, `light` for `dark` and `dark` for `light`.
@@ -41,6 +43,7 @@ pub struct Painter(Arc<Mutex<Shared>>);
 struct Shared {
     state: State,
     gpu: Option<Gpu>,
+    cannot_keep: bool,
     /// What the log has already.
     said: Vec<String>,
     #[cfg(debug_assertions)]
@@ -61,46 +64,123 @@ impl Painter {
         lock(&self.0).state = state;
     }
 
-    /// Saves what the next flood finds and what it leaves behind, as `before.rgba` and `after.rgba`.
+    /// Saves what the next flood finds and what it leaves behind, as `before.rgba` and `after.rgba`, and the
+    /// page below a moving wall as `page.rgba`.
     #[cfg(debug_assertions)]
     pub fn keep_pictures(&self, folder: std::path::PathBuf) {
         lock(&self.0).pictures = Some(folder);
     }
 
-    /// Floods what `painter` has painted so far, and all that lies below it.
-    pub fn flood(&self, painter: &egui::Painter, frame: Frame) {
-        let shared = self.0.clone();
-        let ctx = painter.ctx().clone();
-        painter.add(egui::PaintCallback {
-            rect: frame.screen,
-            callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
-                let mut shared = lock(&shared);
-                shared.draw(painter.gl(), &info, &frame);
-                if shared.state == State::Failed {
-                    ctx.request_repaint();
-                }
-            })),
+    /// Whether a wall can flow in over the page. If not, it has to fade.
+    pub fn can_keep(&self) -> bool {
+        !lock(&self.0).cannot_keep
+    }
+
+    #[cfg(test)]
+    pub fn fail_to_keep(&self) {
+        lock(&self.0).cannot_keep = true;
+    }
+
+    /// Copies what `painter` has painted so far in `area`, for [`Self::curtain`] in the same frame.
+    pub fn keep(&self, painter: &egui::Painter, area: Rect) {
+        self.draw_on(painter, area, move |shared, gl, info| {
+            #[cfg(debug_assertions)]
+            if let Some(folder) = &shared.pictures {
+                keep_picture(gl, window(info), &folder.join("page.rgba"));
+            }
+            // SAFETY: as in `try_draw`.
+            shared.keep(gl, info, |gpu, gl, size| unsafe { gpu.keep(gl, size, pixels(area, info)) });
         });
     }
+
+    /// Draws the copy right of the `edge`, or left of it if the wall is `mirrored`.
+    pub fn curtain(&self, painter: &egui::Painter, area: Rect, edge: Edge, mirrored: bool) {
+        self.draw_on(painter, area, move |shared, gl, info| {
+            shared.keep(gl, info, |gpu, gl, size| {
+                // SAFETY: as in `try_draw`.
+                unsafe { gpu.curtain(gl, size, info.pixels_per_point, area, &edge, mirrored) };
+                Ok(())
+            });
+        });
+    }
+
+    /// Floods what `painter` has painted so far, and all that lies below it.
+    pub fn flood(&self, painter: &egui::Painter, frame: Frame) {
+        self.draw_on(painter, frame.screen, move |shared, gl, info| shared.draw(gl, info, &frame));
+    }
+
+    fn draw_on(&self, painter: &egui::Painter, rect: Rect, draw: impl Fn(&mut Shared, &glow::Context, &egui::PaintCallbackInfo) + Send + Sync + 'static) {
+        let shared = self.0.clone();
+        let ctx = painter.ctx().clone();
+        let callback = move |info: egui::PaintCallbackInfo, painter: &egui_glow::Painter| {
+            let mut shared = lock(&shared);
+            let before = (shared.state, shared.cannot_keep);
+            draw(&mut shared, painter.gl(), &info);
+            // the app arranges the next frame without what has failed
+            if before != (shared.state, shared.cannot_keep) && (shared.state == State::Failed || shared.cannot_keep) {
+                ctx.request_repaint();
+            }
+        };
+        painter.add(egui::PaintCallback { rect, callback: Arc::new(egui_glow::CallbackFn::new(callback)) });
+    }
+}
+
+/// The left, bottom, right and top end of `area` in the window, in the pixels that egui clips it to.
+fn pixels(area: Rect, info: &egui::PaintCallbackInfo) -> [i32; 4] {
+    let [width, height] = window(info);
+    let pixel = |points: f32, most: i32| ((points * info.pixels_per_point).round() as i32).clamp(0, most);
+    [pixel(area.left(), width), height - pixel(area.bottom(), height), pixel(area.right(), width), height - pixel(area.top(), height)]
+}
+
+fn window(info: &egui::PaintCallbackInfo) -> [i32; 2] {
+    info.screen_size_px.map(|side| i32::try_from(side).unwrap_or(0))
 }
 
 impl Shared {
     fn draw(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo, frame: &Frame) {
-        let [width, height] = info.screen_size_px.map(|side| i32::try_from(side).unwrap_or(0));
+        let [width, height] = window(info);
         if self.state == State::Failed || width == 0 || height == 0 {
             return;
         }
         #[cfg(debug_assertions)]
         let pictures = self.pictures.take();
         #[cfg(debug_assertions)]
-        if let Some(folder) = &pictures {
+        if let Some(folder) = pictures.as_ref().filter(|_| !matches!(frame.side, Side::RightOf { .. })) {
             keep_picture(gl, [width, height], &folder.join("before.rgba"));
         }
-        let result = self.try_draw(gl, [width, height], info.pixels_per_point, frame);
+        let result = self.try_draw(gl, [width, height], info, frame);
         self.learn(result);
         #[cfg(debug_assertions)]
-        if let Some(folder) = &pictures {
+        if matches!(frame.side, Side::LeftOf { .. }) {
+            self.pictures = pictures;
+        } else if let Some(folder) = &pictures {
             keep_picture(gl, [width, height], &folder.join("after.rgba"));
+        }
+    }
+
+    /// Runs one of the two steps for a wall that flows in. After a failure the wall fades for good.
+    fn keep(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo, step: impl FnOnce(&mut Gpu, &glow::Context, [i32; 2]) -> Result<(), String>) {
+        let size = window(info);
+        if self.state == State::Failed || self.cannot_keep || size.contains(&0) {
+            return;
+        }
+        let _ = check(gl);
+        let result = gpu(&mut self.gpu, gl).and_then(|gpu| {
+            let done = step(gpu, gl, size);
+            // SAFETY: as in `try_draw`.
+            unsafe { let_go(gl) };
+            done.and(check(gl))
+        });
+        if let Err(why) = result {
+            self.say("keep the page", why);
+            self.cannot_keep = true;
+        }
+    }
+
+    fn say(&mut self, what: &str, why: String) {
+        if !self.said.contains(&why) {
+            log::warn!("could not {what}: {why}");
+            self.said.push(why);
         }
     }
 
@@ -109,10 +189,7 @@ impl Shared {
             self.state = State::Works;
             return;
         };
-        if !self.said.contains(&why) {
-            log::warn!("could not draw the flood: {why}");
-            self.said.push(why);
-        }
+        self.say("draw the flood", why);
         if self.state == State::Untried {
             (self.state, self.gpu) = (State::Failed, None);
         }
@@ -122,28 +199,42 @@ impl Shared {
         }
     }
 
-    fn try_draw(&mut self, gl: &glow::Context, size: [i32; 2], pixels_per_point: f32, frame: &Frame) -> Result<(), String> {
+    fn try_draw(&mut self, gl: &glow::Context, size: [i32; 2], info: &egui::PaintCallbackInfo, frame: &Frame) -> Result<(), String> {
         // an error from before is not one of the flood
         let _ = check(gl);
-        let gpu = match &mut self.gpu {
-            Some(gpu) => gpu,
-            None => self.gpu.insert(Gpu::new(gl)?),
-        };
+        let gpu = gpu(&mut self.gpu, gl)?;
         // SAFETY: egui calls this with its context current, and the objects are from this context.
         unsafe {
-            let furthest = frame.mesh.iter().map(|point| point.x).fold(0.0, f32::max);
-            let columns = ((furthest * pixels_per_point).ceil() as i32 + 1).clamp(1, size[0]);
-            gpu.copy(gl, size, columns);
-            let drawn = check(gl).map(|()| gpu.paint(gl, size, pixels_per_point, frame));
-            gl.bind_vertex_array(None);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            for unit in [glow::TEXTURE1, glow::TEXTURE0] {
-                gl.active_texture(unit);
-                gl.bind_texture(glow::TEXTURE_2D, None);
+            if matches!(frame.side, Side::Everywhere) {
+                gpu.forget_page(gl);
             }
-            gl.use_program(None);
+            let furthest = frame.mesh.iter().map(|point| point.x).fold(0.0, f32::max);
+            let columns = ((furthest * info.pixels_per_point).ceil() as i32 + 1).clamp(1, size[0]);
+            gpu.copy(gl, size, columns);
+            let drawn = check(gl).map(|()| gpu.paint(gl, size, info, frame));
+            let_go(gl);
             drawn.and_then(|()| check(gl))
         }
+    }
+}
+
+fn gpu<'a>(gpu: &'a mut Option<Gpu>, gl: &glow::Context) -> Result<&'a mut Gpu, String> {
+    match gpu {
+        Some(gpu) => Ok(gpu),
+        None => Ok(gpu.insert(Gpu::new(gl)?)),
+    }
+}
+
+/// Leaves nothing of ours bound for egui.
+unsafe fn let_go(gl: &glow::Context) {
+    unsafe {
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        for unit in [glow::TEXTURE2, glow::TEXTURE1, glow::TEXTURE0] {
+            gl.active_texture(unit);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        gl.use_program(None);
     }
 }
 
@@ -162,13 +253,17 @@ fn check(gl: &glow::Context) -> Result<(), String> {
 }
 
 struct Gpu {
-    program: glow::Program,
+    flood: glow::Program,
+    curtain: glow::Program,
     vertices: glow::VertexArray,
     points: glow::Buffer,
     /// What egui has painted, as large as the window.
     painted: glow::Texture,
     size: [i32; 2],
-    edge: glow::Texture,
+    /// The page below a wall that flows in, in a window of this size.
+    page: Option<(glow::Texture, [i32; 2])>,
+    /// The front in the first row, the edge of the wall in the second.
+    edges: glow::Texture,
 }
 
 impl Gpu {
@@ -176,68 +271,141 @@ impl Gpu {
         let header = shader_header(gl)?;
         // SAFETY: as in `try_draw`.
         unsafe {
-            let program = compile(gl, header, VERTEX, FRAGMENT)?;
-            gl.use_program(Some(program));
-            for (unit, name) in ["u_painted", "u_edge"].into_iter().enumerate() {
-                gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit as i32);
-            }
+            let program = |main: &str| {
+                let program = compile(gl, header, VERTEX, &format!("{EDGES}{main}"))?;
+                gl.use_program(Some(program));
+                for (unit, name) in ["u_painted", "u_edges", "u_page"].into_iter().enumerate() {
+                    gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit as i32);
+                }
+                Ok::<_, String>(program)
+            };
+            let (flood, curtain) = (program(FLOOD)?, program(CURTAIN)?);
             let vertices = gl.create_vertex_array()?;
             let points = gl.create_buffer()?;
             gl.bind_vertex_array(Some(vertices));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(points));
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 0, 0);
-            let edge = texture(gl)?;
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R32F as i32, EDGE_POINTS as i32, 1, 0, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(None));
+            let edges = texture(gl)?;
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R32F as i32, EDGE_POINTS as i32, 2, 0, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(None));
             let painted = texture(gl)?;
-            Ok(Self { program, vertices, points, painted, size: [0, 0], edge })
+            Ok(Self { flood, curtain, vertices, points, painted, size: [0, 0], page: None, edges })
         }
     }
 
     /// Copies this many columns of the window, from the left.
     unsafe fn copy(&mut self, gl: &glow::Context, size: [i32; 2], columns: i32) {
-        let [width, height] = size;
         unsafe {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.painted));
             if self.size != size {
                 self.size = size;
-                // OpenGL ES copies no alpha out of a window that has none
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGB8 as i32, width, height, 0, glow::RGB, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+                make_room(gl, size);
             }
-            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, columns, height);
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, columns, size[1]);
         }
     }
 
-    unsafe fn paint(&self, gl: &glow::Context, [width, height]: [i32; 2], pixels_per_point: f32, frame: &Frame) {
+    unsafe fn keep(&mut self, gl: &glow::Context, size: [i32; 2], [left, bottom, right, top]: [i32; 4]) -> Result<(), String> {
         unsafe {
-            gl.viewport(0, 0, width, height);
-            gl.use_program(Some(self.program));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.edge));
-            let edge = frame.edge.map(f32::to_ne_bytes);
-            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, EDGE_POINTS as i32, 1, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(Some(edge.as_flattened())));
+            gl.active_texture(glow::TEXTURE0);
+            if self.page.is_none_or(|(_, of)| of != size) {
+                self.forget_page(gl);
+                let page = texture(gl)?;
+                make_room(gl, size);
+                self.page = Some((page, size));
+            }
+            gl.bind_texture(glow::TEXTURE_2D, self.page.map(|(page, _)| page));
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, left, bottom, left, bottom, right - left, top - bottom);
+        }
+        Ok(())
+    }
 
-            let place = |name| gl.get_uniform_location(self.program, name);
-            gl.uniform_2_f32(place("u_size").as_ref(), width as f32, height as f32);
-            gl.uniform_1_f32(place("u_pixels_per_point").as_ref(), pixels_per_point);
+    unsafe fn forget_page(&mut self, gl: &glow::Context) {
+        if let Some((page, _)) = self.page.take() {
+            unsafe { gl.delete_texture(page) };
+        }
+    }
+
+    unsafe fn curtain(&self, gl: &glow::Context, size: [i32; 2], pixels_per_point: f32, area: Rect, edge: &Edge, mirrored: bool) {
+        let Some((page, _)) = self.page.filter(|(_, of)| *of == size) else { return };
+        unsafe {
+            self.start(gl, self.curtain, page, size, pixels_per_point);
+            self.set_edge(gl, 1, edge);
+            gl.uniform_1_i32(gl.get_uniform_location(self.curtain, "u_mirrored").as_ref(), i32::from(mirrored));
+            let corners = [area.left_top(), area.right_top(), area.right_bottom(), area.left_bottom()];
+            self.triangles(gl, &[0, 1, 2, 0, 2, 3].map(|corner: usize| corners[corner]));
+        }
+    }
+
+    unsafe fn paint(&self, gl: &glow::Context, size: [i32; 2], info: &egui::PaintCallbackInfo, frame: &Frame) {
+        unsafe {
+            self.start(gl, self.flood, self.painted, size, info.pixels_per_point);
+            self.set_edge(gl, 0, &frame.edge);
+            let place = |name| gl.get_uniform_location(self.flood, name);
+            let (side, wall) = match &frame.side {
+                Side::Everywhere => (0, None),
+                Side::LeftOf { area, edge, mirrored } => (1, Some((area, edge, mirrored))),
+                Side::RightOf { area, edge, mirrored } => (2, Some((area, edge, mirrored))),
+            };
+            gl.uniform_1_i32(place("u_side").as_ref(), side);
+            if let Some((area, edge, mirrored)) = wall {
+                self.set_edge(gl, 1, edge);
+                gl.uniform_1_i32(place("u_mirrored").as_ref(), i32::from(*mirrored));
+                let [left, bottom, right, top] = pixels(*area, info).map(|side| side as f32);
+                gl.uniform_4_f32(place("u_area").as_ref(), left, bottom, right, top);
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, self.page.map(|(page, _)| page));
+            }
             let colors = [("u_dark", frame.ground.dark), ("u_light", frame.ground.light), ("u_flood_dark", frame.flood.dark), ("u_flood_light", frame.flood.light)];
             for (name, color) in colors {
                 let [r, g, b] = rgb(color);
                 gl.uniform_3_f32(place(name).as_ref(), r, g, b);
             }
+            self.triangles(gl, &frame.mesh);
+        }
+    }
 
-            let mut points = Vec::with_capacity(8 * frame.mesh.len());
-            for point in &frame.mesh {
-                points.extend(point.x.to_ne_bytes());
-                points.extend(point.y.to_ne_bytes());
-            }
+    unsafe fn start(&self, gl: &glow::Context, program: glow::Program, painted: glow::Texture, [width, height]: [i32; 2], pixels_per_point: f32) {
+        unsafe {
+            gl.viewport(0, 0, width, height);
+            gl.use_program(Some(program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(painted));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.edges));
+            gl.uniform_2_f32(gl.get_uniform_location(program, "u_size").as_ref(), width as f32, height as f32);
+            gl.uniform_1_f32(gl.get_uniform_location(program, "u_pixels_per_point").as_ref(), pixels_per_point);
+        }
+    }
+
+    /// The texture of the edges is bound.
+    unsafe fn set_edge(&self, gl: &glow::Context, row: i32, edge: &Edge) {
+        let edge = edge.map(f32::to_ne_bytes);
+        unsafe {
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, row, EDGE_POINTS as i32, 1, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(Some(edge.as_flattened())));
+        }
+    }
+
+    unsafe fn triangles(&self, gl: &glow::Context, corners: &[Pos2]) {
+        let mut points = Vec::with_capacity(8 * corners.len());
+        for point in corners {
+            points.extend(point.x.to_ne_bytes());
+            points.extend(point.y.to_ne_bytes());
+        }
+        unsafe {
             gl.bind_vertex_array(Some(self.vertices));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.points));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &points, glow::STREAM_DRAW);
-            gl.draw_arrays(glow::TRIANGLES, 0, frame.mesh.len() as i32);
+            gl.draw_arrays(glow::TRIANGLES, 0, corners.len() as i32);
         }
     }
+}
+
+/// Gives the bound texture the size of the window.
+unsafe fn make_room(gl: &glow::Context, [width, height]: [i32; 2]) {
+    // OpenGL ES copies no alpha out of a window that has none
+    unsafe { gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGB8 as i32, width, height, 0, glow::RGB, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None)) };
 }
 
 /// A new one, bound, whose pixels are read as they are.
@@ -282,35 +450,71 @@ void main() {
 }
 ";
 
-const FRAGMENT: &str = "
+const EDGES: &str = "
 uniform sampler2D u_painted;
-uniform highp sampler2D u_edge;
+uniform highp sampler2D u_edges;
 uniform vec2 u_size;
 uniform float u_pixels_per_point;
+uniform bool u_mirrored;
+out vec4 o_color;
+float place(int point, int edge) {
+    return texelFetch(u_edges, ivec2(clamp(point, 0, textureSize(u_edges, 0).x - 1), edge), 0).r * u_pixels_per_point;
+}
+// how many pixels this one lies left of an edge
+float left_of(int edge) {
+    float rows = float(textureSize(u_edges, 0).x - 1);
+    float row = clamp((1.0 - gl_FragCoord.y / u_size.y) * rows, 0.0, rows);
+    int above = int(min(floor(row), rows - 1.0));
+    // a Catmull-Rom spline: straight pieces would show at the tips of the waves
+    float a = place(above - 1, edge), b = place(above, edge), c = place(above + 1, edge), d = place(above + 2, edge);
+    vec3 k = 0.5 * vec3(d - a + 3.0 * (b - c), 2.0 * a - 5.0 * b + 4.0 * c - d, c - a);
+    float t = row - float(above);
+    float line = ((k.x * t + k.y) * t + k.z) * t + b;
+    float slope = ((3.0 * k.x * t + 2.0 * k.y) * t + k.z) * rows / u_size.y;
+    return (line - gl_FragCoord.x) / sqrt(1.0 + slope * slope);
+}
+// the same for the edge of the wall, on its own side
+float into_wall() {
+    return u_mirrored ? -left_of(1) : left_of(1);
+}
+";
+
+const FLOOD: &str = "
+uniform sampler2D u_page;
+uniform int u_side;
+uniform vec4 u_area;
 uniform vec3 u_dark;
 uniform vec3 u_light;
 uniform vec3 u_flood_dark;
 uniform vec3 u_flood_light;
-out vec4 o_color;
-float edge(int row) {
-    return texelFetch(u_edge, ivec2(clamp(row, 0, textureSize(u_edge, 0).x - 1), 0), 0).r * u_pixels_per_point;
-}
 void main() {
+    // the share of this pixel that belongs to the side
+    float part = 1.0;
+    if (u_side != 0) {
+        bool in_area = all(greaterThan(gl_FragCoord.xy, u_area.xy)) && all(lessThan(gl_FragCoord.xy, u_area.zw));
+        float wall = in_area ? clamp(into_wall() + 0.5, 0.0, 1.0) : 0.0;
+        part = u_side == 1 ? wall : 1.0 - wall;
+        if (part == 0.0) discard;
+    }
     vec3 painted = texelFetch(u_painted, ivec2(gl_FragCoord.xy), 0).rgb;
+    vec3 own = painted;
+    if (part < 1.0) {
+        // The curtain has mixed wall and page here, and only one of them may be a cover.
+        vec3 page = texelFetch(u_page, ivec2(gl_FragCoord.xy), 0).rgb;
+        own = u_side == 2 ? page : clamp((painted - (1.0 - part) * page) / part, 0.0, 1.0);
+    }
     vec3 axis = u_light - u_dark;
-    float share = clamp(dot(painted - u_dark, axis) / max(dot(axis, axis), 1e-4), 0.0, 1.0);
+    float share = clamp(dot(own - u_dark, axis) / max(dot(axis, axis), 1e-4), 0.0, 1.0);
+    vec3 swapped = mix(u_flood_light, u_flood_dark, share);
+    float inside = clamp(left_of(0) + 0.5, 0.0, 1.0);
+    o_color = part < 1.0 ? vec4(painted + inside * part * (swapped - own), 1.0) : vec4(swapped * inside, inside);
+}
+";
 
-    float rows = float(textureSize(u_edge, 0).x - 1);
-    float row = clamp((1.0 - gl_FragCoord.y / u_size.y) * rows, 0.0, rows);
-    int above = int(min(floor(row), rows - 1.0));
-    // a Catmull-Rom spline: straight pieces would show at the tips of the waves
-    float a = edge(above - 1), b = edge(above), c = edge(above + 1), d = edge(above + 2);
-    vec3 k = 0.5 * vec3(d - a + 3.0 * (b - c), 2.0 * a - 5.0 * b + 4.0 * c - d, c - a);
-    float t = row - float(above);
-    float front = ((k.x * t + k.y) * t + k.z) * t + b;
-    float slope = ((3.0 * k.x * t + 2.0 * k.y) * t + k.z) * rows / u_size.y;
-    float inside = clamp((front - gl_FragCoord.x) / sqrt(1.0 + slope * slope) + 0.5, 0.0, 1.0);
-    o_color = vec4(mix(u_flood_light, u_flood_dark, share) * inside, inside);
+const CURTAIN: &str = "
+void main() {
+    float page = clamp(0.5 - into_wall(), 0.0, 1.0);
+    o_color = vec4(texelFetch(u_painted, ivec2(gl_FragCoord.xy), 0).rgb * page, page);
 }
 ";
 
@@ -324,12 +528,14 @@ mod tests {
     fn shared(state: State) -> Shared {
         let name = NonZeroU32::MIN;
         let gpu = Gpu {
-            program: glow::NativeProgram(name),
+            flood: glow::NativeProgram(name),
+            curtain: glow::NativeProgram(name),
             vertices: glow::NativeVertexArray(name),
             points: glow::NativeBuffer(name),
             painted: glow::NativeTexture(name),
             size: [1440, 900],
-            edge: glow::NativeTexture(name),
+            page: None,
+            edges: glow::NativeTexture(name),
         };
         Shared { state, gpu: Some(gpu), ..Default::default() }
     }
