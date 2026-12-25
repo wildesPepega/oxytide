@@ -3436,6 +3436,10 @@ impl App {
     }
 
     fn all_playlists(&self) -> Vec<Playlist> {
+        self.first_playlists_of_all(usize::MAX)
+    }
+
+    fn first_playlists_of_all(&self, most: usize) -> Vec<Playlist> {
         let mut all = vec![Playlist {
             uuid: LIKED_UUID.to_string(),
             title: "Liked Songs".to_string(),
@@ -3446,16 +3450,17 @@ impl App {
             }),
             ..Default::default()
         }];
-        all.extend(self.playlists.iter().cloned());
+        all.extend(self.playlists.iter().take(most.saturating_sub(1)).cloned());
         all
     }
 
-    /// The downloaded albums and playlists, as library entries.
-    fn downloaded_playlists(&self) -> Vec<Playlist> {
+    /// The first `most` of the downloaded albums and playlists, as library entries.
+    fn downloaded_playlists(&self, most: usize) -> Vec<Playlist> {
         self.downloads
             .collections()
             .iter()
             .filter(|c| c.kind != "tracks")
+            .take(most)
             .map(|c| Playlist {
                 uuid: c.id.clone(),
                 title: if c.kind == "liked" { "Liked Songs".into() } else { c.title.clone() },
@@ -4527,8 +4532,7 @@ impl App {
         }
         // beside the settings button, on the side with the room for it
         let button = self.settings_place(ctx);
-        let (pos, side) = if button.width() > HEADER_HEIGHT {
-            // The word in a text nav, with other words above and below it and the page beside it.
+        let (pos, side) = if self.rects.settings_is_a_word {
             (egui::pos2(button.left(), ctx.screen_rect().top() + 2.0), egui::Align2::LEFT_TOP)
         } else if button.center().x > ctx.screen_rect().center().x {
             (button.left_center() - egui::vec2(14.0, 0.0), egui::Align2::RIGHT_CENTER)
@@ -5462,15 +5466,19 @@ const COVER_ROW_SMALL: f32 = 14.5;
 /// artist was clicked.
 fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &egui::Response, track: &Track, is_current: bool) -> Option<Artist> {
     const TITLE: f32 = 16.5;
+    const GAP: f32 = 9.0;
     let l = look();
     let (rect, mid) = (row.rect, row.rect.center().y);
     paint_cover(ui, textures, cover, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, mid), egui::Vec2::splat(36.0)));
 
+    let artists = track.artist_list();
+    let small = |_: &egui::Ui, name: &str| RichText::new(name).size(COVER_ROW_SMALL).color(l.text_dim);
     let (left, right) = (rect.left() + 50.0, rect.right() - 118.0);
     let room = (right - left).max(1.0);
+    let for_title = (room - GAP - links_width(ui, &artists, small)).max(room * 0.6);
     let title = RichText::new(&track.title).size(TITLE);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title.color(l.text) };
-    let title = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Truncate), room * 0.6, egui::TextStyle::Body);
+    let title = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Truncate), for_title, egui::TextStyle::Body);
     let baseline = |galley: &egui::Galley| galley.rows.first().and_then(|row| row.glyphs.first()).map_or(galley.size().y, |glyph| glyph.pos.y);
     let title_rect = egui::Rect::from_min_size(egui::pos2(left, mid - title.size().y / 2.0), title.size());
     let line = title_rect.top() + baseline(&title);
@@ -5481,13 +5489,13 @@ fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &
 
     let name = ui.painter().layout_no_wrap("A".into(), egui::FontId::proportional(COVER_ROW_SMALL), l.text_dim);
     let top = line - baseline(&name);
-    let artists = egui::Rect::from_min_max(egui::pos2(title_rect.right() + 9.0, top), egui::pos2(right, top + name.size().y));
-    if !artists.is_positive() {
+    let area = egui::Rect::from_min_max(egui::pos2(title_rect.right() + GAP, top), egui::pos2(right, top + name.size().y));
+    if !area.is_positive() {
         return None;
     }
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(artists));
-    child.spacing_mut().interact_size.y = artists.height();
-    artist_links(&mut child, &track.artist_list(), |_, name| RichText::new(name).size(COVER_ROW_SMALL).color(l.text_dim))
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    child.spacing_mut().interact_size.y = area.height();
+    artist_links(&mut child, &artists, true, small)
 }
 
 /// What lies left of the heart with `rows = "text"`: the number, the cover, the title above the artist, and the
@@ -5554,7 +5562,7 @@ fn text_row(
     let title = RichText::new(&track.title).size(14.5);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
     child.add(egui::Label::new(title).truncate());
-    let artist = artist_links(&mut child, &track.artist_list(), |_, name| RichText::new(name).size(12.5).color(l.text_dim));
+    let artist = artist_links(&mut child, &track.artist_list(), false, |_, name| RichText::new(name).size(12.5).color(l.text_dim));
 
     if wide {
         let album_rect = egui::Rect::from_min_max(
@@ -5631,23 +5639,48 @@ fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Opti
     resp.clicked().then_some(album)
 }
 
-/// Artist names as individual links; returns the artist that was clicked.
-fn artist_links<T: Into<egui::WidgetText>>(ui: &mut egui::Ui, artists: &[Artist], text: impl Fn(&egui::Ui, &str) -> T) -> Option<Artist> {
+fn text_width(ui: &egui::Ui, text: impl Into<egui::WidgetText>) -> f32 {
+    text.into().into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x
+}
+
+/// Of all [`artist_links`].
+fn links_width<T: Into<egui::WidgetText>>(ui: &egui::Ui, artists: &[Artist], text: impl Fn(&egui::Ui, &str) -> T) -> f32 {
+    let names: f32 = artists.iter().map(|artist| text_width(ui, text(ui, &artist.name))).sum();
+    names + artists.len().saturating_sub(1) as f32 * text_width(ui, text(ui, ", "))
+}
+
+/// Artist names as individual links; returns the artist that was clicked. Without room for all of them, the last
+/// one ends in "…" or, unless `with_dots`, where the room does.
+fn artist_links<T: Into<egui::WidgetText>>(
+    ui: &mut egui::Ui,
+    artists: &[Artist],
+    with_dots: bool,
+    text: impl Fn(&egui::Ui, &str) -> T,
+) -> Option<Artist> {
     let mut clicked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+        let with_dots = with_dots && links_width(ui, artists, &text) > ui.available_width() + 0.1;
         for (i, artist) in artists.iter().enumerate() {
             if i > 0 {
                 ui.label(text(ui, ", "));
             }
-            let resp = ui.add(egui::Label::new(text(ui, &artist.name)).sense(egui::Sense::click()));
+            let rest = if i + 1 < artists.len() { ", …" } else { "" };
+            let with_rest = Some(format!("{}{rest}", artist.name))
+                .filter(|name| with_dots && text_width(ui, text(ui, name)) > ui.available_width());
+            let is_last = with_rest.is_some();
+            let label = egui::Label::new(text(ui, with_rest.as_ref().unwrap_or(&artist.name))).sense(egui::Sense::click());
+            let resp = ui.add(if is_last { label.truncate() } else { label });
             pointer_on_hover(&resp);
             if resp.hovered() {
                 underline(ui, resp.rect);
             }
             if resp.clicked() {
                 clicked = Some(artist.clone());
+            }
+            if is_last {
+                break;
             }
         }
     });

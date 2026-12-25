@@ -28,7 +28,7 @@ use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::{edge_on, element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
-use crate::theme::parts::{Click, Drag, Element, Font, GroupStyle, LyricsStyle, NavStyle, Options, Piece, Rows, Style, TextSize};
+use crate::theme::parts::{Click, ControlsStyle, Drag, Element, Font, GroupStyle, LyricsStyle, NavStyle, Options, Piece, Rows, Style, TextSize};
 use crate::theme::read::{cell_has, has, Background, View};
 use crate::ui;
 
@@ -51,6 +51,8 @@ const SCROLL_BAR_REACH: f32 = 18.0;
 pub struct PieceRects {
     /// What can be seen of the first settings button.
     pub settings: Option<Rect>,
+    /// It is the word in a text nav, with other words above and below it.
+    pub settings_is_a_word: bool,
     /// The grounds that have a colour of the file although its recipe is "glass".
     pub own_grounds: Vec<Rect>,
     /// The settings button that was clicked last.
@@ -326,7 +328,7 @@ impl App {
                 }
                 What::Piece(piece) => {
                     let piece = &*self.sized(&cell.name, piece);
-                    let size = self.measure(ui, &cell.name, piece, rect.size());
+                    let size = self.drawn_size(ui, &cell.name, piece, rect.size());
                     if size == Vec2::ZERO {
                         continue;
                     }
@@ -338,7 +340,8 @@ impl App {
                     if let Some(front) = self.front.filter(|_| piece.options == Options::Time { follows_flood: true }) {
                         let room = inside(rect, &piece.style.padding, window);
                         let width = (size.x - (rect.width() - room.width())).min(room.width());
-                        let left = (front - width / 2.0).clamp(room.left(), room.right() - width);
+                        // No `clamp`: rounding can put the right end of a full room before the left one.
+                        let left = (front - width / 2.0).min(room.right() - width).max(room.left());
                         content = Rect::from_x_y_ranges(left..=left + width, content.y_range());
                     }
                     let layout = match piece.element {
@@ -351,6 +354,11 @@ impl App {
                     if piece.element == Element::Settings {
                         // The rings around it when the Rewind is there reach beyond it.
                         child.set_clip_rect(ui.clip_rect());
+                    }
+                    if matches!(piece.options, Options::Controls { style: ControlsStyle::Plain, .. }) {
+                        // The first and the last button reach out of the cell, but take no clicks from what is beside it.
+                        let reach = ui.clip_rect().expand2(vec2(player::overhang(ControlsStyle::Plain), 0.0));
+                        child.set_clip_rect(Rect::from_x_y_ranges(free_beside(rect, around.placed), child.clip_rect().y_range()).intersect(reach));
                     }
                     if reaches_beyond_itself(piece) {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
@@ -418,11 +426,7 @@ impl App {
     fn measure(&self, ui: &Ui, name: &str, piece: &Piece, room: Vec2) -> Vec2 {
         let window = ui.ctx().screen_rect().size();
         let inner = inside(Rect::from_min_size(Pos2::ZERO, room), &piece.style.padding, window).size();
-        let text = |text: WidgetText| {
-            let size = text_size(ui, text, inner.x);
-            // Tracks add up to a hair less than asked for, and the text would end in "…".
-            vec2((size.x + 0.01).min(inner.x), size.y)
-        };
+        let text = |text: WidgetText| with_a_hair(text_size(ui, text, inner.x), inner.x);
         let as_high_as_the_room = |width: f32| vec2(width + (room.x - inner.x), room.y);
         let size = match (&piece.element, &piece.options) {
             (Element::Nav, Options::Nav { style: NavStyle::Text, .. }) => return as_high_as_the_room(text_nav::WIDTH),
@@ -439,19 +443,38 @@ impl App {
             }
             (Element::Title, _) => text(self.title_text(ui, piece)),
             (Element::Artist, _) => self.artist_size(ui, piece).min(vec2(inner.x, f32::INFINITY)),
-            (Element::Time, _) => self.time_text(ui, piece, inner.x).map_or(Vec2::ZERO, text),
+            (Element::Time, _) => self.time_size(ui, piece, inner.x).map_or(Vec2::ZERO, |size| with_a_hair(size, inner.x)),
             (Element::Status, Options::Status(show)) => {
                 self.status_text(ui, piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
             }
             (Element::Controls, Options::Controls { buttons, style }) => self.controls_size(ui, name, buttons, *style, inner.x),
             (Element::Seek, _) => vec2(inner.x, 20.0),
-            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner),
+            // One endless line would otherwise take the room from everything else.
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner, 2),
             (Element::Lyrics, _) if self.current.is_some() => inner,
             (Element::Tabs, _) if self.current.is_some() => detail::tabs_size(ui),
             (Element::Close, _) => Vec2::splat(detail::CLOSE),
             _ => Vec2::ZERO,
         };
         if size == Vec2::ZERO { size } else { size + room - inner }
+    }
+
+    /// What it takes up in `room`, with its padding. The time asks for the room of its widest digits, and the
+    /// sung line uses more rows than it asks for where it finds them.
+    fn drawn_size(&self, ui: &Ui, name: &str, piece: &Piece, room: Vec2) -> Vec2 {
+        let asked = self.measure(ui, name, piece, room);
+        if asked == Vec2::ZERO {
+            return asked;
+        }
+        let inner = inside(Rect::from_min_size(Pos2::ZERO, room), &piece.style.padding, ui.ctx().screen_rect().size()).size();
+        let size = match (&piece.element, &piece.options) {
+            (Element::Time, _) => {
+                self.time_text(ui, piece, inner.x).map_or(Vec2::ZERO, |text| with_a_hair(text_size(ui, text, f32::INFINITY), inner.x))
+            }
+            (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner, usize::MAX),
+            _ => return asked,
+        };
+        size + room - inner
     }
 
     /// Comes before what lies in the area, so that the buttons and links there win.
@@ -635,6 +658,14 @@ fn place_of(placed: &[Placed], cell: &Cell) -> Option<Rect> {
     placed.iter().find(|placed| placed.cell.name == cell.name).map(|placed| placed.rect)
 }
 
+/// From the cell to its left to the one to its right.
+fn free_beside(rect: Rect, placed: &[Placed]) -> Rangef {
+    let others = || placed.iter().map(|other| other.rect).filter(|other| other.y_range().intersects(rect.y_range()));
+    let left = others().map(|other| other.right()).filter(|right| *right < rect.left() + 0.1).fold(f32::NEG_INFINITY, f32::max);
+    let right = others().map(|other| other.left()).filter(|left| *left > rect.right() - 0.1).fold(f32::INFINITY, f32::min);
+    Rangef::new(left, right)
+}
+
 /// The smallest group around the title that has the song's cover too, or else just the smallest.
 fn song_group(drawing: &Drawing) -> Option<&str> {
     fn collect<'a>(drawing: &'a Drawing, around: &mut Vec<(&'a str, &'a Drawing)>) -> bool {
@@ -710,6 +741,11 @@ fn points(piece: &Piece) -> f32 {
 
 fn text_size(ui: &Ui, text: WidgetText, width: f32) -> Vec2 {
     text.into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body).size()
+}
+
+/// Tracks add up to a hair less than asked for, and the text would end in "…".
+fn with_a_hair(size: Vec2, room: f32) -> Vec2 {
+    vec2((size.x + 0.01).min(room), size.y)
 }
 
 /// Where something opens that belongs to `rect`, and which of its corners lies there: below it,
@@ -805,6 +841,62 @@ mod tests {
     }
 
     #[test]
+    fn a_time_that_fills_its_cell_can_follow_the_flood_at_every_width() {
+        let file = include_str!("../../theme/flood.toml");
+        let (without_fonts, _) = file.split_once("[fonts]").unwrap();
+        let text = format!("{without_fonts}{}", &file[file.find("[shape]").unwrap()..])
+            .replace("size = \"fit\"", "size = 40")
+            .replace("artist status time  controls", "time artist status controls");
+        for padding in ["", "padding = [\"0\", \"1.3vw\"]\n"] {
+            let design = text.replace("[main.time]\n", &format!("[main.time]\n{padding}"));
+            for scale in [1.0, 1.1, 1.25] {
+                let mut test = TestApp::new(WINDOW);
+                test.pick(read(&design).unwrap_or_else(|problem| panic!("{problem}")));
+                test.pixels_per_point = scale;
+                test.app.position = 0.0;
+                for step in 0..700 {
+                    test.window = vec2((640.0 + step as f32 * 1.1).round() + 0.1 * (step % 10) as f32, 600.0);
+                    test.frame(vec![]);
+                }
+                let time = only(&test.frame(vec![]), "0:00 / 3:20");
+                assert!(place(&test, "time").expand(1.0).contains_rect(time), "{time:?} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_time_in_a_column_of_its_own_width_is_whole_in_every_second() {
+        for fonts in ["", "[fonts]\ntext = { family = \"Onest\" }\n", "[fonts]\ntext = { family = \"Unbounded\" }\n"] {
+            for align in ["start", "center", "end"] {
+                let mut test = TestApp::new(WINDOW);
+                let design = format!(
+                    "format = 2\nname = \"Test\"\n{fonts}[main]\ncolumns = [\"1fr\", \"auto\"]\nrows = [\"44\", \"1fr\", \"88\"]\n\
+                     layout = \"\"\"\nsettings settings\ncontent content\ncontrols time\n\"\"\"\n[main.time]\nalign = \"{align}\""
+                );
+                test.pick(read(&design).unwrap_or_else(|problem| panic!("{problem}")));
+                test.wait_for_fonts();
+                let mut cells = Vec::new();
+                for second in 0..200 {
+                    test.app.position = f64::from(second);
+                    let drawn = test.frame(vec![]);
+                    let time = only(&drawn, &format!("{} / 3:20", crate::model::format_duration(f64::from(second))));
+                    let cell = place(&test, "time");
+                    assert!(cell.expand(1.0).contains_rect(time), "{time:?} in {cell:?}, {fonts}");
+                    let free = [time.left() - cell.left(), cell.right() - time.right()];
+                    let at_the_edge = match align {
+                        "start" => free[0] < 2.0,
+                        "end" => free[1] < 2.0,
+                        _ => (free[0] - free[1]).abs() < 3.0,
+                    };
+                    assert!(at_the_edge, "{align}: {time:?} in {cell:?}, {fonts}");
+                    cells.push(cell);
+                }
+                assert!(cells.windows(2).all(|two| two[0] == two[1]), "the cell moves with the digits, {fonts}");
+            }
+        }
+    }
+
+    #[test]
     fn a_time_without_enough_room_is_the_place_in_the_song_alone() {
         for (window, shown) in [(WINDOW, "1:40 / 3:20"), (vec2(480.0, 300.0), "1:40")] {
             let mut test = flood(window);
@@ -844,6 +936,121 @@ mod tests {
     }
 
     #[test]
+    fn the_note_about_being_offline_is_beside_the_settings_of_a_library() {
+        for is_open in [false, true] {
+            let mut test = themed("columns = [\"auto\", \"1fr\"]\nrows = [\"1fr\", \"88\"]\nlayout = \"\"\"\nnav content\ncontrols controls\n\"\"\"");
+            test.app.cfg.sidebar_expanded = is_open;
+            test.app.offline = true;
+            for _ in 0..20 {
+                test.frame(vec![]);
+            }
+            let note = only(&test.frame(vec![]), "Offline · downloads play");
+            let settings = test.app.rects.settings.unwrap();
+            assert!(note.left() > settings.right() && (note.center().y - settings.center().y).abs() < 3.0, "{note:?}, {settings:?}");
+        }
+    }
+
+    #[test]
+    fn the_sung_line_of_flood_lies_right_below_the_cover() {
+        for window in [WINDOW, vec2(1000.0, 1200.0), vec2(960.0, 1080.0), vec2(960.0, 600.0)] {
+            let test = flood(window);
+            let [cover, line] = ["cover", "lyrics"].map(|name| place(&test, name));
+            assert!((line.top() - cover.top() - cover.width()).abs() < 1.0, "{line:?} below {cover:?} in {window:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_sung_line_of_flood_is_whole() {
+        for window in [WINDOW, vec2(1800.0, 640.0), vec2(960.0, 600.0)] {
+            let mut test = flood(window);
+            let line = "just the pulse of a song that carries us through";
+            test.app.lyrics_view.clear();
+            test.app.lyrics = Some(crate::model::Lyrics { plain: String::new(), synced: vec![(0.0, line.into())] });
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            let is_cut_off = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == line => Some(text.galley.elided),
+                _ => None,
+            });
+            assert_eq!(is_cut_off, Some(false), "{window:?}");
+        }
+    }
+
+    /// The names in song rows with these artists, and whether each ends in "…".
+    fn names_in_rows(window: egui::Vec2, title: &str, artists: &[&str]) -> Vec<(String, bool)> {
+        let mut test = flood(window);
+        test.open_songs(4);
+        let track = &mut test.app.open_playlist.as_mut().unwrap().tracks[0];
+        track.title = title.into();
+        let first = track.artist.clone().unwrap();
+        track.artists = Some(artists.iter().map(|name| crate::model::Artist { name: (*name).into(), ..first.clone() }).collect());
+        track.artist = track.artists.as_ref().unwrap().first().cloned();
+        test.frame(vec![]);
+        let drawn = test.frame(vec![]);
+        let row = only(&drawn, title);
+        let end = place(&test, "content").right() - 118.0;
+        drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if (text.visual_bounding_rect().center().y - row.center().y).abs() < 5.0 && text.pos.x > row.left() + 1.0 => {
+                let rect = text.visual_bounding_rect();
+                (rect.left() < end).then(|| {
+                    assert!(rect.right() <= clipped.clip_rect.right() + 0.5 && rect.right() <= end + 0.5, "{:?} is cut at {end}: {rect:?}", text.galley.text());
+                    (text.galley.text().to_owned(), text.galley.elided)
+                })
+            }
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn names_that_do_not_fit_into_a_song_row_end_in_dots() {
+        let title = "Midnight Skyline Boulevard";
+        for window in [vec2(1000.0, 1200.0), vec2(960.0, 600.0), vec2(480.0, 800.0)] {
+            for artists in [&["The Saffron Drive Orchestra and Choir"][..], &["Neon Orchard", "The Saffron Drive Orchestra and Choir", "Third"], &["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X"]] {
+                let names = names_in_rows(window, title, artists);
+                let (last, before) = names.split_last().unwrap_or_else(|| panic!("no name in {window:?}"));
+                assert!(last.1 || last.0.ends_with('…'), "{names:?} in {window:?}");
+                assert!(before.iter().all(|(_, is_cut_off)| !is_cut_off), "{names:?} in {window:?}");
+            }
+        }
+        let whole = names_in_rows(WINDOW, title, &["Neon Orchard", "Third"]);
+        assert_eq!(whole, ["Neon Orchard", ", ", "Third"].map(|name| (name.to_owned(), false)));
+    }
+
+    #[test]
+    fn a_name_that_is_cut_off_still_leads_to_its_artist() {
+        let mut test = flood(vec2(1000.0, 1200.0));
+        test.open_songs(4);
+        let name = "The Saffron Drive Orchestra and Choir";
+        let track = &mut test.app.open_playlist.as_mut().unwrap().tracks[0];
+        track.title = "Midnight Skyline Boulevard".into();
+        track.artist.as_mut().unwrap().name = name.into();
+        test.frame(vec![]);
+        let shown = only(&test.frame(vec![]), name);
+        while test.commands.try_recv().is_ok() {}
+        test.click(shown.right_center() - vec2(3.0, 0.0));
+        let asked = std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, crate::net::Cmd::LoadArtist { id: 11, .. }));
+        assert!(asked, "a click on {shown:?}");
+    }
+
+    #[test]
+    fn a_long_title_gets_the_room_that_the_artist_leaves() {
+        let title = "A title that needs more than its own share of this row of songs, though not all of it, right";
+        let names = names_in_rows(WINDOW, title, &["Neon"]);
+        assert_eq!(names, [("Neon".to_owned(), false)]);
+        let mut test = flood(WINDOW);
+        test.open_songs(4);
+        test.app.open_playlist.as_mut().unwrap().tracks[2].title = title.into();
+        test.frame(vec![]);
+        let drawn = test.frame(vec![]);
+        let title = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == title => Some((text.galley.elided, text.galley.size().x)),
+            _ => None,
+        }).unwrap();
+        let room = place(&test, "content").width() - 50.0 - 118.0;
+        assert!(title.1 > 0.6 * room, "{title:?} in {room}");
+    }
+
+    #[test]
     fn a_song_row_has_title_and_artist_on_one_line() {
         let mut test = flood(WINDOW);
         test.open_songs(4);
@@ -867,9 +1074,8 @@ mod tests {
         let title = only(&drawn, long);
         let next = only(&drawn, "Artist 3");
         // The heart begins 107 points before the right edge.
-        let room = page.right() - 107.0 - title.left();
-        assert!(title.width() > 0.5 * room && title.width() <= 0.6 * room, "{title:?} in {room}");
         assert!(next.left() > title.right() && next.right() < page.right() - 107.0, "{next:?}");
+        assert!(page.right() - 107.0 - next.right() < 40.0, "the title takes all the room: {next:?} in {page:?}");
         assert!(!drawn.contains("Album 3") && drawn.texts("4").is_empty(), "neither album nor number");
     }
 

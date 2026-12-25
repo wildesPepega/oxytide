@@ -15,6 +15,8 @@ const ROW: f32 = 36.0;
 /// Before the names of the playlists.
 const GAP: f32 = 18.0;
 const LISTED: usize = 5;
+/// The dot for news: how wide it is with the gap before it, and without.
+const DOT: Vec2 = vec2(16.0, 8.0);
 /// Any of the words can still be told from the others.
 const LEAST_WIDTH: f32 = 60.0;
 
@@ -50,11 +52,14 @@ impl App {
                         }
                     }
                     NavPart::Settings => {
-                        let button = entry(ui, "Settings", false);
+                        let has_news = self.has_news();
+                        let (button, word) = entry_beside(ui, "Settings", false, if has_news { DOT.x } else { 0.0 });
+                        let is_first = self.rects.settings.is_none();
                         self.settings_menu_button(&button);
-                        if self.has_news() {
-                            let word = ui.painter().layout_no_wrap("Settings".into(), FontId::proportional(TEXT), look().text).size().x;
-                            ui.painter().circle_filled(pos2(button.rect.left() + word + 12.0, button.rect.center().y), 4.0, look().accent);
+                        self.rects.settings_is_a_word |= is_first && self.rects.settings.is_some();
+                        if has_news {
+                            let dot = pos2(button.rect.left() + word + DOT.x - DOT.y / 2.0, button.rect.center().y);
+                            ui.painter().circle_filled(dot, DOT.y / 2.0, look().accent);
                         }
                     }
                     NavPart::Library => self.first_playlists(ui),
@@ -66,7 +71,7 @@ impl App {
     fn first_playlists(&mut self, ui: &mut Ui) {
         ui.add_space(GAP);
         let mut chosen = None;
-        for playlist in self.known_playlists().into_iter().take(LISTED) {
+        for playlist in self.known_playlists(LISTED) {
             let is_shown = self.view == View::Playlists && self.open_playlist.as_ref().is_some_and(|open| open.uuid == playlist.uuid);
             let name = entry(ui, &playlist.title, is_shown);
             let mut action = name.clicked().then_some(PlAction::Open);
@@ -82,12 +87,17 @@ impl App {
 
 /// A word, or the name of a playlist. The whole row can be clicked.
 fn entry(ui: &mut Ui, label: &str, is_shown: bool) -> Response {
+    entry_beside(ui, label, is_shown, 0.0).0
+}
+
+/// The same with some room left free behind it. Answers how wide the text is too.
+fn entry_beside(ui: &mut Ui, label: &str, is_shown: bool, free: f32) -> (Response, f32) {
     let l = look();
     let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     pointer_on_hover(&response);
     let font = if is_shown { FontId::new(TEXT, ui::strong_family()) } else { FontId::proportional(TEXT) };
     let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, l.text);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(row.width());
+    job.wrap = egui::text::TextWrapping::truncate_at_width((row.width() - free).max(0.0));
     let text = ui.painter().layout_job(job);
     let (size, is_cut_off) = (text.size(), text.elided);
     let corner = pos2(row.left(), row.center().y - size.y / 2.0);
@@ -95,14 +105,14 @@ fn entry(ui: &mut Ui, label: &str, is_shown: bool) -> Response {
     if response.hovered() {
         ui.painter().hline(row.left()..=row.left() + size.x, corner.y + size.y, Stroke::new(1.0_f32, l.text));
     }
-    if is_cut_off { response.on_hover_text(label) } else { response }
+    (if is_cut_off { response.on_hover_text(label) } else { response }, size.x)
 }
 
 #[cfg(test)]
 mod tests {
     use eframe::egui::{vec2, Event, PointerButton, Rect};
 
-    use super::super::tests::{flood, place, WINDOW};
+    use super::super::tests::{flood, place, themed, WINDOW};
     use super::super::Drawer;
     use crate::app::test_app::{Drawn, TestApp};
     use crate::app::View as Page;
@@ -241,6 +251,22 @@ mod tests {
         test.app.update.available = None;
         test.app.today = || (2026, 12);
         assert_eq!(dots(&mut test), 1, "the Rewind is there");
+    }
+
+    #[test]
+    fn the_dot_of_news_can_be_seen_in_a_narrow_nav() {
+        let mut test = themed(
+            "columns = [\"62\", \"1fr\"]\nrows = [\"1fr\", \"88\"]\nlayout = \"\"\"\nnav content\ncontrols controls\n\"\"\"\n[main.nav]\nstyle = \"text\"",
+        );
+        test.app.today = || (2026, 12);
+        let word = entry(&mut test, "Settings");
+        let drawn = settled(&mut test);
+        let nav = place(&test, "nav");
+        let dots: Vec<Rect> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            eframe::egui::Shape::Circle(dot) if dot.radius == 4.0 => Some(dot.visual_bounding_rect()),
+            _ => None,
+        }).collect();
+        assert!(dots.len() == 1 && nav.contains_rect(dots[0]) && dots[0].left() > word.right(), "{dots:?} beside {word:?} in {nav:?}");
     }
 
     #[test]

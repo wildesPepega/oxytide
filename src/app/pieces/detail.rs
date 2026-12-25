@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use eframe::egui::emath::GuiRounding;
 use eframe::egui::{self, Galley, RichText, Vec2};
 
 use super::header::top_tile;
@@ -194,13 +195,14 @@ impl App {
         (!line.words.is_empty()).then(|| line.words.join(" "))
     }
 
-    /// The sung line in up to two rows, as many as there is room for.
-    fn sung_line_galley(&self, ui: &egui::Ui, piece: &Piece, room: Vec2) -> Option<Arc<Galley>> {
+    /// The sung line in as many rows as there is room for, up to `most`.
+    fn sung_line_galley(&self, ui: &egui::Ui, piece: &Piece, room: Vec2, most: usize) -> Option<Arc<Galley>> {
         let text = self.styled(ui, self.sung_line()?, piece, None);
         let mut job = text.into_layout_job(ui.style(), egui::TextStyle::Body.into(), egui::Align::Center);
         let row = ui.fonts(|fonts| job.sections.iter().map(|section| fonts.row_height(&section.format.font_id)).fold(0.0, f32::max));
         job.wrap.max_width = room.x;
-        job.wrap.max_rows = if room.y < 2.0 * row { 1 } else { 2 };
+        // Tracks add up to a hair less than asked for.
+        job.wrap.max_rows = (((room.y + 0.05) / row.round_to_pixels(ui.pixels_per_point())) as usize).clamp(1, most);
         job.halign = match piece.style.align {
             Align::Start => egui::Align::Min,
             Align::Center => egui::Align::Center,
@@ -209,12 +211,12 @@ impl App {
         Some(ui.fonts(|fonts| fonts.layout_job(job)))
     }
 
-    pub(super) fn sung_line_size(&self, ui: &egui::Ui, piece: &Piece, room: Vec2) -> Vec2 {
-        self.sung_line_galley(ui, piece, room).map_or(Vec2::ZERO, |galley| galley.size().min(room))
+    pub(super) fn sung_line_size(&self, ui: &egui::Ui, piece: &Piece, room: Vec2, most_rows: usize) -> Vec2 {
+        self.sung_line_galley(ui, piece, room, most_rows).map_or(Vec2::ZERO, |galley| galley.size().min(room))
     }
 
     pub(super) fn piece_sung_line(&self, ui: &egui::Ui, piece: &Piece, room: Vec2) {
-        let Some(galley) = self.sung_line_galley(ui, piece, room) else { return };
+        let Some(galley) = self.sung_line_galley(ui, piece, room, usize::MAX) else { return };
         let area = ui.max_rect();
         let x = match piece.style.align {
             Align::Start => area.left(),
@@ -737,9 +739,19 @@ mod tests {
     }
 
     #[test]
-    fn a_long_line_gets_two_rows_where_there_is_room() {
+    fn a_long_line_in_a_row_of_its_own_height_asks_for_two() {
+        let words = "word ".repeat(400);
+        let mut test = sung();
+        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, words.clone())] });
+        let line = only(&test.frame(vec![]), words.trim());
+        assert_eq!((line.height() / 20.0).round() as usize, 2, "{line:?}");
+        assert!(test.app.rects.settings.unwrap().top() < 60.0);
+    }
+
+    #[test]
+    fn a_long_line_gets_as_many_rows_as_there_is_room_for() {
         let words = "word ".repeat(80);
-        for (rows, height) in [(1, 30), (2, 60), (2, 200)] {
+        for (rows, height) in [(1, 30), (2, 60), (3, 200)] {
             let mut test = themed(&format!("columns = [\"1fr\"]\nrows = [\"{height}\", \"44\", \"1fr\", \"88\"]\nrow_gap = 0\nlayout = \"\"\"\nlyrics\nsettings\ncontent\ncontrols\n\"\"\"\n[main.lyrics]\nstyle = \"line\"\nsize = 20\nalign = \"center\""));
             test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, words.clone())] });
             let drawn = test.frame(vec![]);

@@ -32,7 +32,7 @@ amount = 1.0
 background = "flood"
 padding = ["5vh", "3.2vw", "14", "3.2vw"]
 columns = ["190", "1fr", "clamp(100, 30vh, 30vw)"]
-rows = ["30vh", "1fr", "auto"]
+rows = ["clamp(100, 30vh, 30vw)", "1fr", "auto"]
 column_gap = "40"
 layout = """
 nav  content cover

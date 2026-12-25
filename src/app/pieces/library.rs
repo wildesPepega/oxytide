@@ -86,7 +86,7 @@ impl App {
         }
         ui.add_space(6.0);
 
-        let all = if self.library_downloads { self.downloaded_playlists() } else { self.known_playlists() };
+        let all = if self.library_downloads { self.downloaded_playlists(usize::MAX) } else { self.known_playlists(usize::MAX) };
         let open_uuid = self.open_playlist.as_ref().map(|o| o.uuid.clone());
         let on_playlists = self.view == View::Playlists;
         let mut want = Vec::new();
@@ -157,9 +157,9 @@ impl App {
         }
     }
 
-    /// The whole library, or without a connection what is known of it.
-    pub(super) fn known_playlists(&self) -> Vec<Playlist> {
-        if self.offline && self.playlists.is_empty() { self.downloaded_playlists() } else { self.all_playlists() }
+    /// The first `most` of the library, or without a connection of what is known of it.
+    pub(super) fn known_playlists(&self, most: usize) -> Vec<Playlist> {
+        if self.offline && self.playlists.is_empty() { self.downloaded_playlists(most) } else { self.first_playlists_of_all(most) }
     }
 }
 
