@@ -199,6 +199,9 @@ impl App {
         let window = ui.ctx().screen_rect().size();
         let flows = tide.is_some() && self.flooded.painter.can_keep();
         let wall = self.step_wall(ui.ctx(), flows).then(|| Covered::find(area, window, drawing, &placed)).flatten();
+        if let Some(wall) = wall.as_ref().filter(|_| self.wall.t < 1.0) {
+            self.take_keyboard_from(ui, wall.area);
+        }
         let hidden = wall.as_ref().filter(|_| self.wall.t == 1.0).map_or(&[][..], |wall| &wall.names);
         let nav = placed.iter().find(|placed| matches!(&placed.cell.what, What::Piece(piece) if piece.element == Element::Nav));
         let moving = wall.as_ref().filter(|_| flows && self.wall.t < 1.0).zip(tide.as_ref());
@@ -381,7 +384,9 @@ impl App {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
-                    let (mut around, fill) = self.click_area(ui, &cell.name, style, rect, around).on(style, rect);
+                    let is_hidden = around.hidden.contains(&cell.name.as_str());
+                    let around = if is_hidden { around } else { self.click_area(ui, &cell.name, style, rect, around) };
+                    let (mut around, fill) = around.on(style, rect);
                     let mut child = section(ui, &cell.name, style, fill, around.ground, rect, inside(rect, &style.padding, window), downwards);
                     if fill.is_some() {
                         self.rects.own_grounds.extend(around.ground.breaks_glass.then_some(rect));

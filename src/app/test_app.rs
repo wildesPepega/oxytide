@@ -192,6 +192,7 @@ impl TestApp {
             font_images: sent.map(|image| image.size()).collect(),
             shapes: output.shapes,
             repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            events: output.platform_output.events,
         }
     }
 
@@ -229,6 +230,8 @@ pub struct Drawn {
     pub font_images: Vec<[usize; 2]>,
     /// How soon the app wants to draw again.
     pub repaint: Duration,
+    /// What a screen reader is told.
+    pub events: Vec<egui::output::OutputEvent>,
 }
 
 impl Drawn {

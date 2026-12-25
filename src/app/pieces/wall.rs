@@ -1,12 +1,15 @@
 //! The library as a wall of covers. It lies over the page, the large cover and the sung line.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use eframe::egui::emath::easing::cubic_in_out;
 use eframe::egui::{
-    self, pos2, vec2, Color32, FontId, Id, Rect, RichText, ScrollArea, Sense, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetText,
+    self, pos2, vec2, Color32, FontId, Id, Rect, Response, RichText, ScrollArea, Sense, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2,
+    WidgetInfo, WidgetText, WidgetType,
 };
 
+use super::header::PAGE_FIELD;
 use super::{place_of, points, SCROLL_BAR_REACH};
 use crate::app::{
     overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, PlAction, Textures, View, LIKED_UUID,
@@ -46,6 +49,8 @@ pub struct Wall {
     pub has_pointer: bool,
     /// The id of the playlist under the pointer, and since when it has been the same.
     pub aimed: (Option<String>, f64),
+    /// The tile that had the keyboard in the last frame.
+    pub focused: Option<Id>,
 }
 
 /// The playlist under the pointer, for the elements that name the song otherwise.
@@ -159,7 +164,7 @@ fn sort_cells<'a>(
 
 fn names(cell: &Cell) -> Vec<&str> {
     match &cell.what {
-        What::Group(inner, _) => inner.cells.iter().flat_map(names).collect(),
+        What::Group(inner, _) => std::iter::once(cell.name.as_str()).chain(inner.cells.iter().flat_map(names)).collect(),
         What::Piece(_) => vec![&cell.name],
     }
 }
@@ -227,6 +232,20 @@ impl App {
         }
         self.move_wall();
         self.wall.t > 0.0
+    }
+
+    /// While the wall moves over `area`, the keyboard could set off something there that nobody sees.
+    /// Only a search that closes the wall already has its field.
+    pub(super) fn take_keyboard_from(&self, ui: &Ui, area: Rect) {
+        let Some(id) = ui.memory(egui::Memory::focused) else { return };
+        if !self.wall.is_open && id == Id::new(PAGE_FIELD) {
+            return;
+        }
+        let Some(response) = ui.ctx().read_response(id) else { return };
+        let is_seen = response.interact_rect.is_positive() && !area.contains(response.interact_rect.center());
+        if response.layer_id == ui.layer_id() && !is_seen {
+            response.surrender_focus();
+        }
     }
 
     pub(super) fn forget_pointed_without_wall(&mut self) {
@@ -400,32 +419,49 @@ impl App {
         let open = self.open_playlist.as_ref().filter(|_| self.view == View::Playlists).map(|open| open.uuid.as_str());
         let takes_clicks = self.wall.has_pointer;
         let (mut chosen, mut want) = (None, Vec::new());
-        let (mut hovered, mut with_menu) = (None, None);
+        let (mut hovered, mut with_menu, mut now_focused) = (None, None, None);
 
         let mut ui = ui.new_child(UiBuilder::new().max_rect(room.with_max_x(room.right() + reach)));
         // The way back to where one was is another one with the filter.
-        let area = ScrollArea::vertical().id_salt(("tiles", only_downloads)).auto_shrink([false, false]);
+        let area = ScrollArea::vertical().id_salt(("tiles", only_downloads)).auto_shrink([false, false]).animated(false);
         area.enable_scrolling(takes_clicks).drag_to_scroll(takes_clicks).show_viewport(&mut ui, |ui, seen| {
             let (grid, _) = ui.allocate_exact_size(vec2(room.width(), (rows as f32 * pitch - GAP).max(0.0)), Sense::hover());
             // The scroll area shows a hair more than its own room.
             let row_at = |y: f32| (y / pitch).floor().max(0.0) as usize;
             let visible = row_at(seen.top() - 4.0)..row_at(seen.bottom() + 4.0) + 1;
-            for row in visible.start.saturating_sub(1)..(visible.end + 1).min(rows) {
+            let near = visible.start.saturating_sub(1)..visible.end + 1;
+            let grid_id = ui.id();
+            let id = |index: usize| grid_id.with((index, &all[index].uuid));
+            // Tab goes to what comes next in the frame, so the tiles around the one with the keyboard are there too.
+            let focused = ui.memory(|memory| memory.focused()).and_then(|focused| (0..all.len()).find(|index| id(*index) == focused));
+            let around = focused.map(|index| index / per_row).map_or(0..0, |row| row.saturating_sub(1)..row + 2);
+            let reachable: BTreeSet<usize> = near.clone().chain(around).filter(|row| *row < rows).collect();
+            for row in reachable {
                 for (column, playlist) in all[row * per_row..].iter().take(per_row).enumerate() {
-                    want.extend(playlist.cover_url());
-                    if !visible.contains(&row) {
-                        continue;
+                    if near.contains(&row) {
+                        want.extend(playlist.cover_url());
                     }
                     let corner = grid.min + vec2(column as f32 * (side + GAP), row as f32 * pitch);
                     let cover = Rect::from_min_size(corner, Vec2::splat(side));
                     let tile = Tile {
-                        id: ui.id().with((row * per_row + column, &playlist.uuid)),
+                        id: id(row * per_row + column),
                         cover,
                         rect: cover.with_max_y(cover.bottom() + NAME_GAP + name_height),
                         is_open: open == Some(playlist.uuid.as_str()),
                         takes_clicks,
                     };
-                    let (action, has_menu) = tile.draw(ui, &self.textures, playlist, &self.card_state(&playlist.uuid));
+                    let response = tile.interact(ui, playlist);
+                    if response.has_focus() {
+                        now_focused = Some(tile.id);
+                        // Enter on a tile that was scrolled away only brings it back.
+                        if self.wall.focused != now_focused || (response.clicked() && !visible.contains(&row)) {
+                            ui.scroll_to_rect(tile.rect, None);
+                        }
+                    }
+                    if !visible.contains(&row) {
+                        continue;
+                    }
+                    let (action, has_menu) = tile.draw(ui, response, &self.textures, playlist, &self.card_state(&playlist.uuid));
                     if let Some(action) = action {
                         chosen = Some((playlist.clone(), action));
                     }
@@ -439,6 +475,7 @@ impl App {
             }
             self.wall_note(ui, only_downloads, all.is_empty());
         });
+        self.wall.focused = now_focused;
         self.request_all(want);
         self.aim_at(ui.ctx(), with_menu.or(hovered));
         if let Some((playlist, action)) = chosen {
@@ -486,11 +523,16 @@ struct Tile {
 }
 
 impl Tile {
+    fn interact(&self, ui: &Ui, playlist: &Playlist) -> Response {
+        let response = ui.interact(self.rect, self.id, if self.takes_clicks { Sense::click() } else { Sense::hover() });
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &playlist.title));
+        response
+    }
+
     /// Answers what was chosen, and whether its menu is open.
-    fn draw(&self, ui: &mut Ui, textures: &Textures, playlist: &Playlist, state: &CardState) -> (Option<PlAction>, bool) {
+    fn draw(&self, ui: &mut Ui, response: Response, textures: &Textures, playlist: &Playlist, state: &CardState) -> (Option<PlAction>, bool) {
         let l = look();
         let mut action = None;
-        let response = ui.interact(self.rect, self.id, if self.takes_clicks { Sense::click() } else { Sense::hover() });
         if playlist.uuid == LIKED_UUID {
             paint_liked_art(ui, self.cover, l.round(12.0), 0);
         } else {
@@ -501,7 +543,11 @@ impl Tile {
         let button = self.cover.right_bottom() - Vec2::splat(radius * 1.3);
         if self.takes_clicks && ui.rect_contains_pointer(self.rect) {
             pointer_on_hover(&response);
-            if overlay_play(ui, button, radius, state.playing_here && state.playing, self.id.with("play")).clicked() {
+            let pause = state.playing_here && state.playing;
+            let play = overlay_play(ui, button, radius, pause, self.id.with("play"));
+            let label = if pause { "Pause" } else { "Play" };
+            play.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("{label} {}", playlist.title)));
+            if play.clicked() {
                 action = Some(PlAction::Play);
             }
         } else if state.playing_here {
@@ -530,7 +576,8 @@ impl Tile {
 #[cfg(test)]
 mod tests {
     use eframe::egui::epaint::ClippedShape;
-    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, TextureOptions, Vec2};
+    use eframe::egui::output::OutputEvent;
+    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Id, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, TextureOptions, Vec2};
 
     use super::super::tests::{flood, only, place, themed, WINDOW};
     use super::super::Drawer;
@@ -1168,6 +1215,205 @@ mod tests {
             seen.insert(names[0]);
         }
         assert_eq!(seen.len(), 2, "it did not scroll");
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// Presses Tab and answers what a screen reader says to the new place.
+    fn tab(test: &mut TestApp, modifiers: Modifiers) -> Option<String> {
+        // Between two frames, egui answers `read_response` from the one before the last.
+        let drawn = [test.frame(vec![key(Key::Tab, modifiers)]), test.frame(vec![]), test.frame(vec![]), test.frame(vec![])];
+        drawn.iter().flat_map(|drawn| &drawn.events).find_map(|event| match event {
+            OutputEvent::FocusGained(info) => info.label.clone(),
+            _ => None,
+        })
+    }
+
+    /// What of the thing with the keyboard can be seen, and where it lies in the window.
+    fn focused(test: &TestApp) -> Option<(Rect, Rect)> {
+        let id = test.ctx.memory(|memory| memory.focused())?;
+        test.ctx.read_response(id).map(|response| (response.interact_rect, response.rect))
+    }
+
+    fn presses(test: &mut TestApp, modifiers: Modifiers, until: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for _ in 0..400 {
+            names.extend(tab(test, modifiers));
+            if names.last().is_some_and(|name| name == until) {
+                return names;
+            }
+        }
+        panic!("\"{until}\" is not reached: {names:?}");
+    }
+
+    #[test]
+    fn tab_walks_through_the_whole_wall() {
+        for window in [WINDOW, vec2(1000.0, 560.0), vec2(480.0, 900.0)] {
+            let mut test = opened(flood(window));
+            test.app.playlists = lists(100);
+            settled(&mut test);
+            let names: Vec<String> = (1..=100).map(|n| format!("List {n}")).collect();
+            let is_seen = |test: &TestApp, name: &str| {
+                let (seen, whole) = focused(test).unwrap();
+                assert!((seen.height() - whole.height()).abs() < 5.0 && place(test, "wall").contains_rect(seen), "{name}: {seen:?} of {whole:?}");
+            };
+
+            presses(&mut test, Modifiers::NONE, "List 1");
+            is_seen(&test, "List 1");
+            for name in &names[1..] {
+                assert_eq!(tab(&mut test, Modifiers::NONE).as_ref(), Some(name), "{window:?}");
+                is_seen(&test, name);
+            }
+            for name in names[..99].iter().rev() {
+                assert_eq!(tab(&mut test, Modifiers::SHIFT).as_ref(), Some(name), "{window:?}, back");
+                is_seen(&test, name);
+            }
+
+            // Held down, one press comes in every frame.
+            for _ in 0..30 {
+                test.frame(vec![key(Key::Tab, Modifiers::NONE)]);
+            }
+            for _ in 0..20 {
+                test.frame(vec![key(Key::Tab, Modifiers::SHIFT)]);
+            }
+            test.frame(vec![]);
+            assert_eq!(tab(&mut test, Modifiers::NONE).as_deref(), Some("List 12"), "{window:?}, held down");
+
+            test.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+            assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("p12"), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_stays_on_a_tile_that_is_scrolled_away() {
+        let mut test = opened(flood(WINDOW));
+        test.app.playlists = lists(100);
+        settled(&mut test);
+        presses(&mut test, Modifiers::NONE, "List 3");
+        let at = place(&test, "wall").center();
+        turn_wheel(&mut test, at, 2500.0);
+        assert!(!focused(&test).unwrap().0.is_positive(), "it can still be seen");
+
+        test.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(test.app.wall.is_open && test.app.open_playlist.is_none(), "a tile opens that nobody sees");
+        settled(&mut test);
+        assert!(focused(&test).unwrap().0.is_positive(), "it comes back into view");
+
+        turn_wheel(&mut test, at, 2500.0);
+        assert_eq!(tab(&mut test, Modifiers::NONE).as_deref(), Some("List 4"));
+        assert!(focused(&test).unwrap().0.is_positive());
+        test.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("p4"));
+    }
+
+    #[test]
+    fn a_tile_and_its_play_button_have_names() {
+        let mut test = opened(flood(WINDOW));
+        let cover = cover_of(&mut test, "Evening");
+        test.frame(vec![Event::PointerMoved(play_button(cover))]);
+        presses(&mut test, Modifiers::NONE, "Evening");
+        assert_eq!(tab(&mut test, Modifiers::NONE).as_deref(), Some("Play Evening"));
+        (test.app.playing_from, test.app.playing) = (Some("Evening".into()), true);
+        assert_eq!(tab(&mut test, Modifiers::SHIFT).as_deref(), Some("Evening"));
+        assert_eq!(tab(&mut test, Modifiers::NONE).as_deref(), Some("Pause Evening"));
+    }
+
+    #[test]
+    fn a_moving_wall_and_the_page_below_it_take_no_keys() {
+        for closes in [false, true] {
+            for flows in [true, false] {
+                let case = format!("closes {closes}, flows {flows}");
+                let mut test = if flows { flood(WINDOW) } else { fading() };
+                test.app.playlists = lists(40);
+                settled(&mut test);
+                let page = place(&test, "content");
+                let on_page = |test: &TestApp| focused(test).is_some_and(|(seen, _)| page.contains(seen.center()));
+                if closes {
+                    test = opened(test);
+                }
+                for _ in 0..60 {
+                    if on_page(&test) {
+                        break;
+                    }
+                    tab(&mut test, Modifiers::NONE);
+                }
+                assert!(on_page(&test), "{case}");
+                if closes {
+                    test.app.close_wall();
+                } else {
+                    test.app.open_wall();
+                }
+                test.step = if flows { 0.05 } else { 0.02 };
+                for _ in 0..5 {
+                    test.frame(vec![]);
+                }
+                test.step = 0.0005;
+                asked(&mut test);
+
+                let mut reached = 0;
+                for _ in 0..80 {
+                    test.app.wall.t = 0.5;
+                    test.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+                    test.frame(vec![key(Key::Tab, Modifiers::NONE)]);
+                    while focused(&test).is_some() && !on_page(&test) {
+                        test.frame(vec![key(Key::Tab, Modifiers::NONE)]);
+                    }
+                    reached += usize::from(on_page(&test));
+                }
+                assert!(test.app.wall.t > 0.0 && test.app.wall.t < 1.0 && reached > 5, "{case}: {}, {reached}", test.app.wall.t);
+                assert!(test.app.wall.is_open != closes && test.app.open_playlist.is_none() && test.app.dialog.is_none(), "{case}");
+                assert!(!asked(&mut test).iter().any(|cmd| matches!(cmd, Cmd::LoadPlaylist { .. } | Cmd::LoadUser)), "{case}");
+
+                if !closes {
+                    test.frame(vec![escape()]);
+                    assert!(!test.app.wall.is_open, "{case}");
+                }
+                test.step = 0.1;
+                settled(&mut test);
+                assert_eq!(test.app.wall.t, 0.0);
+                for _ in 0..60 {
+                    if on_page(&test) {
+                        break;
+                    }
+                    tab(&mut test, Modifiers::NONE);
+                }
+                assert!(on_page(&test), "{case}: the page has the keyboard again");
+                test.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_nav_keeps_the_keyboard_while_the_wall_moves() {
+        let mut test = flood(WINDOW);
+        let nav = place(&test, "nav");
+        let on_nav = |test: &TestApp| focused(test).is_some_and(|(seen, _)| nav.contains(seen.center()));
+        while !on_nav(&test) {
+            tab(&mut test, Modifiers::NONE);
+        }
+        let before = focused(&test);
+        halfway(&mut test, 0.5);
+        assert!(on_nav(&test) && focused(&test) == before);
+        test.step = 0.1;
+        settled(&mut test);
+        assert!(focused(&test) == before);
+    }
+
+    #[test]
+    fn a_covered_group_takes_no_keys() {
+        let text = "columns = [\"1fr\", \"300\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"content art\\ncontrols controls\\nsettings settings\"\n[main.art]\nlayout = \"cover\"\nclick = \"detail\"";
+        let mut test = opened(themed(text));
+        assert!(place(&test, "wall").contains_rect(place(&test, "cover")));
+        for _ in 0..60 {
+            tab(&mut test, Modifiers::NONE);
+            let art = Id::new(("click", "art"));
+            assert!(test.ctx.memory(|memory| memory.focused()) != Some(art), "the group below the wall has the keyboard");
+        }
+        test.app.close_wall();
+        settled(&mut test);
+        assert!(test.ctx.read_response(Id::new(("click", "art"))).is_some());
     }
 
     #[test]
