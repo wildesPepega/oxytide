@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 
 use crate::app::{
-    overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, PlAction, Textures,
-    View, LIKED_UUID,
+    allocate_for, overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, PlAction,
+    Textures, View, LIKED_UUID,
 };
 use crate::model::Playlist;
 use crate::theme::{color, look, popup_look, with_look};
@@ -207,7 +207,7 @@ fn library_row(
     reveal: f32,
 ) -> Option<PlAction> {
     let l = look();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
+    let (rect, resp) = allocate_for(ui, egui::vec2(ui.available_width(), 58.0), st.id);
     pointer_on_hover(&resp);
     // collapsed: the name moves into a tooltip
     let resp = if reveal < 0.5 { resp.on_hover_text(title) } else { resp };

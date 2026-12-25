@@ -1,9 +1,9 @@
 //! The way around in words: a `nav` with `style = "text"`.
 
-use eframe::egui::{self, pos2, vec2, FontId, Response, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, pos2, vec2, FontId, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use super::Want;
-use crate::app::{playlist_menu, App, PlAction, View};
+use crate::app::{allocate_for, playlist_menu, App, PlAction, View};
 use crate::theme::parts::NavPart;
 use crate::theme::{look, popup_look, with_look};
 use crate::ui::{self, pointer_on_hover};
@@ -75,9 +75,10 @@ impl App {
         for playlist in self.known_playlists(LISTED) {
             let on_page = self.view == View::Playlists && !self.wall.is_open;
             let is_shown = on_page && self.open_playlist.as_ref().is_some_and(|open| open.uuid == playlist.uuid);
-            let name = entry(ui, &playlist.title, is_shown);
-            let mut action = name.clicked().then_some(PlAction::Open);
             let state = self.card_state(&playlist.uuid);
+            let place = allocate_for(ui, vec2(ui.available_width(), ROW), state.id);
+            let name = entry_at(ui, place, &playlist.title, is_shown, 0.0).0;
+            let mut action = name.clicked().then_some(PlAction::Open);
             name.context_menu(|ui| with_look(popup_look(), || playlist_menu(ui, &state, &mut action)));
             chosen = action.map(|action| (playlist, action)).or(chosen);
         }
@@ -94,8 +95,12 @@ fn entry(ui: &mut Ui, label: &str, is_shown: bool) -> Response {
 
 /// The same with some room left free behind it. Answers how wide the text is too.
 fn entry_beside(ui: &mut Ui, label: &str, is_shown: bool, free: f32) -> (Response, f32) {
+    let place = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    entry_at(ui, place, label, is_shown, free)
+}
+
+fn entry_at(ui: &Ui, (row, response): (Rect, Response), label: &str, is_shown: bool, free: f32) -> (Response, f32) {
     let l = look();
-    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     pointer_on_hover(&response);
     let font = if is_shown { FontId::new(TEXT, ui::strong_family()) } else { FontId::proportional(TEXT) };
     let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, l.text);

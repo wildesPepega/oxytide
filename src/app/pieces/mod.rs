@@ -857,7 +857,7 @@ mod tests {
     use super::super::settings_view::SCALES;
     use super::super::test_app::{song, Drawn, TestApp};
     use super::super::{App, View as Page};
-    use crate::model::{ArtistPage, SearchResults};
+    use crate::model::{ArtistPage, Playlist, SearchResults};
     use crate::net::Cmd;
     use crate::theme::files::{Found, FLOOD};
     use crate::theme::old::CustomTheme;
@@ -1818,6 +1818,38 @@ mod tests {
             test.app.open_playlist.as_mut().unwrap().tracks.remove(0);
             test.frame(vec![]);
             assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: it opened again by itself");
+        }
+    }
+
+    #[test]
+    fn a_playlist_menu_never_goes_over_to_another_playlist() {
+        let show_albums = |test: &mut TestApp, ids: &[u64]| {
+            let albums = ids.iter().filter_map(|id| crate::app::album_of(&song(*id))).collect();
+            test.app.view = Page::Artist;
+            test.app.current_artist = Some(7);
+            test.app.artist_pages.insert(7, ArtistPage { albums, done: true, ..Default::default() }, 1);
+            test.frame(vec![]);
+        };
+        let new = |test: &mut TestApp| {
+            let new = Playlist { uuid: "New".into(), title: "New".into(), ..Default::default() };
+            test.app.playlists.insert(0, new);
+        };
+        let new_album = |test: &mut TestApp| show_albums(test, &[9, 1, 2, 3]);
+        let mut artist = glass();
+        show_albums(&mut artist, &[1, 2, 3]);
+        type Change<'a> = &'a dyn Fn(&mut TestApp);
+        let cases: [(&str, TestApp, &str, Change); 3] =
+            [("library", glass(), "Evening", &new), ("text nav", flood(WINDOW), "Evening", &new), ("cards", artist, "Album 2", &new_album)];
+        for (name, mut test, title, change) in cases {
+            test.frame(vec![]);
+            let title = test.frame(vec![]).texts(title)[0];
+            // The closed library shows only the covers of its rows.
+            let at = if name == "library" { pos2(place(&test, "nav").center().x, title.center().y) } else { title.center() };
+            assert!(test.press(at, PointerButton::Secondary).contains("Add to queue"), "{name}");
+            assert!(test.frame(vec![]).contains("Add to queue"), "{name}: the menu stays while nothing changes");
+            change(&mut test);
+            test.frame(vec![]);
+            assert!(!test.frame(vec![]).contains("Add to queue"), "{name}: the menu went over to the neighbour");
         }
     }
 

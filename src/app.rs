@@ -164,6 +164,8 @@ enum ShareTarget {
 
 /// What a card or library row needs to know to draw its indicators and menu.
 struct CardState {
+    /// Of the playlist, album or artist.
+    id: egui::Id,
     playing_here: bool,
     playing: bool,
     own: bool,
@@ -3944,6 +3946,7 @@ impl App {
     /// Per-card state for the playing indicator and the right-click menu.
     fn card_state(&self, uuid: &str) -> CardState {
         CardState {
+            id: egui::Id::new(uuid),
             playing_here: self.playing_from.as_deref() == Some(uuid),
             playing: self.playing,
             own: self.playlists.iter().any(|p| p.uuid == uuid),
@@ -6185,6 +6188,13 @@ fn side_by_side(ui: &mut egui::Ui, wraps: bool, add: impl FnOnce(&mut egui::Ui))
     if wraps { ui.horizontal_wrapped(add) } else { ui.horizontal(add) };
 }
 
+/// Room for something with a menu. When a list changes under the open menu, it closes instead of going over to
+/// what takes this place.
+fn allocate_for(ui: &mut egui::Ui, size: egui::Vec2, owner: egui::Id) -> (egui::Rect, egui::Response) {
+    let (place, rect) = ui.allocate_space(size);
+    (rect, ui.interact(rect, place.with(owner), egui::Sense::click()))
+}
+
 /// A square media card (album, playlist, mix) or a round one (artist).
 fn media_card(
     ui: &mut egui::Ui,
@@ -6199,7 +6209,7 @@ fn media_card(
     let l = look();
     let card_w = 176.0;
     let img = card_w - 32.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, img + 74.0), egui::Sense::click());
+    let (rect, resp) = allocate_for(ui, egui::vec2(card_w, img + 74.0), st.id);
     pointer_on_hover(&resp);
     let hovered = ui.rect_contains_pointer(rect);
     // In the flood there is no card, and the cover begins where the texts and song rows do.
