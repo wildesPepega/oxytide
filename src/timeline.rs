@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(test), expect(dead_code, reason = "nothing draws the timeline yet"))]
 
+use std::collections::{HashMap, HashSet};
+
 use crate::envelope::Envelope;
 use crate::lyrics::smoothstep;
 
@@ -22,6 +24,8 @@ const CORRECTION: f64 = 0.05;
 /// Points that are not seen.
 const UNSEEN: f64 = 0.25;
 const ROW_HOLD: f64 = 4.0;
+/// A drag moves the row by its points divided by `far`: below this it would run through the queue unseen.
+const LEAST_FAR: f32 = 0.05;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -109,11 +113,79 @@ impl Axis {
         let start = |span: Option<&Span>| span.map_or(0.0, |span| span.start);
         row.min(start(self.spans.last())).max(start(self.spans.first()))
     }
+}
 
-    fn find(&self, song: &Span) -> Option<&Span> {
-        // the queue may hold a song more than once
-        self.spans.iter().filter(|span| span.id == song.id).min_by_key(|span| span.index.abs_diff(song.index))
+/// The entries of the queue that are on both axes. The id alone does not name one, because a queue may hold a
+/// song more than once, and neither does the index, which shifts when a song before it is added or removed.
+fn shared<'a>(before: &'a Axis, after: &'a Axis) -> Vec<(&'a Span, &'a Span)> {
+    let places: HashMap<usize, &Span> = after.spans.iter().map(|span| (span.index, span)).collect();
+    let shifted = |song: &Span, shift: isize| {
+        let span = places.get(&song.index.checked_add_signed(shift)?).copied()?;
+        (span.id == song.id).then_some(span)
+    };
+    // the last song tells an advance from a removal where the same song fills the queue
+    let is_same_queue = before.spans.last().is_some_and(|last| places.contains_key(&last.index))
+        && before.spans.iter().all(|song| places.get(&song.index).is_none_or(|span| span.id == song.id));
+    let current = before.spans.get(before.current).zip(after.spans.get(after.current)).filter(|(old, new)| old.id == new.id);
+    let current = current.map(|(old, new)| (old.index, new.index as isize - old.index as isize));
+    let mut shifts = vec![0];
+    if !is_same_queue {
+        shifts.extend([-1, 1]);
+        shifts.extend(current.map(|(_, shift)| shift));
     }
+    // the shift of an entry if those from `from` on have shifted by `by`
+    let shift_of = |index: usize, (from, by): (usize, isize)| {
+        if index >= from {
+            Some(by)
+        } else {
+            (index < from.saturating_add_signed(by.min(0))).then_some(0)
+        }
+    };
+    // where two edits explain as much, the current song is still the current one
+    let keeps_current = |edit| current.is_some_and(|(index, shift)| shift_of(index, edit) == Some(shift));
+
+    // one edit of the queue: what lies behind it has shifted, what was removed there is gone
+    let mut by_index: Vec<&Span> = before.spans.iter().collect();
+    by_index.sort_unstable_by_key(|song| song.index);
+    let count = |songs: &[&Span], shift| songs.iter().filter(|song| shifted(song, shift).is_some()).count();
+    let mut edit = (usize::MAX, 0);
+    let mut best = (count(&by_index, 0), keeps_current(edit));
+    for &shift in &shifts[1..] {
+        let mut behind = count(&by_index, shift);
+        let mut ahead = 0;
+        let mut kept = by_index.iter().peekable();
+        for song in &by_index {
+            while let Some(song) = kept.next_if(|kept| kept.index < song.index.saturating_add_signed(shift.min(0))) {
+                ahead += usize::from(shifted(song, 0).is_some());
+            }
+            let score = (ahead + behind, keeps_current((song.index, shift)));
+            if score > best {
+                (edit, best) = ((song.index, shift), score);
+            }
+            behind -= usize::from(shifted(song, shift).is_some());
+        }
+    }
+    let mut taken = HashSet::new();
+    let mut pairs: Vec<Option<&Span>> = Vec::with_capacity(before.spans.len());
+    for song in &before.spans {
+        let pair = shift_of(song.index, edit).and_then(|shift| shifted(song, shift));
+        taken.extend(pair.map(|span| span.index));
+        pairs.push(pair);
+    }
+    // a song that was moved shifts only the ones between its two places
+    for shift in shifts {
+        for (song, pair) in before.spans.iter().zip(&mut pairs) {
+            if pair.is_none() {
+                *pair = shifted(song, shift).filter(|span| taken.insert(span.index));
+            }
+        }
+    }
+    if taken.is_empty() {
+        for (song, pair) in before.spans.iter().zip(&mut pairs) {
+            *pair = after.spans.iter().filter(|span| span.id == song.id).min_by_key(|span| span.index.abs_diff(song.index));
+        }
+    }
+    before.spans.iter().zip(pairs).filter_map(|(song, pair)| Some((song, pair?))).collect()
 }
 
 /// Natural logarithms of points per second.
@@ -131,7 +203,8 @@ pub fn zooms(width: f32, axis: &Axis, lyrics: Option<f32>) -> Zooms {
     let song = (0.8 * width / length).ln() as f32;
     // 0.635 is ln(1 / 0.53): a short queue must not look like the song level
     let queue = ((0.936 * width / axis.nine()).ln() as f32).min(song - 0.635);
-    let lyrics = lyrics.unwrap_or(LINE_ZOOM).ln().max(song + 0.1);
+    let lyrics = lyrics.unwrap_or(LINE_ZOOM).ln();
+    let lyrics = if lyrics.is_finite() { lyrics.max(song + 0.1) } else { song + 0.1 };
     Zooms { queue, song, lyrics }
 }
 
@@ -295,6 +368,14 @@ impl View {
         self.zoom.exp()
     }
 
+    fn bar_step(&self) -> f32 {
+        if self.points_per_second() > 60.0 { 5.0 } else { 3.0 }
+    }
+
+    pub fn bar_width(&self) -> f32 {
+        self.bar_step() - 1.4
+    }
+
     fn shown(&self, now: &Now) -> f64 {
         self.shown.unwrap_or(now.time)
     }
@@ -322,29 +403,36 @@ impl View {
     }
 
     /// `points`: how far the covers were dragged to the right. 0 keeps a moved row where it is for longer.
+    /// Near the song level, where the row does not show, a drag does nothing.
     pub fn move_row(&mut self, points: f32, at: f64, axis: &Axis) {
         if !points.is_finite() || axis.spans.is_empty() || (points == 0.0 && self.moved_at.is_none()) {
             return;
         }
-        let row = self.row.unwrap_or_else(|| axis.own_place()) - f64::from(points / self.points_per_second());
+        let Some(followed) = self.followed else { return };
+        let far = self.far(followed);
+        if far < LEAST_FAR {
+            return;
+        }
+        let row = self.row.unwrap_or_else(|| axis.own_place()) - f64::from(points / (followed.queue.exp() * far));
         self.row = Some(axis.within_row_ends(row));
         self.moved_at = Some(at);
     }
 
     /// To be called when the current song changes, because the axis counts from its start.
     pub fn follow_song(&mut self, before: &Axis, after: &Axis) {
+        let shared = shared(before, after);
         // how far a song has moved along the axis
-        let way = |song: &Span| Some(after.find(song)?.start - song.start);
+        let way = |&(old, new): &(&Span, &Span)| new.start - old.start;
         let shown_way = self.shown.and_then(|shown| {
             let off = |song: &Span| (song.start - shown).max(shown - song.start - song.length).max(0.0);
-            let shared = before.spans.iter().filter_map(|song| Some((off(song), way(song)?)));
-            shared.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, way)| way)
+            shared.iter().min_by(|a, b| off(a.0).total_cmp(&off(b.0))).map(way)
         });
         if let Some(row) = self.row {
             // a moved row stays with its left song; one point in, because a drag to a song may end a hair before it
-            let left = row + f64::from(self.points_per_second().recip());
+            let zoom = self.followed.map_or(self.zoom, |followed| followed.queue);
+            let left = row + f64::from((-zoom).exp());
             let left = before.spans.iter().rfind(|span| span.start <= left).or_else(|| before.spans.first());
-            let held = self.moved_at.and_then(|_| left.and_then(way));
+            let held = self.moved_at.and_then(|_| shared.iter().find(|(old, _)| left == Some(*old)).map(way));
             if held.is_none() {
                 self.moved_at = None;
             }
@@ -377,8 +465,7 @@ pub fn bars(
     is_current: bool,
 ) -> Vec<Bar> {
     let per_second = f64::from(view.points_per_second());
-    let step = if per_second > 60.0 { 5.0 } else { 3.0 };
-    let width = step - 1.4;
+    let (step, width) = (f64::from(view.bar_step()), f64::from(view.bar_width()));
     let shown = view.shown(now);
     // the bars are counted from the start of the song, so that they move with it
     let start = view.playhead(now, zooms) + (span.start - shown) * per_second;
@@ -478,7 +565,7 @@ mod tests {
         assert_eq!(empty.at(0.0), None);
         for axis in [empty, axis(&[0.0, f64::NAN], 0), axis(&[1e300, 1e-300, 86_400.0], 0), axis(&[1e-300], 0), axis(&[200.0], 9)] {
             for width in [WIDTH, 0.0, f32::NAN] {
-                for lyrics in [None, Some(300.0), Some(0.0), Some(f32::NAN)] {
+                for lyrics in [None, Some(300.0), Some(0.0), Some(f32::NAN), Some(f32::INFINITY)] {
                     let zooms = zooms(width, &axis, lyrics);
                     assert!(finite(zooms), "{zooms:?} for {axis:?}");
                 }
@@ -1041,6 +1128,204 @@ mod tests {
         assert!(close(view.x_of(0.0, &at(108.0), zooms), expected), "{}", view.x_of(0.0, &at(108.0), zooms));
         settle(&mut view, &at(108.0), &axis, zooms);
         assert!(close(view.x_of(0.0, &at(108.0), zooms), own));
+    }
+
+    /// The entries `places` of a queue: the index is the place in `ids`, `current` a place in `places`.
+    fn entries(ids: &[u64], places: &[usize], current: usize) -> Axis {
+        let songs: Vec<_> = places.iter().map(|&i| (i, ids[i], 200.0)).collect();
+        Axis::new(&songs, current)
+    }
+
+    fn x_at(view: &View, axis: &Axis, index: usize, now: &Now, zooms: Zooms) -> f32 {
+        view.x_of(axis.spans.iter().find(|s| s.index == index).expect("the entry").start, now, zooms)
+    }
+
+    /// `pairs`: the index of an entry before and after.
+    fn assert_still(case: &str, view: &mut View, before: &Axis, after: &Axis, pairs: &[(usize, usize)], now: &Now, zooms: Zooms) {
+        let was: Vec<_> = pairs.iter().map(|&(i, _)| x_at(view, before, i, now, zooms)).collect();
+        view.follow_song(before, after);
+        let is: Vec<_> = pairs.iter().map(|&(_, i)| x_at(view, after, i, now, zooms)).collect();
+        assert!(was.iter().zip(&is).all(|(a, b)| (a - b).abs() < 0.1), "{case}: {was:?} to {is:?}");
+    }
+
+    #[test]
+    fn a_click_on_another_copy_of_the_song_does_not_jump() {
+        let ids = [1, 2, 3, 4, 2, 6, 7, 8, 9, 10, 11];
+        let all: Vec<_> = (0..ids.len()).collect();
+        let before = entries(&ids, &all, 1);
+        let after = entries(&ids, &all[3..], 1);
+        for level in [Level::Queue, Level::Song] {
+            let (mut view, zooms) = settled(Wish::Level(level), &now(10.0), &before);
+            let shared: Vec<_> = (3..=10).map(|i| (i, i)).collect();
+            assert_still(&format!("{level:?}"), &mut view, &before, &after, &shared, &now(10.0), zooms);
+        }
+    }
+
+    #[test]
+    fn a_moved_row_does_not_go_to_a_copy_of_its_song() {
+        let ids = [1, 2, 3, 4, 1, 6, 7, 8, 9, 10, 11];
+        let all: Vec<_> = (0..ids.len()).collect();
+        let before = entries(&ids, &all, 1);
+        let after = entries(&ids, &all[1..], 1);
+        let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+        view.move_row(-20.0, 0.0, &before);
+        let shared: Vec<_> = (1..=10).map(|i| (i, i)).collect();
+        assert_still("advance", &mut view, &before, &after, &shared, &now(10.0), zooms);
+    }
+
+    #[test]
+    fn a_song_removed_before_the_current_one_moves_nothing() {
+        let cases: [(&str, &[u64], usize, usize); 5] = [
+            ("the next one is the same", &[9, 1, 2, 2, 3, 4], 1, 2),
+            ("two of the same end the queue", &[9, 2, 2], 1, 2),
+            ("only one song", &[2, 2, 2, 2, 2, 2], 1, 3),
+            ("two are removed and two songs alternate", &[8, 9, 1, 2, 1, 2, 1, 2], 2, 3),
+            ("nothing is repeated", &[9, 1, 2, 3, 4], 1, 2),
+        ];
+        for (case, ids, removed, current) in cases {
+            let before = entries(ids, &(current - 1..ids.len()).collect::<Vec<_>>(), 1);
+            let left = &ids[removed..];
+            let first = current - removed;
+            let after = entries(left, &(first.saturating_sub(1)..left.len()).collect::<Vec<_>>(), first.min(1));
+            let pairs: Vec<_> = (current..ids.len()).map(|i| (i, i - removed)).collect();
+            for level in [Level::Queue, Level::Song] {
+                for drag in [0.0, -20.0] {
+                    let (mut view, zooms) = settled(Wish::Level(level), &now(10.0), &before);
+                    view.move_row(drag, 0.0, &before);
+                    assert_still(&format!("{case}, {level:?}, {drag}"), &mut view, &before, &after, &pairs, &now(10.0), zooms);
+                }
+            }
+        }
+    }
+
+    /// Only the entries behind the removed one get another index, and with shuffle they are everywhere.
+    #[test]
+    fn a_song_removed_from_a_shuffled_queue_does_not_move_the_ones_before_it() {
+        let ids = [1, 2, 3, 4, 5, 6, 7, 8, 8, 8];
+        let before = entries(&ids, &[8, 9, 7, 6, 0, 1, 2, 3, 4, 5], 1);
+        // entry 6 is removed
+        let after = entries(&[1, 2, 3, 4, 5, 6, 8, 8, 8], &[7, 8, 6, 0, 1, 2, 3, 4, 5], 1);
+        let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+        assert_still("shuffled", &mut view, &before, &after, &[(8, 7), (9, 8), (7, 6)], &now(10.0), zooms);
+    }
+
+    #[test]
+    fn a_song_moved_from_before_the_current_one_to_far_behind_it_moves_nothing_between() {
+        let ids: Vec<u64> = (0..30).collect();
+        let mut moved = ids.clone();
+        let song = moved.remove(2);
+        moved.insert(8, song);
+        let before = entries(&ids, &(4..30).collect::<Vec<_>>(), 1);
+        let after = entries(&moved, &(3..30).collect::<Vec<_>>(), 1);
+        let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+        assert_still("moved", &mut view, &before, &after, &[(4, 3), (5, 4), (6, 5), (7, 6), (8, 7)], &now(10.0), zooms);
+    }
+
+    /// Every queue of up to seven places with two songs: each removal, and each click on another entry.
+    #[test]
+    fn no_queue_of_two_songs_jumps() {
+        let axis_of = |ids: &[u64], current: usize| {
+            let first = current.saturating_sub(1);
+            entries(ids, &(first..ids.len()).collect::<Vec<_>>(), current - first)
+        };
+        for (len, bits) in (2..=7).flat_map(|len| (0..1_u32 << len).map(move |bits| (len, bits))) {
+            let ids: Vec<u64> = (0..len).map(|i| u64::from(bits >> i & 1)).collect();
+            for (current, other) in (0..len).flat_map(|i| (0..len).map(move |j| (i, j))).filter(|(i, j)| i != j) {
+                let before = axis_of(&ids, current);
+                let way = |after: &Axis| {
+                    let mut view = View { shown: Some(10.0), ..View::default() };
+                    view.follow_song(&before, after);
+                    view.shown.expect("a shown time") - 10.0
+                };
+                let mut left = ids.clone();
+                left.remove(other);
+                let removed = way(&axis_of(&left, current - usize::from(other < current)));
+                assert_eq!(removed, 0.0, "{ids:?} at {current} without {other}");
+                if other + 1 >= current {
+                    let expected = (current as f64 - other as f64) * 200.0;
+                    assert_eq!(way(&axis_of(&ids, other)), expected, "{ids:?} from {current} to {other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_song_at_the_left_end_is_not_replaced_by_its_copy() {
+        let before = entries(&[1, 5, 5, 6, 7], &[1, 2, 3, 4], 1);
+        let after = entries(&[1, 5, 6, 7], &[0, 1, 2, 3], 1);
+        let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+        view.move_row(-20.0, 0.0, &before);
+        assert_still("removed", &mut view, &before, &after, &[(2, 1), (3, 2), (4, 3)], &now(10.0), zooms);
+        assert!(view.moved_at.is_none());
+    }
+
+    /// The axis ends before the queue does, so that every change of song brings new entries at its end.
+    #[test]
+    fn a_long_queue_of_repeated_songs_does_not_jump() {
+        for (period, clicked) in [(1, 2), (1, 30), (100, 101)] {
+            let ids: Vec<u64> = (0..400).map(|i| i % period).collect();
+            let before = entries(&ids, &(0..152).collect::<Vec<_>>(), 1);
+            let after = entries(&ids, &(clicked - 1..clicked + 151).collect::<Vec<_>>(), 1);
+            let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+            let shared: Vec<_> = (clicked - 1..152).map(|i| (i, i)).collect();
+            assert_still(&format!("{period}, {clicked}"), &mut view, &before, &after, &shared, &now(10.0), zooms);
+        }
+    }
+
+    #[test]
+    fn without_any_entry_in_its_place_the_nearest_copy_counts() {
+        let before = entries(&[1, 2, 3], &[0, 1, 2], 1);
+        let after = entries(&[9, 9, 9, 9, 9, 9, 2, 9, 9, 2], &[5, 6, 7, 8, 9], 0);
+        let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+        assert_still("other queue", &mut view, &before, &after, &[(1, 6)], &now(10.0), zooms);
+    }
+
+    #[test]
+    fn the_covers_follow_the_pointer_at_every_zoom() {
+        let axis = axis(&[200.0; 20], 5);
+        let now = now(100.0);
+        for turn in [0.0, 100.0, 200.0, 250.0] {
+            let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now, &axis);
+            view.wheel(-turn, zooms, false);
+            settle(&mut view, &now, &axis, zooms);
+            for points in [100.0, -100.0] {
+                let was = view.x_of(400.0, &now, zooms);
+                view.move_row(points, 0.0, &axis);
+                assert!(close(view.x_of(400.0, &now, zooms) - was, points), "{turn}: {was} to {}", view.x_of(400.0, &now, zooms));
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_where_the_row_is_not_seen_does_not_move_it() {
+        let axis = axis(&[200.0; 20], 5);
+        let (mut view, zooms) = settled(Wish::Level(Level::Song), &now(100.0), &axis);
+        view.move_row(-100.0, 0.0, &axis);
+        view.wish(Wish::Level(Level::Queue));
+        settle(&mut view, &now(100.0), &axis, zooms);
+        assert!(close(view.x_of(-200.0, &now(100.0), zooms), 46.08));
+    }
+
+    #[test]
+    fn a_row_a_hair_before_a_song_holds_it_at_every_zoom() {
+        let before = queue(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 1);
+        let after = queue(&[4, 5, 6, 7, 8, 9], 1);
+        let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+        let way = left_of(&view, &before, 4, &now(10.0), zooms) - 46.08;
+        view.move_row(0.7 - way, 0.0, &before);
+        view.wheel(-200.0, zooms, false);
+        settle(&mut view, &now(10.0), &before, zooms);
+        view.follow_song(&before, &after);
+        assert!(view.moved_at.is_some());
+    }
+
+    #[test]
+    fn the_width_of_a_bar_goes_by_the_zoom() {
+        let axis = axis(&[200.0; 3], 1);
+        for (level, width) in [(Level::Song, 1.6), (Level::Lyrics, 3.6)] {
+            let (view, _) = settled(Wish::Level(level), &Now { has_lyrics: true, ..now(5.0) }, &axis);
+            assert!(close(view.bar_width(), width), "{level:?}");
+        }
     }
 
     #[test]
