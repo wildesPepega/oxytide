@@ -611,11 +611,15 @@ impl EqShared {
 // ------------------------------------------------------------------ analyser
 
 const FFT_SIZE: usize = 4096;
-const HOP: usize = 1024;
-/// How much of a new value a run takes over, if it is higher or lower than the last one. The meters
-/// follow every second run, and two of the others do together what one of theirs does.
+/// Samples between two values of the meters, and how much of a new one they take over if it is higher
+/// or lower than the last one.
+const METERS_HOP: usize = 2048;
 const METERS: [f32; 2] = [0.6, 0.18];
-const EVERY_RUN: [f32; 2] = [0.367_544_47, 0.094_461_486];
+/// The front needs about 43 runs a second. From this rate on, the meters' runs are as many; below it
+/// there is one more between two of them.
+const ENOUGH_RUNS_FROM: f32 = 88_200.0;
+/// The front takes over as much in a second as the meters at this rate.
+const FRONT_RATE: f32 = 44_100.0;
 
 struct Analyzer {
     ring: Vec<f32>,
@@ -626,8 +630,12 @@ struct Analyzer {
     im: Vec<f32>,
     meters: [f32; SPEC_BINS],
     smooth: [f32; SPEC_BINS],
-    /// The next run is one for the meters.
-    is_for_meters: bool,
+    /// Samples between two runs.
+    hop: usize,
+    /// What [`METERS`] is for the meters, for `smooth`.
+    front: [f32; 2],
+    /// The last run was one between two of the meters'.
+    was_between: bool,
     /// Samples since the last pause. The ring still holds what was played before it, which may have
     /// been another song.
     since_pause: usize,
@@ -639,6 +647,8 @@ impl Analyzer {
         let window = (0..FFT_SIZE)
             .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32).cos())
             .collect();
+        let hop = if sample_rate < ENOUGH_RUNS_FROM { METERS_HOP / 2 } else { METERS_HOP };
+        let share_of_a_step = hop as f32 / METERS_HOP as f32 * FRONT_RATE / sample_rate;
         Self {
             ring: vec![0.0; FFT_SIZE],
             pos: 0,
@@ -648,7 +658,9 @@ impl Analyzer {
             im: vec![0.0; FFT_SIZE],
             meters: [-100.0; SPEC_BINS],
             smooth: [-100.0; SPEC_BINS],
-            is_for_meters: false,
+            hop,
+            front: METERS.map(|taken| 1.0 - (1.0 - taken).powf(share_of_a_step)),
+            was_between: false,
             since_pause: FFT_SIZE,
             sample_rate,
         }
@@ -660,7 +672,7 @@ impl Analyzer {
         self.pos = (self.pos + 1) % FFT_SIZE;
         self.since_pause = (self.since_pause + 1).min(FFT_SIZE);
         self.since_fft += 1;
-        if self.since_fft >= HOP {
+        if self.since_fft >= self.hop {
             self.since_fft = 0;
             self.analyse(shared, heard_at());
         }
@@ -698,12 +710,12 @@ impl Analyzer {
         });
 
         if self.since_pause == FFT_SIZE {
-            approach(&mut self.smooth, &levels, EVERY_RUN);
+            approach(&mut self.smooth, &levels, self.front);
             shared.add_run(Run { heard_at, spectrum: self.smooth });
         }
 
-        self.is_for_meters = !self.is_for_meters;
-        if self.is_for_meters {
+        self.was_between = self.hop < METERS_HOP && !self.was_between;
+        if self.was_between {
             return;
         }
         approach(&mut self.meters, &levels, METERS);
@@ -1162,8 +1174,64 @@ mod tests {
         let differences = meters_of_a_tone().into_iter().zip(METERS_OF_A_TONE).flat_map(|(now, then)| [0, 1, 2, 3].map(|i| (now[i] - then[i]).abs()));
         let largest = differences.fold(0.0, f32::max);
         assert!(largest < 0.1, "{largest} dB");
-        for (once, twice) in METERS.into_iter().zip(EVERY_RUN) {
-            assert!(((1.0 - twice).powi(2) - (1.0 - once)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_second_of_sound_has_enough_runs_for_the_front_and_as_many_for_the_meters_as_ever() {
+        for (rate, expected) in [(44_100, (43, 21)), (48_000, (46, 23)), (88_200, (43, 43)), (96_000, (46, 46)), (192_000, (93, 93))] {
+            let shared = EqShared::new(EqSettings::default());
+            let mut analyzer = Analyzer::new(rate as f32);
+            let (mut runs, mut updates, mut last) = (0, 0, shared.spectrum());
+            for i in 0..rate {
+                let mut is_run = false;
+                // a sweep, so no two runs look the same
+                let phase = 2.0 * PI * f64::from(i) / f64::from(rate) * (200.0 + 4000.0 * f64::from(i) / f64::from(rate));
+                analyzer.push(phase.sin() as f32, &shared, || {
+                    is_run = true;
+                    0.0
+                });
+                if is_run {
+                    let now = shared.spectrum();
+                    runs += 1;
+                    updates += i32::from(now != last);
+                    last = now;
+                }
+            }
+            assert_eq!((runs, updates), expected, "at {rate} Hz");
+            assert_eq!(updates, rate / 2048, "at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn the_front_follows_the_sound_as_fast_at_every_rate() {
+        let bin = ((3000.0 / MIN_FREQ).ln() / (MAX_FREQ / MIN_FREQ).ln() * SPEC_BINS as f32) as usize;
+        for rate in [44_100, 48_000, 88_200, 96_000, 192_000] {
+            let shared = EqShared::new(EqSettings::default());
+            let mut analyzer = Analyzer::new(rate as f32);
+            let mut levels = Vec::new();
+            // a second of a tone, a second of silence
+            for i in 0..2 * rate {
+                let at = f64::from(i) / f64::from(rate);
+                let sample = if i < rate { (2.0 * PI * 3000.0 * at).sin() as f32 } else { 0.0 };
+                let mut is_run = false;
+                analyzer.push(sample, &shared, || {
+                    is_run = true;
+                    at
+                });
+                if is_run {
+                    levels.extend(shared.take_runs().iter().map(|run| (run.heard_at, run.spectrum[bin])));
+                }
+            }
+            // how fast the way that is left to `goal` shrinks, as a logarithm per second
+            let speed = |goal: f32, from: f64, to: f64| {
+                let [a, b] = [from, to].map(|at| *levels.iter().find(|(then, _)| *then >= at).unwrap());
+                f64::from(((b.1 - goal) / (a.1 - goal)).ln()) / (b.0 - a.0)
+            };
+            let loudest = levels.iter().map(|(_, level)| *level).fold(-100.0, f32::max);
+            // the window has been full of the new sound since at least 7 ms
+            let speeds = [speed(loudest, 0.1, 0.16), speed(-100.0, 1.1, 1.5)];
+            let expected = METERS.map(|taken| f64::from(1.0 - taken).ln() * 44_100.0 / 2048.0);
+            assert!(speeds.iter().zip(expected).all(|(speed, expected)| (speed / expected - 1.0).abs() < 0.03), "{speeds:.2?} at {rate} Hz, not {expected:.2?}");
         }
     }
 

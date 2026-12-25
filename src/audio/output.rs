@@ -627,24 +627,30 @@ mod tests {
     }
 
     fn mixer_of(frames: usize, sample: fn(usize) -> f32) -> (Mixer, rtrb::Producer<MixCmd>, Arc<OutClock>, Arc<EqShared>) {
-        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(64);
+        let eq = EqShared::new(crate::eq::EqSettings::default());
+        let (mixer, tx, clock) = mixer_at(48_000, &eq, deck(1, frames, sample));
+        (mixer, tx, clock, eq)
+    }
+
+    fn mixer_at(rate: u32, eq: &Arc<EqShared>, slot: Slot) -> (Mixer, rtrb::Producer<MixCmd>, Arc<OutClock>) {
+        let (mut tx, cmd_rx) = rtrb::RingBuffer::new(64);
         let (ev_tx, _ev_rx) = rtrb::RingBuffer::new(64);
         let clock = Arc::new(OutClock::default());
-        let eq = crate::eq::EqShared::new(crate::eq::EqSettings::default());
-        let mut m = Mixer::new(cmd_rx, ev_tx, Arc::new(AtomicU32::new(1.0f32.to_bits())), Arc::new(AtomicBool::new(true)), EqChain::new(eq.clone(), 48_000), clock.clone());
+        let mut m = Mixer::new(cmd_rx, ev_tx, Arc::new(AtomicU32::new(1.0f32.to_bits())), Arc::new(AtomicBool::new(true)), EqChain::new(eq.clone(), rate), clock.clone());
+        let _ = tx.push(MixCmd::Pause(true));
+        let _ = tx.push(MixCmd::Start(slot));
+        m.commands();
+        (m, tx, clock)
+    }
+
+    fn deck(id: u64, frames: usize, sample: impl Fn(usize) -> f32) -> Slot {
         let (mut producer, consumer) = rtrb::RingBuffer::new(frames * 2);
         for i in 0..frames * 2 {
             let _ = producer.push(sample(i / 2));
         }
-        let status = Arc::new(crate::audio::decode::Status::default());
-        let slot = Slot::new(1, consumer, Arc::new(AtomicU64::new(0)), status, 1.0);
         // the ring buffer keeps its producer alive for as long as the test needs the samples
         std::mem::forget(producer);
-        let mut tx = cmd_tx;
-        let _ = tx.push(MixCmd::Pause(true));
-        let _ = tx.push(MixCmd::Start(slot));
-        m.commands();
-        (m, tx, clock, eq)
+        Slot::new(id, consumer, Arc::default(), Arc::default(), 1.0)
     }
 
     #[test]
@@ -746,6 +752,61 @@ mod tests {
             }
             assert!((0.0..0.03).contains(&(seen - heard)), "seen {} s after it was heard", seen - heard);
         }
+    }
+
+    #[test]
+    fn beats_keep_their_order_and_time_from_song_to_song_at_any_rate() {
+        let eq = EqShared::new(crate::eq::EqSettings::default());
+        let mut pulse = crate::pulse::Pulse::default();
+        let (mut begin, mut last) = (1.0, 0.0);
+        let mut delays = Vec::new();
+        for rate in [44_100, 192_000, 48_000, 96_000, 88_200, 44_100] {
+            // half a second of silence, and without a gap a song with bass after 0.3 seconds
+            let half = rate as usize / 2;
+            let beat = rate as usize * 3 / 10;
+            let tone = |frame: usize, hz: f32| (frame as f32 * hz * std::f32::consts::TAU / rate as f32).sin() * 0.3;
+            let song = deck(2, half * 2, |frame| if frame < beat { 0.0 } else { tone(frame, 50.0) + tone(frame, 80.0) + tone(frame, 110.0) });
+            let (mut m, mut tx, _) = mixer_at(rate, &eq, deck(1, half, |_| 0.0));
+            let _ = tx.push(MixCmd::Pause(false));
+            let _ = tx.push(MixCmd::Queue(song));
+            let _ = tx.push(MixCmd::Crossfade { at: half as u64, frames: 0 });
+            let buffer = 2048.0 / f64::from(rate);
+            let buffers = (1.1 / buffer) as usize;
+            let mut dates = Vec::new();
+            for i in 0..buffers {
+                let at = begin + i as f64 * buffer;
+                let snap = m.begin((at * 1e9) as u64, 60_000_000, 2048);
+                m.commands();
+                (0..2048).for_each(|_| {
+                    m.frame();
+                });
+                m.publish();
+                m.end(snap);
+                let runs = eq.take_runs();
+                dates.extend(runs.iter().map(|run| run.heard_at));
+                pulse.follow(at, &runs);
+            }
+            let gap = if rate < 88_200 { buffer / 2.0 } else { buffer };
+            assert!(dates[0] > last, "{} after {last} at {rate} Hz", dates[0]);
+            // the middle of the window is half of it before the end of the run
+            assert!((dates[0] - (begin + 0.06 + gap - buffer)).abs() < 1e-6, "{} at {rate} Hz", dates[0]);
+            assert!(dates.windows(2).all(|pair| (pair[1] - pair[0] - gap).abs() < 1e-6), "{rate} Hz: {dates:?}");
+            last = dates[dates.len() - 1];
+
+            let heard = begin + 0.06 + (half + beat) as f64 / f64::from(rate);
+            let mut kick = |at: f64| {
+                pulse.follow(at, &[]);
+                pulse.kick(0.0)
+            };
+            assert!(kick(heard - 0.1) < 0.01, "the last song's bass at {rate} Hz");
+            delays.push((-100..200).find(|ms| kick(heard + f64::from(*ms) / 1000.0) > 0.5).unwrap_or(1000));
+            // the next output is opened
+            begin += buffers as f64 * buffer + 0.05;
+        }
+        // The first beat of all is measured against silence and seen sooner. The rest of the difference
+        // is the window, which is 93 ms long at 44.1 kHz and 21 ms at 192.
+        let (soonest, latest) = (delays[1..].iter().min().unwrap(), delays[1..].iter().max().unwrap());
+        assert!(latest - soonest <= 25 && *latest < 100, "{delays:?} ms");
     }
 
     /// A deck of another song: a quiet tone of 110 Hz.

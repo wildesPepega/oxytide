@@ -9,7 +9,7 @@ pub const BANDS: usize = 8;
 /// The seconds that can be looked back, and those that the analyser may be ahead of the speakers.
 const KEEP: f64 = 0.8;
 const AHEAD: f64 = 0.5;
-/// Values closer together than this count as one, which bounds the history. The analyser's are 5.3 ms
+/// Values closer together than this count as one, which bounds the history. The analyser's are 10.7 ms
 /// apart at 192 kHz.
 const STEP: f64 = 0.005;
 /// Without a new value for this long the music has stopped, and the last one fades.
