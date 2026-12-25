@@ -2158,7 +2158,7 @@ mod tests {
     #[test]
     fn other_music_by_hand_takes_the_place_of_a_list_that_waits() {
         type Step = (&'static str, bool, fn(&mut TestApp));
-        let steps: [Step; 8] = [
+        let steps: [Step; 10] = [
             ("a song", true, |test| test.app.apply_track_action(song(9), TrackAction::Play)),
             ("a list", true, |test| test.app.play_tracks(vec![song(8), song(9)], 0, None)),
             ("a song of the queue", true, |test| test.app.queue_jump(3)),
@@ -2169,6 +2169,14 @@ mod tests {
             }),
             ("the end of a song", false, |test| test.app.advance(true)),
             ("pause", false, |test| test.app.toggle_play()),
+            ("resume", true, |test| {
+                test.app.playing = false;
+                test.app.toggle_play();
+            }),
+            ("a finished song again", true, |test| {
+                (test.app.playing, test.app.finished) = (false, true);
+                test.app.toggle_play();
+            }),
             ("back to the start", false, |test| test.app.previous()),
         ];
         for (what, is_other, step) in steps {
@@ -2182,6 +2190,19 @@ mod tests {
                 assert!(queued(&test).ends_with(&[41, 42]) && downloaded(&test).len() == 1, "{what}, {entry}");
                 answer(&mut test, "Evening", 11..=30);
                 assert_eq!(test.app.playing_from.as_deref() != Some("Evening"), is_other, "{what}, {entry}");
+            }
+        }
+
+        for is_playing in [true, false] {
+            for entry in ["Play", "Shuffle"] {
+                let mut test = signed_in();
+                (test.app.playing, test.app.playing_from) = (is_playing, Some("Morning".into()));
+                choose(&mut test, "Evening", entry);
+                choose(&mut test, "Evening", "Download");
+                choose(&mut test, "Morning", if is_playing { "Pause" } else { "Play" });
+                answer(&mut test, "Evening", 11..=30);
+                let from = if is_playing { "Evening" } else { "Morning" };
+                assert_eq!((test.app.playing_from.as_deref(), downloaded(&test).len()), (Some(from), 1), "{entry}, {is_playing}");
             }
         }
 

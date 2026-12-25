@@ -393,6 +393,7 @@ impl App {
         let Some((expect, pos)) = self.jam_current() else {
             // nothing chosen yet: the queue from its start
             if let Some(entry) = state.room.queue.first().map(|e| e.id) {
+                self.forget_pending_music();
                 self.jam_op(Op::PlayEntry { entry, pos: 0.0, play: true });
             }
             return;
@@ -401,6 +402,7 @@ impl App {
         if playing {
             self.jam_op(Op::Pause { expect, pos });
         } else {
+            self.forget_pending_music();
             let at = self.jam_at(Duration::ZERO);
             self.jam_op(Op::Resume { expect, pos, at });
         }
@@ -899,13 +901,24 @@ mod tests {
     #[test]
     fn other_music_by_hand_in_a_jam_takes_the_place_of_a_list_that_waits() {
         type Step = (&'static str, bool, fn(&mut TestApp));
-        let steps: [Step; 6] = [
+        fn room(test: &mut TestApp) -> &mut Room {
+            Arc::make_mut(&mut test.app.jam.as_mut().unwrap().room)
+        }
+        let steps: [Step; 8] = [
             ("a song", true, |test| test.app.play_single(song(9))),
             ("a song of the queue", true, |test| test.app.queue_jump(0)),
             ("next", true, |test| test.app.advance(false)),
             ("previous", true, |test| test.app.previous()),
             ("the end of a song", false, |test| test.app.advance(true)),
-            ("pause", false, |test| test.app.toggle_play()),
+            ("pause", false, |test| {
+                room(test).play = Play::Playing { entry: (SenderId::default(), 2), pos: 1.0, at: 0 };
+                test.app.toggle_play();
+            }),
+            ("resume", true, |test| test.app.toggle_play()),
+            ("the queue from its start", true, |test| {
+                room(test).play = Play::Idle;
+                test.app.toggle_play();
+            }),
         ];
         for (what, is_other, step) in steps {
             let (mut test, mut ops) = in_jam(3);

@@ -868,6 +868,7 @@ impl App {
                     return true;
                 }
                 if self.finished {
+                    self.forget_pending_music();
                     self.start_current();
                 } else if view.stopped || !self.playing {
                     self.toggle_play();

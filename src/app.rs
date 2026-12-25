@@ -1957,6 +1957,9 @@ impl App {
         if self.current.is_none() {
             return;
         }
+        if !self.playing {
+            self.forget_pending_music();
+        }
         if self.finished {
             self.start_current();
         } else if self.loading.is_some() {
