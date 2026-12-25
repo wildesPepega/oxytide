@@ -186,7 +186,7 @@ pub struct Cover {
     pub tilt: f32,
     pub pitch: f32,
     pub yaw: f32,
-    /// How much of their height the blocks have.
+    /// How much of their height the blocks have, from 0 to 1.
     pub rise: f32,
 }
 
@@ -197,15 +197,13 @@ pub struct Scene {
     /// As in [`crate::timeline::View::nearness`] and [`crate::timeline::View::far`].
     pub nearness: f32,
     pub far: f32,
-    /// 1 while music plays.
-    pub live: f32,
     /// The pointer in the window, from -1 to 1.
     pub mouse: Vec2,
     pub time: f64,
 }
 
-/// Where the cover `away` places from the current one stands. `on_axis` is its place on the queue level:
-/// the middle of its song and how wide that is.
+/// Where the cover `away` places from the current one stands. `rise` also tilts it. `on_axis` is its place
+/// on the queue level: the middle of its song and how wide that is.
 pub fn cover(scene: &Scene, away: f32, rise: f32, on_axis: Option<(f32, f32)>, rung: Rung) -> Cover {
     let window = Vec2::new(finite(scene.window.x), finite(scene.window.y)).max(Vec2::ZERO);
     let mouse = Vec2::new(finite(scene.mouse.x), finite(scene.mouse.y)).clamp(Vec2::splat(-1.0), Vec2::splat(1.0));
@@ -223,7 +221,7 @@ pub fn cover(scene: &Scene, away: f32, rise: f32, on_axis: Option<(f32, f32)>, r
         None => (x, size),
     };
 
-    let tilt = share(scene.live).max(far * 0.85);
+    let tilt = rise.max(far * 0.85);
     let sway = finite((scene.time * 0.13).sin() as f32) * 0.1;
     Cover {
         center: Pos2::new(finite(x), window.y * lerp(0.365..=0.45, far)),
@@ -288,7 +286,7 @@ mod tests {
     const GOOD: f32 = 1.0 / 60.0;
 
     fn scene(width: f32, height: f32) -> Scene {
-        Scene { window: Vec2::new(width, height), focus: 0.0, nearness: 1.0, far: 0.0, live: 1.0, mouse: Vec2::ZERO, time: 0.0 }
+        Scene { window: Vec2::new(width, height), focus: 0.0, nearness: 1.0, far: 0.0, mouse: Vec2::ZERO, time: 0.0 }
     }
 
     /// Frames with this gap, the last of them at the time that is answered.
@@ -334,12 +332,28 @@ mod tests {
 
     #[test]
     fn a_paused_cover_stands_flat() {
-        let paused = Scene { live: 0.0, mouse: Vec2::new(1.0, -1.0), time: 7.0, ..scene(1440.0, 900.0) };
+        let paused = Scene { mouse: Vec2::new(1.0, -1.0), time: 7.0, ..scene(1440.0, 900.0) };
         let cover = cover(&paused, 0.0, 0.0, None, Rung::Fine);
         assert_eq!((cover.pitch, cover.yaw, cover.blocks), (0.0, 0.0, 2));
         let square = Rect::from_center_size(cover.center, Vec2::splat(cover.size));
         let bounds = cover.bounds();
         assert!((bounds.min - square.min).length() < 0.01 && (bounds.max - square.max).length() < 0.01, "{bounds} {square}");
+    }
+
+    #[test]
+    fn a_neighbour_stands_flat_while_music_plays() {
+        for nearness in [0.33, 1.0] {
+            let scene = Scene { nearness, mouse: Vec2::new(1.0, -1.0), time: 7.0, ..scene(1440.0, 900.0) };
+            assert!(cover(&scene, 0.0, 1.0, None, Rung::Fine).pitch > 0.7);
+            for away in [-1.0, 1.0] {
+                let neighbour = cover(&scene, away, 0.0, None, Rung::Fine);
+                assert_eq!((neighbour.pitch, neighbour.yaw), (0.0, 0.0), "{away} at {nearness}");
+            }
+        }
+        let queue = Scene { nearness: 0.0, far: 1.0, ..scene(1440.0, 900.0) };
+        let [before, current, after] = [-1.0, 0.0, 1.0].map(|away| cover(&queue, away, 0.0, Some((700.0, 100.0)), Rung::Fine));
+        assert!(current.pitch > 0.7);
+        assert_eq!([before, after].map(|cover| (cover.pitch, cover.yaw)), [(current.pitch, current.yaw); 2]);
     }
 
     #[test]
@@ -355,13 +369,13 @@ mod tests {
     #[test]
     fn the_bounds_hold_every_block() {
         for (x, y) in [(-1.0, -1.0), (0.0, 0.0), (1.0, 1.0), (1.0, -1.0)] {
-            for (far, live) in [(0.0, 1.0), (0.0, 0.4), (1.0, 0.0), (0.5, 1.0)] {
-                let scene = Scene { mouse: Vec2::new(x, y), far, live, time: 12.0, ..scene(1440.0, 900.0) };
-                let cover = cover(&scene, 0.0, live, Some((400.0, 150.0)), Rung::Fine);
+            for (far, rise) in [(0.0, 1.0), (0.0, 0.4), (1.0, 0.0), (0.5, 1.0)] {
+                let scene = Scene { mouse: Vec2::new(x, y), far, time: 12.0, ..scene(1440.0, 900.0) };
+                let cover = cover(&scene, 0.0, rise, Some((400.0, 150.0)), Rung::Fine);
                 let bounds = cover.bounds().expand(0.01);
                 for step in 0..11 * 11 * 3 {
                     let [a, b, c] = [step % 11, step / 11 % 11, step / 121].map(|part| part as f32);
-                    let place = [a / 5.0 - 1.0, b / 5.0 - 1.0, c / 2.0 * block_height(1.0, 1.0, 1.0) * live];
+                    let place = [a / 5.0 - 1.0, b / 5.0 - 1.0, c / 2.0 * block_height(1.0, 1.0, 1.0) * rise];
                     let point = cover.center + cover.project(place);
                     assert!(bounds.contains(point), "{point} {bounds} {cover:?}");
                 }
@@ -373,12 +387,10 @@ mod tests {
     fn neighbours_stand_mostly_outside_the_window() {
         for nearness in [0.33, 0.6, 1.0] {
             for away in [-1.0, 1.0] {
-                for live in [0.0, 1.0] {
-                    let scene = Scene { nearness, live, ..scene(1440.0, 900.0) };
-                    let bounds = cover(&scene, away, 0.0, None, Rung::Fine).bounds();
-                    let seen = bounds.intersect(Rect::from_min_size(Pos2::ZERO, scene.window)).width().max(0.0);
-                    assert!(seen < 0.5 * bounds.width(), "{seen} of {} at {nearness}", bounds.width());
-                }
+                let scene = Scene { nearness, ..scene(1440.0, 900.0) };
+                let bounds = cover(&scene, away, 0.0, None, Rung::Fine).bounds();
+                let seen = bounds.intersect(Rect::from_min_size(Pos2::ZERO, scene.window)).width().max(0.0);
+                assert!(seen < 0.5 * bounds.width(), "{seen} of {} at {nearness}", bounds.width());
             }
         }
     }
@@ -393,7 +405,7 @@ mod tests {
 
     #[test]
     fn on_the_queue_level_a_cover_stands_over_its_song() {
-        let queue = Scene { far: 1.0, nearness: 0.0, live: 0.0, ..scene(1440.0, 900.0) };
+        let queue = Scene { far: 1.0, nearness: 0.0, ..scene(1440.0, 900.0) };
         let short = cover(&queue, 3.0, 0.0, Some((900.0, 100.0)), Rung::Fine);
         assert_eq!((short.center, short.blocks), (Pos2::new(900.0, 0.45 * 900.0), 2));
         assert!((short.size - 92.0).abs() < 1e-3 && (short.pitch - 0.85 * 0.84).abs() < 1e-6);
@@ -413,7 +425,7 @@ mod tests {
     #[test]
     fn nonsense_never_reaches_the_card() {
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let scene = Scene { window: Vec2::splat(bad), focus: bad, nearness: bad, far: bad, live: bad, mouse: Vec2::splat(bad), time: f64::from(bad) };
+            let scene = Scene { window: Vec2::splat(bad), focus: bad, nearness: bad, far: bad, mouse: Vec2::splat(bad), time: f64::from(bad) };
             let cover = cover(&scene, bad, bad, Some((bad, bad)), Rung::Fine);
             let values = [cover.center.x, cover.center.y, cover.size, cover.tilt, cover.pitch, cover.yaw, cover.rise];
             assert!(values.iter().all(|value| value.is_finite()) && cover.bounds().is_finite(), "{cover:?}");

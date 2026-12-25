@@ -587,7 +587,7 @@ mod tests {
     }
 
     fn flat() -> Cover {
-        let scene = Scene { window: Vec2::new(1440.0, 900.0), focus: 0.0, nearness: 1.0, far: 0.0, live: 0.0, mouse: Vec2::ZERO, time: 0.0 };
+        let scene = Scene { window: Vec2::new(1440.0, 900.0), focus: 0.0, nearness: 1.0, far: 0.0, mouse: Vec2::ZERO, time: 0.0 };
         cover(&scene, 0.0, 0.0, None, Rung::Fine)
     }
 
@@ -609,6 +609,8 @@ mod tests {
         for bad in [f32::NAN, f32::INFINITY] {
             assert_eq!(place(&Cover { center: Pos2::new(bad, 1.0), ..flat() }, &info(everything)), None);
             assert_eq!(place(&Cover { yaw: bad, ..flat() }, &info(everything)), None);
+            // the bounds alone do not show this one
+            assert_eq!(place(&Cover { rise: bad, ..flat() }, &info(everything)), None);
         }
         assert_eq!(place(&Cover { size: 0.0, ..flat() }, &info(everything)), None);
         assert_eq!(place(&Cover { size: 1e30, ..flat() }, &info(everything)), Some([0, 0, 1800, 1125]));
@@ -618,8 +620,8 @@ mod tests {
     fn the_target_is_not_made_anew_for_every_size() {
         let first = room([0, 0], [700, 500]);
         assert_eq!(first, [704, 512]);
-        assert_eq!(room(first, [650, 480]), first);
-        assert_eq!(room(first, [650, 520]), [704, 576]);
+        assert_eq!(room(first, [630, 440]), first);
+        assert_eq!(room(first, [500, 520]), [704, 576]);
         assert_eq!(room(first, [100, 80]), [128, 128]);
         assert_eq!(room([0, 0], [1600, 1500]), [1600, 1500]);
         assert!(pixels(room([2000, 1200], [1200, 1900])) <= u64::from(MOST_PIXELS));
