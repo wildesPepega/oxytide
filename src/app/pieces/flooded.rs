@@ -819,9 +819,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_backdrop_does_not_jump_when_something_wakes_the_window_after_a_rest() {
+        for (name, mut test) in [("Glass", glass()), ("Flood", flood(WINDOW))] {
+            test.app.playing = false;
+            let mut due = Duration::ZERO;
+            for _ in 0..600 {
+                due = frame_after(&mut test, due);
+            }
+            assert!(due > Duration::from_millis(400), "{name} does not rest: {due:?}");
+            test.app.wall_t = 0.0;
+            test.ctx.request_repaint();
+            frame_after(&mut test, due);
+            let first = test.app.wall_t * test.app.bg_glide.secs().max(0.8);
+            assert!((first - 1.0 / 60.0).abs() < 1e-4, "{first} s of the fade at once in {name}");
+        }
+    }
+
     /// The lyrics in the drawer go to a line 20 further on: the part of the way done in the first frame, and
-    /// the seconds until 90 % of it are.
-    fn glide(mut test: TestApp, has_focus: bool, playing: bool) -> (f32, f64) {
+    /// the seconds until 90 % of it are. With `is_woken`, the first frame comes from outside, as after a media key.
+    fn glide(mut test: TestApp, has_focus: bool, playing: bool, is_woken: bool) -> (f32, f64) {
         test.app.lyrics = Some(Lyrics { plain: String::new(), synced: (0..40).map(|i| (f64::from(i) * 5.0, format!("Line {i}"))).collect() });
         test.app.info_for = Some(2);
         test.app.open_drawer(Drawer::Text);
@@ -834,6 +851,9 @@ mod tests {
         }
         let from = test.app.drawer_lyrics.scroll();
         test.app.position = 112.0;
+        if is_woken {
+            test.ctx.request_repaint();
+        }
         let (mut passed, mut places) = (0.0, Vec::new());
         while passed < 4.0 {
             due = frame_after(&mut test, due);
@@ -849,7 +869,7 @@ mod tests {
     fn lyrics_glide_over_a_flood_as_fast_as_in_glass() {
         for playing in [true, false] {
             for has_focus in [true, false] {
-                let (in_glass, in_flood) = (glide(glass(), has_focus, playing).1, glide(flood(WINDOW), has_focus, playing).1);
+                let (in_glass, in_flood) = (glide(glass(), has_focus, playing, false).1, glide(flood(WINDOW), has_focus, playing, false).1);
                 assert!((0.3..0.42).contains(&in_glass), "{in_glass} s in Glass, focus {has_focus}, playing {playing}");
                 // without focus a frame comes every 150 ms
                 let late = if has_focus { 0.05 } else { 0.2 };
@@ -860,9 +880,11 @@ mod tests {
 
     #[test]
     fn lyrics_do_not_jump_when_they_start_to_glide_after_a_rest() {
-        for (name, test) in [("Glass", glass()), ("Flood", flood(WINDOW))] {
-            let first = glide(test, true, false).0;
-            assert!(first < 0.15, "{first} of the way at once in {name}");
+        for is_woken in [false, true] {
+            for (name, test) in [("Glass", glass()), ("Flood", flood(WINDOW))] {
+                let first = glide(test, true, false, is_woken).0;
+                assert!(first < 0.15, "{first} of the way at once in {name}, woken {is_woken}");
+            }
         }
     }
 

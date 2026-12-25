@@ -603,15 +603,14 @@ pub fn frame_time(ctx: &egui::Context) -> f32 {
 }
 
 /// The seconds since the last frame, for what glides to a goal, asks [`repaint_in`] for the next frame at once
-/// and rests in between. Like egui's `stable_dt` it is one frame of 1/60 s after a rest, but it is also right
-/// where the next frame comes later than asked for. At most 0.2, because a window without focus may get a frame
-/// every 150 ms.
+/// and rests in between. After a rest it is one frame of 1/60 s; egui's `stable_dt` is the whole rest if another
+/// thread woke the window. At most 0.2, because a window without focus may get a frame every 150 ms.
 pub fn glide_time(ctx: &egui::Context) -> f32 {
     let MovedAt(times) = ctx.data(|data| data.get_temp(moved_at_id())).unwrap_or_default();
     ctx.input(|input| {
         let last_frame = input.time - f64::from(input.unstable_dt);
         let has_moved = times.into_iter().flatten().any(|at| (at - last_frame).abs() < 1e-3);
-        if has_moved { input.unstable_dt } else { input.stable_dt }.min(0.2)
+        if has_moved { input.unstable_dt.min(0.2) } else { input.predicted_dt }
     })
 }
 
@@ -1315,18 +1314,26 @@ mod repaint_tests {
             let wanted = [1.0 / 60.0, 0.01, 0.033, 0.15, 0.2];
             assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-4), "{found:?} with {gap:?}");
         }
+    }
 
-        let ctx = egui::Context::default();
-        // egui itself asks for the second frame at once
-        let [.., after_a_rest] = [1.0, 2.0, 3.0, 4.0].map(|time| {
-            let mut seconds = 0.0;
-            let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
-                repaint_in(ctx, Duration::from_millis(500));
-                seconds = glide_time(ctx);
-            });
-            seconds
-        });
-        assert_eq!(after_a_rest, 1.0 / 60.0);
+    #[test]
+    fn a_glide_starts_with_one_short_step_whatever_wakes_the_window() {
+        for is_woken in [false, true] {
+            let ctx = egui::Context::default();
+            // the first frame of the app, a rest, and a window that was hidden for a while
+            for (time, hidden) in [(5.0, false), (5.5, false), (6.0, false), (6.5, true), (7.0, true), (60.0, false)] {
+                if is_woken {
+                    ctx.request_repaint();
+                }
+                let mut seconds = 0.0;
+                let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                    set_hidden(ctx, hidden);
+                    repaint_in(ctx, Duration::from_millis(500));
+                    seconds = glide_time(ctx);
+                });
+                assert_eq!(seconds, 1.0 / 60.0, "at {time}, woken {is_woken}");
+            }
+        }
     }
 
     #[test]
