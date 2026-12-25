@@ -1,6 +1,7 @@
 //! Theme and small custom widgets shared by all views.
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use eframe::egui::{
     self, Rect, Align2, Color32, FontFamily, FontId, Response, RichText, Sense, Stroke, TextStyle, Ui,
@@ -536,6 +537,41 @@ pub fn paint_current_row(painter: &egui::Painter, rect: Rect) {
         l.round(2.0),
         l.accent,
     );
+}
+
+/// How often a window is drawn in which nothing moves or that nobody sees: the app handles its events then.
+pub const IDLE_REPAINT: Duration = Duration::from_millis(500);
+
+fn hidden_id() -> egui::Id {
+    egui::Id::new("window-is-hidden")
+}
+
+/// Whether nobody can see the window now. It holds until the next call.
+pub fn set_hidden(ctx: &egui::Context, is_hidden: bool) {
+    ctx.data_mut(|data| data.insert_temp(hidden_id(), is_hidden));
+}
+
+fn is_hidden(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp(hidden_id())).unwrap_or(false)
+}
+
+/// Draws the window again after this time, or at once if it is zero. For everything that keeps moving: in a
+/// hidden window it comes less often.
+pub fn repaint_in(ctx: &egui::Context, after: Duration) {
+    let after = if is_hidden(ctx) { after.max(IDLE_REPAINT) } else { after };
+    if after.is_zero() {
+        ctx.request_repaint();
+        return;
+    }
+    // egui 0.31 takes the predicted time of one frame off every delay.
+    let taken_off = Duration::try_from_secs_f32(ctx.input(|input| input.predicted_dt)).unwrap_or_default();
+    ctx.request_repaint_after(after.saturating_add(taken_off));
+}
+
+/// egui draws its own at full speed, in a hidden window as well.
+pub fn spinner(ui: &mut Ui, spinner: egui::Spinner) -> Response {
+    let is_seen = !is_hidden(ui.ctx());
+    ui.add_visible(is_seen, spinner)
 }
 
 /// The wheel's movement as egui's own step would give it, whatever the scroll speed is set to:
@@ -1086,6 +1122,68 @@ pub fn heart_button(ui: &mut Ui, liked: bool, size: f32, enabled: bool) -> Respo
     };
     paint_heart(ui.painter(), rect.center(), size, color, liked);
     resp
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+
+    /// How long egui lets the window wait after `ask`, once nothing else wants a frame.
+    fn delay_after(ask: impl Fn(&egui::Context)) -> Duration {
+        let ctx = egui::Context::default();
+        for _ in 0..5 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        let (send, asked) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| send.send(info.delay).unwrap());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| ask(ctx));
+        asked.try_iter().min().unwrap_or(Duration::MAX)
+    }
+
+    #[track_caller]
+    fn assert_about(delay: Duration, wanted: Duration) {
+        assert!(delay.abs_diff(wanted) <= Duration::from_millis(1), "{delay:?} instead of {wanted:?}");
+    }
+
+    #[test]
+    fn a_redraw_comes_when_it_was_asked_for() {
+        // egui 0.31 takes one predicted frame off the delay
+        for wanted in [10, 33, 150].map(Duration::from_millis) {
+            assert_about(delay_after(|ctx| repaint_in(ctx, wanted)), wanted);
+        }
+        assert_eq!(delay_after(|ctx| repaint_in(ctx, Duration::ZERO)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_hidden_window_is_not_drawn_sooner_than_in_half_a_second() {
+        let in_hidden = |after| {
+            delay_after(|ctx| {
+                set_hidden(ctx, true);
+                repaint_in(ctx, after);
+            })
+        };
+        for after in [0, 33, 500].map(Duration::from_millis) {
+            assert_about(in_hidden(after), Duration::from_millis(500));
+        }
+        assert_about(in_hidden(Duration::from_secs(3)), Duration::from_secs(3));
+        let is_back = delay_after(|ctx| {
+            set_hidden(ctx, true);
+            set_hidden(ctx, false);
+            repaint_in(ctx, Duration::from_millis(33));
+        });
+        assert_about(is_back, Duration::from_millis(33));
+    }
+
+    #[test]
+    fn a_spinner_stands_still_in_a_hidden_window() {
+        let turning = |hidden| {
+            delay_after(|ctx| {
+                set_hidden(ctx, hidden);
+                egui::CentralPanel::default().show(ctx, |ui| spinner(ui, egui::Spinner::new()));
+            })
+        };
+        assert_eq!((turning(false), turning(true)), (Duration::ZERO, Duration::MAX));
+    }
 }
 
 #[cfg(test)]

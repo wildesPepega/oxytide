@@ -461,7 +461,7 @@ impl App {
             }
         });
         if waiting > 0 {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            ui::repaint_in(ui.ctx(), Duration::from_secs(1));
         }
     }
 
@@ -1039,7 +1039,7 @@ impl App {
                 self.wall_tried.clear();
                 self.toast("Cache cleared".into());
             }
-            ui.ctx().request_repaint_after(Duration::from_secs(3));
+            ui::repaint_in(ui.ctx(), Duration::from_secs(3));
         });
 
         section(ui, "Updates", |ui| self.update_settings(ui));
@@ -1055,7 +1055,7 @@ impl App {
         };
         let check = row(ui, &format!("Oxytide {}", update::VERSION), &status, |ui| {
             if busy {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 false
             } else {
                 action_button(ui, icons::ARROW_CLOCKWISE, "Check now", false).clicked()

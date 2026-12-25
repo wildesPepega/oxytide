@@ -6,6 +6,7 @@ mod jam_view;
 mod pieces;
 mod settings_kit;
 mod settings_view;
+mod sight;
 #[cfg(test)]
 mod test_app;
 mod theme_folder;
@@ -39,6 +40,7 @@ use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 use pieces::{beside, HEADER_HEIGHT};
+use sight::Sight;
 
 const COVER_ROW: u32 = 160;
 const COVER_NOW: u32 = 320;
@@ -329,6 +331,9 @@ pub struct App {
     /// The open window's Wayland surface, and a token to bring it to the front with.
     #[cfg(target_os = "linux")]
     surface: Option<crate::activation::Surface>,
+    /// Goes before the surface does.
+    #[cfg(target_os = "linux")]
+    frame_watch: Option<crate::activation::FrameWatch>,
     /// The surface of the window just closed to the tray, until it is off the screen.
     #[cfg(target_os = "linux")]
     closed_surface: Option<crate::activation::Surface>,
@@ -444,6 +449,7 @@ pub struct App {
     system: System,
     /// The window is hidden (in the tray).
     window_hidden: bool,
+    sight: Sight,
     /// When the last frame began.
     frame_at: Instant,
     /// When the window was hidden last.
@@ -642,6 +648,8 @@ impl App {
             #[cfg(target_os = "linux")]
             surface: None,
             #[cfg(target_os = "linux")]
+            frame_watch: None,
+            #[cfg(target_os = "linux")]
             closed_surface: None,
             window_opened: Instant::now(),
             #[cfg(target_os = "linux")]
@@ -731,6 +739,7 @@ impl App {
             cover_preview: None,
             system: System::new(),
             window_hidden: false,
+            sight: Sight::Full,
             frame_at: Instant::now(),
             hidden_at: Instant::now(),
             quitting: false,
@@ -2250,12 +2259,12 @@ impl App {
             Some((h, at)) if h == id => at,
             _ => {
                 self.hover = Some((id, Instant::now()));
-                ctx.request_repaint_after(HOVER_PREPARE);
+                ui::repaint_in(ctx, HOVER_PREPARE);
                 return;
             }
         };
         if since.elapsed() < HOVER_PREPARE {
-            ctx.request_repaint_after(HOVER_PREPARE.saturating_sub(since.elapsed()));
+            ui::repaint_in(ctx, HOVER_PREPARE.saturating_sub(since.elapsed()));
             return;
         }
         self.prepared.retain(|(_, at)| at.elapsed() < PREPARED_AGAIN);
@@ -2620,11 +2629,19 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             self.surface = crate::activation::Surface::of(cc, cc);
+            self.frame_watch = self.surface.and_then(|surface| {
+                let ctx = cc.egui_ctx.clone();
+                // SAFETY: eframe calls `detach`, which drops the watch, before it closes this window
+                unsafe { crate::activation::FrameWatch::new(surface, move || ctx.request_repaint()) }
+                    .inspect_err(|e| log::warn!("could not ask whether the window can be seen: {e}"))
+                    .ok()
+            });
             // a window opened for a second instance comes to the front with its token
             self.activate_window();
         }
         self.window_wanted = false;
         self.window_hidden = false;
+        self.sight = Sight::Full;
         self.closing_to_tray = false;
         self.window_opened = Instant::now();
         self.frame_at = Instant::now();
@@ -2634,6 +2651,7 @@ impl App {
     pub fn detach(&mut self) {
         #[cfg(target_os = "linux")]
         {
+            self.frame_watch = None;
             let surface = self.surface.take();
             if self.closing_to_tray {
                 self.closed_surface = surface;
@@ -3146,7 +3164,7 @@ impl App {
         let wait = Duration::from_millis(350);
         let left = wait.saturating_sub(at.elapsed());
         if !left.is_zero() {
-            ctx.request_repaint_after(left);
+            ui::repaint_in(ctx, left);
             return;
         }
         self.search_pending = None;
@@ -3165,7 +3183,7 @@ impl App {
 
         if self.search_loading {
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 ui.label("Searching…");
             });
         }
@@ -3379,7 +3397,7 @@ impl App {
         if self.playlists_loading && self.playlists.is_empty() {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 ui.label("Loading playlists…");
             });
         }
@@ -3805,7 +3823,7 @@ impl App {
 
         if open.loading {
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 ui.label("Loading tracks…");
             });
             return;
@@ -3899,7 +3917,7 @@ impl App {
                     self.toast("Download removed".into());
                 }
                 if saved < total {
-                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    ui::repaint_in(ui.ctx(), Duration::from_millis(500));
                 }
             }
             None => {
@@ -3959,7 +3977,7 @@ impl App {
         let Some(rewind) = self.rewind.clone() else {
             ui.horizontal(|ui| {
                 if self.rewind_loading {
-                    ui.spinner();
+                    ui::spinner(ui, egui::Spinner::new());
                     ui.label("Loading your listening activity…");
                 } else {
                     ui.label(RichText::new("No listening activity yet.").color(look().text_dim));
@@ -3971,7 +3989,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(ui::display(RichText::new(format!("Your {} in music", rewind.year)).size(26.0)));
             if self.rewind_loading {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for y in rewind.years.iter().rev() {
@@ -4115,7 +4133,7 @@ impl App {
         if !st.loaded {
             self.import = Some(st);
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 ui.label(RichText::new("Reading Spotify playlist…").color(l.text_dim));
             });
             return;
@@ -4261,7 +4279,7 @@ impl App {
 
         if page.top_tracks.is_empty() && !page.done {
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 ui.label(RichText::new("Loading…").color(look().text_dim));
             });
         }
@@ -4375,7 +4393,7 @@ impl App {
         let time = ctx.input(|i| i.time) as f32;
         ui.painter().rect_filled(area, 0.0, look().background);
         login::backdrop(&ui.painter().with_clip_rect(area), area, time);
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ui::repaint_in(&ctx, Duration::from_millis(33));
 
         let rise = ctx.animate_bool_with_time(egui::Id::new("login-in"), true, 0.7);
         let column = egui::Rect::from_center_size(
@@ -4426,7 +4444,7 @@ impl App {
             ui.horizontal(|ui| {
                 let w = 200.0;
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 ui.label(login::hint("Waiting for you to confirm…"));
             });
         } else {
@@ -4439,7 +4457,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let w = 170.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    ui.spinner();
+                    ui::spinner(ui, egui::Spinner::new());
                     ui.label(login::hint("Preparing connection…"));
                 });
             }
@@ -4649,6 +4667,7 @@ impl App {
             std::thread::sleep(FRAME_GAP.saturating_sub(self.frame_at.elapsed()));
         }
         self.frame_at = Instant::now();
+        self.find_sight(ctx);
         self.textures.next_frame();
         self.blur_tex.next_frame();
         #[cfg(debug_assertions)]
@@ -4793,7 +4812,7 @@ impl App {
             ctx,
             self.current.as_ref().map(|t| t.id),
             video,
-            self.playing && !self.finished,
+            self.playing && !self.finished && self.sight() != Sight::Hidden,
             self.cover_flood_secs + 1.5,
             use_cover_backdrop,
         );
@@ -4830,7 +4849,7 @@ impl App {
                 ui::WallFx { fluid, time: now as f32 },
             );
             if fluid {
-                ctx.request_repaint_after(Duration::from_millis(33));
+                ui::repaint_in(ctx, Duration::from_millis(33));
             }
         }
 
@@ -4870,7 +4889,7 @@ impl App {
         } else {
             500
         };
-        ctx.request_repaint_after(Duration::from_millis(interval));
+        ui::repaint_in(ctx, Duration::from_millis(interval));
     }
 }
 
@@ -5455,7 +5474,7 @@ fn download_mark(ui: &egui::Ui, center: egui::Pos2, status: Option<crate::downlo
                 })
                 .collect();
             painter.add(egui::Shape::line(points, egui::Stroke::new(1.8_f32, l.accent)));
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            ui::repaint_in(ui.ctx(), Duration::from_millis(250));
         }
         Some(Status::Failed(why)) => {
             ui::paint_icon(painter, center, icons::WARNING_CIRCLE, 13.0, l.danger, egui::FontFamily::Proportional);
@@ -5743,7 +5762,7 @@ fn playing_bars(ui: &egui::Ui, center: egui::Pos2, height: f32, color: Color32, 
         );
     }
     if live {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        ui::repaint_in(ui.ctx(), Duration::from_millis(33));
     }
 }
 
@@ -6099,6 +6118,8 @@ mod debug_shot {
 
     use eframe::egui;
 
+    use crate::ui;
+
     #[derive(Default)]
     pub struct Shot {
         pub path: Option<String>,
@@ -6364,7 +6385,7 @@ mod debug_shot {
             let Some(path) = path else {
                 // no picture to take: frames only while the demo sets up or moves the meters
                 if fake_meters || !self.shot.prepared {
-                    ctx.request_repaint_after(Duration::from_millis(100));
+                    ui::repaint_in(ctx, Duration::from_millis(100));
                 }
                 return;
             };
@@ -6387,7 +6408,7 @@ mod debug_shot {
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ui::repaint_in(ctx, Duration::from_millis(100));
         }
     }
 }

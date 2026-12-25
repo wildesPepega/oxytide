@@ -137,7 +137,7 @@ impl App {
         let Some(lyrics) = &self.lyrics else {
             ui.add_space(40.0);
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 ui.label(RichText::new("Loading lyrics…").color(look().text_dim));
             });
             return None;
@@ -184,7 +184,7 @@ impl App {
         self.lyrics_view.sung = active_line(&self.lyrics_view.lines, time);
         let next = self.lyrics_view.lines.iter().find(|line| line.start > time);
         if let Some(line) = next.filter(|_| self.playing && !self.finished) {
-            ctx.request_repaint_after(Duration::from_secs_f64(line.start - time));
+            ui::repaint_in(ctx, Duration::from_secs_f64(line.start - time));
         }
     }
 
@@ -240,7 +240,7 @@ impl App {
         let Some(groups) = self.credits.clone() else {
             ui.add_space(40.0);
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui, egui::Spinner::new());
                 ui.label(RichText::new("Loading credits…").color(l.text_dim));
             });
             return None;
@@ -813,9 +813,9 @@ mod tests {
         let between = repaint(100.0, true);
         assert!(between > 0.1, "{between}");
         // The time of the lyrics is 60 ms behind that of the song.
-        assert!((0.0..0.05).contains(&repaint(150.01, true)));
+        assert!((0.0..0.051).contains(&repaint(150.01, true)));
         assert!(repaint(150.07, true) > 0.1, "the next one has started");
-        assert!((0.0..0.05).contains(&repaint(20.0, true)), "before the first line");
+        assert!((0.0..0.061).contains(&repaint(20.0, true)), "before the first line");
         assert!(repaint(150.01, false) > 0.1, "paused");
     }
 

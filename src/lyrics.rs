@@ -4,6 +4,8 @@
 
 use std::collections::BTreeSet;
 
+use std::time::Duration;
+
 use eframe::egui::{self, Color32, FontId, Pos2, Rect};
 
 use crate::theme::color;
@@ -171,10 +173,10 @@ impl View {
             let k = 1.0 - (-dt * 6.5).exp();
             self.scroll += (target - self.scroll) * k;
             if (target - self.scroll).abs() > 0.3 {
-                ctx.request_repaint();
+                ui::repaint_in(&ctx, Duration::ZERO);
             }
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ui::repaint_in(&ctx, Duration::from_millis(100));
         }
         self.scroll = self.scroll.clamp(-rect.height() * 0.6, content_end + rect.height() * 0.2);
 
@@ -252,7 +254,7 @@ impl View {
             }
         }
         if playing || active.is_some() && now < self.follow_after {
-            ctx.request_repaint();
+            ui::repaint_in(&ctx, Duration::ZERO);
         }
         seek
     }

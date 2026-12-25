@@ -735,7 +735,7 @@ impl App {
         leave |= self.winamp_menus(ctx, &mut view);
 
         let busy = self.playing || view.held.is_some() || view.marquee_text.chars().count() * 5 > 154;
-        ctx.request_repaint_after(Duration::from_millis(if busy { 33 } else { 250 }));
+        crate::ui::repaint_in(ctx, Duration::from_millis(if busy { 33 } else { 250 }));
         self.winamp = Some(view);
         if leave {
             self.leave_winamp(ctx, false);

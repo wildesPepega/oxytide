@@ -184,7 +184,7 @@ impl App {
                 ui.painter().rect_stroke(ring, l.round(12.0 + phase * 6.0), egui::Stroke::new(2.0_f32, color), egui::StrokeKind::Outside);
                 ui.ctx().request_repaint();
             } else if t < 0.0 {
-                ui.ctx().request_repaint_after(Duration::from_secs_f32(-t));
+                ui::repaint_in(ui.ctx(), Duration::from_secs_f32(-t));
             }
         }
         resp.on_hover_text("Settings");

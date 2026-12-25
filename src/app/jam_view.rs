@@ -271,7 +271,7 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new().size(12.0).color(ink));
+                                ui::spinner(ui, egui::Spinner::new().size(12.0).color(ink));
                                 ui.label(RichText::new("Reconnecting…").size(12.5).color(ink));
                             });
                         });

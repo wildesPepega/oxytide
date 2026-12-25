@@ -126,7 +126,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
-                        ui.spinner();
+                        ui::spinner(ui, egui::Spinner::new());
                         ui.label(RichText::new("Loading playlists…").color(l.text_dim));
                     });
                 }
