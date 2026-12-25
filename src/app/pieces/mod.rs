@@ -448,7 +448,6 @@ impl App {
     /// So that everything is there when the wall over this piece goes away. `cell` is the whole area.
     fn load_for_hidden(&mut self, ui: &Ui, name: &str, piece: &Piece, cell: Rect) {
         match (&piece.element, &piece.options) {
-            (Element::Content, Options::Content(rows)) => self.rows = *rows,
             (Element::Lyrics, _) => self.load_track_info(),
             (Element::Cover, _) => {
                 let size = self.drawn_size(ui, name, piece, cell.size());
@@ -1736,6 +1735,10 @@ mod tests {
             .collect()
     }
 
+    fn covers_of(songs: std::ops::RangeInclusive<u64>) -> std::collections::BTreeSet<String> {
+        songs.filter_map(|id| song(id).cover_url(crate::app::COVER_ROW)).collect()
+    }
+
     #[test]
     fn rows_with_covers_draw_only_what_is_in_view() {
         let mut test = themed(ROWS_WITH_COVERS);
@@ -1744,8 +1747,8 @@ mod tests {
         let drawn = test.frame(vec![]);
         let shown = (1..=500).filter(|id| !drawn.texts(&format!("Artist {id}")).is_empty()).count();
         assert!((5..=18).contains(&shown), "{shown} songs");
-        let asked = covers_asked(&mut test);
-        assert!((shown..=shown + 1).contains(&asked.len()), "{} covers for {shown} songs", asked.len());
+        let mut asked = covers_asked(&mut test);
+        assert_eq!(asked, covers_of(1..=60), "the first songs of the list");
 
         // Down by 200 songs
         let middle = pos2(700.0, 400.0);
@@ -1755,11 +1758,37 @@ mod tests {
         for _ in 0..60 {
             test.frame(vec![]);
         }
-        let passed = covers_asked(&mut test).len();
-        assert!((shown..5 * shown).contains(&passed), "{passed} covers on the way past 200 songs");
+        asked.append(&mut covers_asked(&mut test));
         let drawn = test.frame(vec![]);
-        let first = (1..=500).find(|id| !drawn.texts(&format!("Song {id}")).is_empty() && *id != 2).unwrap();
-        assert!((190..=200).contains(&first), "{first}");
+        let seen: Vec<u64> = (3..=500).filter(|id| !drawn.texts(&format!("Song {id}")).is_empty()).collect();
+        let (first, last) = (seen[0], seen[seen.len() - 1]);
+        assert!((190..=200).contains(&first) && seen.len() <= 18, "{seen:?}");
+        // 800 points are 17 rows.
+        assert!(asked.is_superset(&covers_of(first - 17..=last + 17)), "{asked:?} around {seen:?}");
+        assert!(asked.is_disjoint(&covers_of(last + 20..=500)), "{asked:?} around {seen:?}");
+    }
+
+    #[test]
+    fn the_first_covers_of_a_page_are_loaded_before_it_can_be_seen() {
+        for rows in ["covers", "text"] {
+            let asked = |set: fn(&mut TestApp)| {
+                let mut test = themed(&ROWS_WITH_COVERS.replace("covers", rows));
+                test.app.now_open = true;
+                set(&mut test);
+                covers_asked(&mut test);
+                test.frame(vec![]);
+                covers_asked(&mut test)
+            };
+            let list = asked(|test| test.open_songs(100));
+            assert_eq!(list, covers_of(1..=60), "a list, {rows}");
+            let artist = asked(|test| {
+                test.app.view = Page::Artist;
+                test.app.current_artist = Some(7);
+                let page = ArtistPage { top_tracks: (1..=40).map(song).collect(), done: true, ..Default::default() };
+                test.app.artist_pages.insert(7, page, 1);
+            });
+            assert_eq!(artist, covers_of(1..=10), "an artist, {rows}");
+        }
     }
 
     #[test]

@@ -2376,14 +2376,12 @@ impl App {
         }
         if let Some(open) = &self.open_playlist {
             urls.extend(open.cover.clone());
-            let songs = if self.rows == Rows::Text { 60 } else { 0 };
-            urls.extend(open.tracks.iter().take(songs).filter_map(|t| t.cover_url(COVER_ROW)));
+            urls.extend(open.tracks.iter().take(60).filter_map(|t| t.cover_url(COVER_ROW)));
         }
         if self.view == View::Artist {
             if let Some(page) = self.current_artist.and_then(|id| self.artist_pages.get(&id)) {
                 urls.extend(page.artist.picture_url(320));
-                let songs = if self.rows == Rows::Text { 10 } else { 0 };
-                urls.extend(page.top_tracks.iter().take(songs).filter_map(|t| t.cover_url(COVER_ROW)));
+                urls.extend(page.top_tracks.iter().take(10).filter_map(|t| t.cover_url(COVER_ROW)));
                 for list in [&page.albums, &page.eps, &page.singles, &page.compilations] {
                     urls.extend(list.iter().take(24).filter_map(|a| a.cover_url(320)));
                 }
@@ -5597,9 +5595,7 @@ fn track_row(
     };
     // an open menu stays while its song scrolls out of view
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
-        if ctx.rows == Rows::Text {
-            want_cover_ahead(ui, rect, track, want);
-        }
+        want_cover_ahead(ui, rect, track, want);
         return resp;
     }
     let url = track.cover_url(COVER_ROW);

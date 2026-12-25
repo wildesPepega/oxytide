@@ -945,26 +945,22 @@ mod tests {
 
     #[test]
     fn what_is_loaded_ahead_is_the_same_below_the_wall() {
-        let beside = |cover: &str, rows: &str| {
-            format!("columns = [\"1fr\", \"300\"]\nrows = [\"300\", \"1fr\", \"88\", \"44\"]\nlayout = \"content cover\\ncontent lyrics\\ncontrols controls\\nsettings settings\"\n[main.content]\nrows = \"{rows}\"\n[main.cover]\n{cover}")
+        let beside = |cover: &str| {
+            format!("columns = [\"1fr\", \"300\"]\nrows = [\"300\", \"1fr\", \"88\", \"44\"]\nlayout = \"content cover\\ncontent lyrics\\ncontrols controls\\nsettings settings\"\n[main.content]\nrows = \"text\"\n[main.cover]\n{cover}")
         };
         let new_song = |test: &mut TestApp| {
             test.app.current = Some(song(9));
             test.app.queue = (1..=10).map(song).collect();
             test.app.queue_index = 8;
         };
-        let new_theme = |test: &mut TestApp| {
-            let text = format!("format = 2\nname = \"Test\"\n[main]\n{}", beside("size = 300", "text"));
-            test.pick(read(&text).unwrap());
-        };
         type Start<'a> = &'a dyn Fn() -> TestApp;
         type Change<'a> = &'a dyn Fn(&mut TestApp);
         let cases: [(&str, Start, Change, &str); 5] = [
             ("a new song in Flood", &|| flood(WINDOW), &new_song, "cover/10/750"),
-            ("a new song beside a flat cover", &|| themed(&beside("size = 300", "text")), &new_song, "cover/9/750"),
-            ("a new song beside a cover with effects", &|| themed(&beside("size = 300\neffects = true", "text")), &new_song, "cover/9/750"),
-            ("a new song beside a small cover", &|| themed(&beside("size = 100", "text")), &new_song, "info 9"),
-            ("a new theme", &|| flood(WINDOW), &new_theme, "cover/40/160"),
+            ("a new song beside a flat cover", &|| themed(&beside("size = 300")), &new_song, "cover/9/750"),
+            ("a new song beside a cover with effects", &|| themed(&beside("size = 300\neffects = true")), &new_song, "cover/9/750"),
+            ("a new song beside a small cover", &|| themed(&beside("size = 100")), &new_song, "info 9"),
+            ("a longer list", &|| flood(WINDOW), &|test| test.open_songs(100), "cover/60/160"),
         ];
         for (case, start, change, one_of_them) in cases {
             let loaded = |has_wall: bool| {
