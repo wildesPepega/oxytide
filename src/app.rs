@@ -4810,8 +4810,12 @@ fn toast_kind(message: &str) -> (&'static str, Color32) {
     }
 }
 
-/// Closes a popup that the last frame did not draw. For egui it stays open, and then Esc closes no dialog.
+/// Closes a popup or context menu that the last frame did not draw. For egui it stays open: Esc then closes no
+/// dialog, and the menu comes back with the row it belongs to.
 fn close_lost_popup(ctx: &egui::Context) {
+    if !pieces::shows_context_menu(ctx) {
+        App::close_context_menu(ctx);
+    }
     ctx.memory_mut(|memory| {
         // a popup draws in an area with its own id
         if memory.any_popup_open() && !memory.areas().visible_layer_ids().iter().any(|layer| memory.is_popup_open(layer.id)) {

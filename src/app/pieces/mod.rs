@@ -1815,6 +1815,9 @@ mod tests {
             test.app.open_playlist.as_mut().unwrap().tracks.insert(0, song(200));
             test.frame(vec![]);
             assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: song 3 is in the place of song 4");
+            test.app.open_playlist.as_mut().unwrap().tracks.remove(0);
+            test.frame(vec![]);
+            assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: it opened again by itself");
         }
     }
 
