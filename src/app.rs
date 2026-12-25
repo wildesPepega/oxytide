@@ -40,6 +40,8 @@ use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
+#[cfg(test)]
+pub use pieces::covers_of_a_glide;
 use pieces::{beside, HEADER_HEIGHT};
 use sight::Sight;
 
@@ -413,6 +415,7 @@ pub struct App {
     /// How far from the left the flood reaches: to the place in the song. `None` in a view without one.
     front: Option<f32>,
     flooded: pieces::Flooded,
+    stage: pieces::Stage,
 
     devices: Vec<OutputDevice>,
     settings_open: bool,
@@ -722,6 +725,7 @@ impl App {
             name_size: None,
             front: None,
             flooded: pieces::Flooded::default(),
+            stage: pieces::Stage::default(),
             devices: Vec::new(),
             settings_open: false,
             import: None,
@@ -2803,6 +2807,7 @@ impl App {
         self.cover_preview = None;
         self.cover3d = crate::cover3d::Cover3d::default();
         self.flooded = pieces::Flooded::default();
+        self.stage = pieces::Stage::default();
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();
@@ -4912,6 +4917,7 @@ impl eframe::App for App {
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
             self.tidy_flood(ctx);
+            self.tidy_stage(ctx);
             self.check_font_texture(ctx);
         }
     }
@@ -4931,6 +4937,7 @@ impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
         self.front = None;
+        self.stage.begin_frame();
         self.frame_at = Instant::now();
         self.find_sight(ctx);
         ui::set_least_gap(ctx, Duration::ZERO);
@@ -5060,6 +5067,10 @@ impl App {
         if has_flood {
             ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
         }
+        let has_relief = self.shows_detail() && pieces::has_relief(view, ctx.screen_rect().width());
+        if has_relief {
+            ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
+        }
         let song = self.current.as_ref().map(|track| track.id);
         let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
@@ -5161,7 +5172,7 @@ impl App {
 
         let interval = if self.playing && self.settings_open && self.settings_tab == SettingsTab::Equalizer {
             33
-        } else if self.playing && (self.now_open || self.drawer == Some(pieces::Drawer::Text)) {
+        } else if self.playing && (self.now_open && !has_relief || self.drawer == Some(pieces::Drawer::Text)) {
             16
         } else if self.playing || self.login_busy || self.playlists_loading {
             150
@@ -5170,7 +5181,8 @@ impl App {
         };
         let interval = Duration::from_millis(interval);
         let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
-        ui::repaint_in(ctx, of_flood.map_or(interval, |gap| gap.min(interval)));
+        let of_relief = has_relief.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
+        ui::repaint_in(ctx, [of_flood, of_relief].into_iter().flatten().fold(interval, Duration::min));
     }
 }
 

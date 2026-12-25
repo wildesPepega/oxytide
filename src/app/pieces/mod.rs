@@ -15,6 +15,8 @@ mod own_colors;
 mod page_room;
 mod player;
 mod queue;
+mod relief;
+mod stage;
 mod text_nav;
 mod wall;
 
@@ -43,6 +45,10 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, CLOSE};
+pub use relief::has_relief;
+#[cfg(test)]
+pub use relief::tests::covers_of_a_glide;
+pub use stage::Stage;
 pub use wall::{Pointed, Wall};
 use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
@@ -245,6 +251,9 @@ impl App {
                 vec![(Side::Everywhere, of_page)]
             };
             self.paint_flood(ui.ctx(), tide, floods);
+        }
+        if !self.shows_detail() {
+            self.prepare_relief(ui);
         }
         self.carry_out_wants();
         if !ui.input(|i| i.pointer.any_down()) {
@@ -491,8 +500,7 @@ impl App {
             (Element::Search, _) => self.piece_search(ui),
             (Element::Settings, _) => self.piece_settings(ui),
             (Element::Cover, Options::Cover { effects, .. }) => self.piece_cover(ui, piece, *effects, opens),
-            // Until the blocks are there.
-            (Element::Relief, _) => self.piece_cover(ui, piece, false, opens),
+            (Element::Relief, _) => self.piece_relief(ui, piece),
             (Element::Timeline | Element::Levels, _) => {}
             (Element::Title, _) => self.piece_title(ui, piece),
             (Element::Artist, _) => self.piece_artist(ui, piece),

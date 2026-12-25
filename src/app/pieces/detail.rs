@@ -315,7 +315,7 @@ fn credit_role(role: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::time::Duration;
 
     use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, TextureOptions, Vec2};
@@ -326,6 +326,7 @@ mod tests {
     use crate::audio::{Audio, AudioEv};
     use crate::model::{CreditGroup, Lyrics};
     use crate::net::{Cmd, Ev};
+    use crate::relief_gl::State;
     use crate::theme::read::read;
     use crate::ui::{display_family, icons};
 
@@ -342,14 +343,14 @@ mod tests {
     }
 
     /// `detail` is the whole section `[detail]` and the sections in it.
-    fn detailed(detail: &str) -> TestApp {
+    pub fn detailed(detail: &str) -> TestApp {
         let mut test = TestApp::new(WINDOW);
         test.pick(read(&format!("format = 2\nname = \"Test\"\n[detail]\n{detail}")).unwrap_or_else(|problem| panic!("{problem}")));
         open(test)
     }
 
     /// Gives the app the picture of a song in this size, and says which one it is.
-    fn load(test: &mut TestApp, id: u64, size: u32) -> TextureId {
+    pub fn load(test: &mut TestApp, id: u64, size: u32) -> TextureId {
         let url = song(id).cover_url(size).unwrap();
         let texture = test.ctx.load_texture(url.clone(), ColorImage::new([1, 1], Color32::RED), TextureOptions::LINEAR);
         let picture = texture.id();
@@ -357,13 +358,13 @@ mod tests {
         picture
     }
 
-    fn play(test: &mut TestApp, id: u64) {
+    pub fn play(test: &mut TestApp, id: u64) {
         test.app.queue_index = id as usize - 1;
         test.app.current = Some(song(id));
         test.app.track_changed = std::time::Instant::now();
     }
 
-    fn pictures(drawn: &Drawn) -> Vec<(f32, TextureId)> {
+    pub fn pictures(drawn: &Drawn) -> Vec<(f32, TextureId)> {
         let all = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
             Shape::Rect(shape) => shape.brush.as_ref().map(|brush| (shape.rect.width().round(), brush.fill_texture_id)),
             _ => None,
@@ -372,7 +373,7 @@ mod tests {
     }
 
     /// Where the shaders may paint.
-    fn effects(drawn: &Drawn) -> Vec<Rect> {
+    pub fn effects(drawn: &Drawn) -> Vec<Rect> {
         let all = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
             Shape::Callback(callback) => Some(callback.rect),
             _ => None,
@@ -396,14 +397,17 @@ mod tests {
     }
 
     #[test]
-    fn a_relief_is_the_flat_cover_below_the_rest() {
+    fn a_relief_without_shaders_is_the_flat_cover_below_the_rest() {
         // Beside each, what its cell alone would not let it paint on: the window, or else the card.
         let layouts = [
             ("layout = \"title relief\"\n", vec2(1400.0, 890.0)),
             ("layout = \"title bar\"\n[detail.bar]\nbackground = \"#123456\"\nlayout = \"relief\\nlevels\\ntimeline\"\n", vec2(700.0, 800.0)),
+            // the text comes first in the group too
+            ("layout = \"bar\"\n[detail.bar]\nbackground = \"#123456\"\nlayout = \"title\\nrelief\"\n", vec2(1400.0, 890.0)),
         ];
         for (layout, reach) in layouts {
             let mut test = detailed(layout);
+            test.app.stage.painter.set_state(State::Failed);
             let picture = load(&mut test, 2, 750);
             test.frame(vec![]);
             let drawn = test.frame(vec![]);

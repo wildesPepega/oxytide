@@ -100,9 +100,15 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use eframe::egui::{ColorImage, TextureOptions};
+
     use super::super::test_app::TestApp;
     use super::*;
     use crate::model::Lyrics;
+    use crate::theme::files::Found;
+    use crate::theme::read::read;
 
     #[test]
     fn a_view_is_drawn_as_often_as_it_can_be_seen() {
@@ -157,7 +163,14 @@ mod tests {
     #[test]
     fn nothing_moves_in_a_hidden_window_while_music_plays() {
         type Open = fn(&mut App);
-        let views: [(&str, Open); 4] = [
+        let views: [(&str, Open); 5] = [
+            ("a relief", |app| {
+                let design = read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"relief\"\n").unwrap();
+                (app.now_open, app.themes.found, app.cfg.theme) = (true, vec![("test".into(), Found::Design(Arc::new(design)))], "test".into());
+                let cover = app.current.as_ref().unwrap().cover_url(750).unwrap();
+                let texture = app.egui_ctx.as_ref().unwrap().load_texture("cover", ColorImage::example(), TextureOptions::LINEAR);
+                app.textures.insert(&cover, texture, 4);
+            }),
             ("lyrics", |app| {
                 (app.now_open, app.info_for) = (true, Some(2));
                 app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (150.0, "Beta".into())] });

@@ -222,7 +222,7 @@ pub struct Now {
     pub playhead: f32,
 }
 
-fn share_of_way(rate: f32, dt: f32) -> f32 {
+pub fn share_of_way(rate: f32, dt: f32) -> f32 {
     1.0 - (-dt * rate).exp()
 }
 

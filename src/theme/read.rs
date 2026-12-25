@@ -1435,7 +1435,7 @@ settings
         }
         let in_a_group = "[detail]\nlayout = \"relief bar\"\n[detail.bar]\nlayout = \"relief-2\"";
         assert_eq!(small_refused(in_a_group), "line 13: \"relief-2\" is a second \"relief\", one is allowed");
-        assert!(small_refused("[detail]\nlayout = \"relief . relief\"").starts_with("line 11: "));
+        assert_eq!(small_refused("[detail]\nlayout = \"relief . relief\""), "line 11: \"relief\" is not a rectangle");
         accepted("[detail]\nlayout = \"relief\"\n[[detail.narrow]]\nbelow = 700\nlayout = \"relief-2\"");
     }
 

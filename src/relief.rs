@@ -1,8 +1,6 @@
 //! The cover as a field of blocks that rise with the music: how high they are, where it stands, and how
 //! much of it a weak graphics card has to draw.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "nothing draws the relief yet"))]
-
 use eframe::egui::{lerp, Pos2, Rect, Vec2};
 
 use crate::lyrics::smoothstep;
@@ -237,7 +235,16 @@ pub fn cover(scene: &Scene, away: f32, rise: f32, on_axis: Option<(f32, f32)>, r
 impl Cover {
     /// Nothing of the cover, with blocks as high as they can be, lies beyond.
     pub fn bounds(&self) -> Rect {
-        let top = block_height(1.0, 1.0, 1.0) * self.rise;
+        self.bounds_up_to(block_height(1.0, 1.0, 1.0))
+    }
+
+    /// Where it takes the mouse: with blocks of middling height, as there is mostly nothing above those.
+    pub fn body(&self) -> Rect {
+        self.bounds_up_to(block_height(0.5, 0.5, 0.5))
+    }
+
+    fn bounds_up_to(&self, height: f32) -> Rect {
+        let top = height * self.rise;
         let mut bounds = Rect::NOTHING;
         for corner in 0..8 {
             let side = |bit: u32| if corner >> bit & 1 == 0 { -1.0 } else { 1.0 };
@@ -381,6 +388,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_mouse_finds_the_cover_and_not_the_room_above_it() {
+        let playing = cover(&scene(1440.0, 900.0), 0.0, 1.0, None, Rung::Fine);
+        let (body, bounds) = (playing.body(), playing.bounds());
+        assert!(bounds.contains_rect(body) && body.top() > bounds.top() + 60.0, "{body} {bounds}");
+        assert!(body.contains(playing.center) && body.width() > playing.size);
+        let paused = cover(&scene(1440.0, 900.0), 0.0, 0.0, None, Rung::Fine);
+        assert_eq!(paused.body(), paused.bounds());
     }
 
     #[test]

@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, LayerId};
 
 use super::App;
-use crate::config::Motion;
 #[cfg(debug_assertions)]
 use crate::flood::Shore;
 use crate::flood::{mesh, Flood, Hole, Now, Side, Tide};
@@ -100,10 +99,7 @@ impl App {
             is_dragged: self.scrubbing,
             playing: self.playing && !self.finished,
             ground,
-            amount: match self.cfg.motion {
-                Motion::Full => self.design.motion,
-                Motion::Calm => 0.0,
-            },
+            amount: self.motion_amount(),
         };
         let tide = self.flooded.flood.step(now, dt, ctx.screen_rect(), &self.pulse);
         self.flooded.moves = Some(tide.moves);

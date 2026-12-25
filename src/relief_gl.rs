@@ -1,8 +1,6 @@
 //! Draws the covers as fields of blocks. Each goes into a target with depth of its own first, because the
 //! window has neither depth nor smooth edges.
 
-#![expect(dead_code, reason = "nothing draws the relief yet")]
-
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use eframe::egui;
@@ -35,6 +33,8 @@ pub struct Frame {
     pub rings: [f32; RINGS],
     pub bands: [f32; BANDS],
     pub rung: Rung,
+    /// In seconds.
+    pub time: f64,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -60,6 +60,17 @@ impl Painter {
     #[cfg(test)]
     pub fn fail_target(&self) {
         lock(&self.0).has_failed = true;
+    }
+
+    /// As if the graphics card had a target.
+    #[cfg(test)]
+    pub fn hold_target(&self) {
+        lock(&self.0).gpu = Some(tests::gpu());
+    }
+
+    #[cfg(test)]
+    pub fn drop_target(&self) {
+        lock(&self.0).gpu = None;
     }
 
     /// Compiles the shaders in a paint callback without drawing.
@@ -134,19 +145,43 @@ fn pixels([width, height]: [u32; 2]) -> u64 {
 /// How much smaller than the limit asks for a cover may be drawn, so that its target can stay.
 const SOFTEST: f32 = 0.9;
 
+/// How long, in seconds, the covers have to take up about the same room before a target that is far too
+/// large goes, and how many pixels are about the same. At a song change or a pause the covers shrink and
+/// grow again within a second.
+const REST: f64 = 1.0;
+const SAME: u32 = 32;
+
+#[derive(Clone, Copy, Default)]
+struct Rest {
+    seen: [u32; 2],
+    since: f64,
+}
+
+impl Rest {
+    fn has_come(&mut self, seen: [u32; 2], now: f64) -> bool {
+        if (0..2).any(|side| self.seen[side].abs_diff(seen[side]) > SAME) || now < self.since {
+            *self = Self { seen, since: now };
+        }
+        now - self.since >= REST
+    }
+}
+
 /// How large the target is for covers that take up `seen`, and how much smaller they are drawn. A cover
 /// that glides or turns takes up another size in every frame, so there is some room, and a target that is
-/// `there` stays if it is not far too large. Where [`MOST_PIXELS`] leaves no room, the covers are fitted
-/// into the one that is there.
-fn room(there: [u32; 2], seen: [u32; 2]) -> ([u32; 2], f32) {
+/// `there` stays if it is not far too large, or as long as the covers have not rested. Where [`MOST_PIXELS`]
+/// leaves no room, the covers are fitted into the one that is there.
+fn room(there: [u32; 2], seen: [u32; 2], has_rested: bool) -> ([u32; 2], f32) {
     let (wanted, least) = target(seen);
-    let most = (2 * pixels(wanted) + (1 << 16)).min(u64::from(MOST_PIXELS));
+    let limit = u64::from(MOST_PIXELS);
+    let most = if has_rested { (3 * pixels(wanted) + (1 << 16)).min(limit) } else { limit };
     let fits = |size: &[u32; 2]| size[0] >= wanted[0] && size[1] >= wanted[1] && pixels(*size) <= most;
     let round = wanted.map(|side| side.next_multiple_of(64));
     let both = [round[0].max(there[0]), round[1].max(there[1])];
+    // a cover that has begun to grow will go on
+    let more = [0, 1].map(|side| both[side].max((there[side] * 27 / 20).next_multiple_of(64)));
     let shrink = |size: [u32; 2]| (size[0] as f32 / seen[0] as f32).min(size[1] as f32 / seen[1] as f32).min(1.0);
-    let can_stay = pixels(both) > u64::from(MOST_PIXELS) && pixels(there) <= most && shrink(there) >= SOFTEST * least;
-    let size = if can_stay { there } else { [there, both, round].into_iter().find(fits).unwrap_or(wanted) };
+    let can_stay = pixels(both) > limit && pixels(there) <= most && shrink(there) >= SOFTEST * least;
+    let size = if can_stay { there } else { [there, more, both, round].into_iter().find(fits).unwrap_or(wanted) };
     (size, shrink(size))
 }
 
@@ -312,12 +347,11 @@ impl Outside {
 }
 
 struct Gpu {
-    /// All of it but the target.
-    made: Vec<Made>,
     blocks: glow::Program,
     show: glow::Program,
     vertices: glow::VertexArray,
     target: Option<Target>,
+    rest: Rest,
 }
 
 /// The corners of a block and its sides: 0 the top, 1 left and right, 2 front and back. The bottom is
@@ -344,7 +378,7 @@ impl Gpu {
     fn new(gl: &glow::Context) -> Result<Self, String> {
         let mut made = Vec::new();
         match Self::make(gl, &mut made) {
-            Ok(gpu) => Ok(Self { made, ..gpu }),
+            Ok(gpu) => Ok(gpu),
             Err(why) => {
                 // SAFETY: as in `try_draw`.
                 unsafe {
@@ -388,7 +422,7 @@ impl Gpu {
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 4, glow::FLOAT, false, 0, 0);
             check(gl)?;
-            Ok(Self { made: Vec::new(), blocks, show, vertices, target: None })
+            Ok(Self { blocks, show, vertices, target: None, rest: Rest::default() })
         }
     }
 
@@ -420,7 +454,7 @@ impl Gpu {
             [w.unsigned_abs().max(width), h.unsigned_abs().max(height)]
         });
         unsafe {
-            let shrink = self.make_room(gl, largest, frame.rung.samples())?;
+            let shrink = self.make_room(gl, largest, frame)?;
             let Some(target) = &self.target else { return Ok(()) };
             gl.use_program(Some(self.blocks));
             gl.uniform_1_f32_slice(gl.get_uniform_location(self.blocks, "u_rings[0]").as_ref(), &frame.rings.map(share));
@@ -440,9 +474,10 @@ impl Gpu {
     }
 
     /// Answers how much smaller the covers have to be drawn.
-    unsafe fn make_room(&mut self, gl: &glow::Context, seen: [u32; 2], samples: i32) -> Result<f32, String> {
+    unsafe fn make_room(&mut self, gl: &glow::Context, seen: [u32; 2], frame: &Frame) -> Result<f32, String> {
+        let samples = frame.rung.samples();
         let there = self.target.as_ref().filter(|target| target.samples == samples).map_or([0, 0], |target| target.size);
-        let (size, shrink) = room(there, seen);
+        let (size, shrink) = room(there, seen, self.rest.has_come(seen, frame.time));
         if size != there {
             unsafe { self.forget_target(gl) };
             self.target = Some(Target::new(gl, size, samples)?);
@@ -578,9 +613,21 @@ void main() {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use super::*;
+    use crate::app::covers_of_a_glide;
     use crate::relief::{cover, Scene};
     use eframe::egui::{Pos2, Rect, Vec2};
+
+    /// Something is in the graphics card, with a target.
+    pub fn gpu() -> Gpu {
+        let name = NonZeroU32::MIN;
+        let program = glow::NativeProgram(name);
+        let frame = glow::NativeFramebuffer(name);
+        let target = Target { made: Vec::new(), size: [64, 64], samples: 4, drawn: frame, flat: frame, picture: glow::NativeTexture(name) };
+        Gpu { blocks: program, show: program, vertices: glow::NativeVertexArray(name), target: Some(target), rest: Rest::default() }
+    }
 
     #[test]
     fn a_new_painter_is_untried() {
@@ -638,18 +685,71 @@ mod tests {
 
     #[test]
     fn the_target_is_not_made_anew_for_every_size() {
-        let first = room([0, 0], [700, 500]).0;
+        let first = room([0, 0], [700, 500], true).0;
         assert_eq!(first, [704, 512]);
-        assert_eq!(room(first, [630, 440]), (first, 1.0));
-        assert_eq!(room(first, [500, 520]), ([704, 576], 1.0));
-        assert_eq!(room(first, [100, 80]), ([128, 128], 1.0));
-        assert_eq!(room([0, 0], [1600, 1500]), ([1600, 1500], 1.0));
-        assert!(pixels(room([2000, 1200], [1200, 1900]).0) <= u64::from(MOST_PIXELS));
+        assert_eq!(room(first, [630, 440], true), (first, 1.0));
+        assert_eq!(room(first, [100, 80], true), ([128, 128], 1.0));
+        assert_eq!(room([0, 0], [1600, 1500], true), ([1600, 1500], 1.0));
+        for has_rested in [true, false] {
+            assert_eq!(room(first, [720, 500], has_rested), ([960, 704], 1.0));
+            assert!(pixels(room([2000, 1200], [1200, 1900], has_rested).0) <= u64::from(MOST_PIXELS));
+        }
+    }
+
+    #[test]
+    fn a_target_that_is_too_large_goes_when_the_covers_have_rested() {
+        assert_eq!(room([704, 512], [100, 80], false), ([704, 512], 1.0));
+        let mut rest = Rest::default();
+        assert!(!rest.has_come([700, 500], 5.0));
+        assert!(!rest.has_come([690, 480], 5.9));
+        assert!(rest.has_come([690, 480], 6.0));
+        assert!(!rest.has_come([600, 480], 6.1) && !rest.has_come([600, 480], 7.0));
+        assert!(rest.has_come([600, 480], 7.2));
+        assert!(!rest.has_come([600, 480], 1.0), "another clock");
+    }
+
+    /// The targets for these covers, one list of them for each frame.
+    fn targets_of(window: Vec2, there: &mut [u32; 2], rest: &mut Rest, frames: &[(f64, Vec<Cover>)]) -> usize {
+        let clip_rect = Rect::from_min_size(Pos2::ZERO, window);
+        let info = egui::PaintCallbackInfo { viewport: clip_rect, clip_rect, pixels_per_point: 1.0, screen_size_px: [window.x as u32, window.y as u32] };
+        let mut made = 0;
+        for (time, covers) in frames {
+            let places: Vec<[i32; 4]> = covers.iter().filter_map(|cover| place(cover, &info)).collect();
+            if places.is_empty() {
+                continue;
+            }
+            let side = |side: usize| places.iter().map(|place| place[side].unsigned_abs()).max().unwrap();
+            let seen = [side(2), side(3)];
+            let (size, shrink) = room(*there, seen, rest.has_come(seen, *time));
+            assert!(pixels(size) <= u64::from(MOST_PIXELS) && shrink >= SOFTEST * target(seen).1, "{seen:?} by {shrink} in {size:?}");
+            made += usize::from(size != *there);
+            *there = size;
+        }
+        made
+    }
+
+    #[test]
+    fn a_song_change_or_a_pause_makes_few_targets() {
+        for window in [Vec2::new(1440.0, 900.0), Vec2::new(2560.0, 1440.0), Vec2::new(3840.0, 2160.0)] {
+            let (mut there, mut rest) = ([0, 0], Rest::default());
+            let mut counts = Vec::new();
+            for (event, frames) in covers_of_a_glide(window) {
+                counts.push((event, targets_of(window, &mut there, &mut rest, &frames)));
+                if event == "resume" {
+                    // the first target is there since the view was opened with a paused song
+                    let (mut there, mut rest) = ([0, 0], Rest::default());
+                    targets_of(window, &mut there, &mut rest, &frames[..1]);
+                    counts.push(("opened while paused, then on", targets_of(window, &mut there, &mut rest, &frames[1..])));
+                }
+            }
+            println!("{window}: {counts:?}");
+            assert!(counts.iter().all(|(_, made)| *made <= 3), "{window}: {counts:?}");
+        }
     }
 
     /// Draws the current cover in windows of these sizes, one frame after the other, and counts the targets.
     fn targets(windows: impl Iterator<Item = (f32, f32)>, mouse: impl Fn(f32) -> Vec2) -> usize {
-        let mut there = [0, 0];
+        let (mut there, mut rest) = ([0, 0], Rest::default());
         let mut made = 0;
         for (frame, (width, height)) in windows.enumerate() {
             let window = Vec2::new(width, height);
@@ -659,7 +759,7 @@ mod tests {
             let info = egui::PaintCallbackInfo { viewport: clip_rect, clip_rect, pixels_per_point: 1.0, screen_size_px: [width as u32, height as u32] };
             let [_, _, wide, high] = place(&cover(&scene, 0.0, 1.0, None, Rung::Fine), &info).unwrap();
             let seen = [wide.unsigned_abs(), high.unsigned_abs()];
-            let (size, shrink) = room(there, seen);
+            let (size, shrink) = room(there, seen, rest.has_come(seen, f64::from(time)));
             assert!(pixels(size) <= u64::from(MOST_PIXELS), "{size:?}");
             let least = SOFTEST * target(seen).1;
             assert!((least..=1.0).contains(&shrink), "{shrink} of {least} in {window}");
