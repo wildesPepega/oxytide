@@ -3,6 +3,7 @@
 //! TIDAL times whole lines, and so does this view.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect};
 
@@ -99,6 +100,11 @@ impl View {
         *self = Self::default();
     }
 
+    #[cfg(test)]
+    pub fn scroll(&self) -> f32 {
+        self.scroll
+    }
+
     /// When the words have other widths.
     pub fn forget_layout(&mut self) {
         self.layout.clear();
@@ -136,7 +142,7 @@ impl View {
         ui.allocate_rect(rect, egui::Sense::hover());
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
-        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let dt = ui::glide_time(&ctx);
         let inner = Rect::from_min_max(rect.min + egui::vec2(TEXT_INSET, 0.0), rect.max - egui::vec2(24.0, 0.0));
         if (inner.width() - self.layout_width).abs() > 0.5 || self.layout.len() != self.lines.len() {
             self.lay_out(ui, inner.width());
@@ -171,10 +177,10 @@ impl View {
             let k = 1.0 - (-dt * 6.5).exp();
             self.scroll += (target - self.scroll) * k;
             if (target - self.scroll).abs() > 0.3 {
-                ctx.request_repaint();
+                ui::repaint_in(&ctx, Duration::ZERO);
             }
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ui::repaint_in(&ctx, Duration::from_millis(100));
         }
         self.scroll = self.scroll.clamp(-rect.height() * 0.6, content_end + rect.height() * 0.2);
 
@@ -252,7 +258,7 @@ impl View {
             }
         }
         if playing || active.is_some() && now < self.follow_after {
-            ctx.request_repaint();
+            ui::repaint_in(&ctx, Duration::ZERO);
         }
         seek
     }

@@ -1,4 +1,4 @@
-//! The fonts of a theme: today's, or files in the themes folder.
+//! The fonts of a theme: today's, shipped ones, or files in the themes folder.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +12,7 @@ use eframe::egui::{Context, FontData, FontDefinitions, FontFamily};
 
 use super::files::Stamp;
 use super::read::Design;
-use super::{font_file, old};
+use super::{font_file, old, shipped_fonts};
 use crate::ui;
 
 pub use font_file::WIDEST;
@@ -26,12 +26,14 @@ pub enum Family {
     Default,
     /// A file in the themes folder.
     File(String),
+    /// One of [`shipped_fonts`], already for the weight.
+    Shipped(&'static str),
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct FontChoice {
     pub family: Family,
-    /// Nothing looks at it yet.
+    /// Files are used as they are, whatever it says.
     pub weight: u16,
 }
 
@@ -54,7 +56,7 @@ impl Default for FontChoice {
 impl FontChoice {
     fn file(&self) -> Option<&str> {
         match &self.family {
-            Family::Default => None,
+            Family::Default | Family::Shipped(_) => None,
             Family::File(name) => Some(name),
         }
     }
@@ -65,20 +67,24 @@ impl Fonts {
         !self.file_names().is_empty()
     }
 
+    pub fn has_shipped(&self) -> bool {
+        self.choices().iter().any(|(_, choice)| matches!(choice.family, Family::Shipped(_)))
+    }
+
     /// Whether these are the same files, and none of them has changed.
     pub fn are_known(&self, before: &Self) -> bool {
         !self.versions.is_empty() && self == before
     }
 
     pub fn file_names(&self) -> BTreeSet<&str> {
-        self.files().into_iter().filter_map(|(_, name)| name).collect()
+        self.choices().into_iter().filter_map(|(_, choice)| choice.file()).collect()
     }
 
-    fn files(&self) -> [(FontFamily, Option<&str>); 3] {
+    fn choices(&self) -> [(FontFamily, &FontChoice); 3] {
         [
-            (FontFamily::Proportional, self.text.file()),
-            (ui::strong_family(), self.strong.file()),
-            (ui::display_family(), self.display.file()),
+            (FontFamily::Proportional, &self.text),
+            (ui::strong_family(), &self.strong),
+            (ui::display_family(), &self.display),
         ]
     }
 }
@@ -138,7 +144,7 @@ pub fn check_name(name: &str) -> Result<(), String> {
         return Ok(());
     }
     let name = old::clip(name, 60);
-    Err(format!("\"{name}\" is not a font, use \"Default\" or the name of a .ttf or .otf file in the themes folder"))
+    Err(format!("\"{name}\" is not a font, use \"Default\", \"Onest\", \"Unbounded\" or the name of a .ttf or .otf file in the themes folder"))
 }
 
 /// The font in the file `name`, as far as egui may see it, and what is missing in it.
@@ -190,11 +196,16 @@ fn quietly<T>(work: impl FnOnce() -> T) -> Option<T> {
 /// Today's fonts, with those of `design` before them.
 pub fn definitions(design: &Design, files: &Loaded) -> FontDefinitions {
     let mut definitions = ui::default_fonts();
-    for (family, name) in design.fonts.files() {
-        let Some((name, Ok(font))) = name.and_then(|name| files.0.get_key_value(name)) else { continue };
+    for (family, choice) in design.fonts.choices() {
+        let font = match &choice.family {
+            Family::Default => None,
+            Family::File(name) => files.0.get(name).and_then(|font| font.as_ref().ok()).map(|font| (name.as_str(), font.data.clone())),
+            Family::Shipped(name) => shipped_fonts::data(name).map(|data| (*name, FontData::from_static(data).into())),
+        };
+        let Some((name, data)) = font else { continue };
         let key = format!("{OF_A_THEME}{name}");
         definitions.families.entry(family).or_default().insert(0, key.clone());
-        definitions.font_data.insert(key, font.data.clone());
+        definitions.font_data.insert(key, data);
     }
     definitions
 }

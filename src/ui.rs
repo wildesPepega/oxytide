@@ -1,12 +1,14 @@
 //! Theme and small custom widgets shared by all views.
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use eframe::egui::{
     self, Rect, Align2, Color32, FontFamily, FontId, Response, RichText, Sense, Stroke, TextStyle, Ui,
 };
 pub use egui_phosphor::regular as icons;
 
+use crate::flood::Hole;
 use crate::theme::color::{from_hsl, lerp_color, luminance, to_hsl, with_alpha, DEFAULT_PALETTE};
 use crate::theme::{file_look, look, popup_look, Look};
 
@@ -538,6 +540,121 @@ pub fn paint_current_row(painter: &egui::Painter, rect: Rect) {
     );
 }
 
+/// How often a window is drawn in which nothing moves or that nobody sees: the app handles its events then.
+pub const IDLE_REPAINT: Duration = Duration::from_millis(500);
+
+fn hidden_id() -> egui::Id {
+    egui::Id::new("window-is-hidden")
+}
+
+/// Whether nobody can see the window now. It holds until the next call.
+pub fn set_hidden(ctx: &egui::Context, is_hidden: bool) {
+    ctx.data_mut(|data| data.insert_temp(hidden_id(), is_hidden));
+}
+
+fn is_hidden(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp(hidden_id())).unwrap_or(false)
+}
+
+fn least_gap_id() -> egui::Id {
+    egui::Id::new("least-gap")
+}
+
+/// The least time from one frame to the next for what keeps moving. It holds until the next call.
+pub fn set_least_gap(ctx: &egui::Context, gap: Duration) {
+    ctx.data_mut(|data| data.insert_temp(least_gap_id(), gap));
+}
+
+/// The times of the last two frames that asked for the next one at once, the later one last.
+#[derive(Clone, Copy, Default)]
+struct MovedAt([Option<f64>; 2]);
+
+fn moved_at_id() -> egui::Id {
+    egui::Id::new("moved-at")
+}
+
+/// Draws the window again after this time, or at once if it is zero. For everything that keeps moving: in a
+/// hidden window and in the flood it comes less often.
+pub fn repaint_in(ctx: &egui::Context, after: Duration) {
+    if after.is_zero() {
+        let now = Some(ctx.input(|input| input.time));
+        ctx.data_mut(|data| {
+            let MovedAt(times) = data.get_temp_mut_or_default(moved_at_id());
+            if times[1] != now {
+                *times = [times[1], now];
+            }
+        });
+    }
+    let after = after.max(ctx.data(|data| data.get_temp(least_gap_id())).unwrap_or_default());
+    let after = if is_hidden(ctx) { after.max(IDLE_REPAINT) } else { after };
+    if after.is_zero() {
+        ctx.request_repaint();
+        return;
+    }
+    // egui 0.31 takes the predicted time of one frame off every delay.
+    let taken_off = Duration::try_from_secs_f32(ctx.input(|input| input.predicted_dt)).unwrap_or_default();
+    ctx.request_repaint_after(after.saturating_add(taken_off));
+}
+
+/// The seconds since the last frame, for what moves at a speed of its own and is drawn with [`repaint_in`]:
+/// egui's `stable_dt` is always 1/60 there. A pause counts as one such frame, so that nothing jumps after it.
+pub fn frame_time(ctx: &egui::Context) -> f32 {
+    ctx.input(|input| if input.unstable_dt <= 0.1 { input.unstable_dt } else { input.predicted_dt })
+}
+
+/// The seconds since the last frame, for what glides to a goal, asks [`repaint_in`] for the next frame at once
+/// and rests in between. After a rest it is one frame of 1/60 s; egui's `stable_dt` is the whole rest if another
+/// thread woke the window. At most 0.2, because a window without focus may get a frame every 150 ms.
+pub fn glide_time(ctx: &egui::Context) -> f32 {
+    let MovedAt(times) = ctx.data(|data| data.get_temp(moved_at_id())).unwrap_or_default();
+    ctx.input(|input| {
+        let last_frame = input.time - f64::from(input.unstable_dt);
+        let has_moved = times.into_iter().flatten().any(|at| (at - last_frame).abs() < 1e-3);
+        if has_moved { input.unstable_dt.min(0.2) } else { input.predicted_dt }
+    })
+}
+
+pub fn spinner(ui: &mut Ui) -> Response {
+    let (size, color) = (ui.spacing().interact_size.y, ui.visuals().strong_text_color());
+    small_spinner(ui, size, color)
+}
+
+/// Looks like egui's own, which draws at full speed wherever it is.
+pub fn small_spinner(ui: &mut Ui, size: f32, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator));
+    if !is_hidden(ui.ctx()) && ui.is_rect_visible(rect) {
+        repaint_in(ui.ctx(), Duration::ZERO);
+        let time = ui.input(|input| input.time);
+        let start = time * std::f64::consts::TAU;
+        let end = start + 240_f64.to_radians() * time.sin();
+        let points = (0..20).map(|i| {
+            let (sin, cos) = egui::lerp(start..=end, f64::from(i) / 20.0).sin_cos();
+            rect.center() + (size / 2.0 - 2.0) * egui::vec2(cos as f32, sin as f32)
+        });
+        ui.painter().add(egui::Shape::line(points.collect(), Stroke::new(3.0_f32, color)));
+    }
+    response
+}
+
+/// Everything that paints a cover into a view calls this, with where exactly it lies: the flood leaves
+/// the cover its colours.
+pub fn note_cover(ui: &Ui, rect: Rect, radius: egui::CornerRadius) {
+    if look().is_flooded && ui.layer_id() == egui::LayerId::background() && ui.opacity() > 0.0 {
+        let hole = Hole { rect, radius: f32::from(radius.nw), clip: ui.clip_rect() };
+        ui.data_mut(|data| data.get_temp_mut_or_default::<Vec<Hole>>(covers_id()).push(hole));
+    }
+}
+
+/// The covers since the last call.
+pub fn take_covers(ctx: &egui::Context) -> Vec<Hole> {
+    ctx.data_mut(|data| data.remove_temp(covers_id())).unwrap_or_default()
+}
+
+fn covers_id() -> egui::Id {
+    egui::Id::new("covers")
+}
+
 /// The wheel's movement as egui's own step would give it, whatever the scroll speed is set to:
 /// for controls that turn by the wheel instead of scrolling.
 pub fn wheel_turn(ctx: &egui::Context, points: f32) -> f32 {
@@ -563,6 +680,20 @@ pub enum Icon {
     More,
 }
 
+impl Icon {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Prev => icons::SKIP_BACK,
+            Self::Next => icons::SKIP_FORWARD,
+            Self::Shuffle => icons::SHUFFLE,
+            Self::Repeat(true) => icons::REPEAT_ONCE,
+            Self::Repeat(false) => icons::REPEAT,
+            Self::Queue => icons::QUEUE,
+            Self::More => icons::DOTS_THREE,
+        }
+    }
+}
+
 pub const ICON_BUTTON: f32 = 30.0;
 pub const BUTTON_ICON: f32 = ICON_BUTTON * 0.68;
 pub const PLAY_BUTTON: f32 = 42.0;
@@ -585,16 +716,39 @@ pub fn paint_icon_button(ui: &Ui, resp: &Response, icon: Icon, active: bool) {
     } else {
         l.text_dim
     };
-    let (glyph, family) = match icon {
-        Icon::Prev => (icons::SKIP_BACK, fill_family()),
-        Icon::Next => (icons::SKIP_FORWARD, fill_family()),
-        Icon::Shuffle => (icons::SHUFFLE, bold_family()),
-        Icon::Repeat(true) => (icons::REPEAT_ONCE, bold_family()),
-        Icon::Repeat(false) => (icons::REPEAT, bold_family()),
-        Icon::Queue => (icons::QUEUE, bold_family()),
-        Icon::More => (icons::DOTS_THREE, bold_family()),
-    };
-    paint_icon(ui.painter(), resp.rect.center(), glyph, BUTTON_ICON, color, family);
+    let family = if matches!(icon, Icon::Prev | Icon::Next) { fill_family() } else { bold_family() };
+    paint_icon(ui.painter(), resp.rect.center(), icon.glyph(), BUTTON_ICON, color, family);
+}
+
+/// The side of a [`plain_button`].
+pub const PLAIN_BUTTON: f32 = 42.0;
+pub const PLAIN_ICON: f32 = 21.0;
+
+/// An icon without a circle. What is on has a line below it, because in two colours nothing else would tell;
+/// a heart is filled instead.
+pub fn plain_button(ui: &mut Ui, icon: &str, is_on: bool) -> Response {
+    let (_, resp) = ui.allocate_exact_size(egui::Vec2::splat(PLAIN_BUTTON), Sense::click());
+    paint_plain_button(ui, &resp, icon, is_on);
+    resp
+}
+
+pub fn paint_plain_button(ui: &Ui, resp: &Response, icon: &str, is_on: bool) {
+    let l = look();
+    let center = resp.rect.center();
+    if resp.enabled() {
+        pointer_on_hover(resp);
+        if resp.is_pointer_button_down_on() || resp.hovered() {
+            disc(ui.painter(), center, PLAIN_BUTTON / 2.0, if resp.is_pointer_button_down_on() { l.accent_dim } else { l.card_hover });
+        }
+    }
+    let is_heart = icon == icons::HEART;
+    let family = if is_heart && !is_on { FontFamily::Proportional } else { fill_family() };
+    let color = if !resp.enabled() { l.text_weak } else if is_on { l.accent } else { l.text };
+    paint_icon(ui.painter(), center, icon, PLAIN_ICON, color, family);
+    if is_on && !is_heart {
+        let line = Rect::from_center_size(center + egui::vec2(0.0, 15.0), egui::vec2(12.0, 2.0));
+        ui.painter().rect_filled(line, 0.0, color);
+    }
 }
 
 /// A filled circle, as square as the theme's corners are.
@@ -1089,6 +1243,112 @@ pub fn heart_button(ui: &mut Ui, liked: bool, size: f32, enabled: bool) -> Respo
 }
 
 #[cfg(test)]
+mod repaint_tests {
+    use super::*;
+
+    /// How long egui lets the window wait after `ask`, once nothing else wants a frame.
+    fn delay_after(ask: impl Fn(&egui::Context)) -> Duration {
+        let ctx = egui::Context::default();
+        for _ in 0..5 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        let (send, asked) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| send.send(info.delay).unwrap());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| ask(ctx));
+        asked.try_iter().min().unwrap_or(Duration::MAX)
+    }
+
+    #[track_caller]
+    fn assert_about(delay: Duration, wanted: Duration) {
+        assert!(delay.abs_diff(wanted) <= Duration::from_millis(1), "{delay:?} instead of {wanted:?}");
+    }
+
+    #[test]
+    fn a_redraw_comes_when_it_was_asked_for() {
+        // egui 0.31 takes one predicted frame off the delay
+        for wanted in [10, 33, 150].map(Duration::from_millis) {
+            assert_about(delay_after(|ctx| repaint_in(ctx, wanted)), wanted);
+        }
+        assert_eq!(delay_after(|ctx| repaint_in(ctx, Duration::ZERO)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_hidden_window_is_not_drawn_sooner_than_in_half_a_second() {
+        let in_hidden = |after| {
+            delay_after(|ctx| {
+                set_hidden(ctx, true);
+                repaint_in(ctx, after);
+            })
+        };
+        for after in [0, 33, 500].map(Duration::from_millis) {
+            assert_about(in_hidden(after), Duration::from_millis(500));
+        }
+        assert_about(in_hidden(Duration::from_secs(3)), Duration::from_secs(3));
+        let is_back = delay_after(|ctx| {
+            set_hidden(ctx, true);
+            set_hidden(ctx, false);
+            repaint_in(ctx, Duration::from_millis(33));
+        });
+        assert_about(is_back, Duration::from_millis(33));
+    }
+
+    #[test]
+    fn a_glide_takes_its_time_however_often_it_is_drawn() {
+        // the glide times of frames at these moments, each of which asks for the next one at once
+        let times = |gap: Duration, moments: &[f64]| -> Vec<f32> {
+            let ctx = egui::Context::default();
+            let frame = |time: &f64| {
+                let mut seconds = 0.0;
+                let _ = ctx.run(egui::RawInput { time: Some(*time), ..Default::default() }, |ctx| {
+                    set_least_gap(ctx, gap);
+                    repaint_in(ctx, Duration::ZERO);
+                    seconds = glide_time(ctx);
+                    repaint_in(ctx, Duration::ZERO);
+                });
+                seconds
+            };
+            moments.iter().map(frame).collect()
+        };
+        for gap in [0, 33].map(Duration::from_millis) {
+            let found = times(gap, &[5.0, 5.01, 5.043, 5.193, 9.0]);
+            let wanted = [1.0 / 60.0, 0.01, 0.033, 0.15, 0.2];
+            assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-4), "{found:?} with {gap:?}");
+        }
+    }
+
+    #[test]
+    fn a_glide_starts_with_one_short_step_whatever_wakes_the_window() {
+        for is_woken in [false, true] {
+            let ctx = egui::Context::default();
+            // the first frame of the app, a rest, and a window that was hidden for a while
+            for (time, hidden) in [(5.0, false), (5.5, false), (6.0, false), (6.5, true), (7.0, true), (60.0, false)] {
+                if is_woken {
+                    ctx.request_repaint();
+                }
+                let mut seconds = 0.0;
+                let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                    set_hidden(ctx, hidden);
+                    repaint_in(ctx, Duration::from_millis(500));
+                    seconds = glide_time(ctx);
+                });
+                assert_eq!(seconds, 1.0 / 60.0, "at {time}, woken {is_woken}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spinner_stands_still_in_a_hidden_window() {
+        let turning = |hidden| {
+            delay_after(|ctx| {
+                set_hidden(ctx, hidden);
+                egui::CentralPanel::default().show(ctx, spinner);
+            })
+        };
+        assert_eq!((turning(false), turning(true)), (Duration::ZERO, Duration::MAX));
+    }
+}
+
+#[cfg(test)]
 mod theme_tests {
     use super::*;
     use crate::theme::{set_look, Look, Song};
@@ -1252,6 +1512,20 @@ mod theme_tests {
         apply_visuals(&ctx);
         set_look(Look::glass(Song::default()));
         assert_eq!(ctx.style().visuals.widgets.open.bg_stroke, Stroke::new(1.0_f32, Color32::RED));
+    }
+
+    // egui has `Style::debug` only there.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_spinner_says_what_it_is() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+        let mut own = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| own = Some(spinner(ui).id));
+        });
+        let kind = ctx.viewport(|viewport| viewport.prev_pass.widgets.info(own.unwrap()).map(|info| info.typ));
+        assert_eq!(kind, Some(egui::WidgetType::ProgressIndicator));
     }
 
     #[test]

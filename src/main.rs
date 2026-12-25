@@ -37,6 +37,8 @@ mod download;
 #[cfg(target_os = "linux")]
 mod egl;
 mod eq;
+mod flood;
+mod flood_gl;
 mod fsx;
 mod http;
 mod import;
@@ -58,6 +60,7 @@ mod nav;
 mod mpris;
 mod net;
 mod presence;
+mod pulse;
 mod scrobble;
 mod overlay;
 mod system;

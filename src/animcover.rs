@@ -82,6 +82,18 @@ pub struct Covers {
 }
 
 impl Covers {
+    /// The animation of this song, without a thread that would fetch it.
+    #[cfg(test)]
+    pub fn of_song(track: u64) -> Self {
+        let shared = Shared { frame: Mutex::new(None), stop: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        Self { active: Some(Active { track, player: Player { shared: Arc::new(shared) }, tex: None }), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub fn is_paused(&self) -> bool {
+        self.active.as_ref().expect("an animation").player.shared.paused.load(Ordering::Relaxed)
+    }
+
     /// Once per frame. `video` is where the current song's video is (if it has one and it should
     /// play). Returns a blurred picture for the backdrop when the animation has a new one
     /// and `backdrop` is wanted.

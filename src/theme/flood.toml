@@ -1,0 +1,114 @@
+format = 2
+name = "Flood"
+author = "paul_wtf"
+description = "The song floods the window."
+
+[colors]
+source = "cover"
+recipe = "duo"
+dark = "#1b1030"
+mid = "#5b3f9e"
+light = "#d9c8ff"
+background = "dark"
+text = "light"
+text_dim = "light 80%"
+accent = "light"
+panel = "dark"
+
+[fonts]
+display = { family = "Unbounded", weight = 700 }
+text = { family = "Onest", weight = 400 }
+strong = { family = "Onest", weight = 700 }
+
+[shape]
+radius = 0
+gap = 0
+border = 0
+
+[motion]
+amount = 1.0
+
+[main]
+background = "flood"
+padding = ["5vh", "3.2vw", "14", "3.2vw"]
+columns = ["190", "1fr", "clamp(100, 30vh, 30vw)"]
+rows = ["clamp(100, 30vh, 30vw)", "1fr", "auto"]
+column_gap = "40"
+layout = """
+nav  content cover
+nav  content lyrics
+foot foot    foot
+"""
+
+[main.nav]
+style = "text"
+show = ["home", "search", "playlists", "settings", "library"]
+
+[main.content]
+rows = "covers"
+size = 34
+
+[main.cover]
+valign = "start"
+
+[main.lyrics]
+style = "line"
+size = 19
+valign = "start"
+padding = ["2vh", "0", "0", "0"]
+
+[main.settings]
+valign = "start"
+
+[main.foot]
+click = "detail"
+drag = "seek"
+columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
+rows = ["25vh", "48"]
+column_gap = "16"
+layout = """
+title  title  title title
+artist status time  controls
+"""
+
+[main.title]
+font = "display"
+size = "fit"
+
+[main.artist]
+size = 18
+valign = "center"
+
+[main.status]
+show = ["jam"]
+size = 13
+valign = "center"
+
+[main.time]
+size = 18
+valign = "center"
+follow = "flood"
+
+[main.controls]
+style = "plain"
+align = "end"
+valign = "center"
+buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue"]
+
+[[main.narrow]]
+below = 900
+columns = ["190", "1fr"]
+rows = ["1fr", "auto"]
+layout = """
+nav  content
+foot foot
+"""
+
+[[main.narrow]]
+below = 640
+columns = ["1fr", "44"]
+rows = ["1fr", "auto"]
+layout = """
+content settings
+foot    foot
+"""

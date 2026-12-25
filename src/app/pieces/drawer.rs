@@ -110,7 +110,7 @@ fn drawer_header(ui: &mut Ui, title: &str) -> bool {
 mod tests {
     use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
-    use super::super::tests::{glass, only, themed, WINDOW};
+    use super::super::tests::{flood, glass, only, themed, WINDOW};
     use super::Drawer;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{Dialog, NowTab, View as Page};
@@ -136,18 +136,38 @@ mod tests {
         with(SMALLEST, WINDOW)
     }
 
+    /// [`SMALLEST`] with other `rows` in place of its settings, and a `nav` that only shows these parts.
+    fn with_text_nav(rows: &str, heights: &str, show: &str) -> String {
+        SMALLEST
+            .replacen("\nsettings\n", &format!("\n{rows}\n"), 1)
+            .replacen("\"44\"", heights, 1)
+            .replacen("[detail]", &format!("[main.nav]\nstyle = \"text\"\nshow = [{show}]\n[detail]"), 1)
+    }
+
     /// Its page would be 0 points high without smaller rows.
     fn squeezed(window: Vec2) -> TestApp {
         let row = window.y / 2.0;
         with(&SMALLEST.replace("rows = [\"1fr\", \"60\", \"44\"]", &format!("rows = [\"1fr\", {row}, {row}]")), window)
     }
 
-    /// Whether all of a text that is exactly `label` can be seen on the page.
+    /// Whether all of a text that is exactly `label` can be seen on the page, or can once it is scrolled.
     fn on_page(test: &mut TestApp, label: &str) -> bool {
-        let drawn = settled(test);
-        let window = Rect::from_min_size(Pos2::ZERO, test.window);
-        let page = test.app.rects.needed[0].unwrap().intersect(window).expand(1.0);
-        drawn.texts(label).iter().any(|text| page.contains_rect(*text))
+        settled(test);
+        let page = test.app.rects.needed[0].unwrap().intersect(Rect::from_min_size(Pos2::ZERO, test.window)).expand(1.0);
+        scrolled(test, page.center(), &|drawn| drawn.texts(label).into_iter().find(|text| page.contains_rect(*text))).is_some()
+    }
+
+    /// Turns the wheel at `pos` until there is what `find` looks for.
+    fn scrolled(test: &mut TestApp, pos: Pos2, find: &dyn Fn(&Drawn) -> Option<Rect>) -> Option<Rect> {
+        for _ in 0..30 {
+            let found = find(&settled(test));
+            if found.is_some() {
+                return found;
+            }
+            test.frame(vec![Event::PointerMoved(pos)]);
+            test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -30.0), modifiers: Modifiers::NONE }]);
+        }
+        None
     }
 
     fn detailed(design: &str, detail: &str) -> TestApp {
@@ -174,11 +194,24 @@ mod tests {
         test.frame(vec![])
     }
 
-    /// Clicks the topmost text with `label` in it.
+    /// Somewhere in what lies on top.
+    fn on_top(test: &mut TestApp) -> Pos2 {
+        settled(test).containing("").last().map_or(Pos2::ZERO, |text| text.center())
+    }
+
+    /// Whether `text` is in the lyrics or credits, which can be in the view or in the drawer.
+    fn can_read(test: &mut TestApp, text: &str) -> bool {
+        let column = test.app.rects.places.iter().find(|(name, _)| name == "lyrics" && test.app.drawer.is_none()).map(|(_, column)| column.center());
+        let pos = column.unwrap_or_else(|| on_top(test));
+        scrolled(test, pos, &|drawn| drawn.containing(text).last().copied()).is_some()
+    }
+
+    /// Clicks the topmost text with `label` in it. If there is none, it scrolls what lies on top.
     #[track_caller]
     fn choose(test: &mut TestApp, label: &str) -> Drawn {
-        let place = settled(test).containing(label).last().map(|text| text.center());
-        test.click(place.unwrap_or_else(|| panic!("there is no \"{label}\"")));
+        let top = on_top(test);
+        let place = scrolled(test, top, &|drawn| drawn.containing(label).last().copied());
+        test.click(place.unwrap_or_else(|| panic!("there is no \"{label}\"")).center());
         settled(test)
     }
 
@@ -200,12 +233,52 @@ mod tests {
         drawn
     }
 
-    fn settings_menu(test: &mut TestApp, entry: &str) -> Drawn {
-        from_menu(test, icons::GEAR, &[entry])
+    /// Where exactly `text` is in the element with this `name`.
+    fn in_element(test: &mut TestApp, name: &str, text: &str) -> Option<Pos2> {
+        let drawn = settled(test);
+        let area = test.app.rects.places.iter().find(|(own, _)| own == name)?.1;
+        drawn.texts(text).into_iter().map(|text| text.center()).find(|at| area.contains(*at))
     }
 
+    /// From the settings menu, or without it where a `nav` of words has the entry itself.
+    #[track_caller]
+    fn settings_menu(test: &mut TestApp, entry: &str) -> Drawn {
+        if let Some(at) = in_element(test, "nav", entry).filter(|_| entry != "Settings") {
+            test.click(at);
+            return settled(test);
+        }
+        match in_element(test, "nav", "Settings") {
+            Some(at) => {
+                test.click(at);
+                choose(test, entry)
+            }
+            None if settled(test).contains(icons::GEAR) => from_menu(test, icons::GEAR, &[entry]),
+            None if entry == "Settings" => from_menu(test, MORE, &["Settings", "Settings"]),
+            None => from_menu(test, MORE, &["Settings", entry]),
+        }
+    }
+
+    /// From the "…" menu, or without it where the drawing has a button or a place for it.
+    #[track_caller]
     fn more(test: &mut TestApp, entry: &str) -> Drawn {
-        from_menu(test, MORE, &[entry])
+        let icon = match entry {
+            "Queue" => icons::QUEUE,
+            "Shuffle" => icons::SHUFFLE,
+            "Repeat" => icons::REPEAT,
+            "Previous" => icons::SKIP_BACK,
+            "Next" => icons::SKIP_FORWARD,
+            "Add to Liked Songs" => icons::HEART,
+            own => own,
+        };
+        let direct = in_element(test, "controls", icon).or_else(|| in_element(test, "tabs", entry));
+        let foot = || test.app.rects.places.iter().find(|(name, _)| name == "foot").map(|(_, foot)| foot.left_bottom() + vec2(3.0, -3.0));
+        match direct.or_else(|| foot().filter(|_| entry == "Full-screen player")) {
+            Some(at) => {
+                test.click(at);
+                settled(test)
+            }
+            None => from_menu(test, MORE, &[entry]),
+        }
     }
 
     /// What it is, and how the app gets there. The answer is whether it did.
@@ -308,11 +381,13 @@ mod tests {
         }),
         ("lyrics", |test| {
             open_detail(test);
-            more(test, "Lyrics").contains("Beta")
+            more(test, "Lyrics");
+            can_read(test, "Beta")
         }),
         ("credits", |test| {
             open_detail(test);
-            more(test, "Credits").contains("Clara")
+            more(test, "Credits");
+            can_read(test, "Clara")
         }),
         ("a song in the queue", |test| {
             more(test, "Queue");
@@ -378,7 +453,15 @@ mod tests {
             test.app.position == 110.0
         }),
         ("the song's menu", |test| {
-            from_menu(test, MORE, &["Song", "Go to album"]);
+            match test.app.rects.places.iter().find(|(name, _)| name == "foot").map(|(_, foot)| foot.left_bottom() + vec2(3.0, -3.0)) {
+                Some(free) => {
+                    test.press(free, PointerButton::Secondary);
+                    choose(test, "Go to album");
+                }
+                None => {
+                    from_menu(test, MORE, &["Song", "Go to album"]);
+                }
+            }
             test.app.open_playlist.as_ref().is_some_and(|open| open.title == "Album 2")
         }),
     ];
@@ -386,20 +469,49 @@ mod tests {
     #[test]
     fn the_smallest_theme_reaches_everything() {
         type Start = fn() -> TestApp;
-        let themes: [(&str, Start); 4] = [
+        let themes: [(&str, Start); 6] = [
             ("smallest", smallest),
+            ("a nav with nothing but the settings", || with(&with_text_nav("nav", "\"300\"", "\"settings\""), WINDOW)),
+            ("a nav with nothing", || with(&with_text_nav("settings\nnav", "\"44\", \"300\"", ""), WINDOW)),
             ("squeezed", || squeezed(WINDOW)),
             ("high lines", || smallest().in_font(sized_boxes(500, 2000))),
             ("wide letters", || smallest().in_font(sized_boxes(1000, 1200))),
         ];
         for (theme, start) in themes {
-            let reached = |function: &Function| {
-                let mut test = start();
-                test.app.cfg.repeat = RepeatMode::Off;
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| function.1(&mut test))).unwrap_or(false)
-            };
-            let missed: Vec<&str> = FUNCTIONS.iter().filter(|function| !reached(function)).map(|(name, _)| *name).collect();
-            assert!(missed.is_empty(), "{theme}: {} of {} cannot be reached: {missed:?}", missed.len(), FUNCTIONS.len());
+            assert_eq!(missed(start), [""; 0], "{theme}");
+        }
+    }
+
+    /// What cannot be reached in the app as `start` gives it.
+    fn missed(start: impl Fn() -> TestApp) -> Vec<&'static str> {
+        let reached = |function: &Function| {
+            let mut test = start();
+            test.app.cfg.repeat = RepeatMode::Off;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| function.1(&mut test))).unwrap_or(false)
+        };
+        FUNCTIONS.iter().filter(|function| !reached(function)).map(|(name, _)| *name).collect()
+    }
+
+    #[test]
+    fn nothing_is_lost_in_flood() {
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(480.0, 300.0)] {
+            assert_eq!(missed(|| flood(window)), [""; 0], "{window:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_nav_loses_nothing_whatever_it_shows() {
+        let parts = ["home", "search", "playlists", "settings", "library"];
+        for shown in 0..32_usize {
+            let show: Vec<String> = parts.iter().enumerate().filter(|(i, _)| shown & (1 << i) != 0).map(|(_, part)| format!("\"{part}\"")).collect();
+            let show = show.join(", ");
+            // The file has to have the settings somewhere.
+            let has_settings = shown & 0b1000 != 0;
+            let (rows, others) = if has_settings { ("nav", "") } else { ("settings\nnav", "\"44\", ") };
+            for height in [30, 60, 100, 300] {
+                let design = with_text_nav(rows, &format!("{others}\"{height}\""), &show);
+                assert_eq!(missed(|| with(&design, WINDOW)), [""; 0], "{show} in {height}");
+            }
         }
     }
 
@@ -1062,7 +1174,7 @@ mod tests {
             assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Text), in_detail));
 
             let test = shown("rows = [\"40\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntabs\nlyrics\ncontrols\n\"\"\"");
-            assert_eq!(test.app.rects.missing.of_the_views(), [false; 4], "{in_detail}");
+            assert_eq!(test.app.rects.missing.of_the_views(), [false; 5], "{in_detail}");
         }
     }
 
@@ -1158,6 +1270,31 @@ mod tests {
         test.frame(vec![Event::Text("neon".into())]);
         assert!(!test.app.now_open);
         assert_eq!(test.app.search_query, "neon", "it goes to the field of the main view");
+    }
+
+    #[test]
+    fn what_a_nav_leaves_out_is_missing() {
+        let missing = |rows: &str, heights: &str, show: &str, window: Vec2| {
+            let test = with(&with_text_nav(rows, heights, show), window);
+            let missing = &test.app.rects.missing;
+            (missing.nav, missing.settings, missing.settings_in_nav)
+        };
+        for (show, is_missing) in [
+            ("\"home\", \"search\", \"playlists\", \"settings\", \"library\"", false),
+            ("\"home\", \"playlists\"", false),
+            ("\"home\", \"library\"", true),
+            ("\"playlists\", \"library\"", true),
+            ("", true),
+        ] {
+            assert_eq!(missing("settings\nnav", "\"44\", \"300\"", show, WINDOW), (is_missing, false, false), "{show}");
+        }
+        assert_eq!(missing("nav", "\"300\"", "\"home\", \"settings\"", WINDOW), (true, true, true));
+        // Without room for them, the settings are in the "…" menu.
+        for (rows, heights, show) in [("nav", "\"30\"", "\"settings\""), ("settings\nnav", "\"2\", \"300\"", "\"home\"")] {
+            let mut test = with(&with_text_nav(rows, heights, show), WINDOW);
+            assert!(test.app.rects.missing.settings && !test.app.rects.missing.settings_in_nav, "{rows}");
+            assert!(more(&mut test, "Settings").contains("Sign out"), "{rows}");
+        }
     }
 
     #[test]

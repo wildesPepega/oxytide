@@ -6,6 +6,7 @@ mod jam_view;
 mod pieces;
 mod settings_kit;
 mod settings_view;
+mod sight;
 #[cfg(test)]
 mod test_app;
 mod theme_folder;
@@ -34,11 +35,13 @@ use crate::link;
 use crate::nav::shuffle_with;
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, SearchResults, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
+use crate::pulse::Pulse;
 use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 use pieces::{beside, HEADER_HEIGHT};
+use sight::Sight;
 
 const COVER_ROW: u32 = 160;
 const COVER_NOW: u32 = 320;
@@ -329,6 +332,9 @@ pub struct App {
     /// The open window's Wayland surface, and a token to bring it to the front with.
     #[cfg(target_os = "linux")]
     surface: Option<crate::activation::Surface>,
+    /// Goes before the surface does.
+    #[cfg(target_os = "linux")]
+    frame_watch: Option<crate::activation::FrameWatch>,
     /// The surface of the window just closed to the tray, until it is off the screen.
     #[cfg(target_os = "linux")]
     closed_surface: Option<crate::activation::Surface>,
@@ -392,6 +398,11 @@ pub struct App {
     large_text: pieces::LargeText,
     /// How the page shows its songs.
     rows: Rows,
+    /// The size of the page's name, if the file has one.
+    name_size: Option<f32>,
+    /// How far from the left the flood reaches: to the place in the song. `None` in a view without one.
+    front: Option<f32>,
+    flooded: pieces::Flooded,
 
     devices: Vec<OutputDevice>,
     settings_open: bool,
@@ -444,6 +455,8 @@ pub struct App {
     system: System,
     /// The window is hidden (in the tray).
     window_hidden: bool,
+    minimized: sight::Minimized,
+    sight: Sight,
     /// When the last frame began.
     frame_at: Instant,
     /// When the window was hidden last.
@@ -463,6 +476,8 @@ pub struct App {
     drawer_lyrics: crate::lyrics::View,
     viz: [f32; VIZ_BARS],
     viz_ref: f32,
+    /// Bass and bands, by the time since [`crate::audio::epoch`] at which they are heard.
+    pulse: Pulse,
     design: Arc<Design>,
     fonts: theme_fonts::ThemeFonts,
     /// Where this frame has drawn what other things keep to.
@@ -492,6 +507,8 @@ pub struct App {
     requested: HashSet<String>,
     /// Colours sampled from each loaded cover, used for the wallpaper.
     cover_colors: Lru<String, color::CoverColors>,
+    /// The cover of a next song that was decoded for its colours last.
+    colors_tried: Option<String>,
     /// Tiny blurred copies of covers, stretched behind the UI.
     blur_tex: Lru<String, TextureHandle>,
     /// The wallpaper colours currently shown (eased towards the song's).
@@ -501,6 +518,8 @@ pub struct App {
     bg_glide: ui::Glide<[Color32; 3]>,
     /// Only while a theme with three colours is in use.
     duo_glide: Option<ui::Glide<color::Duo>>,
+    /// The song of the last frame.
+    drawn_song: Option<u64>,
     /// The three colours of the file and the palette of the cover, and what came of them.
     own_duo: Option<(color::Duo, Option<[Color32; 3]>, color::Duo)>,
     /// What the large cover's reflection consists of, eased like the others.
@@ -642,6 +661,8 @@ impl App {
             #[cfg(target_os = "linux")]
             surface: None,
             #[cfg(target_os = "linux")]
+            frame_watch: None,
+            #[cfg(target_os = "linux")]
             closed_surface: None,
             window_opened: Instant::now(),
             #[cfg(target_os = "linux")]
@@ -682,6 +703,9 @@ impl App {
             seek_drag: None,
             large_text: pieces::LargeText::default(),
             rows: Rows::Text,
+            name_size: None,
+            front: None,
+            flooded: pieces::Flooded::default(),
             devices: Vec::new(),
             settings_open: false,
             import: None,
@@ -710,6 +734,7 @@ impl App {
             drawer_lyrics: crate::lyrics::View::default(),
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
+            pulse: Pulse::default(),
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
             rects: pieces::PieceRects::default(),
@@ -731,6 +756,8 @@ impl App {
             cover_preview: None,
             system: System::new(),
             window_hidden: false,
+            minimized: sight::Minimized::default(),
+            sight: Sight::Full,
             frame_at: Instant::now(),
             hidden_at: Instant::now(),
             quitting: false,
@@ -746,11 +773,13 @@ impl App {
             textures: Textures::new(TEXTURE_BYTES),
             requested: HashSet::new(),
             cover_colors: Lru::new(METADATA_ENTRIES),
+            colors_tried: None,
             blur_tex: Lru::new(BACKDROPS),
             bg_colors: color::DEFAULT_PALETTE,
             theme_glide: ui::Glide::new(theme::Song::default()),
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             duo_glide: None,
+            drawn_song: None,
             own_duo: None,
             cover_ends: color::any_cover(),
             ends_glide: ui::Glide::new(color::any_cover()),
@@ -999,10 +1028,7 @@ impl App {
                     }
                     // without a window there is nothing to show it in
                     let Some(ctx) = self.egui_ctx.clone() else { continue };
-                    self.make_wallpaper(&url, &rgba, width, height);
-                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                    let texture = ctx.load_texture(&url, image, egui::TextureOptions::LINEAR);
-                    self.insert_texture(&url, texture);
+                    self.cover_arrived(&ctx, &url, &rgba, [width, height]);
                 }
                 Ev::Artist(page) => {
                     let id = page.artist.id;
@@ -1175,6 +1201,7 @@ impl App {
                     self.duration = duration;
                     self.position = 0.0;
                     self.position_at = Instant::now();
+                    self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
                     self.now_signal = Some(Signal { codec, rate, channels, bits, loudness, out_rate, out_format });
@@ -1600,6 +1627,7 @@ impl App {
         // a song that is picked up again shows its old position while it loads, not 0:00
         self.position = self.start_seek.unwrap_or(0.0);
         self.position_at = Instant::now();
+        self.forget_seek();
         self.duration = f64::from(track.duration);
         if self.jam.is_none() {
             self.playing = play;
@@ -1896,6 +1924,7 @@ impl App {
     }
 
     fn seek(&mut self, pos: f64) {
+        self.note_seek(pos);
         if self.in_jam() {
             return self.jam_seek(pos);
         }
@@ -2250,12 +2279,12 @@ impl App {
             Some((h, at)) if h == id => at,
             _ => {
                 self.hover = Some((id, Instant::now()));
-                ctx.request_repaint_after(HOVER_PREPARE);
+                ui::repaint_in(ctx, HOVER_PREPARE);
                 return;
             }
         };
         if since.elapsed() < HOVER_PREPARE {
-            ctx.request_repaint_after(HOVER_PREPARE.saturating_sub(since.elapsed()));
+            ui::repaint_in(ctx, HOVER_PREPARE.saturating_sub(since.elapsed()));
             return;
         }
         self.prepared.retain(|(_, at)| at.elapsed() < PREPARED_AGAIN);
@@ -2305,6 +2334,21 @@ impl App {
             }
             self.request_cover(&url);
         }
+        // at most one cover in a frame, and that of the song that plays goes first
+        if self.has_duo() && !self.ensure_wallpaper() && self.frame_at.elapsed() < SYNC_DECODE_TIME {
+            self.learn_next_colors(|url| {
+                // the demo keeps no covers on the disk
+                #[cfg(debug_assertions)]
+                if crate::demo::enabled() {
+                    return Some(crate::demo::cover_art(url, COVER_NOW));
+                }
+                crate::net::cached_cover(url).and_then(|bytes| crate::net::decode_cover(&bytes))
+            });
+        }
+    }
+
+    fn has_duo(&self) -> bool {
+        matches!(self.design.colors, Colors::Duo { .. })
     }
 
     /// Where the animated cover of a track comes from, if its album has one.
@@ -2337,18 +2381,37 @@ impl App {
     }
 
     /// The cover may have been loaded before it became the current one: build
-    /// its backdrop from the disk cache then.
-    fn ensure_wallpaper(&mut self) {
-        let Some(url) = self.wallpaper_url() else { return };
+    /// its backdrop from the disk cache then. Answers whether it had to be decoded.
+    fn ensure_wallpaper(&mut self) -> bool {
+        let Some(url) = self.wallpaper_url() else { return false };
         if self.wall_tried.len() > 256 {
             self.wall_tried.clear();
         }
         if self.blur_tex.contains_key(&url) || !self.textures.contains_key(&url) || !self.wall_tried.insert(url.clone()) {
-            return;
+            return false;
         }
         if let Some(rgba) = crate::net::cached_cover(&url).and_then(|b| crate::net::decode_cover(&b)) {
             self.make_wallpaper(&url, rgba.as_raw(), rgba.width() as usize, rgba.height() as usize);
         }
+        true
+    }
+
+    fn next_cover(&self) -> Option<String> {
+        let (next, _) = self.peek_next()?;
+        self.queue.get(next)?.cover_url(COVER_NOW)
+    }
+
+    /// The picture of the next song can be there since before it was the next one. Then it is decoded
+    /// once more for its colours, which have to be known when the song starts.
+    fn learn_next_colors(&mut self, decode: impl FnOnce(&str) -> Option<image::RgbaImage>) {
+        let Some(url) = self.next_cover() else { return };
+        if self.cover_colors.contains_key(&url) || !self.textures.contains_key(&url) || self.colors_tried.as_ref() == Some(&url) {
+            return;
+        }
+        if let Some(rgba) = decode(&url) {
+            self.cover_colors.insert(url.clone(), color::CoverColors::from_rgba(rgba.as_raw(), rgba.width() as usize, rgba.height() as usize), 1);
+        }
+        self.colors_tried = Some(url);
     }
 
     fn request_cover(&mut self, url: &str) {
@@ -2363,12 +2426,7 @@ impl App {
                 if let Some(rgba) = crate::net::decode_cover(&bytes) {
                     self.sync_budget -= 1;
                     log::trace!("cover decoded in the frame");
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let pixels = rgba.as_raw();
-                    self.make_wallpaper(url, pixels, size[0], size[1]);
-                    let image = egui::ColorImage::from_rgba_unmultiplied(size, pixels);
-                    let texture = ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
-                    self.insert_texture(url, texture);
+                    self.cover_arrived(&ctx, url, rgba.as_raw(), [rgba.width() as usize, rgba.height() as usize]);
                     self.requested.insert(url.to_string());
                     ctx.request_repaint();
                     return;
@@ -2379,6 +2437,16 @@ impl App {
             log::trace!("cover asked of the network worker");
             self.net.send(Cmd::Image(url.to_string()));
         }
+    }
+
+    fn cover_arrived(&mut self, ctx: &egui::Context, url: &str, rgba: &[u8], size: [usize; 2]) {
+        if self.has_duo() && !self.cover_colors.contains_key(url) && self.next_cover().as_deref() == Some(url) {
+            self.cover_colors.insert(url.to_owned(), color::CoverColors::from_rgba(rgba, size[0], size[1]), 1);
+        }
+        self.make_wallpaper(url, rgba, size[0], size[1]);
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba);
+        let texture = ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
+        self.insert_texture(url, texture);
     }
 
     /// Keep a cover texture; covers that had to make room can be asked for again.
@@ -2620,11 +2688,19 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             self.surface = crate::activation::Surface::of(cc, cc);
+            self.frame_watch = self.surface.and_then(|surface| {
+                let ctx = cc.egui_ctx.clone();
+                // SAFETY: eframe calls `detach`, which drops the watch, before it closes this window
+                unsafe { crate::activation::FrameWatch::new(surface, move || ctx.request_repaint()) }
+                    .inspect_err(|e| log::warn!("could not ask whether the window can be seen: {e}"))
+                    .ok()
+            });
             // a window opened for a second instance comes to the front with its token
             self.activate_window();
         }
         self.window_wanted = false;
         self.window_hidden = false;
+        self.sight = Sight::Full;
         self.closing_to_tray = false;
         self.window_opened = Instant::now();
         self.frame_at = Instant::now();
@@ -2634,6 +2710,7 @@ impl App {
     pub fn detach(&mut self) {
         #[cfg(target_os = "linux")]
         {
+            self.frame_watch = None;
             let surface = self.surface.take();
             if self.closing_to_tray {
                 self.closed_surface = surface;
@@ -2653,6 +2730,7 @@ impl App {
         self.wall_tried.clear();
         self.cover_preview = None;
         self.cover3d = crate::cover3d::Cover3d::default();
+        self.flooded = pieces::Flooded::default();
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();
@@ -2910,7 +2988,7 @@ impl App {
                                 go_home = menu_item(ui, icons::HOUSE, "Home").clicked();
                                 open_library = menu_item(ui, icons::PLAYLIST, "Playlists").clicked();
                             }
-                            if self.rects.missing.search {
+                            if self.rects.missing.search_entry {
                                 search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
                             }
                             // the year in review: in December only
@@ -3146,7 +3224,7 @@ impl App {
         let wait = Duration::from_millis(350);
         let left = wait.saturating_sub(at.elapsed());
         if !left.is_zero() {
-            ctx.request_repaint_after(left);
+            ui::repaint_in(ctx, left);
             return;
         }
         self.search_pending = None;
@@ -3155,8 +3233,24 @@ impl App {
         }
     }
 
+    fn heading(&self, text: &str) -> RichText {
+        let heading = RichText::new(text).heading();
+        if let Some(size) = self.name_size { heading.size(size) } else { heading }
+    }
+
+    /// Whether a page adapts to a narrow room. In a theme without a `size` for its names it looks as it
+    /// always did, and runs out of the window.
+    fn page_adapts(&self) -> bool {
+        self.name_size.is_some()
+    }
+
+    /// `width`, or less if the page does not have it with `beside` next to it.
+    fn up_to(&self, ui: &egui::Ui, width: f32, beside: f32) -> f32 {
+        if self.page_adapts() { width.min(ui.available_width() - beside).max(80.0) } else { width }
+    }
+
     fn search_view(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Search");
+        ui.label(self.heading("Search"));
         ui.add_space(4.0);
         if self.rects.missing.search {
             self.page_search(ui);
@@ -3165,7 +3259,7 @@ impl App {
 
         if self.search_loading {
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui);
                 ui.label("Searching…");
             });
         }
@@ -3189,7 +3283,7 @@ impl App {
 
         // tabs
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        side_by_side(ui, self.page_adapts(), |ui| {
             for (tab, label, count) in [
                 (SearchTab::All, "All", usize::MAX),
                 (SearchTab::Tracks, "Tracks", results.tracks.len()),
@@ -3321,7 +3415,7 @@ impl App {
         }
 
         ui.horizontal(|ui| {
-            ui.heading("Home");
+            ui.label(self.heading("Home"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if action_button(ui, icons::ARROW_CLOCKWISE, "Refresh", false).clicked() {
                     self.playlists_loading = true;
@@ -3379,7 +3473,7 @@ impl App {
         if self.playlists_loading && self.playlists.is_empty() {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui);
                 ui.label("Loading playlists…");
             });
         }
@@ -3390,6 +3484,10 @@ impl App {
     }
 
     fn all_playlists(&self) -> Vec<Playlist> {
+        self.first_playlists_of_all(usize::MAX)
+    }
+
+    fn first_playlists_of_all(&self, most: usize) -> Vec<Playlist> {
         let mut all = vec![Playlist {
             uuid: LIKED_UUID.to_string(),
             title: "Liked Songs".to_string(),
@@ -3400,16 +3498,17 @@ impl App {
             }),
             ..Default::default()
         }];
-        all.extend(self.playlists.iter().cloned());
+        all.extend(self.playlists.iter().take(most.saturating_sub(1)).cloned());
         all
     }
 
-    /// The downloaded albums and playlists, as library entries.
-    fn downloaded_playlists(&self) -> Vec<Playlist> {
+    /// The first `most` of the downloaded albums and playlists, as library entries.
+    fn downloaded_playlists(&self, most: usize) -> Vec<Playlist> {
         self.downloads
             .collections()
             .iter()
             .filter(|c| c.kind != "tracks")
+            .take(most)
             .map(|c| Playlist {
                 uuid: c.id.clone(),
                 title: if c.kind == "liked" { "Liked Songs".into() } else { c.title.clone() },
@@ -3768,7 +3867,7 @@ impl App {
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add_space(8.0);
-                ui.label(ui::display(RichText::new(&open.title).size(24.0)));
+                ui.label(ui::display(RichText::new(&open.title).size(self.name_size.unwrap_or(24.0))));
                 if !open.creator.is_empty() {
                     ui.label(RichText::new(&open.creator).color(look().text_weak));
                 }
@@ -3781,7 +3880,7 @@ impl App {
                 let count = if rows.len() == open.tracks.len() { format!("{} tracks", open.tracks.len()) } else { format!("{} of {} tracks", rows.len(), open.tracks.len()) };
                 ui.label(RichText::new(count).color(look().text_weak).size(12.0));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                side_by_side(ui, self.page_adapts(), |ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
                     }
@@ -3805,7 +3904,7 @@ impl App {
 
         if open.loading {
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui);
                 ui.label("Loading tracks…");
             });
             return;
@@ -3854,7 +3953,9 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let hint = format!("{}  Filter songs", icons::MAGNIFYING_GLASS);
-            ui::glass_input(ui, egui::Id::new("list_filter"), &mut self.list_filter, &hint, 280.0, 1, 14.0);
+            // "Sort: Length" and the button that clears the field.
+            let width = self.up_to(ui, 280.0, 180.0);
+            ui::glass_input(ui, egui::Id::new("list_filter"), &mut self.list_filter, &hint, width, 1, 14.0);
             if !self.list_filter.is_empty() {
                 let clear = ui.add(egui::Button::new(RichText::new(icons::X).size(15.0).color(look().text_dim)).frame(false));
                 pointer_on_hover(&clear);
@@ -3899,7 +4000,7 @@ impl App {
                     self.toast("Download removed".into());
                 }
                 if saved < total {
-                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    ui::repaint_in(ui.ctx(), Duration::from_millis(500));
                 }
             }
             None => {
@@ -3959,7 +4060,7 @@ impl App {
         let Some(rewind) = self.rewind.clone() else {
             ui.horizontal(|ui| {
                 if self.rewind_loading {
-                    ui.spinner();
+                    ui::spinner(ui);
                     ui.label("Loading your listening activity…");
                 } else {
                     ui.label(RichText::new("No listening activity yet.").color(look().text_dim));
@@ -3968,20 +4069,42 @@ impl App {
             return;
         };
         let mut pick_year = None;
-        ui.horizontal(|ui| {
-            ui.label(ui::display(RichText::new(format!("Your {} in music", rewind.year)).size(26.0)));
-            if self.rewind_loading {
-                ui.spinner();
+        let mut year_pill = |ui: &mut egui::Ui, y: i32| {
+            if pill(ui, &y.to_string(), y == rewind.year, 58.0).clicked() && y != rewind.year {
+                pick_year = Some(y);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for y in rewind.years.iter().rev() {
-                    let label = y.to_string();
-                    if pill(ui, &label, *y == rewind.year, 58.0).clicked() && *y != rewind.year {
-                        pick_year = Some(*y);
-                    }
+        };
+        let size = self.name_size.unwrap_or(26.0);
+        let name = format!("Your {} in music", rewind.year);
+        let years_below = self.page_adapts() && {
+            let name = ui.painter().layout_no_wrap(name.clone(), egui::FontId::new(size, ui::display_family()), look().text);
+            name.size().x + rewind.years.len() as f32 * 66.0 + 40.0 > ui.available_width()
+        };
+        let name = ui::display(RichText::new(name).size(size));
+        if years_below {
+            ui.label(name);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for y in &rewind.years {
+                    year_pill(ui, *y);
+                }
+                if self.rewind_loading {
+                    ui::spinner(ui);
                 }
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                if self.rewind_loading {
+                    ui::spinner(ui);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for y in rewind.years.iter().rev() {
+                        year_pill(ui, *y);
+                    }
+                });
+            });
+        }
         if let Some(y) = pick_year {
             self.open_rewind(Some(y));
             return;
@@ -3990,9 +4113,12 @@ impl App {
 
         // the parts come in one after the other
         let age = self.rewind_since.elapsed().as_secs_f32();
-        let appear = |i: f32| ((age - i * 0.25) / 0.45).clamp(0.0, 1.0);
+        let grow = |i: f32| ((age - i * 0.25) / 0.45).clamp(0.0, 1.0);
+        // a picture that is half there would be a dark square in the flood
+        let is_flooded = look().is_flooded;
+        let appear = |i: f32| if is_flooded { grow(i).ceil() } else { grow(i) };
         if age < 3.5 {
-            ui.ctx().request_repaint();
+            ui::repaint_in(ui.ctx(), Duration::ZERO);
         }
         let top = rewind.top_artists();
         let total = rewind.streams();
@@ -4074,7 +4200,7 @@ impl App {
         ui.scope(|ui| {
             ui.multiply_opacity(appear(4.0));
             section_title(ui, "Month by month");
-            if let Some(m) = month_bars(ui, &rewind, self.rewind_month, appear(4.0)) {
+            if let Some(m) = month_bars(ui, &rewind, self.rewind_month, grow(4.0)) {
                 self.rewind_month = if self.rewind_month == Some(m) { None } else { Some(m) };
             }
             if let Some(month) = self.rewind_month.and_then(|m| rewind.months.iter().find(|x| x.month == m)) {
@@ -4115,7 +4241,7 @@ impl App {
         if !st.loaded {
             self.import = Some(st);
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui);
                 ui.label(RichText::new("Reading Spotify playlist…").color(l.text_dim));
             });
             return;
@@ -4141,12 +4267,13 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(ui::strong(RichText::new("IMPORT SPOTIFY PLAYLIST").size(11.5).color(l.accent)));
                 ui.add_space(2.0);
-                ui::glass_input(ui, egui::Id::new("import_title"), &mut st.title, "", 380.0, 1, 21.0);
+                let width = self.up_to(ui, 380.0, 0.0);
+                ui::glass_input(ui, egui::Id::new("import_title"), &mut st.title, "", width, 1, 21.0);
                 ui.add_space(4.0);
                 if done < total {
                     ui.add(
                         ui::progress(done as f32 / total.max(1) as f32)
-                            .desired_width(380.0)
+                            .desired_width(width)
                             .fill(l.accent),
                     );
                     ui.label(
@@ -4163,7 +4290,7 @@ impl App {
                     );
                 }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                side_by_side(ui, self.page_adapts(), |ui| {
                     let ready = done == total && selected > 0 && !st.title.trim().is_empty();
                     ui.add_enabled_ui(ready, |ui| {
                         if action_button(ui, icons::PLUS, &format!("Create as TIDAL playlist ({selected})"), true)
@@ -4184,11 +4311,9 @@ impl App {
         });
         if total >= 100 {
             ui.add_space(6.0);
-            ui.label(
-                RichText::new("Spotify returns at most 100 tracks – the playlist may be longer.")
-                    .size(12.5)
-                    .color(l.warn),
-            );
+            let note = "Spotify returns at most 100 tracks – the playlist may be longer.";
+            let note = if l.is_flooded { format!("{}  {note}", icons::WARNING) } else { note.to_owned() };
+            ui.label(RichText::new(note).size(12.5).color(l.warn));
         }
         ui.add_space(8.0);
         ui.separator();
@@ -4243,7 +4368,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(26.0);
                 ui.label(ui::strong(RichText::new("ARTIST").size(11.5).color(look().accent)));
-                ui.label(ui::display(RichText::new(&artist.name).size(34.0)));
+                ui.label(ui::display(RichText::new(&artist.name).size(self.name_size.unwrap_or(34.0))));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if !page.top_tracks.is_empty()
@@ -4261,7 +4386,7 @@ impl App {
 
         if page.top_tracks.is_empty() && !page.done {
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui::spinner(ui);
                 ui.label(RichText::new("Loading…").color(look().text_dim));
             });
         }
@@ -4375,7 +4500,7 @@ impl App {
         let time = ctx.input(|i| i.time) as f32;
         ui.painter().rect_filled(area, 0.0, look().background);
         login::backdrop(&ui.painter().with_clip_rect(area), area, time);
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ui::repaint_in(&ctx, Duration::from_millis(33));
 
         let rise = ctx.animate_bool_with_time(egui::Id::new("login-in"), true, 0.7);
         let column = egui::Rect::from_center_size(
@@ -4426,7 +4551,7 @@ impl App {
             ui.horizontal(|ui| {
                 let w = 200.0;
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                ui.spinner();
+                ui::spinner(ui);
                 ui.label(login::hint("Waiting for you to confirm…"));
             });
         } else {
@@ -4439,7 +4564,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let w = 170.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    ui.spinner();
+                    ui::spinner(ui);
                     ui.label(login::hint("Preparing connection…"));
                 });
             }
@@ -4458,7 +4583,9 @@ impl App {
         }
         // beside the settings button, on the side with the room for it
         let button = self.settings_place(ctx);
-        let (pos, side) = if button.center().x > ctx.screen_rect().center().x {
+        let (pos, side) = if self.rects.settings_is_a_word {
+            (egui::pos2(button.left(), ctx.screen_rect().top() + 2.0), egui::Align2::LEFT_TOP)
+        } else if button.center().x > ctx.screen_rect().center().x {
             (button.left_center() - egui::vec2(14.0, 0.0), egui::Align2::RIGHT_CENTER)
         } else {
             (button.right_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER)
@@ -4532,7 +4659,7 @@ impl App {
                 ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
             });
-        ctx.request_repaint();
+        ui::repaint_in(ctx, Duration::ZERO);
     }
 }
 
@@ -4643,12 +4770,22 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn draw(&mut self, ctx: &egui::Context) {
-        // no vsync there (see `main`): do not draw faster than a screen can show
-        if on_wayland() {
-            std::thread::sleep(FRAME_GAP.saturating_sub(self.frame_at.elapsed()));
+    fn follow_music(&mut self) {
+        #[cfg(debug_assertions)]
+        if crate::demo::is_silent() {
+            crate::demo::play(&mut self.pulse, self.current.as_ref().map_or(0, |track| track.id), self.position);
+            return;
         }
+        let now = self.frame_at.saturating_duration_since(crate::audio::epoch()).as_secs_f64();
+        self.pulse.follow(now, &self.eq_shared.take_runs());
+    }
+
+    fn draw(&mut self, ctx: &egui::Context) {
+        std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
+        self.front = None;
         self.frame_at = Instant::now();
+        self.find_sight(ctx);
+        ui::set_least_gap(ctx, Duration::ZERO);
         self.textures.next_frame();
         self.blur_tex.next_frame();
         #[cfg(debug_assertions)]
@@ -4680,10 +4817,11 @@ impl App {
             }
         }
         self.viz = if self.playing {
-            viz_bars(&self.eq_shared.spectrum(), &mut self.viz_ref, ctx.input(|i| i.stable_dt))
+            viz_bars(&self.eq_shared.spectrum(), &mut self.viz_ref, ui::frame_time(ctx))
         } else {
             [0.0; VIZ_BARS]
         };
+        self.follow_music();
         #[cfg(debug_assertions)]
         if self.shot.play {
             self.viz = [0.9, 0.55, 0.75, 0.4, 0.6];
@@ -4707,6 +4845,7 @@ impl App {
         // wallpaper: blurred cover + the palette of the current song
         let cover_url = self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW));
         let mut cover_colors = cover_url.as_ref().and_then(|u| self.cover_colors.get(u)).copied();
+        let colors_are_late = cover_url.is_some() && cover_colors.is_none();
         if cover_colors.is_some() {
             self.last_cover_colors = cover_colors;
         } else if cover_url.is_some() {
@@ -4753,7 +4892,6 @@ impl App {
         };
         // a theme with fixed colours has no blurred cover behind it
         let use_cover_backdrop = self.cfg.cover_backdrop && from_cover;
-        let dt = ctx.input(|i| i.stable_dt).min(0.1);
         // The colours glide to the next song's over as long as its cover transition (the
         // crossfade, if there is one) and start with the song, not when the cover arrives.
         let now = ctx.input(|i| i.time);
@@ -4767,8 +4905,18 @@ impl App {
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
+        let view = self.shown_view(&design);
+        let has_flood = self.user.is_some() && self.has_flood(view.background);
+        if has_flood {
+            ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
+        }
+        let song = self.current.as_ref().map(|track| track.id);
+        let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
-            let glide = self.duo_glide.get_or_insert_with(|| ui::Glide::new(goal));
+            // The flood of the last song runs out over the colours of the new one.
+            let glide = self.duo_glide.take().filter(|_| !(has_flood && is_new_song && !colors_are_late));
+            let glide = self.duo_glide.insert(glide.unwrap_or_else(|| ui::Glide::new(goal)));
+            let (secs, head) = if has_flood { (LATE_COLORS, 0.0) } else { (secs, head) };
             Look::duo(glide.at(now, goal, secs, head, color::lerp_duo), roles, &design.shape)
         } else {
             self.duo_glide = None;
@@ -4780,7 +4928,7 @@ impl App {
             ui::apply_visuals(ctx);
         }
         if moving {
-            ctx.request_repaint();
+            ui::repaint_in(ctx, Duration::ZERO);
         }
         self.ensure_wallpaper();
         // animated cover: its pictures also move the backdrop a little
@@ -4793,7 +4941,8 @@ impl App {
             ctx,
             self.current.as_ref().map(|t| t.id),
             video,
-            self.playing && !self.finished,
+            // a view with a flood does not show it
+            self.playing && !self.finished && self.sight() != Sight::Hidden && !has_flood,
             self.cover_flood_secs + 1.5,
             use_cover_backdrop,
         );
@@ -4810,13 +4959,12 @@ impl App {
             self.wall_t = 0.0;
         }
         if self.wall_t < 1.0 {
-            self.wall_t = (self.wall_t + dt / self.bg_glide.secs().max(0.8)).min(1.0);
-            ctx.request_repaint();
+            self.wall_t = (self.wall_t + ui::glide_time(ctx) / self.bg_glide.secs().max(0.8)).min(1.0);
+            ui::repaint_in(ctx, Duration::ZERO);
         }
         let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(eframe::egui::TextureHandle::id);
         let backdrop = use_cover_backdrop;
-        let view = self.shown_view(&design);
-        if let Background::Color(_) = view.background {
+        if let Background::Color(_) | Background::Flood = view.background {
             let ground = theme::window_ground(view.background);
             ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, ground.color);
         } else {
@@ -4830,7 +4978,7 @@ impl App {
                 ui::WallFx { fluid, time: now as f32 },
             );
             if fluid {
-                ctx.request_repaint_after(Duration::from_millis(33));
+                ui::repaint_in(ctx, Duration::from_millis(33));
             }
         }
 
@@ -4870,7 +5018,9 @@ impl App {
         } else {
             500
         };
-        ctx.request_repaint_after(Duration::from_millis(interval));
+        let interval = Duration::from_millis(interval);
+        let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
+        ui::repaint_in(ctx, of_flood.map_or(interval, |gap| gap.min(interval)));
     }
 }
 
@@ -4888,6 +5038,8 @@ const HOVERED_TRACK: &str = "oxytide-hovered-track";
 /// Covers on disk are decoded in the frame (no pop-in) only while the frame has not taken this long;
 /// the rest come from the network worker's threads.
 const SYNC_DECODE_TIME: Duration = Duration::from_millis(6);
+/// How many seconds a view with a flood takes for colours that were not known when their song started.
+const LATE_COLORS: f32 = 0.3;
 /// Blurred backdrops kept: the current one, the one fading out and a few for going back.
 const BACKDROPS: usize = 4;
 /// Small things kept per album, artist or cover (Discord details, pictures, palettes).
@@ -4926,8 +5078,6 @@ impl Textures {
     }
 }
 
-/// The shortest time between two frames on Wayland.
-const FRAME_GAP: Duration = Duration::from_micros(6_900);
 /// Windows can hide a window and show it again as it was, macOS hides the whole app; elsewhere
 /// going to the tray closes it. On both the tray icon needs the event loop, which a closed window
 /// would end.
@@ -5015,6 +5165,8 @@ fn paint_cover_r(
             egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
                 .corner_radius(radius)
                 .paint_at(ui, rect);
+            // where egui rounds it to
+            ui::note_cover(ui, egui::emath::GuiRounding::round_to_pixels(rect, ui.pixels_per_point()), radius);
         }
         None => {
             ui.painter().rect_filled(rect, radius, look().card_hover);
@@ -5300,13 +5452,15 @@ fn track_row(
     action: &mut Option<(Track, TrackAction)>,
 ) -> egui::Response {
     let l = look();
-    // the heights of the row, of its cover and of the artist, and the room above the title
-    let (height, cover_side, artist_height, above) = match ctx.rows {
-        Rows::Text => (54.0, 40.0, ui.spacing().interact_size.y, 7.0),
-        Rows::Covers => (46.0, 36.0, 17.0, 5.0),
+    let (rect, resp) = match ctx.rows {
+        Rows::Text => ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click()),
+        Rows::Covers => {
+            let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+            let row = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
+            ui.spacing_mut().item_spacing.y = gap;
+            row
+        }
     };
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
     // an open menu stays while its song scrolls out of view
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
         if ctx.rows == Rows::Text {
@@ -5326,82 +5480,15 @@ fn track_row(
         // the app gets the song ready in case it is clicked (see `prepare_hovered`)
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(HOVERED_TRACK), track.id));
     }
-    let painter = ui.painter();
-    if is_current {
-        ui::paint_current_row(painter, rect);
-    } else if hovered {
-        painter.rect_filled(rect, l.round(10.0), l.card);
-    }
     let mid = rect.center().y;
-    let num_pos = egui::pos2(rect.left() + 24.0, mid);
-    if is_current {
-        playing_bars(ui, num_pos, 16.0, l.accent, &ctx.bars, ctx.playing);
-    } else if hovered {
-        ui::paint_icon(painter, num_pos, icons::PLAY, 15.0, l.text, ui::fill_family());
-    } else {
-        painter.text(
-            num_pos,
-            egui::Align2::CENTER_CENTER,
-            format!("{number}"),
-            egui::FontId::proportional(12.5),
-            l.text_dim,
-        );
-    }
-    let cover_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 68.0, mid),
-        egui::Vec2::splat(cover_side),
-    );
-    paint_cover(ui, textures, url.as_deref(), cover_rect);
-
-    // wide rows get a separate album column
-    let text_left = rect.left() + 100.0;
-    let text_right = (rect.right() - 118.0).max(text_left + 1.0);
-    let wide = rect.width() > 720.0;
-    let title_right = if wide {
-        text_left + (text_right - text_left) * 0.58
-    } else {
-        text_right
+    let (artist, length_right, length_font) = match ctx.rows {
+        Rows::Text => (text_row(ui, textures, url.as_deref(), rect, number, track, is_current, hovered, ctx), rect.right() - 14.0, egui::FontId::monospace(12.5)),
+        Rows::Covers => (cover_row(ui, textures, url.as_deref(), &resp, track, is_current), rect.right(), egui::FontId::proportional(COVER_ROW_SMALL)),
     };
-    let text_rect = egui::Rect::from_min_max(
-        egui::pos2(text_left, rect.top() + above),
-        egui::pos2(title_right, rect.bottom() - above),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    child.spacing_mut().item_spacing.y = 1.0;
-    child.spacing_mut().interact_size.y = artist_height;
-    let title = RichText::new(&track.title).size(14.5);
-    let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
-    child.add(egui::Label::new(title).truncate());
-    if let Some(artist) = artist_links(&mut child, &track.artist_list(), |_, name| RichText::new(name).size(12.5).color(l.text_dim)) {
+    if let Some(artist) = artist {
         *action = Some((track.clone(), TrackAction::OpenArtist(artist)));
     }
-
-    if wide {
-        let album_rect = egui::Rect::from_min_max(
-            egui::pos2(title_right + 16.0, rect.top()),
-            egui::pos2(text_right, rect.bottom()),
-        );
-        let mut album_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(album_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        album_ui.add(
-            egui::Label::new(RichText::new(track.album_title()).size(12.5).color(l.text_dim)).truncate(),
-        );
-    }
-
-    ui.painter().text(
-        egui::pos2(rect.right() - 14.0, mid),
-        egui::Align2::RIGHT_CENTER,
-        track.duration_label(),
-        egui::FontId::monospace(12.5),
-        l.text_dim,
-    );
+    ui.painter().text(egui::pos2(length_right, mid), egui::Align2::RIGHT_CENTER, track.duration_label(), length_font, l.text_dim);
 
     // like heart (visible on hover or when liked)
     let liked = ctx.liked.contains(&track.id);
@@ -5436,6 +5523,128 @@ fn track_row(
     resp
 }
 
+/// The artist beside the title, and the length, in a row with `rows = "covers"`.
+const COVER_ROW_SMALL: f32 = 14.5;
+
+/// What lies left of the heart with `rows = "covers"`: the title and the artist on one line. Answers which
+/// artist was clicked.
+fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &egui::Response, track: &Track, is_current: bool) -> Option<Artist> {
+    const TITLE: f32 = 16.5;
+    const GAP: f32 = 9.0;
+    let l = look();
+    let (rect, mid) = (row.rect, row.rect.center().y);
+    paint_cover(ui, textures, cover, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, mid), egui::Vec2::splat(36.0)));
+
+    let artists = track.artist_list();
+    let small = |_: &egui::Ui, name: &str| RichText::new(name).size(COVER_ROW_SMALL).color(l.text_dim);
+    let (left, right) = (rect.left() + 50.0, rect.right() - 118.0);
+    let room = (right - left).max(1.0);
+    let for_title = (room - GAP - links_width(ui, &artists, small)).max(room * 0.6);
+    let title = RichText::new(&track.title).size(TITLE);
+    let title = if is_current { ui::strong(title.color(l.accent)) } else { title.color(l.text) };
+    let title = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Truncate), for_title, egui::TextStyle::Body);
+    let baseline = |galley: &egui::Galley| galley.rows.first().and_then(|row| row.glyphs.first()).map_or(galley.size().y, |glyph| glyph.pos.y);
+    let title_rect = egui::Rect::from_min_size(egui::pos2(left, mid - title.size().y / 2.0), title.size());
+    let line = title_rect.top() + baseline(&title);
+    ui.new_child(egui::UiBuilder::new().max_rect(title_rect)).add(egui::Label::new(title));
+    if row.hovered() {
+        underline(ui, title_rect);
+    }
+
+    let name = ui.painter().layout_no_wrap("A".into(), egui::FontId::proportional(COVER_ROW_SMALL), l.text_dim);
+    let top = line - baseline(&name);
+    let area = egui::Rect::from_min_max(egui::pos2(title_rect.right() + GAP, top), egui::pos2(right, top + name.size().y));
+    if !area.is_positive() {
+        return None;
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    child.spacing_mut().interact_size.y = area.height();
+    artist_links(&mut child, &artists, true, small)
+}
+
+/// What lies left of the heart with `rows = "text"`: the number, the cover, the title above the artist, and the
+/// album if there is room. Answers which artist was clicked.
+#[allow(clippy::too_many_arguments)]
+fn text_row(
+    ui: &mut egui::Ui,
+    textures: &Textures,
+    cover: Option<&str>,
+    rect: egui::Rect,
+    number: usize,
+    track: &Track,
+    is_current: bool,
+    hovered: bool,
+    ctx: &TrackCtx,
+) -> Option<Artist> {
+    let l = look();
+    let painter = ui.painter();
+    if is_current {
+        ui::paint_current_row(painter, rect);
+    } else if hovered {
+        painter.rect_filled(rect, l.round(10.0), l.card);
+    }
+    let mid = rect.center().y;
+    let num_pos = egui::pos2(rect.left() + 24.0, mid);
+    if is_current {
+        playing_bars(ui, num_pos, 16.0, l.accent, &ctx.bars, ctx.playing);
+    } else if hovered {
+        ui::paint_icon(painter, num_pos, icons::PLAY, 15.0, l.text, ui::fill_family());
+    } else {
+        painter.text(
+            num_pos,
+            egui::Align2::CENTER_CENTER,
+            format!("{number}"),
+            egui::FontId::proportional(12.5),
+            l.text_dim,
+        );
+    }
+    let cover_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 68.0, mid),
+        egui::vec2(40.0, 40.0),
+    );
+    paint_cover(ui, textures, cover, cover_rect);
+
+    // wide rows get a separate album column
+    let text_left = rect.left() + 100.0;
+    let text_right = (rect.right() - 118.0).max(text_left + 1.0);
+    let wide = rect.width() > 720.0;
+    let title_right = if wide {
+        text_left + (text_right - text_left) * 0.58
+    } else {
+        text_right
+    };
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top() + 7.0),
+        egui::pos2(title_right, rect.bottom() - 7.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.spacing_mut().item_spacing.y = 1.0;
+    let title = RichText::new(&track.title).size(14.5);
+    let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
+    child.add(egui::Label::new(title).truncate());
+    let artist = artist_links(&mut child, &track.artist_list(), false, |_, name| RichText::new(name).size(12.5).color(l.text_dim));
+
+    if wide {
+        let album_rect = egui::Rect::from_min_max(
+            egui::pos2(title_right + 16.0, rect.top()),
+            egui::pos2(text_right, rect.bottom()),
+        );
+        let mut album_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(album_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        album_ui.add(
+            egui::Label::new(RichText::new(track.album_title()).size(12.5).color(l.text_dim)).truncate(),
+        );
+    }
+    artist
+}
+
 /// The small mark of a song's download beside its length.
 fn download_mark(ui: &egui::Ui, center: egui::Pos2, status: Option<crate::download::Status>) {
     use crate::download::Status;
@@ -5455,7 +5664,7 @@ fn download_mark(ui: &egui::Ui, center: egui::Pos2, status: Option<crate::downlo
                 })
                 .collect();
             painter.add(egui::Shape::line(points, egui::Stroke::new(1.8_f32, l.accent)));
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            ui::repaint_in(ui.ctx(), Duration::from_millis(250));
         }
         Some(Status::Failed(why)) => {
             ui::paint_icon(painter, center, icons::WARNING_CIRCLE, 13.0, l.danger, egui::FontFamily::Proportional);
@@ -5494,23 +5703,50 @@ fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Opti
     resp.clicked().then_some(album)
 }
 
-/// Artist names as individual links; returns the artist that was clicked.
-fn artist_links<T: Into<egui::WidgetText>>(ui: &mut egui::Ui, artists: &[Artist], text: impl Fn(&egui::Ui, &str) -> T) -> Option<Artist> {
+fn text_width(ui: &egui::Ui, text: impl Into<egui::WidgetText>) -> f32 {
+    text.into().into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x
+}
+
+/// Of all [`artist_links`].
+fn links_width<T: Into<egui::WidgetText>>(ui: &egui::Ui, artists: &[Artist], text: impl Fn(&egui::Ui, &str) -> T) -> f32 {
+    let names: f32 = artists.iter().map(|artist| text_width(ui, text(ui, &artist.name))).sum();
+    names + artists.len().saturating_sub(1) as f32 * text_width(ui, text(ui, ", "))
+}
+
+/// Artist names as individual links; returns the artist that was clicked. Without room for all of them, the last
+/// one ends in "…" or, unless `with_dots`, where the room does.
+fn artist_links<T: Into<egui::WidgetText>>(
+    ui: &mut egui::Ui,
+    artists: &[Artist],
+    with_dots: bool,
+    text: impl Fn(&egui::Ui, &str) -> T,
+) -> Option<Artist> {
     let mut clicked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+        let with_dots = with_dots && links_width(ui, artists, &text) > ui.available_width() + 0.1;
         for (i, artist) in artists.iter().enumerate() {
             if i > 0 {
                 ui.label(text(ui, ", "));
             }
-            let resp = ui.add(egui::Label::new(text(ui, &artist.name)).sense(egui::Sense::click()));
+            let rest = if i + 1 < artists.len() { ", …" } else { "" };
+            let name = text_width(ui, text(ui, &artist.name));
+            let is_last = with_dots && name + text_width(ui, text(ui, rest)) > ui.available_width();
+            // Only a name that fits gets the rest: of a large text, `text` leaves out what cannot be seen, and it
+            // knows that only for the name alone.
+            let shown = if is_last && name <= ui.available_width() { text(ui, &format!("{}{rest}", artist.name)) } else { text(ui, &artist.name) };
+            let label = egui::Label::new(shown).sense(egui::Sense::click());
+            let resp = ui.add(if is_last { label.truncate() } else { label });
             pointer_on_hover(&resp);
             if resp.hovered() {
                 underline(ui, resp.rect);
             }
             if resp.clicked() {
                 clicked = Some(artist.clone());
+            }
+            if is_last {
+                break;
             }
         }
     });
@@ -5630,7 +5866,7 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
 /// The green-to-cyan "liked songs" tile with a heart.
 fn liked_art(ui: &mut egui::Ui, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    paint_liked_art(ui.painter(), rect, look().round(12.0), 0);
+    paint_liked_art(ui, rect, look().round(12.0), 0);
     resp
 }
 
@@ -5638,7 +5874,9 @@ fn liked_art(ui: &mut egui::Ui, size: f32) -> egui::Response {
 /// like every other cover (so hover overlays line up with it).
 /// `dim`: black overlay strength (0‥255), baked into the colours so it covers
 /// exactly the same area as the art, down to the last edge pixel.
-fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: egui::CornerRadius, dim: u8) {
+fn paint_liked_art(ui: &egui::Ui, rect: egui::Rect, radius: egui::CornerRadius, dim: u8) {
+    let painter = ui.painter();
+    ui::note_cover(ui, rect, radius);
     // the tile wears the colours of the wallpaper, so it follows the song like everything else
     let [a, mid, b] = ui::liked_colors();
     // colour at a point: bilinear blend of the four corner colours
@@ -5681,7 +5919,7 @@ fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: egui::Corn
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
     }
     painter.add(egui::Shape::mesh(mesh));
-    let heart = look().ink(look().on_accent, color_at(rect.center(), 0));
+    let heart = look().ink_on_cover(look().on_accent, color_at(rect.center(), 0));
     ui::paint_icon(painter, rect.center(), icons::HEART, rect.width() * 0.46, heart, ui::fill_family());
 }
 
@@ -5743,7 +5981,7 @@ fn playing_bars(ui: &egui::Ui, center: egui::Pos2, height: f32, color: Color32, 
         );
     }
     if live {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        ui::repaint_in(ui.ctx(), Duration::from_millis(33));
     }
 }
 
@@ -5786,6 +6024,10 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
     }
 }
 
+fn side_by_side(ui: &mut egui::Ui, wraps: bool, add: impl FnOnce(&mut egui::Ui)) {
+    if wraps { ui.horizontal_wrapped(add) } else { ui.horizontal(add) };
+}
+
 /// A square media card (album, playlist, mix) or a round one (artist).
 fn media_card(
     ui: &mut egui::Ui,
@@ -5803,12 +6045,14 @@ fn media_card(
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, img + 74.0), egui::Sense::click());
     pointer_on_hover(&resp);
     let hovered = ui.rect_contains_pointer(rect);
-    if hovered {
+    // In the flood there is no card, and the cover begins where the texts and song rows do.
+    let inset = if l.is_flooded { 0.0 } else { 16.0 };
+    if hovered && !l.is_flooded {
         ui.painter().rect_filled(rect, l.round(14.0), l.card);
     }
-    let art = egui::Rect::from_min_size(rect.min + egui::vec2(16.0, 14.0), egui::vec2(img, img));
+    let art = egui::Rect::from_min_size(rect.min + egui::vec2(inset, 14.0), egui::vec2(img, img));
     if liked {
-        paint_liked_art(ui.painter(), art, l.round(12.0), 0);
+        paint_liked_art(ui, art, l.round(12.0), 0);
     } else {
         paint_cover_r(ui, textures, url, art, if round { l.disc(img / 2.0) } else { l.round(12.0) });
     }
@@ -5826,8 +6070,8 @@ fn media_card(
     }
 
     let text_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 16.0, art.bottom() + 8.0),
-        egui::pos2(rect.right() - 12.0, rect.bottom() - 4.0),
+        egui::pos2(art.left(), art.bottom() + 8.0),
+        egui::pos2(art.right() + 4.0, rect.bottom() - 4.0),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -6099,6 +6343,8 @@ mod debug_shot {
 
     use eframe::egui;
 
+    use crate::ui;
+
     #[derive(Default)]
     pub struct Shot {
         pub path: Option<String>,
@@ -6291,9 +6537,11 @@ mod debug_shot {
                 }
             }
             if crate::demo::enabled() && self.shot.play && !self.shot.started_play && started.elapsed() > Duration::from_secs(3) {
-                // demo: queue what is on screen and stand in the middle of a song, without sound
+                // demo: queue what is on screen (`OXYTIDE_SHOT_PLAY=liked`: the liked songs) and stand in the
+                // middle of a song, without sound
                 self.shot.started_play = true;
                 let (uuid, tracks) = match &self.open_playlist {
+                    _ if std::env::var("OXYTIDE_SHOT_PLAY").is_ok_and(|v| v == "liked") => (super::LIKED_UUID.to_string(), crate::demo::tracks_for("liked")),
                     Some(open) => (open.uuid.clone(), open.tracks.clone()),
                     None => (super::LIKED_UUID.to_string(), Vec::new()),
                 };
@@ -6352,7 +6600,7 @@ mod debug_shot {
                 }
             }
             // without a real stream nothing feeds the meters: the demo moves them itself
-            let fake_meters = crate::demo::enabled() && self.playing && std::env::var_os("OXYTIDE_DEMO_STREAM").is_none();
+            let fake_meters = crate::demo::is_silent() && self.playing;
             if fake_meters {
                 // moving bars on the "playing" indicators
                 let t = started.elapsed().as_secs_f32();
@@ -6364,13 +6612,15 @@ mod debug_shot {
             let Some(path) = path else {
                 // no picture to take: frames only while the demo sets up or moves the meters
                 if fake_meters || !self.shot.prepared {
-                    ctx.request_repaint_after(Duration::from_millis(100));
+                    ui::repaint_in(ctx, Duration::from_millis(100));
                 }
                 return;
             };
             let wait = std::env::var("OXYTIDE_SHOT_WAIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(6);
             if !self.shot.requested && started.elapsed() > Duration::from_secs(wait) {
                 self.shot.requested = true;
+                // `OXYTIDE_SHOT_FLOOD=<folder>`: the same frame without and with the flood, and where it is
+                self.flooded.pictures = std::env::var_os("OXYTIDE_SHOT_FLOOD").map(Into::into);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
             let image = ctx.input(|i| {
@@ -6387,7 +6637,7 @@ mod debug_shot {
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ui::repaint_in(ctx, Duration::from_millis(100));
         }
     }
 }
@@ -6715,6 +6965,45 @@ mod tests {
         navigation_input(&mut input, |button| navigations.push(button));
         assert_eq!(input.events, ordinary);
         assert_eq!(navigations, [egui::PointerButton::Extra2, egui::PointerButton::Extra1]);
+    }
+
+    #[test]
+    fn the_gain_of_the_playing_bars_falls_equally_fast_however_often_they_are_drawn() {
+        let fallen = |frames: u32, step: f64| {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.open_songs(4);
+            // until what comes to an end by itself no longer draws at full speed
+            for _ in 0..60 {
+                test.frame(vec![]);
+            }
+            test.step = step;
+            test.app.viz_ref = -40.0;
+            for _ in 0..frames {
+                assert!(!test.frame(vec![]).repaint.is_zero(), "it is drawn at full speed");
+            }
+            -40.0 - test.app.viz_ref
+        };
+        let (often, seldom) = (fallen(20, 0.0165), fallen(10, 0.033));
+        assert!((often - 4.0 * 0.33).abs() < 0.01 && (often - seldom).abs() < 0.01, "{often} and {seldom} dB");
+        assert!(fallen(1, 0.5) <= 4.0 / 60.0 + 0.01, "it jumps after a pause");
+    }
+
+    #[test]
+    fn the_app_follows_the_music_without_drawing_more_often() {
+        let mut test = test_app::TestApp::new(egui::vec2(1080.0, 720.0));
+        test.open_songs(4);
+        // until what comes to an end by itself no longer draws at full speed
+        for _ in 0..60 {
+            test.frame(vec![]);
+        }
+        let now = crate::audio::epoch().elapsed().as_secs_f64();
+        for ago in [0.5, 0.45, 0.4, 0.35, 0.3, 0.25] {
+            test.app.eq_shared.add_run(crate::eq::Run { heard_at: now - ago, spectrum: [-20.0; crate::eq::SPEC_BINS] });
+        }
+        let repaint = test.frame(vec![]).repaint;
+        assert!(test.app.pulse.kick(0.25) > 0.3, "{}", test.app.pulse.kick(0.25));
+        // as the playing bars ask for it
+        assert!(repaint > Duration::from_millis(32), "{repaint:?}");
     }
 
     #[test]

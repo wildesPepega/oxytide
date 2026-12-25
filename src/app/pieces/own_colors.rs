@@ -4,17 +4,22 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{pos2, vec2, Color32, Event, Mesh, PointerButton, Pos2, Rect, Shape, TextureId, Vec2};
+use eframe::egui::epaint::ColorMode;
+use eframe::egui::{pos2, vec2, Color32, Event, Id, Mesh, PointerButton, Pos2, Rect, Shape, Stroke, TextureId, Vec2};
 
 use super::super::test_app::{song, Drawn, TestApp};
+use super::super::{DeviceCode, Dialog, ImportItem, ImportState, NowTab, SettingsTab, View as Page, LIKED_UUID};
+use super::tests::flood;
 use super::Drawer;
-use super::super::{DeviceCode, Dialog, NowTab, SettingsTab, View as Page};
+use crate::config::RepeatMode;
 use crate::jam::seal::SenderId;
-use crate::model::{ActivityMonth, CreditGroup, Lyrics, Rewind, SearchResults};
+use crate::model::{ActivityMonth, ArtistPage, CreditGroup, ImportTrack, Lyrics, Rewind, SearchResults};
+use crate::theme::color::tests::beside;
 use crate::theme::color::{contrast, ends_between, CoverColors, Duo, COMPARED, DEFAULT_PALETTE};
 use crate::theme::parts::Role;
 use crate::theme::read::{glass, read, Background, Design};
 use crate::theme::{file_look, look, mirror, window_ground, Ground, Look, Song};
+use crate::ui::icons;
 
 const WINDOW: Vec2 = vec2(1440.0, 900.0);
 const PAPER: &str = "dark = \"#f4efe6\"\nlight = \"#1b1a18\"\n";
@@ -41,7 +46,7 @@ fn with_cover(design: Design, palette: [Color32; 3]) -> TestApp {
     test
 }
 
-fn cover_arrives(test: &mut TestApp, palette: [Color32; 3]) {
+pub fn cover_arrives(test: &mut TestApp, palette: [Color32; 3]) {
     let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
     test.app.cover_colors.insert(cover, CoverColors { palette, ends: ends_between(ENDS) }, 1);
 }
@@ -364,6 +369,7 @@ fn themes() -> Vec<(&'static str, Design)> {
         ("Glass on white", glass("\"panel_clear\"", "\"#fff\"")),
         ("Glass on grey", glass("\"card\"", "\"#888\"")),
         ("board", read(include_str!("../../../examples/themes/board.toml")).unwrap()),
+        ("Flood", read(include_str!("../../theme/flood.toml")).unwrap()),
         ("paper", duo(&fixed(PAPER), role(Role::Background))),
         ("paper on a wallpaper", duo(&fixed(PAPER), Background::Fluid)),
         ("example", duo(&fixed("dark = \"#1b1030\"\nlight = \"#d9c8ff\""), role(Role::Background))),
@@ -377,6 +383,222 @@ fn themes() -> Vec<(&'static str, Design)> {
         ("thin black panels on a light wallpaper", panels("#f4efe6", "#1b1a18", "#000 40%")),
         ("black panels on a light wallpaper", panels("#f4efe6", "#1b1a18", "#000 50%")),
     ]
+}
+
+/// What can lie in the flood: everything but menus, dialogs, notes and the drawer.
+const FLOODED: &[Scene] = &[
+    ("home", |test| test.app.queue_open = true),
+    ("a card under the pointer", |test| point_at(test, "Evening")),
+    ("a button under the pointer", |test| point_at(test, "Refresh")),
+    ("songs", |test| {
+        test.open_songs(40);
+        test.app.liked_ids.extend([2, 3]);
+    }),
+    ("a song under the pointer", |test| {
+        test.open_songs(5);
+        point_at(test, "Song 1");
+    }),
+    ("an artist under the pointer", |test| {
+        test.open_songs(5);
+        point_at(test, "Artist 1");
+    }),
+    ("songs offline", |test| {
+        test.open_songs(5);
+        test.app.offline = true;
+    }),
+    ("liked songs", |test| {
+        test.open_songs(5);
+        test.app.open_playlist.as_mut().unwrap().uuid = LIKED_UUID.into();
+    }),
+    ("filtered songs", |test| {
+        test.open_songs(5);
+        test.app.list_filter = "Song 4".into();
+        settle(test);
+        test.ctx.memory_mut(|memory| memory.request_focus(Id::new("list_filter")));
+    }),
+    ("empty playlist", |test| test.open_songs(0)),
+    ("a playlist that loads", |test| {
+        test.open_songs(0);
+        test.app.open_playlist.as_mut().unwrap().loading = true;
+    }),
+    ("an empty search", |test| test.app.focus_search(&test.ctx)),
+    ("search", |test| {
+        test.app.view = Page::Search;
+        test.app.search_query = "neon".into();
+        test.app.last_query = "neon".into();
+        let albums = vec![song(3).album.unwrap()];
+        test.app.results = Some(SearchResults { tracks: vec![song(2), song(8)], albums, artists: song(4).artist_list(), playlists: test.app.playlists.clone() });
+    }),
+    ("artist", |test| {
+        test.app.view = Page::Artist;
+        test.app.current_artist = Some(7);
+        let page = ArtistPage { top_tracks: (1..=4).map(song).collect(), albums: vec![song(3).album.unwrap()], ..Default::default() };
+        test.app.artist_pages.insert(7, page, 1);
+    }),
+    ("import", |test| import(test, true)),
+    ("an import that loads", |test| import(test, false)),
+    ("rewind", |test| {
+        rewind(test);
+        test.app.rewind_month = Some(5);
+        test.app.rewind_since = Instant::now() - Duration::from_secs(10);
+    }),
+    ("the rewind appears", rewind),
+    ("a jam", |test| test.app.join_silent_jam()),
+    ("news", |test| test.app.today = || (2026, 12)),
+    ("nothing plays", |test| {
+        test.app.current = None;
+        test.app.queue.clear();
+    }),
+    ("every button is on", |test| {
+        test.app.cfg.shuffle = true;
+        test.app.cfg.repeat = RepeatMode::One;
+        test.app.liked_ids.insert(2);
+        test.app.cfg.volume = 0.0;
+        point_at(test, icons::PAUSE);
+    }),
+];
+
+fn point_at(test: &mut TestApp, text: &str) {
+    let at = settle(test).texts(text).last().unwrap_or_else(|| panic!("there is no {text:?}")).center();
+    test.frame(vec![Event::PointerMoved(at)]);
+}
+
+fn rewind(test: &mut TestApp) {
+    let artists = |month| vec![(song(month).artist_list().remove(0), 9), (song(month + 1).artist_list().remove(0), 5)];
+    let months = (1..=11).map(|month| ActivityMonth { year: 2026, month, title: "May".into(), streams: u64::from(month) * 40, artists: artists(u64::from(month)) });
+    test.app.view = Page::Rewind;
+    test.app.rewind = Some(Rewind { year: 2026, years: vec![2026, 2025], months: months.collect(), playlists: test.app.playlists.clone() });
+    test.app.rewind_since = Instant::now();
+}
+
+fn import(test: &mut TestApp, is_loaded: bool) {
+    let item = |id: u64, found: bool, sure: bool, checked: bool| ImportItem {
+        src: ImportTrack { title: format!("Song {id}"), artists: "Artist".into(), duration: 200 },
+        found: found.then(|| song(id)),
+        sure,
+        selected: sure,
+        checked,
+    };
+    let items = [(true, true, true), (true, false, true), (false, false, true), (false, false, false)].iter().cycle().take(100).enumerate();
+    let items = items.map(|(i, (found, sure, checked))| item(i as u64, *found, *sure, *checked)).collect();
+    test.app.view = Page::Import;
+    test.app.import = Some(ImportState { job: 1, cover: None, items, loaded: is_loaded, title: "Mix".into() });
+}
+
+/// The colours that a shape is painted in, but not the ones of a picture.
+fn painted_colours(shape: &Shape) -> Vec<Color32> {
+    let stroke = |stroke: &Stroke| if stroke.width > 0.0 { stroke.color } else { Color32::TRANSPARENT };
+    match shape {
+        Shape::Noop => vec![],
+        Shape::Rect(shape) if shape.brush.is_some() => vec![],
+        Shape::Rect(shape) => vec![shape.fill, stroke(&shape.stroke)],
+        Shape::Circle(shape) => vec![shape.fill, stroke(&shape.stroke)],
+        Shape::LineSegment { stroke: line, .. } => vec![stroke(line)],
+        Shape::Path(path) => match path.stroke.color {
+            ColorMode::Solid(color) if path.stroke.width > 0.0 => vec![path.fill, color],
+            ColorMode::Solid(_) => vec![path.fill],
+            ColorMode::UV(_) => panic!("a line in many colours"),
+        },
+        Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() => vec![],
+        Shape::Mesh(mesh) => mesh.vertices.iter().map(|corner| corner.color).collect(),
+        Shape::Text(text) => {
+            let own = |color: Color32| if color == Color32::PLACEHOLDER { text.fallback_color } else { text.override_text_color.unwrap_or(color) };
+            let sections = text.galley.job.sections.iter().map(|section| &section.format);
+            sections.flat_map(|format| [own(format.color), format.background, stroke(&format.underline)]).map(|color| color.gamma_multiply(text.opacity_factor)).collect()
+        }
+        // The flood: a shader paints it, over everything else.
+        Shape::Callback(_) => Vec::new(),
+        _ => panic!("{shape:?} is not looked at"),
+    }
+}
+
+/// The tile of the liked songs is painted like a page could paint a gradient of its own.
+fn is_liked_art(shape: &Shape) -> bool {
+    matches!(shape, Shape::Mesh(mesh) if mesh.texture_id == TextureId::default() && mesh.vertices.len() == 37 && (mesh.calc_bounds().width() - mesh.calc_bounds().height()).abs() < 0.1)
+}
+
+#[test]
+fn flood_draws_only_its_two_colours() {
+    let mut wrong = BTreeSet::new();
+    for window in [vec2(960.0, 600.0), vec2(1920.0, 1080.0)] {
+        for palette in [DEFAULT_PALETTE, BLUES] {
+            for (scene, set) in FLOODED {
+                let mut test = flood(window);
+                cover_arrives(&mut test, palette);
+                settle(&mut test);
+                set(&mut test);
+                test.frame(vec![]);
+                let drawn = test.frame(vec![]);
+                let duo = file_look().duo.expect("the look of a duo").apart();
+                let mut covers: Vec<Rect> = test.app.rects.places.iter().filter(|(name, _)| name == "cover").map(|(_, cover)| *cover).collect();
+                // They lie above the flood.
+                let notes = ["Offline · downloads play", "Pause (Space)"].map(|note| drawn.texts(note));
+                covers.extend(notes.iter().flatten().map(|note| note.expand2(vec2(40.0, 20.0))));
+                for (clip, shape) in flat(&drawn) {
+                    let whole = shape.visual_bounding_rect();
+                    let area = whole.intersect(clip);
+                    if !area.is_positive() || covers.iter().any(|cover| cover.contains(area.center())) {
+                        continue;
+                    }
+                    if is_liked_art(shape) {
+                        covers.push(whole);
+                        continue;
+                    }
+                    // What stands in for a picture is not one yet, but what lies on it is painted for one.
+                    if matches!(shape, Shape::Rect(square) if square.rect.width() > 100.0 && square.rect.width() == square.rect.height()) {
+                        covers.push(whole);
+                    }
+                    for color in painted_colours(shape) {
+                        let off = beside(duo, duo.dark.blend(color));
+                        if off > 2.0 {
+                            let what = if let Shape::Text(text) = shape { text.galley.text().to_owned() } else { format!("{area:?}") };
+                            wrong.insert(format!("{scene} in {window:?}: {color:?} is {off:.0} beside the line, {what}"));
+                        }
+                    }
+                }
+                let mut faint = unreadable(&drawn, READABLE_AS_PAINTED);
+                // The box of a song that was not found cannot be ticked.
+                faint.retain(|text| !text.contains(&format!("{:?}", icons::SQUARE)));
+                wrong.extend(report("flood", scene, &faint));
+            }
+        }
+    }
+    let wrong: Vec<_> = wrong.into_iter().collect();
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn the_pages_fit_beside_the_cover_of_flood() {
+    let mut wrong = BTreeSet::new();
+    for window in [vec2(960.0, 600.0), vec2(1000.0, 1200.0), vec2(700.0, 800.0), vec2(480.0, 800.0)] {
+        for (scene, set) in FLOODED {
+            let mut test = flood(window);
+            settle(&mut test);
+            set(&mut test);
+            let drawn = settle(&mut test);
+            let page = test.app.rects.places.iter().find(|(name, _)| name == "content").unwrap().1;
+            let on_page = |(clip, shape): (Rect, &Shape)| match shape {
+                Shape::Text(text) if page.expand(9.0).contains_rect(clip) && clip.intersects(text.visual_bounding_rect()) => {
+                    Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                }
+                _ => None,
+            };
+            let texts: Vec<(String, Rect)> = flat(&drawn).into_iter().filter_map(on_page).collect();
+            for (i, (text, rect)) in texts.iter().enumerate() {
+                if rect.right() > page.right() + 1.0 {
+                    wrong.insert(format!("{scene} in {window:?}: {text:?} ends {:.0} too far right", rect.right() - page.right()));
+                }
+                for (other, over) in &texts[i + 1..] {
+                    let shared = rect.intersect(*over);
+                    if shared.width() > 1.0 && shared.height() > 1.0 {
+                        wrong.insert(format!("{scene} in {window:?}: {text:?} and {other:?} lie on each other"));
+                    }
+                }
+            }
+        }
+    }
+    let wrong: Vec<_> = wrong.into_iter().collect();
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 fn report(theme: &str, scene: &str, found: &BTreeSet<String>) -> Vec<String> {

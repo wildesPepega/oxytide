@@ -112,10 +112,14 @@ Arrangement:
 - Middle: the current page (playlist, search, artist, home, import, Rewind).
   Song rows are 46 points high and have a square cover of 36 points, without
   dividers. The playing song is heavier.
-- Right, 30 vh wide: the cover, square, with the sung line below it.
+- Right, 30 vh wide: the cover, square, with the sung line below it. The column is
+  `clamp(100, 30vh, 30vw)`, so at most 30 vw, and the page keeps its room in a
+  narrow, high window.
 - Bottom third: the song title across the window, as large as fits into 93.6 % of
   the width and 25 vh of height. Below it the artist, the time and the controls.
   The time travels with the front inside the space between artist and controls.
+  The column of the controls is `clamp(200, 52vw, 415)`, so it gets narrower in a
+  small window.
   In a jam, a line with the number of listeners stands next to the artist and
   opens the jam panel.
 
@@ -299,8 +303,8 @@ amount = 1.0
 [main]
 background = "flood"
 padding = ["5vh", "3.2vw", "14", "3.2vw"]
-columns = ["190", "1fr", "30vh"]
-rows = ["30vh", "1fr", "auto"]
+columns = ["190", "1fr", "clamp(100, 30vh, 30vw)"]
+rows = ["clamp(100, 30vh, 30vw)", "1fr", "auto"]
 column_gap = "40"
 layout = """
 nav  content cover
@@ -311,7 +315,7 @@ foot foot    foot
 [main.foot]                 # a group: a drawing inside the drawing
 click = "detail"
 drag = "seek"
-columns = ["auto", "auto", "1fr", "auto"]
+columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
 rows = ["25vh", "48"]
 layout = """
 title  title  title title
@@ -328,8 +332,12 @@ show = ["jam"]
 [main.time]
 follow = "flood"            # moves with the front, inside its own cell
 
+[main.controls]
+style = "plain"             # "round" or "plain"
+
 [main.content]
 rows = "covers"             # "covers" or "text"
+size = 34                   # of the page's name
 
 [detail]
 background = "dark"
@@ -421,15 +429,15 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 
 | Name | Main | Detail | What it is |
 |------|:----:|:------:|------------|
-| `content` | required | | The current page |
+| `content` | required | | The current page. `size` is the size of the page's name, from 1 to 64 points and 25 if left out |
 | `nav` | yes | | Home, Search, Playlists, Settings and the library. `show` picks the parts. `style` is `text` (five playlists, and "Playlists" opens the wall) or `covers` (the whole library with "New playlist" and the downloads filter, collapsible, as today) |
 | `home`, `search`, `settings` | yes | yes | The single buttons and the search field |
 | `cover` | yes | yes | The cover, in the detail view with today's transitions, reflection and foil |
 | `title`, `artist`, `time` | yes | yes | Text; `size` is a number or `"fit"` |
 | `status` | yes | yes | Quality, crossfade, jam; `show` picks the parts |
-| `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue |
+| `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue. `style` is `round` (fields around the buttons, as in Glass) or `plain` (icons of 21 points in fields of 42, without circles) |
 | `seek` | yes | yes | The classic seek bar with times |
-| `lyrics` | yes | yes | `style` is `line` (the sung line in up to two rows, no room while nobody sings) or `column` (today's view) |
+| `lyrics` | yes | yes | `style` is `line` (the sung line in as many rows as fit, no room while nobody sings; an `auto` row asks for two at most) or `column` (today's view) |
 | `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
 | `relief`, `timeline`, `levels` | | yes | As described above |
 | `tabs` | | yes | Lyrics text and credits. `style` is `switch` (as today, for a `lyrics` column beside it) or `drawer` |
@@ -441,6 +449,10 @@ points. A view with its narrow drawings has at most two pairs of font and size
 above 100, because egui keeps the letters of every font and size in one texture.
 `background` in `[main]` and `[detail]` is a colour, `flood` (main only), `cover`
 (the blurred cover) or `fluid` (today's drifting gradient).
+
+`effects = true` on a `cover` does nothing in a view with the flood and gives a
+warning. The tilted cover reaches beyond its area and would need a hole in the
+flood that changes with every frame.
 
 A theme can make that texture at most 4096 × 4096 pixels large, and some graphics
 cards allow less. Before Oxytide draws a view, it works out how much room the
@@ -504,6 +516,8 @@ its colours are exactly the current ones. `flood` as a background needs `duo`.
 
 Text colours are moved towards black or white until their contrast to the ground
 below them is at least 4.5. For Flood this is checked on both sides of the front.
+If `dark` and `light` are too close for that, `light` is moved away from `dark`
+first.
 A translucent background over the wallpaper gets more opaque where no text colour
 could be read on it otherwise.
 
@@ -582,7 +596,11 @@ does not use them. "Match the interface to the cover" stays and turns
   and only turns with the mouse, and the timeline still runs.
 - Full: up to 60 frames per second in the detail view and 30 in the main view.
   Mouse movement draws at most 60. egui draws on every movement, and in the probe
-  that went up to 144.
+  that went up to 144. In a view with the flood the app therefore waits until
+  1/60 second has passed since the last frame, which also limits scrolling and
+  typing there.
+- Calm draws as often as Full, because the straight front still moves on with the
+  song.
 - egui takes 1/60 second off every interval passed to `request_repaint_after`. A
   helper adds it back, and all timed redraws go through that helper.
 - Window visible but without focus: 30 and 15 frames.
@@ -632,6 +650,13 @@ but the two colours and their mixes, so in Flood:
 The front's smooth edge comes from the shader, which gets the front as 129 `x`
 values. The mesh only leaves out the covers.
 
+A hole in the mesh has a rectangle, a corner radius and a clip rectangle. A cover
+that is cut off by scrolling needs the last one: it has round corners only where
+its own corners can be seen. Round corners are part of the outline of the hole,
+with as many parts as egui uses for the cover itself, so both have the same edge.
+The two edges are smoothed on their own, and a thin dark line stays visible
+between them inside the flood. Flood itself has square covers.
+
 **Opening the detail view.** While it opens or closes, draw the main view with its
 flood, copy the framebuffer in the same way, draw the detail view over it, and
 draw the copy on top outside the opening. The copy is taken anew for every frame.
@@ -652,10 +677,12 @@ While zooming, scale them too instead of laying out the text at every size,
 because each new size fills egui's font texture. For the same reason the title's
 fitted size is rounded to steps of 4 points.
 
-**Live values.** Run the analyser every 1024 samples and smooth between two
-results in the interface. The bass value is kept for 0.77 seconds for the rings.
-The equaliser page and the WinAMP look read the same analyser and must look the
-same as before, so its smoothing factors, which apply per run, are adjusted.
+**Live values.** Run the analyser every 1024 samples, and every 2048 from
+88.2 kHz on, where that is often enough. Smooth between two results in the
+interface. The bass value is kept for 0.77 seconds for the rings. The equaliser
+page and the WinAMP look read the same analyser and must look the same as before,
+so they keep a value of their own every 2048 samples. The smoothing for the front
+depends on time and is equally fast at every sample rate.
 
 **Structure.** `src/app.rs` has more than 7,500 lines. New code goes into its own
 modules:

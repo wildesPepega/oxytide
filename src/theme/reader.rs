@@ -16,8 +16,8 @@ pub const GRID_KEYS: &[&str] = &["layout", "columns", "rows", "column_gap", "row
 pub const STYLE_KEYS: &[&str] =
     &["background", "radius", "border", "border_color", "padding", "align", "valign", "click", "drag"];
 pub const TEXT_KEYS: &[&str] = &["color", "font", "size"];
-const OPTION_KEYS: &[&str] = &["show", "buttons", "effects", "style"];
-const LATER_KEYS: &[&str] = &["follow", "playhead"];
+const OPTION_KEYS: &[&str] = &["show", "buttons", "effects", "style", "follow"];
+const LATER_KEYS: &[&str] = &["playhead"];
 
 pub type Read<T> = Result<T, Problem>;
 
@@ -176,7 +176,7 @@ impl<'a> Section<'a> {
     }
 
     /// The view that this is one of the parts of. All of them are written side by side, whatever is in what.
-    fn view(&self) -> Option<&str> {
+    pub fn view(&self) -> Option<&str> {
         let (view, _) = self.path.trim_start_matches('[').split_once('.')?;
         ["main", "detail"].contains(&view).then_some(view)
     }
@@ -275,13 +275,10 @@ impl<'a> Reader<'a> {
         Ok(list.iter().map(|value| Entry { value, ..entry }).collect())
     }
 
-    fn pick(&self, entry: Entry<'a>, words: &[&str], later: &[&str]) -> Read<usize> {
+    fn pick(&self, entry: Entry<'a>, words: &[&str]) -> Read<usize> {
         let text = self.string(entry)?;
         if let Some(at) = words.iter().position(|word| *word == text) {
             return Ok(at);
-        }
-        if later.contains(&text) {
-            return Err(self.later(entry.value_at(), text));
         }
         let quoted: Vec<String> = words.iter().map(|word| format!("\"{word}\"")).collect();
         let choice = match quoted.split_last() {
@@ -291,15 +288,15 @@ impl<'a> Reader<'a> {
         Err(self.problem(entry.value_at(), format!("\"{text}\" is not a value of \"{}\", use {choice}", entry.key)))
     }
 
-    pub fn word<T: Word>(&self, entry: Entry<'a>, later: &[&str]) -> Read<T> {
+    pub fn word<T: Word>(&self, entry: Entry<'a>) -> Read<T> {
         let words: Vec<&str> = words_of::<T>().collect();
-        Ok(T::WORDS[self.pick(entry, &words, later)?].1)
+        Ok(T::WORDS[self.pick(entry, &words)?].1)
     }
 
-    pub fn words<T: Word + PartialEq>(&self, entry: Entry<'a>, later: &[&str]) -> Read<Vec<T>> {
+    pub fn words<T: Word + PartialEq>(&self, entry: Entry<'a>) -> Read<Vec<T>> {
         let mut list = Vec::new();
         for item in self.items(entry)? {
-            let word = self.word(item, later)?;
+            let word = self.word(item)?;
             if list.contains(&word) {
                 let text = format!("\"{}\" is in \"{}\" twice", self.string(item)?, entry.key);
                 return Err(self.problem(item.value_at(), text));
@@ -348,8 +345,8 @@ impl<'a> Reader<'a> {
 
     pub fn placement(&self, section: &Section<'a>, valign: Align) -> Read<([Length; 4], Align, Align)> {
         let padding = section.get("padding").map_or(Ok([Length::Points(0.0); 4]), |entry| self.padding(entry))?;
-        let align = section.get("align").map_or(Ok(Align::Start), |entry| self.word(entry, &[]))?;
-        let valign = section.get("valign").map_or(Ok(valign), |entry| self.word(entry, &[]))?;
+        let align = section.get("align").map_or(Ok(Align::Start), |entry| self.word(entry))?;
+        let valign = section.get("valign").map_or(Ok(valign), |entry| self.word(entry))?;
         Ok((padding, align, valign))
     }
 

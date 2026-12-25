@@ -26,6 +26,7 @@ const TOO_LARGE: &[&str] = &["100001", "3e38", "1e39", "inf", "10001vw", "3e38vh
 const COVERS: &[&str] = &["0", "1", "56", "620", "9999", "80%", "clamp(180, 5%, 620)", "clamp(90vw, 5, 3vh)"];
 const FONTS: &[&str] = &["text", "strong", "display"];
 const BUTTONS: &[&str] = &["shuffle", "previous", "next", "repeat", "like", "volume", "queue"];
+const PARTS: &[&str] = &["home", "search", "playlists", "settings", "library"];
 const DRAWERS: &[Option<Drawer>] =
     &[None, None, Some(Drawer::Queue), Some(Drawer::Jam), Some(Drawer::Text), Some(Drawer::Credits), Some(Drawer::Library)];
 const WINDOWS: &[Vec2] = &[
@@ -144,7 +145,7 @@ impl Random {
         top
     }
 
-    fn element(&mut self, view: &str, name: &str, texts: &[(f32, &str)], fitted: &[String]) -> String {
+    fn element(&mut self, view: &str, name: &str, texts: &[(f32, &str)], fitted: &[String], floods: bool) -> String {
         let is_fitted = fitted.iter().any(|fitted| fitted == name);
         let (size, font) = self.pick(texts);
         let font = if is_fitted || size <= 100.0 { self.pick(FONTS) } else { font };
@@ -152,7 +153,14 @@ impl Random {
         let text = format!("size = {size}\nfont = \"{font}\"\ncolor = \"text 50%\"\n");
         let own = match name.split('-').next().unwrap() {
             "cover" => format!("size = \"{}\"\neffects = {}\n", self.pick(COVERS), self.one_in(2)),
+            "time" if floods && self.one_in(2) => format!("{text}follow = \"flood\"\n"),
             "title" | "artist" | "time" => text,
+            "nav" if self.one_in(2) => {
+                let mut parts = PARTS.to_vec();
+                self.shuffle(&mut parts);
+                parts.truncate(1 + self.below(PARTS.len()));
+                format!("style = \"text\"\nshow = {parts:?}\n")
+            }
             "status" => {
                 let mut notes = ["quality", "crossfade", "jam"];
                 self.shuffle(&mut notes);
@@ -160,7 +168,7 @@ impl Random {
             }
             "lyrics" if self.one_in(2) => format!("{text}style = \"line\"\n"),
             "tabs" => format!("style = \"{}\"\n", self.pick(&["switch", "drawer"])),
-            "content" => format!("rows = \"{}\"\n", self.pick(&["text", "covers"])),
+            "content" => format!("rows = \"{}\"\nsize = {}\n", self.pick(&["text", "covers"]), self.pick(&[1, 25, 34, 64])),
             "controls" => {
                 let mut buttons = BUTTONS.to_vec();
                 self.shuffle(&mut buttons);
@@ -168,14 +176,14 @@ impl Random {
                 if name == "controls" {
                     buttons.insert(self.below(buttons.len() + 1), "play");
                 }
-                format!("buttons = {buttons:?}\n")
+                format!("buttons = {buttons:?}\nstyle = \"{}\"\n", self.pick(&["round", "plain"]))
             }
             _ => String::new(),
         };
         format!("[{view}.{name}]\n{own}{}", self.style())
     }
 
-    fn view(&mut self, view: &str, used: &mut BTreeSet<&'static str>) -> String {
+    fn view(&mut self, view: &str, floods: bool, used: &mut BTreeSet<&'static str>) -> String {
         let (mut names, other): (Vec<String>, &[Element]) = if view == "main" {
             (["content", "controls", "settings"].map(str::to_owned).into(), &[Element::Content, Element::Tabs, Element::Close])
         } else {
@@ -199,10 +207,10 @@ impl Random {
         // Large letters may come in two pairs of size and font.
         let mut texts: Vec<(f32, &str)> = [1.0, 10.5, 28.0, 100.0, large, 400.0].map(|size| (size, self.pick(FONTS))).into();
         texts.truncate(6 - fitted.len());
-        let mut sections: String = names.iter().map(|name| self.element(view, name, &texts, &fitted)).collect();
+        let mut sections: String = names.iter().map(|name| self.element(view, name, &texts, &fitted, floods)).collect();
         let mut needed = ["content", "controls", "settings"].map(str::to_owned).to_vec();
         let top = self.group(view, names, &fitted, &mut needed, 0, &mut 0, &mut sections);
-        let background = self.pick(&["cover", "fluid", "accent 20%"]);
+        let background = if floods { "flood" } else { self.pick(&["cover", "fluid", "accent 20%"]) };
         let padding = self.pick(LENGTHS);
         let mut text = format!("[{view}]\nbackground = \"{background}\"\npadding = \"{padding}\"\n{}{}", self.grid(&top, &fitted, &needed), self.gaps());
         if self.one_in(2) {
@@ -214,7 +222,9 @@ impl Random {
     /// `None` if the page or the play button could never get its room.
     fn design(&mut self, number: usize, used: &mut BTreeSet<&'static str>) -> Option<(String, Design)> {
         let shape = format!("[shape]\nradius = {}\ngap = {}\nborder = {}\n", self.pick(&[0, 16, 64]), self.pick(&[0, 12, 64]), self.pick(&[0, 1, 8]));
-        let text = format!("format = 2\nname = \"{number}\"\n{shape}{}{}", self.view("main", used), self.view("detail", used));
+        let floods = self.one_in(2);
+        let colors = if floods { "[colors]\nrecipe = \"duo\"\n" } else { "" };
+        let text = format!("format = 2\nname = \"{number}\"\n{shape}{colors}{}{}", self.view("main", floods, used), self.view("detail", false, used));
         match read(&text) {
             Ok(design) => Some((text, design)),
             Err(problem) if problem.to_string().contains(" points, ") => None,

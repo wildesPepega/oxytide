@@ -9,10 +9,10 @@ use eframe::egui::{vec2, Color32, Vec2};
 use super::color::{lerp_color, Duo};
 use super::fonts::{self, Family, FontChoice, Fonts};
 use super::layout::{parse_layout, Align, Area, Cell, Drawing, Length, Size, What};
-use super::room;
+use super::{room, shipped_fonts};
 use super::old::{self, CustomTheme};
 use super::parts::{
-    Click, ColorRef, Element, Font, GroupStyle, LyricsStyle, Options, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, LATER_COLORS, RADIUS,
+    Click, ColorRef, Element, Font, GroupStyle, LyricsStyle, NavPart, Options, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, FLOOD, RADIUS,
 };
 use super::reader::{
     self, closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
@@ -26,6 +26,8 @@ pub struct Design {
     pub colors: Colors,
     pub fonts: Fonts,
     pub shape: Shape,
+    /// How much moves in the flood, from 0 to 1.
+    pub motion: f32,
     pub main: View,
     pub detail: View,
     /// For the page and the play button in small windows. Glass and the themes of format 1 keep their sizes.
@@ -54,6 +56,8 @@ pub enum Background {
     /// The blurred cover.
     Cover,
     Fluid,
+    /// Two colours, with a front between them where the song is. Only in the main view of a duo.
+    Flood,
     Color(ColorRef),
 }
 
@@ -104,6 +108,16 @@ pub fn glass() -> &'static Arc<Design> {
     })
 }
 
+pub const FLOOD_TEXT: &str = include_str!("flood.toml");
+
+pub fn flood() -> &'static Arc<Design> {
+    static FLOOD: OnceLock<Arc<Design>> = OnceLock::new();
+    FLOOD.get_or_init(|| match read(FLOOD_TEXT) {
+        Ok(design) => Arc::new(design),
+        Err(problem) => panic!("flood.toml, {problem}"),
+    })
+}
+
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 3;
 /// Each one reads and keeps all groups of the view again.
@@ -122,8 +136,8 @@ const FONT_KEYS: &[&str] = &["text", "strong", "display"];
 const FACE_KEYS: &[&str] = &["family", "weight"];
 /// As in CSS.
 const FONT_WEIGHT: RangeInclusive<f32> = 1.0..=1000.0;
-const LATER_FAMILIES: &[&str] = &["Unbounded", "Onest"];
 const SHAPE_KEYS: &[&str] = &["radius", "gap", "border"];
+const MOTION_KEYS: &[&str] = &["amount"];
 const VIEW_KEYS: &[&str] = &["narrow", "background", "padding", "align", "valign"];
 const NARROW_KEYS: &[&str] = &["below", "layout", "columns", "rows"];
 /// Used where a file leaves all to the cover, and there is none.
@@ -150,13 +164,14 @@ words!(Source { Cover = "cover", Fixed = "fixed" });
 
 words!(Recipe { Glass = "glass", Duo = "duo" });
 
-words!(Wallpaper { Cover = "cover", Fluid = "fluid" });
+words!(Wallpaper { Cover = "cover", Fluid = "fluid", Flood = "flood" });
 
 /// One view on its way through the drawings in it.
 struct Walk<'a> {
     name: &'static str,
     section: Section<'a>,
     shape: Shape,
+    is_flooded: bool,
     /// In the current drawing with its groups.
     names: BTreeSet<String>,
     /// Also in the current drawing.
@@ -195,17 +210,21 @@ impl<'a> Reader<'a> {
         let description = old::clip(description, 200);
 
         self.check_keys(file, FILE_KEYS)?;
-        if let Some(entry) = file.get("motion") {
-            self.warnings.insert(self.later(entry.key_at, entry.key));
-        }
         let colors = self.colors(file, [&name, &author, &description])?;
         let fonts = self.fonts(file)?;
         let shape = self.shape(file)?;
+        let motion = self.motion(file)?;
         let main = self.view(file, "main", shape)?.unwrap_or_else(|| glass().main.clone());
         let detail = self.view(file, "detail", shape)?.unwrap_or_else(|| glass().detail.clone());
 
         let warnings = self.warnings.into_iter().collect();
-        Ok(Design { name, author, description, colors, fonts, shape, main, detail, makes_room: true, warnings })
+        Ok(Design { name, author, description, colors, fonts, shape, motion, main, detail, makes_room: true, warnings })
+    }
+
+    fn motion(&mut self, file: &Section<'a>) -> Read<f32> {
+        let Some(section) = self.section(file, "motion", "[motion]")? else { return Ok(1.0) };
+        self.check_keys(&section, MOTION_KEYS)?;
+        section.get("amount").map_or(Ok(1.0), |entry| self.number(entry, 0.0..=1.0))
     }
 
     fn fonts(&mut self, file: &Section<'a>) -> Read<Fonts> {
@@ -229,13 +248,11 @@ impl<'a> Reader<'a> {
         self.check_keys(&section, FACE_KEYS)?;
         let weight = section.get("weight").map(|entry| self.number(entry, FONT_WEIGHT)).transpose()?;
         let weight = weight.map_or(FontChoice::default().weight, |weight| weight as u16);
-        let family = match self.string(family)? {
-            "Default" => Family::Default,
-            later if LATER_FAMILIES.contains(&later) => {
-                self.warnings.insert(self.later(family.value_at(), later));
-                Family::Default
-            }
-            name => {
+        let name = self.string(family)?;
+        let family = match shipped_fonts::nearest(name, weight) {
+            Some(shipped) => Family::Shipped(shipped),
+            None if name == "Default" => Family::Default,
+            None => {
                 fonts::check_name(name).map_err(|why| self.problem(family.value_at(), why))?;
                 Family::File(name.to_owned())
             }
@@ -247,11 +264,11 @@ impl<'a> Reader<'a> {
         let Some(section) = self.section(file, "colors", "[colors]")? else {
             return Ok(glass().colors.clone());
         };
-        self.duo = section.get("recipe").map_or(Ok(Recipe::Glass), |entry| self.word(entry, &[]))? == Recipe::Duo;
+        self.duo = section.get("recipe").map_or(Ok(Recipe::Glass), |entry| self.word(entry))? == Recipe::Duo;
         let source = section.get("source");
-        let from_cover = source.map_or(Ok(Source::Cover), |entry| self.word(entry, &[]))? == Source::Cover;
-        if let Some(entry) = section.entries().find(|entry| LATER_COLORS.contains(&entry.key)) {
-            return Err(self.later(entry.key_at, entry.key));
+        let from_cover = source.map_or(Ok(Source::Cover), |entry| self.word(entry))? == Source::Cover;
+        if let Some(entry) = section.get(FLOOD) {
+            return Err(self.flood_is_no_color(entry.key_at));
         }
         if self.duo {
             return self.duo(&section, source.filter(|_| !from_cover));
@@ -342,6 +359,11 @@ impl<'a> Reader<'a> {
             Some(entry) => match find(self.string(entry)?) {
                 Some(Wallpaper::Cover) => Background::Cover,
                 Some(Wallpaper::Fluid) => Background::Fluid,
+                Some(Wallpaper::Flood) if name != "main" => {
+                    return Err(self.problem(entry.value_at(), format!("\"{FLOOD}\" is only for [main]")));
+                }
+                Some(Wallpaper::Flood) if !self.duo => return Err(self.needs_duo(entry.value_at(), FLOOD)),
+                Some(Wallpaper::Flood) => Background::Flood,
                 None => Background::Color(self.color(entry)?),
             },
             None => Background::Cover,
@@ -350,6 +372,7 @@ impl<'a> Reader<'a> {
             name,
             section: section.clone(),
             shape,
+            is_flooded: background == Background::Flood,
             names: BTreeSet::new(),
             elements: Vec::new(),
             groups: 0,
@@ -418,10 +441,15 @@ impl<'a> Reader<'a> {
         }
         type Test<'t> = &'t dyn Fn(&Piece) -> bool;
         let [(is_page, page), (has_play, play)] = room::needed(vec2(below, f32::INFINITY));
+        let no_settings = if has(drawing, &|piece| piece.element == Element::Nav) {
+            "no \"settings\", and its \"nav\" does not show them"
+        } else {
+            "neither \"nav\" nor \"settings\""
+        };
         let required: [(&str, Test, Vec2); 3] = [
             ("no \"content\"", &is_page, page),
             ("no \"controls\" with a \"play\" button", &has_play, play),
-            ("neither \"nav\" nor \"settings\"", &|piece| matches!(piece.element, Element::Nav | Element::Settings), Vec2::ZERO),
+            (no_settings, &|piece| piece.element == Element::Settings || piece.leads_to(NavPart::Settings), Vec2::ZERO),
         ];
         for (missing, test, _) in required {
             if !has(drawing, test) {
@@ -599,7 +627,7 @@ impl<'a> Reader<'a> {
             walk.elements.push(element);
             self.check_count(at, name, "element", walk.elements.len())?;
             let section = section.unwrap_or(Section { path, table: None, at });
-            let piece = self.piece(element, &section, walk.shape)?;
+            let piece = self.piece(element, &section, walk.shape, walk.is_flooded)?;
             self.check_large_text(walk, name, &section, &piece)?;
             return Ok(What::Piece(piece));
         }
@@ -747,7 +775,7 @@ mod tests {
     use super::super::layout::{arrange, Align, Cell, Length, Size, What};
     use super::super::old;
     use super::super::parts::{
-        Button, Click, ColorName, Drag, Element, Font, LyricsStyle, NavStyle, Note, Options, Piece, Role, Rows, Style, TabsStyle, TextSize,
+        Button, Click, ColorName, ControlsStyle, Drag, Element, Follow, Font, LyricsStyle, NavPart, NavStyle, Note, Options, Piece, Role, Rows, Style, TabsStyle, TextSize,
     };
     use super::*;
 
@@ -995,7 +1023,8 @@ settings
         assert_eq!((status.style.align, status.style.valign), (Align::Start, Align::Center));
         assert_eq!(piece(main, "title").style.font, Some(Font::Strong));
         let side = piece(main, "controls-side");
-        assert_eq!(side.options, Options::Controls(vec![Button::Like, Button::Volume, Button::Queue]));
+        let buttons = vec![Button::Like, Button::Volume, Button::Queue];
+        assert_eq!(side.options, Options::Controls { buttons, style: ControlsStyle::Round });
         assert_eq!((side.element, side.style.align), (Element::Controls, Align::End));
 
         let detail = &glass.detail.wide;
@@ -1155,7 +1184,7 @@ settings
     fn unknown_keys_are_warnings() {
         let design = accepted(
             "paddding = 3\nradius = 4\n[main.controls]\ncolour = \"text\"\nfont = \"text\"\nwobble = 1\n\
-             [main.settings]\nborder = 2\n[shape]\ngap = 3\nblur = 1\n[colors]\nhue = 3\n[motion]\namount = 1\n[fonts]\n[extra]\n",
+             [main.settings]\nborder = 2\n[shape]\ngap = 3\nblur = 1\n[colors]\nhue = 3\n[motion]\nspeed = 1\n[fonts]\n[extra]\n",
         );
         assert_eq!(
             warnings(&design),
@@ -1168,7 +1197,7 @@ settings
                 "line 17: \"border\" does nothing without a \"background\"",
                 "line 20: \"blur\" is not a key of [shape]",
                 "line 22: \"hue\" is not a key of [colors]",
-                "line 23: \"motion\" needs a newer version of Oxytide",
+                "line 24: \"speed\" is not a key of [motion]",
                 "line 26: \"extra\" is not a key of a theme",
             ]
         );
@@ -1215,12 +1244,12 @@ settings
             assert!(!design.fonts.has_files() && design.warnings.is_empty());
         }
 
-        let later = accepted("[fonts]\ndisplay = { family = \"Unbounded\", weight = 900 }\ntxt = 3\n[fonts.text]\nfamily = \"a.ttf\"\nsize = 3");
-        assert_eq!(later.fonts.display, FontChoice { family: Family::Default, weight: 900 });
+        let mixed = accepted("[fonts]\ndisplay = { family = \"Unbounded\", weight = 900 }\ntxt = 3\n[fonts.text]\nfamily = \"a.ttf\"\nsize = 3");
+        assert_eq!(mixed.fonts.display, FontChoice { family: Family::Shipped("Unbounded-Bold"), weight: 900 });
+        assert_eq!(mixed.fonts.file_names().into_iter().collect::<Vec<_>>(), ["a.ttf"]);
         assert_eq!(
-            warnings(&later),
+            warnings(&mixed),
             [
-                "line 11: \"Unbounded\" needs a newer version of Oxytide",
                 "line 12: \"txt\" is not a key of [fonts], did you mean \"text\"?",
                 "line 15: \"size\" does nothing in [fonts.text]",
             ]
@@ -1239,7 +1268,7 @@ settings
             assert_eq!(small_refused(&format!("[fonts]\ntext = {font}")), format!("line 11: {problem}"));
         }
         for name in ["../a.ttf", "/etc/a.ttf", "C:a.ttf", ".a.ttf", "Arial", ""] {
-            let problem = format!("line 13: \"{name}\" is not a font, use \"Default\" or the name of a .ttf or .otf file in the themes folder");
+            let problem = format!("line 13: \"{name}\" is not a font, use \"Default\", \"Onest\", \"Unbounded\" or the name of a .ttf or .otf file in the themes folder");
             assert_eq!(small_refused(&format!("\n[fonts]\n[fonts.strong]\nfamily = \"{name}\"")), problem);
         }
         assert_eq!(small_refused("[[fonts]]"), "line 10: \"fonts\" must be a section");
@@ -1342,20 +1371,166 @@ settings
             detail("relief"),
             detail("timeline"),
             detail("levels"),
-            ("background = \"flood\"".to_owned(), 10, "flood".to_owned()),
-            key("main.settings", "follow = \"flood\"", "follow"),
-            key("main.settings", "color = \"flood\"", "flood"),
-            key("colors", "flood = \"#123\"", "flood"),
-            ("[colors]\nrecipe = \"duo\"\ntext = \"flood\"".to_owned(), 12, "flood".to_owned()),
+            key("main.settings", "playhead = \"34%\"", "playhead"),
         ];
         for (more, line, word) in cases {
             assert_eq!(small_refused(&more), format!("line {line}: \"{word}\" needs a newer version of Oxytide"), "{more}");
         }
-        for (line, word) in [("style = \"text\"", "text"), ("show = [\"home\"]", "show")] {
-            let text = format!("{}[main.nav]\n{line}", SMALL.replace("settings", "nav"));
-            assert_eq!(refused(&text), format!("line 11: \"{word}\" needs a newer version of Oxytide"));
-        }
         assert_eq!(refused("format = 3\nname = \"x\""), "line 1: \"format = 3\" needs a newer version of Oxytide");
+    }
+
+    const FLOODED: &str = include_str!("testdata/flooded.toml");
+
+    #[test]
+    fn a_design_can_be_flooded() {
+        let design = read(FLOODED).unwrap_or_else(|problem| panic!("{problem}"));
+        assert_eq!(warnings(&design), Vec::<String>::new());
+        assert_eq!((design.main.background, design.motion), (Background::Flood, 0.5));
+        assert_eq!(design.detail, glass().detail);
+
+        let main = &design.main.wide;
+        let show = vec![NavPart::Home, NavPart::Search, NavPart::Playlists, NavPart::Settings, NavPart::Library];
+        assert_eq!(piece(main, "nav").options, Options::Nav { style: NavStyle::Text, show });
+        assert_eq!(piece(main, "time").options, Options::Time { follows_flood: true });
+        assert_eq!(piece(main, "content").style.size, Some(TextSize::Points(34.0)));
+        let Options::Controls { buttons, style } = &piece(main, "controls").options else { panic!("no buttons") };
+        assert_eq!((buttons.len(), *style), (8, ControlsStyle::Plain));
+    }
+
+    #[test]
+    fn a_file_without_the_new_words_is_as_before() {
+        let design = read(&format!("{}[main.time]\nsize = 12", SMALL.replace("settings\n", "nav\ntime\n"))).unwrap();
+        let main = &design.main.wide;
+        let show: Vec<NavPart> = NavPart::WORDS.iter().map(|(_, part)| *part).collect();
+        assert_eq!(piece(main, "nav").options, Options::Nav { style: NavStyle::Covers, show });
+        assert_eq!(piece(main, "time").options, Options::Time { follows_flood: false });
+        assert_eq!(piece(main, "content").style.size, None);
+        assert!(matches!(piece(main, "controls").options, Options::Controls { style: ControlsStyle::Round, .. }));
+        assert_eq!([design.motion, glass().motion, accepted("[motion]").motion, accepted("[motion]\namount = 0").motion], [1.0, 1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_time_can_only_follow_a_flood() {
+        let time = |more: &str| {
+            let text = format!("{}{more}[main.time]\nfollow = \"flood\"", SMALL.replace("settings\n", "settings\ntime\n"));
+            piece(&read(&text).unwrap().main.wide, "time").options.clone()
+        };
+        assert_eq!(time("background = \"flood\"\n[colors]\nrecipe = \"duo\"\n"), Options::Time { follows_flood: true });
+        assert_eq!(time("background = \"cover\"\n"), Options::Time { follows_flood: false });
+    }
+
+    #[test]
+    fn the_nearest_weight_is_taken() {
+        let shipped = |family: &str, weight: u16| match accepted(&format!("[fonts]\ntext = {{ family = \"{family}\", weight = {weight} }}")).fonts.text.family {
+            Family::Shipped(name) => name,
+            other => panic!("{other:?}"),
+        };
+        for (family, weight, name) in [
+            ("Onest", 1, "Onest-Regular"), ("Onest", 400, "Onest-Regular"), ("Onest", 500, "Onest-Regular"), ("Onest", 501, "Onest-SemiBold"),
+            ("Onest", 600, "Onest-SemiBold"), ("Onest", 650, "Onest-SemiBold"), ("Onest", 651, "Onest-Bold"), ("Onest", 1000, "Onest-Bold"),
+            ("Unbounded", 300, "Unbounded-Bold"), ("Unbounded", 900, "Unbounded-Bold"),
+        ] {
+            assert_eq!(shipped(family, weight), name, "{family} {weight}");
+        }
+    }
+
+    #[test]
+    fn the_flood_has_its_place() {
+        const HEAD: &str = "format = 2\nname = \"Test\"\n";
+        let in_detail = format!("{HEAD}[colors]\nrecipe = \"duo\"\n[main]\nlayout = \"content controls settings\"\n[detail]\nlayout = \"title\"\nbackground = \"flood\"");
+        assert_eq!(refused(&in_detail), "line 9: \"flood\" is only for [main]");
+        let in_glass = format!("{HEAD}author = \"me\"\ndescription = \"Test\"\n[colors]\nsource = \"cover\"\n[main]\nlayout = \"content controls settings\"\nbackground = \"flood\"");
+        assert_eq!(refused(&in_glass), "line 9: \"flood\" needs recipe = \"duo\" in [colors]");
+        assert_eq!(small_refused("background = \"flood\""), "line 10: \"flood\" needs recipe = \"duo\" in [colors]");
+
+        let as_color = |line: &str| {
+            let bar = "[main]\nlayout = \"bar settings\"\n[main.bar]\nlayout = \"content controls\"";
+            refused(&format!("{HEAD}[colors]\nrecipe = \"duo\"\n{bar}\n{line}"))
+        };
+        let only = |line: usize| format!("line {line}: \"flood\" is only a background of [main]");
+        assert_eq!(as_color("background = \"flood\""), only(9));
+        assert_eq!(as_color("border_color = \"flood\""), only(9));
+        assert_eq!(as_color("[main.settings]\ncolor = \"flood\""), only(10));
+        for line in ["text = \"flood\"", "flood = \"#123\""] {
+            assert_eq!(small_refused(&format!("[colors]\nrecipe = \"duo\"\n{line}")), only(12), "{line}");
+        }
+        assert_eq!(small_refused("[colors]\nflood = \"#123\""), only(11));
+        for background in ["flood 50%", " flood", "flood dark"] {
+            assert_eq!(
+                small_refused(&format!("background = \"{background}\"\n[colors]\nrecipe = \"duo\"")),
+                format!("line 10: \"{background}\" must be just \"flood\", and only as the background of [main]")
+            );
+        }
+        let long = small_refused(&format!("background = \"flood {}\"", "x".repeat(500)));
+        assert!(long.starts_with("line 10: \"flood xxx") && long.len() < 220, "{long}");
+    }
+
+    fn with_nav(more: &str) -> String {
+        format!("{}[main.nav]\n{more}", SMALL.replace("settings", "nav"))
+    }
+
+    #[test]
+    fn a_text_nav_without_settings_needs_the_settings_elsewhere() {
+        let problem = "[main] has no \"settings\", and its \"nav\" does not show them";
+        let shown = "style = \"text\"\nshow = [\"home\", \"library\"]";
+        assert_eq!(refused(&with_nav(shown)), format!("line 5: {problem}"));
+        assert_eq!(refused(&with_nav("style = \"text\"\nshow = []")), format!("line 5: {problem}"));
+        let narrow = "[[main.narrow]]\nbelow = 900\nlayout = \"content controls nav\"";
+        let wide = format!("{}[main.nav]\n{shown}\n{narrow}", SMALL.replace("settings", "nav\nsettings"));
+        assert_eq!(refused(&wide), format!("line 16: [{problem}").replace("[main]", "[main.narrow]]"));
+
+        read(&with_nav("style = \"text\"\nshow = [\"settings\"]")).unwrap();
+        read(&with_nav("style = \"text\"")).unwrap();
+        read(&format!("{}[main.nav]\n{shown}", SMALL.replace("settings", "nav\nsettings"))).unwrap();
+        // Only the text can leave something out.
+        read(&with_nav("show = [\"home\"]")).unwrap();
+    }
+
+    #[test]
+    fn the_new_words_do_nothing_elsewhere() {
+        let flooded = |layout: &str, more: &str| {
+            let text = format!("{}background = \"flood\"\n[colors]\nrecipe = \"duo\"\n{more}", SMALL.replace("settings\n", &format!("settings\n{layout}\n")));
+            warnings(&read(&text).unwrap_or_else(|problem| panic!("{problem}")))
+        };
+        assert_eq!(flooded("time", "[main.time]\nfollow = \"flood\""), Vec::<String>::new());
+        assert_eq!(flooded("cover", "[main.cover]\nfollow = \"flood\""), ["line 15: \"follow\" does nothing in [main.cover]"]);
+        assert_eq!(
+            flooded("cover", "[main.cover]\neffects = true"),
+            ["line 15: \"effects\" does nothing in [main.cover] while [main] has background = \"flood\""]
+        );
+        assert_eq!(flooded("cover", "[main.cover]\neffects = false"), Vec::<String>::new());
+
+        let without = accepted("[main.time]\nfollow = \"flood\"\n[detail]\nlayout = \"time\"\n[detail.time]\nfollow = \"flood\"");
+        assert_eq!(warnings(&without), ["line 10: nothing in [main] draws \"time\"", "line 15: \"follow\" does nothing in [detail.time]"]);
+        let text = format!("{}[main.time]\nfollow = \"flood\"", SMALL.replace("settings\n", "settings\ntime\n"));
+        assert_eq!(warnings(&read(&text).unwrap()), ["line 12: \"follow\" does nothing in [main.time] without background = \"flood\" in [main]"]);
+
+        assert_eq!(warnings(&read(&with_nav("show = [\"home\"]")).unwrap()), ["line 11: \"show\" does nothing in [main.nav] without style = \"text\""]);
+        assert_eq!(warnings(&accepted("[main.settings]\nshow = [\"home\"]")), ["line 11: \"show\" does nothing in [main.settings]"]);
+        assert_eq!(warnings(&accepted("[detail]\nlayout = \"cover\"\n[detail.cover]\neffects = true")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_new_words_have_their_values() {
+        for (text, problem) in [
+            (with_nav("style = \"words\""), "line 11: \"words\" is not a value of \"style\", use \"covers\" or \"text\""),
+            (
+                with_nav("style = \"text\"\nshow = [\"queue\"]"),
+                "line 12: \"queue\" is not a value of \"show\", use \"home\", \"search\", \"playlists\", \"settings\" or \"library\"",
+            ),
+            (with_nav("style = \"text\"\nshow = [\"home\", \"home\"]"), "line 12: \"home\" is in \"show\" twice"),
+            (with_nav("style = \"text\"\nshow = \"home\""), "line 12: \"show\" must be a list"),
+            (format!("{SMALL}[main.controls]\nstyle = \"flat\""), "line 11: \"flat\" is not a value of \"style\", use \"round\" or \"plain\""),
+            (format!("{SMALL}[detail]\nlayout = \"time\"\n[detail.time]\nfollow = \"moon\""), "line 13: \"moon\" is not a value of \"follow\", use \"flood\""),
+            (format!("{SMALL}[main.content]\nsize = 65"), "line 11: \"size\" must be a number from 1 to 64"),
+            (format!("{SMALL}[main.content]\nsize = \"fit\""), "line 11: \"size\" must be a number from 1 to 64"),
+            (format!("{SMALL}[motion]\namount = 1.1"), "line 11: \"amount\" must be a number from 0 to 1"),
+            (format!("{SMALL}[motion]\namount = nan"), "line 11: \"amount\" must be a number from 0 to 1"),
+            (format!("{SMALL}[motion]\namount = \"much\""), "line 11: \"amount\" must be a number from 0 to 1"),
+            (format!("{SMALL}[[motion]]"), "line 10: \"motion\" must be a section"),
+        ] {
+            assert_eq!(refused(&text), problem, "{text}");
+        }
     }
 
     #[test]
@@ -1796,7 +1971,7 @@ settings
     fn options_are_checked() {
         let controls = |line: &str| small(&format!("[main.controls]\n{line}"));
         let default = [Button::Shuffle, Button::Previous, Button::Play, Button::Next, Button::Repeat];
-        assert_eq!(piece(&accepted("").main.wide, "controls").options, Options::Controls(default.to_vec()));
+        assert_eq!(piece(&accepted("").main.wide, "controls").options, Options::Controls { buttons: default.to_vec(), style: ControlsStyle::Round });
         assert_eq!(
             controls("buttons = [\"play\", \"stop\"]").unwrap_err().to_string(),
             "line 11: \"stop\" is not a value of \"buttons\", use \"shuffle\", \"previous\", \"play\", \"next\", \
@@ -2047,6 +2222,7 @@ settings
         ] {
             look_for(heading, &[], names, "");
         }
+        look_for("## Whole designs", &["motion"], MOTION_KEYS.to_vec(), "");
         for (name, element) in Element::WORDS {
             look_for(elements, &[name], element.own_keys().to_vec(), "");
         }
@@ -2061,8 +2237,11 @@ settings
             (everywhere, &["font"], all::<Font>()),
             (elements, &["content", "rows"], all::<Rows>()),
             (elements, &["nav", "style"], all::<NavStyle>()),
+            (elements, &["nav", "show"], all::<NavPart>()),
+            (elements, &["time", "follow"], all::<Follow>()),
             (elements, &["status", "show"], all::<Note>()),
             (elements, &["controls", "buttons"], all::<Button>()),
+            (elements, &["controls", "style"], all::<ControlsStyle>()),
             (elements, &["lyrics", "style"], all::<LyricsStyle>()),
             (elements, &["tabs", "style"], all::<TabsStyle>()),
         ] {
@@ -2076,7 +2255,7 @@ settings
         let blocks = DOCUMENTATION.split("\n```toml\n").skip(1).map(|rest| rest.split("\n```").next().unwrap_or(rest));
         let complete: Vec<&str> = blocks.filter(|text| text.lines().any(|line| line.starts_with("name = "))).collect();
         let formats: Vec<bool> = complete.iter().map(|text| text.starts_with("format = 2\n")).collect();
-        assert_eq!(formats, [true, false], "a whole design and a colour theme");
+        assert_eq!(formats, [true, true, false], "a whole design, one with a flood and a colour theme");
         for text in complete {
             let design = super::super::files::parse("example", text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
             assert_eq!(warnings(&design), Vec::<String>::new(), "{text}");
@@ -2129,9 +2308,11 @@ settings
                 false
             }
         };
-        for end in 0..GLASS.len() {
-            if let Some(cut) = GLASS.get(..end) {
-                use_it(cut);
+        for file in [GLASS, FLOODED] {
+            for end in 0..file.len() {
+                if let Some(cut) = file.get(..end) {
+                    use_it(cut);
+                }
             }
         }
 
@@ -2142,16 +2323,18 @@ settings
             state ^= state << 17;
             (state % below as u64) as usize
         };
-        let mut still_good = 0;
-        for _ in 0..20_000 {
-            let mut bytes = GLASS.as_bytes().to_vec();
-            for _ in 0..=random(4) {
-                let at = random(bytes.len());
-                // Bytes from the file itself get past the TOML parser more often than any others.
-                bytes[at] = if random(4) == 0 { random(256) as u8 } else { GLASS.as_bytes()[random(GLASS.len())] };
+        for file in [GLASS, FLOODED] {
+            let mut still_good = 0;
+            for _ in 0..20_000 {
+                let mut bytes = file.as_bytes().to_vec();
+                for _ in 0..=random(4) {
+                    let at = random(bytes.len());
+                    // Bytes from the file itself get past the TOML parser more often than any others.
+                    bytes[at] = if random(4) == 0 { random(256) as u8 } else { file.as_bytes()[random(file.len())] };
+                }
+                still_good += usize::from(use_it(&String::from_utf8_lossy(&bytes)));
             }
-            still_good += usize::from(use_it(&String::from_utf8_lossy(&bytes)));
+            assert!((500..19_500).contains(&still_good), "{still_good} of 20,000 copies were accepted");
         }
-        assert!((500..19_500).contains(&still_good), "{still_good} of 20,000 copies were accepted");
     }
 }

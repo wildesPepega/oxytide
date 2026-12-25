@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::eq::EqSettings;
 use crate::model::Track;
@@ -43,6 +44,8 @@ pub struct Settings {
     pub animated_covers: bool,
     /// The theme file in use (its id); empty = the built-in look.
     pub theme: String,
+    #[serde(deserialize_with = "or_default")]
+    pub motion: Motion,
     /// A mirror image below the cover in the full-screen player.
     pub cover_reflection: bool,
     /// A rainbow foil sheen on the cover that follows the mouse.
@@ -167,6 +170,20 @@ pub enum VisMode {
     Off,
 }
 
+/// How much of the interface moves with the music.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Motion {
+    #[default]
+    Full,
+    Calm,
+}
+
+/// A value that this version does not know, which would otherwise cost all the other settings, is the default.
+fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D) -> Result<T, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// The best stream quality to ask TIDAL for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StreamQuality {
@@ -221,6 +238,7 @@ impl Default for Settings {
             cover_backdrop: true,
             animated_covers: true,
             theme: String::new(),
+            motion: Motion::Full,
             cover_reflection: true,
             cover_holo: true,
             fluid_backdrop: false,
@@ -427,6 +445,22 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"refresh_token": "r", "jam_server": "jam.example.org"}"#).unwrap();
         assert!(!s.jam_direct);
         assert!(!Settings::default().jam_direct);
+    }
+
+    #[test]
+    fn a_motion_nobody_knows_is_full_and_costs_nothing_else() {
+        let motion = |text: &str| {
+            let settings: Settings = serde_json::from_str(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(settings.refresh_token, "r", "{text}");
+            settings.motion
+        };
+        assert_eq!(motion(r#"{"refresh_token": "r"}"#), Motion::Full);
+        assert_eq!(motion(r#"{"refresh_token": "r", "motion": "Calm"}"#), Motion::Calm);
+        for unknown in [r#""Wild""#, "3", "null", r#"{"Calm": 1}"#, "[]"] {
+            assert_eq!(motion(&format!(r#"{{"motion": {unknown}, "refresh_token": "r"}}"#)), Motion::Full);
+        }
+        let calm = Settings { motion: Motion::Calm, refresh_token: "r".into(), ..Settings::default() };
+        assert_eq!(motion(&serde_json::to_string(&calm).unwrap()), Motion::Calm);
     }
 
     #[test]

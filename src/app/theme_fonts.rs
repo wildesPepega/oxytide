@@ -72,7 +72,11 @@ impl ThemeFonts {
     }
 
     fn has_own(&self) -> bool {
-        !self.no_room && !self.files.is_empty()
+        !self.no_room && self.needs_room()
+    }
+
+    fn needs_room(&self) -> bool {
+        !self.files.is_empty() || self.design.fonts.has_shipped()
     }
 
     fn side(&self) -> usize {
@@ -163,7 +167,7 @@ impl ThemeFonts {
         if !Arc::ptr_eq(design, &self.design) {
             return Vec::new();
         }
-        let no_room = (self.no_room && !self.files.is_empty())
+        let no_room = (self.no_room && self.needs_room())
             .then(|| "The letters of its fonts do not fit into the font texture of this graphics card".to_owned());
         self.files.problems().chain(no_room).collect()
     }
@@ -347,6 +351,55 @@ size = 40
         test.wait_for_fonts();
         assert!(!has_own(&test) && letter_width(&test, &FontFamily::Proportional, 'A') == today[0]);
         assert_eq!(settings(&test), (true, 2));
+    }
+
+    #[test]
+    fn shipped_fonts_are_there_at_once_for_a_design_that_names_them() {
+        let own = |test: &TestApp| -> Vec<String> {
+            test.ctx.fonts(|fonts| fonts.lock().fonts.definitions().font_data.keys().filter(|name| name.starts_with("theme/")).cloned().collect())
+        };
+        let widths = |test: &TestApp| [FontFamily::Proportional, ui::strong_family(), ui::display_family()].map(|family| letter_width(test, &family, 'M'));
+        let settings = |test: &TestApp| test.ctx.options(|options| (options.preload_font_glyphs, options.max_passes.get()));
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.frame(vec![]);
+        assert_eq!((own(&test), settings(&test)), (vec![], (true, 2)));
+        let today = widths(&test);
+
+        let fonts = "[fonts]\ntext = { family = \"Onest\" }\nstrong = { family = \"Onest\", weight = 650 }\ndisplay = { family = \"Unbounded\" }\n";
+        test.pick(read(&format!("format = 2\nname = \"Shipped\"\n{fonts}{VIEWS}")).unwrap());
+        test.frame(vec![]);
+        assert!(test.app.fonts.check.is_none(), "there is no file to wait for");
+        test.frame(vec![]);
+        assert_eq!(own(&test), ["theme/Onest-Regular", "theme/Onest-SemiBold", "theme/Unbounded-Bold"]);
+        assert_eq!(settings(&test), (false, 6));
+        let now = widths(&test);
+        assert!(now.iter().zip(today).all(|(now, today)| (now - today).abs() > 0.2), "{now:?} instead of {today:?}");
+        assert!(now[2] > now[1] && now[1] > now[0], "{now:?}");
+        for family in [FontFamily::Proportional, ui::strong_family(), ui::display_family()] {
+            assert!(test.ctx.fonts(|fonts| fonts.has_glyphs(&FontId::new(20.0, family.clone()), icons::PLAY)), "{family:?}");
+        }
+        assert!(!problems(&mut test).contains("font texture"));
+
+        (test.texture_side, test.pixels_per_point) = (2048, 16.0);
+        test.frame(vec![]);
+        test.frame(vec![]);
+        assert!(!has_own(&test) && problems(&mut test).contains("do not fit into the font texture"));
+        (test.texture_side, test.pixels_per_point) = (8192, 1.0);
+        test.app.cfg.theme.clear();
+        test.wait_for_fonts();
+        assert_eq!((own(&test), settings(&test), widths(&test)), (vec![], (true, 2), today));
+    }
+
+    #[test]
+    fn a_shipped_font_goes_with_a_file() {
+        let folder = Folder::new("shipped-and-file", &[("own.ttf", boxes("M"))]);
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.themes.dir = folder.0.clone();
+        test.pick(read(&format!("format = 2\nname = \"Both\"\n[fonts]\ntext = {{ family = \"own.ttf\" }}\ndisplay = {{ family = \"Unbounded\" }}\n{VIEWS}")).unwrap());
+        test.wait_for_fonts();
+        let width = |family: &FontFamily| letter_width(&test, family, 'M');
+        assert_eq!(width(&FontFamily::Proportional), 100.0);
+        assert!(width(&ui::display_family()) > width(&ui::strong_family()));
     }
 
     #[test]

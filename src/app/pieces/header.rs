@@ -182,17 +182,21 @@ impl App {
                 let alpha = ((1.0 - phase) * 200.0) as u8;
                 let color = color::with_alpha(l.accent, alpha);
                 ui.painter().rect_stroke(ring, l.round(12.0 + phase * 6.0), egui::Stroke::new(2.0_f32, color), egui::StrokeKind::Outside);
-                ui.ctx().request_repaint();
+                ui::repaint_in(ui.ctx(), Duration::ZERO);
             } else if t < 0.0 {
-                ui.ctx().request_repaint_after(Duration::from_secs_f32(-t));
+                ui::repaint_in(ui.ctx(), Duration::from_secs_f32(-t));
             }
         }
         resp.on_hover_text("Settings");
     }
 
     /// A new version is waiting, or the year's Rewind.
+    pub(super) fn has_news(&self) -> bool {
+        self.update.available.is_some() || self.rewind_waiting()
+    }
+
     pub(super) fn news_dot(&self, ui: &egui::Ui, button: egui::Rect) {
-        if self.update.available.is_some() || self.rewind_waiting() {
+        if self.has_news() {
             let dot = button.right_top() + egui::vec2(-8.0, 8.0);
             ui.painter().circle_filled(dot, 5.5, look().panel_solid);
             ui.painter().circle_filled(dot, 4.0, look().accent);

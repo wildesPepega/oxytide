@@ -11,9 +11,15 @@ use tokio::sync::mpsc::Receiver as CmdReceiver;
 use crate::config::Settings;
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, Lyrics, Playlist, PlaylistCreator, SearchResults, Track};
 use crate::net::{Cmd, Ev};
+use crate::pulse::Pulse;
 
 pub fn enabled() -> bool {
     std::env::var_os("OXYTIDE_DEMO").is_some()
+}
+
+/// Nothing is played, so nothing feeds what moves with the music.
+pub fn is_silent() -> bool {
+    enabled() && std::env::var_os("OXYTIDE_DEMO_STREAM").is_none()
 }
 
 /// The settings of the demo person: signed in, nothing that talks to the outside.
@@ -220,7 +226,7 @@ fn home_sections() -> Vec<(String, Vec<Playlist>)> {
     vec![("Made for you".into(), mixes), ("Popular playlists".into(), popular), ("New albums".into(), albums)]
 }
 
-fn tracks_for(uuid: &str) -> Vec<Track> {
+pub fn tracks_for(uuid: &str) -> Vec<Track> {
     let cat = catalog();
     if let Some(id) = uuid.strip_prefix("album:").and_then(|v| v.parse::<u64>().ok()) {
         return cat.albums.iter().position(|a| a.id == id).map_or_default(|i| cat.album_tracks[i].clone());
@@ -434,6 +440,62 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
     }
 }
 
+// -------------------------------------------------------------------- music
+
+/// Always the same at the same place of a song.
+struct Beat {
+    seed: f32,
+}
+
+impl Beat {
+    /// Beats per second.
+    const TEMPO: f32 = 112.0 / 60.0;
+
+    fn noise(n: f32) -> f32 {
+        ((n * 127.1 + 11.7).sin() * 43_758.547).rem_euclid(1.0)
+    }
+
+    fn smooth(from: f32, to: f32, x: f32) -> f32 {
+        let x = ((x - from) / (to - from)).clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    }
+
+    /// Louder and quieter parts of the song.
+    fn energy(&self, at: f32) -> f32 {
+        let part = at / 14.0 + self.seed * 7.0;
+        let (this, next) = (Self::noise(part.floor()), Self::noise(part.floor() + 1.0));
+        let noise = this + (next - this) * Self::smooth(0.0, 1.0, part.fract());
+        (0.3 + 0.7 * Self::smooth(0.25, 0.7, noise)) * Self::smooth(0.0, 3.0, at)
+    }
+
+    fn kick(&self, at: f32) -> f32 {
+        let beat = at * Self::TEMPO;
+        let passed = beat.rem_euclid(1.0);
+        let accent = if beat.floor().rem_euclid(4.0) == 3.0 { 0.55 } else { 1.0 };
+        self.energy(at) * Self::smooth(0.0, 0.13, passed) * 1.25 * (-5.0 * passed).exp() * (1.0 - Self::smooth(0.85, 1.0, passed)) * accent
+    }
+
+    fn band(&self, at: f32, band: usize) -> f32 {
+        let step = at * Self::TEMPO * [1.0, 1.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0][band];
+        let passed = step.rem_euclid(1.0);
+        let fall = if band < 2 { (-4.0 * passed).exp() } else { Self::noise(step.floor() * 17.0 + band as f32 * 5.0 + self.seed) * (-2.4 * passed).exp() };
+        self.energy(at) * Self::smooth(0.0, 0.16, passed) * (1.0 - Self::smooth(0.8, 1.0, passed)) * fall
+    }
+}
+
+/// `pulse` as if the made-up music of `song` had been played up to `position`.
+/// `OXYTIDE_DEMO_LEVELS=<0..1>`: the same loudness all the time instead.
+pub fn play(pulse: &mut Pulse, song: u64, position: f64) {
+    let beat = Beat { seed: (song % 97) as f32 };
+    let level: Option<f32> = std::env::var("OXYTIDE_DEMO_LEVELS").ok().and_then(|level| level.parse().ok());
+    *pulse = Pulse::default();
+    for step in (0..=100).rev() {
+        let at = position - f64::from(step) * 0.01;
+        let kick = level.unwrap_or_else(|| beat.kick(at as f32));
+        pulse.put(at, kick, std::array::from_fn(|band| level.unwrap_or_else(|| beat.band(at as f32, band))));
+    }
+}
+
 // ----------------------------------------------------------------- cover art
 
 fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
@@ -525,5 +587,31 @@ mod tests {
         assert_eq!(a.as_raw(), b.as_raw(), "same art at every size");
         let c = cover_art("https://resources.tidal.com/images/c0000002/x/320x320.jpg", 64);
         assert_ne!(a.as_raw(), c.as_raw());
+    }
+
+    #[test]
+    fn a_place_of_a_song_always_has_the_same_beat() {
+        let values = |pulse: &Pulse| (0..=16).map(|i| i as f32 * 0.05).map(|ago| (pulse.kick(ago), [0, 3, 7].map(|band| pulse.band(band, ago)))).collect::<Vec<_>>();
+        let at = |song, position| {
+            let mut pulse = Pulse::default();
+            play(&mut pulse, song, position);
+            values(&pulse)
+        };
+        // however it came there
+        let mut pulse = Pulse::default();
+        for position in [60.0, 60.03, 9.0, 60.06, 60.06, 95.5] {
+            play(&mut pulse, 1, position);
+        }
+        assert_eq!(values(&pulse), at(1, 95.5));
+        assert_ne!(at(1, 95.5), at(2, 95.5));
+        assert_ne!(at(1, 95.5), at(1, 95.8));
+
+        let kicks: Vec<f32> = (0..400).map(|i| at(1, 10.0 + f64::from(i) * 0.02)[0].0).collect();
+        assert!(kicks.iter().copied().fold(0.0, f32::max) > 0.4 && kicks.iter().copied().fold(1.0, f32::min) < 0.05);
+        // 112 a minute
+        let beats = kicks.windows(3).filter(|k| k[1] > 0.1 && k[1] >= k[0] && k[1] > k[2]).count();
+        assert!((14..=16).contains(&beats), "{beats} beats in 8 s");
+        // what was heard 0.35 s ago
+        assert!((at(1, 60.35)[7].0 - at(1, 60.0)[0].0).abs() < 0.02);
     }
 }

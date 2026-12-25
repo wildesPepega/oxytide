@@ -8,8 +8,9 @@ use eframe::egui::{self, RichText};
 use super::settings_kit::{divider, row_below};
 use super::theme_folder::News;
 use super::{ellipsize, icons, open_url, pill, ui, App};
-use crate::theme::files::{self, Found, GLASS, MAX_FILES};
+use crate::theme::files::{self, Found, FLOOD, GLASS, MAX_FILES};
 use crate::theme::look;
+use crate::theme::read::{flood, glass, Background};
 
 /// How many lines there can be about broken files and about the theme in use.
 const MOST_LINES: usize = 100;
@@ -20,10 +21,19 @@ impl App {
             self.take_theme_news(news);
         }
         self.design = self.themes.design(&self.cfg.theme);
+        if self.cfg.theme == FLOOD && self.lacks_flood() {
+            self.design = glass().clone();
+        }
         let is_visible = !self.window_hidden && ctx.input(|input| input.viewport().minimized) != Some(true);
         if is_visible {
             self.themes.watch(&self.cfg.theme, Instant::now());
         }
+    }
+
+    /// The theme in use has a flood, and the graphics driver cannot draw it.
+    fn lacks_flood(&self) -> bool {
+        let wants_it = self.cfg.theme == FLOOD || self.design.main.background == Background::Flood;
+        wants_it && !self.has_flood(Background::Flood)
     }
 
     fn take_theme_news(&mut self, news: News) {
@@ -64,14 +74,19 @@ impl App {
     /// The rows of *Settings → Appearance → Theme*.
     pub(super) fn theme_settings(&mut self, ui: &mut egui::Ui) {
         let mut choose: Option<String> = None;
-        let help = "The look of the whole app. Glass is built in and follows the cover; a theme file brings its own look \
+        let help = "The look of the whole app. Glass and Flood are built in and follow the cover; a theme file brings its own look \
                     (see API.md to make one).";
         row_below(ui, "Theme", help, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 let own = self.themes.own();
-                if pill(ui, "Glass", own.is_none(), 90.0).on_hover_text("Built in").clicked() {
+                let has_flood = self.cfg.theme == FLOOD;
+                if pill(ui, "Glass", own.is_none() && !has_flood, 90.0).on_hover_text("Built in").clicked() {
                     choose = Some(GLASS.to_owned());
+                }
+                let about = format!("{}\nBuilt in", flood().description);
+                if pill(ui, &flood().name, has_flood, 90.0).on_hover_text(about).clicked() {
+                    choose = Some(FLOOD.to_owned());
                 }
                 for (id, theme) in self.themes.usable() {
                     let width = 28.0 + theme.name.chars().count() as f32 * 8.0;
@@ -126,7 +141,11 @@ impl App {
         let warnings = warnings.map(|text| (about_file(own, &text), l.warn));
         let problems = self.themes.problems().map(|(id, why)| (about_file(id, why), l.danger));
         let more = (hidden > 0).then(|| (format!("… and {hidden} more"), l.warn));
-        let lines: Vec<_> = warnings.chain(more).chain(problems).collect();
+        let flood = self.lacks_flood().then(|| {
+            let instead = if self.cfg.theme == FLOOD { "Flood looks like Glass here" } else { "this theme goes without it here" };
+            (format!("The graphics driver cannot draw the flood, so {instead}."), l.warn)
+        });
+        let lines: Vec<_> = flood.into_iter().chain(warnings).chain(more).chain(problems).collect();
         if lines.is_empty() {
             return;
         }
@@ -151,14 +170,16 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use eframe::egui::{vec2, Event, Modifiers, MouseWheelUnit, Rect};
+    use eframe::egui::{vec2, Event, Modifiers, MouseWheelUnit, Rect, Shape};
 
     use super::super::test_app::{Drawn, TestApp};
     use super::super::theme_folder::Themes;
     use super::super::{SettingsTab, OPENED};
     use super::*;
+    use crate::config::Motion;
     use crate::theme::files::tests::Folder;
-    use crate::theme::read::{glass, read, Colors, Design, GLASS_TEXT};
+    use crate::theme::popup_look;
+    use crate::theme::read::{read, Colors, Design, FLOOD_TEXT, GLASS_TEXT};
 
     const OWN: &str = "format = 2\nname = \"No library\"\n[shape]\ngap = 20\n[main]\nlayout = \"\"\"\ncontent\ncontrols\nsettings\n\"\"\"\n";
 
@@ -187,6 +208,20 @@ mod tests {
 
     fn toast(test: &TestApp) -> &str {
         test.app.toast.as_ref().map_or("", |(text, _)| text)
+    }
+
+    #[test]
+    fn motion_can_be_set_whatever_the_theme_is() {
+        for theme in ["", FLOOD] {
+            let (mut test, _folder) = settings::<&str>("motion", &[], theme);
+            assert!(test.frame(vec![]).contains("MOTION"), "{theme}");
+            assert_eq!(test.app.cfg.motion, Motion::Full);
+            test.app.dirty = false;
+            click(&mut test, "Calm");
+            assert_eq!((test.app.cfg.motion, test.app.dirty), (Motion::Calm, true), "{theme}");
+            click(&mut test, "Full");
+            assert_eq!(test.app.cfg.motion, Motion::Full);
+        }
     }
 
     #[test]
@@ -410,6 +445,36 @@ mod tests {
         assert_eq!(test.app.cfg.theme, "glass-copy-copy");
         click(&mut test, "Open folder");
         assert_eq!(opened(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn flood_can_be_picked_and_copied() {
+        // The mark is a pill in the accent colour behind the name.
+        fn marked(test: &mut TestApp) -> Vec<&'static str> {
+            let drawn = test.frame(vec![]);
+            let accent = popup_look().accent;
+            let is_marked = |name: &&str| {
+                let name = drawn.texts(name)[0];
+                drawn.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Rect(pill) if pill.fill == accent && pill.rect.height() == 24.0 && pill.rect.contains_rect(name)))
+            };
+            ["Glass", "Flood"].into_iter().filter(is_marked).collect()
+        }
+        let (mut test, folder) = settings("copy-flood", &[("own.toml", OWN)], "");
+        assert_eq!(marked(&mut test), ["Glass"]);
+        let page = click(&mut test, "Flood");
+        assert!(page.texts("Flood")[0].left() > page.texts("Glass")[0].right() && page.texts("No library")[0].left() > page.texts("Flood")[0].right());
+        assert_eq!(test.app.cfg.theme, FLOOD);
+        assert!(Arc::ptr_eq(&test.app.design, flood()));
+        test.after_seconds(2);
+        assert_eq!(marked(&mut test), ["Flood"]);
+
+        let dir = folder.0.join("new/themes");
+        test.app.themes.dir = dir.clone();
+        click(&mut test, "Copy this theme");
+        assert_eq!((test.app.cfg.theme.as_str(), test.app.design.name.as_str()), ("flood-copy", "Flood copy"));
+        assert_eq!(test.app.design.main, flood().main);
+        assert_eq!(fs::read_to_string(dir.join("flood-copy.toml")).unwrap(), FLOOD_TEXT.replace("\"Flood\"", "\"Flood copy\""));
+        OPENED.with_borrow_mut(std::mem::take);
     }
 
     #[test]

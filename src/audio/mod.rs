@@ -44,6 +44,7 @@ pub use decode::tests::wav as test_wav;
 #[cfg(test)]
 pub use stream::tests::serve as test_server;
 use decode::Feed;
+pub use output::epoch;
 use output::{ClockSnap, MixCmd, MixEv, Output, Slot};
 
 /// How loud a song is mastered (from TIDAL), for volume normalization.
@@ -189,6 +190,14 @@ impl Audio {
     #[cfg(test)]
     pub fn silent() -> Self {
         Self { tx: mpsc::channel().0, rx: mpsc::channel().1 }
+    }
+
+    /// Reports this and nothing else.
+    #[cfg(test)]
+    pub fn that_says(event: AudioEv) -> Self {
+        let (events, rx) = mpsc::channel();
+        events.send(event).unwrap();
+        Self { tx: mpsc::channel().0, rx }
     }
 
     pub fn send(&self, cmd: AudioCmd) {

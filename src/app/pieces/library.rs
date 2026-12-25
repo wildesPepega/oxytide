@@ -32,7 +32,7 @@ impl App {
         if top_row(ui, icons::HOUSE, "Home", at_home, t).clicked() {
             self.go_home();
         }
-        if self.rects.missing.settings && !self.rects.missing.nav && !in_drawer {
+        if self.rects.missing.settings_in_nav && !in_drawer {
             let settings = top_row(ui, icons::GEAR, "Settings", false, t);
             self.settings_menu_button(&settings);
             self.news_dot(ui, settings.rect);
@@ -86,7 +86,7 @@ impl App {
         }
         ui.add_space(6.0);
 
-        let all = if self.library_downloads || (self.offline && self.playlists.is_empty()) { self.downloaded_playlists() } else { self.all_playlists() };
+        let all = if self.library_downloads { self.downloaded_playlists(usize::MAX) } else { self.known_playlists(usize::MAX) };
         let open_uuid = self.open_playlist.as_ref().map(|o| o.uuid.clone());
         let on_playlists = self.view == View::Playlists;
         let mut want = Vec::new();
@@ -126,7 +126,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
-                        ui.spinner();
+                        ui::spinner(ui);
                         ui.label(RichText::new("Loading playlists…").color(l.text_dim));
                     });
                 }
@@ -155,6 +155,11 @@ impl App {
             }
             self.apply_pl_action(pl, action);
         }
+    }
+
+    /// The first `most` of the library, or without a connection of what is known of it.
+    pub(super) fn known_playlists(&self, most: usize) -> Vec<Playlist> {
+        if self.offline && self.playlists.is_empty() { self.downloaded_playlists(most) } else { self.first_playlists_of_all(most) }
     }
 }
 
@@ -233,7 +238,7 @@ fn library_row(
         0
     };
     if liked {
-        paint_liked_art(ui.painter(), art, l.round(8.0), dim);
+        paint_liked_art(ui, art, l.round(8.0), dim);
     } else {
         paint_cover_r(ui, textures, cover_url, art, l.round(8.0));
         if dim > 0 {
@@ -242,7 +247,7 @@ fn library_row(
     }
 
     // The bars lie on a cover under a black veil.
-    let bars = l.ink(l.accent, Color32::from_gray(70));
+    let bars = l.ink_on_cover(l.accent, Color32::from_gray(70));
     let mut action = None;
     if over_art {
         // collapsed: a click opens the playlist (a quick second click plays

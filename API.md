@@ -108,7 +108,7 @@ It has no `[detail]`, so its full-screen player is the one from Glass, in the co
 | `colors` | [The colours](#colours) |
 | `fonts` | [The fonts](#fonts) |
 | `shape` | [Corners, gaps and borders](#shape) |
-| `motion` | For a later version. This one ignores it with a warning. |
+| `motion` | `amount`: how far the front of [the flood](#the-flood) moves with the music, from 0 to 1. `1` if left out. |
 | `main` | The main view |
 | `detail` | The detail view, which is the full-screen player |
 
@@ -143,7 +143,7 @@ Some elements share their state. Two `lyrics`, `tabs` or `close` always show the
 
 | Key | What it is | If left out |
 |-----|------------|-------------|
-| `background` | A [colour](#colours), `"cover"` (the blurred cover) or `"fluid"` (slowly drifting colours). With `source = "fixed"` both are made from the theme's colours, without the cover. | `"cover"` |
+| `background` | A [colour](#colours), `"cover"` (the blurred cover) or `"fluid"` (slowly drifting colours). With `source = "fixed"` both are made from the theme's colours, without the cover. `"flood"` is for `[main]` with `recipe = "duo"`, see [The flood](#the-flood). | `"cover"` |
 | `padding` | The room between the edges of the window and the drawing | `0` |
 | `align`, `valign` | Where the drawing lies if it is smaller than the window: `"start"`, `"center"` or `"end"` | `"start"` |
 | `narrow` | [Other drawings for narrow windows](#small-windows) | None |
@@ -199,36 +199,40 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 
 | Name | Where | Options | What it is |
 |------|-------|---------|------------|
-| `content` | main, required | `rows` | The page: home, search, a playlist, an artist |
-| `nav` | main | `style` | Home and the library. It is 56 points wide, or 220 with the names, plus its `padding`, so it suits an `auto` column. |
+| `content` | main, required | `rows`, `size` | The page: home, search, a playlist, an artist |
+| `nav` | main | `style`, `show` | Home and the library. It is 56 points wide, or 220 with the names, plus its `padding`, so it suits an `auto` column. With `style = "text"` it is 190 wide. |
 | `home` | both | | The button for the home page, 44 × 44 |
 | `search` | both | | The search field, 44 high |
 | `settings` | both | | The button for the settings menu, 44 × 44 |
 | `cover` | both | `size`, `effects` | The cover. It is always a square. |
 | `title` | both | | The title. A click on it opens the album. |
 | `artist` | both | | The artists, at least 30 high unless the `size` is `"fit"`. A click on one opens their page. |
-| `time` | both | | The position and the length, such as `1:12 / 3:40` |
+| `time` | both | `follow` | The position and the length, such as `1:12 / 3:40` |
 | `status` | both | `show` | Small notes about the song. It takes no room in an `auto` row while there is nothing to say. |
-| `controls` | both, required in main | `buttons` | The buttons for the player, 42 high |
+| `controls` | both, required in main | `buttons`, `style` | The buttons for the player, 42 high |
 | `seek` | both | | The seek bar with its times, 20 high |
 | `lyrics` | both | `style` | The lyrics |
 | `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, plus its `padding`, and takes no room in an `auto` column while it is closed. |
 | `tabs` | detail | `style` | The switch between lyrics and credits |
 | `close` | detail | | The button that closes the detail view, 38 × 38 |
 
-`[main]` also needs `nav` or `settings`, because one of them has to lead to the settings.
+`[main]` also needs `nav` or `settings`, because one of them has to lead to the settings. A `nav` whose `show` has no `"settings"` does not count.
 
 The options and their values:
 
 | Element | Option | Values | If left out |
 |---------|--------|--------|-------------|
 | `content` | `rows` | `"text"`: song rows as in Glass. `"covers"`: lower rows with smaller covers. | `"text"` |
-| `nav` | `style` | `"covers"`: the library with its covers | `"covers"` |
+| `content` | `size` | The size of the page's name, from 1 to 64 points. With a `size`, the pages also adapt when their area is narrow. | 25 points |
+| `nav` | `style` | `"covers"`: the library with its covers. `"text"`: words, without covers or icons. | `"covers"` |
+| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library in a drawer, `"library"` is the names of its first five playlists. Only for `style = "text"`. | All of them in this order |
+| `time` | `follow` | `"flood"`: the time moves with the front of [the flood](#the-flood), inside its area | It stays in its place |
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
 | `status` | `show` | A list of `"quality"`, `"crossfade"` and `"jam"`, in the order you want | `["crossfade", "jam"]` |
 | `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
-| `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in up to two rows, and nothing while nobody sings. | `"column"` |
+| `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
+| `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
 | `tabs` | `style` | `"switch"`: changes what the `lyrics` beside it show. `"drawer"`: opens lyrics or credits in a drawer at the right edge. | `"switch"` |
 
 ### Keys for every element and group
@@ -343,21 +347,107 @@ With `glass`, this happens on every ground that has a colour of your own: one wr
 ```toml
 [fonts]
 text = { family = "Inter-Regular.ttf" }
-strong = { family = "Inter-Bold.ttf" }
+strong = { family = "Onest", weight = 700 }
 display = { family = "Default" }
 ```
+
+Oxytide comes with two fonts: `"Unbounded"` in the weight 700, and `"Onest"` in 400, 600 and 700. They need no file.
 
 | Key | What it is |
 |-----|------------|
 | `text` | Normal text |
 | `strong` | Bold text, such as the title of the song |
 | `display` | Headings, and the large title in Glass |
-| `family` | `"Default"`, or the name of a `.ttf` or `.otf` file in the themes folder, without a path. Required for each font. |
-| `weight` | From 1 to 1000. It does nothing yet, so use one file per weight. A variable font is drawn in its default weight. |
+| `family` | `"Default"`, `"Unbounded"`, `"Onest"`, or the name of a `.ttf` or `.otf` file in the themes folder, without a path. Required for each font. |
+| `weight` | From 1 to 1000, `400` if left out. For the fonts that come with Oxytide, it picks the closest weight there is. It does nothing for a file, so use one file per weight. A variable font is drawn in its default weight. |
 
-The file itself has to be in the themes folder. A link that leads out of it is refused, so that a theme cannot make Oxytide read other files.
+A file has to be in the themes folder. A link that leads out of it is refused, so that a theme cannot make Oxytide read other files.
 
 If a font cannot be used, Oxytide takes the default font and the theme picker says why. This is the case for files over 5 MB, damaged files, collections (`.ttc`), and fonts with extremely large, high or complicated letters. If at most 16 letters are the problem, Oxytide uses the font without them, and the picker names the first four. It never leaves out letters that it writes itself, such as A to Z: if one of those is far too large, it refuses the whole font. Letters that a font does not have come from the default font, and so do the icons. The same goes for letters, digits and ASCII signs that are empty in the font, so that nothing of them can be seen. The picker names them if Oxytide writes one of them itself, or if there are more than 16. If the letters do not fit into the memory that the graphics card has for them, that screen gets the default font as well.
+
+### The flood
+
+With `background = "flood"`, the main view has two colours: `dark` for the ground, and `light` for text and icons. A flood of `light` comes in from the left edge. Its front stands at the playing position, so at half of the song, half of the window is flooded. In the flood the two colours are swapped. Covers keep their colours.
+
+This is a small complete theme with a flood:
+
+```toml
+format = 2
+name = "High tide"
+description = "The song floods the window, with the menu on the left."
+
+[colors]
+source = "cover"
+recipe = "duo"            # the flood needs this recipe
+dark = "#0f2027"
+mid = "#3c6e71"
+light = "#d9f0ee"
+
+[fonts]
+text = { family = "Onest", weight = 400 }
+strong = { family = "Onest", weight = 700 }
+display = { family = "Unbounded", weight = 700 }
+
+[shape]
+radius = 0
+gap = 0
+border = 0
+
+[motion]
+amount = 0.6              # 0 is a straight front, 1 is what Flood has
+
+[main]
+background = "flood"
+padding = 24
+columns = [190, "1fr"]
+rows = ["1fr", "auto"]
+column_gap = 32
+layout = """
+nav  content
+foot foot
+"""
+
+[main.nav]
+style = "text"
+show = ["home", "search", "playlists", "settings", "library"]
+
+[main.content]
+rows = "covers"
+size = 34
+
+[main.foot]
+drag = "seek"
+columns = ["1fr", "auto"]
+rows = ["18vh", 48]
+column_gap = 16
+layout = """
+title title
+time  controls
+"""
+
+[main.title]
+font = "display"
+size = "fit"
+
+[main.time]
+size = 18
+follow = "flood"          # moves with the front, inside its column
+
+[main.controls]
+style = "plain"
+```
+
+[`src/theme/flood.toml`](src/theme/flood.toml) is the built-in Flood, with a cover, lyrics and drawings for narrow windows.
+
+- The flood is only for `[main]` and needs `recipe = "duo"`.
+- Everything in the view except covers is `dark`, `light` or a mix of the two. Your other colours are moved to the nearest mix, and `danger`, `warn` and `ok` become `light`. Menus, dialogs and drawers keep the colours from your file.
+- Text needs a contrast of 4.5 on both sides of the front. If `dark` and `light` are too close for that, Oxytide moves `light` away from `dark`.
+- `amount` in `[motion]` is how far the front moves with the music. The front is always straight when *Motion* is set to *Calm* in the settings, whatever the theme says.
+- `follow = "flood"` lets the `time` move with the front inside its cell, so give it a wide one, such as a `"1fr"` column.
+- `drag = "seek"` suits a flood, because the front follows the mouse.
+- `effects` on a `cover` in `[main]` does nothing here, and animated covers stand still.
+- Covers with round corners show a thin dark line at the corners inside the flood. With `radius = 0` there is none.
+- The flood needs OpenGL 3.3 or OpenGL ES 3.0. Without it, the built-in Flood looks like Glass, and a theme of your own has `dark` as a plain ground. The theme picker says so.
 
 ### What a design leaves out
 
@@ -366,7 +456,7 @@ A design does not need a place for everything. The functions that it leaves out,
 | Not in the drawing | Where it is |
 |--------------------|-------------|
 | `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
-| `nav` | Home and *Playlists* are in the settings menu. The playlists open in a drawer. |
+| `nav` | Home and *Playlists* are in the settings menu. The playlists open in a drawer. They are also there if `show` leaves out `"home"` or `"playlists"`. |
 | `settings` | In `nav`. If the main view has room for neither, in the "…" menu. |
 | `queue` | The queue button opens a drawer, also for the jam. |
 | `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. |
@@ -392,10 +482,11 @@ A file with a mistake is listed below the theme picker with the line and the rea
 - An element in a view that it is not for, or a second `content`
 - A group four deep, a ninth narrow drawing, or two narrow drawings with the same `below`
 - `size = "fit"` in an `auto` column or row, or a third pair of font and size above 100 points
-- A `[main]` without `content`, without `controls` that have `play`, or without both `nav` and `settings`. This goes for each narrow drawing as well.
+- A `[main]` without `content`, without `controls` that have `play`, or without a way to the settings, which is `settings` or a `nav` that shows `"settings"`. This goes for each narrow drawing as well.
 - One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window
 - More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points or `fr`, or 10,000 `vw`, `vh` or `%`
-- Words that only a newer version knows: `flood`, `relief`, `timeline`, `levels`, `follow`, `playhead`, and in `nav` the key `show` and `style = "text"`
+- `background = "flood"` in `[detail]`, or without `recipe = "duo"`
+- The elements `relief`, `timeline` and `levels` and the key `playhead`, which are planned for a newer version
 
 **Only a warning:**
 

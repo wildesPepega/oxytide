@@ -3,13 +3,13 @@
 use eframe::egui::{self, Color32, Rect, RichText, Vec2, WidgetText};
 
 use super::more::{ButtonRow, LEAST_SLIDER};
-use super::{corner, text_size, Drawer, Want};
+use super::{corner, family, points, text_size, Drawer, Want};
 use crate::app::{artist_links, paint_cover_r, title_link, App, COVER_NOW};
 use crate::config::RepeatMode;
 use crate::model::format_duration;
 use crate::presence::quality_label;
 use crate::theme::look;
-use crate::theme::parts::{Button, Note, Piece, TextSize};
+use crate::theme::parts::{Button, ControlsStyle, Note, Piece, TextSize};
 use crate::transition::TransitionMode;
 use crate::ui::{self, icon_button, icons, play_button, pointer_on_hover, thin_slider, Icon};
 
@@ -110,7 +110,7 @@ impl App {
     pub(super) fn piece_artist(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         ui.spacing_mut().interact_size.y = self.artist_size(ui, piece).y.min(ui.max_rect().height());
         if let Some(track) = &self.current {
-            let artist = artist_links(ui, &track.artist_list(), |ui, name| self.artist_text(ui, piece, name));
+            let artist = artist_links(ui, &track.artist_list(), self.front.is_some(), |ui, name| self.artist_text(ui, piece, name));
             self.wants.extend(artist.map(Want::Artist));
         }
     }
@@ -159,23 +159,45 @@ impl App {
         Some(if self.duration > 0.0 { format!("{at} / {}", format_duration(self.duration)) } else { at })
     }
 
-    pub(super) fn time_text(&self, ui: &egui::Ui, piece: &Piece) -> Option<WidgetText> {
-        self.time().map(|time| self.styled(ui, time, piece, Some(look().text_dim)))
+    /// As much of it as `width` has room for: half a number would say nothing. With it comes the size that it
+    /// has at most while the digits change, because it must not come and go with them.
+    fn time_in(&self, ui: &egui::Ui, piece: &Piece, width: f32) -> Option<(WidgetText, Vec2)> {
+        let all = self.time()?;
+        let font = egui::FontId::new(points(piece), family(piece.font()));
+        let widest = ui.fonts(|fonts| ('0'..='9').max_by(|a, b| fonts.glyph_width(&font, *a).total_cmp(&fonts.glyph_width(&font, *b))));
+        let styled = |time: String| self.styled(ui, time, piece, Some(look().text_dim));
+        let size = |time: String| text_size(ui, styled(time), f32::INFINITY);
+        [all, format_duration(self.shown_position())].into_iter().find_map(|time| {
+            let with_widest = time.chars().map(|c| widest.filter(|_| c.is_ascii_digit()).unwrap_or(c)).collect();
+            let most = size(with_widest).max(size(time.clone()));
+            (most.x <= width).then(|| (styled(time), most))
+        })
     }
 
-    pub(super) fn piece_time(&mut self, ui: &mut egui::Ui, piece: &Piece) {
-        if let Some(text) = self.time_text(ui, piece) {
-            ui.add(egui::Label::new(text).truncate());
+    pub(super) fn time_text(&self, ui: &egui::Ui, piece: &Piece, width: f32) -> Option<WidgetText> {
+        self.time_in(ui, piece, width).map(|(text, _)| text)
+    }
+
+    pub(super) fn time_size(&self, ui: &egui::Ui, piece: &Piece, width: f32) -> Option<Vec2> {
+        self.time_in(ui, piece, width).map(|(_, size)| size)
+    }
+
+    pub(super) fn piece_time(&mut self, ui: &mut egui::Ui, piece: &Piece, width: f32) {
+        if let Some(text) = self.time_text(ui, piece, width) {
+            ui.add(egui::Label::new(text).extend());
+        }
+    }
+
+    fn speaker_icon(&self) -> &'static str {
+        match self.cfg.volume {
+            v if v <= 0.0 => icons::SPEAKER_X,
+            v if v < 0.5 => icons::SPEAKER_LOW,
+            _ => icons::SPEAKER_HIGH,
         }
     }
 
     fn speaker(&self) -> RichText {
-        let speaker = match self.cfg.volume {
-            v if v <= 0.0 => icons::SPEAKER_X,
-            v if v < 0.5 => icons::SPEAKER_LOW,
-            _ => icons::SPEAKER_HIGH,
-        };
-        RichText::new(speaker).size(SPEAKER).color(look().text_dim)
+        RichText::new(self.speaker_icon()).size(SPEAKER).color(look().text_dim)
     }
 
     fn speaker_width(&self, ui: &egui::Ui) -> f32 {
@@ -187,38 +209,50 @@ impl App {
     }
 
     /// All buttons with the room between them, but without the slider of the volume.
-    fn buttons_width(&self, ui: &egui::Ui, buttons: &[Button]) -> f32 {
-        let own = buttons.iter().map(|button| match button {
-            Button::Play => ui::PLAY_BUTTON,
-            Button::Like => 26.0,
-            Button::Volume => self.speaker_width(ui) + SPEAKER_GAP,
-            Button::Shuffle | Button::Previous | Button::Next | Button::Repeat | Button::Queue => ui::ICON_BUTTON,
+    fn buttons_width(&self, ui: &egui::Ui, buttons: &[Button], style: ControlsStyle) -> f32 {
+        let own = buttons.iter().map(|button| match (style, button) {
+            (ControlsStyle::Plain, _) => ui::PLAIN_BUTTON,
+            (ControlsStyle::Round, Button::Play) => ui::PLAY_BUTTON,
+            (ControlsStyle::Round, Button::Like) => 26.0,
+            (ControlsStyle::Round, Button::Volume) => self.speaker_width(ui) + SPEAKER_GAP,
+            (ControlsStyle::Round, _) => ui::ICON_BUTTON,
         });
-        own.sum::<f32>() + buttons.windows(2).map(|pair| gap(pair[0], pair[1])).sum::<f32>()
+        own.sum::<f32>() + buttons.windows(2).map(|pair| gap(style, pair[0], pair[1])).sum::<f32>()
     }
 
-    /// The same with the "…" button.
+    /// The same with the "…" button, from the first thing that can be seen to the last.
     pub(super) fn row_width(&self, ui: &egui::Ui, row: &ButtonRow) -> f32 {
-        self.buttons_width(ui, &row.shown) + if row.has_menu { row.menu_gap() + ui::ICON_BUTTON } else { 0.0 }
+        let menu = if row.has_menu { row.menu_gap() + side(row.style) } else { 0.0 };
+        self.buttons_width(ui, &row.shown, row.style) + menu - overhang(row.style) - overhang_right(row)
     }
 
-    pub(super) fn controls_size(&self, ui: &egui::Ui, name: &str, buttons: &[Button], room: f32) -> Vec2 {
-        let row = self.button_row(ui, name, buttons, room);
+    pub(super) fn controls_size(&self, ui: &egui::Ui, name: &str, buttons: &[Button], style: ControlsStyle, room: f32) -> Vec2 {
+        let row = self.button_row(ui, name, buttons, style, room);
         let width = self.row_width(ui, &row);
         if !row.shown.contains(&Button::Volume) {
             return egui::vec2(width, ui::PLAY_BUTTON);
         }
-        // How wide the speaker is depends on the interface size, how long the slider is does not.
-        let others = width - self.speaker_width(ui) + SPEAKER;
-        // 18 points stay free, so that the buttons do not reach the ones beside them.
-        let slider = (room - others - 18.0).clamp(LEAST_SLIDER, 120.0);
+        let slider = match style {
+            // How wide the speaker is depends on the interface size, how long the slider is does not.
+            // 18 points stay free, so that the buttons do not reach the ones beside them.
+            ControlsStyle::Round => (room - (width - self.speaker_width(ui) + SPEAKER) - 18.0).clamp(LEAST_SLIDER, 120.0),
+            ControlsStyle::Plain => (room - width).clamp(LEAST_SLIDER, 100.0),
+        };
         egui::vec2(width + slider, ui::PLAY_BUTTON)
     }
 
-    pub(super) fn piece_controls(&mut self, ui: &mut egui::Ui, name: &str, buttons: &[Button]) {
-        let row = self.button_row(ui, name, buttons, ui.max_rect().width());
+    pub(super) fn piece_controls(&mut self, ui: &mut egui::Ui, name: &str, buttons: &[Button], style: ControlsStyle) {
+        let row = self.button_row(ui, name, buttons, style, ui.max_rect().width());
+        let flat_button = |ui: &mut egui::Ui, icon: Icon, is_on: bool| match style {
+            ControlsStyle::Round => icon_button(ui, icon, is_on),
+            ControlsStyle::Plain => ui::plain_button(ui, icon.glyph(), is_on),
+        };
         let slider_w = (ui.max_rect().width() - self.row_width(ui, &row)).max(LEAST_SLIDER);
         let from_right = ui.layout().prefer_right_to_left();
+        let mut area = ui.max_rect();
+        area.min.x -= overhang(style);
+        area.max.x += overhang_right(&row);
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut buttons = row.shown.clone();
         if from_right {
@@ -230,17 +264,17 @@ impl App {
         }
         for (i, button) in buttons.iter().enumerate() {
             if i > 0 {
-                ui.add_space(gap(buttons[i - 1], *button));
+                ui.add_space(gap(style, buttons[i - 1], *button));
             }
             match button {
                 Button::Shuffle => {
                     let shuffle_on = self.shuffle_on();
-                    if icon_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(shuffle_tip(shuffle_on)).clicked() {
+                    if flat_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(shuffle_tip(shuffle_on)).clicked() {
                         self.wants.push(Want::Shuffle);
                     }
                 }
                 Button::Previous => {
-                    if icon_button(ui, Icon::Prev, false)
+                    if flat_button(ui, Icon::Prev, false)
                         .on_hover_text(format!("Previous (Ctrl + {})", icons::ARROW_LEFT))
                         .clicked()
                     {
@@ -249,12 +283,16 @@ impl App {
                 }
                 Button::Play => {
                     let play_tip = if self.playing { "Pause (Space)" } else { "Play (Space)" };
-                    if play_button(ui, self.playing).on_hover_text(play_tip).clicked() {
+                    let play = match style {
+                        ControlsStyle::Round => play_button(ui, self.playing),
+                        ControlsStyle::Plain => ui::plain_button(ui, if self.playing { icons::PAUSE } else { icons::PLAY }, false),
+                    };
+                    if play.on_hover_text(play_tip).clicked() {
                         self.wants.push(Want::Play);
                     }
                 }
                 Button::Next => {
-                    if icon_button(ui, Icon::Next, false)
+                    if flat_button(ui, Icon::Next, false)
                         .on_hover_text(format!("Next (Ctrl + {})", icons::ARROW_RIGHT))
                         .clicked()
                     {
@@ -263,37 +301,33 @@ impl App {
                 }
                 Button::Repeat => {
                     let repeat = self.repeat_mode();
-                    if icon_button(
-                        ui,
-                        Icon::Repeat(repeat == RepeatMode::One),
-                        repeat != RepeatMode::Off,
-                    )
-                    .on_hover_text(repeat_tip(repeat))
-                    .clicked()
-                    {
+                    let icon = Icon::Repeat(repeat == RepeatMode::One);
+                    if flat_button(ui, icon, repeat != RepeatMode::Off).on_hover_text(repeat_tip(repeat)).clicked() {
                         self.wants.push(Want::Repeat);
                     }
                 }
                 Button::Like => {
                     let cur_id = self.current.as_ref().map(|t| t.id);
                     let liked = self.plays_liked();
-                    if ui::heart_button(ui, liked, HEART, cur_id.is_some()).clicked() {
+                    let heart = match style {
+                        ControlsStyle::Round => ui::heart_button(ui, liked, HEART, cur_id.is_some()),
+                        ControlsStyle::Plain => ui.add_enabled_ui(cur_id.is_some(), |ui| ui::plain_button(ui, icons::HEART, liked)).inner,
+                    };
+                    if heart.clicked() {
                         self.wants.extend(cur_id.map(|id| Want::Like(id, !liked)));
                     }
                 }
                 Button::Volume if from_right => {
                     self.volume_slider(ui, slider_w, true);
-                    ui.add_space(SPEAKER_GAP);
-                    self.mute_button(ui);
+                    self.speaker_button(ui, style, from_right);
                 }
                 Button::Volume => {
-                    self.mute_button(ui);
-                    ui.add_space(SPEAKER_GAP);
+                    self.speaker_button(ui, style, from_right);
                     self.volume_slider(ui, slider_w, true);
                 }
                 Button::Queue => {
                     let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) } else { self.queue_open };
-                    if icon_button(ui, Icon::Queue, is_open).on_hover_text("Queue").clicked() {
+                    if flat_button(ui, Icon::Queue, is_open).on_hover_text("Queue").clicked() {
                         self.wants.push(Want::Queue);
                     }
                 }
@@ -305,13 +339,30 @@ impl App {
         }
     }
 
+    /// With the room between it and the slider.
+    fn speaker_button(&mut self, ui: &mut egui::Ui, style: ControlsStyle, from_right: bool) {
+        if style == ControlsStyle::Plain {
+            let speaker = ui::plain_button(ui, self.speaker_icon(), false);
+            return self.mute_with(speaker);
+        }
+        if from_right {
+            ui.add_space(SPEAKER_GAP);
+        }
+        self.mute_button(ui);
+        if !from_right {
+            ui.add_space(SPEAKER_GAP);
+        }
+    }
+
     pub(super) fn mute_button(&mut self, ui: &mut egui::Ui) {
-        let mute_tip = if self.cfg.volume <= 0.0 { "Unmute (M)" } else { "Mute (M)" };
-        let speaker = ui
-            .add(egui::Label::new(self.speaker()).sense(egui::Sense::click()))
-            .on_hover_text(mute_tip);
+        let speaker = ui.add(egui::Label::new(self.speaker()).sense(egui::Sense::click()));
         pointer_on_hover(&speaker);
-        if speaker.clicked() {
+        self.mute_with(speaker);
+    }
+
+    fn mute_with(&mut self, speaker: egui::Response) {
+        let mute_tip = if self.cfg.volume <= 0.0 { "Unmute (M)" } else { "Mute (M)" };
+        if speaker.on_hover_text(mute_tip).clicked() {
             self.wants.push(Want::Mute);
         }
     }
@@ -440,8 +491,32 @@ pub fn repeat_tip(repeat: RepeatMode) -> &'static str {
     }
 }
 
+/// Of the "…" button and most others.
+pub fn side(style: ControlsStyle) -> f32 {
+    match style {
+        ControlsStyle::Round => ui::ICON_BUTTON,
+        ControlsStyle::Plain => ui::PLAIN_BUTTON,
+    }
+}
+
+/// How far the first and the last button reach out of the room, so that their icons end where it does.
+pub fn overhang(style: ControlsStyle) -> f32 {
+    match style {
+        ControlsStyle::Round => 0.0,
+        ControlsStyle::Plain => (ui::PLAIN_BUTTON - ui::PLAIN_ICON) / 2.0,
+    }
+}
+
+/// None if the row ends with the slider.
+fn overhang_right(row: &ButtonRow) -> f32 {
+    if row.shown.last() == Some(&Button::Volume) && !row.has_menu { 0.0 } else { overhang(row.style) }
+}
+
 /// The room between two neighbours.
-pub fn gap(left: Button, right: Button) -> f32 {
+pub fn gap(style: ControlsStyle, left: Button, right: Button) -> f32 {
+    if style == ControlsStyle::Plain {
+        return 0.0;
+    }
     match (left, right) {
         (Button::Like, _) | (_, Button::Like) => 12.0,
         (Button::Volume, _) | (_, Button::Volume) => 8.0,
@@ -453,7 +528,7 @@ pub fn gap(left: Button, right: Button) -> f32 {
 mod tests {
     use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
 
-    use super::super::tests::{glass, only, themed, WINDOW};
+    use super::super::tests::{glass, only, place, themed, WINDOW};
     use super::Note;
     use crate::app::test_app::{song, TestApp};
     use crate::app::App;
@@ -802,6 +877,51 @@ mod tests {
             test.app.now_open = false;
             test.app.queue_index = 2;
             assert!(!asks_for(&mut test, 4, 750), "{window:?}, closed again");
+        }
+    }
+
+    /// Plain buttons between a title and the time, without a gap and with nothing left for a "…" menu.
+    fn without_a_gap(last: &str, align: &str) -> TestApp {
+        let others = ["repeat", "previous", "play", "next", "like", "queue", "volume"].into_iter().filter(|button| *button != last);
+        let buttons: Vec<String> = ["shuffle"].into_iter().chain(others).chain([last]).map(|button| format!("\"{button}\"")).collect();
+        let mut test = themed(&format!(
+            "columns = [\"1fr\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n\
+             [main.bar]\ncolumns = [\"300\", \"600\", \"1fr\"]\ncolumn_gap = 0\nrows = [\"1fr\"]\nlayout = \"title controls time\"\nclick = \"detail\"\n\
+             [main.controls]\nstyle = \"plain\"\nalign = \"{align}\"\nbuttons = [{}]",
+            buttons.join(", ")
+        ));
+        assert!(test.frame(vec![]).texts(icons::DOTS_THREE).is_empty());
+        test
+    }
+
+    #[test]
+    fn plain_buttons_take_no_clicks_from_beside_their_cell() {
+        for align in ["start", "end"] {
+            let mut test = without_a_gap("queue", align);
+            let cell = place(&test, "controls");
+            let is_playing = test.app.playing;
+            let (shuffle, x) = (test.app.shuffle_on(), if align == "start" { cell.left() - 8.0 } else { cell.right() + 8.0 });
+            test.click(pos2(x, cell.center().y));
+            assert_eq!((test.app.shuffle_on(), test.app.drawer, test.app.playing), (shuffle, None, is_playing), "{align}");
+            test.app.now_open = false;
+            test.frame(vec![]);
+            let inside = if align == "start" { cell.left() + 5.0 } else { cell.right() - 5.0 };
+            test.click(pos2(inside, cell.center().y));
+            assert!(test.app.shuffle_on() != shuffle || test.app.drawer.is_some(), "{align}: the button itself works");
+        }
+    }
+
+    #[test]
+    fn a_slider_at_the_end_of_plain_buttons_ends_with_the_cell() {
+        for align in ["start", "end"] {
+            let mut test = without_a_gap("volume", align);
+            let cell = place(&test, "controls");
+            let speaker = only(&test.frame(vec![]), icons::SPEAKER_HIGH);
+            test.app.cfg.volume = 0.2;
+            let end = if align == "end" { cell.right() } else { speaker.center().x + 21.0 + 100.0 };
+            // The line of the slider ends 7 points before it.
+            test.click(pos2(end - 7.0, cell.center().y));
+            assert!(test.app.cfg.volume > 0.97, "{align}: {}", test.app.cfg.volume);
         }
     }
 

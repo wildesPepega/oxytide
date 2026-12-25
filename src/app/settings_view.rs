@@ -12,7 +12,7 @@ use super::pieces::{close_button, title_before, CLOSE};
 use super::settings_kit::{divider, note, page_header, row, row_below, section, switch_row};
 use super::{ellipsize, human_bytes, open_url, App, SettingsTab, UpdateStatus};
 use crate::audio::AudioCmd;
-use crate::config::StreamQuality;
+use crate::config::{Motion, StreamQuality};
 use crate::discord::DiscordCmd;
 use crate::net::Cmd;
 use crate::theme::color;
@@ -461,7 +461,7 @@ impl App {
             }
         });
         if waiting > 0 {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            ui::repaint_in(ui.ctx(), Duration::from_secs(1));
         }
     }
 
@@ -507,6 +507,17 @@ impl App {
     fn appearance_page(&mut self, ui: &mut Ui) {
         page_header(ui, "Appearance", "Colours, covers and lyrics.");
         section(ui, "Theme", |ui| self.theme_settings(ui));
+
+        section(ui, "Motion", |ui| {
+            const MOTIONS: [(Motion, &str); 2] = [(Motion::Full, "Full"), (Motion::Calm, "Calm")];
+            let chosen = MOTIONS.iter().position(|(motion, _)| *motion == self.cfg.motion);
+            let help = "Only for Flood and themes like it, where a coloured area fills the window as the song plays: with Full its edge moves with the music, with Calm it is a straight line.";
+            let picked = row_below(ui, "Movement with the music", help, |ui| ui::segmented(ui, egui::Id::new("motion"), &MOTIONS.map(|(_, l)| l), chosen));
+            if let Some(i) = picked.filter(|i| MOTIONS[*i].0 != self.cfg.motion) {
+                self.cfg.motion = MOTIONS[i].0;
+                self.touch();
+            }
+        });
 
         section(ui, "Size", |ui| {
             let chosen = SCALES
@@ -1039,7 +1050,7 @@ impl App {
                 self.wall_tried.clear();
                 self.toast("Cache cleared".into());
             }
-            ui.ctx().request_repaint_after(Duration::from_secs(3));
+            ui::repaint_in(ui.ctx(), Duration::from_secs(3));
         });
 
         section(ui, "Updates", |ui| self.update_settings(ui));
@@ -1055,7 +1066,7 @@ impl App {
         };
         let check = row(ui, &format!("Oxytide {}", update::VERSION), &status, |ui| {
             if busy {
-                ui.spinner();
+                ui::spinner(ui);
                 false
             } else {
                 action_button(ui, icons::ARROW_CLOCKWISE, "Check now", false).clicked()
