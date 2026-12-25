@@ -1201,7 +1201,7 @@ mod tests {
         let runs = shared.take_runs();
         assert_eq!(runs.len(), 16);
         assert!((runs[15].heard_at - (1.0 + 98.0 * 1024.0 / 48_000.0)).abs() < 1e-6, "{}", runs[15].heard_at);
-        feed(&mut chain, 0..2048, true);
+        feed(&mut chain, 100 * 1024..102 * 1024, true);
         shared.clear_meters();
         assert!(shared.take_runs().is_empty());
     }
