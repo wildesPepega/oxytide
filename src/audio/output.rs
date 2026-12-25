@@ -276,7 +276,6 @@ impl Mixer {
                     // a planned start begins it exactly where it was put
                     if self.paused {
                         self.pause_gain = 0.0;
-                        self.eq.forget();
                     }
                     if let Some(old) = self.current.replace(slot) {
                         self.retire(old);
@@ -749,33 +748,124 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_song_put_in_during_a_pause_starts_without_the_beats_of_the_last_one() {
-        let loudest = |eq: &EqShared| eq.take_runs().iter().flat_map(|run| run.spectrum).fold(-100.0, f32::max);
-        let (mut m, mut tx, _, eq) = mixer_of(48_000, bass);
-        let run = |m: &mut Mixer| {
-            let snap = m.begin(1_000_000_000, 0, 8192);
-            m.commands();
-            (0..8192).for_each(|_| {
-                m.frame();
-            });
-            m.end(snap);
+    /// A deck of another song: a quiet tone of 110 Hz.
+    fn quiet_song() -> Slot {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(65_536);
+        for i in 0..65_536 {
+            let _ = producer.push((((i / 2) as f32) * 110.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.05);
+        }
+        std::mem::forget(producer);
+        Slot::new(2, consumer, Arc::default(), Arc::default(), 1.0)
+    }
+
+    /// Four of the meters' bins in each buffer after a pause in which another place was chosen.
+    fn meters_after_a_seek_in_a_pause() -> Vec<[f32; 4]> {
+        let (mut m, mut tx, _, eq) = mixer_of(48_000, |frame| (frame as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.8);
+        let buffers = |m: &mut Mixer, count: usize| {
+            let mut meters = Vec::new();
+            for _ in 0..count {
+                m.commands();
+                (0..2048).for_each(|_| {
+                    m.frame();
+                });
+                meters.push([20, 30, 53, 80].map(|bin| eq.spectrum()[bin]));
+            }
+            meters
         };
         let _ = tx.push(MixCmd::Pause(false));
-        run(&mut m);
-        assert!(loudest(&eq) > -40.0);
+        buffers(&mut m, 10);
         let _ = tx.push(MixCmd::Pause(true));
-        run(&mut m);
-        let _ = loudest(&eq);
-        // a silent song
-        let (mut producer, consumer) = rtrb::RingBuffer::new(32_768);
-        while producer.push(0.0f32).is_ok() {}
-        let _ = tx.push(MixCmd::Start(Slot::new(2, consumer, Arc::default(), Arc::default(), 1.0)));
+        buffers(&mut m, 10);
+        let _ = tx.push(MixCmd::Start(quiet_song()));
         let _ = tx.push(MixCmd::Pause(false));
-        run(&mut m);
-        // the limiter still had the last 2 ms of the fade
-        let heard = loudest(&eq);
-        assert!(heard < -50.0, "{heard} dB");
+        buffers(&mut m, 10)
+    }
+
+    #[test]
+    fn the_meters_know_nothing_of_a_pause() {
+        // written down with the analyser that ran every 2048 samples
+        let expected = [
+            [-68.4, -62.7, -3.7, -91.8],
+            [-61.9, -41.4, -11.6, -93.3],
+            [-62.9, -32.7, -27.5, -94.5],
+            [-63.8, -29.2, -40.5, -95.5],
+            [-64.4, -27.8, -51.2, -96.3],
+            [-65.0, -27.2, -60.0, -97.0],
+            [-65.4, -27.0, -67.2, -97.5],
+            [-65.8, -26.9, -73.1, -98.0],
+            [-66.1, -26.9, -78.0, -98.3],
+            [-66.4, -26.9, -81.9, -98.6],
+        ];
+        let meters = meters_after_a_seek_in_a_pause();
+        let largest = meters.iter().flatten().zip(expected.iter().flatten()).map(|(now, then): (&f32, &f32)| (now - then).abs()).fold(0.0, f32::max);
+        assert!(largest < 0.1, "{largest} dB: {meters:?}");
+    }
+
+    const BUFFER: f64 = 2048.0 / 48_000.0;
+
+    /// Plays bass, pauses for `pause` buffers, gives the mixer `then` and plays on. The moments from
+    /// then on, in seconds after the first new frame is heard, with the kick that is seen.
+    fn kicks_after_a_pause(pause: usize, then: impl IntoIterator<Item = MixCmd>) -> Vec<(f64, f32)> {
+        let (mut m, mut tx, _, eq) = mixer_of(48_000, bass);
+        let mut pulse = crate::pulse::Pulse::default();
+        let mut kicks = Vec::new();
+        let (begin, resume) = (10, 10 + pause);
+        let _ = tx.push(MixCmd::Pause(false));
+        let mut then = Some(then);
+        for buffer in 0..resume + 10 {
+            if buffer == begin {
+                let _ = tx.push(MixCmd::Pause(true));
+            }
+            if buffer == resume {
+                then.take().into_iter().flatten().for_each(|cmd| drop(tx.push(cmd)));
+            }
+            let at = 1.0 + buffer as f64 * BUFFER;
+            let snap = m.begin((at * 1e9) as u64, 0, 2048);
+            m.commands();
+            (0..2048).for_each(|_| {
+                m.frame();
+            });
+            m.publish();
+            m.end(snap);
+            let runs = eq.take_runs();
+            for (i, runs) in [&runs[..], &[], &[], &[]].into_iter().enumerate() {
+                let now = at + i as f64 * BUFFER / 4.0;
+                pulse.follow(now, runs);
+                if buffer >= resume {
+                    // a buffer's length stands in for the latency
+                    kicks.push((now - (1.0 + (resume + 1) as f64 * BUFFER), pulse.kick(0.0)));
+                }
+            }
+        }
+        kicks
+    }
+
+    #[test]
+    fn another_song_after_a_pause_starts_without_the_beats_of_the_last_one() {
+        let silent_song = || {
+            let (mut producer, consumer) = rtrb::RingBuffer::new(65_536);
+            while producer.push(0.0f32).is_ok() {}
+            std::mem::forget(producer);
+            MixCmd::Start(Slot::new(2, consumer, Arc::default(), Arc::default(), 1.0))
+        };
+        // a third of a second and 1.7 seconds
+        for pause in [8, 40] {
+            // a seek in a pause, and a song chosen in one
+            let orders = [vec![silent_song(), MixCmd::Pause(false)], vec![MixCmd::Pause(false), silent_song()]];
+            for (order, commands) in orders.into_iter().enumerate() {
+                let kicks = kicks_after_a_pause(pause, commands);
+                let at_first = kicks[0].1;
+                assert!(kicks.iter().all(|(_, kick)| *kick <= at_first + 1e-3), "{pause} buffers, order {order}: {kicks:.2?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_goes_on_is_soon_followed_again() {
+        let kicks = kicks_after_a_pause(40, [MixCmd::Pause(false)]);
+        let settled = kicks[kicks.len() - 1].1;
+        let seen = kicks.iter().find(|(_, kick)| *kick > settled / 2.0).map(|(at, _)| *at);
+        assert!(settled > 0.2 && seen.is_some_and(|at| (0.0..0.2).contains(&at)), "{kicks:.2?}");
     }
 
     #[test]

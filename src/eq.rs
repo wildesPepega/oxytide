@@ -577,7 +577,12 @@ impl EqShared {
 
     /// The runs since the last call, the oldest first.
     pub fn take_runs(&self) -> Vec<Run> {
-        self.runs.lock().map_or_else(|_| Vec::new(), |mut runs| runs.drain(..).collect())
+        // a run that comes while this holds the lock is lost
+        let mut taken = Vec::with_capacity(RUNS);
+        if let Ok(mut runs) = self.runs.lock() {
+            taken.extend(runs.drain(..));
+        }
+        taken
     }
 
     /// The latest few milliseconds of the output, -1 … 1.
@@ -623,6 +628,9 @@ struct Analyzer {
     smooth: [f32; SPEC_BINS],
     /// The next run is one for the meters.
     is_for_meters: bool,
+    /// Samples since the last pause. The ring still holds what was played before it, which may have
+    /// been another song.
+    since_pause: usize,
     sample_rate: f32,
 }
 
@@ -641,6 +649,7 @@ impl Analyzer {
             meters: [-100.0; SPEC_BINS],
             smooth: [-100.0; SPEC_BINS],
             is_for_meters: false,
+            since_pause: FFT_SIZE,
             sample_rate,
         }
     }
@@ -649,6 +658,7 @@ impl Analyzer {
     fn push(&mut self, mono: f32, shared: &EqShared, heard_at: impl FnOnce() -> f64) {
         self.ring[self.pos] = mono;
         self.pos = (self.pos + 1) % FFT_SIZE;
+        self.since_pause = (self.since_pause + 1).min(FFT_SIZE);
         self.since_fft += 1;
         if self.since_fft >= HOP {
             self.since_fft = 0;
@@ -656,8 +666,9 @@ impl Analyzer {
         }
     }
 
-    fn forget(&mut self) {
-        self.ring.fill(0.0);
+    /// The next sample comes after a pause. The meters go on as if there had been none.
+    fn pause(&mut self) {
+        self.since_pause = 0;
         self.smooth = [-100.0; SPEC_BINS];
     }
 
@@ -686,8 +697,10 @@ impl Analyzer {
             (20.0 * mag.max(1e-6).log10()).clamp(-100.0, 6.0)
         });
 
-        approach(&mut self.smooth, &levels, EVERY_RUN);
-        shared.add_run(Run { heard_at, spectrum: self.smooth });
+        if self.since_pause == FFT_SIZE {
+            approach(&mut self.smooth, &levels, EVERY_RUN);
+            shared.add_run(Run { heard_at, spectrum: self.smooth });
+        }
 
         self.is_for_meters = !self.is_for_meters;
         if self.is_for_meters {
@@ -842,6 +855,8 @@ pub struct EqChain {
     sides: [f32; 2],
     /// The first frame of the output's buffer and when it is heard.
     buffer: (u64, f64),
+    /// The frame that follows the last one if nothing is left out.
+    next: Option<u64>,
 }
 
 impl EqChain {
@@ -867,6 +882,7 @@ impl EqChain {
             meter_count: 0,
             sides: [1.0; 2],
             buffer: (0, 0.0),
+            next: None,
         }
     }
 
@@ -900,12 +916,7 @@ impl EqChain {
         self.buffer = (index, heard_at);
     }
 
-    /// Another song or place follows after a pause: no [`Run`] shows what was played before it.
-    pub fn forget(&mut self) {
-        self.analyzer.forget();
-    }
-
-    /// Process one stereo frame in place, the output's frame `index`.
+    /// Process one stereo frame in place, the output's frame `index`. Frames of a pause are left out.
     pub fn process(&mut self, frame: &mut [f32; 2], index: u64) {
         if self.check == 0 {
             self.refresh();
@@ -951,6 +962,10 @@ impl EqChain {
             *s = s.clamp(-1.0, 1.0);
             peak = peak.max(s.abs());
         }
+        if self.next.is_some_and(|next| next != index) {
+            self.analyzer.pause();
+        }
+        self.next = Some(index + 1);
         let (first, heard_at) = self.buffer;
         let rate = f64::from(self.analyzer.sample_rate);
         self.analyzer.push(f32::midpoint(frame[0], frame[1]), &self.shared, || {
@@ -1164,15 +1179,16 @@ mod tests {
     fn each_run_says_when_its_middle_is_heard() {
         let shared = EqShared::new(EqSettings::default());
         let mut chain = EqChain::new(shared.clone(), 48_000);
+        // nothing came before a new chain, so its first frame may be any
         chain.begin(5000, 2.0);
         feed(&mut chain, 5000..5000 + 1024, true);
-        // paused within the buffer: these frames never came
-        feed(&mut chain, 7000..7000 + 1024, true);
-        chain.begin(10_000, 3.0);
-        feed(&mut chain, 10_000..10_000 + 1024, true);
+        // paused within the buffer: these frames never came, and no run spans the pause
+        feed(&mut chain, 7000..7000 + 5 * 1024, true);
+        chain.begin(7000 + 5 * 1024, 3.0);
+        feed(&mut chain, 7000 + 5 * 1024..7000 + 6 * 1024, true);
         let times: Vec<f64> = shared.take_runs().iter().map(|run| run.heard_at).collect();
-        let expected = [2.0 - 1024.0 / 48_000.0, 2.0 + 976.0 / 48_000.0, 3.0 - 1024.0 / 48_000.0];
-        assert!(times.len() == 3 && times.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{times:?}, not {expected:?}");
+        let expected = [2.0 - 1024.0 / 48_000.0, 2.0 + 4048.0 / 48_000.0, 2.0 + 5072.0 / 48_000.0, 3.0 - 1024.0 / 48_000.0];
+        assert!(times.len() == 4 && times.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{times:?}, not {expected:?}");
         assert!(shared.take_runs().is_empty());
     }
 
@@ -1188,21 +1204,5 @@ mod tests {
         feed(&mut chain, 0..2048, true);
         shared.clear_meters();
         assert!(shared.take_runs().is_empty());
-    }
-
-    #[test]
-    fn what_was_forgotten_is_in_no_run_and_the_meters_fall_as_ever() {
-        let shared = EqShared::new(EqSettings::default());
-        let mut analyzer = Analyzer::new(48_000.0);
-        let loudest = |spectrum: [f32; SPEC_BINS]| spectrum.into_iter().fold(-100.0, f32::max);
-        (0..20 * 1024 + 300).for_each(|i| analyzer.push((i as f32 * 0.01).sin(), &shared, || 0.0));
-        assert!(shared.take_runs().iter().any(|run| loudest(run.spectrum) > -10.0));
-        let before = loudest(shared.spectrum());
-        analyzer.forget();
-        (0..2 * 1024).for_each(|_| analyzer.push(0.0, &shared, || 0.0));
-        let runs = shared.take_runs();
-        assert!(runs.len() == 2 && runs.iter().all(|run| loudest(run.spectrum) == -100.0));
-        let expected = before + (-100.0 - before) * 0.18;
-        assert!((loudest(shared.spectrum()) - expected).abs() < 0.1, "{} dB, not {expected}", loudest(shared.spectrum()));
     }
 }
