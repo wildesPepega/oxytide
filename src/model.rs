@@ -228,6 +228,10 @@ impl Playlist {
     pub fn track_count(&self) -> u32 {
         self.number_of_tracks.unwrap_or(0) + self.number_of_videos.unwrap_or(0)
     }
+
+    pub fn known_track_count(&self) -> Option<u32> {
+        self.number_of_tracks.or(self.number_of_videos).map(|_| self.track_count())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

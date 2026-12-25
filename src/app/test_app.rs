@@ -16,7 +16,7 @@ use crate::discord::Discord;
 use crate::download::Downloads;
 use crate::eq::EqShared;
 use crate::model::{Playlist, Track};
-use crate::net::{Cmd, Net};
+use crate::net::{Cmd, Ev, Net};
 use crate::scrobble::Scrobbler;
 use crate::theme::files::tests::Folder;
 use crate::theme::files::{Found, Watch};
@@ -27,6 +27,8 @@ pub struct TestApp {
     pub app: App,
     /// What the app asked of the network.
     pub commands: Receiver<Cmd>,
+    /// What the network answers.
+    pub events: std::sync::mpsc::Sender<Ev>,
     pub ctx: egui::Context,
     pub window: Vec2,
     pub pixels_per_point: f32,
@@ -51,7 +53,7 @@ impl TestApp {
     /// Signed in, with two playlists, in the middle of the second of four songs.
     pub fn new(window: Vec2) -> Self {
         let cfg = Settings { check_updates: false, discord: false, media_keys: false, ..Settings::default() };
-        let (net, commands) = Net::silent();
+        let (net, commands, events) = Net::silent();
         static APPS: AtomicUsize = AtomicUsize::new(0);
         let name = format!("oxytide-downloads-{}-{}", std::process::id(), APPS.fetch_add(1, Ordering::Relaxed));
         let downloads = Folder(std::env::temp_dir().join(name));
@@ -82,6 +84,7 @@ impl TestApp {
         Self {
             app,
             commands,
+            events,
             ctx,
             window,
             pixels_per_point: 1.0,

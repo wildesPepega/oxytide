@@ -159,6 +159,11 @@ pub enum Ev {
         uuid: String,
         tracks: Vec<Track>,
     },
+    /// The songs of this list could not be loaded.
+    TracksFailed {
+        uuid: String,
+        message: String,
+    },
     Home(Vec<(String, Vec<Playlist>)>),
     /// A short success message for the UI toast.
     Info(String),
@@ -294,12 +299,13 @@ impl Net {
         })
     }
 
-    /// Nobody answers; what was asked for comes out of the receiver.
+    /// What was asked for comes out of the receiver, and only the sender answers.
     #[cfg(test)]
-    pub fn silent() -> (Self, CmdReceiver<Cmd>) {
+    pub fn silent() -> (Self, CmdReceiver<Cmd>, Sender<Ev>) {
         let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
+        let (events, rx) = mpsc::channel();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        (Self { tx, rx: mpsc::channel().1, _rt: rt }, commands)
+        (Self { tx, rx, _rt: rt }, commands, events)
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -583,9 +589,9 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
                 Ok(tracks) => {
                     send_tracks(&ev, "liked".to_string(), tracks);
                 }
-                Err(e) => send_error(&ev, &e),
+                Err(e) => send_failure(&ev, &e, tracks_failed("liked".into())),
             },
-            None => send_error(&ev, &anyhow::anyhow!("not signed in")),
+            None => send_failure(&ev, &anyhow::anyhow!("not signed in"), tracks_failed("liked".into())),
         },
         Cmd::Prepare { track_id } => {
             let info = match prepared.get(track_id) {
@@ -605,7 +611,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
         }
         Cmd::LoadPlaylist { uuid } => match client.collection_tracks(&uuid).await {
             Ok(tracks) => send_tracks(&ev, uuid, tracks),
-            Err(e) => send_error(&ev, &e),
+            Err(e) => send_failure(&ev, &e, tracks_failed(uuid)),
         },
         Cmd::ResolveTrack { track_id, preload } => match match prepared.get(track_id) {
             Some(info) => Ok(info),
@@ -1208,6 +1214,11 @@ pub fn is_offline(error: &anyhow::Error) -> bool {
 }
 
 fn send_error(ev: &Sender<Ev>, error: &anyhow::Error) {
+    send_failure(ev, error, Ev::Error);
+}
+
+/// `failed` makes the event from what the user gets to read.
+fn send_failure(ev: &Sender<Ev>, error: &anyhow::Error, failed: impl FnOnce(String) -> Ev) {
     log::warn!("network error: {}", crate::http::describe(error));
     if is_offline(error) {
         let _ = ev.send(Ev::Offline);
@@ -1216,9 +1227,12 @@ fn send_error(ev: &Sender<Ev>, error: &anyhow::Error) {
         let _ = ev.send(Ev::SessionExpired);
         return;
     }
-    let _ = ev.send(Ev::Error(crate::http::redact(&error.to_string())));
+    let _ = ev.send(failed(crate::http::redact(&error.to_string())));
 }
 
+fn tracks_failed(uuid: String) -> impl FnOnce(String) -> Ev {
+    |message| Ev::TracksFailed { uuid, message }
+}
 
 #[cfg(test)]
 mod picture_tests {

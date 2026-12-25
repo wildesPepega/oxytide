@@ -31,6 +31,9 @@ const NAME_GAP: f32 = 6.0;
 const HEAD_GAP: f32 = 14.0;
 const BUTTON_GAP: f32 = 8.0;
 const LOW_TITLE: f32 = 20.0;
+/// So long the pointer stays on a tile before the tile is named below: a large text in a new size costs time
+/// and room in the font texture.
+const REST_SECONDS: f64 = 0.1;
 /// What two edges can differ by and still be the same one.
 const HAIR: f32 = 0.5;
 
@@ -41,6 +44,27 @@ pub struct Wall {
     pub t: f32,
     /// Whether the pointer is over the wall and not over the page.
     pub has_pointer: bool,
+    /// The id of the playlist under the pointer, and since when it has been the same.
+    pub aimed: (Option<String>, f64),
+}
+
+/// The playlist under the pointer, for the elements that name the song otherwise.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Pointed {
+    pub title: String,
+    /// How many songs it has, or nothing.
+    pub note: String,
+}
+
+impl Pointed {
+    fn new(playlist: &Playlist) -> Self {
+        let note = match playlist.known_track_count() {
+            Some(1) => "1 song".to_owned(),
+            Some(count) => format!("{count} songs"),
+            None => String::new(),
+        };
+        Self { title: playlist.title.clone(), note }
+    }
 }
 
 /// The part of `view` around the `page` that a wall can cover without touching what is to `keep`.
@@ -205,6 +229,46 @@ impl App {
         self.wall.t > 0.0
     }
 
+    pub(super) fn forget_pointed_without_wall(&mut self) {
+        if !self.wall.is_open || self.shows_detail() {
+            (self.pointed, self.wall.aimed) = Default::default();
+        }
+    }
+
+    /// Lays the view out anew for the playlist under the pointer, unless its name would move the wall away from
+    /// the pointer. `placed` is the view with the song.
+    pub(super) fn arrange_pointed<'d>(&mut self, ui: &Ui, drawing: &'d Drawing, placed: Vec<Placed<'d>>) -> Vec<Placed<'d>> {
+        if self.pointed.is_none() {
+            return placed;
+        }
+        let (area, window) = (ui.max_rect(), ui.ctx().screen_rect().size());
+        let wall = |placed: &[Placed]| Covered::find(area, window, drawing, placed).map(|wall| (wall.area, wall.inside));
+        let of_song = (std::mem::take(&mut self.rects.missing), std::mem::take(&mut self.rects.extras));
+        let named = self.arrange_with_menu(ui, drawing);
+        if wall(&named) == wall(&placed) {
+            return named;
+        }
+        (self.rects.missing, self.rects.extras) = of_song;
+        placed
+    }
+
+    fn aim_at(&mut self, ctx: &egui::Context, playlist: Option<&Playlist>) {
+        let now = ctx.input(|input| input.time);
+        let id = playlist.map(|playlist| playlist.uuid.as_str());
+        if self.wall.aimed.0.as_deref() != id {
+            self.wall.aimed = (id.map(str::to_owned), now);
+        }
+        let pointed = playlist.map(Pointed::new);
+        if self.pointed == pointed {
+            return;
+        }
+        let left = REST_SECONDS - (now - self.wall.aimed.1);
+        if left < 0.001 {
+            self.pointed = pointed;
+        }
+        ui::repaint_in(ctx, Duration::from_secs_f64(if left < 0.001 { 0.0 } else { left }));
+    }
+
     /// `ground` is what lies below the whole view, and `taken` what the app draws over the wall.
     pub(super) fn draw_wall(&mut self, ui: &Ui, covered: &Covered, ground: Ground, taken: &[Rect], flows: bool) {
         let (fill, ground) = fill_on(BACKGROUND, ground);
@@ -230,6 +294,8 @@ impl App {
             let room = Rect::from_min_max(pos2(covered.inside.left(), below), covered.inside.max);
             if room.is_positive() {
                 self.wall_tiles(&mut wall, room, reach);
+            } else {
+                self.aim_at(wall.ctx(), None);
             }
         });
     }
@@ -334,6 +400,7 @@ impl App {
         let open = self.open_playlist.as_ref().filter(|_| self.view == View::Playlists).map(|open| open.uuid.as_str());
         let takes_clicks = self.wall.has_pointer;
         let (mut chosen, mut want) = (None, Vec::new());
+        let (mut hovered, mut with_menu) = (None, None);
 
         let mut ui = ui.new_child(UiBuilder::new().max_rect(room.with_max_x(room.right() + reach)));
         // The way back to where one was is another one with the filter.
@@ -358,14 +425,22 @@ impl App {
                         is_open: open == Some(playlist.uuid.as_str()),
                         takes_clicks,
                     };
-                    if let Some(action) = tile.draw(ui, &self.textures, playlist, &self.card_state(&playlist.uuid)) {
+                    let (action, has_menu) = tile.draw(ui, &self.textures, playlist, &self.card_state(&playlist.uuid));
+                    if let Some(action) = action {
                         chosen = Some((playlist.clone(), action));
+                    }
+                    if takes_clicks && ui.rect_contains_pointer(tile.rect) {
+                        hovered = Some(playlist);
+                    }
+                    if has_menu {
+                        with_menu = Some(playlist);
                     }
                 }
             }
             self.wall_note(ui, only_downloads, all.is_empty());
         });
         self.request_all(want);
+        self.aim_at(ui.ctx(), with_menu.or(hovered));
         if let Some((playlist, action)) = chosen {
             self.apply_pl_action(playlist, action);
         }
@@ -411,7 +486,8 @@ struct Tile {
 }
 
 impl Tile {
-    fn draw(&self, ui: &mut Ui, textures: &Textures, playlist: &Playlist, state: &CardState) -> Option<PlAction> {
+    /// Answers what was chosen, and whether its menu is open.
+    fn draw(&self, ui: &mut Ui, textures: &Textures, playlist: &Playlist, state: &CardState) -> (Option<PlAction>, bool) {
         let l = look();
         let mut action = None;
         let response = ui.interact(self.rect, self.id, if self.takes_clicks { Sense::click() } else { Sense::hover() });
@@ -443,10 +519,11 @@ impl Tile {
 
         let response = if is_cut_off && self.takes_clicks { response.on_hover_text(&playlist.title) } else { response };
         // A context menu makes what it belongs to sense clicks. An open one stays when the pointer leaves the wall.
-        if self.takes_clicks || response.context_menu_opened() {
+        let has_menu = response.context_menu_opened();
+        if self.takes_clicks || has_menu {
             response.context_menu(|ui| with_look(popup_look(), || playlist_menu(ui, state, &mut action)));
         }
-        action.or_else(|| response.clicked().then_some(PlAction::Open))
+        (action.or_else(|| response.clicked().then_some(PlAction::Open)), has_menu)
     }
 }
 
@@ -462,10 +539,10 @@ mod tests {
     use crate::flood::{Hole, Shore, Side, EDGE_POINTS};
     use crate::flood_gl::State;
     use crate::app::test_app::{song, Drawn, TestApp};
-    use crate::app::{Dialog, Loc, View as Page, LIKED_UUID, SEARCH_HINTS};
+    use crate::app::{Dialog, Loc, PlAction, View as Page, LIKED_UUID, SEARCH_HINTS};
     use crate::download::store::Collection;
     use crate::model::Playlist;
-    use crate::net::Cmd;
+    use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::ui::icons;
 
@@ -635,7 +712,7 @@ mod tests {
         let play = play_button(cover_of(&mut test, "Evening"));
         test.click(play);
         assert!(asked(&mut test).iter().any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "Evening")));
-        assert_eq!(test.app.pending_play.as_deref(), Some("Evening"));
+        assert!(matches!(&test.app.pending, Some((playlist, PlAction::Play)) if playlist.uuid == "Evening"));
         assert!(test.app.wall.is_open && test.app.open_playlist.is_none());
 
         // While a song loads, the app itself remembers whether it is to play.
@@ -1349,7 +1426,7 @@ mod tests {
             assert!(on_wall.x < wall.center().x - 40.0 && on_page.x > wall.center().x + 40.0);
 
             let drawn = test.press(on_page, PointerButton::Secondary);
-            assert!(drawn.contains("Add to queue"), "the menu of the song");
+            assert!(drawn.contains("Play next"), "the menu of the song");
             test.frame(vec![escape()]);
             let first = |drawn: &Drawn, text: &str| drawn.texts(text)[0].top();
             let before = test.frame(vec![]);
@@ -1369,7 +1446,7 @@ mod tests {
             assert_eq!(first(&turn(on_wall), "Song 4"), first(&after, "Song 4"), "the page stays");
 
             let drawn = test.press(on_wall, PointerButton::Secondary);
-            assert!(drawn.contains("Edit details") && !drawn.contains("Add to queue"), "the menu of the playlist");
+            assert!(drawn.contains("Edit details") && !drawn.contains("Play next"), "the menu of the playlist");
         }
     }
 
@@ -1397,7 +1474,7 @@ mod tests {
         assert!(!test.app.wall.has_pointer);
 
         // the menu reaches over the edge, and the song's row lies below it
-        test.app.wall.t = 0.2;
+        test.app.wall.t = 0.1;
         let entry = test.frame(vec![]).containing("Edit details")[0].center();
         test.frame(vec![Event::PointerMoved(entry)]);
         assert!(!test.app.wall.has_pointer, "the entry lies over the wall");
@@ -1443,7 +1520,7 @@ mod tests {
             test.frame(vec![Event::PointerMoved(at), button(true)]);
             test.frame(vec![button(false)]);
             let drawn = test.frame(vec![Event::PointerGone]);
-            let (of_playlist, of_song) = (drawn.contains("Edit details"), drawn.contains("Add to queue"));
+            let (of_playlist, of_song) = (drawn.contains("Edit details"), drawn.contains("Play next"));
             assert!(of_playlist != on_page && !of_song, "closes {closes}, on_page {on_page}: playlist {of_playlist}, song {of_song}");
         }
     }
@@ -1644,5 +1721,384 @@ mod tests {
         assert!(covers.windows(2).all(|two| two[0].right() < two[1].left() && two[0].top() == two[1].top()), "{covers:?}");
         test.click(covers[0].left_top() + Vec2::splat(20.0));
         assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some(LIKED_UUID));
+    }
+
+    /// Three playlists with 128 songs, one song and nobody knows how many.
+    fn counted(mut test: TestApp) -> TestApp {
+        let list = |title: &str, count| Playlist { uuid: title.into(), title: title.into(), number_of_tracks: count, ..Default::default() };
+        test.app.playlists = vec![list("Many", Some(128)), list("Single", Some(1)), list("Unknown", None)];
+        test
+    }
+
+    fn point_at(test: &mut TestApp, name: &str) -> Drawn {
+        let at = cover_of(test, name).center();
+        test.frame(vec![Event::PointerMoved(at)]);
+        settled(test)
+    }
+
+    /// Every text in the area of the element `name`, which some themes leave out when it is empty.
+    fn texts_in(test: &TestApp, drawn: &Drawn, name: &str) -> Vec<String> {
+        let Some((_, area)) = test.app.rects.places.iter().find(|(own, _)| own == name) else { return vec![] };
+        let area = area.expand(2.0);
+        let text = |clipped: &ClippedShape| match &clipped.shape {
+            Shape::Text(text) if !text.galley.text().is_empty() && area.intersect(clipped.clip_rect).contains(text.visual_bounding_rect().center()) => {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        };
+        drawn.shapes.iter().filter_map(text).collect()
+    }
+
+    #[test]
+    fn pointing_at_a_tile_names_it_below() {
+        for (theme, start) in [("Flood", flood as fn(Vec2) -> TestApp), ("Board", board)] {
+            for has_song in [true, false] {
+                let mut test = counted(start(WINDOW));
+                if !has_song {
+                    test.app.current = None;
+                }
+                let mut test = opened(test);
+                let song = if has_song { ("Song 2", vec!["Artist 2"]) } else { ("Nothing playing", vec![]) };
+                let shown = |test: &TestApp, drawn: &Drawn| (texts_in(test, drawn, "title"), texts_in(test, drawn, "artist"));
+                let drawn = settled(&mut test);
+                assert_eq!(shown(&test, &drawn), (vec![song.0.into()], song.1.iter().map(|name| (*name).to_owned()).collect()), "{theme}");
+                for (name, note) in [("Many", vec!["128 songs"]), ("Single", vec!["1 song"]), ("Unknown", vec![])] {
+                    let drawn = point_at(&mut test, name);
+                    assert_eq!(shown(&test, &drawn), (vec![name.to_owned()], note.iter().map(|note| (*note).to_owned()).collect()), "{theme}, {has_song}");
+                }
+                test.frame(vec![Event::PointerGone]);
+                let drawn = settled(&mut test);
+                assert_eq!(shown(&test, &drawn).0, [song.0], "{theme}: the mouse has left");
+
+                point_at(&mut test, "Many");
+                test.app.close_wall();
+                let drawn = test.frame(vec![]);
+                assert_eq!(shown(&test, &drawn).0, [song.0], "{theme}: the wall closes");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_tile_names_is_no_link() {
+        for name in ["title", "artist"] {
+            let mut test = opened(counted(flood(WINDOW)));
+            let drawn = point_at(&mut test, "Many");
+            let shown = if name == "title" { "Many" } else { "128 songs" };
+            let cell = place(&test, name);
+            let at = drawn.texts(shown).into_iter().find(|text| cell.contains(text.center())).unwrap().center();
+            // Faster than the song comes back.
+            test.step = 0.005;
+            test.frame(vec![Event::PointerMoved(at)]);
+            assert_eq!(test.app.pointed.as_ref().map(|pointed| pointed.title.as_str()), Some("Many"));
+            test.click(at);
+            assert!(test.app.open_playlist.is_none() && test.app.view == Page::Playlists, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_detail_view_and_what_nobody_sees_name_the_song() {
+        let mut test = opened(counted(flood(WINDOW)));
+        point_at(&mut test, "Many");
+        test.app.now_open = true;
+        let drawn = test.frame(vec![]);
+        assert!(!drawn.contains("Many") && drawn.contains("Song 2"));
+
+        let mut test = flood(WINDOW);
+        let (on_wall, on_page) = both_sides(&mut test);
+        for (at, is_seen) in [(on_page, false), (on_wall, true)] {
+            for _ in 0..30 {
+                test.step = 0.01;
+                test.app.wall.t = 0.5;
+                test.frame(vec![Event::PointerMoved(at)]);
+            }
+            assert_eq!(test.app.pointed.is_some(), is_seen, "at {at}");
+        }
+
+        let mut test = counted(themed("rows = [\"1fr\", \"88\", \"44\"]\nlayout = \"content\\ncontrols\\nsettings\""));
+        test = opened(test);
+        assert!(!point_at(&mut test, "Many").contains("128 songs"), "a design without title and artist has no place for it");
+    }
+
+    #[test]
+    fn the_menu_of_a_tile_keeps_its_name_below() {
+        let mut test = opened(counted(flood(WINDOW)));
+        let at = cover_of(&mut test, "Many").center();
+        test.press(at, PointerButton::Secondary);
+        let entry = settled(&mut test).containing("Edit details")[0].center();
+        test.frame(vec![Event::PointerMoved(entry)]);
+        let drawn = settled(&mut test);
+        assert_eq!(texts_in(&test, &drawn, "title"), ["Many"]);
+    }
+
+    #[test]
+    fn a_long_name_does_not_move_the_wall_away_from_the_mouse() {
+        let design = "columns = [\"auto\", \"1fr\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"title content\\ncontrols controls\\nsettings settings\"";
+        let mut test = themed(design);
+        let long = "All the songs that I wanted to hear again before the end of the year";
+        test.app.playlists = vec![Playlist { uuid: "long".into(), title: long.into(), ..Default::default() }];
+        let mut test = opened(test);
+        let at = on_wall(&test, &settled(&mut opened(themed(design))), "Playlists");
+        let wall = place(&test, "wall");
+        let tile = cover_of(&mut test, "Liked Songs").right() + super::GAP + 20.0;
+        test.frame(vec![Event::PointerMoved(pos2(tile, at.bottom() + 60.0))]);
+        settled(&mut test);
+        assert_eq!(test.app.pointed.as_ref().map(|pointed| pointed.title.as_str()), Some(long));
+        assert_eq!(place(&test, "wall"), wall);
+    }
+
+    #[test]
+    fn running_over_the_wall_draws_few_sizes() {
+        let mut test = flood(WINDOW);
+        test.app.playlists = lists(60);
+        let mut test = opened(test);
+        let covers = squares(&settled(&mut test));
+        let wall = place(&test, "wall");
+        let covers: Vec<Rect> = covers.into_iter().filter(|cover| wall.contains_rect(*cover)).collect();
+        assert!(covers.len() > 10, "{covers:?}");
+        let texture = |test: &TestApp| test.ctx.fonts(|fonts| std::sync::Arc::as_ptr(&fonts.texture_atlas()) as usize);
+        let (mut emptied, mut before) = (0, texture(&test));
+        test.step = 1.0 / 60.0;
+        for n in 0..60 {
+            let drawn = test.frame(vec![Event::PointerMoved(covers[n % covers.len()].center())]);
+            assert_eq!(texts_in(&test, &drawn, "title"), ["Song 2"], "tile {n}");
+            emptied += usize::from(std::mem::replace(&mut before, texture(&test)) != before);
+        }
+        let mut shown = Vec::new();
+        for _ in 0..10 {
+            let drawn = test.frame(vec![]);
+            emptied += usize::from(std::mem::replace(&mut before, texture(&test)) != before);
+            shown.extend(texts_in(&test, &drawn, "title"));
+        }
+        assert!(shown[3] == "Song 2" && shown[9].starts_with("List "), "a tenth of a second later: {shown:?}");
+        assert!(emptied <= 1, "the font texture was emptied {emptied} times");
+    }
+
+    #[test]
+    fn a_mouse_that_rests_on_a_tile_wakes_a_paused_app() {
+        let mut test = opened(counted(flood(WINDOW)));
+        test.app.playing = false;
+        for _ in 0..40 {
+            settled(&mut test);
+        }
+        let at = cover_of(&mut test, "Many").center();
+        let mut next = test.frame(vec![Event::PointerMoved(at)]).repaint;
+        let mut rested = 0.0;
+        while test.app.pointed.is_none() && rested < 2.0 {
+            test.step = next.as_secs_f64().clamp(0.001, 2.0) as _;
+            rested += next.as_secs_f64().clamp(0.001, 2.0);
+            next = test.frame(vec![]).repaint;
+        }
+        assert!(rested < 0.15, "named after {rested} seconds");
+    }
+
+    fn keep(test: &mut TestApp, name: &str, songs: std::ops::RangeInclusive<u64>) {
+        test.app.downloads.sign_in(1);
+        test.app.downloads.keep(Collection { kind: "playlist".into(), id: name.into(), title: name.into(), cover: None, tracks: songs.map(song).collect() });
+    }
+
+    fn choose(test: &mut TestApp, name: &str, entry: &str) {
+        let at = cover_of(test, name).center();
+        test.press(at, PointerButton::Secondary);
+        let drawn = settled(test);
+        let label = drawn.containing(&format!("  {entry}")).last().copied().unwrap_or_else(|| panic!("no \"{entry}\" in the menu"));
+        test.click(label.center());
+        settled(test);
+    }
+
+    fn answer(test: &mut TestApp, name: &str, songs: impl IntoIterator<Item = u64>) {
+        test.events.send(Ev::PlaylistTracks { uuid: name.into(), tracks: songs.into_iter().map(song).collect() }).unwrap();
+        test.frame(vec![]);
+    }
+
+    fn fail(test: &mut TestApp, name: &str) {
+        test.events.send(Ev::TracksFailed { uuid: name.into(), message: "no route".into() }).unwrap();
+        test.frame(vec![]);
+    }
+
+    fn queued(test: &TestApp) -> Vec<u64> {
+        test.app.queue.iter().map(|track| track.id).collect()
+    }
+
+    fn toast(test: &TestApp) -> &str {
+        test.app.toast.as_ref().map_or("", |(text, _)| text)
+    }
+
+    #[test]
+    fn a_playlist_can_be_shuffled_queued_and_downloaded_from_its_menu() {
+        for is_known in [true, false] {
+            let start = || {
+                let mut test = opened(flood(WINDOW));
+                test.app.downloads.sign_in(1);
+                if is_known {
+                    keep(&mut test, "Evening", 11..=30);
+                }
+                asked(&mut test);
+                test
+            };
+            let load = |test: &mut TestApp| {
+                if !is_known {
+                    assert!(asked(test).iter().any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "Evening")));
+                    assert_eq!(queued(test), [1, 2, 3, 4], "before the songs are there");
+                    answer(test, "Evening", 11..=30);
+                }
+                assert!(test.app.pending.is_none());
+            };
+            let songs: Vec<u64> = (11..=30).collect();
+
+            let mut starts = std::collections::BTreeSet::new();
+            for _ in 0..6 {
+                let mut test = start();
+                test.app.dirty = false;
+                choose(&mut test, "Evening", "Shuffle");
+                load(&mut test);
+                assert_eq!(queued(&test), songs);
+                assert!(test.app.cfg.shuffle && test.app.shuffle_on() && test.app.dirty, "it stays on and is saved");
+                assert_eq!(test.app.playing_from.as_deref(), Some("Evening"));
+                assert_eq!(test.app.upcoming().len(), 19, "every other song comes after it");
+                starts.insert(test.app.queue_index);
+                assert!(test.app.wall.is_open);
+            }
+            assert!(starts.len() > 1, "always from {starts:?}");
+
+            let mut test = start();
+            choose(&mut test, "Evening", "Add to queue");
+            load(&mut test);
+            assert_eq!(queued(&test), [vec![1, 2, 3, 4], songs.clone()].concat());
+            assert_eq!((test.app.current.as_ref().unwrap().id, toast(&test)), (2, "Added to queue"));
+
+            let mut test = start();
+            if is_known {
+                choose(&mut test, "Evening", "Remove download");
+                assert!(test.app.downloads.collections().is_empty());
+                assert_eq!(toast(&test), "Download removed");
+            } else {
+                choose(&mut test, "Evening", "Download");
+                load(&mut test);
+                let kept = test.app.downloads.collection("playlist", "Evening").expect("it is kept");
+                assert_eq!((kept.title.as_str(), kept.tracks.len()), ("Evening", 20));
+                assert_eq!(toast(&test), "Downloading “Evening”");
+            }
+        }
+    }
+
+    #[test]
+    fn songs_added_to_a_shuffled_queue_come_after_the_others() {
+        let mut test = opened(flood(WINDOW));
+        keep(&mut test, "Evening", 11..=30);
+        test.app.toggle_shuffle();
+        let before = test.app.upcoming();
+        choose(&mut test, "Evening", "Add to queue");
+        let after = test.app.upcoming();
+        assert_eq!((after.len(), &after[..3]), (23, &before[..]));
+
+        let mut test = opened(flood(WINDOW));
+        keep(&mut test, "Evening", 11..=30);
+        (test.app.queue, test.app.queue_index, test.app.current) = (Vec::new(), 0, None);
+        choose(&mut test, "Evening", "Add to queue");
+        assert_eq!((test.app.playing_from.as_deref(), queued(&test).len()), (Some("Evening"), 20), "an empty queue starts with it");
+    }
+
+    #[test]
+    fn a_choice_that_waits_for_its_songs_does_not_outlive_its_reason() {
+        let waiting = |entry: &str| {
+            let mut test = opened(flood(WINDOW));
+            test.app.downloads.sign_in(1);
+            choose(&mut test, "Evening", entry);
+            assert!(test.app.pending.is_some());
+            test
+        };
+        for entry in ["Shuffle", "Add to queue", "Download"] {
+            let mut test = waiting(entry);
+            choose(&mut test, "Morning", "Add to queue");
+            answer(&mut test, "Evening", 11..=30);
+            assert_eq!(queued(&test), [1, 2, 3, 4], "{entry}: the second choice counts");
+            assert!(test.app.downloads.collections().is_empty());
+            answer(&mut test, "Morning", 41..=42);
+            assert_eq!(queued(&test), [1, 2, 3, 4, 41, 42], "{entry}");
+
+            let mut test = waiting(entry);
+            keep(&mut test, "Morning", 41..=42);
+            choose(&mut test, "Morning", "Add to queue");
+            answer(&mut test, "Evening", 11..=30);
+            assert_eq!(queued(&test), [1, 2, 3, 4, 41, 42], "{entry}: so does one that needs no waiting");
+
+            let mut test = waiting(entry);
+            fail(&mut test, "Morning");
+            assert!(test.app.pending.is_some(), "{entry}: another list");
+            fail(&mut test, "Evening");
+            assert_eq!(toast(&test), "Could not load “Evening”: no route", "{entry}");
+            answer(&mut test, "Evening", 11..=30);
+            assert_eq!(queued(&test), [1, 2, 3, 4], "{entry}: it has failed");
+
+            let mut test = waiting(entry);
+            answer(&mut test, "Evening", []);
+            assert_eq!((queued(&test).len(), toast(&test)), (4, "“Evening” has no songs"), "{entry}");
+            assert!(test.app.downloads.collections().is_empty() && !test.app.cfg.shuffle);
+
+            let mut test = waiting(entry);
+            test.app.logout();
+            answer(&mut test, "Evening", 11..=30);
+            assert!(test.app.queue.is_empty(), "{entry}: signed out");
+
+            let mut test = waiting(entry);
+            choose(&mut test, "Evening", "Delete");
+            let button = settled(&mut test).texts("Delete").last().unwrap().center();
+            test.click(button);
+            assert!(test.app.playlists.iter().all(|playlist| playlist.uuid != "Evening"));
+            answer(&mut test, "Evening", 11..=30);
+            assert_eq!(queued(&test), [1, 2, 3, 4], "{entry}: deleted");
+        }
+    }
+
+    #[test]
+    fn in_a_jam_the_menu_asks_the_room() {
+        for (entry, answer) in [("Shuffle", ""), ("Add to queue", "Added to queue")] {
+            let mut test = opened(flood(WINDOW));
+            keep(&mut test, "Evening", 11..=30);
+            test.app.join_silent_jam();
+            test.app.toast = None;
+            let before = (queued(&test), test.app.cfg.shuffle, test.app.playing_from.clone());
+            choose(&mut test, "Evening", entry);
+            assert_eq!((queued(&test), test.app.cfg.shuffle, test.app.playing_from.clone()), before, "{entry}: only the room changes the queue");
+            assert_eq!(toast(&test), answer);
+        }
+    }
+
+    #[test]
+    fn shuffle_starts_a_playlist_anew_that_plays_already() {
+        let mut test = opened(flood(WINDOW));
+        keep(&mut test, "Evening", 11..=30);
+        test.app.playing_from = Some("Evening".into());
+        test.app.cfg.shuffle = true;
+        choose(&mut test, "Evening", "Shuffle");
+        assert!(test.app.cfg.shuffle && queued(&test).len() == 20);
+    }
+
+    #[test]
+    fn the_menu_offers_what_makes_sense() {
+        let entries = |test: &mut TestApp, name: &str| {
+            let at = cover_of(test, name).center();
+            test.press(at, PointerButton::Secondary);
+            let drawn = settled(test);
+            test.frame(vec![escape()]);
+            ["Play", "Shuffle", "Add to queue", "Open", "Download", "Remove download", "Edit details", "Delete"].into_iter().filter(|entry| drawn.contains(&format!("  {entry}"))).collect::<Vec<_>>()
+        };
+        let mut test = opened(flood(WINDOW));
+        assert_eq!(entries(&mut test, "Evening"), ["Play", "Shuffle", "Add to queue", "Open", "Edit details", "Delete"]);
+        test.app.downloads.sign_in(1);
+        assert_eq!(entries(&mut test, "Liked Songs"), ["Play", "Shuffle", "Add to queue", "Open", "Download"]);
+        test.app.downloads.keep(Collection { kind: "liked".into(), id: LIKED_UUID.into(), title: "Liked Songs".into(), cover: None, tracks: vec![song(5)] });
+        assert_eq!(entries(&mut test, "Liked Songs"), ["Play", "Shuffle", "Add to queue", "Open", "Remove download"]);
+        assert!(test.app.card_state("artist:7").download.is_none(), "an artist cannot be downloaded");
+    }
+
+    #[test]
+    fn a_kept_list_that_is_read_from_disk_is_loaded_anew() {
+        let mut test = opened(flood(WINDOW));
+        keep(&mut test, "Evening", 11..=30);
+        asked(&mut test);
+        let playlist = test.app.playlists[1].clone();
+        test.app.apply_pl_action(playlist, PlAction::Download(true));
+        assert!(asked(&mut test).iter().any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "Evening")));
     }
 }

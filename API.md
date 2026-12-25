@@ -218,6 +218,8 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 
 `[main]` also needs `nav` or `settings`, because one of them has to lead to the settings. A `nav` whose `show` has no `"settings"` does not count.
 
+While the wall of playlists is open, `title` and `artist` show the name and the number of songs of the playlist under the mouse.
+
 The options and their values:
 
 | Element | Option | Values | If left out |
@@ -456,7 +458,7 @@ A design does not need a place for everything. The functions that it leaves out,
 | Not in the drawing | Where it is |
 |--------------------|-------------|
 | `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
-| `nav` | Home and *Playlists* are in the settings menu. The playlists open in a drawer. They are also there if `show` leaves out `"home"` or `"playlists"`. |
+| `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. |
 | `settings` | In `nav`. If the main view has room for neither, in the "…" menu. |
 | `queue` | The queue button opens a drawer, also for the jam. |
 | `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. |

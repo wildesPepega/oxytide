@@ -507,7 +507,7 @@ size = 40
                     test.app.now_open = true;
                     look(&mut test, "the detail view");
                     test.app.now_open = false;
-                    for what in [Drawer::Queue, Drawer::Text, Drawer::Library] {
+                    for what in [Drawer::Queue, Drawer::Text] {
                         test.app.open_drawer(what);
                         look(&mut test, &format!("{what:?} in the drawer"));
                     }

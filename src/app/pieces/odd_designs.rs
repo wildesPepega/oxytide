@@ -2,20 +2,23 @@
 
 use std::collections::BTreeSet;
 
-use eframe::egui::{pos2, vec2, Event, PointerButton, Rect, Shape, Vec2};
+use eframe::egui::{pos2, vec2, Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, Vec2};
 
 use super::font_texture::TEXTURE_LIMIT;
 use super::page_room::tests::{changes, Change};
 use super::{Drawer, Wall};
 use crate::app::settings_view::SCALES;
 use crate::app::test_app::{Drawn, TestApp};
-use crate::model::Lyrics;
+use crate::app::PlAction;
+use crate::model::{Lyrics, Playlist};
 use crate::theme::parts::Element;
 use crate::theme::read::{read, Design};
 use crate::theme::reader::{words_of, Word};
 use crate::transition::TransitionMode;
+use crate::ui::icons;
 
 const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const DESIGNS_WITH_WALL: usize = 50;
 const SIZES: &[&str] = &[
     "0", "0.4", "7.5", "44", "190", "3000", "99999", "0.001fr", "1fr", "1fr", "99999fr", "auto", "auto", "30vh", "9999vw", "50%",
     "300%", "clamp(40, 50%, 10vw)", "clamp(90vw, 5, 3vh)", "clamp(0, 300%, 620)",
@@ -27,8 +30,7 @@ const COVERS: &[&str] = &["0", "1", "56", "620", "9999", "80%", "clamp(180, 5%, 
 const FONTS: &[&str] = &["text", "strong", "display"];
 const BUTTONS: &[&str] = &["shuffle", "previous", "next", "repeat", "like", "volume", "queue"];
 const PARTS: &[&str] = &["home", "search", "playlists", "settings", "library"];
-const DRAWERS: &[Option<Drawer>] =
-    &[None, None, Some(Drawer::Queue), Some(Drawer::Jam), Some(Drawer::Text), Some(Drawer::Credits), Some(Drawer::Library)];
+const DRAWERS: &[Option<Drawer>] = &[None, None, Some(Drawer::Queue), Some(Drawer::Jam), Some(Drawer::Text), Some(Drawer::Credits)];
 const WINDOWS: &[Vec2] = &[
     vec2(1440.0, 900.0), vec2(960.0, 600.0), vec2(3840.0, 500.0), vec2(480.0, 1400.0), vec2(300.0, 200.0), vec2(90.0, 60.0), vec2(1.0, 1.0),
 ];
@@ -309,6 +311,68 @@ fn a_hundred_odd_designs_can_be_drawn() {
     assert!(deep > 20, "only {deep} designs have several groups");
     assert!(squeezed > 20, "only {squeezed} drawings were made smaller");
     assert!(walls > 100, "only {walls} drawings had a wall");
+}
+
+/// Turns the wheel over the wall until the tile `name` has a button to play, and answers where it is.
+fn play_on_wall(test: &mut TestApp, name: &str) -> Option<Pos2> {
+    let place = |name: &str| test.app.rects.places.iter().find(|(own, _)| own == name).map(|(_, place)| *place);
+    let wall = place("wall")?.intersect(test.ctx.screen_rect());
+    let page = test.app.rects.needed[0].or(place("content"))?.intersect(wall);
+    let mut before = None;
+    for _ in 0..80 {
+        let drawn = test.frame(vec![]);
+        if let Some(label) = drawn.texts(name).into_iter().rfind(|label| wall.contains(label.center())) {
+            let drawn = test.frame(vec![Event::PointerMoved(label.center())]);
+            let button = drawn.texts(icons::PLAY).into_iter().map(|play| play.center()).filter(|play| wall.contains(*play) && play.y < label.top() && play.x > label.left());
+            let button = button.max_by(|a, b| a.y.total_cmp(&b.y));
+            if button.is_some() && button == before {
+                return button;
+            }
+            before = button;
+            if button.is_some() {
+                // The wheel scrolls on for some frames.
+                (0..10).for_each(|_| drop(test.frame(vec![])));
+                continue;
+            }
+        }
+        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -12.0), modifiers: Modifiers::NONE };
+        test.frame(vec![Event::PointerMoved(page.center_bottom() - vec2(0.0, 8.0)), wheel]);
+    }
+    None
+}
+
+#[test]
+fn in_every_odd_design_the_wall_opens_plays_and_closes() {
+    let mut random = Random(SEED);
+    let mut accepted = 0;
+    for number in 0..1000 {
+        if accepted == DESIGNS_WITH_WALL {
+            break;
+        }
+        let Some((text, design)) = random.design(number, &mut BTreeSet::new()) else { continue };
+        accepted += 1;
+        for window in [WINDOWS[0], vec2(480.0, 300.0)] {
+            let mut test = TestApp::new(window);
+            test.pick(design.clone());
+            test.app.cfg.sidebar_expanded = random.one_in(2);
+            test.app.playlists = vec![Playlist { uuid: "own".into(), title: "Qq".into(), ..Default::default() }];
+            let settle = |test: &mut TestApp| (0..15).for_each(|_| check(&test.frame(vec![]), &text));
+            settle(&mut test);
+            test.app.open_wall();
+            settle(&mut test);
+            assert!(test.app.wall.t == 1.0 && test.app.rects.places.iter().any(|(name, _)| name == "wall"), "{window:?}: no wall in\n{text}");
+            let play = play_on_wall(&mut test, "Qq").unwrap_or_else(|| panic!("{window:?}: nothing to play in\n{text}"));
+            check(&test.click(play), &text);
+            assert!(matches!(&test.app.pending, Some((list, PlAction::Play)) if list.uuid == "own"), "{window:?}: {play:?} does not play in\n{text}");
+            let wall = test.app.rects.places.iter().find(|(name, _)| name == "wall").unwrap().1;
+            let drawn = test.frame(vec![]);
+            let close = drawn.containing(icons::X).into_iter().map(|close| close.center()).find(|close| wall.contains(*close));
+            test.click(close.unwrap_or_else(|| panic!("{window:?}: nothing closes the wall in\n{text}")));
+            settle(&mut test);
+            assert!(!test.app.wall.is_open && test.app.wall.t == 0.0, "{window:?}: it stays open in\n{text}");
+        }
+    }
+    assert_eq!(accepted, DESIGNS_WITH_WALL);
 }
 
 #[test]

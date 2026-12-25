@@ -716,7 +716,7 @@ mod tests {
     fn what_the_drawer_shows_fits_into_the_font_texture_beside_large_text() {
         let latin = format!("{} {}", TITLES[0], TITLES[1]);
         for (side, pixels_per_point) in [(2048, 1.0), (2048, 2.0), (8192, 4.0), (16384, 2.0), (16384, 4.0)] {
-            for what in [Drawer::Queue, Drawer::Text, Drawer::Credits, Drawer::Library] {
+            for what in [Drawer::Queue, Drawer::Text, Drawer::Credits] {
                 for is_timed in [true, false] {
                     let case = format!("{what:?}, {side} wide, {pixels_per_point} pixels per point, {is_timed}");
                     let mut test = without_queue();

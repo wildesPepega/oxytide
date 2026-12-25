@@ -139,6 +139,10 @@ Oxytide can be restyled with **themes**: small text files, no code. A theme can 
 *Copy this theme* in *Settings → Appearance* gives you one to start from, and changes show up when you save the file. [API.md](API.md#whole-designs) describes the format and the local API of the stream overlay; [`examples/themes/`](examples/themes/) has more themes.
 
 <p align="center">
+  <img src="docs/screenshots/flood-playlists.jpg" width="70%" alt="Flood with the playlists open as a wall of covers; the large title names the one under the mouse">
+</p>
+
+<p align="center">
   <img src="docs/screenshots/board.jpg" width="70%" alt="Board, a theme file from the examples: light and square, with the player bar at the top and the playlists on the right">
 </p>
 

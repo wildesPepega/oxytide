@@ -80,6 +80,9 @@ impl App {
     }
 
     pub(super) fn title(&self) -> String {
+        if let Some(pointed) = &self.pointed {
+            return pointed.title.clone();
+        }
         self.current.as_ref().map_or_else(|| "Nothing playing".to_string(), |t| t.title.clone())
     }
 
@@ -89,7 +92,8 @@ impl App {
 
     pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         let title = self.title_text(ui, piece);
-        self.wants.extend(title_link(ui, title, self.current.as_ref()).map(Want::Album));
+        let track = self.current.as_ref().filter(|_| self.pointed.is_none());
+        self.wants.extend(title_link(ui, title, track).map(Want::Album));
     }
 
     fn artist_text(&self, ui: &egui::Ui, piece: &Piece, name: &str) -> WidgetText {
@@ -98,13 +102,16 @@ impl App {
 
     /// The names, and the commas between them.
     pub(super) fn artist_parts(&self) -> Vec<String> {
+        if let Some(pointed) = &self.pointed {
+            return Vec::from_iter((!pointed.note.is_empty()).then(|| pointed.note.clone()));
+        }
         let artists = self.current.as_ref().map(crate::model::Track::artist_list).unwrap_or_default();
         let commas = artists.iter().skip(1).map(|_| ", ".to_string());
         artists.iter().map(|artist| artist.name.clone()).chain(commas).collect()
     }
 
     pub(super) fn artist_size(&self, ui: &egui::Ui, piece: &Piece) -> Vec2 {
-        if self.current.is_none() {
+        if self.current.is_none() && self.pointed.is_none() {
             return Vec2::ZERO;
         }
         self.artist_parts().iter().map(|text| text_size(ui, self.artist_text(ui, piece, text), f32::INFINITY)).fold(
@@ -115,7 +122,10 @@ impl App {
 
     pub(super) fn piece_artist(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         ui.spacing_mut().interact_size.y = self.artist_size(ui, piece).y.min(ui.max_rect().height());
-        if let Some(track) = &self.current {
+        if let Some(pointed) = &self.pointed {
+            let note = self.artist_text(ui, piece, &pointed.note);
+            ui.horizontal(|ui| ui.add(egui::Label::new(note).truncate()));
+        } else if let Some(track) = &self.current {
             let artist = artist_links(ui, &track.artist_list(), self.front.is_some(), |ui, name| self.artist_text(ui, piece, name));
             self.wants.extend(artist.map(Want::Artist));
         }

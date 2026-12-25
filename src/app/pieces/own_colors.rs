@@ -279,7 +279,6 @@ const SCENES: &[Scene] = &[
         in_drawer(test, Drawer::Credits);
         test.app.credits = Some(vec![CreditGroup { role: "Producer".into(), people: vec![("Ann".into(), Some(1)), ("Bo".into(), None)] }]);
     }),
-    ("library in the drawer", |test| in_drawer(test, Drawer::Library)),
     ("the wall", on_the_wall),
     ("more", |test| {
         // Only a window this small has the menu in every theme.
@@ -792,7 +791,7 @@ fn every_text_can_be_read_under_the_pointer() {
     let mut of_glass = BTreeSet::new();
     let label = |found: &str| found.split(" at [").next().unwrap_or_default().to_owned();
     for (theme, design) in std::iter::once(("built-in Glass", Design::clone(glass()))).chain(themes().into_iter().take(7)) {
-        for (scene, set) in SCENES.iter().filter(|(name, _)| ["songs", "library", "queue in the drawer", "library in the drawer", "more", "settings menu", "song menu", "equalizer on", "create", "sign-in code"].contains(name)) {
+        for (scene, set) in SCENES.iter().filter(|(name, _)| ["songs", "library", "queue in the drawer", "the wall", "more", "settings menu", "song menu", "equalizer on", "create", "sign-in code"].contains(name)) {
             let mut test = TestApp::new(WINDOW);
             test.pick(design.clone());
             settle(&mut test);

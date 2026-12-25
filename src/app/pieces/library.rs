@@ -20,19 +20,15 @@ impl App {
     /// Liked songs first, then the user's own playlists. Collapsed
     /// it shows only the covers; the button on top slides the names in.
     pub(super) fn piece_nav(&mut self, ui: &mut egui::Ui) {
-        self.library_panel(ui, self.sidebar_t, false);
-    }
-
-    /// `t` is how far it is open. In the drawer it always is, and cannot be folded.
-    pub(super) fn library_panel(&mut self, ui: &mut egui::Ui, t: f32, in_drawer: bool) {
         let l = look();
+        let t = self.sidebar_t;
         let mut want_create = false;
         // home, above the library itself
         let at_home = self.view == View::Playlists && self.open_playlist.is_none() && !self.now_open;
         if top_row(ui, icons::HOUSE, "Home", at_home, t).clicked() {
             self.go_home();
         }
-        if self.rects.missing.settings_in_nav && !in_drawer {
+        if self.rects.missing.settings_in_nav {
             let settings = top_row(ui, icons::GEAR, "Settings", false, t);
             self.settings_menu_button(&settings);
             self.news_dot(ui, settings.rect);
@@ -47,24 +43,19 @@ impl App {
         // appear when the library is open.
         let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
         let button = egui::vec2(36.0, 36.0);
-        let mut toggle = false;
-        let mut title = (row.left() + 8.0, "Playlists");
-        if !in_drawer {
-            let (icon, tip) = if self.cfg.sidebar_expanded {
-                (icons::CARET_DOUBLE_LEFT, "Collapse library")
-            } else {
-                (icons::CARET_DOUBLE_RIGHT, "Expand library")
-            };
-            let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + LIBRARY_COLLAPSED / 2.0, row.center().y), button);
-            toggle = ui::round_icon_button(ui, ui.id().with("toggle"), chevron, icon).on_hover_text(tip).clicked();
-            title = (chevron.right() + 10.0, "Your library");
-        }
+        let (icon, tip) = if self.cfg.sidebar_expanded {
+            (icons::CARET_DOUBLE_LEFT, "Collapse library")
+        } else {
+            (icons::CARET_DOUBLE_RIGHT, "Expand library")
+        };
+        let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + LIBRARY_COLLAPSED / 2.0, row.center().y), button);
+        let toggle = ui::round_icon_button(ui, ui.id().with("toggle"), chevron, icon).on_hover_text(tip).clicked();
         if t > 0.3 {
             let fade = |c: Color32| color::with_alpha(c, (((t - 0.3) / 0.7).clamp(0.0, 1.0) * 255.0) as u8);
             ui.painter().text(
-                egui::pos2(title.0, row.center().y),
+                egui::pos2(chevron.right() + 10.0, row.center().y),
                 egui::Align2::LEFT_CENTER,
-                title.1,
+                "Your library",
                 egui::FontId::proportional(15.0),
                 fade(l.text),
             );
@@ -287,4 +278,43 @@ fn library_row(
             action = Some(PlAction::Open);
         }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use eframe::egui::{pos2, PointerButton};
+
+    use super::super::tests::{glass, place};
+    use crate::app::PlAction;
+    use crate::net::Cmd;
+
+    #[test]
+    fn a_collapsed_glass_library_works_as_before() {
+        let mut test = glass();
+        let nav = place(&test, "nav");
+        assert!(nav.width() < 100.0, "collapsed: {nav:?}");
+        let evening = pos2(nav.center().x, {
+            let row = test.frame(vec![]).texts("Evening")[0];
+            row.center().y
+        });
+        test.click(evening);
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("Evening"));
+        assert!(test.app.pending.is_none(), "one click only opens it");
+        test.click(evening);
+        assert!(matches!(&test.app.pending, Some((playlist, PlAction::Play)) if playlist.uuid == "Evening"), "the second one plays it");
+
+        test.app.pending = None;
+        test.click(evening);
+        if let Some((_, at)) = &mut test.app.lib_click {
+            *at -= Duration::from_millis(500);
+        }
+        test.click(evening);
+        assert!(test.app.pending.is_none(), "two slow clicks open it twice");
+        assert!(std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "Evening")));
+
+        assert!(test.press(evening, PointerButton::Secondary).contains("Edit details"));
+        assert!(!test.app.wall.is_open);
+    }
 }

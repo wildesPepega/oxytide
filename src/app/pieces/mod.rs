@@ -43,7 +43,7 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, CLOSE};
-pub use wall::Wall;
+pub use wall::{Pointed, Wall};
 use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
@@ -151,7 +151,13 @@ impl App {
             self.time_lyrics(ui.ctx());
         }
         self.settle_fonts(ui.ctx(), drawing);
-        let (texts, fitted) = (self.texts_with_a_size(drawing), has(drawing, &is_fit));
+        self.forget_pointed_without_wall();
+        let (mut texts, fitted) = (self.texts_with_a_size(drawing), has(drawing, &is_fit));
+        let pointed = self.pointed.take();
+        if pointed.is_some() {
+            // The song is measured too.
+            texts.extend(self.texts_with_a_size(drawing));
+        }
         if self.large_text.limit(ui.ctx(), texts, fitted) {
             self.start_texture_anew(ui.ctx(), drawing);
         }
@@ -171,6 +177,8 @@ impl App {
         if made.is_some() {
             placed = self.arrange_with_menu(ui, drawing);
         }
+        self.pointed = pointed;
+        let placed = self.arrange_pointed(ui, drawing, placed);
         #[cfg(test)]
         {
             self.rects.needed = page_room::found(&placed, ui.ctx().screen_rect().size());
