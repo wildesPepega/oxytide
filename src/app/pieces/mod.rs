@@ -354,7 +354,7 @@ impl App {
                     }
                     self.draw_cells(&mut child, inner, around);
                 }
-                What::Piece(_) if around.hidden.contains(&cell.name.as_str()) => {}
+                What::Piece(piece) if around.hidden.contains(&cell.name.as_str()) => self.load_for_hidden(ui, &cell.name, piece, rect),
                 What::Piece(piece) => {
                     let piece = &*self.sized(&cell.name, piece);
                     let size = self.drawn_size(ui, &cell.name, piece, rect.size());
@@ -403,6 +403,21 @@ impl App {
                     });
                 }
             }
+        }
+    }
+
+    /// So that everything is there when the wall over this piece goes away. `cell` is the whole area.
+    fn load_for_hidden(&mut self, ui: &Ui, name: &str, piece: &Piece, cell: Rect) {
+        match (&piece.element, &piece.options) {
+            (Element::Content, Options::Content(rows)) => self.rows = *rows,
+            (Element::Lyrics, _) => self.load_track_info(),
+            (Element::Cover, _) => {
+                let size = self.drawn_size(ui, name, piece, cell.size());
+                if size != Vec2::ZERO {
+                    self.load_cover(content_rect(cell, size, piece, ui.ctx().screen_rect().size()));
+                }
+            }
+            _ => {}
         }
     }
 

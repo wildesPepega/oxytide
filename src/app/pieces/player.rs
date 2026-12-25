@@ -34,7 +34,7 @@ impl App {
     /// `opens`: the pointer is where a click opens the detail view.
     pub(super) fn piece_cover(&mut self, ui: &mut egui::Ui, piece: &Piece, effects: bool, opens: bool) {
         let cover_rect = ui.max_rect();
-        self.main_has_large_cover |= !self.shows_detail() && picture_size(cover_rect) != COVER_NOW;
+        self.load_cover(cover_rect);
         // there is one plate in space: of several covers with effects the first gets it
         match self.current.as_ref().filter(|_| effects && !self.rects.effects).cloned() {
             Some(track) => {
@@ -56,13 +56,19 @@ impl App {
         }
     }
 
+    /// What a cover of this size needs, for the song that plays and the next one.
+    pub(super) fn load_cover(&mut self, cover: Rect) {
+        let size = picture_size(cover);
+        self.main_has_large_cover |= !self.shows_detail() && size != COVER_NOW;
+        if let Some(url) = self.current.as_ref().and_then(|t| t.cover_url(size)) {
+            self.request_cover(&url);
+        }
+    }
+
     fn flat_cover(&mut self, ui: &egui::Ui, piece: &Piece) {
         let cover_rect = ui.max_rect();
         // the old cover stays until the new one is loaded: no empty square in between
         let cover_url = self.current.as_ref().and_then(|t| t.cover_url(picture_size(cover_rect)));
-        if let Some(url) = &cover_url {
-            self.request_cover(url);
-        }
         let small = self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW));
         if cover_url.is_none() {
             self.shown_covers.remove(&ui.id());

@@ -6,7 +6,7 @@ use eframe::egui::{pos2, vec2, Event, PointerButton, Rect, Shape, Vec2};
 
 use super::font_texture::TEXTURE_LIMIT;
 use super::page_room::tests::{changes, Change};
-use super::Drawer;
+use super::{Drawer, Wall};
 use crate::app::settings_view::SCALES;
 use crate::app::test_app::{Drawn, TestApp};
 use crate::model::Lyrics;
@@ -249,6 +249,7 @@ fn a_hundred_odd_designs_can_be_drawn() {
     let mut used = BTreeSet::new();
     let mut deep = 0;
     let mut squeezed = 0;
+    let mut walls = 0;
     let mut accepted = 0;
     for number in 0..1000 {
         if accepted == 100 {
@@ -277,12 +278,14 @@ fn a_hundred_odd_designs_can_be_drawn() {
             if round == 5 {
                 test.app.current = None;
             }
+            test.app.wall = Wall { is_open: random.one_in(2), t: random.pick(&[0.0, 0.5, 1.0]) };
             test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, "Alpha".into()), (99.0, "Beta".into())] });
             let pointer = pos2(random.below(1 + test.window.x as usize) as f32, random.below(1 + test.window.y as usize) as f32);
             check(&test.press(pointer, PointerButton::Primary), &text);
             // Only now, or the click could sign out or change to the WinAMP look.
             test.app.profile_menu_open = random.one_in(3);
             check(&test.frame(vec![Event::PointerMoved(pointer)]), &text);
+            walls += usize::from(test.app.rects.places.iter().any(|(name, _)| name == "wall"));
             let window = test.ctx.screen_rect().expand(0.01);
             let [page, play] = test.app.rects.needed;
             let places = [test.app.rects.settings, test.app.rects.controls, page];
@@ -305,6 +308,7 @@ fn a_hundred_odd_designs_can_be_drawn() {
     assert_eq!(accepted, 100);
     assert!(deep > 20, "only {deep} designs have several groups");
     assert!(squeezed > 20, "only {squeezed} drawings were made smaller");
+    assert!(walls > 100, "only {walls} drawings had a wall");
 }
 
 #[test]

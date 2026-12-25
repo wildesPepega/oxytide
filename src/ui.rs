@@ -794,11 +794,15 @@ fn action_button_in(ui: &Ui, icon: &str, label: &str, room: f32) -> egui::Vec2 {
 
 /// A rounded text button with an optional leading icon.
 pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Response {
+    action_button_with(ui, Sense::click(), icon, label, primary)
+}
+
+pub fn action_button_with(ui: &mut Ui, sense: Sense, icon: &str, label: &str, primary: bool) -> Response {
     let l = look();
     let icon_w = if icon.is_empty() { 0.0 } else { 24.0 };
     let room = ui.max_rect().width() - icon_w - 32.0;
     let size = action_button_in(ui, icon, label, ui.max_rect().width());
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
     let enabled = ui.is_enabled();
     if enabled {
         pointer_on_hover(&resp);

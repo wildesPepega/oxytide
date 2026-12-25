@@ -97,7 +97,7 @@ impl<'a> Covered<'a> {
             keep.push(parts.swap_remove(cut).rect);
         };
         parts.retain(|part| area.expand(HAIR).contains_rect(part.rect));
-        let inside = parts.iter().map(|part| part.inside).filter(Rect::is_positive).fold(Rect::NOTHING, Rect::union);
+        let inside = parts.iter().map(|part| part.inside).filter(Rect::is_positive).reduce(Rect::union).unwrap_or(area);
         Some(Self { area, inside: inside.intersect(area), page, names: parts.into_iter().flat_map(|part| part.names).collect() })
     }
 }
@@ -157,7 +157,7 @@ impl HeadButton {
 
     fn tooltip(self, has_label: bool) -> Option<&'static str> {
         match self {
-            Self::Import => Some("Import a Spotify playlist: paste its link into the search"),
+            Self::Import => Some("Make a TIDAL playlist from a Spotify one: paste its link into the search"),
             _ => (!has_label).then_some(self.label().1),
         }
     }
@@ -271,7 +271,8 @@ impl App {
         }
         let mut middle = middle;
         for button in others {
-            if left + size(button).x > close.left() - BUTTON_GAP && left > row.left() {
+            let is_beside_something = left > row.left() || middle == close.center().y;
+            if left + size(button).x > close.left() - BUTTON_GAP && is_beside_something {
                 left = row.left();
                 middle += ui::PLAIN_BUTTON;
             }
@@ -283,10 +284,13 @@ impl App {
             let (icon, label) = button.label();
             let is_on = *button == HeadButton::OnlyDownloads && self.library_downloads;
             let mut child = ui.new_child(UiBuilder::new().id_salt(label).max_rect(*place));
+            let sense = if self.wall.is_open { Sense::click() } else { Sense::hover() };
             let mut response = if has_labels {
-                ui::action_button(&mut child, icon, label, is_on)
+                ui::action_button_with(&mut child, sense, icon, label, is_on)
             } else {
-                ui::plain_button(&mut child, icon, is_on)
+                let response = child.allocate_exact_size(plain, sense).1;
+                ui::paint_plain_button(&child, &response, icon, is_on);
+                response
             };
             if let Some(tooltip) = button.tooltip(has_labels) {
                 response = response.on_hover_text(tooltip);
@@ -702,7 +706,8 @@ mod tests {
             let drawn = settled(&mut test);
             let button = on_wall(&test, &drawn, icons::ARROW_SQUARE_IN).center();
             test.frame(vec![Event::PointerMoved(button)]);
-            assert!(settled(&mut test).contains("Import a Spotify playlist: paste its link into the search"), "in {window:?}");
+            let tooltip = "Make a TIDAL playlist from a Spotify one: paste its link into the search";
+            assert!(settled(&mut test).contains(tooltip), "in {window:?}");
 
             test.app.search_pending = Some(std::time::Instant::now());
             test.click(button);
@@ -758,7 +763,7 @@ mod tests {
             test.click(at);
         };
         type Way<'a> = (&'a str, &'a dyn Fn(&mut TestApp), fn(&TestApp) -> bool);
-        let ways: [Way; 7] = [
+        let ways: [Way; 9] = [
             ("Home", &|test| in_nav(test, "Home"), |test| test.app.view == Page::Playlists && test.app.open_playlist.is_none()),
             ("Search", &|test| in_nav(test, "Search"), |test| test.app.view == Page::Search),
             ("a playlist", &|test| in_nav(test, "Evening"), |test| test.app.open_playlist.as_ref().is_some_and(|open| open.uuid == "Evening")),
@@ -775,6 +780,15 @@ mod tests {
                 test.app.forward_history.push(Loc::Search);
                 test.press(place(test, "wall").center(), PointerButton::Extra2);
             }, |test| test.app.view == Page::Search),
+            ("back without a history", &|test| {
+                test.press(place(test, "wall").center(), PointerButton::Extra1);
+            }, |test| test.app.view == Page::Playlists && test.app.history.is_empty()),
+            ("the Rewind that is the page already", &|test| {
+                test.app.view = Page::Rewind;
+                test.app.profile_menu_open = true;
+                let entry = settled(test).containing(" Rewind").last().expect("the Rewind is in the menu").center();
+                test.click(entry);
+            }, |test| test.app.view == Page::Rewind && test.app.rewind_loading),
         ];
         for (way, go, is_there) in ways {
             let mut test = opened(flood(WINDOW));
@@ -830,9 +844,109 @@ mod tests {
         test.frame(vec![f()]);
         assert!(test.app.now_open && test.app.wall.is_open);
         assert!(!settled(&mut test).contains("New playlist"));
+        test.press(place(&test, "controls").center(), PointerButton::Extra1);
+        assert!(test.app.wall.is_open, "nobody sees it, so nobody means it");
         test.frame(vec![f()]);
         assert!(!test.app.now_open && test.app.wall.is_open);
         assert!(settled(&mut test).contains("New playlist"));
+    }
+
+    #[test]
+    fn what_is_loaded_ahead_is_the_same_below_the_wall() {
+        let beside = |cover: &str, rows: &str| {
+            format!("columns = [\"1fr\", \"300\"]\nrows = [\"300\", \"1fr\", \"88\", \"44\"]\nlayout = \"content cover\\ncontent lyrics\\ncontrols controls\\nsettings settings\"\n[main.content]\nrows = \"{rows}\"\n[main.cover]\n{cover}")
+        };
+        let new_song = |test: &mut TestApp| {
+            test.app.current = Some(song(9));
+            test.app.queue = (1..=10).map(song).collect();
+            test.app.queue_index = 8;
+        };
+        let new_theme = |test: &mut TestApp| {
+            let text = format!("format = 2\nname = \"Test\"\n[main]\n{}", beside("size = 300", "text"));
+            test.pick(read(&text).unwrap());
+        };
+        type Start<'a> = &'a dyn Fn() -> TestApp;
+        type Change<'a> = &'a dyn Fn(&mut TestApp);
+        let cases: [(&str, Start, Change, &str); 5] = [
+            ("a new song in Flood", &|| flood(WINDOW), &new_song, "cover/10/750"),
+            ("a new song beside a flat cover", &|| themed(&beside("size = 300", "text")), &new_song, "cover/9/750"),
+            ("a new song beside a cover with effects", &|| themed(&beside("size = 300\neffects = true", "text")), &new_song, "cover/9/750"),
+            ("a new song beside a small cover", &|| themed(&beside("size = 100", "text")), &new_song, "info 9"),
+            ("a new theme", &|| flood(WINDOW), &new_theme, "cover/40/160"),
+        ];
+        for (case, start, change, one_of_them) in cases {
+            let loaded = |has_wall: bool| {
+                let mut test = start();
+                test.open_songs(40);
+                settled(&mut test);
+                if has_wall {
+                    test = opened(test);
+                    assert!(["cover", "lyrics"].iter().all(|name| place(&test, "wall").expand(0.5).contains_rect(place(&test, name))), "{case}");
+                }
+                asked(&mut test);
+                change(&mut test);
+                settled(&mut test);
+                let loads = asked(&mut test).into_iter().filter_map(|cmd| match cmd {
+                    Cmd::Image(url) => Some(url),
+                    Cmd::LoadTrackInfo { track_id } => Some(format!("info {track_id}")),
+                    _ => None,
+                });
+                loads.collect::<std::collections::BTreeSet<String>>()
+            };
+            let without = loaded(false);
+            assert!(without.iter().any(|load| load.contains(one_of_them)), "{case}: {without:?}");
+            assert_eq!(loaded(true), without, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_buttons_of_a_narrow_head_do_not_lie_on_each_other() {
+        for window in [vec2(90.0, 300.0), vec2(120.0, 120.0), vec2(150.0, 300.0), vec2(240.0, 300.0)] {
+            let mut test = flood(window);
+            test.app.downloads.sign_in(1);
+            let mut test = opened(test);
+            let drawn = settled(&mut test);
+            let wall = place(&test, "wall");
+            let buttons: Vec<Pos2> = [icons::PLUS, icons::ARROW_SQUARE_IN, icons::DOWNLOAD_SIMPLE, icons::X]
+                .iter()
+                .flat_map(|icon| drawn.texts(icon))
+                .map(|icon| icon.center())
+                .filter(|at| wall.contains(*at))
+                .collect();
+            for (i, one) in buttons.iter().enumerate() {
+                for other in &buttons[i + 1..] {
+                    let apart = (*one - *other).abs().max_elem();
+                    assert!(apart > crate::ui::PLAIN_BUTTON - 2.0, "{one:?} and {other:?} in {window:?}");
+                }
+            }
+            let close = drawn.texts(icons::X).into_iter().find(|close| wall.contains(close.center())).unwrap();
+            let button = |pressed| Event::PointerButton { pos: close.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            // At once, because egui would lay the tooltip over a button in the smallest window.
+            test.frame(vec![Event::PointerMoved(close.center()), button(true)]);
+            test.frame(vec![button(false)]);
+            assert!(!test.app.wall.is_open && test.app.dialog.is_none(), "in {window:?}");
+        }
+    }
+
+    #[test]
+    fn the_heart_on_the_wall_does_not_fill_the_font_texture() {
+        for (height, pixels_per_point) in [(2160.0, 1.0), (1080.0, 2.0), (1400.0, 3.0)] {
+            let mut test = flood(vec2(1800.0, height));
+            test.pixels_per_point = pixels_per_point;
+            let mut test = opened(test);
+            let mut sizes = std::collections::BTreeSet::new();
+            for width in 1200..1800 {
+                test.window.x = width as f32;
+                let drawn = test.frame(vec![]);
+                let of_heart = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if text.galley.text() == icons::HEART => Some(text.galley.job.sections[0].format.font_id.size),
+                    _ => None,
+                });
+                sizes.insert((of_heart.fold(0.0, f32::max) * pixels_per_point) as u32);
+            }
+            let largest = *sizes.last().unwrap();
+            assert!((130..=200).contains(&largest) && sizes.len() < 10, "{sizes:?} pixels in a window {height} high");
+        }
     }
 
     #[test]
@@ -916,9 +1030,15 @@ mod tests {
         test.app.playlists = lists(40);
         let song = only(&settled(&mut test), "Song 4").center();
         let mut test = opened(test);
+        let drawn = settled(&mut test);
+        let head = ["New playlist", "Import"].map(|label| on_wall(&test, &drawn, label).center());
         test.app.close_wall();
         test.step = 0.01;
         test.frame(vec![]);
+        for button in head {
+            test.click(button);
+            assert!(test.app.dialog.is_none() && test.app.view == Page::Playlists, "the head still takes clicks");
+        }
         let drawn = test.press(song, PointerButton::Secondary);
         assert!(test.app.wall.t > 0.0, "it can still be seen");
         assert!(drawn.contains("Add to queue"), "the menu of the song");

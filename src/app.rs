@@ -2095,6 +2095,8 @@ impl App {
         if let Some(loc) = self.history.pop() {
             self.forward_history.push(self.current_loc());
             self.restore_loc(loc);
+        } else if !self.shows_detail() {
+            self.close_wall();
         }
     }
 
@@ -4040,6 +4042,7 @@ impl App {
     }
 
     fn open_rewind(&mut self, year: Option<i32>) {
+        self.show_page();
         if self.view != View::Rewind {
             self.push_history();
         }
@@ -5885,6 +5888,13 @@ fn liked_art(ui: &mut egui::Ui, size: f32) -> egui::Response {
     resp
 }
 
+/// The font texture keeps every size that a letter was drawn in. A tile of the wall can be large and changes
+/// with the window, so its heart grows in steps and ends at 200 pixels.
+fn heart_size(cover: f32, pixels_per_point: f32) -> f32 {
+    let size = cover * 0.46;
+    if size <= 67.0 { size } else { ((size / 8.0).floor() * 8.0).min(200.0 / pixels_per_point) }
+}
+
 /// The "liked songs" tile (the wallpaper's colours) with a heart, with rounded corners
 /// like every other cover (so hover overlays line up with it).
 /// `dim`: black overlay strength (0‥255), baked into the colours so it covers
@@ -5935,7 +5945,7 @@ fn paint_liked_art(ui: &egui::Ui, rect: egui::Rect, radius: egui::CornerRadius, 
     }
     painter.add(egui::Shape::mesh(mesh));
     let heart = look().ink_on_cover(look().on_accent, color_at(rect.center(), 0));
-    ui::paint_icon(painter, rect.center(), icons::HEART, rect.width() * 0.46, heart, ui::fill_family());
+    ui::paint_icon(painter, rect.center(), icons::HEART, heart_size(rect.width(), ui.pixels_per_point()), heart, ui::fill_family());
 }
 
 /// Round play/pause button drawn over covers.
