@@ -388,11 +388,6 @@ impl App {
         if self.scrubbing { self.scrub } else { self.position }
     }
 
-    /// The same as a share of the song.
-    pub(super) fn shown_share(&self) -> f32 {
-        if self.current.is_some() && self.duration > 0.0 { (self.shown_position() / self.duration).clamp(0.0, 1.0) as f32 } else { 0.0 }
-    }
-
     fn start_scrub(&mut self) {
         self.scrubbing = true;
         self.scrub_song = self.current.as_ref().map(|track| track.id);

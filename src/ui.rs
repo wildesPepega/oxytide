@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 pub use egui_phosphor::regular as icons;
 
+use crate::flood::Hole;
 use crate::theme::color::{from_hsl, lerp_color, luminance, to_hsl, with_alpha, DEFAULT_PALETTE};
 use crate::theme::{file_look, look, popup_look, Look};
 
@@ -555,9 +556,19 @@ fn is_hidden(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp(hidden_id())).unwrap_or(false)
 }
 
+fn least_gap_id() -> egui::Id {
+    egui::Id::new("least-gap")
+}
+
+/// The least time from one frame to the next for what keeps moving. It holds until the next call.
+pub fn set_least_gap(ctx: &egui::Context, gap: Duration) {
+    ctx.data_mut(|data| data.insert_temp(least_gap_id(), gap));
+}
+
 /// Draws the window again after this time, or at once if it is zero. For everything that keeps moving: in a
-/// hidden window it comes less often.
+/// hidden window and in the flood it comes less often.
 pub fn repaint_in(ctx: &egui::Context, after: Duration) {
+    let after = after.max(ctx.data(|data| data.get_temp(least_gap_id())).unwrap_or_default());
     let after = if is_hidden(ctx) { after.max(IDLE_REPAINT) } else { after };
     if after.is_zero() {
         ctx.request_repaint();
@@ -574,10 +585,44 @@ pub fn frame_time(ctx: &egui::Context) -> f32 {
     ctx.input(|input| if input.unstable_dt <= 0.1 { input.unstable_dt } else { input.predicted_dt })
 }
 
-/// egui draws its own at full speed, in a hidden window as well.
-pub fn spinner(ui: &mut Ui, spinner: egui::Spinner) -> Response {
-    let is_seen = !is_hidden(ui.ctx());
-    ui.add_visible(is_seen, spinner)
+pub fn spinner(ui: &mut Ui) -> Response {
+    let (size, color) = (ui.spacing().interact_size.y, ui.visuals().strong_text_color());
+    small_spinner(ui, size, color)
+}
+
+/// Looks like egui's own, which draws at full speed wherever it is.
+pub fn small_spinner(ui: &mut Ui, size: f32, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    if !is_hidden(ui.ctx()) && ui.is_rect_visible(rect) {
+        repaint_in(ui.ctx(), Duration::ZERO);
+        let time = ui.input(|input| input.time);
+        let start = time * std::f64::consts::TAU;
+        let end = start + 240_f64.to_radians() * time.sin();
+        let points = (0..20).map(|i| {
+            let (sin, cos) = egui::lerp(start..=end, f64::from(i) / 20.0).sin_cos();
+            rect.center() + (size / 2.0 - 2.0) * egui::vec2(cos as f32, sin as f32)
+        });
+        ui.painter().add(egui::Shape::line(points.collect(), Stroke::new(3.0_f32, color)));
+    }
+    response
+}
+
+/// Everything that paints a cover into a view calls this, with where exactly it lies: the flood leaves
+/// the cover its colours.
+pub fn note_cover(ui: &Ui, rect: Rect, radius: egui::CornerRadius) {
+    if look().is_flooded && ui.layer_id() == egui::LayerId::background() {
+        let hole = Hole { rect, radius: f32::from(radius.nw), clip: ui.clip_rect() };
+        ui.data_mut(|data| data.get_temp_mut_or_default::<Vec<Hole>>(covers_id()).push(hole));
+    }
+}
+
+/// The covers since the last call.
+pub fn take_covers(ctx: &egui::Context) -> Vec<Hole> {
+    ctx.data_mut(|data| data.remove_temp(covers_id())).unwrap_or_default()
+}
+
+fn covers_id() -> egui::Id {
+    egui::Id::new("covers")
 }
 
 /// The wheel's movement as egui's own step would give it, whatever the scroll speed is set to:
@@ -1222,7 +1267,7 @@ mod repaint_tests {
         let turning = |hidden| {
             delay_after(|ctx| {
                 set_hidden(ctx, hidden);
-                egui::CentralPanel::default().show(ctx, |ui| spinner(ui, egui::Spinner::new()));
+                egui::CentralPanel::default().show(ctx, spinner);
             })
         };
         assert_eq!((turning(false), turning(true)), (Duration::ZERO, Duration::MAX));

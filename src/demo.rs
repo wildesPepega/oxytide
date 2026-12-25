@@ -226,7 +226,7 @@ fn home_sections() -> Vec<(String, Vec<Playlist>)> {
     vec![("Made for you".into(), mixes), ("Popular playlists".into(), popular), ("New albums".into(), albums)]
 }
 
-fn tracks_for(uuid: &str) -> Vec<Track> {
+pub fn tracks_for(uuid: &str) -> Vec<Track> {
     let cat = catalog();
     if let Some(id) = uuid.strip_prefix("album:").and_then(|v| v.parse::<u64>().ok()) {
         return cat.albums.iter().position(|a| a.id == id).map_or_default(|i| cat.album_tracks[i].clone());
@@ -484,12 +484,15 @@ impl Beat {
 }
 
 /// `pulse` as if the made-up music of `song` had been played up to `position`.
+/// `OXYTIDE_DEMO_LEVELS=<0..1>`: the same loudness all the time instead.
 pub fn play(pulse: &mut Pulse, song: u64, position: f64) {
     let beat = Beat { seed: (song % 97) as f32 };
+    let level: Option<f32> = std::env::var("OXYTIDE_DEMO_LEVELS").ok().and_then(|level| level.parse().ok());
     *pulse = Pulse::default();
     for step in (0..=100).rev() {
         let at = position - f64::from(step) * 0.01;
-        pulse.put(at, beat.kick(at as f32), std::array::from_fn(|band| beat.band(at as f32, band)));
+        let kick = level.unwrap_or_else(|| beat.kick(at as f32));
+        pulse.put(at, kick, std::array::from_fn(|band| level.unwrap_or_else(|| beat.band(at as f32, band))));
     }
 }
 

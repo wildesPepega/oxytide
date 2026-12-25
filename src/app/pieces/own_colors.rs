@@ -46,7 +46,7 @@ fn with_cover(design: Design, palette: [Color32; 3]) -> TestApp {
     test
 }
 
-fn cover_arrives(test: &mut TestApp, palette: [Color32; 3]) {
+pub fn cover_arrives(test: &mut TestApp, palette: [Color32; 3]) {
     let cover = test.app.current.as_ref().unwrap().cover_url(320).unwrap();
     test.app.cover_colors.insert(cover, CoverColors { palette, ends: ends_between(ENDS) }, 1);
 }
@@ -506,6 +506,8 @@ fn painted_colours(shape: &Shape) -> Vec<Color32> {
             let sections = text.galley.job.sections.iter().map(|section| &section.format);
             sections.flat_map(|format| [own(format.color), format.background, stroke(&format.underline)]).map(|color| color.gamma_multiply(text.opacity_factor)).collect()
         }
+        // The flood: a shader paints it, over everything else.
+        Shape::Callback(_) => Vec::new(),
         _ => panic!("{shape:?} is not looked at"),
     }
 }

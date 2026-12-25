@@ -1190,23 +1190,12 @@ void main() {
 
 impl Gpu {
     fn new(gl: Arc<glow::Context>) -> Result<Self, String> {
-        let version = gl.version().clone();
-        let header = if version.is_embedded {
-            if version.major < 3 {
-                return Err(format!("OpenGL ES {}.{} is too old (3.0 needed)", version.major, version.minor));
-            }
-            HEADER_ES
-        } else {
-            if (version.major, version.minor) < (3, 3) {
-                return Err(format!("OpenGL {}.{} is too old (3.3 needed)", version.major, version.minor));
-            }
-            HEADER_DESKTOP
-        };
+        let header = shader_header(&gl)?;
         let header = &format!(
             "{header}const float REFLECTED = {REFLECTED:?};\nconst float MIRROR_DEPTH = {MIRROR_DEPTH:?};\nconst float MIRROR_CURVE = {MIRROR_CURVE:?};\n"
         );
         // the same test egui uses to decide how it stores textures
-        let srgb_textures = version.is_embedded || gl.supported_extensions().iter().any(|e| e.contains("sRGB"));
+        let srgb_textures = gl.version().is_embedded || gl.supported_extensions().iter().any(|e| e.contains("sRGB"));
         unsafe {
             let program = compile(&gl, header, VERTEX, FRAGMENT)?;
             let shard = compile(&gl, header, SHARD_VS, SHARD_FS)?;
@@ -1425,7 +1414,23 @@ unsafe fn make_target(gl: &glow::Context, size: i32) -> Result<(glow::Framebuffe
 const SHARD_VERTICES: i32 = 16 * 16 * 2 * 3;
 const SPARKS: i32 = 260;
 
-unsafe fn compile(gl: &glow::Context, header: &str, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
+/// What every shader begins with in this version of OpenGL.
+pub fn shader_header(gl: &glow::Context) -> Result<&'static str, String> {
+    let version = gl.version();
+    if version.is_embedded {
+        if version.major < 3 {
+            return Err(format!("OpenGL ES {}.{} is too old (3.0 needed)", version.major, version.minor));
+        }
+        Ok(HEADER_ES)
+    } else {
+        if (version.major, version.minor) < (3, 3) {
+            return Err(format!("OpenGL {}.{} is too old (3.3 needed)", version.major, version.minor));
+        }
+        Ok(HEADER_DESKTOP)
+    }
+}
+
+pub unsafe fn compile(gl: &glow::Context, header: &str, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
     unsafe {
         let program = gl.create_program()?;
         let mut shaders = Vec::new();

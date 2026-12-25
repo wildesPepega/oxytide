@@ -126,13 +126,11 @@ impl Pulse {
     }
 
     /// The loudness of the bass (40 to 120 Hz) `ago` seconds ago, from 0 to 1 for up to 0.8 seconds.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the front of the flood is the first to use it"))]
     pub fn kick(&self, ago: f32) -> f32 {
         self.level(0, ago)
     }
 
     /// The same for one of the [`BANDS`] from 40 Hz to 16 kHz.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the front of the flood is the first to use it"))]
     pub fn band(&self, band: usize, ago: f32) -> f32 {
         self.level(1 + band.min(BANDS - 1), ago)
     }

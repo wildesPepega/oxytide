@@ -126,7 +126,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
-                        ui::spinner(ui, egui::Spinner::new());
+                        ui::spinner(ui);
                         ui.label(RichText::new("Loading playlists…").color(l.text_dim));
                     });
                 }
@@ -238,7 +238,7 @@ fn library_row(
         0
     };
     if liked {
-        paint_liked_art(ui.painter(), art, l.round(8.0), dim);
+        paint_liked_art(ui, art, l.round(8.0), dim);
     } else {
         paint_cover_r(ui, textures, cover_url, art, l.round(8.0));
         if dim > 0 {

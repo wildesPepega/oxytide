@@ -1055,7 +1055,7 @@ impl App {
         };
         let check = row(ui, &format!("Oxytide {}", update::VERSION), &status, |ui| {
             if busy {
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 false
             } else {
                 action_button(ui, icons::ARROW_CLOCKWISE, "Check now", false).clicked()

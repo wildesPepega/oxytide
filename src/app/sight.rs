@@ -30,7 +30,6 @@ impl Sight {
 }
 
 /// The time from one frame of a view to the next, while something in it `moves` or not.
-#[cfg_attr(not(test), expect(dead_code, reason = "Flood's views are the first to use it"))]
 pub fn pace(sight: Sight, is_detail: bool, moves: bool) -> Duration {
     match sight {
         _ if !moves => ui::IDLE_REPAINT,

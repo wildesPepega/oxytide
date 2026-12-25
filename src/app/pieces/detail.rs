@@ -138,7 +138,7 @@ impl App {
         let Some(lyrics) = &self.lyrics else {
             ui.add_space(40.0);
             ui.horizontal(|ui| {
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 ui.label(RichText::new("Loading lyrics…").color(look().text_dim));
             });
             return None;
@@ -242,7 +242,7 @@ impl App {
         let Some(groups) = self.credits.clone() else {
             ui.add_space(40.0);
             ui.horizontal(|ui| {
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 ui.label(RichText::new("Loading credits…").color(l.text_dim));
             });
             return None;

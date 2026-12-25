@@ -1,0 +1,543 @@
+//! The flood of the main view, from frame to frame.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, LayerId};
+
+use super::App;
+use crate::flood::{mesh, Flood, Hole, Now, Tide};
+use crate::flood_gl::{Frame, Painter, State, SOFT};
+use crate::theme::color::Duo;
+use crate::theme::file_look;
+use crate::theme::read::Background;
+use crate::ui;
+
+/// How long the place that was sought holds against the old one, which the player can still report.
+const SEEK: Duration = Duration::from_secs(2);
+/// How long, in seconds, the length of a song can be missing before the flood goes.
+const MISSING: f64 = 0.5;
+
+/// Belongs to one window.
+#[derive(Default)]
+pub struct Flooded {
+    pub painter: Painter,
+    /// Whether the flood in this frame moves, if there is one.
+    pub moves: Option<bool>,
+    flood: Flood,
+    /// Which of egui's passes drew the flood last.
+    pass: Option<u64>,
+    /// The song, how much of it was played and when that was known last.
+    known: Option<(u64, f32, f64)>,
+    sought: Option<Sought>,
+    #[cfg(debug_assertions)]
+    pub pictures: Option<std::path::PathBuf>,
+    /// What could be seen of each cover in this frame.
+    #[cfg(test)]
+    holes: Vec<egui::Rect>,
+}
+
+struct Sought {
+    song: Option<u64>,
+    position: f64,
+    at: Instant,
+}
+
+/// The two colours that a view with a flood is painted in, as [`crate::theme::Look::in_flood`] has them.
+fn ground() -> Option<Duo> {
+    file_look().duo.map(Duo::apart)
+}
+
+impl App {
+    /// Whether a view with this background gets a flood.
+    pub(in crate::app) fn has_flood(&self, background: Background) -> bool {
+        background == Background::Flood && self.flooded.painter.state() != State::Failed
+    }
+
+    pub(in crate::app) fn note_seek(&mut self, position: f64) {
+        self.flooded.sought = Some(Sought { song: self.song_id(), position, at: Instant::now() });
+    }
+
+    fn song_id(&self) -> Option<u64> {
+        self.current.as_ref().map(|track| track.id)
+    }
+
+    /// The covers in the main view since the last call, but not what lies above it.
+    pub(super) fn take_holes(&mut self) -> Vec<Hole> {
+        self.egui_ctx.as_ref().map(ui::take_covers).unwrap_or_default()
+    }
+
+    /// Where the flood is now, in a view with this background.
+    pub(super) fn step_flood(&mut self, ctx: &egui::Context, background: Background) -> Option<Tide> {
+        if !self.has_flood(background) {
+            return None;
+        }
+        let ground = ground()?;
+        let pass = ctx.cumulative_pass_nr();
+        if self.flooded.pass.is_none_or(|last| pass > last + 1) {
+            self.flooded.flood = Flood::default();
+            self.flooded.known = None;
+        }
+        self.flooded.pass = Some(pass);
+        let (time, dt) = ctx.input(|input| (input.time, input.unstable_dt));
+        let now = Now {
+            song: self.song_id(),
+            share: self.played_share(time),
+            is_dragged: self.scrubbing,
+            playing: self.playing && !self.finished,
+            ground,
+            amount: self.design.motion,
+        };
+        let tide = self.flooded.flood.step(now, dt, ctx.screen_rect(), &self.pulse);
+        self.flooded.moves = Some(tide.moves);
+        Some(tide)
+    }
+
+    /// Not a number while nobody knows how long the song is.
+    fn played_share(&mut self, time: f64) -> f32 {
+        let song = self.song_id();
+        let share = (self.place_in_song() / self.duration).clamp(0.0, 1.0) as f32;
+        if self.duration > 0.0 && share.is_finite() {
+            self.flooded.known = song.map(|song| (song, share, time));
+            return share;
+        }
+        let known = self.flooded.known.filter(|(of, _, at)| Some(*of) == song && time - at < MISSING);
+        known.map_or(f32::NAN, |(_, share, _)| share)
+    }
+
+    fn place_in_song(&mut self) -> f64 {
+        if self.scrubbing {
+            return self.scrub;
+        }
+        let song = self.song_id();
+        let sought = self.flooded.sought.take().filter(|sought| sought.song == song && sought.at.elapsed() < SEEK);
+        let Some(sought) = sought else { return self.position };
+        let expected = sought.position + if self.playing { sought.at.elapsed().as_secs_f64() } else { 0.0 };
+        self.flooded.sought = Some(sought);
+        if (self.position - expected).abs() < 1.0 { self.position } else { expected }
+    }
+
+    /// Goes over everything that the view has painted, and below what lies above it.
+    pub(super) fn paint_flood(&mut self, ctx: &egui::Context, tide: &Tide, holes: &[Hole]) {
+        #[cfg(test)]
+        {
+            self.flooded.holes = holes.iter().map(|hole| hole.rect.intersect(hole.clip)).collect();
+        }
+        let screen = ctx.screen_rect();
+        let Some(ground) = ground().filter(|_| tide.edge.iter().any(|x| *x > screen.left())) else { return };
+        #[cfg(debug_assertions)]
+        if let Some(folder) = self.flooded.pictures.take() {
+            describe(&folder, ctx, tide, holes, ground);
+            self.flooded.painter.keep_pictures(folder);
+        }
+        let mesh = mesh(&tide.edge.map(|x| x + SOFT), screen, holes);
+        self.flooded.painter.flood(&ctx.layer_painter(LayerId::background()), Frame { screen, edge: tide.edge, mesh, ground, flood: tide.flood });
+    }
+}
+
+/// Writes down where the flood is, for a script that checks the pictures of this frame.
+#[cfg(debug_assertions)]
+fn describe(folder: &std::path::Path, ctx: &egui::Context, tide: &Tide, holes: &[Hole], ground: Duo) {
+    let duo = |duo: Duo|[duo.dark, duo.light].map(|color| [color.r(), color.g(), color.b()]);
+    let rect = |rect: egui::Rect| [rect.left(), rect.top(), rect.right(), rect.bottom()];
+    let size = ctx.screen_rect().size() * ctx.pixels_per_point();
+    let text = serde_json::json!({
+        "size": [size.x.round(), size.y.round()],
+        "pixels_per_point": ctx.pixels_per_point(),
+        "front": tide.front,
+        "edge": tide.edge.to_vec(),
+        "ground": duo(ground),
+        "flood": duo(tide.flood),
+        "holes": holes.iter().map(|hole| serde_json::json!({ "rect": rect(hole.rect), "radius": hole.radius, "clip": rect(hole.clip) })).collect::<Vec<_>>(),
+    });
+    if let Err(error) = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(folder.join("flood.json"), text.to_string())) {
+        log::warn!("{}: {error}", folder.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use eframe::egui::{vec2, Color32, ColorImage, Event, Modifiers, MouseWheelUnit, Rect, Shape, TextureOptions};
+
+    use super::super::drawer::Drawer;
+    use super::super::own_colors::cover_arrives;
+    use super::super::tests::{flood, glass, only, place, WINDOW};
+    use super::*;
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::app::{PlAction, COVER_NOW, COVER_ROW};
+    use crate::theme::color::duo_for;
+    use crate::theme::files::FLOOD;
+    use crate::theme::look;
+    use crate::theme::read::{self, read, Design};
+
+    const RED: [Color32; 3] = [Color32::from_rgb(185, 60, 60), Color32::from_rgb(200, 90, 50), Color32::from_rgb(150, 40, 90)];
+    const BLUE: [Color32; 3] = [Color32::from_rgb(60, 90, 185), Color32::from_rgb(100, 80, 185), Color32::from_rgb(60, 120, 170)];
+
+    fn floods(drawn: &Drawn) -> Vec<usize> {
+        let places = drawn.shapes.iter().enumerate().filter(|(_, clipped)| matches!(clipped.shape, Shape::Callback(_)));
+        places.map(|(place, _)| place).collect()
+    }
+
+    fn frames(test: &mut TestApp, count: usize) -> Drawn {
+        for _ in 1..count {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    fn front(test: &TestApp) -> f32 {
+        test.app.front.expect("the view has a flood")
+    }
+
+    /// Gives the app a picture of this song in this size.
+    fn load(test: &mut TestApp, id: u64, size: u32) {
+        let url = song(id).cover_url(size).unwrap();
+        let texture = test.ctx.load_texture(url.clone(), ColorImage::new([1, 1], Color32::RED), TextureOptions::LINEAR);
+        test.app.insert_texture(&url, texture);
+    }
+
+    /// The song's cover has these colours.
+    fn paint(test: &mut TestApp, id: u64, palette: [Color32; 3]) {
+        let now = test.app.current.replace(song(id));
+        cover_arrives(test, palette);
+        test.app.current = now;
+    }
+
+    fn play(test: &mut TestApp, id: u64) {
+        test.app.queue_index = id as usize - 1;
+        test.app.current = Some(song(id));
+        test.app.position = 0.0;
+        test.app.track_changed = Instant::now();
+    }
+
+    /// Song 2 plays, and everything has arrived.
+    fn in_blue(mut test: TestApp) -> TestApp {
+        paint(&mut test, 2, BLUE);
+        frames(&mut test, 30);
+        test
+    }
+
+    fn painted() -> Duo {
+        file_look().duo.expect("the look of a duo")
+    }
+
+    /// Flood as a file of the user.
+    fn own_flood(more: &str) -> Design {
+        let text = read::FLOOD_TEXT.replace("[motion]\n", &format!("{more}[motion]\n"));
+        read(&text).unwrap_or_else(|problem| panic!("{problem}"))
+    }
+
+    #[test]
+    fn the_flood_is_the_last_thing_in_the_main_view() {
+        let mut test = flood(WINDOW);
+        test.open_songs(4);
+        let drawn = frames(&mut test, 2);
+        assert_eq!(floods(&drawn), [drawn.shapes.len() - 1]);
+
+        test.app.toast = Some(("Saved".into(), Instant::now()));
+        let drawn = frames(&mut test, 3);
+        let is_toast = |shape: &Shape| matches!(shape, Shape::Text(text) if text.galley.text() == "Saved");
+        let toast = drawn.shapes.iter().position(|clipped| is_toast(&clipped.shape)).expect("a note");
+        assert!(matches!(floods(&drawn)[..], [flood] if flood < toast));
+
+        test.app.toast = None;
+        test.app.cover3d = Default::default();
+        test.app.now_open = true;
+        assert!(floods(&frames(&mut test, 2)).is_empty(), "in the detail view");
+        assert!(floods(&frames(&mut glass(), 2)).is_empty(), "in Glass");
+    }
+
+    #[test]
+    fn a_song_that_has_not_begun_has_no_flood() {
+        let mut test = flood(WINDOW);
+        (test.app.playing, test.app.position) = (false, 0.0);
+        let drawn = frames(&mut test, 30);
+        assert!(floods(&drawn).is_empty() && front(&test) == 0.0);
+    }
+
+    #[test]
+    fn a_cover_that_is_not_there_has_no_hole() {
+        let mut test = flood(WINDOW);
+        test.open_songs(40);
+        frames(&mut test, 2);
+        assert_eq!(test.app.flooded.holes, []);
+
+        for id in 1..=40 {
+            load(&mut test, id, COVER_ROW);
+        }
+        load(&mut test, 2, 750);
+        let page = frames(&mut test, 2);
+        let cover = place(&test, "cover");
+        let row = only(&page, "Song 3").center().y;
+        let holes = &test.app.flooded.holes;
+        let is_cover = |hole: &Rect| hole.min.distance(cover.min) < 1.0 && hole.max.distance(cover.max) < 1.0;
+        assert!(holes.iter().any(is_cover), "{cover:?} in {holes:?}");
+        assert!(holes.iter().any(|hole| hole.size() == vec2(36.0, 36.0) && (hole.center().y - row).abs() < 3.0), "{holes:?}");
+
+        // a list draws a little beyond its edge
+        let content = place(&test, "content").expand(4.0);
+        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -180.0), modifiers: Modifiers::NONE };
+        test.frame(vec![Event::PointerMoved(content.center()), wheel]);
+        frames(&mut test, 10);
+        let holes: Vec<Rect> = test.app.flooded.holes.iter().copied().filter(|hole| !is_cover(hole)).collect();
+        assert!(holes.iter().all(|hole| content.contains_rect(*hole)), "{holes:?} in {content:?}");
+        assert!(holes.iter().any(|hole| hole.is_positive() && hole.height() < 35.0), "none is cut off: {holes:?}");
+
+        let mut test = flood(WINDOW);
+        test.app.open_playlist = None;
+        frames(&mut test, 2);
+        assert_eq!(test.app.flooded.holes.len(), 1, "the liked songs on the first page: {:?}", test.app.flooded.holes);
+    }
+
+    #[test]
+    fn covers_in_menus_and_dialogs_make_no_holes() {
+        let mut test = flood(WINDOW);
+        test.app.playlists[0].square_image = Some("own".into());
+        let url = test.app.playlists[0].cover_url().unwrap();
+        let texture = test.ctx.load_texture(url.clone(), ColorImage::new([1, 1], Color32::RED), TextureOptions::LINEAR);
+        test.app.insert_texture(&url, texture);
+        frames(&mut test, 2);
+        let before = test.app.flooded.holes.clone();
+        assert_eq!(before.len(), 2);
+        let playlist = test.app.playlists[0].clone();
+        test.app.apply_pl_action(playlist, PlAction::Edit);
+        let drawn = frames(&mut test, 3);
+        assert!(test.app.dialog.is_some() && floods(&drawn).len() == 1);
+        assert_eq!(test.app.flooded.holes, before);
+
+        test.app.dialog = None;
+        for id in 1..=6 {
+            load(&mut test, id, COVER_ROW);
+        }
+        frames(&mut test, 2);
+        let before = test.app.flooded.holes.clone();
+        test.app.open_drawer(Drawer::Queue);
+        let drawn = frames(&mut test, 5);
+        let covers = |drawn: &Drawn| drawn.shapes.iter().filter(|clipped| matches!(&clipped.shape, Shape::Rect(rect) if rect.brush.is_some())).count();
+        assert!(covers(&drawn) > before.len(), "the queue has covers of its own");
+        assert_eq!(test.app.flooded.holes, before, "with the queue open");
+    }
+
+    #[test]
+    fn the_colours_change_hard_with_the_song() {
+        let mut test = in_blue(flood(WINDOW));
+        paint(&mut test, 3, RED);
+        assert_eq!(painted(), duo_for(BLUE).unwrap());
+        play(&mut test, 3);
+        test.frame(vec![]);
+        assert_eq!((painted(), look().background), (duo_for(RED).unwrap(), duo_for(RED).unwrap().dark));
+        let (shader, view) = (ground().unwrap(), file_look().in_flood().duo.unwrap());
+        assert_eq!((shader.dark, shader.light), (view.dark, view.light));
+
+        let mut test = in_blue(glass());
+        paint(&mut test, 3, RED);
+        let before = look().accent;
+        play(&mut test, 3);
+        frames(&mut test, 3);
+        let between = look().accent;
+        frames(&mut test, 30);
+        assert!(before != between && between != look().accent, "Glass glides");
+    }
+
+    #[test]
+    fn the_flood_of_the_last_song_keeps_its_colours() {
+        let mut test = in_blue(flood(WINDOW));
+        paint(&mut test, 3, RED);
+        let settled = front(&test);
+        play(&mut test, 3);
+        let drawn = frames(&mut test, 4);
+        assert!(front(&test) < settled && front(&test) > 100.0 && floods(&drawn).len() == 1);
+        test.app.position = 100.0;
+        frames(&mut test, 20);
+        assert!((front(&test) - settled).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_colours_of_the_next_song_are_known_before_it_starts() {
+        let pixels: Vec<u8> = (0..64 * 64).flat_map(|i| if i % 3 == 0 { [185, 60, 60, 255] } else { [90, 20, 40, 255] }).collect();
+        let next = song(3).cover_url(COVER_NOW).unwrap();
+        for (mut test, wanted) in [(flood(WINDOW), true), (glass(), false)] {
+            let ctx = test.ctx.clone();
+            test.app.cover_arrived(&ctx, &next, &pixels, [64, 64]);
+            test.app.cover_arrived(&ctx, &song(4).cover_url(COVER_NOW).unwrap(), &pixels, [64, 64]);
+            test.frame(vec![]);
+            assert_eq!(test.app.cover_colors.get(&next).is_some(), wanted);
+            assert!(test.app.cover_colors.get(&song(4).cover_url(COVER_NOW).unwrap()).is_none(), "that one is not next");
+        }
+    }
+
+    #[test]
+    fn a_cover_that_was_there_before_is_decoded_once_for_its_colours() {
+        let mut test = flood(WINDOW);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let decode = |url: &str| {
+            asked.borrow_mut().push(url.to_owned());
+            Some(image::RgbaImage::from_pixel(8, 8, image::Rgba([185, 60, 60, 255])))
+        };
+        test.app.learn_next_colors(decode);
+        assert!(asked.borrow().is_empty(), "its picture has not come yet");
+        load(&mut test, 3, COVER_NOW);
+        test.app.learn_next_colors(|url| {
+            decode(url);
+            None
+        });
+        test.app.learn_next_colors(decode);
+        assert_eq!(asked.borrow().len(), 1, "a picture that cannot be read is not tried again");
+        test.app.queue_index = 2;
+        load(&mut test, 4, COVER_NOW);
+        test.app.learn_next_colors(decode);
+        test.app.learn_next_colors(decode);
+        assert_eq!(asked.borrow()[1..], [song(4).cover_url(COVER_NOW).unwrap()]);
+        assert!(test.app.cover_colors.get(&asked.borrow()[1]).is_some());
+    }
+
+    #[test]
+    fn colours_that_come_late_glide() {
+        let mut test = in_blue(flood(WINDOW));
+        let before = painted();
+        play(&mut test, 3);
+        frames(&mut test, 3);
+        assert_eq!(painted(), before, "nobody knows the new ones yet");
+        paint(&mut test, 3, RED);
+        frames(&mut test, 2);
+        let (between, after) = (painted(), duo_for(RED).unwrap());
+        assert!(between != before && between != after, "{between:?}");
+        frames(&mut test, 2);
+        assert_eq!(painted(), after, "0.3 seconds later");
+    }
+
+    #[test]
+    fn a_new_window_tries_the_shaders_again() {
+        let mut test = flood(WINDOW);
+        test.app.flooded.painter.set_state(State::Failed);
+        frames(&mut test, 2);
+        test.app.closing_to_tray = true;
+        test.app.detach();
+        assert_eq!(test.app.flooded.painter.state(), State::Untried);
+        test.app.attach(&eframe::CreationContext::_new_kittest(test.ctx.clone()));
+        assert_eq!(floods(&frames(&mut test, 5)).len(), 1);
+    }
+
+    #[test]
+    fn without_shaders_flood_is_glass() {
+        const NOTE: &str = "cannot draw the flood";
+        let mut test = flood(WINDOW);
+        test.app.settings_open = true;
+        test.app.settings_tab = crate::app::SettingsTab::Appearance;
+        assert!(!frames(&mut test, 3).contains(NOTE));
+        test.app.flooded.painter.set_state(State::Failed);
+        let drawn = frames(&mut test, 3);
+        assert!(std::sync::Arc::ptr_eq(&test.app.design, read::glass()) && test.app.front.is_none());
+        assert!(drawn.contains(NOTE) && floods(&drawn).is_empty());
+        assert_eq!(test.app.cfg.theme, FLOOD);
+
+        let mut test = TestApp::new(WINDOW);
+        test.pick(own_flood(""));
+        frames(&mut test, 3);
+        let places = test.app.rects.places.clone();
+        test.app.flooded.painter.set_state(State::Failed);
+        let drawn = frames(&mut test, 3);
+        assert_eq!(test.app.rects.places, places);
+        assert!(floods(&drawn).is_empty() && test.app.front.is_none());
+        let ground = |clipped: &egui::epaint::ClippedShape| matches!(&clipped.shape, Shape::Rect(rect) if rect.rect.size() == WINDOW && rect.fill == painted().dark);
+        assert!(drawn.shapes.iter().any(ground));
+    }
+
+    #[test]
+    fn the_flood_starts_afresh_after_another_view() {
+        let mut test = flood(WINDOW);
+        frames(&mut test, 20);
+        assert!((front(&test) - 720.0).abs() < 1.0);
+        test.app.now_open = true;
+        test.app.position = 180.0;
+        frames(&mut test, 5);
+        assert_eq!(test.app.front, None);
+        test.app.now_open = false;
+        test.frame(vec![]);
+        assert!(front(&test) < 900.0, "it went on from where it was: {}", front(&test));
+        frames(&mut test, 20);
+        assert!((front(&test) - 1296.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_place_that_was_sought_holds_until_the_player_is_there() {
+        let mut test = flood(WINDOW);
+        frames(&mut test, 20);
+        test.app.seek(180.0);
+        frames(&mut test, 20);
+        let there = front(&test);
+        assert!((there - 1296.0).abs() < 5.0, "{there}");
+        // reported before the player had read the seek
+        test.app.position = 100.2;
+        test.frame(vec![]);
+        assert!((front(&test) - there).abs() < 5.0, "{}", front(&test));
+        test.app.position = 180.3;
+        test.frame(vec![]);
+        assert!((front(&test) - there).abs() < 5.0);
+        test.app.seek(20.0);
+        play(&mut test, 3);
+        frames(&mut test, 30);
+        assert!(front(&test) < 5.0, "it was a place in another song: {}", front(&test));
+    }
+
+    #[test]
+    fn a_length_that_is_missing_for_a_moment_moves_nothing() {
+        let mut test = flood(WINDOW);
+        frames(&mut test, 20);
+        let before = front(&test);
+        test.app.duration = 0.0;
+        frames(&mut test, 2);
+        assert_eq!(front(&test), before);
+        frames(&mut test, 20);
+        assert!(front(&test) < 1.0, "nobody knows how long the song is");
+    }
+
+    #[test]
+    fn the_flood_is_drawn_no_more_often_than_it_has_to_be() {
+        type Set = fn(&mut App);
+        let scenes: [(&str, Set); 5] = [
+            ("a song", |_| {}),
+            ("a note", |app| app.toast = Some(("Saved".into(), Instant::now()))),
+            ("a spinner", |app| app.open_playlist.as_mut().unwrap().loading = true),
+            ("colours that glide", |app| {
+                app.cfg.theme_from_cover = !app.cfg.theme_from_cover;
+            }),
+            ("the rings around the settings", |app| {
+                app.window_opened = Instant::now() - Duration::from_secs_f32(crate::app::REWIND_CALL_AFTER + 0.5);
+                app.today = || (2026, 12);
+            }),
+        ];
+        for (name, set) in scenes {
+            for (sight, gap) in [(Some(true), 33), (Some(false), 150)] {
+                let mut test = in_blue(flood(WINDOW));
+                test.open_songs(0);
+                test.app.cfg.sidebar_expanded = true;
+                frames(&mut test, 20);
+                test.viewport.focused = sight;
+                frames(&mut test, 3);
+                set(&mut test.app);
+                // egui fades a new note in at full speed, for a twelfth of a second
+                test.step = 0.033;
+                let repaint = frames(&mut test, 5).repaint;
+                assert!(repaint.abs_diff(Duration::from_millis(gap)) <= Duration::from_millis(1), "{name}, {sight:?}: {repaint:?}");
+            }
+        }
+        let mut test = in_blue(flood(WINDOW));
+        test.app.playing = false;
+        let repaint = frames(&mut test, 30).repaint;
+        assert!(repaint.abs_diff(Duration::from_millis(500)) <= Duration::from_millis(1), "at rest: {repaint:?}");
+    }
+
+    #[test]
+    fn the_motion_of_a_theme_is_how_far_the_front_moves() {
+        for (amount, is_straight) in [("1.0", false), ("0.0", true)] {
+            let mut test = TestApp::new(WINDOW);
+            test.pick(read(&read::FLOOD_TEXT.replace("amount = 1.0", &format!("amount = {amount}"))).unwrap());
+            frames(&mut test, 30);
+            let ctx = test.ctx.clone();
+            let tide = test.app.step_flood(&ctx, Background::Flood).unwrap();
+            assert_eq!(tide.edge.iter().all(|x| *x == tide.front), is_straight, "{amount}");
+        }
+    }
+}

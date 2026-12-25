@@ -108,9 +108,11 @@ pub fn glass() -> &'static Arc<Design> {
     })
 }
 
+pub const FLOOD_TEXT: &str = include_str!("flood.toml");
+
 pub fn flood() -> &'static Arc<Design> {
     static FLOOD: OnceLock<Arc<Design>> = OnceLock::new();
-    FLOOD.get_or_init(|| match read(include_str!("flood.toml")) {
+    FLOOD.get_or_init(|| match read(FLOOD_TEXT) {
         Ok(design) => Arc::new(design),
         Err(problem) => panic!("flood.toml, {problem}"),
     })

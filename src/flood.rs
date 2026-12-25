@@ -28,6 +28,7 @@ const PERIOD: f32 = TAU / 0.3;
 const FAR: f32 = 1e6;
 
 /// A cover, of which only the part inside `clip` can be seen.
+#[derive(Clone)]
 pub struct Hole {
     pub rect: Rect,
     pub radius: f32,

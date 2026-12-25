@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::fsx;
-use crate::theme::files::{self, discover, find, themes_dir, Found, Watch};
-use crate::theme::read::{glass, Design, GLASS_TEXT};
+use crate::theme::files::{self, discover, find, themes_dir, Found, Watch, FLOOD};
+use crate::theme::read::{flood, glass, Design, FLOOD_TEXT, GLASS_TEXT};
 use crate::theme::reader::Problem;
 
 enum Job {
@@ -16,7 +16,7 @@ enum Job {
     Read { dir: PathBuf, chosen: String },
     Watch { dir: PathBuf, id: String, known: Option<Found> },
     Look(Instant),
-    /// Without an id, the built-in design. `chosen` comes back with the answer.
+    /// Without an id, the built-in design `chosen`. It comes back with the answer.
     Copy { dir: PathBuf, id: Option<String>, chosen: String },
     Create(PathBuf),
 }
@@ -235,13 +235,17 @@ fn work_on(job: Job, watch: &mut Option<Watch>) -> Option<News> {
             return None;
         }
         Job::Look(now) => News::Looked(watch.as_mut().and_then(|watch| Some((watch.id().to_owned(), watch.check(now)?)))),
-        Job::Copy { dir, id, chosen } => News::Copied { chosen, copy: copy(&dir, id.as_deref(), watch.as_ref()) },
+        Job::Copy { dir, id, chosen } => {
+            let copy = copy(&dir, id.as_deref(), &chosen, watch.as_ref());
+            News::Copied { chosen, copy }
+        }
         Job::Create(dir) => News::Created(fsx::create_private_dir(&dir).map_err(|error| error.to_string())),
     })
 }
 
-fn copy(dir: &std::path::Path, id: Option<&str>, watch: Option<&Watch>) -> Result<(String, Arc<Design>), String> {
+fn copy(dir: &std::path::Path, id: Option<&str>, chosen: &str, watch: Option<&Watch>) -> Result<(String, Arc<Design>), String> {
     let new = match id {
+        None if chosen == FLOOD => files::copy(dir, &flood().name, FLOOD_TEXT),
         None => files::copy(dir, &glass().name, GLASS_TEXT),
         Some(id) => {
             // If the present file is broken or gone, there may be the text of the design that is still drawn.

@@ -402,6 +402,7 @@ pub struct App {
     name_size: Option<f32>,
     /// How far from the left the flood reaches: to the place in the song. `None` in a view without one.
     front: Option<f32>,
+    flooded: pieces::Flooded,
 
     devices: Vec<OutputDevice>,
     settings_open: bool,
@@ -506,6 +507,8 @@ pub struct App {
     requested: HashSet<String>,
     /// Colours sampled from each loaded cover, used for the wallpaper.
     cover_colors: Lru<String, color::CoverColors>,
+    /// The cover of a next song that was decoded for its colours last.
+    colors_tried: Option<String>,
     /// Tiny blurred copies of covers, stretched behind the UI.
     blur_tex: Lru<String, TextureHandle>,
     /// The wallpaper colours currently shown (eased towards the song's).
@@ -515,6 +518,8 @@ pub struct App {
     bg_glide: ui::Glide<[Color32; 3]>,
     /// Only while a theme with three colours is in use.
     duo_glide: Option<ui::Glide<color::Duo>>,
+    /// The song of the last frame.
+    drawn_song: Option<u64>,
     /// The three colours of the file and the palette of the cover, and what came of them.
     own_duo: Option<(color::Duo, Option<[Color32; 3]>, color::Duo)>,
     /// What the large cover's reflection consists of, eased like the others.
@@ -700,6 +705,7 @@ impl App {
             rows: Rows::Text,
             name_size: None,
             front: None,
+            flooded: pieces::Flooded::default(),
             devices: Vec::new(),
             settings_open: false,
             import: None,
@@ -767,11 +773,13 @@ impl App {
             textures: Textures::new(TEXTURE_BYTES),
             requested: HashSet::new(),
             cover_colors: Lru::new(METADATA_ENTRIES),
+            colors_tried: None,
             blur_tex: Lru::new(BACKDROPS),
             bg_colors: color::DEFAULT_PALETTE,
             theme_glide: ui::Glide::new(theme::Song::default()),
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             duo_glide: None,
+            drawn_song: None,
             own_duo: None,
             cover_ends: color::any_cover(),
             ends_glide: ui::Glide::new(color::any_cover()),
@@ -1020,10 +1028,7 @@ impl App {
                     }
                     // without a window there is nothing to show it in
                     let Some(ctx) = self.egui_ctx.clone() else { continue };
-                    self.make_wallpaper(&url, &rgba, width, height);
-                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                    let texture = ctx.load_texture(&url, image, egui::TextureOptions::LINEAR);
-                    self.insert_texture(&url, texture);
+                    self.cover_arrived(&ctx, &url, &rgba, [width, height]);
                 }
                 Ev::Artist(page) => {
                     let id = page.artist.id;
@@ -1917,6 +1922,7 @@ impl App {
     }
 
     fn seek(&mut self, pos: f64) {
+        self.note_seek(pos);
         if self.in_jam() {
             return self.jam_seek(pos);
         }
@@ -2326,6 +2332,21 @@ impl App {
             }
             self.request_cover(&url);
         }
+        // at most one cover in a frame, and that of the song that plays goes first
+        if self.has_duo() && !self.ensure_wallpaper() && self.frame_at.elapsed() < SYNC_DECODE_TIME {
+            self.learn_next_colors(|url| {
+                // the demo keeps no covers on the disk
+                #[cfg(debug_assertions)]
+                if crate::demo::enabled() {
+                    return Some(crate::demo::cover_art(url, COVER_NOW));
+                }
+                crate::net::cached_cover(url).and_then(|bytes| crate::net::decode_cover(&bytes))
+            });
+        }
+    }
+
+    fn has_duo(&self) -> bool {
+        matches!(self.design.colors, Colors::Duo { .. })
     }
 
     /// Where the animated cover of a track comes from, if its album has one.
@@ -2358,18 +2379,37 @@ impl App {
     }
 
     /// The cover may have been loaded before it became the current one: build
-    /// its backdrop from the disk cache then.
-    fn ensure_wallpaper(&mut self) {
-        let Some(url) = self.wallpaper_url() else { return };
+    /// its backdrop from the disk cache then. Answers whether it had to be decoded.
+    fn ensure_wallpaper(&mut self) -> bool {
+        let Some(url) = self.wallpaper_url() else { return false };
         if self.wall_tried.len() > 256 {
             self.wall_tried.clear();
         }
         if self.blur_tex.contains_key(&url) || !self.textures.contains_key(&url) || !self.wall_tried.insert(url.clone()) {
-            return;
+            return false;
         }
         if let Some(rgba) = crate::net::cached_cover(&url).and_then(|b| crate::net::decode_cover(&b)) {
             self.make_wallpaper(&url, rgba.as_raw(), rgba.width() as usize, rgba.height() as usize);
         }
+        true
+    }
+
+    fn next_cover(&self) -> Option<String> {
+        let (next, _) = self.peek_next()?;
+        self.queue.get(next)?.cover_url(COVER_NOW)
+    }
+
+    /// The picture of the next song can be there since before it was the next one. Then it is decoded
+    /// once more for its colours, which have to be known when the song starts.
+    fn learn_next_colors(&mut self, decode: impl FnOnce(&str) -> Option<image::RgbaImage>) {
+        let Some(url) = self.next_cover() else { return };
+        if self.cover_colors.contains_key(&url) || !self.textures.contains_key(&url) || self.colors_tried.as_ref() == Some(&url) {
+            return;
+        }
+        if let Some(rgba) = decode(&url) {
+            self.cover_colors.insert(url.clone(), color::CoverColors::from_rgba(rgba.as_raw(), rgba.width() as usize, rgba.height() as usize), 1);
+        }
+        self.colors_tried = Some(url);
     }
 
     fn request_cover(&mut self, url: &str) {
@@ -2384,12 +2424,7 @@ impl App {
                 if let Some(rgba) = crate::net::decode_cover(&bytes) {
                     self.sync_budget -= 1;
                     log::trace!("cover decoded in the frame");
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let pixels = rgba.as_raw();
-                    self.make_wallpaper(url, pixels, size[0], size[1]);
-                    let image = egui::ColorImage::from_rgba_unmultiplied(size, pixels);
-                    let texture = ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
-                    self.insert_texture(url, texture);
+                    self.cover_arrived(&ctx, url, rgba.as_raw(), [rgba.width() as usize, rgba.height() as usize]);
                     self.requested.insert(url.to_string());
                     ctx.request_repaint();
                     return;
@@ -2400,6 +2435,16 @@ impl App {
             log::trace!("cover asked of the network worker");
             self.net.send(Cmd::Image(url.to_string()));
         }
+    }
+
+    fn cover_arrived(&mut self, ctx: &egui::Context, url: &str, rgba: &[u8], size: [usize; 2]) {
+        if self.has_duo() && !self.cover_colors.contains_key(url) && self.next_cover().as_deref() == Some(url) {
+            self.cover_colors.insert(url.to_owned(), color::CoverColors::from_rgba(rgba, size[0], size[1]), 1);
+        }
+        self.make_wallpaper(url, rgba, size[0], size[1]);
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba);
+        let texture = ctx.load_texture(url, image, egui::TextureOptions::LINEAR);
+        self.insert_texture(url, texture);
     }
 
     /// Keep a cover texture; covers that had to make room can be asked for again.
@@ -2683,6 +2728,7 @@ impl App {
         self.wall_tried.clear();
         self.cover_preview = None;
         self.cover3d = crate::cover3d::Cover3d::default();
+        self.flooded = pieces::Flooded::default();
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();
@@ -3211,7 +3257,7 @@ impl App {
 
         if self.search_loading {
             ui.horizontal(|ui| {
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 ui.label("Searching…");
             });
         }
@@ -3425,7 +3471,7 @@ impl App {
         if self.playlists_loading && self.playlists.is_empty() {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 ui.label("Loading playlists…");
             });
         }
@@ -3856,7 +3902,7 @@ impl App {
 
         if open.loading {
             ui.horizontal(|ui| {
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 ui.label("Loading tracks…");
             });
             return;
@@ -4012,7 +4058,7 @@ impl App {
         let Some(rewind) = self.rewind.clone() else {
             ui.horizontal(|ui| {
                 if self.rewind_loading {
-                    ui::spinner(ui, egui::Spinner::new());
+                    ui::spinner(ui);
                     ui.label("Loading your listening activity…");
                 } else {
                     ui.label(RichText::new("No listening activity yet.").color(look().text_dim));
@@ -4041,14 +4087,14 @@ impl App {
                     year_pill(ui, *y);
                 }
                 if self.rewind_loading {
-                    ui::spinner(ui, egui::Spinner::new());
+                    ui::spinner(ui);
                 }
             });
         } else {
             ui.horizontal(|ui| {
                 ui.label(name);
                 if self.rewind_loading {
-                    ui::spinner(ui, egui::Spinner::new());
+                    ui::spinner(ui);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     for y in rewind.years.iter().rev() {
@@ -4067,7 +4113,7 @@ impl App {
         let age = self.rewind_since.elapsed().as_secs_f32();
         let appear = |i: f32| ((age - i * 0.25) / 0.45).clamp(0.0, 1.0);
         if age < 3.5 {
-            ui.ctx().request_repaint();
+            ui::repaint_in(ui.ctx(), Duration::ZERO);
         }
         let top = rewind.top_artists();
         let total = rewind.streams();
@@ -4190,7 +4236,7 @@ impl App {
         if !st.loaded {
             self.import = Some(st);
             ui.horizontal(|ui| {
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 ui.label(RichText::new("Reading Spotify playlist…").color(l.text_dim));
             });
             return;
@@ -4335,7 +4381,7 @@ impl App {
 
         if page.top_tracks.is_empty() && !page.done {
             ui.horizontal(|ui| {
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 ui.label(RichText::new("Loading…").color(look().text_dim));
             });
         }
@@ -4500,7 +4546,7 @@ impl App {
             ui.horizontal(|ui| {
                 let w = 200.0;
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                ui::spinner(ui, egui::Spinner::new());
+                ui::spinner(ui);
                 ui.label(login::hint("Waiting for you to confirm…"));
             });
         } else {
@@ -4513,7 +4559,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let w = 170.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    ui::spinner(ui, egui::Spinner::new());
+                    ui::spinner(ui);
                     ui.label(login::hint("Preparing connection…"));
                 });
             }
@@ -4608,7 +4654,7 @@ impl App {
                 ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
             });
-        ctx.request_repaint();
+        ui::repaint_in(ctx, Duration::ZERO);
     }
 }
 
@@ -4736,6 +4782,7 @@ impl App {
         }
         self.frame_at = Instant::now();
         self.find_sight(ctx);
+        ui::set_least_gap(ctx, Duration::ZERO);
         self.textures.next_frame();
         self.blur_tex.next_frame();
         #[cfg(debug_assertions)]
@@ -4795,6 +4842,7 @@ impl App {
         // wallpaper: blurred cover + the palette of the current song
         let cover_url = self.current.as_ref().and_then(|t| t.cover_url(COVER_NOW));
         let mut cover_colors = cover_url.as_ref().and_then(|u| self.cover_colors.get(u)).copied();
+        let colors_are_late = cover_url.is_some() && cover_colors.is_none();
         if cover_colors.is_some() {
             self.last_cover_colors = cover_colors;
         } else if cover_url.is_some() {
@@ -4855,8 +4903,18 @@ impl App {
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
+        let view = self.shown_view(&design);
+        let has_flood = self.user.is_some() && self.has_flood(view.background);
+        if has_flood {
+            ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
+        }
+        let song = self.current.as_ref().map(|track| track.id);
+        let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
-            let glide = self.duo_glide.get_or_insert_with(|| ui::Glide::new(goal));
+            // The flood of the last song runs out over the colours of the new one.
+            let glide = self.duo_glide.take().filter(|_| !(has_flood && is_new_song && !colors_are_late));
+            let glide = self.duo_glide.insert(glide.unwrap_or_else(|| ui::Glide::new(goal)));
+            let (secs, head) = if has_flood { (LATE_COLORS, 0.0) } else { (secs, head) };
             Look::duo(glide.at(now, goal, secs, head, color::lerp_duo), roles, &design.shape)
         } else {
             self.duo_glide = None;
@@ -4868,7 +4926,7 @@ impl App {
             ui::apply_visuals(ctx);
         }
         if moving {
-            ctx.request_repaint();
+            ui::repaint_in(ctx, Duration::ZERO);
         }
         self.ensure_wallpaper();
         // animated cover: its pictures also move the backdrop a little
@@ -4881,7 +4939,8 @@ impl App {
             ctx,
             self.current.as_ref().map(|t| t.id),
             video,
-            self.playing && !self.finished && self.sight() != Sight::Hidden,
+            // a view with a flood does not show it
+            self.playing && !self.finished && self.sight() != Sight::Hidden && !has_flood,
             self.cover_flood_secs + 1.5,
             use_cover_backdrop,
         );
@@ -4899,11 +4958,10 @@ impl App {
         }
         if self.wall_t < 1.0 {
             self.wall_t = (self.wall_t + dt / self.bg_glide.secs().max(0.8)).min(1.0);
-            ctx.request_repaint();
+            ui::repaint_in(ctx, Duration::ZERO);
         }
         let tex = |u: &Option<String>| u.as_ref().and_then(|u| self.blur_tex.get(u)).map(eframe::egui::TextureHandle::id);
         let backdrop = use_cover_backdrop;
-        let view = self.shown_view(&design);
         if let Background::Color(_) | Background::Flood = view.background {
             let ground = theme::window_ground(view.background);
             ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0.0, ground.color);
@@ -4958,7 +5016,9 @@ impl App {
         } else {
             500
         };
-        ui::repaint_in(ctx, Duration::from_millis(interval));
+        let interval = Duration::from_millis(interval);
+        let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
+        ui::repaint_in(ctx, of_flood.map_or(interval, |gap| gap.min(interval)));
     }
 }
 
@@ -4976,6 +5036,8 @@ const HOVERED_TRACK: &str = "oxytide-hovered-track";
 /// Covers on disk are decoded in the frame (no pop-in) only while the frame has not taken this long;
 /// the rest come from the network worker's threads.
 const SYNC_DECODE_TIME: Duration = Duration::from_millis(6);
+/// How many seconds a view with a flood takes for colours that were not known when their song started.
+const LATE_COLORS: f32 = 0.3;
 /// Blurred backdrops kept: the current one, the one fading out and a few for going back.
 const BACKDROPS: usize = 4;
 /// Small things kept per album, artist or cover (Discord details, pictures, palettes).
@@ -5103,6 +5165,8 @@ fn paint_cover_r(
             egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
                 .corner_radius(radius)
                 .paint_at(ui, rect);
+            // where egui rounds it to
+            ui::note_cover(ui, egui::emath::GuiRounding::round_to_pixels(rect, ui.pixels_per_point()), radius);
         }
         None => {
             ui.painter().rect_filled(rect, radius, look().card_hover);
@@ -5802,7 +5866,7 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
 /// The green-to-cyan "liked songs" tile with a heart.
 fn liked_art(ui: &mut egui::Ui, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    paint_liked_art(ui.painter(), rect, look().round(12.0), 0);
+    paint_liked_art(ui, rect, look().round(12.0), 0);
     resp
 }
 
@@ -5810,7 +5874,9 @@ fn liked_art(ui: &mut egui::Ui, size: f32) -> egui::Response {
 /// like every other cover (so hover overlays line up with it).
 /// `dim`: black overlay strength (0‥255), baked into the colours so it covers
 /// exactly the same area as the art, down to the last edge pixel.
-fn paint_liked_art(painter: &egui::Painter, rect: egui::Rect, radius: egui::CornerRadius, dim: u8) {
+fn paint_liked_art(ui: &egui::Ui, rect: egui::Rect, radius: egui::CornerRadius, dim: u8) {
+    let painter = ui.painter();
+    ui::note_cover(ui, rect, radius);
     // the tile wears the colours of the wallpaper, so it follows the song like everything else
     let [a, mid, b] = ui::liked_colors();
     // colour at a point: bilinear blend of the four corner colours
@@ -5986,7 +6052,7 @@ fn media_card(
     }
     let art = egui::Rect::from_min_size(rect.min + egui::vec2(inset, 14.0), egui::vec2(img, img));
     if liked {
-        paint_liked_art(ui.painter(), art, l.round(12.0), 0);
+        paint_liked_art(ui, art, l.round(12.0), 0);
     } else {
         paint_cover_r(ui, textures, url, art, if round { l.disc(img / 2.0) } else { l.round(12.0) });
     }
@@ -6471,9 +6537,11 @@ mod debug_shot {
                 }
             }
             if crate::demo::enabled() && self.shot.play && !self.shot.started_play && started.elapsed() > Duration::from_secs(3) {
-                // demo: queue what is on screen and stand in the middle of a song, without sound
+                // demo: queue what is on screen (`OXYTIDE_SHOT_PLAY=liked`: the liked songs) and stand in the
+                // middle of a song, without sound
                 self.shot.started_play = true;
                 let (uuid, tracks) = match &self.open_playlist {
+                    _ if std::env::var("OXYTIDE_SHOT_PLAY").is_ok_and(|v| v == "liked") => (super::LIKED_UUID.to_string(), crate::demo::tracks_for("liked")),
                     Some(open) => (open.uuid.clone(), open.tracks.clone()),
                     None => (super::LIKED_UUID.to_string(), Vec::new()),
                 };
@@ -6551,6 +6619,8 @@ mod debug_shot {
             let wait = std::env::var("OXYTIDE_SHOT_WAIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(6);
             if !self.shot.requested && started.elapsed() > Duration::from_secs(wait) {
                 self.shot.requested = true;
+                // `OXYTIDE_SHOT_FLOOD=<folder>`: the same frame without and with the flood, and where it is
+                self.flooded.pictures = std::env::var_os("OXYTIDE_SHOT_FLOOD").map(Into::into);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
             let image = ctx.input(|i| {

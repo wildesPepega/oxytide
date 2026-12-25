@@ -2,6 +2,7 @@
 
 mod detail;
 mod drawer;
+mod flooded;
 mod font_texture;
 mod header;
 mod large_text;
@@ -29,10 +30,11 @@ use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::{edge_on, element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
 use crate::theme::parts::{Click, ControlsStyle, Drag, Element, Font, GroupStyle, LyricsStyle, NavStyle, Options, Piece, Rows, Style, TextSize};
-use crate::theme::read::{cell_has, has, Background, View};
+use crate::theme::read::{cell_has, has, View};
 use crate::ui;
 
 pub use drawer::Drawer;
+pub use flooded::Flooded;
 pub use font_texture::{empty as empty_texture, used_rows, FULL, TEXTURE_LIMIT};
 pub use header::HEADER_HEIGHT;
 pub use large_text::LargeText;
@@ -166,7 +168,8 @@ impl App {
             self.rects.places = page_room::places(&placed);
         }
         self.find_search(ui.ctx(), &placed);
-        self.front = (view.background == Background::Flood).then(|| self.shown_share() * area.width());
+        let tide = self.step_flood(ui.ctx(), view.background);
+        self.front = tide.as_ref().map(|tide| tide.front);
         if self.fit_texts(ui.ctx(), &placed) {
             self.start_texture_anew(ui.ctx(), drawing);
         }
@@ -179,6 +182,10 @@ impl App {
         self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
         self.corner_tiles(ui, &placed);
         self.draws_view = false;
+        let holes = self.take_holes();
+        if let Some(tide) = &tide {
+            self.paint_flood(ui.ctx(), tide, &holes);
+        }
         self.carry_out_wants();
         if !ui.input(|i| i.pointer.any_down()) {
             // The seek bar may be gone before the mouse button is let go.
@@ -820,7 +827,7 @@ mod tests {
             let mut test = flood(window);
             for share in [0.0, 0.5, 1.0_f32] {
                 test.app.position = 200.0 * f64::from(share);
-                test.frame(vec![]);
+                arrive(&mut test);
                 let time = only(&test.frame(vec![]), &test.app.time().unwrap());
                 let cell = place(&test, "time");
                 let front = share * window.x;
@@ -832,12 +839,19 @@ mod tests {
         let mut test = glass();
         assert_eq!(test.app.front, None);
         test.app.cfg.theme = FLOOD.into();
-        test.frame(vec![]);
+        arrive(&mut test);
         assert_eq!(test.app.front, Some(720.0));
         test.app.current = None;
         test.app.duration = 0.0;
-        test.frame(vec![]);
+        arrive(&mut test);
         assert_eq!(test.app.front, Some(0.0), "without a song");
+    }
+
+    /// The front glides to its place.
+    fn arrive(test: &mut TestApp) {
+        for _ in 0..20 {
+            test.frame(vec![]);
+        }
     }
 
     #[test]
