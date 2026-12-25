@@ -27,7 +27,7 @@ use eframe::egui::{
 };
 
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
-use crate::flood::{edge_at, wall_edge, Side};
+use crate::flood::{Shore, Side};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::{edge_on, element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
@@ -193,14 +193,16 @@ impl App {
         let wall = self.step_wall(ui.ctx(), flows).then(|| Covered::find(area, window, drawing, &placed)).flatten();
         let hidden = wall.as_ref().filter(|_| self.wall.t == 1.0).map_or(&[][..], |wall| &wall.names);
         let nav = placed.iter().find(|placed| matches!(&placed.cell.what, What::Piece(piece) if piece.element == Element::Nav));
-        let from_right = |wall: &Covered| nav.is_some_and(|nav| nav.rect.left() >= wall.area.right() - 1.0);
         let moving = wall.as_ref().filter(|_| flows && self.wall.t < 1.0).zip(tide.as_ref());
-        let shore = moving.map(|(wall, tide)| (wall_edge(wall.area, self.wall.t, from_right(wall), tide), from_right(wall)));
+        let mut shore = moving.map(|(wall, tide)| {
+            let is_mirrored = nav.is_some_and(|nav| nav.rect.left() >= wall.area.right() - 1.0);
+            Shore::new(wall.area, self.wall.t, is_mirrored, tide)
+        });
         let below = moving.map(|(wall, _)| (&wall.names[..], wall.area));
-        self.wall.has_pointer = self.wall.is_open;
-        if let (Some((edge, mirrored)), Some(pointer)) = (&shore, ui.ctx().pointer_latest_pos()) {
-            self.wall.has_pointer = (pointer.x < edge_at(edge, ui.ctx().screen_rect(), pointer.y)) != *mirrored;
-        }
+        self.wall.has_pointer = shore.as_ref().map_or(self.wall.is_open, |shore| {
+            // egui matches a tap with the frame before it, which had no pointer. There the wall has to block the page.
+            ui.ctx().pointer_latest_pos().is_none_or(|pointer| shore.is_on_wall(pointer, ui.ctx().screen_rect()))
+        });
         // The page is drawn first, and the first scroll area under the pointer takes the wheel.
         let is_over_wall = |wall: &Covered| self.wall.has_pointer && ui.rect_contains_pointer(wall.area);
         let wheel = wall.as_ref().filter(|wall| is_over_wall(wall)).map(|_| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
@@ -216,16 +218,17 @@ impl App {
                 self.flooded.painter.keep(ui.painter(), wall.area);
             }
             self.draw_wall(ui, wall, ground, &taken, shore.is_some());
-            if let Some((edge, mirrored)) = shore {
-                self.flooded.painter.curtain(ui.painter(), wall.area, edge, mirrored);
+            if let Some(shore) = &mut shore {
+                shore.tiles = taken;
+                self.flooded.painter.curtain(ui.painter(), shore.clone());
             }
         }
         let of_wall = self.take_holes();
         self.corner_tiles(ui, &corners);
         self.draws_view = false;
         if let Some(tide) = &tide {
-            let floods = if let (Some(Covered { area, .. }), Some((edge, mirrored))) = (wall, shore) {
-                vec![(Side::LeftOf { area, edge, mirrored }, of_wall), (Side::RightOf { area, edge, mirrored }, of_page)]
+            let floods = if let Some(shore) = shore {
+                vec![(Side::LeftOf(shore.clone()), of_wall), (Side::RightOf(shore), of_page)]
             } else {
                 of_page.extend(of_wall);
                 vec![(Side::Everywhere, of_page)]

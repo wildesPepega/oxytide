@@ -35,14 +35,24 @@ pub struct Hole {
     pub clip: Rect,
 }
 
-/// Which part of the view a flood covers. While a wall flows in over `area`, one flood covers the wall and
-/// one the page, each without its own covers. A `mirrored` wall comes from the right: left and right change
-/// places. All that lies outside `area` belongs to `RightOf`.
+/// Where a wall ends that flows in over `area`.
+#[derive(Clone)]
+pub struct Shore {
+    pub area: Rect,
+    pub edge: Edge,
+    /// The wall comes from the right: left and right change places.
+    pub mirrored: bool,
+    /// What lies over both the wall and the page.
+    pub tiles: Vec<Rect>,
+}
+
+/// Which part of the view a flood covers. While a wall flows in, one flood covers the wall and one the page,
+/// each without its own covers. All that lies outside the wall's area belongs to `RightOf`.
 #[derive(Clone)]
 pub enum Side {
     Everywhere,
-    LeftOf { area: Rect, edge: Edge, mirrored: bool },
-    RightOf { area: Rect, edge: Edge, mirrored: bool },
+    LeftOf(Shore),
+    RightOf(Shore),
 }
 
 pub struct Now {
@@ -163,15 +173,27 @@ pub fn displacement(y: f32, height: f32, time: f32, live: f32, pulse: &Pulse) ->
 }
 
 /// Where the wall over `area` ends when `t` of its time has passed, with the waves of the front.
-pub fn wall_edge(area: Rect, t: f32, mirrored: bool, tide: &Tide) -> Edge {
+fn wall_edge(area: Rect, t: f32, mirrored: bool, tide: &Tide) -> Edge {
     let (from, to) = if mirrored { (area.right(), area.left()) } else { (area.left(), area.right()) };
     let place = lerp(from..=to, smooth(t));
     let waves = smooth(4.0 * t.min(1.0 - t));
     tide.edge.map(|x| place + (x - tide.front) * waves)
 }
 
+impl Shore {
+    /// The wall over `area` when `t` of its time has passed.
+    pub fn new(area: Rect, t: f32, mirrored: bool, tide: &Tide) -> Self {
+        Self { area, edge: wall_edge(area, t, mirrored, tide), mirrored, tiles: Vec::new() }
+    }
+
+    /// Whether `place` lies on the wall's side of the edge.
+    pub fn is_on_wall(&self, place: Pos2, screen: Rect) -> bool {
+        (place.x < edge_at(&self.edge, screen, place.y)) != self.mirrored
+    }
+}
+
 /// The place of an edge at the height `y` of the `screen`.
-pub fn edge_at(edge: &Edge, screen: Rect, y: f32) -> f32 {
+fn edge_at(edge: &Edge, screen: Rect, y: f32) -> f32 {
     let row = within_one((y - screen.top()) / screen.height()) * (EDGE_POINTS - 1) as f32;
     let above = (row as usize).min(EDGE_POINTS - 2);
     lerp(edge[above]..=edge[above + 1], row - above as f32)

@@ -297,7 +297,7 @@ impl App {
                 ui::paint_plain_button(&child, &response, icon, is_on);
                 response
             };
-            if let Some(tooltip) = button.tooltip(has_labels) {
+            if let Some(tooltip) = button.tooltip(has_labels).filter(|_| self.wall.has_pointer) {
                 response = response.on_hover_text(tooltip);
             }
             if response.clicked() {
@@ -441,9 +441,9 @@ impl Tile {
         let is_cut_off = name.elided;
         ui.painter().galley(self.cover.left_bottom() + vec2(0.0, NAME_GAP), name, if state.playing_here { l.accent } else { l.text });
 
-        let response = if is_cut_off { response.on_hover_text(&playlist.title) } else { response };
-        // A context menu makes what it belongs to sense clicks.
-        if self.takes_clicks {
+        let response = if is_cut_off && self.takes_clicks { response.on_hover_text(&playlist.title) } else { response };
+        // A context menu makes what it belongs to sense clicks. An open one stays when the pointer leaves the wall.
+        if self.takes_clicks || response.context_menu_opened() {
             response.context_menu(|ui| with_look(popup_look(), || playlist_menu(ui, state, &mut action)));
         }
         action.or_else(|| response.clicked().then_some(PlAction::Open))
@@ -459,7 +459,7 @@ mod tests {
     use super::super::Drawer;
     use super::{tiles, wall_area, Wall};
     use crate::config::Motion;
-    use crate::flood::{Hole, Side, EDGE_POINTS};
+    use crate::flood::{Hole, Shore, Side, EDGE_POINTS};
     use crate::flood_gl::State;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{Dialog, Loc, View as Page, LIKED_UUID, SEARCH_HINTS};
@@ -1235,10 +1235,8 @@ mod tests {
             let place_of = |text: &str| drawn.shapes.iter().position(|clipped| matches!(&clipped.shape, Shape::Text(shape) if shape.galley.text() == text)).unwrap();
             let copies: Vec<usize> = drawn.shapes.iter().enumerate().filter(|(_, clipped)| matches!(clipped.shape, Shape::Callback(_))).map(|(at, _)| at).collect();
             assert!(place_of("Refresh") < copies[0] && (copies[0]..copies[1]).contains(&place_of("New playlist")), "the page, its copy, the wall, the curtain");
-            let [(Side::LeftOf { area, edge, mirrored: false }, of_wall), (Side::RightOf { area: same_area, edge: same_edge, mirrored: false }, of_page)] = &test.app.flooded.sides[..] else {
-                panic!("not a flood on each side")
-            };
-            assert!(*area == wall && *same_area == wall && edge == same_edge);
+            let [(Side::LeftOf(shore), of_wall), (Side::RightOf(same), of_page)] = &test.app.flooded.sides[..] else { panic!("not a flood on each side") };
+            assert!(shore.area == wall && same.area == wall && shore.edge == same.edge && !shore.mirrored && !same.mirrored);
             let (of_wall, of_page) = (seen_holes(of_wall), seen_holes(of_page));
             assert!(of_wall.len() > 5 && of_wall.iter().all(|hole| wall.contains_rect(*hole) && !is_cover(hole)), "{of_wall:?}");
             assert!(of_page.iter().any(is_cover) && of_page.iter().all(|hole| !of_wall.contains(hole)), "{of_page:?}");
@@ -1277,7 +1275,7 @@ mod tests {
         ] {
             halfway(&mut test, 0.05);
             let wall = place(&test, "wall");
-            let Some((Side::LeftOf { edge, mirrored, .. }, _)) = test.app.flooded.sides.first() else { panic!("the wall does not flow") };
+            let Some((Side::LeftOf(Shore { edge, mirrored, .. }), _)) = test.app.flooded.sides.first() else { panic!("the wall does not flow") };
             assert_eq!(*mirrored, from_right);
             let start = if from_right { wall.right() } else { wall.left() };
             assert!(edge.iter().all(|x| (x - start).abs() < 40.0), "{edge:?} in {wall:?}");
@@ -1324,7 +1322,7 @@ mod tests {
             test.app.cfg.motion = motion;
             settled(&mut test);
             halfway(&mut test, 0.5);
-            let Some((Side::LeftOf { edge, .. }, _)) = test.app.flooded.sides.first() else { panic!("the wall does not flow") };
+            let Some((Side::LeftOf(Shore { edge, .. }), _)) = test.app.flooded.sides.first() else { panic!("the wall does not flow") };
             *edge
         };
         let is_straight = |edge: [f32; EDGE_POINTS]| edge.iter().all(|x| *x == edge[0]);
@@ -1375,11 +1373,102 @@ mod tests {
         }
     }
 
+    /// The wall stands still in the middle: a point on it and one on the page, in the row of song 4.
+    fn both_sides(test: &mut TestApp) -> (Pos2, Pos2) {
+        test.open_songs(40);
+        test.app.playlists = lists(60);
+        settled(test);
+        halfway(test, 0.5);
+        test.step = 0.0001;
+        let drawn = test.frame(vec![]);
+        let (row, page) = (only(&drawn, "Song 4").center().y, place(test, "content"));
+        (pos2(page.left() + 30.0, row), pos2(page.right() - 180.0, row))
+    }
+
+    #[test]
+    fn an_open_menu_stays_when_the_pointer_leaves_the_wall() {
+        let mut test = flood(WINDOW);
+        let (on_wall, on_page) = both_sides(&mut test);
+        assert!(test.press(on_wall, PointerButton::Secondary).contains("Edit details"));
+        for at in [on_page, on_wall, on_page] {
+            test.frame(vec![Event::PointerMoved(at)]);
+            assert!(test.frame(vec![]).contains("Edit details"), "the menu is gone at {at}");
+        }
+        assert!(!test.app.wall.has_pointer);
+
+        // the menu reaches over the edge, and the song's row lies below it
+        test.app.wall.t = 0.2;
+        let entry = test.frame(vec![]).containing("Edit details")[0].center();
+        test.frame(vec![Event::PointerMoved(entry)]);
+        assert!(!test.app.wall.has_pointer, "the entry lies over the wall");
+        test.click(entry);
+        assert!(test.app.dialog.is_some(), "the entry took no click");
+        assert!(test.app.current.as_ref().is_some_and(|track| track.id == 2) && test.app.wall.is_open, "the page took it");
+    }
+
+    #[test]
+    fn what_cannot_be_seen_of_the_wall_has_no_tooltip() {
+        let mut test = flood(WINDOW);
+        settled(&mut test);
+        halfway(&mut test, 1.0);
+        let import = only(&settled(&mut test), "Import").center();
+        let hint = "Make a TIDAL playlist";
+        let rest = |test: &mut TestApp, t: f32| {
+            test.frame(vec![Event::PointerMoved(import)]);
+            for _ in 0..200 {
+                test.app.wall.t = t;
+                test.frame(vec![]);
+            }
+            test.app.wall.t = t;
+            let drawn = test.frame(vec![]);
+            !drawn.containing(hint).is_empty()
+        };
+        assert!(rest(&mut test, 1.0), "the visible button has none");
+        assert!(!rest(&mut test, 0.1), "a button that cannot be seen has one");
+        assert!(!test.app.wall.has_pointer);
+    }
+
+    #[test]
+    fn a_tap_hits_nothing_that_cannot_be_seen() {
+        for (closes, on_page) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut test = flood(WINDOW);
+            let sides = both_sides(&mut test);
+            let at = if on_page { sides.1 } else { sides.0 };
+            if closes {
+                test.app.close_wall();
+            }
+            test.frame(vec![Event::PointerGone]);
+            test.frame(vec![]);
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            test.frame(vec![Event::PointerMoved(at), button(true)]);
+            test.frame(vec![button(false)]);
+            let drawn = test.frame(vec![Event::PointerGone]);
+            let (of_playlist, of_song) = (drawn.contains("Edit details"), drawn.contains("Add to queue"));
+            assert!(of_playlist != on_page && !of_song, "closes {closes}, on_page {on_page}: playlist {of_playlist}, song {of_song}");
+        }
+    }
+
+    #[test]
+    fn the_copy_of_the_page_goes_when_no_wall_moves() {
+        let mut test = flood(WINDOW);
+        settled(&mut test);
+        let own = |test: &mut TestApp| callbacks(&test.frame(vec![])).len();
+        let usual = own(&mut test);
+        test.app.flooded.painter.hold_page();
+        assert_eq!(own(&mut test), usual + 1, "nothing frees it");
+
+        halfway(&mut test, 0.5);
+        test.app.flooded.painter.hold_page();
+        assert_eq!(own(&mut test), 4, "it is needed");
+        test.pick(read(BOARD).unwrap());
+        assert_eq!(own(&mut test), 1, "nothing frees it in another design");
+    }
+
     #[test]
     fn a_wall_that_moves_survives_what_happens_meanwhile() {
         let mut test = flood(WINDOW);
         let edge = |test: &TestApp| match test.app.flooded.sides.first() {
-            Some((Side::LeftOf { area, edge, .. }, _)) => (edge[64] - area.left()) / area.width(),
+            Some((Side::LeftOf(Shore { area, edge, .. }), _)) => (edge[64] - area.left()) / area.width(),
             _ => panic!("the wall does not flow"),
         };
         test.app.cfg.motion = Motion::Calm;

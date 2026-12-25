@@ -4780,6 +4780,7 @@ impl eframe::App for App {
         self.follow_chosen_theme(ctx);
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
+            self.tidy_flood(ctx);
             self.check_font_texture(ctx);
         }
     }

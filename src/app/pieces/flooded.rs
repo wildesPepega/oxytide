@@ -6,6 +6,8 @@ use eframe::egui::{self, LayerId};
 
 use super::App;
 use crate::config::Motion;
+#[cfg(debug_assertions)]
+use crate::flood::Shore;
 use crate::flood::{mesh, Flood, Hole, Now, Side, Tide};
 use crate::flood_gl::{Frame, Painter, State, SOFT};
 use crate::theme::color::Duo;
@@ -138,6 +140,11 @@ impl App {
         place
     }
 
+    /// Once a frame, whatever has been drawn: a wall that moved before may have left with its design.
+    pub(in crate::app) fn tidy_flood(&mut self, ctx: &egui::Context) {
+        self.flooded.painter.free_page(&ctx.layer_painter(LayerId::background()));
+    }
+
     /// Goes over everything that the view has painted, and below what lies above it.
     pub(super) fn paint_flood(&mut self, ctx: &egui::Context, tide: &Tide, floods: Vec<(Side, Vec<Hole>)>) {
         #[cfg(test)]
@@ -168,14 +175,15 @@ fn describe(folder: &std::path::Path, ctx: &egui::Context, tide: &Tide, floods: 
     let rect = |rect: egui::Rect| [rect.left(), rect.top(), rect.right(), rect.bottom()];
     let size = ctx.screen_rect().size() * ctx.pixels_per_point();
     let floods = floods.iter().map(|(side, holes)| {
-        let (name, wall) = match side {
+        let (name, shore) = match side {
             Side::Everywhere => ("everywhere", None),
-            Side::LeftOf { area, edge, mirrored } => ("left", Some((area, edge, mirrored))),
-            Side::RightOf { area, edge, mirrored } => ("right", Some((area, edge, mirrored))),
+            Side::LeftOf(shore) => ("left", Some(shore)),
+            Side::RightOf(shore) => ("right", Some(shore)),
         };
+        let tiles = |shore: &Shore| shore.tiles.iter().map(|tile| rect(*tile)).collect::<Vec<_>>();
         serde_json::json!({
             "side": name,
-            "wall": wall.map(|(area, edge, mirrored)| serde_json::json!({ "area": rect(*area), "edge": edge.to_vec(), "mirrored": mirrored })),
+            "wall": shore.map(|shore| serde_json::json!({ "area": rect(shore.area), "edge": shore.edge.to_vec(), "mirrored": shore.mirrored, "tiles": tiles(shore) })),
             "holes": holes.iter().map(|hole| serde_json::json!({ "rect": rect(hole.rect), "radius": hole.radius, "clip": rect(hole.clip) })).collect::<Vec<_>>(),
         })
     });

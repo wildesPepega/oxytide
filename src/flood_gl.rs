@@ -8,7 +8,7 @@ use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 
 use crate::cover3d::{compile, shader_header};
-use crate::flood::{Edge, Side, EDGE_POINTS};
+use crate::flood::{Edge, Shore, Side, EDGE_POINTS};
 use crate::theme::color::Duo;
 
 /// How many points beyond the edge the mesh has to reach. The shader smooths the front over a pixel
@@ -44,6 +44,8 @@ struct Shared {
     state: State,
     gpu: Option<Gpu>,
     cannot_keep: bool,
+    /// A wall flows in in this frame.
+    needs_page: bool,
     /// What the log has already.
     said: Vec<String>,
     #[cfg(debug_assertions)]
@@ -81,8 +83,17 @@ impl Painter {
         lock(&self.0).cannot_keep = true;
     }
 
+    /// As if the graphics card had a copy of the page.
+    #[cfg(test)]
+    pub fn hold_page(&self) {
+        let mut gpu = tests::gpu();
+        gpu.page = Some((gpu.painted, [1440, 900]));
+        lock(&self.0).gpu = Some(gpu);
+    }
+
     /// Copies what `painter` has painted so far in `area`, for [`Self::curtain`] in the same frame.
     pub fn keep(&self, painter: &egui::Painter, area: Rect) {
+        lock(&self.0).needs_page = true;
         self.draw_on(painter, area, move |shared, gl, info| {
             #[cfg(debug_assertions)]
             if let Some(folder) = &shared.pictures {
@@ -93,14 +104,27 @@ impl Painter {
         });
     }
 
-    /// Draws the copy right of the `edge`, or left of it if the wall is `mirrored`.
-    pub fn curtain(&self, painter: &egui::Painter, area: Rect, edge: Edge, mirrored: bool) {
-        self.draw_on(painter, area, move |shared, gl, info| {
-            shared.keep(gl, info, |gpu, gl, size| {
+    /// Draws the copy on the page's side of the edge.
+    pub fn curtain(&self, painter: &egui::Painter, shore: Shore) {
+        self.draw_on(painter, shore.area, move |shared, gl, info| {
+            // SAFETY: as in `try_draw`.
+            shared.keep(gl, info, |gpu, gl, size| unsafe { gpu.curtain(gl, size, info, &shore) });
+        });
+    }
+
+    /// Frees the copy, unless a wall has needed it in this frame.
+    pub fn free_page(&self, painter: &egui::Painter) {
+        let mut shared = lock(&self.0);
+        let is_needed = std::mem::take(&mut shared.needs_page);
+        if is_needed || shared.gpu.as_ref().is_none_or(|gpu| gpu.page.is_none()) {
+            return;
+        }
+        drop(shared);
+        self.draw_on(painter, painter.ctx().screen_rect(), |shared, gl, _| {
+            if let Some(gpu) = &mut shared.gpu {
                 // SAFETY: as in `try_draw`.
-                unsafe { gpu.curtain(gl, size, info.pixels_per_point, area, &edge, mirrored) };
-                Ok(())
-            });
+                unsafe { gpu.forget_page(gl) };
+            }
         });
     }
 
@@ -132,6 +156,13 @@ fn pixels(area: Rect, info: &egui::PaintCallbackInfo) -> [i32; 4] {
     [pixel(area.left(), width), height - pixel(area.bottom(), height), pixel(area.right(), width), height - pixel(area.top(), height)]
 }
 
+/// The corners of the same pixels, in points. Those of `area` can lie half a pixel beside them.
+fn corners(area: Rect, info: &egui::PaintCallbackInfo) -> [Pos2; 4] {
+    let [left, bottom, right, top] = pixels(area, info);
+    let height = window(info)[1];
+    [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| Pos2::new(x as f32, (height - y) as f32) / info.pixels_per_point)
+}
+
 fn window(info: &egui::PaintCallbackInfo) -> [i32; 2] {
     info.screen_size_px.map(|side| i32::try_from(side).unwrap_or(0))
 }
@@ -145,13 +176,16 @@ impl Shared {
         #[cfg(debug_assertions)]
         let pictures = self.pictures.take();
         #[cfg(debug_assertions)]
-        if let Some(folder) = pictures.as_ref().filter(|_| !matches!(frame.side, Side::RightOf { .. })) {
+        if let Some(folder) = pictures.as_ref().filter(|_| !matches!(frame.side, Side::RightOf(_))) {
             keep_picture(gl, [width, height], &folder.join("before.rgba"));
         }
         let result = self.try_draw(gl, [width, height], info, frame);
-        self.learn(result);
+        if let Some(gpu) = self.learn(result) {
+            // SAFETY: as in `try_draw`.
+            unsafe { gpu.delete(gl) };
+        }
         #[cfg(debug_assertions)]
-        if matches!(frame.side, Side::LeftOf { .. }) {
+        if matches!(frame.side, Side::LeftOf(_)) {
             self.pictures = pictures;
         } else if let Some(folder) = &pictures {
             keep_picture(gl, [width, height], &folder.join("after.rgba"));
@@ -165,7 +199,7 @@ impl Shared {
             return;
         }
         let _ = check(gl);
-        let result = gpu(&mut self.gpu, gl).and_then(|gpu| {
+        let result = self.gpu(gl).and_then(|gpu| {
             let done = step(gpu, gl, size);
             // SAFETY: as in `try_draw`.
             unsafe { let_go(gl) };
@@ -174,7 +208,26 @@ impl Shared {
         if let Err(why) = result {
             self.say("keep the page", why);
             self.cannot_keep = true;
+            if let Some(gpu) = &mut self.gpu {
+                // SAFETY: as in `try_draw`.
+                unsafe { gpu.forget_page(gl) };
+            }
         }
+    }
+
+    /// Without a curtain there still is a flood, and the wall fades.
+    fn gpu(&mut self, gl: &glow::Context) -> Result<&mut Gpu, String> {
+        let gpu = if let Some(gpu) = self.gpu.take() {
+            gpu
+        } else {
+            let (gpu, curtain) = Gpu::new(gl)?;
+            if let Err(why) = curtain {
+                self.say("keep the page", why);
+                self.cannot_keep = true;
+            }
+            gpu
+        };
+        Ok(self.gpu.insert(gpu))
     }
 
     fn say(&mut self, what: &str, why: String) {
@@ -184,29 +237,35 @@ impl Shared {
         }
     }
 
-    fn learn(&mut self, result: Result<(), String>) {
+    /// Answers what has to be deleted.
+    fn learn(&mut self, result: Result<(), String>) -> Option<Gpu> {
         let Err(why) = result else {
             self.state = State::Works;
-            return;
+            return None;
         };
         self.say("draw the flood", why);
         if self.state == State::Untried {
-            (self.state, self.gpu) = (State::Failed, None);
+            self.state = State::Failed;
+            return self.gpu.take();
         }
         if let Some(gpu) = &mut self.gpu {
             // the copy can be what failed: the next frame makes it anew
             gpu.size = [0, 0];
         }
+        None
     }
 
     fn try_draw(&mut self, gl: &glow::Context, size: [i32; 2], info: &egui::PaintCallbackInfo, frame: &Frame) -> Result<(), String> {
         // an error from before is not one of the flood
         let _ = check(gl);
-        let gpu = gpu(&mut self.gpu, gl)?;
+        let gpu = self.gpu(gl)?;
         // SAFETY: egui calls this with its context current, and the objects are from this context.
         unsafe {
-            if matches!(frame.side, Side::Everywhere) {
-                gpu.forget_page(gl);
+            if let Side::LeftOf(shore) = &frame.side {
+                // on the edge, a tile is both what lies on the wall and what lies on the page
+                for tile in &shore.tiles {
+                    gpu.keep_more(gl, pixels(*tile, info));
+                }
             }
             let furthest = frame.mesh.iter().map(|point| point.x).fold(0.0, f32::max);
             let columns = ((furthest * info.pixels_per_point).ceil() as i32 + 1).clamp(1, size[0]);
@@ -215,13 +274,6 @@ impl Shared {
             let_go(gl);
             drawn.and_then(|()| check(gl))
         }
-    }
-}
-
-fn gpu<'a>(gpu: &'a mut Option<Gpu>, gl: &glow::Context) -> Result<&'a mut Gpu, String> {
-    match gpu {
-        Some(gpu) => Ok(gpu),
-        None => Ok(gpu.insert(Gpu::new(gl)?)),
     }
 }
 
@@ -252,9 +304,32 @@ fn check(gl: &glow::Context) -> Result<(), String> {
     first
 }
 
+enum Made {
+    Program(glow::Program),
+    Vertices(glow::VertexArray),
+    Points(glow::Buffer),
+    Texture(glow::Texture),
+}
+
+unsafe fn delete(gl: &glow::Context, made: Vec<Made>) {
+    for one in made {
+        unsafe {
+            match one {
+                Made::Program(program) => gl.delete_program(program),
+                Made::Vertices(vertices) => gl.delete_vertex_array(vertices),
+                Made::Points(points) => gl.delete_buffer(points),
+                Made::Texture(texture) => gl.delete_texture(texture),
+            }
+        }
+    }
+}
+
 struct Gpu {
+    /// All of it but the page.
+    made: Vec<Made>,
     flood: glow::Program,
-    curtain: glow::Program,
+    /// If it compiles.
+    curtain: Option<glow::Program>,
     vertices: glow::VertexArray,
     points: glow::Buffer,
     /// What egui has painted, as large as the window.
@@ -267,29 +342,61 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn new(gl: &glow::Context) -> Result<Self, String> {
+    /// Also answers what is wrong with the curtain.
+    fn new(gl: &glow::Context) -> Result<(Self, Result<(), String>), String> {
+        let mut made = Vec::new();
+        match Self::make(gl, &mut made) {
+            Ok((gpu, curtain)) => Ok((Self { made, ..gpu }, curtain)),
+            Err(why) => {
+                // SAFETY: as in `try_draw`.
+                unsafe {
+                    let_go(gl);
+                    delete(gl, made);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    unsafe fn delete(mut self, gl: &glow::Context) {
+        unsafe {
+            self.forget_page(gl);
+            delete(gl, self.made);
+        }
+    }
+
+    fn make(gl: &glow::Context, made: &mut Vec<Made>) -> Result<(Self, Result<(), String>), String> {
         let header = shader_header(gl)?;
         // SAFETY: as in `try_draw`.
         unsafe {
-            let program = |main: &str| {
+            let mut program = |main: &str| {
                 let program = compile(gl, header, VERTEX, &format!("{EDGES}{main}"))?;
+                made.push(Made::Program(program));
                 gl.use_program(Some(program));
                 for (unit, name) in ["u_painted", "u_edges", "u_page"].into_iter().enumerate() {
                     gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit as i32);
                 }
                 Ok::<_, String>(program)
             };
-            let (flood, curtain) = (program(FLOOD)?, program(CURTAIN)?);
+            let (flood, curtain) = (program(FLOOD)?, program(CURTAIN));
             let vertices = gl.create_vertex_array()?;
+            made.push(Made::Vertices(vertices));
             let points = gl.create_buffer()?;
+            made.push(Made::Points(points));
             gl.bind_vertex_array(Some(vertices));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(points));
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 0, 0);
             let edges = texture(gl)?;
+            made.push(Made::Texture(edges));
             gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R32F as i32, EDGE_POINTS as i32, 2, 0, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(None));
             let painted = texture(gl)?;
-            Ok(Self { flood, curtain, vertices, points, painted, size: [0, 0], page: None, edges })
+            made.push(Made::Texture(painted));
+            let (curtain, problem) = match curtain {
+                Ok(curtain) => (Some(curtain), Ok(())),
+                Err(why) => (None, Err(why)),
+            };
+            Ok((Self { made: Vec::new(), flood, curtain, vertices, points, painted, size: [0, 0], page: None, edges }, problem))
         }
     }
 
@@ -306,7 +413,10 @@ impl Gpu {
         }
     }
 
-    unsafe fn keep(&mut self, gl: &glow::Context, size: [i32; 2], [left, bottom, right, top]: [i32; 4]) -> Result<(), String> {
+    unsafe fn keep(&mut self, gl: &glow::Context, size: [i32; 2], area: [i32; 4]) -> Result<(), String> {
+        if self.curtain.is_none() {
+            return Ok(());
+        }
         unsafe {
             gl.active_texture(glow::TEXTURE0);
             if self.page.is_none_or(|(_, of)| of != size) {
@@ -315,10 +425,19 @@ impl Gpu {
                 make_room(gl, size);
                 self.page = Some((page, size));
             }
-            gl.bind_texture(glow::TEXTURE_2D, self.page.map(|(page, _)| page));
-            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, left, bottom, left, bottom, right - left, top - bottom);
+            self.keep_more(gl, area);
         }
         Ok(())
+    }
+
+    /// Copies another part of the window to the page.
+    unsafe fn keep_more(&self, gl: &glow::Context, [left, bottom, right, top]: [i32; 4]) {
+        let Some((page, _)) = self.page else { return };
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(page));
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, left, bottom, left, bottom, right - left, top - bottom);
+        }
     }
 
     unsafe fn forget_page(&mut self, gl: &glow::Context) {
@@ -327,15 +446,16 @@ impl Gpu {
         }
     }
 
-    unsafe fn curtain(&self, gl: &glow::Context, size: [i32; 2], pixels_per_point: f32, area: Rect, edge: &Edge, mirrored: bool) {
-        let Some((page, _)) = self.page.filter(|(_, of)| *of == size) else { return };
+    unsafe fn curtain(&self, gl: &glow::Context, size: [i32; 2], info: &egui::PaintCallbackInfo, shore: &Shore) -> Result<(), String> {
+        let (Some(program), Some((page, _))) = (self.curtain, self.page) else { return Err("there is no copy of it".into()) };
         unsafe {
-            self.start(gl, self.curtain, page, size, pixels_per_point);
-            self.set_edge(gl, 1, edge);
-            gl.uniform_1_i32(gl.get_uniform_location(self.curtain, "u_mirrored").as_ref(), i32::from(mirrored));
-            let corners = [area.left_top(), area.right_top(), area.right_bottom(), area.left_bottom()];
+            self.start(gl, program, page, size, info.pixels_per_point);
+            self.set_edge(gl, 1, &shore.edge);
+            gl.uniform_1_i32(gl.get_uniform_location(program, "u_mirrored").as_ref(), i32::from(shore.mirrored));
+            let corners = corners(shore.area, info);
             self.triangles(gl, &[0, 1, 2, 0, 2, 3].map(|corner: usize| corners[corner]));
         }
+        Ok(())
     }
 
     unsafe fn paint(&self, gl: &glow::Context, size: [i32; 2], info: &egui::PaintCallbackInfo, frame: &Frame) {
@@ -343,14 +463,16 @@ impl Gpu {
             self.start(gl, self.flood, self.painted, size, info.pixels_per_point);
             self.set_edge(gl, 0, &frame.edge);
             let place = |name| gl.get_uniform_location(self.flood, name);
-            let (side, wall) = match &frame.side {
+            let (side, shore) = match &frame.side {
                 Side::Everywhere => (0, None),
-                Side::LeftOf { area, edge, mirrored } => (1, Some((area, edge, mirrored))),
-                Side::RightOf { area, edge, mirrored } => (2, Some((area, edge, mirrored))),
+                Side::LeftOf(shore) => (1, Some(shore)),
+                Side::RightOf(shore) => (2, Some(shore)),
             };
             gl.uniform_1_i32(place("u_side").as_ref(), side);
-            if let Some((area, edge, mirrored)) = wall {
-                self.set_edge(gl, 1, edge);
+            if let Some(Shore { area, edge, mirrored, .. }) = shore {
+                // Without a curtain the whole wall can be seen in this frame.
+                let beyond = if *mirrored { area.left() - SOFT } else { area.right() + SOFT };
+                self.set_edge(gl, 1, &self.page.map_or([beyond; EDGE_POINTS], |_| *edge));
                 gl.uniform_1_i32(place("u_mirrored").as_ref(), i32::from(*mirrored));
                 let [left, bottom, right, top] = pixels(*area, info).map(|side| side as f32);
                 gl.uniform_4_f32(place("u_area").as_ref(), left, bottom, right, top);
@@ -525,25 +647,41 @@ mod tests {
     use super::*;
 
     /// Something is in the graphics card, for a window of this size.
-    fn shared(state: State) -> Shared {
+    pub fn gpu() -> Gpu {
         let name = NonZeroU32::MIN;
-        let gpu = Gpu {
+        Gpu {
+            made: Vec::new(),
             flood: glow::NativeProgram(name),
-            curtain: glow::NativeProgram(name),
+            curtain: Some(glow::NativeProgram(name)),
             vertices: glow::NativeVertexArray(name),
             points: glow::NativeBuffer(name),
             painted: glow::NativeTexture(name),
             size: [1440, 900],
             page: None,
             edges: glow::NativeTexture(name),
-        };
-        Shared { state, gpu: Some(gpu), ..Default::default() }
+        }
+    }
+
+    fn shared(state: State) -> Shared {
+        Shared { state, gpu: Some(gpu()), ..Default::default() }
+    }
+
+    #[test]
+    fn the_curtain_covers_the_pixels_that_were_copied() {
+        let everything = Rect::from_min_size(Pos2::ZERO, egui::vec2(1152.0, 720.0));
+        let info = egui::PaintCallbackInfo { viewport: everything, clip_rect: everything, pixels_per_point: 1.25, screen_size_px: [1440, 900] };
+        // 295.5, 100.5, 1200.5 and 640.5 pixels
+        let area = Rect::from_min_max(Pos2::new(236.4, 80.4), Pos2::new(960.4, 512.4));
+        let [left, bottom, right, top] = pixels(area, &info);
+        assert_eq!([left, 900 - top, right, 900 - bottom], [296, 101, 1201, 641]);
+        let [first, _, last, _] = corners(area, &info).map(|corner| corner * 1.25);
+        assert!((first - Pos2::new(296.0, 101.0)).length() < 1e-3 && (last - Pos2::new(1201.0, 641.0)).length() < 1e-3, "{first} {last}");
     }
 
     #[test]
     fn a_driver_that_fails_at_first_is_not_asked_again() {
         let mut shared = shared(State::Untried);
-        shared.learn(Err("no shaders".into()));
+        assert!(shared.learn(Err("no shaders".into())).is_some(), "nobody deletes it");
         assert!(shared.state == State::Failed && shared.gpu.is_none());
 
         let mut shared = self::shared(State::Untried);
