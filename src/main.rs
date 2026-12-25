@@ -36,6 +36,7 @@ mod discord;
 mod download;
 #[cfg(target_os = "linux")]
 mod egl;
+mod envelope;
 mod eq;
 mod flood;
 mod flood_gl;
