@@ -445,8 +445,12 @@ a field `envelopes: envelope::Store`).
   ```
 - Values, from the mockup: the queue zoom is `ln(0.936 · width / nine)`, at most `song − 0.635`
   (0.53 times); the song zoom is `ln(0.8 · width / length)`; the lyrics zoom is `ln(235)` for line
-  times, or what Task 5 computes. `nearness = (zoom − queue) / (lyrics − queue)` clamped to 0..1, with
-  the Song zoom as upper end when there are no lyrics; `far = 1 − smoothstep(0, 0.3, nearness)`. The
+  times, or what Task 5 computes. It is at least `song + 0.1`, so a song of a few
+  seconds keeps the order of the levels. `nearness = (zoom − queue) / (lyrics − queue)` clamped to
+  0..1, with `ln(235)` as the lyrics zoom of a song without lyrics;
+  `far = 1 − smoothstep(0, 0.9, (zoom − queue) / (song − queue))`, which is 0 on the Song level
+  whatever the queue looks like. (The mockup's `1 − smoothstep(0, 0.3, nearness)` only gets there with
+  a full queue: with one song the playhead would stand at 251 instead of 490 points.) The
   playhead stands at `lerp(playhead · width, 0.032 · width + (time − row) · z, far)`, where `row` is
   the left end of the row in seconds. The zoom follows its goal at 2.6/s, the shown time follows the
   real one at 6/s (at once while dragged and when it is less than 1.5 s away), the row follows its
@@ -463,6 +467,8 @@ a field `envelopes: envelope::Store`).
   - `one_song_alone_still_has_three_levels`: `queue <= song - 0.635`.
   - `the_levels_show_what_the_spec_says` at 1440 points with a song of 226 s: on Song the song is
     1152 points wide and the playhead at 489.6; on Queue the first of nine songs begins at 46.
+  - `the_song_level_stands_still_for_any_queue`: on Song `far` is 0 and the playhead at 34 % for one song
+    alone, for three songs, for a mix of an hour alone and among nine, with and without lyrics.
   - `the_playhead_glides_between_queue_and_song`: `playhead_x` is monotonic in the zoom between them.
   - `time_at_is_the_inverse_of_x_of` on all levels.
   - `the_zoom_glides_at_the_same_speed_at_any_frame_rate`: 60 steps of 1/60 s and 30 of 1/30 s end
