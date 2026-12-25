@@ -4810,8 +4810,12 @@ fn toast_kind(message: &str) -> (&'static str, Color32) {
     }
 }
 
-/// Closes a popup that the last frame did not draw. For egui it stays open, and then Esc closes no dialog.
+/// Closes a popup or context menu that the last frame did not draw. For egui it stays open: Esc then closes no
+/// dialog, and the menu comes back with the row it belongs to.
 fn close_lost_popup(ctx: &egui::Context) {
+    if !pieces::shows_context_menu(ctx) {
+        App::close_context_menu(ctx);
+    }
     ctx.memory_mut(|memory| {
         // a popup draws in an area with its own id
         if memory.any_popup_open() && !memory.areas().visible_layer_ids().iter().any(|layer| memory.is_popup_open(layer.id)) {
@@ -5587,24 +5591,28 @@ fn track_row(
     action: &mut Option<(Track, TrackAction)>,
 ) -> egui::Response {
     let l = look();
-    let (rect, resp) = match ctx.rows {
-        Rows::Text => ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click()),
+    let (_, rect) = match ctx.rows {
+        Rows::Text => ui.allocate_space(egui::vec2(ui.available_width(), 54.0)),
         Rows::Covers => {
             let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
-            let row = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
+            let row = ui.allocate_space(egui::vec2(ui.available_width(), 46.0));
             ui.spacing_mut().item_spacing.y = gap;
             row
         }
     };
+    // With the song in it, a menu closes instead of going over to the song that takes this place.
+    let resp = ui.interact(rect, ui.id().with(("song", number, track.id)), egui::Sense::click());
     // an open menu stays while its song scrolls out of view
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
         want_cover_ahead(ui, rect, track, want);
+        // As many as `new_child` takes below, or the ids of all that follows would change with the scrolling.
+        ui.skip_ahead_auto_ids(1);
         return resp;
     }
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let url = track.cover_url(COVER_ROW);
     pointer_on_hover(&resp);
     // offline, songs that are not downloaded cannot play: they are shown faded
-    let opacity = ui.opacity();
     if ctx.offline && !ctx.downloads.playable(track.id) {
         ui.multiply_opacity(0.4);
     }
@@ -5652,7 +5660,6 @@ fn track_row(
     if let Some(url) = url {
         want.push(url);
     }
-    ui.set_opacity(opacity);
     resp
 }
 

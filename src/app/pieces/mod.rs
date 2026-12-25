@@ -1773,6 +1773,69 @@ mod tests {
         assert!(asked.is_disjoint(&covers_of(last + 20..=500)), "{asked:?} around {seen:?}");
     }
 
+    /// Turns the wheel at `at` and waits until the page stands still.
+    fn scroll(test: &mut TestApp, at: Pos2, points: f32) -> Drawn {
+        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -points), modifiers: Default::default() };
+        test.frame(vec![Event::PointerMoved(at)]);
+        test.frame(vec![wheel]);
+        for _ in 0..60 {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    /// A list of 100 songs with the menu of song 4 open, and a place in the list beside the menu.
+    fn with_song_menu(rows: &str) -> (TestApp, Pos2) {
+        let mut test = themed(&ROWS_WITH_COVERS.replace("covers", rows));
+        test.open_songs(100);
+        test.frame(vec![]);
+        let title = only(&test.frame(vec![]), "Song 4").center();
+        assert!(test.press(title, PointerButton::Secondary).contains("Add to queue"));
+        (test, title - vec2(20.0, 20.0))
+    }
+
+    #[test]
+    fn a_song_menu_keeps_its_song_while_the_list_moves() {
+        for rows in ["covers", "text"] {
+            for points in [60.0, 300.0, 700.0, 3000.0] {
+                let (mut test, beside) = with_song_menu(rows);
+                let menu = scroll(&mut test, beside, points);
+                let entry = menu.containing("Add to queue").first().unwrap_or_else(|| panic!("no menu, {rows}, down by {points}")).center();
+                test.click(entry);
+                let queue: Vec<u64> = test.app.queue.iter().map(|track| track.id).collect();
+                assert_eq!(queue, [1, 2, 3, 4, 4], "{rows}, down by {points}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_menu_never_goes_over_to_another_song() {
+        for rows in ["covers", "text"] {
+            let (mut test, _) = with_song_menu(rows);
+            test.app.open_playlist.as_mut().unwrap().tracks.insert(0, song(200));
+            test.frame(vec![]);
+            assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: song 3 is in the place of song 4");
+            test.app.open_playlist.as_mut().unwrap().tracks.remove(0);
+            test.frame(vec![]);
+            assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: it opened again by itself");
+        }
+    }
+
+    #[test]
+    fn the_menu_of_an_album_below_songs_stays_while_the_page_moves() {
+        let mut test = themed(ROWS_WITH_COVERS);
+        test.app.view = Page::Artist;
+        test.app.current_artist = Some(7);
+        test.app.artist_all_tracks = true;
+        let albums = (1..=3).filter_map(|id| crate::app::album_of(&song(id))).collect();
+        let page = ArtistPage { top_tracks: (11..=50).map(song).collect(), albums, done: true, ..Default::default() };
+        test.app.artist_pages.insert(7, page, 1);
+        let page = scroll(&mut test, pos2(700.0, 400.0), 9000.0);
+        let album = only(&page, "Album 2").center();
+        assert!(test.press(album, PointerButton::Secondary).contains("Add to queue"));
+        assert!(scroll(&mut test, album - vec2(20.0, 20.0), -100.0).contains("Add to queue"));
+    }
+
     #[test]
     fn the_first_covers_of_a_page_are_loaded_before_it_can_be_seen() {
         for rows in ["covers", "text"] {

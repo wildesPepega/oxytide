@@ -976,9 +976,10 @@ mod tests {
         let mut test = flood(WINDOW);
         test.is_live = true;
         test.frame(vec![]);
-        let start = Instant::now();
+        let start = test.app.frame_at;
         frames(&mut test, 6);
-        assert!(start.elapsed() >= 6 * Duration::from_micros(16_600), "{:?}", start.elapsed());
+        let passed = test.app.frame_at - start;
+        assert!(passed >= 6 * Duration::from_micros(16_600), "{passed:?}");
     }
 
     #[test]
