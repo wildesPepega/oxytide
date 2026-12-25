@@ -71,6 +71,9 @@ impl App {
         let (is_minimized, has_focus) = ctx.input(|input| (input.viewport().minimized == Some(true), input.viewport().focused != Some(false)));
         let is_minimized = self.minimized.update(is_minimized, has_focus);
         let sight = Sight::new(self.window_hidden || is_minimized, is_covered, has_focus);
+        // The windows for pictures are on a hidden workspace.
+        #[cfg(debug_assertions)]
+        let sight = if self.shot.path.is_some() { Sight::Full } else { sight };
         if sight != self.sight {
             log::debug!("the window is {sight:?}");
         }
@@ -124,6 +127,19 @@ mod tests {
         // on macOS egui says it until the app itself restores the window
         assert_eq!([sight(true, true), sight(true, false)], [Sight::Full, Sight::Unknown]);
         assert_eq!([sight(false, false), sight(true, false)], [Sight::Unknown, Sight::Hidden]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_hidden_window_counts_as_seen_while_a_picture_is_taken() {
+        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
+        test.app.window_hidden = true;
+        let mut sight = |path: Option<&str>| {
+            test.app.shot.path = path.map(str::to_owned);
+            test.frame(vec![]);
+            test.app.sight()
+        };
+        assert_eq!([sight(None), sight(Some("picture.png")), sight(None)], [Sight::Hidden, Sight::Full, Sight::Hidden]);
     }
 
     #[test]
