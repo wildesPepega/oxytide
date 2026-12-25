@@ -280,6 +280,7 @@ const SCENES: &[Scene] = &[
         test.app.credits = Some(vec![CreditGroup { role: "Producer".into(), people: vec![("Ann".into(), Some(1)), ("Bo".into(), None)] }]);
     }),
     ("library in the drawer", |test| in_drawer(test, Drawer::Library)),
+    ("the wall", on_the_wall),
     ("more", |test| {
         // Only a window this small has the menu in every theme.
         test.window = vec2(300.0, 500.0);
@@ -456,7 +457,38 @@ const FLOODED: &[Scene] = &[
         test.app.cfg.volume = 0.0;
         point_at(test, icons::PAUSE);
     }),
+    ("the wall", on_the_wall),
+    ("the wall with only downloads", |test| {
+        test.app.downloads.sign_in(1);
+        test.app.library_downloads = true;
+        on_the_wall(test);
+    }),
+    ("a tile under the pointer", |test| {
+        on_the_wall(test);
+        point_at(test, "Evening");
+    }),
+    ("a button of the wall under the pointer", |test| {
+        on_the_wall(test);
+        point_at(test, icons::ARROW_SQUARE_IN);
+    }),
+    ("an empty wall", |test| {
+        test.app.playlists.clear();
+        on_the_wall(test);
+    }),
+    ("a wall that loads", |test| {
+        test.app.playlists.clear();
+        test.app.playlists_loading = true;
+        on_the_wall(test);
+    }),
 ];
+
+/// One playlist is open and another one plays.
+fn on_the_wall(test: &mut TestApp) {
+    test.open_songs(3);
+    test.app.playing_from = Some("Evening".into());
+    test.app.open_wall();
+    settle(test);
+}
 
 fn point_at(test: &mut TestApp, text: &str) {
     let at = settle(test).texts(text).last().unwrap_or_else(|| panic!("there is no {text:?}")).center();
@@ -530,7 +562,7 @@ fn flood_draws_only_its_two_colours() {
                 test.frame(vec![]);
                 let drawn = test.frame(vec![]);
                 let duo = file_look().duo.expect("the look of a duo").apart();
-                let mut covers: Vec<Rect> = test.app.rects.places.iter().filter(|(name, _)| name == "cover").map(|(_, cover)| *cover).collect();
+                let mut covers: Vec<Rect> = test.app.rects.places.iter().filter(|(name, _)| name == "cover" && test.app.wall.t < 1.0).map(|(_, cover)| *cover).collect();
                 // They lie above the flood.
                 let notes = ["Offline · downloads play", "Pause (Space)"].map(|note| drawn.texts(note));
                 covers.extend(notes.iter().flatten().map(|note| note.expand2(vec2(40.0, 20.0))));

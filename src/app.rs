@@ -412,6 +412,7 @@ pub struct App {
     drawer: Option<pieces::Drawer>,
     /// What the drawer shows, also while it slides out.
     drawer_content: Option<pieces::Drawer>,
+    wall: pieces::Wall,
     /// The cursor belongs in the search field as soon as a view is drawn.
     search_wanted: bool,
     /// Sidebar animation: 0 = covers only, 1 = with names.
@@ -713,6 +714,7 @@ impl App {
             queue_open: false,
             drawer: None,
             drawer_content: None,
+            wall: pieces::Wall::default(),
             search_wanted: false,
             sidebar_t: 0.0,
             search_popup: None,
@@ -2004,7 +2006,7 @@ impl App {
         }
         if pressed(Modifiers::NONE, Key::F) && self.current.is_some() {
             let opens = !self.now_open;
-            self.show_page();
+            self.show_view();
             self.now_open = opens;
         }
     }
@@ -2062,6 +2064,12 @@ impl App {
 
     /// Takes away what lies over the page.
     fn show_page(&mut self) {
+        self.close_wall();
+        self.show_view();
+    }
+
+    /// Takes away what lies over the main view.
+    fn show_view(&mut self) {
         self.now_open = false;
         self.drawer = None;
         self.profile_menu_open = false;
@@ -2143,6 +2151,7 @@ impl App {
         }
         // Not `show_page`: a search starts a moment after the last letter and closes no menu opened since.
         (self.now_open, self.drawer) = (false, None);
+        self.close_wall();
         self.view = View::Search;
         self.open_playlist = None;
     }
@@ -2309,9 +2318,12 @@ impl App {
                 urls.extend(next.cover_url(750));
             }
         }
-        urls.extend(self.playlists.iter().filter_map(super::model::Playlist::cover_url));
-        for (_, list) in &self.home {
-            urls.extend(list.iter().filter_map(super::model::Playlist::cover_url));
+        // An open wall asks for those in sight, and more than there is room for would push them out.
+        if self.wall.t < 1.0 {
+            urls.extend(self.playlists.iter().filter_map(super::model::Playlist::cover_url));
+            for (_, list) in &self.home {
+                urls.extend(list.iter().filter_map(super::model::Playlist::cover_url));
+            }
         }
         if let Some(open) = &self.open_playlist {
             urls.extend(open.cover.clone());
@@ -2881,6 +2893,7 @@ impl App {
 
     fn logout(&mut self) {
         self.drawer = None;
+        self.wall = pieces::Wall::default();
         self.jam_leave(None);
         self.cfg.access_token.clear();
         self.cfg.refresh_token.clear();
@@ -4810,10 +4823,12 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
                 self.profile_menu_open = false;
-            } else if self.drawer.is_none() {
-                self.now_open &= !self.shows_detail();
-            } else {
+            } else if self.drawer.is_some() {
                 self.drawer = None;
+            } else if self.shows_detail() {
+                self.now_open = false;
+            } else {
+                self.close_wall();
             }
         }
         self.viz = if self.playing {
@@ -6368,6 +6383,8 @@ mod debug_shot {
         pub profile: bool,
         /// `OXYTIDE_SHOT_SIDEBAR=open|closed`
         pub sidebar: Option<bool>,
+        /// `OXYTIDE_SHOT_WALL=<0..1>`: open the wall this far.
+        pub wall: Option<f32>,
         pub started: Option<Instant>,
         pub requested: bool,
         pub prepared: bool,
@@ -6393,6 +6410,7 @@ mod debug_shot {
                 artist: std::env::var("OXYTIDE_SHOT_ARTIST").ok().and_then(|v| v.parse().ok()),
                 profile: std::env::var("OXYTIDE_SHOT_PROFILE").is_ok(),
                 sidebar: std::env::var("OXYTIDE_SHOT_SIDEBAR").ok().map(|v| v == "open"),
+                wall: std::env::var("OXYTIDE_SHOT_WALL").ok().and_then(|v| v.parse().ok()),
                 ..Default::default()
             }
         }
@@ -6485,6 +6503,7 @@ mod debug_shot {
                 self.now_open = self.shot.now;
                 self.queue_open = self.shot.queue;
                 self.profile_menu_open = self.shot.profile;
+                self.wall.is_open |= self.shot.wall.is_some();
                 // `OXYTIDE_SHOT_JAMTAB`: the queue panel on its jam tab (once a jam is on)
                 self.jam_tab = std::env::var_os("OXYTIDE_SHOT_JAMTAB").is_some();
                 match std::env::var("OXYTIDE_SHOT_DIALOG").as_deref() {

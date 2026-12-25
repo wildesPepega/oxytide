@@ -34,7 +34,7 @@ pub struct Flooded {
     pub pictures: Option<std::path::PathBuf>,
     /// Those of this frame.
     #[cfg(test)]
-    holes: Vec<Hole>,
+    pub(super) holes: Vec<Hole>,
 }
 
 struct Sought {

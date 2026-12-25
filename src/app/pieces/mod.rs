@@ -16,6 +16,7 @@ mod page_room;
 mod player;
 mod queue;
 mod text_nav;
+mod wall;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -41,6 +42,8 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, CLOSE};
+pub use wall::Wall;
+use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
 
@@ -91,6 +94,7 @@ pub enum Want {
     Detail,
     Jam,
     Open(Drawer),
+    Wall,
     Settings,
     Track(Box<(Track, TrackAction)>),
     Artist(Artist),
@@ -104,6 +108,8 @@ pub enum Want {
 #[derive(Clone, Copy)]
 struct Around<'a> {
     placed: &'a [Placed<'a>],
+    /// The cells below an open wall.
+    hidden: &'a [&'a str],
     /// The group with the song's menu.
     menu: Option<&'a str>,
     /// What a click does that nothing takes, and whether the pointer is where it would.
@@ -179,10 +185,25 @@ impl App {
         self.rects.own_grounds.extend(ground.breaks_glass.then(|| ui.ctx().screen_rect()));
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draws_view = true;
-        self.draw_cells(ui, drawing, Around { placed: &placed, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
-        self.corner_tiles(ui, &placed);
+        let window = ui.ctx().screen_rect().size();
+        let wall = self.step_wall(ui.ctx()).then(|| Covered::find(area, window, drawing, &placed)).flatten();
+        let hidden = wall.as_ref().filter(|_| self.wall.t == 1.0).map_or(&[][..], |wall| &wall.names);
+        // The page is drawn first, and the first scroll area under the pointer takes the wheel.
+        let is_over_wall = |wall: &Covered| self.wall.is_open && ui.rect_contains_pointer(wall.area);
+        let wheel = wall.as_ref().filter(|wall| is_over_wall(wall)).map(|_| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
+        self.draw_cells(ui, drawing, Around { placed: &placed, hidden, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
+        if let Some(wheel) = wheel {
+            ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
+        }
+        let mut holes = self.take_holes();
+        let corners = self.corner_places(ui, &placed);
+        if let Some(wall) = &wall {
+            let taken: Vec<Rect> = corners.iter().map(|(tile, _)| *tile).collect();
+            self.draw_wall(ui, wall, ground, &taken);
+            holes.extend(self.take_holes());
+        }
+        self.corner_tiles(ui, &corners);
         self.draws_view = false;
-        let holes = self.take_holes();
         if let Some(tide) = &tide {
             self.paint_flood(ui.ctx(), tide, &holes);
         }
@@ -333,6 +354,7 @@ impl App {
                     }
                     self.draw_cells(&mut child, inner, around);
                 }
+                What::Piece(_) if around.hidden.contains(&cell.name.as_str()) => {}
                 What::Piece(piece) => {
                     let piece = &*self.sized(&cell.name, piece);
                     let size = self.drawn_size(ui, &cell.name, piece, rect.size());
@@ -549,6 +571,8 @@ impl App {
             Want::Detail => self.now_open = !self.now_open,
             Want::Jam => self.open_jam(),
             Want::Open(what) => self.open_drawer(what),
+            Want::Wall if self.wall.is_open => self.close_wall(),
+            Want::Wall => self.open_wall(),
             Want::Settings => {
                 self.profile_menu_open = true;
                 self.profile_menu_button = None;

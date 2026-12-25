@@ -48,6 +48,7 @@ impl App {
             // In this frame, egui still takes the focus from everything that lies under it.
             return self.focus_search(ctx);
         }
+        self.close_wall();
         let id = if let Some(name) = usable_search(placed, ctx.screen_rect().size()) {
             piece_id(name).with(FIELD)
         } else if self.shows_detail() {

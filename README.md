@@ -90,7 +90,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | Ctrl + F or / | Search |
 | Ctrl + , | Settings |
 | F | Open or leave the full-screen player |
-| Esc | Close what is on top: a menu, the drawer, the full-screen player |
+| Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists |
 
 The keys work anywhere in the window, except while you type in a field.
 

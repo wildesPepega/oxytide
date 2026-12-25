@@ -195,8 +195,15 @@ fn playlist(uuid: &str, title: &str, description: &str, tracks: u32, creator: &s
     }
 }
 
+/// `OXYTIDE_DEMO_PLAYLISTS=<n>`: this many more, to have something to scroll.
 fn own_playlists() -> Vec<Playlist> {
-    vec![
+    const MORE: [&str; 8] = [
+        "Rainy Day Reading", "Night Bus", "Kitchen Radio", "Everything I listened to while the kitchen was being painted", "Long Way Home", "Vinyl Finds",
+        "Focus II", "Slow Mornings",
+    ];
+    let count = std::env::var("OXYTIDE_DEMO_PLAYLISTS").ok().and_then(|count| count.parse().ok()).unwrap_or(0);
+    let more = MORE.iter().cycle().zip(8..).take(count).map(|(title, n)| playlist(&format!("demo-more-{n}"), title, "", n as u32, "Alex", n));
+    let mut all = vec![
         playlist("demo-late-night", "Late Night Drive", "Neon streets and slow synths", 24, "Alex", 1),
         playlist("demo-focus", "Deep Focus", "Instrumental calm for getting things done", 31, "Alex", 2),
         playlist("demo-gym", "Gym Energy", "Heavy hitters for the last set", 28, "Alex", 3),
@@ -204,7 +211,9 @@ fn own_playlists() -> Vec<Playlist> {
         playlist("demo-roadtrip", "Road Trip 2026", "Windows down, volume up", 42, "Alex", 5),
         playlist("demo-chill", "Chill Vibes", "Easy listening for lazy afternoons", 36, "Alex", 6),
         playlist("demo-throwbacks", "Throwbacks", "The songs we never got tired of", 33, "Alex", 7),
-    ]
+    ];
+    all.extend(more);
+    all
 }
 
 fn home_sections() -> Vec<(String, Vec<Playlist>)> {

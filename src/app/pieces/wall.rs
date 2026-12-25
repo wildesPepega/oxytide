@@ -1,0 +1,1106 @@
+//! The library as a wall of covers. It lies over the page, the large cover and the sung line.
+
+use std::time::Duration;
+
+use eframe::egui::emath::easing::cubic_in_out;
+use eframe::egui::{
+    self, pos2, vec2, Color32, FontId, Id, Rect, RichText, ScrollArea, Sense, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetText,
+};
+
+use super::{place_of, points, SCROLL_BAR_REACH};
+use crate::app::{
+    overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, PlAction, Textures, View, LIKED_UUID,
+    SEARCH_HINTS,
+};
+use crate::model::Playlist;
+use crate::theme::layout::{inside, Cell, Drawing, Placed, What};
+use crate::theme::parts::{ColorName, ColorRef, Element, Piece, Role};
+use crate::theme::read::cell_has;
+use crate::theme::{element_look, fill_on, look, popup_look, with_look, Ground};
+use crate::ui::{self, icons, pointer_on_hover};
+
+const SECONDS: f32 = 0.24;
+const BACKGROUND: ColorRef = ColorRef { base: ColorName::Role(Role::Background), opacity: 1.0 };
+/// Between two tiles.
+const GAP: f32 = 18.0;
+/// The least side of a cover, of the window's height.
+const LEAST_SIDE: f32 = 0.175;
+const NAME: f32 = 14.0;
+const NAME_GAP: f32 = 6.0;
+const HEAD_GAP: f32 = 14.0;
+const BUTTON_GAP: f32 = 8.0;
+const LOW_TITLE: f32 = 20.0;
+/// What two edges can differ by and still be the same one.
+const HAIR: f32 = 0.5;
+
+#[derive(Default)]
+pub struct Wall {
+    pub is_open: bool,
+    /// How far it has come, at an even speed: 0 is closed, 1 is open.
+    pub t: f32,
+}
+
+/// The part of `view` around the `page` that a wall can cover without touching what is to `keep`.
+pub fn wall_area(view: Rect, page: Rect, keep: &[Rect]) -> Rect {
+    let mut area = view;
+    loop {
+        let in_the_way = keep.iter().filter(|kept| kept.is_positive() && kept.intersect(area).size().min_elem() > HAIR);
+        let cuts = in_the_way.map(|kept| {
+            let cuts = [
+                (kept.right() <= page.left() + HAIR).then(|| area.with_min_x(kept.right())),
+                (kept.left() >= page.right() - HAIR).then(|| area.with_max_x(kept.left())),
+                (kept.bottom() <= page.top() + HAIR).then(|| area.with_min_y(kept.bottom())),
+                (kept.top() >= page.bottom() - HAIR).then(|| area.with_max_y(kept.top())),
+            ];
+            cuts.into_iter().flatten().collect::<Vec<Rect>>()
+        });
+        // Where there is a choice, what has to go anyway may have made it.
+        let cuts = cuts.filter(|cuts| !cuts.is_empty()).min_by_key(Vec::len);
+        let Some(largest) = cuts.and_then(|cuts| cuts.into_iter().max_by(|a, b| a.area().total_cmp(&b.area()))) else {
+            return area;
+        };
+        area = largest;
+    }
+}
+
+/// How many tiles are in a row of this `width`, and the side of their covers.
+pub fn tiles(width: f32, window_height: f32) -> (usize, f32) {
+    let width = width.max(0.0);
+    let count = ((width + GAP) / (LEAST_SIDE * window_height + GAP)).floor().max(1.0);
+    (count as usize, (width - GAP * (count - 1.0)) / count)
+}
+
+/// What the wall lies over in a view.
+pub struct Covered<'a> {
+    pub area: Rect,
+    /// In line with the contents of the page.
+    inside: Rect,
+    page: (&'a str, &'a Piece),
+    pub names: Vec<&'a str>,
+}
+
+/// A cell that the wall may cover, if it can cover all of it.
+struct Part<'a> {
+    rect: Rect,
+    inside: Rect,
+    names: Vec<&'a str>,
+}
+
+impl<'a> Covered<'a> {
+    pub fn find(view: Rect, window: Vec2, drawing: &'a Drawing, placed: &[Placed]) -> Option<Self> {
+        let (mut parts, mut keep) = (Vec::new(), Vec::new());
+        let (page, page_rect) = sort_cells(drawing, placed, window, &mut parts, &mut keep)?;
+        let area = loop {
+            let area = wall_area(view, page_rect, &keep);
+            let is_cut = |part: &Part| part.rect.intersect(area).is_positive() && !area.expand(HAIR).contains_rect(part.rect);
+            let Some(cut) = parts.iter().position(is_cut) else { break area };
+            keep.push(parts.swap_remove(cut).rect);
+        };
+        parts.retain(|part| area.expand(HAIR).contains_rect(part.rect));
+        let inside = parts.iter().map(|part| part.inside).filter(Rect::is_positive).fold(Rect::NOTHING, Rect::union);
+        Some(Self { area, inside: inside.intersect(area), page, names: parts.into_iter().flat_map(|part| part.names).collect() })
+    }
+}
+
+/// Answers which cell is the page, and where it is.
+fn sort_cells<'a>(
+    drawing: &'a Drawing,
+    placed: &[Placed],
+    window: Vec2,
+    parts: &mut Vec<Part<'a>>,
+    keep: &mut Vec<Rect>,
+) -> Option<((&'a str, &'a Piece), Rect)> {
+    let is_page = |piece: &Piece| piece.element == Element::Content;
+    let must_stay = |piece: &Piece| !matches!(piece.element, Element::Content | Element::Cover | Element::Lyrics);
+    let mut page = None;
+    for cell in &drawing.cells {
+        let Some(rect) = place_of(placed, cell) else { continue };
+        match &cell.what {
+            What::Group(inner, _) if cell_has(cell, &is_page) => page = sort_cells(inner, placed, window, parts, keep).or(page),
+            _ if cell_has(cell, &must_stay) => keep.push(rect),
+            What::Group(_, style) => parts.push(Part { rect, inside: inside(rect, &style.0.padding, window), names: names(cell) }),
+            What::Piece(piece) => {
+                if is_page(piece) {
+                    page = Some(((cell.name.as_str(), piece), rect));
+                }
+                parts.push(Part { rect, inside: inside(rect, &piece.style.padding, window), names: names(cell) });
+            }
+        }
+    }
+    page
+}
+
+fn names(cell: &Cell) -> Vec<&str> {
+    match &cell.what {
+        What::Group(inner, _) => inner.cells.iter().flat_map(names).collect(),
+        What::Piece(_) => vec![&cell.name],
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HeadButton {
+    Create,
+    Import,
+    OnlyDownloads,
+    Close,
+}
+
+impl HeadButton {
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Create => (icons::PLUS, "New playlist"),
+            Self::Import => (icons::ARROW_SQUARE_IN, "Import"),
+            Self::OnlyDownloads => (icons::DOWNLOAD_SIMPLE, "Downloaded only"),
+            Self::Close => (icons::X, "Close"),
+        }
+    }
+}
+
+impl App {
+    pub fn open_wall(&mut self) {
+        self.show_view();
+        // It would go to its results.
+        self.search_pending = None;
+        self.wall.is_open = true;
+        self.move_wall();
+    }
+
+    pub fn close_wall(&mut self) {
+        self.wall.is_open = false;
+        self.move_wall();
+    }
+
+    fn move_wall(&self) {
+        if let Some(ctx) = self.egui_ctx.as_ref().filter(|_| self.wall.t != self.wall.goal()) {
+            ui::repaint_in(ctx, Duration::ZERO);
+        }
+    }
+
+    /// Answers whether anything of it can be seen.
+    pub(super) fn step_wall(&mut self, ctx: &egui::Context) -> bool {
+        let goal = self.wall.goal();
+        if self.shows_detail() {
+            self.wall.t = goal;
+            return false;
+        }
+        if self.wall.t != goal {
+            let step = ui::glide_time(ctx) / SECONDS;
+            self.wall.t = if self.wall.is_open { (self.wall.t + step).min(1.0) } else { (self.wall.t - step).max(0.0) };
+        }
+        #[cfg(debug_assertions)]
+        if let Some(t) = self.shot.wall.filter(|_| self.wall.is_open) {
+            self.wall.t = self.wall.t.min(t);
+        }
+        self.move_wall();
+        self.wall.t > 0.0
+    }
+
+    /// `ground` is what lies below the whole view, and `taken` what the app draws over the wall.
+    pub(super) fn draw_wall(&mut self, ui: &Ui, covered: &Covered, ground: Ground, taken: &[Rect]) {
+        let (fill, ground) = fill_on(BACKGROUND, ground);
+        self.rects.own_grounds.extend(ground.breaks_glass.then_some(covered.area));
+        #[cfg(test)]
+        self.rects.places.push(("wall".into(), covered.area));
+        let builder = UiBuilder::new().layer_id(ui.layer_id()).max_rect(covered.inside).style(ui.style().clone());
+        let mut wall = Ui::new(ui.ctx().clone(), Id::new("wall"), builder);
+        wall.set_clip_rect(covered.area.intersect(ui.clip_rect()));
+        wall.set_opacity(cubic_in_out(self.wall.t));
+        wall.painter().rect_filled(covered.area, 0.0, fill);
+        if self.wall.is_open {
+            wall.interact(covered.area, wall.id().with("ground"), Sense::click_and_drag());
+        }
+        let page = self.sized(covered.page.0, covered.page.1);
+        self.name_size = page.style.size.map(|_| points(&page));
+        with_look(element_look(page.style.color, ground), || {
+            ui::use_look(&mut wall);
+            let below = self.wall_head(&mut wall, covered.inside, taken) + HEAD_GAP;
+            let reach = (covered.area.right() - covered.inside.right()).clamp(0.0, SCROLL_BAR_REACH);
+            let room = Rect::from_min_max(pos2(covered.inside.left(), below), covered.inside.max);
+            if room.is_positive() {
+                self.wall_tiles(&mut wall, room, reach);
+            }
+        });
+    }
+
+    /// Answers where it ends.
+    fn wall_head(&mut self, ui: &mut Ui, room: Rect, taken: &[Rect]) -> f32 {
+        let title = |app: &Self, size: Option<f32>| {
+            let text = app.heading("Playlists");
+            WidgetText::from(size.map_or(text.clone(), |size| text.size(size))).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Heading)
+        };
+        let (large, low) = (title(self, None), title(self, Some(LOW_TITLE)));
+        let mut others = vec![HeadButton::Create, HeadButton::Import];
+        others.extend(self.downloads.signed_in().then_some(HeadButton::OnlyDownloads));
+
+        let mut row = room.with_max_y(room.top() + large.size().y.max(ui::PLAIN_BUTTON));
+        let strip = row;
+        for tile in taken.iter().filter(|tile| tile.intersects(strip)) {
+            if tile.center().x > strip.center().x {
+                row.max.x = tile.left() - BUTTON_GAP;
+            } else {
+                row.min.x = tile.right() + BUTTON_GAP;
+            }
+        }
+        let plain = Vec2::splat(ui::PLAIN_BUTTON);
+        let labelled = |button: HeadButton| ui::action_button_size(ui, button.label().0, button.label().1) + vec2(HAIR, 0.0);
+        let width = |title: f32, size: &dyn Fn(HeadButton) -> Vec2| {
+            title + 2.0 * BUTTON_GAP + others.iter().chain([&HeadButton::Close]).map(|button| size(*button).x + BUTTON_GAP).sum::<f32>()
+        };
+        let has_labels = width(large.size().x, &labelled) <= row.width();
+        let shown = [&large, &low].into_iter().find(|title| has_labels || width(title.size().x, &|_| plain) <= row.width());
+        if shown.is_none_or(|title| title.size().y < large.size().y) {
+            row.max.y = row.top() + ui::PLAIN_BUTTON;
+        }
+
+        let size = |button: HeadButton| if has_labels { labelled(button) } else { plain };
+        let centered = |left: f32, middle: f32, size: Vec2| Rect::from_min_size(pos2(left, middle - size.y / 2.0), size);
+        let middle = row.center().y;
+        let close = centered(row.right() - size(HeadButton::Close).x, middle, size(HeadButton::Close));
+        let mut places = vec![(HeadButton::Close, close)];
+        let mut left = row.left();
+        if let Some(title) = shown {
+            ui.painter().galley(pos2(left, middle - title.size().y / 2.0), title.clone(), look().text);
+            left += title.size().x + 2.0 * BUTTON_GAP;
+        }
+        let mut middle = middle;
+        for button in others {
+            if left + size(button).x > close.left() - BUTTON_GAP && left > row.left() {
+                left = row.left();
+                middle += ui::PLAIN_BUTTON;
+            }
+            places.push((button, centered(left, middle, size(button))));
+            left += size(button).x + BUTTON_GAP;
+        }
+
+        for (button, place) in &places {
+            let (icon, label) = button.label();
+            let is_on = *button == HeadButton::OnlyDownloads && self.library_downloads;
+            let mut child = ui.new_child(UiBuilder::new().id_salt(label).max_rect(*place));
+            let is_clicked = if has_labels {
+                ui::action_button(&mut child, icon, label, is_on).clicked()
+            } else {
+                ui::plain_button(&mut child, icon, is_on).on_hover_text(label).clicked()
+            };
+            if is_clicked {
+                match button {
+                    HeadButton::Create => self.dialog = Some(Dialog::Create { text: String::new() }),
+                    HeadButton::Import => self.ask_for_link(ui.ctx()),
+                    HeadButton::OnlyDownloads => self.library_downloads = !self.library_downloads,
+                    HeadButton::Close => self.close_wall(),
+                }
+            }
+        }
+        middle + row.height() / 2.0
+    }
+
+    /// An import starts with a link in the search field.
+    fn ask_for_link(&mut self, ctx: &egui::Context) {
+        self.search_query.clear();
+        self.perform_search(false);
+        self.search_hint = SEARCH_HINTS.iter().position(|hint| hint.starts_with("Paste")).unwrap_or(self.search_hint);
+        self.go_search();
+        self.focus_search(ctx);
+    }
+
+    /// `reach` is how far the scroll bar can lie out to the right.
+    fn wall_tiles(&mut self, ui: &mut Ui, room: Rect, reach: f32) {
+        let only_downloads = self.library_downloads && self.downloads.signed_in();
+        let all = if only_downloads { self.downloaded_playlists(usize::MAX) } else { self.known_playlists(usize::MAX) };
+        let (per_row, side) = tiles(room.width(), ui.ctx().screen_rect().height());
+        let fonts = [FontId::proportional(NAME), FontId::new(NAME, ui::strong_family())];
+        let name_height = ui.fonts(|all| fonts.map(|font| all.row_height(&font))).into_iter().fold(0.0, f32::max);
+        let pitch = side + NAME_GAP + name_height + GAP;
+        let rows = all.len().div_ceil(per_row);
+        let open = self.open_playlist.as_ref().filter(|_| self.view == View::Playlists).map(|open| open.uuid.as_str());
+        let takes_clicks = self.wall.is_open;
+        let (mut chosen, mut want) = (None, Vec::new());
+
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(room.with_max_x(room.right() + reach)));
+        // The way back to where one was is another one with the filter.
+        let area = ScrollArea::vertical().id_salt(("tiles", only_downloads)).auto_shrink([false, false]);
+        area.enable_scrolling(takes_clicks).drag_to_scroll(takes_clicks).show_viewport(&mut ui, |ui, seen| {
+            let (grid, _) = ui.allocate_exact_size(vec2(room.width(), (rows as f32 * pitch - GAP).max(0.0)), Sense::hover());
+            // The scroll area shows a hair more than its own room.
+            let row_at = |y: f32| (y / pitch).floor().max(0.0) as usize;
+            let visible = row_at(seen.top() - 4.0)..row_at(seen.bottom() + 4.0) + 1;
+            for row in visible.start.saturating_sub(1)..(visible.end + 1).min(rows) {
+                for (column, playlist) in all[row * per_row..].iter().take(per_row).enumerate() {
+                    want.extend(playlist.cover_url());
+                    if !visible.contains(&row) {
+                        continue;
+                    }
+                    let corner = grid.min + vec2(column as f32 * (side + GAP), row as f32 * pitch);
+                    let cover = Rect::from_min_size(corner, Vec2::splat(side));
+                    let tile = Tile {
+                        id: ui.id().with((row * per_row + column, &playlist.uuid)),
+                        cover,
+                        rect: cover.with_max_y(cover.bottom() + NAME_GAP + name_height),
+                        is_open: open == Some(playlist.uuid.as_str()),
+                        takes_clicks,
+                    };
+                    if let Some(action) = tile.draw(ui, &self.textures, playlist, &self.card_state(&playlist.uuid)) {
+                        chosen = Some((playlist.clone(), action));
+                    }
+                }
+            }
+            self.wall_note(ui, only_downloads, all.is_empty());
+        });
+        self.request_all(want);
+        if let Some((playlist, action)) = chosen {
+            self.apply_pl_action(playlist, action);
+        }
+    }
+
+    /// Why there is little to see.
+    fn wall_note(&self, ui: &mut Ui, only_downloads: bool, is_empty: bool) {
+        let shows_downloads = only_downloads || (self.offline && self.playlists.is_empty());
+        let note = if shows_downloads {
+            is_empty.then_some("Nothing is downloaded yet.")
+        } else if !self.playlists.is_empty() {
+            None
+        } else if self.playlists_loading {
+            Some("Loading playlists…")
+        } else {
+            Some("You have no playlists yet.")
+        };
+        let Some(note) = note else { return };
+        ui.add_space(if is_empty { 0.0 } else { GAP });
+        ui.horizontal_wrapped(|ui| {
+            if !shows_downloads && self.playlists_loading {
+                ui::spinner(ui);
+            }
+            ui.label(RichText::new(note).color(look().text_dim));
+        });
+    }
+}
+
+impl Wall {
+    fn goal(&self) -> f32 {
+        if self.is_open { 1.0 } else { 0.0 }
+    }
+}
+
+struct Tile {
+    id: Id,
+    cover: Rect,
+    /// With the name.
+    rect: Rect,
+    /// The page shows this playlist.
+    is_open: bool,
+    takes_clicks: bool,
+}
+
+impl Tile {
+    fn draw(&self, ui: &mut Ui, textures: &Textures, playlist: &Playlist, state: &CardState) -> Option<PlAction> {
+        let l = look();
+        let mut action = None;
+        let response = ui.interact(self.rect, self.id, if self.takes_clicks { Sense::click() } else { Sense::hover() });
+        if playlist.uuid == LIKED_UUID {
+            paint_liked_art(ui, self.cover, l.round(12.0), 0);
+        } else {
+            paint_cover_r(ui, textures, playlist.cover_url().as_deref(), self.cover, l.round(12.0));
+        }
+
+        let radius = (self.cover.width() * 0.3).min(20.0);
+        let button = self.cover.right_bottom() - Vec2::splat(radius * 1.3);
+        if self.takes_clicks && ui.rect_contains_pointer(self.rect) {
+            pointer_on_hover(&response);
+            if overlay_play(ui, button, radius, state.playing_here && state.playing, self.id.with("play")).clicked() {
+                action = Some(PlAction::Play);
+            }
+        } else if state.playing_here {
+            let radius = radius * 0.85;
+            ui::disc(ui.painter(), button, radius, l.accent);
+            playing_bars(ui, button, radius, l.on_accent, &state.bars, state.playing);
+        }
+
+        let font = if self.is_open { FontId::new(NAME, ui::strong_family()) } else { FontId::proportional(NAME) };
+        let mut job = egui::text::LayoutJob::simple_singleline(playlist.title.clone(), font, Color32::PLACEHOLDER);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(self.cover.width());
+        let name = ui.painter().layout_job(job);
+        let is_cut_off = name.elided;
+        ui.painter().galley(self.cover.left_bottom() + vec2(0.0, NAME_GAP), name, if state.playing_here { l.accent } else { l.text });
+
+        let response = if is_cut_off { response.on_hover_text(&playlist.title) } else { response };
+        // A context menu makes what it belongs to sense clicks.
+        if self.takes_clicks {
+            response.context_menu(|ui| with_look(popup_look(), || playlist_menu(ui, state, &mut action)));
+        }
+        action.or_else(|| response.clicked().then_some(PlAction::Open))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::epaint::ClippedShape;
+    use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, TextureOptions, Vec2};
+
+    use super::super::tests::{flood, only, place, themed, WINDOW};
+    use super::super::Drawer;
+    use super::{tiles, wall_area, Wall};
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::app::{Dialog, Loc, View as Page, LIKED_UUID, SEARCH_HINTS};
+    use crate::download::store::Collection;
+    use crate::model::Playlist;
+    use crate::net::Cmd;
+    use crate::theme::read::read;
+    use crate::ui::icons;
+
+    const BOARD: &str = include_str!("../../../examples/themes/board.toml");
+
+    fn board(window: Vec2) -> TestApp {
+        let mut test = TestApp::new(window);
+        test.pick(read(BOARD).unwrap_or_else(|problem| panic!("{problem}")));
+        test.wait_for_fonts();
+        test
+    }
+
+    fn settled(test: &mut TestApp) -> Drawn {
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    fn opened(mut test: TestApp) -> TestApp {
+        test.app.open_wall();
+        settled(&mut test);
+        assert_eq!(test.app.wall.t, 1.0);
+        test
+    }
+
+    fn lists(count: usize) -> Vec<Playlist> {
+        let list = |n| Playlist { uuid: format!("p{n}"), title: format!("List {n}"), square_image: Some(format!("https://covers.test/{n}")), ..Default::default() };
+        (1..=count).map(list).collect()
+    }
+
+    fn escape() -> Event {
+        Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    fn turn_wheel(test: &mut TestApp, at: Pos2, points: f32) {
+        test.frame(vec![Event::PointerMoved(at)]);
+        test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -points), modifiers: Modifiers::NONE }]);
+        for _ in 0..30 {
+            test.frame(vec![]);
+        }
+    }
+
+    /// `text` where it lies on the wall.
+    #[track_caller]
+    fn on_wall(test: &TestApp, drawn: &Drawn, text: &str) -> Rect {
+        let wall = place(test, "wall");
+        let all = drawn.texts(text);
+        let found: Vec<Rect> = all.iter().copied().filter(|text| wall.contains(text.center())).collect();
+        assert_eq!(found.len(), 1, "\"{text}\" on {wall:?}: {all:?}");
+        found[0]
+    }
+
+    /// The cover above this name.
+    #[track_caller]
+    fn cover_of(test: &mut TestApp, name: &str) -> Rect {
+        let drawn = settled(test);
+        let name = on_wall(test, &drawn, name);
+        let covers = squares(&drawn);
+        let above = covers.iter().filter(|cover| (cover.left() - name.left()).abs() < 2.0 && cover.bottom() < name.center().y);
+        *above.max_by(|a, b| a.bottom().total_cmp(&b.bottom())).unwrap_or_else(|| panic!("no cover above {name:?}: {covers:?}"))
+    }
+
+    /// Everything as large as a cover, whether it is a picture, the room for one or the liked songs.
+    fn squares(drawn: &Drawn) -> Vec<Rect> {
+        let square = |clipped: &ClippedShape| match &clipped.shape {
+            Shape::Rect(shape) => Some(shape.rect),
+            Shape::Mesh(mesh) => Some(mesh.calc_bounds()),
+            _ => None,
+        };
+        drawn.shapes.iter().filter_map(square).filter(|rect| rect.width() > 45.0 && (rect.width() - rect.height()).abs() < 0.1).collect()
+    }
+
+    fn play_button(cover: Rect) -> Pos2 {
+        let from_corner = (cover.width() * 0.3).min(20.0) * 1.3;
+        cover.right_bottom() - Vec2::splat(from_corner)
+    }
+
+    fn asked(test: &mut TestApp) -> Vec<Cmd> {
+        std::iter::from_fn(|| test.commands.try_recv().ok()).collect()
+    }
+
+    fn scroll_of(test: &mut TestApp, name: &str) -> f32 {
+        cover_of(test, name).top()
+    }
+
+    #[test]
+    fn the_wall_covers_page_cover_and_lyrics_but_not_nav_or_controls() {
+        let check = |test: TestApp, kept: &[&str], covered: &[&str], wanted: &dyn Fn(&TestApp) -> Rect| {
+            let test = opened(test);
+            let wall = place(&test, "wall");
+            let wanted = wanted(&test);
+            assert!((wall.min - wanted.min).length() < 0.1 && (wall.max - wanted.max).length() < 0.1, "{wall:?} instead of {wanted:?}");
+            for name in kept {
+                let shared = place(&test, name).intersect(wall);
+                assert!(!shared.is_positive() || shared.area() < 1.0, "{name} is covered: {shared:?}");
+            }
+            for name in covered {
+                assert!(wall.expand(0.5).contains_rect(place(&test, name)), "{name} can be seen beside {wall:?}");
+            }
+        };
+        let right_of_nav = |test: &TestApp| Rect::from_min_max(pos2(place(test, "nav").right(), 0.0), pos2(WINDOW.x, place(test, "foot").top()));
+        check(flood(WINDOW), &["nav", "foot", "controls", "title"], &["content", "cover", "lyrics"], &right_of_nav);
+        let below_tools = |test: &TestApp| Rect::from_min_max(pos2(0.0, place(test, "tools").bottom()), pos2(place(test, "nav").left(), WINDOW.y));
+        check(board(WINDOW), &["nav", "player", "tools", "cover", "lyrics"], &["content"], &below_tools);
+        let mirrored = "columns = [\"1fr\", \"190\"]\nrows = [\"1fr\", \"88\"]\nlayout = \"content nav\\ncontrols controls\"\n[main.nav]\nstyle = \"text\"";
+        let left_of_nav = |test: &TestApp| Rect::from_min_max(Pos2::ZERO, pos2(place(test, "nav").left(), place(test, "controls").top()));
+        check(themed(mirrored), &["nav", "controls"], &["content"], &left_of_nav);
+        let without_nav = "rows = [\"1fr\", \"88\", \"44\"]\nlayout = \"content\\ncontrols\\nsettings\"";
+        check(themed(without_nav), &["controls"], &["content"], &|test| Rect::from_min_max(Pos2::ZERO, pos2(WINDOW.x, place(test, "controls").top())));
+        // Of the title below the cover all can be seen, so the cover beside the page is too.
+        let split = "columns = [\"1fr\", \"300\"]\nrows = [\"300\", \"1fr\", \"88\", \"44\"]\nlayout = \"content cover\\ncontent title\\ncontrols controls\\nsettings settings\"";
+        check(themed(split), &["cover", "title", "controls"], &["content"], &|test| {
+            Rect::from_min_max(Pos2::ZERO, pos2(place(test, "cover").left(), place(test, "controls").top()))
+        });
+    }
+
+    #[test]
+    fn the_wall_takes_the_most_room_that_is_left() {
+        let rect = |x: std::ops::Range<f32>, y: std::ops::Range<f32>| Rect::from_min_max(pos2(x.start, y.start), pos2(x.end, y.end));
+        let (view, page) = (rect(0.0..1000.0, 0.0..800.0), rect(200.0..700.0, 100.0..600.0));
+        assert_eq!(wall_area(view, page, &[]), view);
+        assert_eq!(wall_area(view, page, &[rect(0.0..150.0, 0.0..800.0)]), rect(150.0..1000.0, 0.0..800.0));
+        // In a corner it can go beside it or below it.
+        assert_eq!(wall_area(view, page, &[rect(750.0..1000.0, 0.0..50.0)]), rect(0.0..1000.0, 50.0..800.0));
+        assert_eq!(wall_area(view, page, &[rect(950.0..1000.0, 0.0..90.0)]), rect(0.0..950.0, 0.0..800.0));
+        // What has to go anyway comes first.
+        assert_eq!(wall_area(view, page, &[rect(950.0..1000.0, 0.0..90.0), rect(0.0..1000.0, 0.0..100.0)]), rect(0.0..1000.0, 100.0..800.0));
+        // Without a size it is in nobody's way, and nothing takes room from the page.
+        assert_eq!(wall_area(view, page, &[rect(300.0..300.0, 0.0..800.0), rect(300.0..400.0, 200.0..300.0)]), view);
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert!(wall_area(view, page, &[rect(bad..bad, 0.0..800.0)]).contains_rect(page));
+        }
+    }
+
+    #[test]
+    fn as_many_tiles_as_fit() {
+        for (width, height, wanted) in [
+            (240.0, 300.0, 3), (240.0, 600.0, 2), (240.0, 900.0, 1),
+            (700.0, 300.0, 10), (700.0, 600.0, 5), (700.0, 900.0, 4),
+            (1186.0, 300.0, 17), (1186.0, 600.0, 9), (1186.0, 900.0, 6),
+            (1700.0, 300.0, 24), (1700.0, 600.0, 13), (1700.0, 900.0, 9),
+        ] {
+            let (count, side) = tiles(width, height);
+            assert_eq!(count, wanted, "in {width} x {height}");
+            assert!(side >= 0.175 * height, "{side} in {width} x {height}");
+            let row = count as f32 * side + (count - 1) as f32 * 18.0;
+            assert!((row - width).abs() < 0.01, "a row of {row} in {width}");
+        }
+        for (width, height) in [(30.0, 900.0), (0.0, 0.0), (-5.0, 600.0)] {
+            let (count, side) = tiles(width, height);
+            assert!(count == 1 && side >= 0.0 && side <= width.max(0.0), "{count} of {side} in {width}");
+        }
+    }
+
+    #[test]
+    fn a_tile_opens_and_its_button_plays() {
+        let mut test = opened(flood(WINDOW));
+        asked(&mut test);
+        let play = play_button(cover_of(&mut test, "Evening"));
+        test.click(play);
+        assert!(asked(&mut test).iter().any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "Evening")));
+        assert_eq!(test.app.pending_play.as_deref(), Some("Evening"));
+        assert!(test.app.wall.is_open && test.app.open_playlist.is_none());
+
+        // While a song loads, the app itself remembers whether it is to play.
+        test.app.playing_from = Some("Evening".into());
+        (test.app.loading, test.app.autoplay) = (Some(2), true);
+        let pause = test.frame(vec![Event::PointerMoved(play)]);
+        assert!(pause.texts(icons::PAUSE).iter().any(|icon| icon.contains(play)), "it says that a click pauses");
+        test.click(play);
+        assert!(!test.app.playing && test.app.wall.is_open);
+        test.click(play);
+        assert!(test.app.playing);
+
+        let cover = cover_of(&mut test, "Evening");
+        test.click(cover.left_top() + Vec2::splat(20.0));
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("Evening"));
+        assert!(!test.app.wall.is_open);
+        settled(&mut test);
+        assert_eq!(test.app.wall.t, 0.0);
+
+        let mut test = opened(test);
+        let drawn = settled(&mut test);
+        let name = on_wall(&test, &drawn, "Morning").center();
+        test.click(name);
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("Morning"));
+    }
+
+    #[test]
+    fn a_right_click_opens_the_menu_of_the_playlist() {
+        let mut test = opened(flood(WINDOW));
+        let at = cover_of(&mut test, "Evening").center();
+        let drawn = test.press(at, PointerButton::Secondary);
+        assert!(["Play", "Open", "Edit details", "Delete"].iter().all(|label| drawn.contains(label)));
+        assert!(test.app.wall.is_open && test.app.open_playlist.is_none());
+    }
+
+    #[test]
+    fn everything_in_the_head_works() {
+        let open = || opened(flood(WINDOW));
+        let press = |test: &mut TestApp, label: &str| {
+            let drawn = settled(test);
+            let at = on_wall(test, &drawn, label).center();
+            test.click(at);
+            settled(test)
+        };
+        let mut test = open();
+        assert!(on_wall(&test, &settled(&mut open()), "Playlists").top() < place(&test, "content").top() + 20.0);
+        press(&mut test, "New playlist");
+        assert!(matches!(test.app.dialog, Some(Dialog::Create { .. })) && test.app.wall.is_open);
+
+        let mut test = open();
+        test.app.search_query = "neon".into();
+        press(&mut test, "Import");
+        assert!(!test.app.wall.is_open && test.app.view == Page::Search && test.app.search_query.is_empty());
+        assert!(SEARCH_HINTS[test.app.search_hint].starts_with("Paste a Spotify"));
+        asked(&mut test);
+        test.frame(vec![Event::Paste("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into())]);
+        test.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert!(asked(&mut test).iter().any(|cmd| matches!(cmd, Cmd::ImportSpotify { .. })), "the pasted link is read");
+
+        let mut test = open();
+        assert!(!settled(&mut test).contains("Downloaded only"), "downloads are not signed in");
+        test.app.downloads.sign_in(1);
+        test.app.downloads.keep(Collection { kind: "playlist".into(), id: "kept".into(), title: "Kept".into(), cover: None, tracks: vec![song(5)] });
+        let drawn = press(&mut test, "Downloaded only");
+        assert!(drawn.contains("Kept") && test.app.library_downloads);
+        let wall = place(&test, "wall");
+        assert!(drawn.texts("Evening").iter().all(|text| !wall.contains(text.center())));
+        let drawn = press(&mut test, "Downloaded only");
+        on_wall(&test, &drawn, "Evening");
+        assert!(!drawn.contains("Kept"));
+
+        press(&mut test, "Close");
+        assert!(!test.app.wall.is_open && test.app.wall.t == 0.0);
+        assert!(test.app.view == Page::Playlists && test.app.open_playlist.is_none());
+    }
+
+    #[test]
+    fn a_second_click_on_playlists_closes_the_wall() {
+        let mut test = flood(WINDOW);
+        let nav = place(&test, "nav");
+        let word = |test: &mut TestApp| settled(test).texts("Playlists").into_iter().find(|word| nav.contains(word.center())).unwrap().center();
+        let at = word(&mut test);
+        test.click(at);
+        assert!(test.app.wall.is_open && test.app.drawer.is_none());
+        settled(&mut test);
+        test.click(at);
+        assert!(!test.app.wall.is_open);
+    }
+
+    #[test]
+    fn escape_closes_one_thing_at_a_time() {
+        let mut test = opened(flood(WINDOW));
+        test.app.now_open = true;
+        test.app.open_drawer(Drawer::Queue);
+        test.app.profile_menu_open = true;
+        settled(&mut test);
+        let state = |test: &TestApp| [test.app.profile_menu_open, test.app.drawer.is_some(), test.app.now_open, test.app.wall.is_open];
+        for wanted in [[false, true, true, true], [false, false, true, true], [false, false, false, true], [false; 4], [false; 4]] {
+            test.frame(vec![escape()]);
+            assert_eq!(state(&test), wanted);
+            settled(&mut test);
+        }
+        let mut test = opened(flood(WINDOW));
+        test.app.dialog = Some(Dialog::Create { text: String::new() });
+        settled(&mut test);
+        test.frame(vec![escape()]);
+        assert!(test.app.dialog.is_none() && test.app.wall.is_open, "a dialog comes first");
+    }
+
+    #[test]
+    fn going_somewhere_closes_the_wall() {
+        let ctrl_f = |test: &mut TestApp| {
+            test.frame(vec![Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+        };
+        let in_nav = |test: &mut TestApp, label: &str| {
+            let nav = place(test, "nav");
+            let at = settled(test).texts(label).into_iter().find(|word| nav.contains(word.center())).unwrap().center();
+            test.click(at);
+        };
+        type Way<'a> = (&'a str, &'a dyn Fn(&mut TestApp), fn(&TestApp) -> bool);
+        let ways: [Way; 7] = [
+            ("Home", &|test| in_nav(test, "Home"), |test| test.app.view == Page::Playlists && test.app.open_playlist.is_none()),
+            ("Search", &|test| in_nav(test, "Search"), |test| test.app.view == Page::Search),
+            ("a playlist", &|test| in_nav(test, "Evening"), |test| test.app.open_playlist.as_ref().is_some_and(|open| open.uuid == "Evening")),
+            ("Ctrl + F", &ctrl_f, |test| test.app.view == Page::Search),
+            ("an artist", &|test| {
+                let artist = only(&settled(test), "Artist 2").center();
+                test.click(artist);
+            }, |test| test.app.view == Page::Artist),
+            ("back", &|test| {
+                test.app.history.push(Loc::Search);
+                test.press(place(test, "wall").center(), PointerButton::Extra1);
+            }, |test| test.app.view == Page::Search),
+            ("forward", &|test| {
+                test.app.forward_history.push(Loc::Search);
+                test.press(place(test, "wall").center(), PointerButton::Extra2);
+            }, |test| test.app.view == Page::Search),
+        ];
+        for (way, go, is_there) in ways {
+            let mut test = opened(flood(WINDOW));
+            go(&mut test);
+            assert!(!test.app.wall.is_open && is_there(&test), "{way}");
+            settled(&mut test);
+            assert_eq!(test.app.wall.t, 0.0, "{way}");
+        }
+
+        let mut test = opened(board(WINDOW));
+        ctrl_f(&mut test);
+        assert!(!test.app.wall.is_open, "the search field is in the view");
+        settled(&mut test);
+        test.frame(vec![Event::Text("neon".into())]);
+        assert_eq!(test.app.search_query, "neon");
+    }
+
+    #[test]
+    fn a_search_from_before_does_not_close_the_wall() {
+        let mut test = flood(WINDOW);
+        test.app.search_query = "neon".into();
+        test.app.search_pending = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        test.app.open_wall();
+        settled(&mut test);
+        assert!(test.app.wall.is_open);
+    }
+
+    #[test]
+    fn the_wall_goes_with_the_account_and_the_look_of_winamp() {
+        let mut test = opened(flood(WINDOW));
+        test.app.logout();
+        assert!(!test.app.wall.is_open && test.app.wall.t == 0.0);
+        settled(&mut test);
+
+        let mut test = opened(flood(WINDOW));
+        let ctx = test.ctx.clone();
+        test.app.enter_winamp(&ctx);
+        assert!(!test.app.wall.is_open && test.app.wall.t == 0.0);
+
+        let mut test = opened(flood(WINDOW));
+        test.pick(read(BOARD).unwrap());
+        test.wait_for_fonts();
+        let drawn = settled(&mut test);
+        assert!(test.app.wall.is_open);
+        let title = on_wall(&test, &drawn, "Playlists");
+        assert!(title.height() < 40.0 && title.top() > place(&test, "tools").bottom(), "in the size of the new theme: {title:?}");
+    }
+
+    #[test]
+    fn the_detail_view_lies_over_the_wall() {
+        let mut test = opened(flood(WINDOW));
+        let f = || Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        test.frame(vec![f()]);
+        assert!(test.app.now_open && test.app.wall.is_open);
+        assert!(!settled(&mut test).contains("New playlist"));
+        test.frame(vec![f()]);
+        assert!(!test.app.now_open && test.app.wall.is_open);
+        assert!(settled(&mut test).contains("New playlist"));
+    }
+
+    #[test]
+    fn the_page_below_the_wall_gets_no_clicks() {
+        for opens in [false, true] {
+            let mut test = flood(WINDOW);
+            test.open_songs(40);
+            test.app.playlists = lists(60);
+            settled(&mut test);
+            let page = place(&test, "content");
+            test.app.open_wall();
+            if opens {
+                test.step = 0.01;
+                test.frame(vec![]);
+            } else {
+                settled(&mut test);
+            }
+            asked(&mut test);
+            let gap = pos2(page.left() + tiles(place(&test, "cover").right() - page.left(), WINDOW.y).1 + 9.0, page.top() + 200.0);
+            for button in [PointerButton::Primary, PointerButton::Secondary] {
+                let drawn = test.press(gap, button);
+                assert!(!drawn.contains("Add to queue"), "the menu of a song");
+            }
+            assert_eq!(test.app.current.as_ref().map(|song| song.id), Some(2));
+            assert!(test.app.wall.is_open && test.app.open_playlist.as_ref().is_some_and(|open| open.uuid == "Morning"));
+            assert!(!asked(&mut test).iter().any(|cmd| matches!(cmd, Cmd::LoadPlaylist { .. })));
+
+            test.step = 0.1;
+            let first = scroll_of(&mut test, "List 1");
+            test.step = 0.01;
+            turn_wheel(&mut test, gap, 60.0);
+            test.step = 0.1;
+            let moved = first - scroll_of(&mut test, "List 1");
+            assert!((moved - 60.0).abs() < 1.0, "it moved by {moved}");
+            test.app.close_wall();
+            let drawn = settled(&mut test);
+            only(&drawn, "Song 1");
+        }
+    }
+
+    #[test]
+    fn a_button_of_the_page_is_dead_while_the_wall_opens() {
+        let mut test = flood(WINDOW);
+        let refresh = only(&settled(&mut test), "Refresh").center();
+        let reloads = |test: &mut TestApp| {
+            asked(test);
+            test.click(refresh);
+            asked(test).iter().any(|cmd| matches!(cmd, Cmd::LoadUser))
+        };
+        assert!(reloads(&mut test));
+        test.step = 0.01;
+        test.app.open_wall();
+        test.frame(vec![]);
+        assert!(!reloads(&mut test) && test.app.wall.t < 1.0);
+    }
+
+    #[test]
+    fn a_wheel_turned_while_the_wall_opens_does_not_scroll_the_page() {
+        let mut test = flood(WINDOW);
+        test.open_songs(40);
+        let before = only(&settled(&mut test), "Song 3").top();
+        let at = place(&test, "content").center();
+        test.app.open_wall();
+        test.step = 0.005;
+        test.frame(vec![Event::PointerMoved(at)]);
+        test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -200.0), modifiers: Modifiers::NONE }]);
+        for _ in 0..30 {
+            test.frame(vec![]);
+        }
+        assert!(test.app.wall.t < 1.0, "it is still on its way");
+        test.step = 0.1;
+        settled(&mut test);
+        test.app.close_wall();
+        assert_eq!(only(&settled(&mut test), "Song 3").top(), before);
+    }
+
+    #[test]
+    fn a_closing_wall_leaves_the_clicks_to_the_page() {
+        let mut test = flood(WINDOW);
+        test.open_songs(4);
+        test.app.playlists = lists(40);
+        let song = only(&settled(&mut test), "Song 4").center();
+        let mut test = opened(test);
+        test.app.close_wall();
+        test.step = 0.01;
+        test.frame(vec![]);
+        let drawn = test.press(song, PointerButton::Secondary);
+        assert!(test.app.wall.t > 0.0, "it can still be seen");
+        assert!(drawn.contains("Add to queue"), "the menu of the song");
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("Morning"));
+    }
+
+    #[test]
+    fn a_thousand_playlists_draw_only_what_can_be_seen() {
+        let mut test = flood(WINDOW);
+        test.open_songs(4);
+        settled(&mut test);
+        asked(&mut test);
+        test.app.wall = Wall { is_open: true, t: 1.0 };
+        test.app.playlists = lists(1000);
+        let mut seen = std::collections::BTreeSet::new();
+        for scrolled in [0.0, 20_000.0] {
+            if scrolled > 0.0 {
+                let at = place(&test, "wall").center();
+                turn_wheel(&mut test, at, scrolled);
+            }
+            asked(&mut test);
+            test.app.requested.clear();
+            let drawn = test.frame(vec![]);
+            let wall = place(&test, "wall");
+            let (per_row, _) = tiles(place(&test, "cover").right() - place(&test, "content").left(), WINDOW.y);
+            // The place in the grid: the liked songs come first.
+            let visible: Vec<usize> = squares(&drawn).iter().filter(|cover| cover.intersect(wall).is_positive()).map(|cover| cover.top() as usize).collect();
+            let names: Vec<usize> = (1..=1000).filter(|n| drawn.texts(&format!("List {n}")).iter().any(|text| wall.contains(text.center()))).collect();
+            assert!(!names.is_empty() && visible.len() <= 8 * per_row, "{} covers are drawn", visible.len());
+            let rows = (names[0] / per_row).saturating_sub(2)..=names[names.len() - 1] / per_row + 2;
+            let covers: Vec<usize> = asked(&mut test).iter().filter_map(|cmd| match cmd {
+                Cmd::Image(url) => url.strip_prefix("https://covers.test/")?.parse().ok(),
+                _ => None,
+            }).collect();
+            assert!(names.iter().all(|n| covers.contains(n)), "{names:?} are seen, {covers:?} asked for");
+            assert!(covers.iter().all(|n| rows.contains(&(n / per_row))), "{covers:?} for the rows {rows:?}");
+            let before_and_after = [names[0].saturating_sub(per_row).max(1), names[names.len() - 1] + per_row];
+            assert!(before_and_after.iter().all(|n| covers.contains(n)), "{before_and_after:?} of {covers:?}");
+            seen.insert(names[0]);
+        }
+        assert_eq!(seen.len(), 2, "it did not scroll");
+    }
+
+    #[test]
+    fn an_open_wall_leaves_no_hole_of_what_it_covers() {
+        let mut test = flood(WINDOW);
+        test.app.playlists = lists(60);
+        let mut urls: Vec<String> = test.app.playlists.iter().filter_map(Playlist::cover_url).collect();
+        urls.extend(song(2).cover_url(320));
+        urls.extend(song(2).cover_url(750));
+        for url in urls {
+            let texture = test.ctx.load_texture(url.clone(), ColorImage::new([1, 1], Color32::RED), TextureOptions::LINEAR);
+            test.app.textures.insert(&url, texture, 4);
+        }
+        settled(&mut test);
+        let holes = |test: &TestApp| test.app.flooded.holes.iter().map(|hole| hole.rect.intersect(hole.clip)).filter(|hole| hole.is_positive()).collect::<Vec<_>>();
+        let cover = place(&test, "cover");
+        let is_cover = |hole: &Rect| (hole.center() - cover.center()).length() < 1.0;
+        assert!(holes(&test).iter().any(is_cover));
+
+        let mut test = opened(test);
+        let wall = place(&test, "wall");
+        turn_wheel(&mut test, wall.center(), 90.0);
+        let drawn = test.frame(vec![]);
+        let seen = holes(&test);
+        assert!(!seen.iter().any(is_cover));
+        let (per_row, side) = tiles(cover.right() - place(&test, "content").left(), WINDOW.y);
+        assert!(seen.len() >= 2 * per_row && seen.iter().all(|hole| wall.contains_rect(*hole) && hole.width() <= side + 1.0), "{seen:?}");
+        let head = on_wall(&test, &drawn, "New playlist");
+        assert!(seen.iter().all(|hole| hole.top() > head.bottom()), "a cover that is scrolled away: {seen:?}");
+        assert!(seen.iter().any(|hole| hole.height() < side - 5.0), "one that is cut: {seen:?}");
+        assert!(!drawn.contains("Refresh"), "the page is still drawn");
+    }
+
+    #[test]
+    fn the_wall_comes_and_goes_in_a_quarter_of_a_second() {
+        let mut test = flood(WINDOW);
+        test.app.playing = false;
+        settled(&mut test);
+        test.step = 0.02;
+        test.app.open_wall();
+        let mut before = 0.0;
+        for frame in 1..=14 {
+            let drawn = test.frame(vec![]);
+            let t = test.app.wall.t;
+            assert!(t > before || t == 1.0, "{t} after {before}");
+            assert!(t < 1.0 || frame >= 11, "open after {frame} frames");
+            assert!(t == 1.0 || drawn.repaint.as_secs_f32() < 0.05);
+            before = t;
+        }
+        assert_eq!(before, 1.0);
+        let drawn = settled(&mut test);
+        assert!(drawn.repaint.as_secs_f32() > 0.2, "an open wall is still drawn all the time: {:?}", drawn.repaint);
+        test.app.close_wall();
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        let middle = test.app.wall.t;
+        assert!(middle > 0.2 && middle < 0.8);
+        test.app.open_wall();
+        test.frame(vec![]);
+        assert!(test.app.wall.t > middle && test.app.wall.t < middle + 0.2, "it turns around where it is");
+    }
+
+    #[test]
+    fn the_open_playlist_is_heavier_and_the_playing_one_has_bars() {
+        let mut test = flood(WINDOW);
+        test.open_songs(3);
+        test.app.playing_from = Some("Evening".into());
+        let mut test = opened(test);
+        let drawn = test.frame(vec![]);
+        let wall = place(&test, "wall");
+        let font = |label: &str| drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if text.galley.text() == label && wall.contains(text.pos) => Some(text.galley.job.sections[0].format.font_id.family.clone()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(font("Morning"), crate::ui::strong_family());
+        assert_ne!(font("Evening"), crate::ui::strong_family());
+        let mut bars = |name: &str| {
+            let cover = cover_of(&mut test, name);
+            let drawn = test.frame(vec![]);
+            drawn.shapes.iter().filter(|clipped| matches!(&clipped.shape, Shape::Rect(bar) if bar.rect.width() < 5.0 && cover.contains_rect(bar.rect))).count()
+        };
+        assert_eq!(bars("Evening"), 5);
+        assert_eq!(bars("Morning"), 0);
+    }
+
+    #[test]
+    fn an_empty_wall_says_why() {
+        let mut test = flood(WINDOW);
+        test.app.playlists.clear();
+        let mut test = opened(test);
+        assert!(settled(&mut test).contains("You have no playlists yet"));
+        test.app.playlists_loading = true;
+        let drawn = settled(&mut test);
+        assert!(drawn.contains("Loading playlists…") && !drawn.contains("You have no playlists yet"));
+        test.app.playlists_loading = false;
+        test.app.offline = true;
+        assert!(settled(&mut test).contains("Nothing is downloaded yet"));
+        test.app.offline = false;
+        test.app.downloads.sign_in(1);
+        test.app.library_downloads = true;
+        assert!(settled(&mut test).contains("Nothing is downloaded yet"));
+        test.app.library_downloads = false;
+        test.app.playlists = lists(1);
+        let drawn = settled(&mut test);
+        assert!(!drawn.contains("yet") && !drawn.contains("Loading"));
+    }
+
+    #[test]
+    fn the_wall_fits_in_every_window() {
+        let long = "All the songs that I wanted to hear again before the end of the year".repeat(3);
+        let names = [long.as_str(), "", "🎧 🌊", "أغاني الصيف", "夜に駆ける", "two\nlines"];
+        for window in [WINDOW, vec2(1920.0, 1080.0), vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(480.0, 800.0), vec2(480.0, 300.0)] {
+            for (theme, mut test) in [("Flood", flood(window)), ("Board", board(window))] {
+                test.app.downloads.sign_in(1);
+                test.app.playlists = names.iter().map(|name| Playlist { uuid: format!("u{name}"), title: (*name).into(), ..Default::default() }).collect();
+                let mut test = opened(test);
+                let drawn = settled(&mut test);
+                let wall = place(&test, "wall");
+                let texts: Vec<(String, Rect)> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if wall.expand(4.0).contains_rect(clipped.clip_rect) => Some((text.galley.text().to_owned(), text.visual_bounding_rect().intersect(clipped.clip_rect))),
+                    _ => None,
+                }).filter(|(_, rect)| rect.is_positive()).collect();
+                assert!(texts.len() >= 4, "{theme} in {window:?}: {texts:?}");
+                for (i, (text, rect)) in texts.iter().enumerate() {
+                    assert!(rect.right() <= wall.right() + 0.5 && rect.left() >= wall.left() - 0.5, "{theme} in {window:?}: {text:?} at {rect:?} leaves {wall:?}");
+                    for (other, over) in &texts[i + 1..] {
+                        let shared = rect.intersect(*over);
+                        assert!(!(shared.width() > 1.0 && shared.height() > 1.0), "{theme} in {window:?}: {text:?} and {other:?} lie on each other");
+                    }
+                }
+                let close = drawn.texts(icons::X);
+                let close = close.iter().find(|close| wall.contains_rect(**close)).unwrap_or_else(|| panic!("{theme} in {window:?}: nothing closes the wall"));
+                test.click(close.center());
+                assert!(!test.app.wall.is_open, "{theme} in {window:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_of_the_app_leaves_close_free() {
+        // Controls this narrow have no room for a menu.
+        let mut test = themed("columns = [\"56\", \"1fr\"]\nrows = [\"1fr\", \"60\"]\nlayout = \"nav content\\ncontrols .\"\n[main.controls]\nbuttons = [\"play\"]");
+        for window in [WINDOW, vec2(480.0, 300.0)] {
+            test.window = window;
+            test.app.wall = Wall::default();
+            test.app.open_wall();
+            let drawn = settled(&mut test);
+            let (more, close) = (only(&drawn, icons::DOTS_THREE), only(&drawn, icons::X));
+            assert!(!more.expand(10.0).intersects(close), "{more:?}, {close:?}");
+            test.click(close.center());
+            assert!(!test.app.wall.is_open, "in {window:?}");
+        }
+    }
+
+    #[test]
+    fn only_playlists_is_heavier_in_the_nav_while_the_wall_is_open() {
+        let mut test = opened(flood(WINDOW));
+        let nav = place(&test, "nav");
+        let drawn = test.frame(vec![]);
+        let heavy: Vec<String> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if nav.contains(text.pos) && text.galley.job.sections[0].format.font_id.family == crate::ui::strong_family() => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        assert_eq!(heavy, ["Playlists"]);
+    }
+
+    #[test]
+    fn the_liked_songs_come_first_on_the_wall() {
+        let mut test = opened(flood(WINDOW));
+        let covers = ["Liked Songs", "Morning", "Evening"].map(|name| cover_of(&mut test, name));
+        assert!(covers.windows(2).all(|two| two[0].right() < two[1].left() && two[0].top() == two[1].top()), "{covers:?}");
+        test.click(covers[0].left_top() + Vec2::splat(20.0));
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some(LIKED_UUID));
+    }
+}

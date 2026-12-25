@@ -225,7 +225,7 @@ The options and their values:
 | `content` | `rows` | `"text"`: song rows as in Glass. `"covers"`: lower rows with smaller covers. | `"text"` |
 | `content` | `size` | The size of the page's name, from 1 to 64 points. With a `size`, the pages also adapt when their area is narrow. | 25 points |
 | `nav` | `style` | `"covers"`: the library with its covers. `"text"`: words, without covers or icons. | `"covers"` |
-| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library in a drawer, `"library"` is the names of its first five playlists. Only for `style = "text"`. | All of them in this order |
+| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library as a wall of covers over the page, with the `cover` and `lyrics` beside it if they fit under it whole; `"library"` is the names of its first five playlists. Only for `style = "text"`. | All of them in this order |
 | `time` | `follow` | `"flood"`: the time moves with the front of [the flood](#the-flood), inside its area | It stays in its place |
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
@@ -468,7 +468,7 @@ A design does not need a place for everything. The functions that it leaves out,
 
 The "…" button is part of `controls`. If it has no room there, its entries are in the settings menu, or under a "…" tile in the top right corner if the view has no `settings`.
 
-Two keys work in every theme: Ctrl + , opens the settings, and F opens or closes the detail view while a song is loaded. Esc closes one thing per press: first a menu or dialog, then the drawer, then the detail view.
+Two keys work in every theme: Ctrl + , opens the settings, and F opens or closes the detail view while a song is loaded. Esc closes one thing per press: first a menu or dialog, then the drawer, then the detail view, then the wall of playlists.
 
 ### Problems and limits
 
