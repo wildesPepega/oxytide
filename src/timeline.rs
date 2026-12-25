@@ -341,20 +341,15 @@ impl View {
             shared.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, way)| way)
         });
         if let Some(row) = self.row {
-            let way = if self.moved_at.is_some() {
-                // one point in: a row that was dragged to a song may end a hair before it
-                let left = row + f64::from(self.points_per_second().recip());
-                before.spans.iter().rfind(|span| span.start <= left).or_else(|| before.spans.first()).and_then(way)
-            } else {
-                shown_way
-            };
-            self.row = Some(way.map_or_else(
-                || {
-                    self.moved_at = None;
-                    after.own_place()
-                },
-                |way| row + way,
-            ));
+            // a moved row stays with its left song; one point in, because a drag to a song may end a hair before it
+            let left = row + f64::from(self.points_per_second().recip());
+            let left = before.spans.iter().rfind(|span| span.start <= left).or_else(|| before.spans.first());
+            let held = self.moved_at.and_then(|_| left.and_then(way));
+            if held.is_none() {
+                self.moved_at = None;
+            }
+            // else the picture stays and the row glides to its own place
+            self.row = Some(held.or(shown_way).map_or_else(|| after.own_place(), |way| row + way));
         }
         self.shown = self.shown.zip(shown_way).map(|(shown, way)| shown + way);
         self.chased = self.chased.zip(shown_way).map(|(time, way)| time + way);
@@ -865,11 +860,60 @@ mod tests {
         view.step(1.0 / 60.0, &now, &after, zooms);
         assert!(close(left_of(&view, &after, 4, &now, zooms), start));
 
-        // the song at the left end is gone, so the row is at its own place
+        // the song at the left end is gone: the picture stays and the row glides to its own place
         let without = queue(&[2, 3, 5, 6], 1);
+        let third = left_of(&view, &after, 3, &now, zooms);
         view.follow_song(&after, &without);
-        view.step(1.0 / 60.0, &now, &without, zooms);
-        assert!(close(left_of(&view, &without, 2, &now, zooms), start));
+        assert!(close(left_of(&view, &without, 3, &now, zooms), third));
+        assert!(view.step(1.0 / 60.0, &now, &without, zooms));
+        let zooms = self::zooms(WIDTH, &without, None);
+        settle(&mut view, &now, &without, zooms);
+        assert!(close(left_of(&view, &without, 2, &now, zooms), 46.08));
+    }
+
+    #[test]
+    fn a_click_far_ahead_on_a_moved_row_does_not_jump() {
+        let all: Vec<u64> = (1..=40).collect();
+        // song 2 plays and song 20 stands at the left end; a click on song 22, and one on song 20
+        for clicked in [22, 20] {
+            let before = queue(&all, 1);
+            let after = queue(&all[clicked - 2..], 1);
+            let visible = &all[clicked - 2..clicked + 7];
+            let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now(10.0), &before);
+            let places = |view: &View, axis: &Axis, now: &Now, zooms: Zooms| {
+                visible.iter().map(|&id| left_of(view, axis, id, now, zooms)).collect::<Vec<_>>()
+            };
+            let drag = left_of(&view, &before, 20, &now(10.0), zooms) - left_of(&view, &before, 1, &now(10.0), zooms);
+            view.move_row(-drag, 0.0, &before);
+            assert!(close(left_of(&view, &before, 20, &now(10.0), zooms), 46.08));
+            let mut last = places(&view, &before, &now(10.0), zooms);
+
+            view.follow_song(&before, &after);
+            let is = places(&view, &after, &now(0.0), zooms);
+            assert!(last.iter().zip(&is).all(|(a, b)| close(*a, *b)), "{clicked}: {last:?} to {is:?}");
+            last = is;
+
+            let zooms = self::zooms(WIDTH, &after, None);
+            let way = (last[0] - 46.08).abs();
+            // within the four seconds of the drag, then after them
+            for clock in [1.0, 10.0] {
+                for frame in 0.. {
+                    let now = Now { clock, ..now(f64::from(frame) / 60.0) };
+                    let moves = view.step(1.0 / 60.0, &now, &after, zooms);
+                    let is = places(&view, &after, &now, zooms);
+                    assert!(last.iter().zip(&is).all(|(a, b)| (a - b).abs() < way * 0.2), "{clicked}, {clock}: {last:?} to {is:?}");
+                    last = is;
+                    assert!(frame < 600, "{clicked}");
+                    if !moves {
+                        break;
+                    }
+                }
+                // a row whose left song went with the click counts as not moved and goes home at once;
+                // one that still has it stays for its four seconds
+                let home = if clicked == 22 || clock > 4.0 { 0 } else { 1 };
+                assert!((last[home] - 46.08).abs() < 0.5, "{clicked}, {clock}: {last:?}");
+            }
+        }
     }
 
     #[test]
