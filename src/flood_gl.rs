@@ -87,7 +87,7 @@ impl Painter {
 impl Shared {
     fn draw(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo, frame: &Frame) {
         let [width, height] = info.screen_size_px.map(|side| i32::try_from(side).unwrap_or(0));
-        if self.state == State::Failed || width == 0 || height == 0 || frame.mesh.is_empty() {
+        if self.state == State::Failed || width == 0 || height == 0 {
             return;
         }
         #[cfg(debug_assertions)]
@@ -96,21 +96,29 @@ impl Shared {
         if let Some(folder) = &pictures {
             keep_picture(gl, [width, height], &folder.join("before.rgba"));
         }
-        match self.try_draw(gl, [width, height], info.pixels_per_point, frame) {
-            Ok(()) => self.state = State::Works,
-            Err(why) => {
-                if !self.said.contains(&why) {
-                    log::warn!("could not draw the flood: {why}");
-                    self.said.push(why);
-                }
-                if self.state == State::Untried {
-                    (self.state, self.gpu) = (State::Failed, None);
-                }
-            }
-        }
+        let result = self.try_draw(gl, [width, height], info.pixels_per_point, frame);
+        self.learn(result);
         #[cfg(debug_assertions)]
         if let Some(folder) = &pictures {
             keep_picture(gl, [width, height], &folder.join("after.rgba"));
+        }
+    }
+
+    fn learn(&mut self, result: Result<(), String>) {
+        let Err(why) = result else {
+            self.state = State::Works;
+            return;
+        };
+        if !self.said.contains(&why) {
+            log::warn!("could not draw the flood: {why}");
+            self.said.push(why);
+        }
+        if self.state == State::Untried {
+            (self.state, self.gpu) = (State::Failed, None);
+        }
+        if let Some(gpu) = &mut self.gpu {
+            // the copy can be what failed: the next frame makes it anew
+            gpu.size = [0, 0];
         }
     }
 
@@ -305,3 +313,46 @@ void main() {
     o_color = vec4(mix(u_flood_light, u_flood_dark, share) * inside, inside);
 }
 ";
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+
+    /// Something is in the graphics card, for a window of this size.
+    fn shared(state: State) -> Shared {
+        let name = NonZeroU32::MIN;
+        let gpu = Gpu {
+            program: glow::NativeProgram(name),
+            vertices: glow::NativeVertexArray(name),
+            points: glow::NativeBuffer(name),
+            painted: glow::NativeTexture(name),
+            size: [1440, 900],
+            edge: glow::NativeTexture(name),
+        };
+        Shared { state, gpu: Some(gpu), ..Default::default() }
+    }
+
+    #[test]
+    fn a_driver_that_fails_at_first_is_not_asked_again() {
+        let mut shared = shared(State::Untried);
+        shared.learn(Err("no shaders".into()));
+        assert!(shared.state == State::Failed && shared.gpu.is_none());
+
+        let mut shared = self::shared(State::Untried);
+        shared.learn(Ok(()));
+        shared.learn(Err("out of memory".into()));
+        shared.learn(Err("out of memory".into()));
+        assert_eq!((shared.state, shared.said.len()), (State::Works, 1));
+    }
+
+    #[test]
+    fn a_texture_that_failed_is_made_again() {
+        let mut shared = shared(State::Works);
+        shared.learn(Ok(()));
+        assert_eq!(shared.gpu.as_ref().unwrap().size, [1440, 900]);
+        shared.learn(Err("out of memory".into()));
+        assert_eq!(shared.gpu.unwrap().size, [0, 0]);
+    }
+}

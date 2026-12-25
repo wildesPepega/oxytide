@@ -593,6 +593,7 @@ pub fn spinner(ui: &mut Ui) -> Response {
 /// Looks like egui's own, which draws at full speed wherever it is.
 pub fn small_spinner(ui: &mut Ui, size: f32, color: Color32) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator));
     if !is_hidden(ui.ctx()) && ui.is_rect_visible(rect) {
         repaint_in(ui.ctx(), Duration::ZERO);
         let time = ui.input(|input| input.time);
@@ -610,7 +611,7 @@ pub fn small_spinner(ui: &mut Ui, size: f32, color: Color32) -> Response {
 /// Everything that paints a cover into a view calls this, with where exactly it lies: the flood leaves
 /// the cover its colours.
 pub fn note_cover(ui: &Ui, rect: Rect, radius: egui::CornerRadius) {
-    if look().is_flooded && ui.layer_id() == egui::LayerId::background() {
+    if look().is_flooded && ui.layer_id() == egui::LayerId::background() && ui.opacity() > 0.0 {
         let hole = Hole { rect, radius: f32::from(radius.nw), clip: ui.clip_rect() };
         ui.data_mut(|data| data.get_temp_mut_or_default::<Vec<Hole>>(covers_id()).push(hole));
     }
@@ -1438,6 +1439,18 @@ mod theme_tests {
         apply_visuals(&ctx);
         set_look(Look::glass(Song::default()));
         assert_eq!(ctx.style().visuals.widgets.open.bg_stroke, Stroke::new(1.0_f32, Color32::RED));
+    }
+
+    #[test]
+    fn a_spinner_says_what_it_is() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+        let mut own = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| own = Some(spinner(ui).id));
+        });
+        let kind = ctx.viewport(|viewport| viewport.prev_pass.widgets.info(own.unwrap()).map(|info| info.typ));
+        assert_eq!(kind, Some(egui::WidgetType::ProgressIndicator));
     }
 
     #[test]

@@ -192,6 +192,14 @@ impl Audio {
         Self { tx: mpsc::channel().0, rx: mpsc::channel().1 }
     }
 
+    /// Reports this and nothing else.
+    #[cfg(test)]
+    pub fn that_says(event: AudioEv) -> Self {
+        let (events, rx) = mpsc::channel();
+        events.send(event).unwrap();
+        Self { tx: mpsc::channel().0, rx }
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }

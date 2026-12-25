@@ -1201,6 +1201,7 @@ impl App {
                     self.duration = duration;
                     self.position = 0.0;
                     self.position_at = Instant::now();
+                    self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
                     self.now_signal = Some(Signal { codec, rate, channels, bits, loudness, out_rate, out_format });
@@ -1626,6 +1627,7 @@ impl App {
         // a song that is picked up again shows its old position while it loads, not 0:00
         self.position = self.start_seek.unwrap_or(0.0);
         self.position_at = Instant::now();
+        self.forget_seek();
         self.duration = f64::from(track.duration);
         if self.jam.is_none() {
             self.playing = play;
@@ -4111,7 +4113,10 @@ impl App {
 
         // the parts come in one after the other
         let age = self.rewind_since.elapsed().as_secs_f32();
-        let appear = |i: f32| ((age - i * 0.25) / 0.45).clamp(0.0, 1.0);
+        let grow = |i: f32| ((age - i * 0.25) / 0.45).clamp(0.0, 1.0);
+        // a picture that is half there would be a dark square in the flood
+        let is_flooded = look().is_flooded;
+        let appear = |i: f32| if is_flooded { grow(i).ceil() } else { grow(i) };
         if age < 3.5 {
             ui::repaint_in(ui.ctx(), Duration::ZERO);
         }
@@ -4195,7 +4200,7 @@ impl App {
         ui.scope(|ui| {
             ui.multiply_opacity(appear(4.0));
             section_title(ui, "Month by month");
-            if let Some(m) = month_bars(ui, &rewind, self.rewind_month, appear(4.0)) {
+            if let Some(m) = month_bars(ui, &rewind, self.rewind_month, grow(4.0)) {
                 self.rewind_month = if self.rewind_month == Some(m) { None } else { Some(m) };
             }
             if let Some(month) = self.rewind_month.and_then(|m| rewind.months.iter().find(|x| x.month == m)) {
