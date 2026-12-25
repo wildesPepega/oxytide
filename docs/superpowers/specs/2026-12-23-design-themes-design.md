@@ -274,10 +274,17 @@ Settled while planning step 5:
 
 - The waveform that builds up while a song plays comes from the decoder of the
   playing song. It costs no traffic and is kept in every theme.
+- Playback has priority, and this is what that means: the loader starts only
+  while every stream that plays or is fetched ahead for the next song has 3 MiB
+  waiting beyond the decoder, or all of its file. When one falls below 2 MiB,
+  the loader stops and closes its connection. It tries that song again when
+  playback is ahead again, three times at most.
 - The loader asks TIDAL for the lowest quality only. If that fails, it does not
   fall back to a better one, and it does not try that song again in this run.
   It is one stream request per song, like the one the app sends when the pointer
-  rests on a song.
+  rests on a song. If TIDAL refuses a request (429 or 403), nothing is asked for
+  during the next 15 minutes, and after a second refusal nothing for the rest of
+  the run.
 - The loader uses a quarter of one processor core. Songs longer than 20 minutes
   and songs without a length are not loaded.
 - On the queue level, saved songs in view are read from disk as well.
@@ -710,7 +717,11 @@ Step 5 adds two limits. The target has at most 2.4 million pixels (about 86 MB);
 a larger relief is drawn smaller and stretched, which only reaches 4K windows.
 And the relief steps down by itself: if frames come later than 22 ms while 60 a
 second are asked for, it draws 44 × 44 blocks, then drops the multisampling.
-A target that is not complete goes the same way before the cover stands flat.
+Late frames can come from a busy machine, so an opening of the detail view at
+least 5 minutes later tries the better level again; if that fails at once, the
+wait doubles, up to an hour. A target that is not complete goes the same way
+down, stays there until the window is opened anew, and in the end the cover
+stands flat.
 
 **Stretched words.** Take the triangles of the laid-out text and scale their `x`.
 While zooming, scale them too instead of laying out the text at every size,
@@ -788,9 +799,10 @@ slightly more than today's full-screen player, which would need 2.3 to 2.5 % at 
 frames per second. The detail view only comes out ahead because it draws less
 often. The probe has fewer controls than the finished views will have, and we have
 not tried slower graphics cards. An integrated one has to be measured before
-step 5. The probe's machine has none switched on, so step 5 measures on one
-before its first pull request if it can be had, and otherwise says in that pull
-request that the relief's step-down was only tried on a software renderer.
+step 5. The probe's machine has none switched on. The measurement does not hold
+step 5 up: it is done at any time before the first pull request of step 5 if
+such a card is there by then, and otherwise that pull request says that the
+relief's step-down was only tried on a software renderer.
 
 - **Colour swap.** Plain areas on both sides of the front are correct to within 2
   of 255 at 100 % and 150 % interface size and during a song change. The edges of

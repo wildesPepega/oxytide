@@ -94,7 +94,7 @@ Each has its price if it turns out wrong. Those marked ★ are the ones the user
    the queue level, which cost no traffic. The other songs of the queue are plain blocks until they
    play. Price: the queue level looks emptier than the mockup. `envelope::AHEAD` is the one number to
    raise; each further song costs about 2.7 MB and one stream request to TIDAL.
-4. **The loader asks for `LOW` and nothing else.** `stream_info_from` (src/tidal.rs:1215–1260) goes on
+4. **The loader asks for `LOW` and nothing else.** `stream_info_from` (src/tidal.rs:1241–1258) goes on
    to better qualities when a lower one fails, which would pull a lossless file for a picture. The
    loader's request fails instead and the waveform grows while playing. It never uses the `Prepared`
    cache (src/net.rs:599–614), whose entries are for playing. Price: a song without a `LOW` stream has
@@ -102,7 +102,9 @@ Each has its price if it turns out wrong. Those marked ★ are the ones the user
 5. **The loader takes a quarter of one core.** It sleeps three times as long as each piece of decoding
    took. A song of four minutes is ready after a few seconds. Songs longer than 20 minutes are not
    loaded (a one-hour mix is 43 MB at 96 kbit/s). A failure is not tried again for that song in this
-   run. Price: mixes only ever show what was heard.
+   run. If TIDAL refuses a request (429 or 403), no waveform is asked for during the next 15 minutes,
+   and after a second refusal none for the rest of the run. Price: mixes only ever show what was
+   heard, and one song that TIDAL refuses for its own reasons costs the others 15 minutes.
 6. **Loudness is the RMS of 10 ms, stored as one byte:** `1 + round(254 · sqrt(min(rms / 0.5, 1)))`,
    and 0 means "not known". No scaling per song, so a quiet song has low bars. Price: very quiet
    recordings look flat; scaling by the stream's replay gain would be the next step.
@@ -149,9 +151,13 @@ Each has its price if it turns out wrong. Those marked ★ are the ones the user
     relief there.
 18. ★ **The relief steps down by itself.** Three rungs: 88 blocks with 4× multisampling, 44 blocks
     with it, 44 without. While the window has `Sight::Full` and frames are asked for 1/60 s apart, a
-    median gap above 22 ms over 120 frames moves one rung down, never up before the window is opened
-    anew. If the target is incomplete or OpenGL reports an error, the next rung is tried; after the
-    last one the cover is flat. Price: a 30 Hz screen gets 44 blocks though it could draw 88.
+    median gap above 22 ms over 120 frames moves one rung down. Late frames can have another cause,
+    such as a build on all cores, so an opening of the detail view at least 5 minutes after the step
+    tries the higher rung again. If that one is too slow again within 10 seconds, the wait doubles, up
+    to an hour; a weak card then stutters for two seconds a few times a day. If the target is
+    incomplete or OpenGL reports an error, the next rung is tried and stays until the window is opened
+    anew; after the last one the cover is flat. Price: a 30 Hz screen gets 44 blocks and tries 88 now
+    and then.
 19. **Shaders are compiled when a theme with a `relief` is first drawn,** in the main view, so the
     opening does not start with a stutter.
 20. **Calm slows the timeline's frames to its speed.** With Calm only the timeline moves. A frame is
@@ -164,15 +170,26 @@ Each has its price if it turns out wrong. Those marked ★ are the ones the user
 22. **Integrated graphics.** This machine has only the RTX 4090 switched on. What is judged without
     one: correctness on Mesa's software renderer (stricter GLSL than NVIDIA's, framebuffer
     completeness, both rungs), and the arithmetic (232,000 vertices per frame, 0.6 to 1.6 million
-    multisampled pixels). What needs one: the real frame time. Task 11 measures on the processor's
-    Radeon if the user switches it on, and otherwise says in the pull request that decision 18 is
-    untested on real hardware.
+    multisampled pixels). What needs one: the real frame time. That measurement holds nothing up. It
+    can be done at any time before the pull request of Part A, on the processor's Radeon if it is
+    switched on by then. If it is not, Task 11 skips it without asking and the pull request says that
+    decision 18 is untested on real hardware.
 23. **Demo mode** has made-up waveforms for every song and made-up word times for its lyrics;
     `OXYTIDE_DEMO_LYRICS=lines` drops the word times so that pictures of the line mode can be taken.
     With `OXYTIDE_DEMO_STREAM` the loader reads the local test stream like a real one.
 24. **What the relief does not do.** Animated covers, the reflection, the foil sheen and the cover
     effect belong to `cover` with `effects`. The relief shows the still cover. A song without a cover
     gets the placeholder the cover element uses, as a relief of one colour.
+25. ★ **Playback goes first.** The app hears how far a stream is ahead only while paused
+    (`AudioEv::Buffered`, src/audio/mod.rs:729–746), and the ring between decoder and sound card holds
+    one to two seconds (src/audio/mod.rs:414–415), too little to warn in time. The signal is the
+    stream reader's window: it fetches until it is `AHEAD` = 4 MiB beyond the decoder
+    (src/audio/stream.rs:19, 397) and stays there in normal play. Playback is "fed" once every deck,
+    the playing one and a preloaded one, has 3 MiB ahead or its whole stream, and no longer fed when
+    one of them falls below 2 MiB. Saved songs are always fed. The loader starts only while playback
+    is fed and is stopped, connection included, when it is not. The song stays wanted; after three
+    such stops it is left alone for this run. Price: on a line that hovers around the limit, up to
+    three part downloads of at most 2.7 MB are thrown away per song.
 
 ## What changes outside Flood
 
@@ -211,6 +228,7 @@ Each has its price if it turns out wrong. Those marked ★ are the ones the user
 | `src/theme/parts.rs`, `read.rs`, `reader.rs` | The three elements, `playhead`, their rules | 1 |
 | `src/envelope.rs` (new) | Loudness values of songs: type, meter, store; later the loader | 2, 16 |
 | `src/audio/decode.rs`, `src/audio/mod.rs` | Meter in the decode job, `AudioEv::Envelope` | 3 |
+| `src/audio/stream.rs`, `src/audio/mod.rs` | How far a stream is ahead, `AudioEv::Fed` | 16 |
 | `src/timeline.rs` (new) | Axis, zoom, playhead, bars, what lies under a point. No egui `Ui`. | 4 |
 | `src/lyrics.rs`, `src/model.rs` | Word times, the ribbon of lines, the placing of words | 5 |
 | `src/relief.rs` (new) | Block heights, rings, stance of the covers, rungs, target size | 6 |
@@ -343,11 +361,19 @@ a field `envelopes: envelope::Store`).
   at least one second, and the rest at the end of the stream, to the engine through `Status`. The
   engine sends them with the id of the deck's track; a preloaded deck sends too. The app's handler
   calls `envelopes.put` and nothing else.
+- The meter's rate is that of the decoded packet (`decoded.spec().rate`, decode.rs:342), not the
+  container's `params.sample_rate` that the job plays by (decode.rs:276). A `LOW` stream can be
+  HE-AAC, where the container names 44.1 kHz and symphonia decodes the core at half of that. The loop
+  goes through `fn measure(meter: &mut Option<Meter>, rate: u32, start: f64, stereo: &[f32])`, which
+  makes the meter at the first packet and anew, at the second it has reached, when the rate changes.
 
 - [ ] **Tests:**
   - `src/audio/decode.rs`, `the_decoder_measures_what_it_decodes`: `tests::wav(44_100, 3)` gives pieces
     that cover 0–3 s with the values of its tone; started at 1.5 s, the first piece begins at 1.5 s
     ± 0.01.
+  - `src/audio/decode.rs`, `the_meter_goes_by_the_rate_of_the_packets`: `measure` with ten seconds of
+    packets at 22,050 Hz gives 1,000 values, whatever the container said; a change to 44,100 Hz in
+    the middle goes on at the right second.
   - `src/audio/mod.rs`, `loudness_does_not_wake_a_hidden_window`: `Envelope` is among the quiet events.
   - `src/app/pieces/detail.rs` tests, `what_was_heard_is_kept_for_the_song`:
     `Audio::that_says(AudioEv::Envelope { track_id: 7, from: 0.0, values: vec![9; 100] })` leaves
@@ -456,7 +482,7 @@ a field `envelopes: envelope::Store`).
 ### Task 5: Lyrics on the axis
 
 **Files:** Modify `src/model.rs` (`Lyrics`, 280–283), `src/lyrics.rs`, `src/tidal.rs` (where `Lyrics`
-is built, near 940–1010), `src/demo.rs` (`lyrics()`, 299–329), `src/app.rs` (`Ev::Lyrics`, 1075–1079),
+is built, `lyrics` at 953), `src/demo.rs` (`lyrics()`, 299–329), `src/app.rs` (`Ev::Lyrics`, 1075–1079),
 `src/app/pieces/detail.rs` (`load_track_info` 118–130, `set_timed_lines` 165–172).
 
 **Interfaces:**
@@ -540,9 +566,20 @@ its `ReliefGpu`, and `src/flood_gl.rs` 38–150 and 281–325 for the pattern.
   #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
   pub enum Rung { #[default] Fine, Coarse, Plain }
   impl Rung { pub fn blocks(self) -> u32; pub fn samples(self) -> i32; pub fn lower(self) -> Option<Rung>; }
+  pub const RETRY: f64 = 300.0;
+  pub const LONGEST_RETRY: f64 = 3600.0;
   #[derive(Default)]
-  pub struct Late { /* the last 120 gaps */ }
-  impl Late { pub fn note(&mut self, gap: f32) -> bool; pub fn forget(&mut self); }
+  pub struct Ladder { /* rung, the best rung errors allow, the last 120 gaps, when it stepped down, the wait */ }
+  impl Ladder {
+      /// `None`: the cover stands flat.
+      pub fn rung(&self) -> Option<Rung>;
+      /// The gap before a frame that was asked for 1/60 s after the last one, at `now` seconds.
+      pub fn note(&mut self, gap: f32, now: f64);
+      /// The target was incomplete, or OpenGL reported an error.
+      pub fn failed(&mut self);
+      /// The detail view opens.
+      pub fn opened(&mut self, now: f64);
+  }
 
   #[derive(Clone, Copy, Debug, PartialEq)]
   pub struct Cover { pub center: egui::Pos2, pub size: f32, pub blocks: u32, pub pitch: f32, pub yaw: f32, pub rise: f32 }
@@ -558,14 +595,15 @@ its `ReliefGpu`, and `src/flood_gl.rs` 38–150 and 281–325 for the pattern.
   pub struct Painter(/* Arc<Mutex<…>> */);
   pub struct Frame { pub covers: Vec<(Cover, egui::TextureId)>, pub rings: [f32; RINGS], pub bands: [f32; 8], pub rung: Rung }
   impl Painter {
+      /// `Failed`: the shaders do not compile.
       pub fn state(&self) -> State;
-      pub fn rung(&self) -> Rung;
+      /// Whether a target was incomplete or OpenGL reported an error since the last call.
+      pub fn take_failure(&self) -> bool;
       #[cfg(test)] pub fn set_state(&self, state: State);
       #[cfg(test)] pub fn fail_target(&self);
       /// Compiles the shaders in a paint callback without drawing.
       pub fn prepare(&self, painter: &egui::Painter);
       pub fn paint(&self, painter: &egui::Painter, area: egui::Rect, frame: Frame);
-      pub fn step_down(&self);
       /// Deletes the target; the program stays.
       pub fn free(&self, painter: &egui::Painter);
   }
@@ -585,8 +623,14 @@ its `ReliefGpu`, and `src/flood_gl.rs` 38–150 and 281–325 for the pattern.
 - The painter follows `flood_gl`: state per window, every error said once in the log, `let_go` after
   each draw, `check` before and after. Each cover is drawn into the target at its origin with its own
   viewport, resolved and drawn into the window with premultiplied blending, with framebuffer, viewport
-  and scissor put back as egui had them. An incomplete target or an OpenGL error in a frame calls
-  `step_down` and asks for a redraw; below `Plain` the state is `Failed` and everything is deleted.
+  and scissor put back as egui had them. An incomplete target or an OpenGL error in a frame draws
+  nothing, is noted for `take_failure` and asks for a redraw.
+- The ladder: a median of the last 120 gaps above 22 ms moves one rung down, not below `Plain`, and
+  forgets the gaps. `opened` moves one rung up if late frames and not an error put it down and
+  `RETRY` has passed since; a step down within 10 s of such an opening doubles the wait, up to
+  `LONGEST_RETRY`, and a rung that holds for 10 s sets it back to `RETRY`. `failed` moves one rung
+  down for good, and below `Plain` the rung is `None`. A gap above 0.2 s is a pause and does not
+  count.
   A program that fails to link deletes its shaders (the leak at src/cover3d.rs:1438 is the example of
   what not to copy). Headers come from `cover3d::shader_header` (src/cover3d.rs:1418).
 
@@ -601,10 +645,16 @@ its `ReliefGpu`, and `src/flood_gl.rs` 38–150 and 281–325 for the pattern.
     `min(0.57 h, 0.42 w)`);
     `the_target_is_never_larger_than_allowed` (4,000 × 3,000 gives at most `MOST_PIXELS` with the same
     proportions; 800 × 600 is unchanged; a side of 0 gives `[1, 1]`);
-    `late_frames_step_down_once` (120 gaps of 30 ms answer `true` once; 16.7 ms and 20 ms never; one
-    gap of 2 s among good ones does not).
-  - `src/relief_gl.rs`: `a_failed_target_steps_down_and_then_stands_flat` (with `fail_target`, three
-    `step_down` go `Fine`, `Coarse`, `Plain`, `Failed`); `a_new_painter_is_untried`.
+    `late_frames_step_down_once` (120 gaps of 30 ms give `Coarse`, 240 more give `Plain` and never
+    `None`; 16.7 ms and 20 ms change nothing; one gap of 2 s among good ones does not count);
+    `a_busy_moment_does_not_cost_the_blocks_for_the_day` (late at 0 s: `Coarse`; `opened` at 100 s:
+    `Coarse`; at 301 s: `Fine`, and it stays with good frames);
+    `a_weak_card_is_tried_less_and_less_often` (late again within 10 s of each retry: the retries
+    come after 300, 600, 1,200, 2,400, 3,600 and 3,600 s);
+    `a_failed_target_steps_down_and_then_stands_flat` (three `failed` go `Coarse`, `Plain`, `None`,
+    and no `opened` an hour later moves it up).
+  - `src/relief_gl.rs`: `a_new_painter_is_untried`; `a_failure_is_told_once` (with `fail_target`,
+    `take_failure` is `true` once).
 - [ ] Run, fail, implement, run everything.
 - [ ] Commit: `feat(relief): the cover as blocks that move with the music`.
 
@@ -624,7 +674,7 @@ its `ReliefGpu`, and `src/flood_gl.rs` 38–150 and 281–325 for the pattern.
   #[derive(Default)]
   pub struct Stage {
       pub painter: relief_gl::Painter,
-      pub late: relief::Late,
+      pub ladder: relief::Ladder,
       pub live: f32,
       pub mouse: egui::Vec2,
       pub focus: f32,
@@ -640,9 +690,11 @@ its `ReliefGpu`, and `src/flood_gl.rs` 38–150 and 281–325 for the pattern.
 - `piece_relief`: `live` follows "plays and is not finished" at 3.2/s, `mouse` the pointer's place in
   the window (−1 to 1) at 4/s, `focus` the current place at 5/s, `rise` of the current song follows
   `live` at 3.6/s and that of the others 0. If the stage was not drawn in the last pass, the followers
-  start at their goals. The centre is measured on the window, not on the element's area. A click on
+  start at their goals and `ladder.opened` is called. `ladder.note` gets the frame's gap while the
+  sight is `Full` and the frame before asked for this one at once; `painter.take_failure()` leads to
+  `ladder.failed()`. The centre is measured on the window, not on the element's area. A click on
   the current cover's box calls `toggle_play`; it is one `ui.interact` with an id of the song. With
-  `painter.state() == Failed` or a cover that has not loaded, the element is `piece_cover` without
+  `painter.state() == Failed`, a ladder without a rung or a cover that has not loaded, the element is `piece_cover` without
   effects. `stage.moves` is set while a follower is further than 0.004 from its goal or
   `live > 0.004` with an amount above 0. `prefetch_covers` asks for the 750-pixel cover of the next
   song for this view too. `detach` puts `Stage::default()` in place. When the detail view is not
@@ -674,7 +726,7 @@ its `ReliefGpu`, and `src/flood_gl.rs` 38–150 and 281–325 for the pattern.
 
 **Files:** Create `src/app/pieces/timeline.rs`; modify `src/app/pieces/mod.rs`, `src/app.rs`
 (`queue_jump_to`, an `axis` helper beside `upcoming` at 1508), `src/app/jam.rs` (`jam_jump_to` beside
-`jam_jump` at 368), `src/app/pieces/detail.rs` (`piece_tabs`, 40–56), `src/demo.rs`.
+`jam_jump` at 368), `src/app/pieces/detail.rs` (`piece_tabs`, 45–57), `src/demo.rs`.
 
 **Interfaces:**
 - Consumes: Tasks 2–5; `Stage::view`; `lyric_time` (src/app/pieces/detail.rs:227–234); `start_scrub`,
@@ -920,9 +972,10 @@ the spec (numbers measured).
   Pictures of the detail view on all rungs (`OXYTIDE_RELIEF_RUNG=fine|coarse|plain`, read in debug
   builds only) match the hardware pictures by eye; the log has no shader or framebuffer warning; the
   step-down happens by itself and is logged once.
-- [ ] **Integrated graphics**, if the user has switched the Radeon on: the headless sway and the app on
-  its render node, the CPU list above for Lyrics and Queue, and the gaps between frames. Passed if
-  `Fine` holds 60 frames. Otherwise note which rung it settles on. Without that card: write into the
+- [ ] **Integrated graphics**, at any time before the pull request and only if the Radeon is switched
+  on by then (do not ask, do not wait): the headless sway and the app on its render node, the CPU list
+  above for Lyrics and Queue, and the gaps between frames. Passed if `Fine` holds 60 frames.
+  Otherwise note which rung it settles on. Without that card: write into the
   pull request that decision 18 was only tried on the software renderer.
 - [ ] **Graphics memory:** the size of the target at 1440 × 900, 2560 × 1440 and 3840 × 2160 from the
   log, against decision 17.
@@ -1033,16 +1086,20 @@ the spec (numbers measured).
 
 **Interfaces:**
 - Produces: `Stage::opens_on: Option<timeline::Wish>`, which the next `view.open` takes in place of
-  `Wish::Auto`.
+  `Wish::Auto`; `Stage::before_queue: Option<timeline::Wish>`, the wish the button replaced.
 - `Want::Queue` in a theme whose shown `[detail]` drawing has a `timeline`: if the detail view is
-  closed, open it with `Wish::Level(Level::Queue)`; if it is open on another level, go to Queue; if it
-  is open on Queue, go back to automatic. Without a current song, and in themes without a `timeline`,
+  closed, open it with `Wish::Level(Level::Queue)`; if it is open on another level, remember that
+  wish and go to Queue; if it is open on Queue, go back to the remembered wish, so someone who had
+  picked Song gets Song again. Nothing remembered (the view was opened by the button, or Queue was
+  picked on the switch) means automatic. Without a current song, and in themes without a `timeline`,
   everything is as today (`open_drawer(Drawer::Queue)` or the panel). `open_jam` is unchanged.
 - `FUNCTIONS`: "a song in the queue", "a song less in the queue" and "an empty queue" get the queue
   level as their way in Flood.
 
 - [ ] **Tests:** `the_queue_button_opens_the_queue_level_in_flood`,
-  `pressed_again_it_goes_back_to_the_level_before`, `without_a_song_it_opens_the_drawer`,
+  `pressed_again_it_goes_back_to_the_level_before` (Song picked, button, button: Song; automatic,
+  button, button: automatic; opened by the button, button: automatic),
+  `without_a_song_it_opens_the_drawer`,
   `glass_and_board_keep_their_queue_panel`, `a_theme_without_a_timeline_keeps_the_drawer`,
   `the_jam_still_opens_in_the_drawer`; `nothing_is_lost_in_flood` at all four window sizes.
 - [ ] Run, fail, implement, run everything.
@@ -1064,15 +1121,24 @@ the spec (numbers measured).
 **Interfaces:**
 - Produces: `Tidal::envelope_info(&self, track_id: u64) -> Result<StreamInfo>`, which is
   `stream_info_at(track_id, "LOW")` and nothing after it; `Cmd::ResolveEnvelope { track_id: u64 }`;
-  `Ev::EnvelopeStream { track_id: u64, info: StreamInfo }` and `Ev::EnvelopeFailed { track_id: u64 }`.
+  `Ev::EnvelopeStream { track_id: u64, info: StreamInfo }` and
+  `Ev::EnvelopeFailed { track_id: u64, is_refused: bool }`; `tidal::Refused(pub u16)` and
+  `tidal::refusal(error: &anyhow::Error) -> Option<u16>`, on the pattern of `SessionExpired`
+  (src/tidal.rs:107–114).
   The command is a read command with its own client copy, does not read or write `Prepared`, does not
   call `audio::warm`, and turns every error into `EnvelopeFailed` without a toast, a sign-out or
-  `Ev::Offline`. The demo answers with the test stream if `OXYTIDE_DEMO_STREAM` is set and with
-  nothing otherwise.
+  `Ev::Offline`. The demo answers with `OXYTIDE_DEMO_WAVEFORM_STREAM` if it is set, so that a test
+  server can tell the two kinds of request apart and slow one of them, else with the test stream of
+  `OXYTIDE_DEMO_STREAM`, and with nothing if neither is set.
+- `get_value` attaches `Refused` to its error for a 429 and a 403 (src/tidal.rs:362); the message
+  stays as it is. `is_refused` is true for those. A 401 with a playback sub status
+  (src/tidal.rs:348–352) is about the one song and is not a refusal.
 
 - [ ] **Tests:** `src/tidal.rs`, against its test server: `a_waveform_asks_for_low_and_nothing_better`
   (one request with `audioquality=LOW`; on a 404 no second request);
-  `an_encrypted_low_stream_is_a_failure`. `src/net.rs`: `a_waveform_request_leaves_prepared_alone`,
+  `an_encrypted_low_stream_is_a_failure`; `a_429_and_a_403_are_refusals` (`refusal` gives the status,
+  for a 404, a 500 and a 401 with a sub status it gives `None`, and other callers see the same
+  message as before). `src/net.rs`: `a_waveform_request_leaves_prepared_alone`,
   `its_failure_is_silent` (no `Ev::Offline`, no `Ev::SessionExpired`, no toast).
 - [ ] Run, fail, implement, run everything.
 - [ ] Commit: `feat(net): resolve a stream for a waveform`.
@@ -1080,8 +1146,8 @@ the spec (numbers measured).
 ### Task 16: The loader
 
 **Files:** Modify `src/envelope.rs`, `src/audio/decode.rs` (make opening a `Source` usable from
-outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), `src/audio/mod.rs`
-(re-export).
+outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), `src/audio/stream.rs`,
+`src/audio/mod.rs` (re-export, `AudioEv`, the engine's tick near 729).
 
 **Interfaces:**
 - Consumes: `manifest::Source`, `StreamReader`, `download::crypto::Reader` (as decode.rs opens them),
@@ -1089,12 +1155,35 @@ outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), 
 - Produces:
   ```rust
   // src/audio/decode.rs
-  /// Calls `each` with the rate and the interleaved stereo of every packet of `source`, from its start.
+  /// Calls `each` with the decoded rate and the interleaved stereo of every packet of `source`, from its start.
   pub fn read_all(source: &Source, codec: Option<&str>, stop: &AtomicBool, each: &mut dyn FnMut(u32, &[f32])) -> Result<()>;
+
+  // src/audio/stream.rs
+  pub const FED: u64 = (AHEAD * 3 / 4) as u64;
+  pub const HUNGRY: u64 = (AHEAD / 2) as u64;
+  #[derive(Clone)]
+  pub struct Supply(/* the reader's shared state, as `Stopper` holds it */);
+  impl StreamReader { pub fn supply(&self) -> Supply; }
+  impl Supply {
+      /// The bytes that wait beyond the reader, and whether the end of the stream has arrived.
+      pub fn ahead(&self) -> (u64, bool);
+  }
+
+  // src/audio/mod.rs
+  AudioEv::Fed(bool)
+  /// `decks`: what each deck's stream has ahead; `None` while it is not open. Saved songs are left out.
+  fn fed(was: bool, decks: &[Option<(u64, bool)>]) -> bool;
 
   // src/envelope.rs
   pub const LONGEST: f64 = 20.0 * 60.0;
   pub const WORK_SHARE: f32 = 0.25;
+  #[derive(Default)]
+  pub struct Collector { /* a meter and the values so far */ }
+  impl Collector {
+      pub fn push(&mut self, rate: u32, stereo: &[f32]);
+      /// `None` if fewer than 90 % of the promised seconds came.
+      pub fn finish(self, promised: f64) -> Option<Envelope>;
+  }
   pub enum Loaded { Done { song: u64, envelope: Envelope }, Failed { song: u64 } }
   pub struct Loader { /* the thread, its stop flag, the song, the results */ }
   impl Loader {
@@ -1110,6 +1199,16 @@ outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), 
   result wakes the interface with `crate::wake::wake()`. A stream that gives fewer than 90 % of the
   seconds the track promised is a failure. `Drop` stops the thread. The playing song's `Job::run`
   uses the same opening code and behaves as before.
+- Rates: `read_all` hands on `decoded.spec().rate` of each packet, never `params.sample_rate`, and
+  the `Collector` measures through Task 3's `measure`. See Task 3 for why.
+- Playback first (decision 25): the decode job puts its reader's `Supply` into `Status` before the
+  reader goes to symphonia. On each tick the engine calls `fed` over the playing and the preloaded
+  deck and sends `AudioEv::Fed` when the answer changes; it is a quiet event. `fed` is true without
+  decks; false if a deck is not open or, without its end, has fewer than `HUNGRY` bytes ahead; true
+  again once every deck has its end or `FED` bytes; in between it keeps its answer. `stop` on the
+  loader also closes its connection (the reader's `Stopper`, src/audio/stream.rs:218), because the
+  reader fetches a whole `LOW` file at once whatever the decoder's pace. Check that a stream of
+  segments keeps the same window as a single file, and say so if it does not.
 
 - [ ] **Tests** in `src/envelope.rs` with `audio::test_wav` and `audio::test_server`:
   - `a_whole_song_is_loaded`: three seconds give 300 values of the tone and `is_whole()`.
@@ -1122,6 +1221,16 @@ outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), 
   - `it_rests_three_quarters_of_the_time`: the thread's CPU time over a long file is at most 40 % of
     the wall time.
   - `a_saved_song_is_read_from_disk`: a `Source::Local` made as the download tests make one.
+  - `the_collector_goes_by_the_rate_of_the_packets`: ten seconds of packets at 22,050 Hz for a song of
+    ten seconds give a whole envelope of 1,000 values; the same packets counted at 44,100 Hz would be
+    five seconds, which `finish` refuses.
+  - `a_stopped_loader_closes_its_connection`: the test server sees the request end within a second.
+  - `src/audio/stream.rs`, `a_stream_tells_how_far_it_is_ahead`: a file of 6 MiB that nobody reads
+    reaches `FED` and is not at its end; one of 1 MiB says 1 MiB and "end"; after reading 3 MiB of a
+    server that then serves nothing more, less than `HUNGRY` is left.
+  - `src/audio/mod.rs`, `playback_is_fed_or_it_is_not`: no decks: true; `(2.5 MiB, false)` keeps the
+    answer it had; `(1 MiB, false)`: false; `(3 MiB, false)` and `(100 KB, true)`: true; one hungry
+    deck of two: false; a deck that is not open: false.
   - `src/audio/decode.rs`: the existing decode tests pass unchanged.
 - [ ] Run, fail, implement, run everything.
 - [ ] Commit: `feat(envelope): load the loudness of a whole song`.
@@ -1135,10 +1244,13 @@ outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), 
 - Consumes: Tasks 15 and 16; `Downloads::local` (src/download/mod.rs:481); `peek_next`
   (as `prefetch_covers` uses it, src/app.rs:2369); `Sight`.
 - Produces: `Settings::whole_waveform: bool`, on by default and off in the demo's settings;
-  `envelope::AHEAD: usize = 1`; `App::load_waveforms(&mut self)`, called from `tick`.
+  `envelope::AHEAD: usize = 1`; `envelope::GIVE_WAY: u8 = 3`;
+  `envelope::REFUSED: Duration = 15 min`; `App::fed: bool`, true at the start and set by
+  `AudioEv::Fed`; `App::load_waveforms(&mut self)`, called from `tick`.
 - `load_waveforms` picks at most one song and only if all of this holds: the setting is on; the detail
   view of a design with a `timeline` is shown and the window is not `Sight::Hidden`; the loader is
-  idle; the current song started at least 2 s ago and is not loading. The order: the current song,
+  idle; the current song started at least 2 s ago and is not loading; playback is fed; no refusal
+  holds. The order: the current song,
   then the next `AHEAD` in play order, then saved songs in view on the queue level, nearest first.
   A song is skipped if its envelope is whole, it failed in this run, it has no length or is longer
   than `LONGEST`, or (unless it is saved) the app is offline. A saved song goes straight to the loader
@@ -1147,6 +1259,12 @@ outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), 
   closes, the setting goes off, the user signs out, or the song being loaded is no longer one of the
   wanted ones (a skip). `Loaded::Done` goes to `envelopes.set_whole`. In a jam everything is the same
   and nothing is sent to the room.
+- Playback first: when `fed` turns false, the loader is stopped in the same tick, also for a saved
+  song, and an answer to `Cmd::ResolveEnvelope` that arrives meanwhile is dropped. The song stays
+  wanted and is picked again once playback is fed. After `GIVE_WAY` such stops a song is left alone
+  for this run.
+- Refusals: `Ev::EnvelopeFailed` with `is_refused` stops all requests for `REFUSED`; the second one in
+  a run stops them for the run. Saved songs are still read. One line in the log each time, no toast.
 - The setting, in *Appearance* after *Motion*: "Waveform of the whole song", with the hint "Loads a
   small version of the current and the next song (about 3 MB each) to draw them ahead. Only in designs
   with a timeline."
@@ -1162,6 +1280,17 @@ outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), 
     `…in_the_demo`.
   - `a_saved_song_needs_no_request` (also offline).
   - `a_song_that_failed_is_not_asked_for_again`.
+  - `the_loader_waits_until_the_playing_stream_is_ahead`: `AudioEv::Fed(false)` in the first second;
+    nothing is sent after 5 s; `Fed(true)` brings one request.
+  - `a_playing_stream_that_stalls_stops_the_load`: while the current song's waveform loads,
+    `Fed(false)`: after the next frame `loader.song()` is `None`, nothing new is sent, and a stream
+    answer that arrives now starts nothing.
+  - `the_load_goes_on_when_the_stream_is_ahead_again`, and
+    `after_three_stops_a_song_is_left_alone`.
+  - `fetching_the_next_song_ahead_holds_the_loader_too`: `Fed(false)` while the engine preloads.
+  - `a_refusal_stops_all_requests_for_a_quarter_of_an_hour`: `EnvelopeFailed { is_refused: true }`
+    for one song; song changes send nothing for 15 minutes, then one request; a saved song is still
+    read. `a_second_refusal_stops_them_for_the_run`.
   - `a_long_mix_and_a_song_without_a_length_are_not_loaded`.
   - `a_song_that_is_known_is_not_loaded_twice`.
   - `a_stream_that_arrives_for_a_skipped_song_is_dropped`.
@@ -1177,6 +1306,9 @@ outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), 
   (`OXYTIDE_DEMO=1 OXYTIDE_DEMO_STREAM=…` with the setting on): ten songs played for 20 s each give at
   most 20 stream requests for waveforms and the bytes of 20 files; skipping through 20 songs a second
   apart gives none; a hidden window gives none.
+- [ ] **Playback first**, with the server serving the playing file at 100 KB/s: no waveform file is
+  asked for while the song plays, and the log has no "the stream stalled". Then the line is opened in
+  mid-song: the waveform arrives. Then it is closed while a waveform loads: that request ends.
 - [ ] **CPU:** the loader's thread at most 30 % of one core while it works, and a song of four minutes
   ready within 15 s; the detail view's own numbers as in Task 11, while a waveform loads.
 - [ ] **Memory:** the store after 250 songs holds 200 and at most 8 MiB.
@@ -1197,6 +1329,12 @@ outside: what `Job::run` does at 225–300 for `File`, `Segments` and `Local`), 
 - The time the loader needs for a real `LOW` stream. symphonia reads the AAC-LC core of such a stream
   (`symphonia-codec-aac` 0.5.5, `aac/mod.rs:101`), and the app plays `LOW` today
   (src/config.rs:203–205), but no stream was decoded for this plan. Task 18 measures.
+- Whether a `LOW` stream decodes at another rate than its container names. Tasks 3 and 16 measure by
+  the packet's rate either way. Playback goes by the container's rate (src/audio/decode.rs:276, 317),
+  so if the two differ, a song played in `LOW` would run at the wrong speed today. That would be an
+  older fault and is not part of this plan.
+- Whether a stream of segments keeps the same 4 MiB window as a single file (decision 25 assumes it;
+  Task 16 checks), and whether 3 MiB ahead is reached within the first seconds on the user's line.
 - Integrated graphics, OpenGL ES, Windows and macOS.
 - The exact syntax of Flood's `[detail]` in Task 9 against the reader; the values are meant, the
   spelling is the reader's.
