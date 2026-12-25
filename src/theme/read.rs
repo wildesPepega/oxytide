@@ -1445,10 +1445,14 @@ settings
             assert_eq!(small_refused(&format!("[colors]\nrecipe = \"duo\"\n{line}")), only(12), "{line}");
         }
         assert_eq!(small_refused("[colors]\nflood = \"#123\""), only(11));
-        assert_eq!(
-            small_refused("background = \"flood 50%\"\n[colors]\nrecipe = \"duo\""),
-            "line 10: \"flood 50%\" is not a colour, write it like \"#a6e3a1\" or \"accent 80%\""
-        );
+        for background in ["flood 50%", " flood", "flood dark"] {
+            assert_eq!(
+                small_refused(&format!("background = \"{background}\"\n[colors]\nrecipe = \"duo\"")),
+                format!("line 10: \"{background}\" must be just \"flood\", and only as the background of [main]")
+            );
+        }
+        let long = small_refused(&format!("background = \"flood {}\"", "x".repeat(500)));
+        assert!(long.starts_with("line 10: \"flood xxx") && long.len() < 220, "{long}");
     }
 
     fn with_nav(more: &str) -> String {

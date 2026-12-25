@@ -463,6 +463,10 @@ impl<'a> Reader<'a> {
             Some((name, opacity)) => (name, percent(opacity.trim())),
             None => (text.trim(), Some(1.0)),
         };
+        if name == FLOOD {
+            let problem = format!("\"{text}\" must be just \"{FLOOD}\", and only as the background of [main]");
+            return Err(self.problem(entry.value_at(), problem));
+        }
         let shade = find(name).map(ColorName::Shade);
         if shade.is_some() && !self.duo {
             return Err(self.needs_duo(entry.value_at(), name));

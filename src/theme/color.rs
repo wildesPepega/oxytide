@@ -196,20 +196,41 @@ impl Duo {
         Self { light: readable(self.light, self.dark), ..self }
     }
 
-    /// The colour closest to `text` on the line that can be read on all `grounds`, and still if both are
-    /// swapped as the flood does it.
-    pub fn readable_on_both_sides(self, text: Color32, grounds: &[Color32]) -> Option<Color32> {
-        let swapped = |color| lerp_color(self.light, self.dark, self.share(color));
-        let can_be_read = |text: Color32| {
-            let other = swapped(text);
-            grounds.iter().all(|ground| contrast(text, *ground) >= READABLE && contrast(other, swapped(*ground)) >= READABLE)
+    /// What the flood makes of `color` on the other side of its front.
+    fn swapped(self, color: Color32) -> Color32 {
+        let swap = |of: fn(&Color32) -> u8| {
+            (i16::from(of(&self.dark)) + i16::from(of(&self.light)) - i16::from(of(&color))).clamp(0, 255) as u8
         };
-        let own = self.share(grounds.first().map_or(text, |ground| ground.blend(text)));
+        Color32::from_rgb(swap(Color32::r), swap(Color32::g), swap(Color32::b))
+    }
+
+    /// Whether `text` can be read on `ground`, and still if the flood has swapped both.
+    pub fn is_readable_on_both_sides(self, text: Color32, ground: Color32) -> bool {
+        contrast(text, ground) >= READABLE && contrast(self.swapped(text), self.swapped(ground)) >= READABLE
+    }
+
+    /// The colours on the line, from the one at `share` outwards.
+    fn outwards(self, share: f32) -> impl Iterator<Item = Color32> {
         (0..=100_u8)
             .map(|step| f32::from(step) / 100.0)
-            .flat_map(|step| [own + step, own - step])
-            .map(|share| lerp_color(self.dark, self.light, share.clamp(0.0, 1.0)))
-            .find(|text| can_be_read(*text))
+            .flat_map(move |step| [share + step, share - step])
+            .map(move |share| lerp_color(self.dark, self.light, share.clamp(0.0, 1.0)))
+    }
+
+    /// The colour closest to `text` on the line that can be read on all `grounds` on both sides.
+    pub fn readable_on_both_sides(self, text: Color32, grounds: &[Color32]) -> Option<Color32> {
+        let own = self.share(grounds.first().map_or(text, |ground| ground.blend(text)));
+        self.outwards(own).find(|text| grounds.iter().all(|ground| self.is_readable_on_both_sides(*text, *ground)))
+    }
+
+    /// The ground closest to `color` on the line that `dark` or `light` can be read on, on both sides.
+    /// It keeps a ground that it gave before, so that what is painted and what text is chosen for are the same.
+    pub fn ground(self, color: Color32) -> Color32 {
+        let nearest = self.on_axis(color);
+        let is_rounded = nearest.to_array().iter().zip(color.to_array()).all(|(a, b)| a.abs_diff(b) <= 1);
+        let own = if is_rounded { color } else { nearest };
+        let carries_text = |ground: &Color32| [self.dark, self.light].iter().any(|text| self.is_readable_on_both_sides(*text, *ground));
+        std::iter::once(own).chain(self.outwards(self.share(own))).find(carries_text).unwrap_or(self.dark)
     }
 }
 
@@ -542,8 +563,15 @@ pub mod tests {
         (0..=1000_u16).map(|step| off(f32::from(step) / 1000.0)).fold(f32::INFINITY, f32::min)
     }
 
-    /// 500 of any colours, among them some that are hardly apart, and as many from covers and on the way
-    /// from one song to the next.
+    /// What the flood makes of `color` on the other side of its front.
+    pub fn swapped(duo: Duo, color: Color32) -> Color32 {
+        let [dark, light, color] = [duo.dark, duo.light, color].map(|color| color.to_array().map(i16::from));
+        let [r, g, b] = [0, 1, 2].map(|i| (dark[i] + light[i] - color[i]).clamp(0, 255) as u8);
+        Color32::from_rgb(r, g, b)
+    }
+
+    /// 500 of any colours, among them some that are hardly apart, and as many from covers, on the way
+    /// from one song to the next, and halfway there.
     pub fn duos() -> Vec<Duo> {
         let mut next = colours(11);
         let any: Vec<Duo> = (0..500).map(|_| Duo { dark: next(), mid: next(), light: next() }).collect();
@@ -551,7 +579,8 @@ pub mod tests {
         assert_eq!(covers.len(), 500);
         let greys = [(0, 0), (118, 125), (125, 118), (255, 254)].map(|(dark, light)| Duo { dark: Color32::from_gray(dark), mid: Color32::from_gray(120), light: Color32::from_gray(light) });
         let glides: Vec<Duo> = covers.windows(2).zip(&any).map(|(two, by)| lerp_duo(two[0], Duo { dark: two[1].light, light: two[1].dark, ..two[1] }, f32::from(by.dark.r()) / 255.0)).collect();
-        [any, covers, glides, greys.to_vec()].concat()
+        let halfway = covers.windows(2).map(|two| lerp_duo(two[0], two[1], 0.5)).collect();
+        [any, covers, glides, halfway, greys.to_vec()].concat()
     }
 
     #[test]
@@ -563,15 +592,11 @@ pub mod tests {
             if contrast(own.light, own.dark) >= READABLE {
                 assert_eq!(duo, own);
             }
-            let swap = |a: u8, b: u8, c: u8| (i16::from(a) + i16::from(b) - i16::from(c)).clamp(0, 255) as u8;
-            let swapped = |c: Color32| {
-                Color32::from_rgb(swap(duo.dark.r(), duo.light.r(), c.r()), swap(duo.dark.g(), duo.light.g(), c.g()), swap(duo.dark.b(), duo.light.b(), c.b()))
-            };
             for opacity in [0.2, 0.4, 0.6, 0.8, 1.0] {
                 for text in [duo.light, duo.mid, duo.dark, next()] {
                     let seen = readable_on_both(text.gamma_multiply(opacity), duo);
-                    let both = [contrast(seen, duo.dark), contrast(swapped(seen), duo.light)];
-                    assert!(both.iter().all(|contrast| *contrast >= READABLE - 0.05), "{both:?} for {text:?} at {opacity} in {duo:?}");
+                    let both = [contrast(seen, duo.dark), contrast(swapped(duo, seen), duo.light)];
+                    assert!(both.iter().all(|contrast| *contrast >= READABLE), "{both:?} for {text:?} at {opacity} in {duo:?}");
                     assert!(beside(duo, seen) <= 1.0, "{seen:?} in {duo:?}");
                 }
             }

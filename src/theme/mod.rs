@@ -100,11 +100,13 @@ pub struct Ground {
     range: [Color32; 2],
     /// Whether the file wrote a colour of it although its recipe is "glass".
     pub breaks_glass: bool,
+    /// Whether the flood goes over it.
+    is_flooded: bool,
 }
 
 impl Ground {
     pub fn flat(color: Color32) -> Self {
-        Self { color, range: [color; 2], breaks_glass: false }
+        Self { color, range: [color; 2], breaks_glass: false, is_flooded: false }
     }
 
     pub fn under(self, fill: Color32) -> Self {
@@ -128,6 +130,11 @@ impl Ground {
         let mirrored = move |ground: [Color32; 3], color: Color32| ground.map(|ground| ground.blend(color.gamma_multiply(REFLECTED * strength)));
         [low, high].into_iter().chain(ends.iter().flat_map(move |[dark, light]| [mirrored(low, *dark), mirrored(high, *light)]))
     }
+}
+
+/// The largest share from 0 to 1, in steps of a twentieth, that `is_fine`.
+fn most_of(is_fine: impl Fn(f32) -> bool) -> f32 {
+    (0..=20_u8).rev().map(|step| f32::from(step) / 20.0).find(|share| is_fine(*share)).unwrap_or(0.0)
 }
 
 /// The reflection of the large cover and the light around it.
@@ -238,11 +245,10 @@ impl Look {
 
         // How much of a fill can lie under these texts.
         let share = |fill: Color32, texts: &[Color32]| {
-            let hides = |share: &f32| {
-                let fill = fill.gamma_multiply(*share);
-                bare.iter().any(|ground| texts.iter().any(|text| color::contrast(*text, ground.blend(fill)) < color::READABLE))
-            };
-            (0..=20_u8).rev().map(|step| f32::from(step) / 20.0).find(|share| !hides(share)).unwrap_or(0.0)
+            most_of(|share| {
+                let fill = fill.gamma_multiply(share);
+                bare.iter().all(|ground| texts.iter().all(|text| color::contrast(*text, ground.blend(fill)) >= color::READABLE))
+            })
         };
         let thinned = |fill: Color32, texts: &[Color32]| fill.gamma_multiply(share(fill, texts));
         let all = [text, text_dim, text_weak, accent];
@@ -291,8 +297,9 @@ impl Look {
     #[cfg_attr(not(test), expect(dead_code, reason = "Flood's pages will be drawn with it"))]
     pub fn in_flood(self) -> Self {
         let Some(duo) = self.duo.map(Duo::apart) else { return self };
-        let background = duo.on_axis(self.background);
-        let [card, card_hover] = [self.card, self.card_hover].map(|card| duo.on_axis(card));
+        let background = duo.ground(self.background);
+        let [card, card_hover, code_ground, accent_dim, glare] =
+            [self.card, self.card_hover, self.code_ground, self.accent_dim, background.blend(self.glare)].map(|fill| duo.on_axis(fill));
         let with_cards = [Color32::TRANSPARENT, card, card_hover].map(|card| background.blend(card));
         let legible = |text, grounds: &[Color32]| {
             let further = if color::contrast(duo.dark, grounds[0]) > color::contrast(duo.light, grounds[0]) { duo.dark } else { duo.light };
@@ -301,27 +308,34 @@ impl Look {
         let [text, text_dim, text_weak, accent, danger, warn, ok] =
             [self.text, self.text_dim, self.text_weak, self.accent, duo.light, duo.light, duo.light].map(|text| legible(text, &with_cards));
         let [on_accent, sign_in_text] = [self.on_accent, self.sign_in_text].map(|text| legible(text, &[accent]));
+        let carries = |ground: Color32, texts: &[Color32]| texts.iter().all(|text| duo.is_readable_on_both_sides(*text, ground));
+        let thinned = |fill: Color32, texts: &[Color32]| {
+            fill.gamma_multiply(most_of(|share| carries(background.blend(fill.gamma_multiply(share)), texts)))
+        };
+        let all = [text, text_dim, text_weak, accent, danger, warn, ok];
+        let main = [text, accent];
+        let glare_at = |share: f32| color::lerp_color(background, glare, share);
         Self {
             background,
             on_accent,
             text,
             text_dim,
             text_weak,
-            card,
-            card_hover,
+            card: thinned(card, &all),
+            card_hover: thinned(card_hover, &all),
             line: duo.on_axis(self.line),
             edge: duo.on_axis(self.edge),
-            glare: duo.on_axis(self.glare),
+            glare: glare_at(most_of(|share| carries(color::lerp_color(background, glare_at(share), RAISED), &main))),
             accent,
-            accent_dim: duo.on_axis(self.accent_dim),
+            accent_dim: thinned(accent_dim, &main),
             panel: duo.on_axis(self.panel),
             panel_clear: duo.on_axis(self.panel_clear),
-            panel_solid: duo.on_axis(self.panel_solid),
+            panel_solid: duo.ground(self.panel_solid),
             danger,
             warn,
             ok,
             menu_edge: duo.on_axis(self.menu_edge),
-            code_ground: duo.on_axis(self.code_ground),
+            code_ground: thinned(code_ground, &all),
             sign_in_text,
             duo: Some(Duo { mid: duo.on_axis(duo.mid), ..duo }),
             ..self
@@ -343,6 +357,12 @@ impl Look {
     /// `background` as opaque as the text on it needs, and what there is with it.
     fn fill_on(&self, background: ColorRef, ground: Ground) -> (Color32, Ground) {
         let fill = self.color(background);
+        if let Some(duo) = self.duo.filter(|_| ground.is_flooded).map(Duo::apart) {
+            let fill = duo.on_axis(fill);
+            let own = ground.under(fill);
+            let color = duo.ground(own.color);
+            return if color == own.color { (fill, own) } else { (color, ground.under(color)) };
+        }
         let breaks_glass = (self.breaks_glass(background) && fill != Color32::TRANSPARENT) || (ground.breaks_glass && !fill.is_opaque());
         let ground = Ground { breaks_glass, ..ground };
         if self.keeps_glass_on(ground) {
@@ -370,13 +390,14 @@ impl Look {
             Background::Color(color) => {
                 Ground { breaks_glass: self.breaks_glass(color), ..Ground::flat(self.background.blend(self.color(color))) }
             }
-            Background::Flood => Ground::flat(self.background),
+            Background::Flood => Ground { is_flooded: true, ..Ground::flat(self.duo.map_or(self.background, |duo| duo.dark)) },
             Background::Cover | Background::Fluid => self.veiled(if self.duo.is_some() { self.veil() } else { glass_veil() }),
         }
     }
 
     fn veiled(&self, veil: Color32) -> Ground {
-        Ground { color: self.background, range: [Color32::BLACK, Color32::WHITE].map(|wall| wall.blend(veil)), breaks_glass: false }
+        let range = [Color32::BLACK, Color32::WHITE].map(|wall| wall.blend(veil));
+        Ground { range, ..Ground::flat(self.background) }
     }
 
     /// What lies over the wallpaper of a duo: as thin as text on it allows, whatever the wallpaper is.
@@ -753,16 +774,86 @@ mod tests {
         for duo in color::tests::duos() {
             let l = Look::duo(duo, &vec![(Role::TextWeak, shade(Shade::Light, 0.2)), (Role::Accent, hex(Color32::RED))], &SHAPE).on(Ground::flat(duo.dark)).in_flood();
             let two = l.duo.unwrap();
-            let swapped = |color: Color32| {
-                let swap = |dark: u8, light: u8, c: u8| (i16::from(dark) + i16::from(light) - i16::from(c)).clamp(0, 255) as u8;
-                Color32::from_rgb(swap(two.dark.r(), two.light.r(), color.r()), swap(two.dark.g(), two.light.g(), color.g()), swap(two.dark.b(), two.light.b(), color.b()))
-            };
             let on_ground = texts(&l).map(|(name, text)| (name, text, l.background));
             for (name, text, ground) in on_ground.into_iter().chain([("on accent", l.on_accent, l.accent), ("sign in", l.sign_in_text, l.accent)]) {
-                let both = [color::contrast(text, ground), color::contrast(swapped(text), swapped(ground))];
-                assert!(both.iter().all(|contrast| *contrast >= color::READABLE - 0.05), "{name} {both:?} {text:?} on {ground:?} in {two:?}");
+                let lower = lower_contrast(two, text, ground);
+                assert!(lower >= color::READABLE, "{name} {lower} {text:?} on {ground:?} in {two:?}");
             }
         }
+    }
+
+    /// The contrast on the side of the front where it is lower.
+    fn lower_contrast(duo: Duo, text: Color32, ground: Color32) -> f32 {
+        let [other_text, other_ground] = [text, ground].map(|color| color::tests::swapped(duo, color));
+        color::contrast(text, ground).min(color::contrast(other_text, other_ground))
+    }
+
+    /// The lowest contrast of all that is written with a flooded look.
+    fn lowest_contrast(l: &Look) -> f32 {
+        let duo = l.duo.unwrap();
+        let on = |fill: Color32| l.background.blend(fill);
+        let anywhere = [Color32::TRANSPARENT, l.card, l.card_hover, l.code_ground].map(on);
+        let main = [on(l.accent_dim), color::lerp_color(l.background, l.glare, RAISED)];
+        texts(l).iter().flat_map(|(_, text)| anywhere.map(|ground| (*text, ground)))
+            .chain([l.text, l.accent].into_iter().flat_map(|text| main.map(|ground| (text, ground))))
+            .chain([l.on_accent, l.sign_in_text].map(|text| (text, l.accent)))
+            .map(|(text, ground)| lower_contrast(duo, text, ground))
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    #[test]
+    fn text_on_fills_in_the_flood_can_be_read_on_both_sides() {
+        let duos = color::tests::duos();
+        let mut next = color::tests::colours(14);
+        let fills = [("mid 40%", Shade::Mid, 0.4), ("mid", Shade::Mid, 1.0), ("light 30%", Shade::Light, 0.3), ("light", Shade::Light, 1.0)];
+        let fills = fills.map(|(name, base, opacity)| (name, Some(shade(base, opacity))));
+        let mut unreadable = Vec::new();
+        for (name, fill) in fills.into_iter().chain([("any colour", None), ("any colour 50%", None)]) {
+            let opacity = if name.ends_with('%') { 0.5 } else { 1.0 };
+            let mut lowest = [Vec::new(), Vec::new(), Vec::new()];
+            for duo in &duos {
+                let fill = fill.unwrap_or_else(|| ColorRef { base: ColorName::Hex(next()), opacity });
+                with_file(Look::duo(*duo, &vec![], &SHAPE), || {
+                    let (_, panel) = fill_on(fill, window_ground(Background::Flood));
+                    let (_, inner) = fill_on(fill, panel);
+                    lowest[0].push(lowest_contrast(&element_look(None, panel).in_flood()));
+                    lowest[1].push(lowest_contrast(&element_look(None, inner).in_flood()));
+                });
+                let cards = vec![(Role::Card, fill), (Role::CardHover, fill), (Role::CodeGround, fill), (Role::AccentDim, fill)];
+                lowest[2].push(lowest_contrast(&Look::duo(*duo, &cards, &SHAPE).on(Ground::flat(duo.dark)).in_flood()));
+            }
+            for (place, lowest) in ["as a panel", "in such a panel", "as a card"].iter().zip(lowest) {
+                let below = lowest.iter().filter(|contrast| **contrast < color::READABLE).count();
+                if below > 0 {
+                    let least = lowest.iter().copied().fold(f32::INFINITY, f32::min);
+                    unreadable.push(format!("{name} {place}: {below} of {}, lowest {least:.2}", lowest.len()));
+                }
+            }
+        }
+        assert!(unreadable.is_empty(), "{unreadable:#?}");
+    }
+
+    #[test]
+    fn a_panel_in_the_flood_is_painted_with_the_ground_of_its_text() {
+        let fills = [shade(Shade::Mid, 0.4), shade(Shade::Mid, 1.0), shade(Shade::Light, 0.3), hex(Color32::RED), ColorRef { base: ColorName::Hex(Color32::GREEN), opacity: 0.5 }];
+        for duo in color::tests::duos() {
+            with_file(Look::duo(duo, &vec![(Role::Background, hex(Color32::BLUE))], &SHAPE), || {
+                let window = window_ground(Background::Flood);
+                assert_eq!(window.color, duo.dark, "the flood itself, whatever the role says");
+                for fill in fills {
+                    let (painted, ground) = fill_on(fill, window);
+                    assert_eq!(window.color.blend(painted), ground.color);
+                    let l = element_look(None, ground).in_flood();
+                    assert_eq!([l.background, l.panel_solid], [ground.color; 2], "{fill:?} in {duo:?}");
+                    let beside = color::tests::beside(l.duo.unwrap(), ground.color);
+                    assert!(beside <= 1.5, "{fill:?} is {beside} beside the line of {duo:?}");
+                }
+            });
+        }
+        with_file(Look::duo(VIOLET, &vec![], &SHAPE), || {
+            let thin = shade(Shade::Light, 0.05);
+            assert_eq!(fill_on(thin, window_ground(Background::Flood)).0, VIOLET.light.gamma_multiply(0.05), "it can stay as it is");
+        });
     }
 
     #[test]

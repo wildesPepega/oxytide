@@ -718,9 +718,10 @@ mod tests {
     use crate::model::{ArtistPage, SearchResults};
     use crate::net::Cmd;
     use crate::theme::files::Found;
-    use crate::theme::look;
     use crate::theme::old::CustomTheme;
-    use crate::theme::read::{read, Design};
+    use crate::theme::parts::{ColorName, ColorRef, Shade};
+    use crate::theme::read::{read, Background, Design};
+    use crate::theme::{element_look, fill_on, look, window_ground};
     use crate::transition::TransitionMode;
 
     pub const WINDOW: egui::Vec2 = vec2(1440.0, 900.0);
@@ -773,6 +774,22 @@ mod tests {
             assert_eq!(ground, Some(Color32::from_rgb(0x1b, 0x10, 0x30)), "{window:?}");
             assert!(shapes == drawn("dark"), "{window:?}");
         }
+    }
+
+    #[test]
+    fn a_panel_in_a_flooded_view_is_painted_so_that_text_fits_on_it() {
+        let mid = ColorRef { base: ColorName::Shade(Shade::Mid), opacity: 1.0 };
+        let text = include_str!("../../theme/testdata/flooded.toml").replacen("[main.foot]\n", "[main.foot]\nbackground = \"mid\"\n", 1);
+        let mut test = TestApp::new(WINDOW);
+        test.pick(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
+        test.frame(vec![]);
+        let drawn = test.frame(vec![]);
+        let is_painted = |color: Color32| {
+            drawn.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == color && rect.rect.width() > 900.0))
+        };
+        let (painted, ground) = fill_on(mid, window_ground(Background::Flood));
+        assert!(is_painted(painted) && !is_painted(Color32::from_rgb(0x5b, 0x3f, 0x9e)), "{painted:?}");
+        assert_eq!(element_look(None, ground).background, painted);
     }
 
     #[test]
