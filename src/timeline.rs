@@ -24,8 +24,9 @@ const CORRECTION: f64 = 0.05;
 /// Points that are not seen.
 const UNSEEN: f64 = 0.25;
 const ROW_HOLD: f64 = 4.0;
-/// A drag moves the row by its points divided by `far`: below this it would run through the queue unseen.
-const LEAST_FAR: f32 = 0.05;
+/// The covers take the mouse above this [`View::far`]. A drag moves the row by its points divided by `far`,
+/// so never by more than twice its way.
+pub const TOUCHABLE_FAR: f32 = 0.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -403,14 +404,14 @@ impl View {
     }
 
     /// `points`: how far the covers were dragged to the right. 0 keeps a moved row where it is for longer.
-    /// Near the song level, where the row does not show, a drag does nothing.
+    /// Where the covers cannot be touched it does nothing.
     pub fn move_row(&mut self, points: f32, at: f64, axis: &Axis) {
         if !points.is_finite() || axis.spans.is_empty() || (points == 0.0 && self.moved_at.is_none()) {
             return;
         }
         let Some(followed) = self.followed else { return };
         let far = self.far(followed);
-        if far < LEAST_FAR {
+        if far <= TOUCHABLE_FAR {
             return;
         }
         let row = self.row.unwrap_or_else(|| axis.own_place()) - f64::from(points / (followed.queue.exp() * far));
@@ -1281,17 +1282,18 @@ mod tests {
     }
 
     #[test]
-    fn the_covers_follow_the_pointer_at_every_zoom() {
+    fn the_covers_follow_the_pointer_wherever_they_can_be_touched() {
         let axis = axis(&[200.0; 20], 5);
         let now = now(100.0);
-        for turn in [0.0, 100.0, 200.0, 250.0] {
+        for (turn, is_touchable) in [(0.0, true), (50.0, true), (100.0, true), (200.0, true), (250.0, true), (300.0, false)] {
             let (mut view, zooms) = settled(Wish::Level(Level::Queue), &now, &axis);
             view.wheel(-turn, zooms, false);
             settle(&mut view, &now, &axis, zooms);
+            assert_eq!(view.far(zooms) > TOUCHABLE_FAR, is_touchable, "{turn}");
             for points in [100.0, -100.0] {
                 let was = view.x_of(400.0, &now, zooms);
                 view.move_row(points, 0.0, &axis);
-                assert!(close(view.x_of(400.0, &now, zooms) - was, points), "{turn}: {was} to {}", view.x_of(400.0, &now, zooms));
+                assert!(close(view.x_of(400.0, &now, zooms) - was, if is_touchable { points } else { 0.0 }), "{turn}: {was} to {}", view.x_of(400.0, &now, zooms));
             }
         }
     }
