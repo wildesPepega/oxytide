@@ -322,6 +322,7 @@ mod tests {
     use super::super::tests::{glass, only, themed, COVER, FREE, WINDOW};
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::View as Page;
+    use crate::audio::{Audio, AudioEv};
     use crate::model::{CreditGroup, Lyrics};
     use crate::net::Cmd;
     use crate::theme::read::read;
@@ -876,6 +877,16 @@ mod tests {
         assert!(repaint(150.07, true).0 > 0.1, "the next one has started");
         assert!(is_about(0.06, repaint(20.0, true)), "before the first line");
         assert!(repaint(150.01, false).0 > 0.1, "paused");
+    }
+
+    #[test]
+    fn what_was_heard_is_kept_for_the_song() {
+        let mut test = TestApp::new(WINDOW);
+        assert!(test.app.queue.iter().all(|track| track.id != 7), "a song can be ready before it is in the queue");
+        test.app.audio = Audio::that_says(AudioEv::Envelope { track_id: 7, from: 0.0, values: vec![9; 100] });
+        test.frame(vec![]);
+        assert_eq!(test.app.envelopes.get(7).map(|envelope| envelope.known_to()), Some(1.0));
+        assert!(test.app.envelopes.get(2).is_none());
     }
 
     #[test]

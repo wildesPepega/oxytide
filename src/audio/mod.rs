@@ -161,11 +161,21 @@ pub enum AudioEv {
     Timing { position: f64, audible_at: Instant },
     /// While the current track waits paused: how much of it is buffered (s), and whether all of it.
     Buffered { track_id: u64, secs: f64, complete: bool },
+    /// How loud a song is from the second `from` on (see `envelope`), as its decoder reads it: ahead of what
+    /// is heard, and for the next song before that plays.
+    Envelope { track_id: u64, from: f64, values: Vec<u8> },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
     Ended,
     OutputFailed,
     Error(String),
+}
+
+impl AudioEv {
+    /// The window picks it up with its next frame, whenever that is: the position moves by itself there.
+    fn is_quiet(&self) -> bool {
+        matches!(self, Self::Progress { .. } | Self::Timing { .. } | Self::Buffered { .. } | Self::Envelope { .. })
+    }
 }
 
 /// Handle used by the UI thread.
@@ -214,8 +224,7 @@ struct Events(Sender<AudioEv>);
 
 impl Events {
     fn send(&self, ev: AudioEv) {
-        // the position: the window shows it moving by itself and picks this up with its next frame
-        let quiet = matches!(ev, AudioEv::Progress { .. } | AudioEv::Timing { .. } | AudioEv::Buffered { .. });
+        let quiet = ev.is_quiet();
         let _ = self.0.send(ev);
         if quiet {
             crate::wake::nudge();
@@ -593,6 +602,7 @@ impl Engine {
     fn tick(&mut self, ev: &Events) {
         if self.output.as_ref().is_some_and(|o| o.broken.load(Ordering::Relaxed)) {
             log::warn!("audio output stopped responding");
+            self.collect(ev);
             self.release_output();
             ev.send(AudioEv::OutputFailed);
             return;
@@ -603,6 +613,8 @@ impl Engine {
                 events.push(e);
             }
         }
+        // after the events: a deck that has ended had handed over its rest before that
+        self.collect(ev);
         for e in events {
             match e {
                 MixEv::Done(slot) => {
@@ -745,6 +757,17 @@ impl Engine {
         }
     }
 
+    /// Pass on what the decoders have measured. Before anything that can drop a deck: it goes with the deck.
+    fn collect(&self, ev: &Events) {
+        for deck in self.cur.iter().chain(&self.next).chain(&self.fading) {
+            if let Some((from, values)) = deck.feed.status.take_measured() {
+                let track_id = deck.req.track.id;
+                log::debug!("loudness of {track_id} from {from:.2} s on: {} values", values.len());
+                ev.send(AudioEv::Envelope { track_id, from, values });
+            }
+        }
+    }
+
     fn active(&self) -> bool {
         self.cur.is_some() || self.next.is_some() || !self.fading.is_empty()
     }
@@ -765,6 +788,7 @@ fn audio_thread(rx: &Receiver<AudioCmd>, ev: &Events, volume: f32, device: Strin
 }
 
 fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
+    engine.collect(ev);
     match cmd {
         AudioCmd::Load { source, codec, track, play, quality, start_at, loudness } => engine.load(Request { source, codec, track, quality, loudness }, play, start_at),
         AudioCmd::Preload { source, codec, track, quality, loudness } => engine.preload(Request { source, codec, track, quality, loudness }),
@@ -996,6 +1020,94 @@ fn startup_leaves_audio_devices_alone() {
     let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
     audio_thread(&rx, &Events(events), 1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, Normalize::Off);
     assert!(received.try_iter().next().is_none());
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+
+    fn request(track_id: u64, url: &str) -> Request {
+        let track = serde_json::from_value(serde_json::json!({ "id": track_id, "duration": 5 })).unwrap();
+        Request { source: Source::File(url.into()), codec: None, track, quality: String::new(), loudness: None }
+    }
+
+    fn engine() -> Engine {
+        let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
+        Engine::new(1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, Normalize::Off)
+    }
+
+    /// Plays `deck` to its end, as the mixer would, without any output.
+    fn hear(deck: &mut Deck) {
+        deck.out_rate.store(44_100, Ordering::Release);
+        let ring = &mut deck.held.as_mut().unwrap().ring;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < deadline && deck.feed.status.failed().is_none());
+            let is_over = deck.feed.status.finished();
+            match ring.pop() {
+                Ok(_) => {}
+                Err(_) if is_over => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    /// Song, first second and number of values of each piece.
+    fn told(events: &Receiver<AudioEv>) -> Vec<(u64, f64, usize)> {
+        events.try_iter().filter_map(|ev| if let AudioEv::Envelope { track_id, from, values } = ev { Some((track_id, from, values.len())) } else { None }).collect()
+    }
+
+    #[test]
+    fn loudness_does_not_wake_a_hidden_window() {
+        assert!(AudioEv::Envelope { track_id: 7, from: 0.0, values: vec![9; 100] }.is_quiet());
+        assert!(AudioEv::Progress { position: 1.0, duration: 2.0 }.is_quiet());
+        assert!(!AudioEv::Paused(true).is_quiet() && !AudioEv::Ended.is_quiet());
+    }
+
+    #[test]
+    fn every_deck_tells_the_loudness_of_its_own_song() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let mut engine = engine();
+        let [first, second, third] = [1.0, 2.0, 3.0].map(|secs| test_server(Arc::new(test_wav(44_100, secs)), true).0);
+        engine.load(request(2, &second), true, 0.0);
+        let (mut fading, slot) = engine.deck(request(1, &first), 0.0, None);
+        fading.held = Some(slot);
+        engine.fading.push(fading);
+        engine.preload(request(3, &third));
+        for deck in engine.fading.iter_mut().chain(&mut engine.cur).chain(&mut engine.next) {
+            hear(deck);
+        }
+        engine.collect(&tx);
+        let mut pieces = told(&events);
+        pieces.sort_by_key(|piece| piece.0);
+        assert_eq!(pieces, [(1, 0.0, 100), (2, 0.0, 200), (3, 0.0, 300)]);
+        engine.collect(&tx);
+        assert_eq!(told(&events), []);
+    }
+
+    #[test]
+    fn a_deck_that_goes_tells_what_it_has_measured() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let (url, _) = test_server(Arc::new(test_wav(44_100, 5.0)), true);
+        let mut engine = engine();
+        engine.load(request(7, &url), true, 0.0);
+        hear(engine.cur.as_mut().unwrap());
+        handle(AudioCmd::Seek(2.0), &mut engine, &tx);
+        assert_eq!(told(&events), [(7, 0.0, 500)]);
+
+        hear(engine.cur.as_mut().unwrap());
+        engine.preload(request(8, &url));
+        hear(engine.next.as_mut().unwrap());
+        handle(AudioCmd::ClearPreload, &mut engine, &tx);
+        assert_eq!(told(&events), [(7, 2.0, 300), (8, 0.0, 500)]);
+
+        engine.preload(request(9, &url));
+        hear(engine.next.as_mut().unwrap());
+        handle(AudioCmd::Stop, &mut engine, &tx);
+        assert_eq!(told(&events), [(9, 0.0, 500)]);
+    }
 }
 
 /// The latency of an output reading: as reported, or a buffer's length if nothing was (ns).

@@ -1,6 +1,6 @@
 //! The loudness of songs over time, `PER_SECOND` values a second, for the waveform.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "nothing measures or draws waveforms yet"))]
+#![cfg_attr(not(test), expect(dead_code, reason = "nothing draws waveforms yet"))]
 
 use std::collections::HashMap;
 
@@ -38,8 +38,12 @@ pub struct Meter {
 
 impl Meter {
     pub fn new(rate: u32, start: f64) -> Self {
-        let rate = u64::from(rate).max(PER_SECOND as u64);
-        Self { rate, phase: 0, sum: 0.0, samples: 0, next: (start * PER_SECOND as f64).round(), done: Vec::new() }
+        Self { rate: Self::usable(rate), phase: 0, sum: 0.0, samples: 0, next: (start * PER_SECOND as f64).round(), done: Vec::new() }
+    }
+
+    /// A lower rate would make more than one value of a frame.
+    fn usable(rate: u32) -> u64 {
+        u64::from(rate).max(PER_SECOND as u64)
     }
 
     /// Interleaved stereo.
@@ -63,6 +67,17 @@ impl Meter {
         }
     }
 
+    /// The value that has begun goes on: a new meter would begin at the next one and leave this one unknown.
+    pub fn set_rate(&mut self, rate: u32) {
+        let rate = Self::usable(rate);
+        self.phase = self.phase * rate / self.rate;
+        self.rate = rate;
+    }
+
+    pub fn finished(&self) -> usize {
+        self.done.len()
+    }
+
     /// The values finished since the last call and the second the first one begins at.
     pub fn take(&mut self) -> Option<(f64, Vec<u8>)> {
         if self.done.is_empty() {
@@ -80,11 +95,12 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    pub fn put(&mut self, from: f64, values: &[u8]) {
+    /// Whether it took them.
+    pub fn put(&mut self, from: f64, values: &[u8]) -> bool {
         let at = (from * PER_SECOND as f64).round();
         let fits_a_day = at >= 0.0 && at + values.len() as f64 <= DAY as f64;
-        if self.is_whole || !fits_a_day {
-            return;
+        if self.is_whole || values.is_empty() || !fits_a_day {
+            return false;
         }
         let at = at as usize;
         let end = at + values.len();
@@ -92,6 +108,7 @@ impl Envelope {
             self.values.resize(end, 0);
         }
         self.values[at..end].copy_from_slice(values);
+        true
     }
 
     pub fn whole(mut values: Vec<u8>) -> Self {
@@ -153,9 +170,11 @@ impl Store {
     pub fn put(&mut self, song: u64, from: f64, values: &[u8]) {
         let (envelope, used) = self.songs.entry(song).or_default();
         let before = envelope.values.len();
-        envelope.put(from, values);
-        if envelope.values.is_empty() {
-            self.songs.remove(&song);
+        if !envelope.put(from, values) {
+            // uses count from 1, so this song was not here before
+            if *used == 0 {
+                self.songs.remove(&song);
+            }
             return;
         }
         self.bytes += envelope.values.len() - before;
@@ -259,6 +278,28 @@ mod tests {
     }
 
     #[test]
+    fn a_meter_whose_rate_changes_goes_on_inside_the_value() {
+        let mut meter = Meter::new(22_050, 3.0);
+        // the 101st value gets its first 110 frames at the old rate and 221 at the new one
+        meter.push(&vec![0.0; (22_050 + 110) * 2]);
+        meter.set_rate(44_100);
+        meter.push(&vec![0.5; (44_100 + 220) * 2]);
+        assert_eq!(meter.finished(), 200);
+        meter.push(&[0.5; 2]);
+        assert_eq!(meter.finished(), 201);
+        let (from, values) = meter.take().expect("values");
+        assert_eq!((from, values.len()), (3.0, 201));
+        assert_eq!((values[99], values[101]), (1, 255));
+        assert!((2..255).contains(&values[100]), "{}", values[100]);
+        assert_eq!(meter.finished(), 0);
+
+        // as in `new`, no rate may make it hang
+        meter.set_rate(0);
+        meter.push(&[0.1; 8]);
+        assert!(meter.finished() <= 8);
+    }
+
+    #[test]
     fn a_meter_takes_any_slices_and_any_samples() {
         let clean = sine(44_100, 0.2, 0.3);
         let whole = measured(44_100, &clean, clean.len());
@@ -340,6 +381,41 @@ mod tests {
         assert!((0..202).all(|song| store.get(song).is_none()));
         store.put(501, 0.0, &[9; 10]);
         assert!(store.get(500).is_none() && store.get(501).is_some());
+    }
+
+    #[test]
+    fn no_values_change_nothing() {
+        let mut envelope = Envelope::default();
+        envelope.put(5.0, &[]);
+        assert!(envelope.values.is_empty());
+
+        let mut store = Store::default();
+        store.put(1, 5.0, &[]);
+        assert!(store.get(1).is_none());
+        store.put(1, 0.0, &[9; 10]);
+        store.put(1, 5.0, &[]);
+        assert_eq!((store.songs[&1].0.values.len(), store.bytes), (10, 10));
+    }
+
+    #[test]
+    fn a_refused_piece_is_no_use_of_the_song() {
+        let mut store = Store::default();
+        store.set_whole(0, Envelope::whole(vec![9; 10]));
+        for song in 1..200 {
+            store.put(song, 0.0, &[9; 10]);
+        }
+        store.put(0, 0.0, &[200; 10]);
+        store.put(1, -1.0, &[200; 10]);
+        store.put(2, 0.0, &[]);
+        for (new, gone) in [(200, 0), (201, 1), (202, 2)] {
+            store.put(new, 0.0, &[9; 10]);
+            assert!(!store.songs.contains_key(&gone), "song {gone}");
+        }
+
+        // nothing is known of it, and that is known
+        store.set_whole(300, Envelope::whole(Vec::new()));
+        store.put(300, 0.0, &[9; 10]);
+        assert!(store.has_whole(300));
     }
 
     #[test]

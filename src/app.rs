@@ -490,6 +490,8 @@ pub struct App {
     viz_ref: f32,
     /// Bass and bands, by the time since [`crate::audio::epoch`] at which they are heard.
     pulse: Pulse,
+    /// How loud the songs are that were played or prepared.
+    envelopes: crate::envelope::Store,
     design: Arc<Design>,
     fonts: theme_fonts::ThemeFonts,
     /// Where this frame has drawn what other things keep to.
@@ -748,6 +750,7 @@ impl App {
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
             pulse: Pulse::default(),
+            envelopes: crate::envelope::Store::default(),
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
             rects: pieces::PieceRects::default(),
@@ -1277,6 +1280,7 @@ impl App {
                         position: self.position,
                     });
                 }
+                AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
