@@ -31,6 +31,10 @@ pub struct Stage {
     pub scene: Option<Scene>,
     pub grab: Option<Grab>,
     pub ribbon: Ribbon,
+    /// Whether the song has timed lyrics, and the zoom of its words. While they are awaited: those of the song before.
+    pub lyrics: (bool, Option<f32>),
+    /// The song whose lyrics have not arrived, and since when.
+    awaited: Option<(u64, f64)>,
     /// Whether the detail view asked for the next frame at once.
     pub moves: bool,
     /// The same of the frame before.
@@ -115,6 +119,8 @@ const NEAR: f32 = 0.004;
 const NEAR_PLACE: f32 = 5e-4;
 /// Covers further from the middle are never seen, in places.
 const REACH: f32 = 1.5;
+/// After so many seconds a song whose lyrics have not arrived is one without.
+const LYRICS_WAIT: f64 = 4.0;
 
 /// Whether it still is on its way.
 fn follow(value: &mut f32, goal: f32, rate: f32, dt: f32, near: f32) -> bool {
@@ -129,6 +135,19 @@ impl Stage {
     pub fn begin_frame(&mut self) {
         self.asked = std::mem::take(&mut self.moves);
         self.is_open = false;
+    }
+
+    /// `awaited`: the song, if nobody has said yet whether it has lyrics.
+    pub fn note_lyrics(&mut self, awaited: Option<u64>, clock: f64) {
+        let since = |song| self.awaited.filter(|(of, _)| *of == song).map_or(clock, |(_, since)| since);
+        self.awaited = awaited.map(|song| (song, since(song)));
+        if !self.awaits_lyrics(clock) {
+            self.lyrics = (self.ribbon.has_lyrics(), self.ribbon.zoom());
+        }
+    }
+
+    pub fn awaits_lyrics(&self, clock: f64) -> bool {
+        self.awaited.is_some_and(|(_, since)| clock - since < LYRICS_WAIT)
     }
 
     /// Everything is where it belongs.

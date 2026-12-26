@@ -122,16 +122,21 @@ impl App {
         if self.scrubbing {
             return self.scrub;
         }
+        self.sought_place().unwrap_or(self.position)
+    }
+
+    /// The place that was sought, until the player has reported one from there.
+    pub(super) fn sought_place(&mut self) -> Option<f64> {
         let song = self.song_id();
-        let sought = self.flooded.sought.take().filter(|sought| sought.song == song && sought.at.elapsed() < SEEK);
-        let Some(mut sought) = sought else { return self.position };
+        let mut sought = self.flooded.sought.take().filter(|sought| sought.song == song && sought.at.elapsed() < SEEK)?;
         let since = std::mem::replace(&mut sought.seen, Instant::now()).elapsed();
         if self.playing {
             sought.played += since.as_secs_f64();
         }
         // a stream that has to load first stands at the place that was sought
-        let is_there = (sought.position - 1.0..=sought.position + sought.played + 1.0).contains(&self.position);
-        let place = if is_there { self.position } else { sought.position };
+        let reach = sought.position - 1.0..=sought.position + sought.played + 1.0;
+        let is_there = self.position != sought.position && reach.contains(&self.position);
+        let place = (!is_there).then_some(sought.position);
         self.flooded.sought = Some(sought);
         place
     }

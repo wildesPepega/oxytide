@@ -548,7 +548,9 @@ mod tests {
     use super::Note;
     use crate::app::test_app::{song, TestApp};
     use crate::app::App;
-    use crate::net::Cmd;
+    use crate::audio::{Audio, AudioCmd};
+    use crate::model::StreamInfo;
+    use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::transition::TransitionMode;
     use crate::ui::icons;
@@ -616,6 +618,19 @@ mod tests {
         assert_eq!(test.app.position.round(), 80.0);
         assert!(!test.app.now_open, "a drag is not a click");
         only(&test.frame(vec![]), "1:20 / 3:20");
+    }
+
+    #[test]
+    fn a_seek_while_a_song_loads_is_where_it_starts() {
+        let mut test = seeking();
+        let (audio, asked, _events) = Audio::watched();
+        test.app.audio = audio;
+        test.app.start_current();
+        assert_eq!(after_drag(&mut test, EMPTY, TENTH), 20.0);
+        test.events.send(Ev::Stream { track_id: 2, info: StreamInfo::default(), preload: false }).unwrap();
+        test.frame(vec![]);
+        let starts: Vec<f64> = asked.try_iter().filter_map(|cmd| if let AudioCmd::Load { start_at, .. } = cmd { Some(start_at.round()) } else { None }).collect();
+        assert_eq!(starts, [20.0]);
     }
 
     #[test]

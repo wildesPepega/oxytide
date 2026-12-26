@@ -366,12 +366,21 @@ impl App {
     }
 
     pub(super) fn jam_jump(&mut self, idx: usize) {
-        self.jam_jump_to(idx, 0.0);
+        if let Some(entry) = self.jam_entry_at(idx) {
+            self.jam_op(Op::PlayEntry { entry, pos: 0.0, play: true });
+        }
     }
 
-    pub(super) fn jam_jump_to(&mut self, idx: usize, pos: f64) {
-        if let Some(entry) = self.jam_entry_at(idx) {
+    /// Takes the room to `pos` of an entry, which need not be the one that is heard: the room is ahead of that.
+    pub(super) fn jam_play_from(&mut self, idx: usize, pos: f64, is_heard: bool) {
+        let Some(entry) = self.jam_entry_at(idx) else { return };
+        if self.jam_current().is_none_or(|(current, _)| current != entry) {
+            self.forget_pending_music();
             self.jam_op(Op::PlayEntry { entry, pos, play: true });
+        } else if is_heard {
+            self.seek(pos);
+        } else {
+            self.jam_seek_current(pos);
         }
     }
 
@@ -413,11 +422,17 @@ impl App {
     }
 
     pub(super) fn jam_seek(&mut self, pos: f64) {
+        if self.jam_current().is_some() {
+            self.position = pos;
+            self.position_at = Instant::now();
+            self.jam_seek_current(pos);
+        }
+    }
+
+    fn jam_seek_current(&mut self, pos: f64) {
         let Some((expect, _)) = self.jam_current() else { return };
         // a seek rebuilds the engine's deck: give it the time for that, and the op its way there
         let at = self.jam_at(START_MARGIN + Duration::from_millis(100));
-        self.position = pos;
-        self.position_at = Instant::now();
         self.jam_op(Op::Seek { expect, pos, at });
     }
 

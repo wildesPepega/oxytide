@@ -1240,7 +1240,13 @@ impl App {
                         self.audio.send(AudioCmd::Toggle);
                     }
                     // picking up where the last session stopped: the engine began there already
-                    self.start_seek = None;
+                    let wanted = self.start_seek.take().filter(|_| !auto && self.jam.is_none());
+                    // sought after the engine had been told where to begin: that seek is still on its way to it
+                    let sought = wanted.filter(|wanted| (wanted - start).abs() > 1.0);
+                    if let Some(sought) = sought {
+                        self.note_seek(sought);
+                    }
+                    let start = sought.unwrap_or(start);
                     if start > 0.0 {
                         self.position = start;
                         self.position_at = Instant::now();
@@ -1657,10 +1663,6 @@ impl App {
 
     /// Plays the song at `idx` from `at` seconds.
     fn queue_jump_to(&mut self, idx: usize, at: f64) {
-        if self.in_jam() {
-            self.forget_pending_music();
-            return self.jam_jump_to(idx, at);
-        }
         let Some(song) = self.queue.get(idx) else { return };
         self.resume = Some((song.id, at));
         self.queue_jump(idx);
@@ -2040,6 +2042,9 @@ impl App {
         self.note_seek(pos);
         if self.in_jam() {
             return self.jam_seek(pos);
+        }
+        if self.loading.is_some() {
+            self.start_seek = Some(pos);
         }
         self.position = pos;
         self.position_at = Instant::now();

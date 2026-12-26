@@ -126,7 +126,7 @@ fn single(axis: &Axis) -> HashMap<u64, &Span> {
 /// The entries of the queue that are on both axes. A song that is on both exactly once is itself. One that
 /// repeats goes by its index, as the one edit of the queue has shifted it that explains the most entries.
 /// In a queue that has not changed the index is enough.
-fn shared<'a>(before: &'a Axis, after: &'a Axis) -> Vec<(&'a Span, &'a Span)> {
+fn shared<'a, 'b>(before: &'a Axis, after: &'b Axis) -> Vec<(&'a Span, &'b Span)> {
     let places: HashMap<usize, &Span> = after.spans.iter().map(|span| (span.index, span)).collect();
     let shifted = |song: &Span, shift: isize| {
         let span = places.get(&song.index.checked_add_signed(shift)?).copied()?;
@@ -187,6 +187,11 @@ fn shared<'a>(before: &'a Axis, after: &'a Axis) -> Vec<(&'a Span, &'a Span)> {
     }
     let nearest = |song: &Span| after.spans.iter().filter(|span| span.id == song.id).min_by_key(|span| span.index.abs_diff(song.index));
     before.spans.iter().filter_map(|song| Some((song, nearest(song)?))).collect()
+}
+
+/// The entry that had this index in the queue of `before`, on the axis `after`.
+pub fn same_entry<'a>(before: &Axis, index: usize, after: &'a Axis) -> Option<&'a Span> {
+    shared(before, after).into_iter().find(|(old, _)| old.index == index).map(|(_, new)| new)
 }
 
 /// Natural logarithms of points per second.
@@ -457,16 +462,16 @@ pub struct Bar {
 }
 
 /// The bars between two `x`, for one song.
-pub fn bars(
-    span: &Span,
-    envelope: Option<&Envelope>,
+pub fn bars<'a>(
+    span: &'a Span,
+    envelope: Option<&'a Envelope>,
     view: &View,
     now: &Now,
     zooms: Zooms,
     from: f32,
     to: f32,
     is_current: bool,
-) -> Vec<Bar> {
+) -> impl Iterator<Item = Bar> + use<'a> {
     let per_second = f64::from(view.points_per_second());
     let (step, width) = (f64::from(view.bar_step()), f64::from(view.bar_width()));
     let shown = view.shown(now);
@@ -478,24 +483,20 @@ pub fn bars(
     let last = ((f64::from(to).min(end) - width - start) / step).floor();
     // false for NaN too, which the casts below would turn into 0
     let has_room = from < to && first <= last;
-    if !has_room {
-        return Vec::new();
-    }
     let envelope = envelope.filter(|_| span.has_length);
-    (first as u64..last as u64 + 1)
-        .map(|bar| {
-            let at = bar as f64 * step;
-            let into = at / per_second;
-            let level = envelope.and_then(|envelope| envelope.level(into, into + step / per_second));
-            Bar {
-                x: (start + at) as f32,
-                share: level.unwrap_or(0.0),
-                is_played: span.start + into < shown,
-                is_current,
-                is_known: level.is_some(),
-            }
-        })
-        .collect()
+    let places = if has_room { first as u64..last as u64 + 1 } else { 0..0 };
+    places.map(move |bar| {
+        let at = bar as f64 * step;
+        let into = at / per_second;
+        let level = envelope.and_then(|envelope| envelope.level(into, into + step / per_second));
+        Bar {
+            x: (start + at) as f32,
+            share: level.unwrap_or(0.0),
+            is_played: span.start + into < shown,
+            is_current,
+            is_known: level.is_some(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1410,7 +1411,7 @@ mod tests {
         for level in [Level::Song, Level::Lyrics] {
             let (view, _) = settled(Wish::Level(level), &Now { has_lyrics: true, ..now }, &axis);
             let (from, to) = (100.0, 1300.0);
-            let bars = bars(&axis.spans[0], Some(&envelope), &view, &now, zooms, from, to, true);
+            let bars: Vec<Bar> = bars(&axis.spans[0], Some(&envelope), &view, &now, zooms, from, to, true).collect();
             let step = if level == Level::Lyrics { 5.0 } else { 3.0 };
             assert!(!bars.is_empty() && bars.len() as f32 <= (to - from) / 3.0 + 2.0);
             assert!(bars.windows(2).all(|pair| close(pair[1].x - pair[0].x, step)), "{level:?}");
@@ -1432,7 +1433,7 @@ mod tests {
             }
         }
         let (view, _) = settled(Wish::Level(Level::Song), &now, &axis);
-        let unknown = bars(&axis.spans[0], None, &view, &now, zooms, 0.0, WIDTH, false);
+        let unknown: Vec<Bar> = bars(&axis.spans[0], None, &view, &now, zooms, 0.0, WIDTH, false).collect();
         assert!(!unknown.is_empty() && unknown.iter().all(|b| !b.is_known && !b.is_current));
     }
 
@@ -1442,7 +1443,7 @@ mod tests {
         let zooms = zooms(WIDTH, &axis, None);
         let (mut view, _) = settled(Wish::Level(Level::Song), &now(5.0), &axis);
         // the whole of the song before, in a window that begins far left of it
-        let of = |view: &View, now: &Now| bars(&axis.spans[0], None, view, now, zooms, -5000.0, 5000.0, false);
+        let of = |view: &View, now: &Now| bars(&axis.spans[0], None, view, now, zooms, -5000.0, 5000.0, false).collect::<Vec<_>>();
         let was = of(&view, &now(5.0));
         let (start, end) = (view.x_of(-200.0, &now(5.0), zooms), view.x_of(0.0, &now(5.0), zooms));
         assert!(close(was[0].x, start));
@@ -1462,7 +1463,7 @@ mod tests {
         let mut envelope = Envelope::default();
         envelope.put(0.0, &[128; 1000]);
         let (view, zooms) = settled(Wish::Level(Level::Song), &now, &axis);
-        let bars = bars(&axis.spans[0], Some(&envelope), &view, &now, zooms, 0.0, WIDTH, true);
+        let bars: Vec<Bar> = bars(&axis.spans[0], Some(&envelope), &view, &now, zooms, 0.0, WIDTH, true).collect();
         assert!(!bars.is_empty() && bars.iter().all(|b| !b.is_known));
     }
 
@@ -1471,7 +1472,7 @@ mod tests {
         let axis = axis(&[86_400.0; 2], 1);
         let now = Now { has_lyrics: true, ..now(43_000.0) };
         let (view, zooms) = settled(Wish::Level(Level::Lyrics), &now, &axis);
-        let of = |from, to| bars(&axis.spans[1], None, &view, &now, zooms, from, to, true);
+        let of = |from, to| bars(&axis.spans[1], None, &view, &now, zooms, from, to, true).collect::<Vec<_>>();
         for (from, to) in [(100.0, 100.0), (200.0, 100.0), (f32::NAN, 100.0), (0.0, f32::NAN), (0.0, 3.0)] {
             assert!(of(from, to).is_empty(), "{from} to {to}");
         }

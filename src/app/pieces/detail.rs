@@ -239,13 +239,16 @@ impl App {
     }
 
     /// The engine's count, run on smoothly.
-    pub(super) fn heard_position(&self) -> f64 {
+    pub(super) fn heard_position(&mut self) -> f64 {
+        if let Some(place) = self.sought_place() {
+            return place;
+        }
         let ahead = if self.runs() { self.position_at.elapsed().as_secs_f64().min(0.6) } else { 0.0 };
         self.position + ahead
     }
 
     /// The song's time as the ear has it, a hair behind.
-    fn lyric_time(&self) -> f64 {
+    fn lyric_time(&mut self) -> f64 {
         self.heard_position() + self.lyric_shift()
     }
 
