@@ -311,6 +311,10 @@ Settled while planning step 5:
   its place, unless it cannot be played from there. A song that waits and is
   picked anew from a list begins at its start. Saved songs are not tried again,
   and a jam has its own rule.
+- If a song that should be playing makes no sound for 3 seconds because its data
+  is missing, the app says "Waiting for the connection…". The message stays
+  until there has been sound for one second. Any newer message replaces it, and
+  it comes back after that one if there is still no sound.
 - The loader uses a quarter of one processor core. Songs longer than 20 minutes
   and songs without a length are not loaded.
 - On the queue level, saved songs in view are read from disk as well.

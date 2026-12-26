@@ -7,6 +7,7 @@ mod pieces;
 mod settings_kit;
 mod settings_view;
 mod sight;
+mod silence;
 #[cfg(test)]
 mod test_app;
 mod theme_folder;
@@ -408,6 +409,7 @@ pub struct App {
     /// The song that stopped in the middle, until it plays again: it is still the same listen, and it is asked for
     /// without a connection too.
     interrupted: Option<u64>,
+    silence: silence::Silence,
     /// When the playing position was last written to the settings.
     position_saved: Instant,
     /// What the song cache takes on disk, and when that was measured.
@@ -737,6 +739,7 @@ impl App {
             start_seek: None,
             broken: None,
             interrupted: None,
+            silence: silence::Silence::default(),
             position_saved: Instant::now(),
             cache_total: Measured::default(),
             autoplay: true,
@@ -1284,6 +1287,7 @@ impl App {
                             self.cfg.last_position = start;
                         }
                     }
+                    self.silence.begins_at(start);
                     self.jam_started(track_id, duration, engine_playing, out_rate);
                     self.discord.send(DiscordCmd::SetPlaying {
                         playing: self.playing,
@@ -1297,6 +1301,9 @@ impl App {
                     }
                 }
                 AudioEv::Progress { position, duration } => {
+                    if self.loading.is_none() {
+                        self.silence.plays_at(position);
+                    }
                     self.broken.take_if(|(_, from)| position >= *from + FURTHER);
                     if self.listen.progress(position, duration) && self.cfg.scrobble_accounts().any() {
                         if let Some(track) = &self.current {
@@ -1864,6 +1871,9 @@ impl App {
         let picked_up = self.start_seek.filter(|_| !self.in_jam()).map(|_| track.id);
         self.broken.take_if(|(id, _)| Some(*id) != picked_up);
         self.interrupted.take_if(|id| Some(*id) != picked_up);
+        if self.interrupted.is_none() {
+            self.silence = silence::Silence::default();
+        }
         self.current = Some(track.clone());
         // a song that is picked up again shows its old position while it loads, not 0:00
         self.position = self.start_seek.unwrap_or(0.0);
@@ -2737,6 +2747,21 @@ impl App {
         self.toast = Some((message, Instant::now()));
     }
 
+    /// Says that a song makes no sound for want of data, unless another message is there.
+    fn tell_silence(&mut self) {
+        let now = Instant::now();
+        let is_starved = self.loading.map_or(!self.fed, |id| !self.downloads.is_saved(id));
+        let is_silent = self.silence.look(now, self.playing && !self.finished, is_starved);
+        let ago = |secs| now.checked_sub(Duration::from_secs_f32(secs)).unwrap_or(now);
+        match &mut self.toast {
+            // it neither ages while it holds nor stays for the rest of its life afterwards
+            Some((text, at)) if text == WAITING => *at = if is_silent { (*at).max(ago(1.0)) } else { (*at).min(ago(TOAST_LIFE - TOAST_GOES)) },
+            Some((_, at)) if at.elapsed().as_secs_f32() <= TOAST_LIFE => {}
+            _ if is_silent => self.toast(WAITING.into()),
+            _ => {}
+        }
+    }
+
     /// A toast that shows a secret (a jam code): the log gets only `logged`.
     fn toast_secret(&mut self, message: String, logged: &str) {
         log::info!("{logged}");
@@ -3121,6 +3146,7 @@ impl App {
         self.handle_jam_events();
         self.jam_discord();
         self.jam_follow();
+        self.tell_silence();
         self.handle_scrobbling();
         self.handle_system();
         self.handle_updates();
@@ -4978,13 +5004,12 @@ impl App {
     }
 
     fn status_toast(&mut self, ctx: &egui::Context) {
-        const LIFE: f32 = 3.6;
         let l = look();
         let Some((message, at)) = &self.toast else {
             return;
         };
         let age = at.elapsed().as_secs_f32();
-        if age > LIFE {
+        if age > TOAST_LIFE {
             self.toast = None;
             return;
         }
@@ -4992,8 +5017,9 @@ impl App {
             let t = x.clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let appear = smooth(age / 0.25);
-        let alpha = appear * (1.0 - smooth((age - (LIFE - 0.4)) / 0.4));
+        let appear = smooth(age / TOAST_COMES);
+        let goes_in = TOAST_LIFE - TOAST_GOES - age;
+        let alpha = appear * (1.0 - smooth(-goes_in / TOAST_GOES));
         let (icon, tone) = toast_kind(message);
         let fade = |c: Color32, a: f32| color::with_alpha(c, (a * alpha).clamp(0.0, 255.0) as u8);
         // clear of the player where that lies at the lower edge, as it does in Glass
@@ -5026,9 +5052,16 @@ impl App {
                 ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
             });
-        ui::repaint_in(ctx, Duration::ZERO);
+        let stands_for = if age < TOAST_COMES { 0.0 } else { goes_in.max(0.0) };
+        ui::repaint_in(ctx, Duration::from_secs_f32(stands_for));
     }
 }
+
+/// How long a message is there, and how long it takes to come and to go (s).
+const TOAST_LIFE: f32 = 3.6;
+const TOAST_COMES: f32 = 0.25;
+const TOAST_GOES: f32 = 0.4;
+const WAITING: &str = "Waiting for the connection…";
 
 /// Icon and colour of a notification, judged by what it says.
 fn toast_kind(message: &str) -> (&'static str, Color32) {
@@ -7215,6 +7248,20 @@ mod tests {
             self.test.frame(vec![]);
         }
 
+        fn waits(&mut self, secs: f32) {
+            self.test.frame(vec![]);
+            let by = Duration::from_secs_f32(secs);
+            self.test.app.silence.rewind(by);
+            if let Some((_, at)) = &mut self.test.app.toast {
+                *at = at.checked_sub(by).unwrap();
+            }
+            self.test.frame(vec![]);
+        }
+
+        fn message(&self) -> Option<&str> {
+            self.test.app.toast.as_ref().map(|(text, _)| text.as_str())
+        }
+
         /// The song that plays, whether it is to play, whether play has to load it, and its place.
         fn now(&self) -> (u64, bool, bool, f64) {
             let app = &self.test.app;
@@ -7467,6 +7514,92 @@ mod tests {
             assert_eq!(evening.now(), (1, false, true, 40.0), "{what}");
             assert!(evening.test.app.toast.as_ref().unwrap().0.contains("connection"), "{what}");
         }
+    }
+
+    #[test]
+    fn missing_sound_is_told_until_it_is_back() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.plays_to(40.0);
+        evening.say(vec![AudioEv::Fed { is_fed: false, ran_short: true }]);
+        evening.waits(2.0);
+        assert_eq!(evening.message(), None);
+        evening.waits(1.1);
+        assert_eq!(evening.message(), Some(WAITING));
+        for _ in 0..20 {
+            evening.waits(2.0);
+            assert_eq!(evening.message(), Some(WAITING), "as long as it takes");
+        }
+        assert!(evening.test.frame(vec![]).repaint >= Duration::from_millis(100), "it stands still");
+
+        evening.plays_to(40.2);
+        assert_eq!(evening.message(), Some(WAITING));
+        for position in [40.4, 40.6, 40.8, 41.0, 41.2] {
+            evening.waits(0.2);
+            evening.plays_to(position);
+        }
+        evening.waits(0.5);
+        assert_eq!(evening.message(), None, "it does not stay for the time of other messages");
+    }
+
+    #[test]
+    fn a_song_that_loads_is_told_like_one_that_runs_dry() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.waits(2.0);
+        assert_eq!(evening.message(), None);
+        evening.waits(1.1);
+        assert_eq!(evening.message(), Some(WAITING));
+        evening.test.app.queue_jump(1);
+        evening.waits(0.5);
+        evening.waits(1.5);
+        assert_eq!(evening.message(), None, "another song was picked");
+        evening.waits(1.1);
+        assert_eq!(evening.message(), Some(WAITING));
+
+        // the silence is as long as it is, whatever the app tries meanwhile
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.plays_to(40.0);
+        evening.say(vec![AudioEv::Fed { is_fed: false, ran_short: true }]);
+        evening.waits(1.0);
+        evening.breaks_off(40.1);
+        evening.waits(1.0);
+        evening.plays_to(40.05);
+        evening.begins();
+        evening.plays_to(40.1);
+        evening.waits(1.1);
+        assert_eq!(evening.message(), Some(WAITING));
+
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.test.app.downloads.save(&test_app::song(2), &[0; 100]);
+        evening.test.app.queue_jump(1);
+        evening.waits(3.5);
+        assert_eq!(evening.message(), None, "a saved song needs no connection");
+    }
+
+    #[test]
+    fn missing_sound_gives_way_to_other_messages() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.plays_to(40.0);
+        evening.say(vec![AudioEv::Fed { is_fed: false, ran_short: true }]);
+        evening.test.app.toast("Saved".into());
+        evening.waits(3.1);
+        assert_eq!(evening.message(), Some("Saved"));
+        evening.waits(0.6);
+        assert_eq!(evening.message(), Some(WAITING));
+        evening.test.app.toast("Saved".into());
+        evening.waits(1.0);
+        assert_eq!(evening.message(), Some("Saved"));
+        evening.waits(3.0);
+        assert_eq!(evening.message(), Some(WAITING), "it is still silent");
+
+        evening.breaks_off(40.0);
+        assert_eq!(evening.message(), Some(WAITING), "it is loaded again");
+        evening.is_refused(true);
+        assert!(evening.message().unwrap().contains("Can't go on"));
+        evening.waits(4.0);
+        assert_eq!(evening.message(), None);
     }
 
     #[test]
