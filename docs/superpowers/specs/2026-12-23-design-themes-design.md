@@ -721,7 +721,10 @@ Late frames can come from a busy machine, so an opening of the detail view at
 least 5 minutes later tries the better level again; if that fails at once, the
 wait doubles, up to an hour. A target that is not complete goes the same way
 down, stays there until the window is opened anew, and in the end the cover
-stands flat.
+stands flat. Gaps of up to a second count. A step down for late frames is kept
+when the window closes to the tray. A software renderer starts at the last step
+and stays there: it could draw finer blocks in time, but takes several cores for
+them.
 
 **Stretched words.** Take the triangles of the laid-out text and scale their `x`.
 While zooming, scale them too instead of laying out the text at every size,
@@ -837,6 +840,59 @@ A review of the probe's code found mistakes that the real code must not repeat:
   on time and never on the number of frames.
 - An answer to a frame callback wakes the interface. Otherwise a window that is
   uncovered can stay still for up to half a second.
+
+### Flood's detail view, finished
+
+Measured on 2026-12-26 on the probe's machine, in a headless sway, at
+1440 × 900 with 500 songs open and a made-up beat. Demo mode needs debug
+assertions, so the measuring build has release settings with debug assertions in
+the `oxytide` crate alone. The demo decodes no sound. CPU is the mean of runs of
+30 s; instructions are counted per frame.
+
+| State | Thousand instructions per frame | Against Glass | % of one core | Frames a second |
+|---|---|---|---|---|
+| Glass's detail view, the reference | 3000 | 1.00 | 7.4 | 144 |
+| Flood, Lyrics | 2028 | 0.68 | 3.3 | 60 |
+| Flood, Song | 2247 | 0.75 | 3.1 | 60 |
+| Flood, Queue | 4406 | 1.47 | 4.5 | 60 |
+| Flood, opening and closing | 3070 | 1.02 | 3.5 | 55 |
+| Flood, Calm on Song | 2150 | 0.72 | 0.7 | 10 |
+| Flood, without focus | 2249 | 0.75 | 1.7 | 30 |
+| Flood, paused | 2152 | 0.72 | 0.2 | 2 |
+| Flood, hidden | 2235 | 0.75 | 0.2 | 2 |
+
+Every state meets the limit of 1.5 times the reference. Queue, at 1.47, has
+little room left. Paused and hidden stay below 0.5 % with two frames a second.
+The main views take about half the instructions per frame that they took before
+step 5 (3.8 against 7.5 million in Flood, 4.4 against 8.0 in Glass), because the
+songs of an open playlist are no longer copied for every frame. The rows for
+Lyrics, the frame times and the graphics memory were measured before the last
+fixes.
+
+- **Frame times.** On an idle machine the detail view draws 59.8 frames a second,
+  and the longest gap is 17 ms. With 32 busy processes the longest gap is 20 ms,
+  with 64 it is 23 ms. The relief stays at its finest step. An opening takes
+  1.3 s and a closing 1.0 s.
+- **Graphics memory,** in MB before the detail view, with it and after closing it:
+  73, 99 and 81 at 1440 × 900; 135, 208 and 161 at 2560 × 1440; 175, 304 and 217
+  at 3840 × 2160, where the relief's target is at its limit. What stays after
+  closing does not grow with further openings.
+- **Software renderer.** It now starts at the plainest step. A trial build of
+  that change, on llvmpipe with 32 threads, drew Song at 60 frames a second with
+  336 % of one core. Glass's detail view took 1385 % at 136 frames a second
+  there.
+- **Step-down.** It happens by itself and is logged. On llvmpipe with one thread
+  at 2560 × 1440, before software renderers started at the plainest step, the
+  relief got there after 42 s and then drew 13 frames a second. On the graphics
+  card it did not step down while playing, idle or with 64 busy processes, nor
+  paused, hidden, without focus or in Calm.
+- **OpenGL versions.** With Mesa's software renderer, OpenGL 3.3 and OpenGL ES
+  3.0 show Flood with its relief, and OpenGL 2.1 and ES 2.0 look like Glass, with
+  a warning in the log.
+
+Not tried: an integrated graphics card, old OpenGL versions on a graphics card
+(the NVIDIA driver hands out its newest one), and the tray icon itself. The
+window was hidden to the tray and shown again through the app's own calls.
 
 ## Order of work
 

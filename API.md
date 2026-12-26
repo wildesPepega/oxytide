@@ -108,7 +108,7 @@ It has no `[detail]`, so its full-screen player is the one from Glass, in the co
 | `colors` | [The colours](#colours) |
 | `fonts` | [The fonts](#fonts) |
 | `shape` | [Corners, gaps and borders](#shape) |
-| `motion` | `amount`: how far the front of [the flood](#the-flood) moves with the music, from 0 to 1. `1` if left out. |
+| `motion` | `amount`: how much the front of [the flood](#the-flood), the [relief and the timeline](#relief-and-timeline) move with the music, from 0 to 1. `1` if left out. |
 | `main` | The main view |
 | `detail` | The detail view, which is the full-screen player |
 
@@ -125,7 +125,7 @@ page   queue  nav
 - `columns` and `rows` have one size for each column and row. Without them, all get the same share of the room.
 - A name from the table of [elements](#elements) draws that element. Its options go into a section with its name, such as `[main.title]`.
 - Any other name is a **group**: a drawing inside the drawing. It needs a section with a `layout` of its own, such as `[main.player]`. The section always starts with the view, also for a group inside another group. A group can have a background and padding, which makes it a card. Groups can be three deep.
-- A name can be in a view once. To draw an element twice, add a word after a hyphen: `cover-large` is another `cover`, with its options in `[detail.cover-large]`. That also means that a group cannot have a name like `cover-box`. Only `content` cannot be drawn twice.
+- A name can be in a view once. To draw an element twice, add a word after a hyphen: `cover-large` is another `cover`, with its options in `[detail.cover-large]`. That also means that a group cannot have a name like `cover-box`. Only `content`, `relief`, `timeline` and `levels` cannot be drawn twice.
 
 Names have small letters, digits, `-` and `_`, and start with a letter. These keys cannot be names of groups: `layout`, `columns`, `rows`, `column_gap`, `row_gap`, `narrow`, `background`, `radius`, `border`, `border_color`, `padding`, `align`, `valign`, `click`, `drag`, `color`, `font` and `size`.
 
@@ -168,7 +168,7 @@ A length is a number of points, `vw`, `vh` or `%`. Columns and rows can have all
 - In an `auto` row, a group with an `fr` row takes all the room that is left, and everything else has to shrink. Rows that you leave out are `"1fr"`, so a group in an `auto` row needs `rows` of its own, such as `rows = ["auto", "auto"]`. The same goes for columns. Oxytide warns you if they are missing.
 - `auto` columns get their room from left to right. With `columns = ["auto", "1fr", "auto"]`, a long title in the first column leaves almost nothing for the other two. Put the title into the `fr` column.
 
-`content`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width, `nav` and `queue` in height. Give their column or row `fr` or a fixed size. The same goes for a group with one of them in it, or with a text that has `size = "fit"`.
+`content`, `relief`, `timeline`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width, `nav` and `queue` in height. Give their column or row `fr` or a fixed size. The same goes for a group with one of them in it, or with a text that has `size = "fit"`.
 
 ### Small windows
 
@@ -213,13 +213,11 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 | `seek` | both | | The seek bar with its times, 20 high |
 | `lyrics` | both | `style` | The lyrics |
 | `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, plus its `padding`, and takes no room in an `auto` column while it is closed. |
-| `relief` | detail | | The cover as a landscape of blocks, drawn below the rest of the view. For now it is the flat cover. |
-| `timeline` | detail | `playhead` | The waveform of the songs in the queue. It needs `levels` in the same drawing. It is not drawn yet and takes no room. |
-| `levels` | detail | | The switch for the zoom of the `timeline`. It is not drawn yet and takes no room. |
-| `tabs` | detail | `style` | The switch between lyrics and credits |
+| `relief` | detail | | The cover as a field of blocks that move with the music. A click on it plays or pauses. See [Relief and timeline](#relief-and-timeline). |
+| `timeline` | detail | `playhead` | The waveforms of the songs in the queue on one time axis, with the lyrics. A click or a drag seeks. It needs `levels` in the same drawing. |
+| `levels` | detail | | The switch between *Queue*, *Song* and *Lyrics* for the zoom of the `timeline`, 38 high. It suits an `auto` column. |
+| `tabs` | detail | `style` | The switch between lyrics and credits. In a view with `levels`, the lyrics are called *Text*. |
 | `close` | detail | | The button that closes the detail view, 38 × 38 |
-
-`relief`, `timeline` and `levels` can each be in a drawing once.
 
 `[main]` also needs `nav` or `settings`, because one of them has to lead to the settings. A `nav` whose `show` has no `"settings"` does not count.
 
@@ -240,7 +238,7 @@ The options and their values:
 | `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
 | `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
-| `timeline` | `playhead` | Where the playhead stands while the waveform moves under it, as a share of the width from `"20%"` to `"50%"` | `"34%"` |
+| `timeline` | `playhead` | Where the playhead stands on *Song* and *Lyrics*, while the waveform moves under it, as a share of the timeline's width from `"20%"` to `"50%"` | `"34%"` |
 | `tabs` | `style` | `"switch"`: changes what the `lyrics` beside it show. `"drawer"`: opens lyrics or credits in a drawer at the right edge. | `"switch"` |
 
 ### Keys for every element and group
@@ -445,7 +443,7 @@ follow = "flood"          # moves with the front, inside its column
 style = "plain"
 ```
 
-[`src/theme/flood.toml`](src/theme/flood.toml) is the built-in Flood, with a cover, lyrics and drawings for narrow windows.
+[`src/theme/flood.toml`](src/theme/flood.toml) is the built-in Flood, with a cover, lyrics, a detail view of its own and drawings for narrow windows.
 
 - The flood is only for `[main]` and needs `recipe = "duo"`.
 - Everything in the view except covers is `dark`, `light` or a mix of the two. Your other colours are moved to the nearest mix, and `danger`, `warn` and `ok` become `light`. Menus, dialogs and drawers keep the colours from your file.
@@ -457,6 +455,100 @@ style = "plain"
 - Covers with round corners show a thin dark line at the corners inside the flood. With `radius = 0` there is none.
 - The flood needs OpenGL 3.3 or OpenGL ES 3.0. Without it, the built-in Flood looks like Glass, and a theme of your own has `dark` as a plain ground. The theme picker says so.
 
+### Relief and timeline
+
+`relief`, `timeline` and `levels` make a detail view that moves with the music:
+
+```toml
+[detail]
+padding = ["4vh", "3.2vw"]
+columns = ["1fr", "auto", "auto"]
+rows = [48, "1fr", "27vh", 60]
+layout = """
+title    levels   close
+relief   relief   relief
+timeline timeline timeline
+controls controls controls
+"""
+
+[detail.timeline]
+playhead = "40%"
+```
+
+Each of the three can be in a drawing once, groups included, and only in `[detail]`. A narrow drawing is a drawing of its own. A `timeline` needs `levels` in the same drawing. A `relief` and `levels` need nothing else, but `levels` shows nothing without a `timeline`.
+
+A file that breaks one of these rules is refused, with the line and the reason:
+
+```text
+"relief-2" is a second "relief", one is allowed
+"relief" has no place in [main]
+a "timeline" needs "levels" in the same drawing
+"playhead" must be a share of the width from "20%" to "50%", such as "34%"
+```
+
+The `relief`'s cover takes clicks, and the `timeline` takes clicks, drags and the wheel. `click` and `drag` of a group around them do nothing there.
+
+#### Where the relief stands
+
+The cover of a `relief` is placed by the window, not by its area. On *Song* and *Lyrics* it is centred from left to right, with its middle 36.5 % of the window's height from the top. Its side is 57 % of the window's height or 42 % of its width, whichever is less, and a little smaller when paused. The covers of the songs before and after stand left and right of it, mostly outside the window. On *Queue* each cover stands over its song on the timeline, with its middle 45 % from the top, and is at most 34 % of the window's height wide.
+
+So give a `relief` the whole width, with other elements only above and below. In a short row at the top it reaches down into the rows below and lies partly under them. Beside another element it can lie partly under that one. It is drawn below the rest of the view.
+
+The cover stays below the top of its area. In a window that is too low for it, it moves down, gets smaller and its blocks rise less.
+
+The relief is made from the still cover. Animated covers stand still in a view with a relief, unless a `cover` with `effects` or a background made from the cover shows them. A card or driver without OpenGL 3.3 or OpenGL ES 3.0 shows the flat cover instead.
+
+#### The timeline
+
+- The waveform is in the middle of its area, from top to bottom. It is at most 27 % of the window's height, and 21 % on *Queue*, so a row of `"27vh"` is as much as it can use. In a lower area it takes the whole height.
+- The playhead, the time beside it and the titles on *Queue* can reach up to 24 points above and below the area.
+- Where only padding lies left or right of it, the timeline draws to the window's edge. A `background` on the timeline, or on a group around it, ends it there.
+- On *Queue* the row of songs starts and ends at least 3.2 % of the window's width from its edges. Padding that is already there counts towards that.
+- Titles that do not fit are cut with "…". A title with room for fewer than three letters is left out.
+- With `recipe = "duo"` the current song is `light` and the others are `mid`. With `"glass"` they are `accent` and `text_dim`.
+
+In a theme with `background = "flood"` in `[main]`, a detail view with a `relief` or a `timeline` opens from the front of the flood, as in Flood. If Oxytide cannot do that on your graphics card, the view fades in and closes at once. In other themes it opens as before.
+
+### The detail view of Flood
+
+Flood's full-screen player opens from the front of the flood. The front opens to both sides, the new view shows between the two edges, and the front becomes the playhead of the timeline. Closing runs the same way back. The title and artist, *Text*, *Credits*, the zoom levels and the close button are at the top, the cover as a relief is below them, then the timeline, and the buttons of the player are at the bottom.
+
+The timeline has three zoom levels:
+
+| Level | What it shows | Playhead |
+|-------|---------------|----------|
+| *Queue* | About nine songs, from the one before the current one, each as wide as it is long, with its cover above and its title below | Moves along, the songs stand still |
+| *Song* | The current song across 80 % of the width, with its neighbours at the ends | Stays at 34 % of the width |
+| *Lyrics* | A few seconds, with the lyrics in the waveform | Stays at 34 % of the width |
+
+- The view opens on *Lyrics* if the song has timed lyrics, otherwise on *Song*. This is decided again at each new song until you pick a level, which then stays while the view is open. Without timed lyrics *Lyrics* is greyed out.
+- The mouse wheel over the timeline zooms between the levels, and turning it up zooms in. With Ctrl, Shift or Alt held, or turned sideways, it does nothing.
+- A click on the waveform jumps there. A click on another song plays it from that place. In a jam, the jump is for everyone.
+- Dragging goes through the queue, and the music jumps when you let go. On *Song* and *Lyrics* you pull the waveform along under the playhead. On *Queue* the playhead follows the mouse. Esc during a drag gives it up.
+- A click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
+- The keys are the same as everywhere. Esc or F closes the view, and no key picks a level.
+- *Settings* in the "…" menu leads to the settings, Home, *Playlists* and *Search*. In windows narrower than 900 points, *Text* and *Credits* are in that menu too, and below 640 the artist is left out.
+- To open the view, click the player at the bottom or the cover, press F, or pick *Full-screen player* in the "…" menu. The close button, Esc and F close it, also while it is still opening.
+
+With *Motion* set to *Calm* in the settings, the front is straight, the blocks of the relief stay low and do not sway, and the waveform does not jump with the beat. The cover still turns with the mouse, the timeline still runs, and the view still opens from the front.
+
+What depends on your computer:
+
+- Without OpenGL 3.3 or OpenGL ES 3.0, Flood looks like Glass, in this view too.
+- On a graphics card that is too slow for it, the relief gets half as many blocks in each direction, and then also loses its smooth edges. Oxytide tries the finer one again when you open the view some minutes later. Closing the window to the tray does not reset this.
+- Frames count as late only while the view is moving in a focused window, and a gap of more than a second is not counted. A hidden or unfocused window never makes the relief coarser. With paused music or *Calm* the view is mostly at rest, and then nothing is counted.
+- A software renderer, which draws without a graphics card, gets the coarsest relief from the start and keeps it.
+- A display that shows fewer than about 45 frames a second can end with the coarsest relief too, because Oxytide takes its frames for late ones.
+- If drawing the relief fails, it steps down in the same way, and in the end the flat cover stands there.
+- If Oxytide cannot make the picture that the opening needs, the view fades in and closes at once.
+
+It does not:
+
+- show lyrics word by word. TIDAL gives a time for each line only, so the whole sung line starts just right of the playhead.
+- know the waveform of a song before you have heard it. It builds up while the song plays, and the rest is a thin line, or on *Queue* a plain block. Oxytide keeps the waveforms of up to 200 songs until you quit.
+- move the row on *Queue*. Only the cover of the current song takes a click.
+- play animated covers.
+
 ### What a design leaves out
 
 A design does not need a place for everything. The functions that it leaves out, or that have no room in the present window, can still be reached:
@@ -465,11 +557,12 @@ A design does not need a place for everything. The functions that it leaves out,
 |--------------------|-------------|
 | `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
 | `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. |
-| `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has them there too, and with them Home, *Playlists* and *Search*, unless it has these itself. |
+| `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home and *Playlists* unless the view has a `home`, and to *Search* unless it has a `search`. |
 | `queue` | The queue button opens a drawer, also for the jam. |
 | `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
+| `levels`, if it has no room | The mouse wheel over the `timeline` |
 | `close` | A tile in the top right corner |
-| `seek` | The left and right arrow keys move 10 seconds. Dragging works in areas with `drag = "seek"`. |
+| `seek` | A `timeline` seeks too. The left and right arrow keys move 10 seconds. Dragging works in areas with `drag = "seek"`. |
 | A button of `controls` | In the "…" menu |
 | Anything that opens the detail view | *Full-screen player* in the "…" menu, or the key F |
 | The song with its menu | *Song* in the "…" menu |
@@ -623,4 +716,4 @@ A song is loaded:
 
 ## Versions
 
-A whole design names its version with `format = 2`, and a colour theme has none. Oxytide ignores keys that it does not know, in a whole design with a warning. A few words that are planned for later versions are refused instead, see [Problems and limits](#problems-and-limits). The overlay API only ever gains fields.
+A whole design names its version with `format = 2`, and a colour theme has none. Oxytide ignores keys that it does not know, in a whole design with a warning. The overlay API only ever gains fields.
