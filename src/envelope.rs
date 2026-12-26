@@ -21,6 +21,9 @@ const ENOUGH: usize = 60 * PER_SECOND;
 /// One in so many known values is louder than the reference. With 20 the loudest ten seconds of a song would
 /// be a block, if they are in one place.
 const LOUDER: usize = 100;
+/// So many values share one sum of eight bytes. With 16 it takes twice the memory, with 64 a frame of the queue
+/// level costs more.
+const BLOCK: usize = 32;
 pub const SONGS: usize = 200;
 pub const BYTES: usize = 8 * 1024 * 1024;
 
@@ -64,6 +67,12 @@ pub fn value(rms: f32) -> u8 {
 /// The RMS of a stored value.
 pub fn rms(value: u8) -> f32 {
     (f64::from(value.saturating_sub(1)) / 254.0).powi(2) as f32
+}
+
+/// 254⁴ times the sum of the squares of what `rms` gives.
+fn power(values: &[u8]) -> u64 {
+    let square = |value: u8| u32::from(value.saturating_sub(1)).pow(2);
+    values.iter().map(|&value| u64::from(square(value) * square(value))).sum()
 }
 
 pub struct Meter {
@@ -132,18 +141,20 @@ impl Meter {
 
 pub struct Envelope {
     values: Vec<u8>,
-    /// So many of them come from a load of the whole song. It may lack the last ones.
+    /// The `power` of each `BLOCK` of values: a bar on the queue level covers hundreds of values, in every frame.
+    powers: Vec<u64>,
+    /// So many of the values come from a load of the whole song. It may lack the last ones.
     loaded: usize,
     /// How often each value occurs, so that the reference needs no pass over all of them.
     counts: Box<[u32; 256]>,
     reference: f32,
     /// What was known before the whole song came, until the drawn waveform has got from there to `values`.
-    before: Vec<u8>,
+    before: Option<Box<Self>>,
 }
 
 impl Default for Envelope {
     fn default() -> Self {
-        Self { values: Vec::new(), loaded: 0, counts: Box::new([0; 256]), reference: USUAL, before: Vec::new() }
+        Self { values: Vec::new(), powers: Vec::new(), loaded: 0, counts: Box::new([0; 256]), reference: USUAL, before: None }
     }
 }
 
@@ -168,8 +179,19 @@ impl Envelope {
             self.counts[usize::from(new)] += 1;
             *known = new;
         }
+        self.add_up(at, end);
         self.weigh();
         true
+    }
+
+    /// After the values from `at` to `end` have changed.
+    fn add_up(&mut self, at: usize, end: usize) {
+        self.powers.resize(self.values.len().div_ceil(BLOCK), 0);
+        let blocks = at / BLOCK..end.div_ceil(BLOCK);
+        let values = self.values[blocks.start * BLOCK..].chunks(BLOCK);
+        for (sum, block) in self.powers[blocks].iter_mut().zip(values) {
+            *sum = power(block);
+        }
     }
 
     fn weigh(&mut self) {
@@ -192,22 +214,24 @@ impl Envelope {
 
     /// Takes the place of `old` and keeps what that one knows beyond its own end.
     fn replace(&mut self, old: Self) {
-        for &value in old.values.iter().skip(self.values.len()) {
+        let end = self.values.len();
+        for &value in old.values.iter().skip(end) {
             self.counts[usize::from(value)] += 1;
             self.values.push(value);
         }
+        self.add_up(end, self.values.len());
         self.weigh();
         if !old.is_whole() {
-            self.before = old.values;
+            self.before = Some(Box::new(old));
         }
     }
 
     fn bytes(&self) -> usize {
-        self.values.len() + self.before.len()
+        self.values.len() + size_of_val(self.powers.as_slice()) + self.before.as_ref().map_or(0, |before| before.bytes())
     }
 
     pub fn has_before(&self) -> bool {
-        !self.before.is_empty()
+        self.before.is_some()
     }
 
     /// `None` without any values, or with more than a day of them.
@@ -220,6 +244,7 @@ impl Envelope {
         for &value in &envelope.values {
             envelope.counts[usize::from(value)] += 1;
         }
+        envelope.add_up(0, envelope.values.len());
         envelope.weigh();
         Some(envelope)
     }
@@ -228,32 +253,32 @@ impl Envelope {
         self.loaded > 0
     }
 
-    /// The RMS of the mean known value between two seconds, or `None` if none is known.
+    /// The RMS of the known values between two seconds, or `None` if none is known.
     pub fn level(&self, from: f64, to: f64) -> Option<f32> {
-        Self::level_of(&self.values, from, to)
-    }
-
-    /// As [`Self::level`], before the whole song came.
-    pub fn level_before(&self, from: f64, to: f64) -> Option<f32> {
-        Self::level_of(&self.before, from, to)
-    }
-
-    fn level_of(values: &[u8], from: f64, to: f64) -> Option<f32> {
         if from.is_nan() || to <= from {
             return None;
         }
         // casts saturate: below zero and NaN become 0
         let first = (from * PER_SECOND as f64).floor() as usize;
-        let end = ((to * PER_SECOND as f64).ceil() as usize).min(values.len());
-        let (mut sum, mut known) = (0_u64, 0_u64);
-        // blocks small enough for `u32` sums, which the compiler turns into vector code
-        for block in values.get(first..end)?.chunks(1 << 16) {
-            let (s, n) = block.iter().fold((0_u32, 0_u32), |(s, n), &v| (s + u32::from(v), n + u32::from(v != 0)));
-            sum += u64::from(s);
-            known += u64::from(n);
-        }
-        // `rms` of the mean stored value; the unknown ones add nothing to either number
-        (known > 0).then(|| ((sum - known) as f64 / known as f64 / 254.0).powi(2) as f32)
+        let end = ((to * PER_SECOND as f64).ceil() as usize).min(self.values.len());
+        let values = self.values.get(first..end)?;
+        // blocks small enough for `u32` counts, which the compiler turns into vector code
+        let count = |block: &[u8]| block.iter().map(|&value| u32::from(value != 0)).sum::<u32>();
+        let known: u64 = values.chunks(1 << 16).map(|block| u64::from(count(block))).sum();
+        // the blocks that lie in it as a whole, and the values before and after them
+        let (from, to) = (first.div_ceil(BLOCK), end / BLOCK);
+        let sum = if from < to {
+            let inside: u64 = self.powers[from..to].iter().sum();
+            power(&self.values[first..from * BLOCK]) + inside + power(&self.values[to * BLOCK..end])
+        } else {
+            power(values)
+        };
+        (known > 0).then(|| ((sum as f64 / known as f64).sqrt() / 254_f64.powi(2)) as f32)
+    }
+
+    /// As [`Self::level`], before the whole song came.
+    pub fn level_before(&self, from: f64, to: f64) -> Option<f32> {
+        self.before.as_ref()?.level(from, to)
     }
 }
 
@@ -645,7 +670,7 @@ impl Store {
 
     pub fn put(&mut self, song: u64, from: f64, values: &[u8]) {
         let (envelope, used) = self.songs.entry(song).or_default();
-        let before = envelope.values.len();
+        let before = envelope.bytes();
         if !envelope.put(from, values) {
             // uses count from 1, so this song was not here before
             if *used == 0 {
@@ -653,7 +678,7 @@ impl Store {
             }
             return;
         }
-        self.bytes += envelope.values.len() - before;
+        self.bytes += envelope.bytes() - before;
         self.uses += 1;
         *used = self.uses;
         self.trim(song);
@@ -674,7 +699,7 @@ impl Store {
     /// Nothing needs [`Envelope::level_before`] of this song any more.
     pub fn forget_before(&mut self, song: u64) {
         if let Some((envelope, _)) = self.songs.get_mut(&song) {
-            self.bytes -= std::mem::take(&mut envelope.before).len();
+            self.bytes -= envelope.before.take().map_or(0, |before| before.bytes());
         }
     }
 
@@ -696,6 +721,11 @@ mod tests {
 
     fn whole(values: Vec<u8>) -> Envelope {
         Envelope::whole(values).expect("values")
+    }
+
+    /// The bytes of so many values and their sums.
+    fn cost(values: usize) -> usize {
+        values + 8 * values.div_ceil(32)
     }
 
     /// Both channels alike.
@@ -837,17 +867,17 @@ mod tests {
         let envelope = store.get(7).expect("the song");
         assert!(envelope.has_before());
         assert_eq!([envelope.level(0.0, 0.5), envelope.level_before(0.0, 0.5), envelope.level_before(0.5, 1.0)], [Some(1.0), Some(0.25), None]);
-        assert_eq!(store.bytes, 150);
+        assert_eq!(store.bytes, cost(100) + cost(50));
         store.forget_before(7);
         assert!(!store.get(7).expect("the song").has_before());
         store.forget_before(7);
         store.forget_before(8);
-        assert_eq!(store.bytes, 100);
+        assert_eq!(store.bytes, cost(100));
 
         store.put(9, 0.0, &[128; 50]);
         store.set_whole(9, whole(vec![255; 100]));
         store.set_whole(500, whole(vec![9; BYTES]));
-        assert_eq!((store.songs.len(), store.bytes), (1, BYTES), "it counts no longer when the song is gone");
+        assert_eq!((store.songs.len(), store.bytes), (1, cost(BYTES)), "it counts no longer when the song is gone");
     }
 
     #[test]
@@ -944,7 +974,7 @@ mod tests {
         envelope.put(0.0, &[128; 200]);
         assert_eq!(envelope.level(2.0, 10.0), None);
         assert_eq!(envelope.level(4.0, 5.0), None);
-        assert_eq!(envelope.level(1.0, 11.0), Some(0.5625));
+        assert_eq!(envelope.level(1.0, 11.0), Some((0.5 * (1.0 + 0.0625_f32)).sqrt()));
         assert_eq!(envelope.level(-5.0, 1.0), Some(0.25));
         assert_eq!(envelope.level(11.0, 1e9), Some(1.0));
         // narrower than one value
@@ -955,6 +985,84 @@ mod tests {
         envelope.put(2.0, &[1; 800]);
         assert!(!envelope.values.contains(&0) && envelope.values.len() == 1200);
         assert!(!envelope.is_whole());
+    }
+
+    #[test]
+    fn hits_with_silence_between_them_keep_their_height() {
+        // a hit of 40 ms every second
+        let hits = whole((0..20_000).map(|n| value(if n % 100 < 4 { 0.6 } else { 0.0 })).collect());
+        let steady = whole(vec![value(0.6); 20_000]);
+        for (from, to) in [(0.0, 1.0), (10.0, 15.0), (20.5, 23.5), (0.0, 200.0)] {
+            let share = hits.level(from, to).expect("a level") / steady.level(from, to).expect("a level");
+            assert!((share - 0.2).abs() < 1e-3, "{from} to {to}: {share}");
+        }
+    }
+
+    #[test]
+    fn a_stretch_of_equal_values_has_their_rms() {
+        for value in 1..=255 {
+            let envelope = whole(vec![value; 1000]);
+            for (from, to) in [(0.0, 0.01), (0.05, 0.4), (0.3, 7.77), (0.0, 10.0)] {
+                assert_eq!(envelope.level(from, to), Some(rms(value)), "{value}, {from} to {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_values_count_for_nothing() {
+        let mut envelope = Envelope::default();
+        for at in (0..1000).step_by(7) {
+            envelope.put(f64::from(at) / PER_SECOND as f64, &[128]);
+        }
+        assert_eq!(envelope.level(0.0, 9.0), Some(0.25));
+        assert_eq!(envelope.level(0.015, 0.065), None);
+        envelope.put(0.01, &[1]);
+        assert!(envelope.level(0.0, 0.065).is_some_and(|level| (level - 0.25 / 2_f32.sqrt()).abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_day_at_full_loudness_has_a_level() {
+        let envelope = whole(vec![255; DAY]);
+        assert_eq!(envelope.level(0.0, 86_400.0), Some(1.0));
+        assert_eq!(envelope.level(0.005, 86_399.995), Some(1.0));
+    }
+
+    /// The level value by value.
+    fn slow_level(values: &[u8], first: usize, end: usize) -> Option<f32> {
+        let known: Vec<f64> = values[first..end].iter().filter(|value| **value != 0).map(|value| f64::from(rms(*value))).collect();
+        (!known.is_empty()).then(|| (known.iter().map(|rms| rms * rms).sum::<f64>() / known.len() as f64).sqrt() as f32)
+    }
+
+    #[test]
+    fn a_level_is_the_rms_of_exactly_its_stretch() {
+        let check = |envelope: &Envelope| {
+            let count = envelope.values.len();
+            for first in (0..count).step_by(5) {
+                for end in (first + 1..=count).step_by(11) {
+                    // the middle of the first and the last value, so that rounding picks no neighbour
+                    let (from, to) = ((first as f64 + 0.5) / PER_SECOND as f64, (end as f64 - 0.4) / PER_SECOND as f64);
+                    match (envelope.level(from, to), slow_level(&envelope.values, first, end)) {
+                        (Some(is), Some(wanted)) => assert!((is - wanted).abs() < 1e-5, "{first} to {end}: {is}, not {wanted}"),
+                        (is, wanted) => assert_eq!(is, wanted, "{first} to {end}"),
+                    }
+                }
+            }
+        };
+        let values: Vec<u8> = (0..400_u32).map(|n| (n * 97 % 256) as u8).collect();
+        let mut envelope = Envelope::default();
+        // with a gap, over its end, and over what is there
+        for (from, range) in [(0.0, 0..50), (1.3, 50..121), (1.9, 0..90), (0.33, 200..210), (2.8, 300..301)] {
+            envelope.put(from, &values[range]);
+            check(&envelope);
+        }
+        let mut loaded = whole(values[100..247].to_vec());
+        check(&loaded);
+        loaded.replace(envelope);
+        assert_eq!(loaded.values.len(), 281);
+        check(&loaded);
+        let before = [&values[..33], &values[200..210], &values[43..50]].concat();
+        let (is, wanted) = (loaded.level_before(0.0, 1.0).expect("a level"), slow_level(&before, 0, 50).expect("a level"));
+        assert!((is - wanted).abs() < 1e-5, "{is}, not {wanted}");
     }
 
     #[test]
@@ -974,7 +1082,7 @@ mod tests {
         store.put(7, 0.0, &[255; 100]);
         assert_eq!(store.get(7).expect("the song").values, [128; 100]);
         store.forget_before(7);
-        assert_eq!(store.bytes, 100);
+        assert_eq!(store.bytes, cost(100));
     }
 
     #[test]
@@ -999,7 +1107,7 @@ mod tests {
         store.set_whole(7, whole(vec![128; 100]));
         store.put(7, 0.5, &[255; 60]);
         assert!(store.has_whole(7));
-        assert_eq!((store.get(7).expect("the song").values.len(), store.bytes), (110, 110));
+        assert_eq!((store.get(7).expect("the song").values.len(), store.bytes), (110, cost(110)));
 
         // the end was heard before the load was done
         let mut store = Store::default();
@@ -1008,7 +1116,7 @@ mod tests {
         assert!(store.has_whole(7));
         assert_eq!(store.get(7).expect("the song").values, [[128; 100].as_slice(), &[255; 10]].concat());
         store.forget_before(7);
-        assert_eq!(store.bytes, 110);
+        assert_eq!(store.bytes, cost(110));
         store.put(7, 0.9, &[9; 15]);
         assert_eq!(store.get(7).expect("the song").values, [[128; 100].as_slice(), &[9; 5], &[255; 5]].concat());
     }
@@ -1062,7 +1170,7 @@ mod tests {
         assert!(store.get(1).is_none());
         store.put(1, 0.0, &[9; 10]);
         store.put(1, 5.0, &[]);
-        assert_eq!((store.songs[&1].0.values.len(), store.bytes), (10, 10));
+        assert_eq!((store.songs[&1].0.values.len(), store.bytes), (10, cost(10)));
     }
 
     #[test]

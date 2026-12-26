@@ -259,7 +259,7 @@ greyed out.
 The timeline needs the loudness of the whole song in advance. While the detail
 view is open, Oxytide loads the 96 kbit/s version of the current and the next
 song in the background and keeps 100 loudness values per second of it. That is
-about 2.7 MB of traffic for a song of 3:46, and 23 KB of memory. The audio itself
+about 2.7 MB of traffic for a song of 3:46, and 28 KB of memory. The audio itself
 is thrown away. Downloaded songs are read from disk instead.
 
 - The values stay in memory (at most 200 songs) and are never written to disk.
@@ -275,9 +275,9 @@ Settled while planning step 5:
 - The waveform that builds up while a song plays comes from the decoder of the
   playing song. It costs no traffic and is kept in every theme.
 - A song is drawn by its own loudness. Its reference is the RMS that 99 % of the
-  known values stay below. Bars at the reference have their full height, and half
-  the RMS gives half the height. The reference is at least 0.02, so silence and
-  noise stay low.
+  known values stay below. The height of a bar is the RMS of its stretch: at the
+  reference it is the full height, and half the RMS gives half the height. The
+  reference is at least 0.02, so silence and noise stay low.
 - A quiet beginning says little about the rest of a song. Until the whole
   waveform is there, the reference is therefore at least 0.25 at first, and this
   lower bound sinks to 0.02 over the first minute of known values.
