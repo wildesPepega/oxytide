@@ -1489,6 +1489,9 @@ impl App {
 
     /// The engine has dropped the song with its output.
     fn lose_output(&mut self) {
+        if self.finished {
+            return;
+        }
         if self.loading.is_none() {
             self.interrupted = self.current.as_ref().map(|track| track.id);
         }
@@ -7454,6 +7457,41 @@ mod tests {
             evening.is_answered(1);
             assert_eq!((evening.requests(), evening.loads()), (vec![1], vec![(1, at, true)]), "{what}");
         }
+    }
+
+    #[test]
+    fn an_output_that_fails_after_the_music_has_stopped_changes_nothing() {
+        let mut evening = Evening::new(RepeatMode::Off, 2);
+        evening.begins();
+        evening.plays_to(199.9);
+        evening.say(vec![AudioEv::Ended]);
+        evening.is_refused(false);
+        assert_eq!(evening.now(), (2, false, true, 0.0));
+        let since = evening.test.app.track_changed;
+        evening.say(vec![AudioEv::OutputFailed]);
+        evening.test.app.toggle_play();
+        assert_eq!(evening.begins(), 2);
+        assert!(evening.test.app.track_changed > since, "a song that never began is a new listen");
+
+        evening.plays_to(199.9);
+        evening.say(vec![AudioEv::Ended]);
+        evening.say(vec![AudioEv::OutputFailed]);
+        assert_eq!(evening.test.app.cfg.last_position, 0.0);
+        let since = evening.test.app.track_changed;
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert_eq!(evening.now(), (2, true, false, 0.0), "a song that is over starts again");
+        assert!(evening.test.app.track_changed > since);
+
+        evening.plays_to(50.0);
+        evening.breaks_off(50.0);
+        evening.is_refused(true);
+        let since = evening.test.app.track_changed;
+        evening.say(vec![AudioEv::OutputFailed]);
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert_eq!(evening.now(), (2, true, false, 50.0), "a song that waits keeps its place");
+        assert_eq!(evening.test.app.track_changed, since, "and its listen");
     }
 
     #[test]
