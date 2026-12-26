@@ -127,18 +127,21 @@ impl Meter {
 #[derive(Default)]
 pub struct Envelope {
     values: Vec<u8>,
-    is_whole: bool,
+    /// So many of them come from a load of the whole song. It may lack the last ones.
+    loaded: usize,
 }
 
 impl Envelope {
-    /// Whether it took them.
+    /// Whether it took any of them. What was loaded stays as it is.
     pub fn put(&mut self, from: f64, values: &[u8]) -> bool {
         let at = (from * PER_SECOND as f64).round();
         let fits_a_day = at >= 0.0 && at + values.len() as f64 <= DAY as f64;
-        if self.is_whole || values.is_empty() || !fits_a_day {
+        if !fits_a_day {
             return false;
         }
         let at = at as usize;
+        let Some(values) = values.get(self.loaded.saturating_sub(at)..).filter(|new| !new.is_empty()) else { return false };
+        let at = at.max(self.loaded);
         let end = at + values.len();
         if end > self.values.len() {
             self.values.resize(end, 0);
@@ -150,11 +153,11 @@ impl Envelope {
     /// `None` without any values, or with more than a day of them.
     pub fn whole(mut values: Vec<u8>) -> Option<Self> {
         values.shrink_to_fit();
-        (1..=DAY).contains(&values.len()).then_some(Self { values, is_whole: true })
+        (1..=DAY).contains(&values.len()).then_some(Self { loaded: values.len(), values })
     }
 
     pub fn is_whole(&self) -> bool {
-        self.is_whole
+        self.loaded > 0
     }
 
     /// The mean share of the known values between two seconds, or `None` if none is known.
@@ -353,7 +356,7 @@ pub struct Waveforms {
 struct Asked {
     song: u64,
     at: Instant,
-    /// The user has signed out since: the answer says nothing about this session.
+    /// The user has signed out since: of the answer, only a refusal counts.
     is_void: bool,
 }
 
@@ -424,23 +427,24 @@ impl Waveforms {
         self.quiet_until = Some(self.now() + BUSY);
     }
 
-    /// Whether this is the answer to a request of this session.
-    fn is_answer(&mut self, song: u64) -> bool {
-        self.asked.take_if(|asked| asked.song == song).is_some_and(|asked| !asked.is_void)
+    /// The request that this answers.
+    fn take_asked(&mut self, song: u64) -> Option<Asked> {
+        self.asked.take_if(|asked| asked.song == song)
     }
 
     pub fn answered(&mut self, song: u64, info: StreamInfo) {
-        if self.is_answer(song) {
+        if self.take_asked(song).is_some_and(|asked| !asked.is_void) {
             self.arrived = Some((song, info));
         }
     }
 
     pub fn not_answered(&mut self, song: u64, is_refused: bool, is_lost: bool) {
-        if !self.is_answer(song) {
-            return;
-        }
+        let Some(asked) = self.take_asked(song) else { return };
         if !is_refused {
-            return self.fail(song, is_lost);
+            if !asked.is_void {
+                self.fail(song, is_lost);
+            }
+            return;
         }
         self.refusals += 1;
         self.quiet_until = Some(self.now() + REFUSED);
@@ -508,11 +512,14 @@ impl Waveforms {
         }
     }
 
-    /// The user has signed out. A request that is under way stays the only one until it is answered.
+    /// The user has signed out. A request that is under way stays the only one until it is answered, and what
+    /// TIDAL refused is refused to the next user too.
     pub fn forget(&mut self) {
         let asked = self.asked.take().map(|asked| Asked { is_void: true, ..asked });
         *self = Self {
             asked,
+            refusals: self.refusals,
+            quiet_until: self.quiet_until,
             #[cfg(test)]
             clock: self.clock,
             ..Self::default()
@@ -733,17 +740,44 @@ mod tests {
     fn a_whole_envelope_is_not_overwritten() {
         let mut envelope = whole(vec![128; 100]);
         assert!(envelope.is_whole());
-        envelope.put(0.0, &[255; 200]);
-        assert_eq!((envelope.values.len(), envelope.level(0.0, 2.0)), (100, Some(0.5)));
+        for (from, len) in [(0.0, 100), (0.0, 50), (0.5, 50), (0.99, 1)] {
+            assert!(!envelope.put(from, &vec![255; len]), "{len} from {from} s on");
+            assert_eq!(envelope.values, [128; 100]);
+        }
 
         let mut store = Store::default();
         store.put(7, 0.0, &[1; 50]);
         assert!(!store.has_whole(7));
         store.set_whole(7, whole(vec![128; 100]));
         assert!(store.has_whole(7) && !store.has_whole(8));
-        store.put(7, 0.0, &[255; 200]);
-        let kept = store.get(7).expect("the song");
-        assert_eq!((kept.values.len(), kept.level(0.0, 2.0)), (100, Some(0.5)));
+        store.put(7, 0.0, &[255; 100]);
+        assert_eq!(store.get(7).expect("the song").values, [128; 100]);
+        assert_eq!(store.bytes, 100);
+    }
+
+    #[test]
+    fn what_a_whole_envelope_lacks_at_its_end_is_added() {
+        let mut envelope = whole(vec![128; 100]);
+        assert!(envelope.put(0.5, &[255; 60]));
+        assert!(envelope.is_whole());
+        assert_eq!(envelope.values, [[128; 100].as_slice(), &[255; 10]].concat());
+        assert!(envelope.put(1.1, &[9; 5]));
+        assert_eq!(envelope.values, [[128; 100].as_slice(), &[255; 10], &[9; 5]].concat());
+        // after a seek
+        assert!(envelope.put(1.2, &[7; 5]));
+        assert_eq!(envelope.values[115..120], [0; 5]);
+        assert_eq!((envelope.values.len(), &envelope.values[120..]), (125, [7; 5].as_slice()));
+        // what was live before may come again, as it does without a whole envelope
+        assert!(envelope.put(1.15, &[6; 20]));
+        assert_eq!(&envelope.values[115..], [6; 20]);
+        assert_eq!(envelope.values[..100], [128; 100]);
+        assert!(!envelope.put(DAY as f64 / PER_SECOND as f64, &[9; 1]));
+
+        let mut store = Store::default();
+        store.set_whole(7, whole(vec![128; 100]));
+        store.put(7, 0.5, &[255; 60]);
+        assert!(store.has_whole(7));
+        assert_eq!((store.get(7).expect("the song").values.len(), store.bytes), (110, 110));
     }
 
     #[test]

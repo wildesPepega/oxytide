@@ -1124,7 +1124,7 @@ mod waveform_tests {
         test.app.logout();
         assert_eq!(test.app.waveforms.loads(), None);
 
-        // what failed, was refused or gave way does not count any more
+        // what failed or gave way does not count any more
         let (mut test, said) = settled();
         know(&mut test, 1);
         assert_eq!(asked(&mut test), [2]);
@@ -1132,7 +1132,7 @@ mod waveform_tests {
             supply(&mut test, &said, false, true);
             supply(&mut test, &said, true, false);
         }
-        fail(&mut test, 2, true, false);
+        fail(&mut test, 2, false, false);
         test.app.logout();
         sign_in(&mut test);
         pass(&mut test, 2.0);
@@ -1144,14 +1144,29 @@ mod waveform_tests {
         sign_in(&mut test);
         pass(&mut test, 10.0);
         assert!(asked(&mut test).is_empty(), "the request of the last session is under way");
-        fail(&mut test, 2, true, false);
-        assert_eq!(asked(&mut test), [2], "the refusal was not for this session");
+        fail(&mut test, 2, false, false);
+        assert_eq!(asked(&mut test), [2], "the failure was not of this session");
         test.app.logout();
         sign_in(&mut test);
         pass(&mut test, 10.0);
         answer(&mut test, 2, &served().0);
         assert!(test.app.waveforms.loads().is_none());
         assert_eq!(asked(&mut test), [2]);
+
+        // a refusal is for the run
+        fail(&mut test, 2, true, false);
+        test.app.logout();
+        sign_in(&mut test);
+        pass(&mut test, REFUSED.as_secs_f64() - 1.0);
+        assert!(asked(&mut test).is_empty(), "refused less than 15 minutes ago");
+        pass(&mut test, 1.0);
+        assert_eq!(asked(&mut test), [2]);
+        // also one that comes only after the user has gone
+        test.app.logout();
+        fail(&mut test, 2, true, false);
+        sign_in(&mut test);
+        pass(&mut test, 2.0 * REFUSED.as_secs_f64());
+        assert!(asked(&mut test).is_empty(), "refused twice");
     }
 
     #[test]
