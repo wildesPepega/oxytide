@@ -44,7 +44,8 @@ impl App {
         pointer_on_hover(&resp);
         top_tile(ui, tile, resp.hovered(), false, icons::ARROWS_IN_SIMPLE, 18.0, look().text, egui::FontFamily::Proportional);
         if resp.on_hover_text("Minimize (Esc)").clicked() {
-            self.now_open = false;
+            // while the view opens and has been turned back, it opens it again
+            self.now_open = !self.now_open;
         }
     }
 

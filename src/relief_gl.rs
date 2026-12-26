@@ -35,6 +35,7 @@ pub struct Frame {
     pub rung: Rung,
     /// In seconds.
     pub time: f64,
+    pub opacity: f32,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -473,7 +474,7 @@ impl Gpu {
                 self.fill(gl, info, placed, target, size);
                 outside.enter(gl);
                 check(gl)?;
-                self.show(gl, placed.place, target, size);
+                self.show(gl, placed.place, target, size, frame.opacity);
             }
         }
         Ok(())
@@ -529,12 +530,13 @@ impl Gpu {
     }
 
     /// Draws what [`Self::fill`] has left there into the window.
-    unsafe fn show(&self, gl: &glow::Context, [left, bottom, seen_width, seen_height]: [i32; 4], target: &Target, size: [i32; 2]) {
+    unsafe fn show(&self, gl: &glow::Context, [left, bottom, seen_width, seen_height]: [i32; 4], target: &Target, size: [i32; 2], opacity: f32) {
         unsafe {
             gl.viewport(left, bottom, seen_width, seen_height);
             gl.use_program(Some(self.show));
             gl.bind_texture(glow::TEXTURE_2D, Some(target.picture));
             gl.uniform_2_f32(gl.get_uniform_location(self.show, "u_drawn").as_ref(), size[0] as f32, size[1] as f32);
+            gl.uniform_1_f32(gl.get_uniform_location(self.show, "u_opacity").as_ref(), opacity);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
     }
@@ -609,11 +611,12 @@ void main() {
 const SHOW: &str = "
 uniform sampler2D u_picture;
 uniform vec2 u_drawn;
+uniform float u_opacity;
 in vec2 v_place;
 out vec4 o_color;
 void main() {
     vec2 place = clamp(v_place * u_drawn, vec2(0.5), u_drawn - 0.5);
-    o_color = texture(u_picture, place / vec2(textureSize(u_picture, 0)));
+    o_color = texture(u_picture, place / vec2(textureSize(u_picture, 0))) * u_opacity;
 }
 ";
 

@@ -24,7 +24,8 @@ impl App {
         let t = self.sidebar_t;
         let mut want_create = false;
         // home, above the library itself
-        let at_home = self.view == View::Playlists && self.open_playlist.is_none() && !self.now_open;
+        let is_open = if self.stage.opening.moves() { self.draws_detail() } else { self.now_open };
+        let at_home = self.view == View::Playlists && self.open_playlist.is_none() && !is_open;
         if top_row(ui, icons::HOUSE, "Home", at_home, t).clicked() {
             self.go_home();
         }

@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use eframe::egui::{Color32, Pos2, Rangef, Rect, TextureHandle, Vec2};
 
+use super::opening::Opening;
 use super::ribbon::Ribbon;
 use crate::lyrics::smoothstep;
 use crate::model::Track;
@@ -17,6 +18,7 @@ use crate::timeline::{self, Axis, Now, Span, Zooms};
 #[derive(Default)]
 pub struct Stage {
     pub painter: Painter,
+    pub opening: Opening,
     pub ladder: Ladder,
     /// 1 while a song plays.
     pub live: f32,

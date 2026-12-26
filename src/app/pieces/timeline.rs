@@ -170,6 +170,12 @@ impl App {
         let ctx = ui.ctx();
         let timeline = area_in(drawing, ui.max_rect(), ctx.screen_rect(), placed);
         let has_relief = find(placed, Element::Relief).is_some();
+        if !self.draws_detail() && self.stage.opening.keeps_detail() {
+            // it can come back out of its copy as it was
+            self.stage.pass = Some(ctx.cumulative_pass_nr());
+            self.end_drag();
+            return;
+        }
         let last = self.stage.scene.take();
         if self.current.is_none() || timeline.is_none() && !has_relief {
             self.end_drag();
@@ -231,6 +237,7 @@ impl App {
             width: area.width(),
             margins,
             playhead,
+            comes_from: self.stage.opening.playhead().map(|(front, share)| (front - area.left(), share)),
         };
         self.stage.moves |= self.stage.view.step(ui::glide_time(ctx), &now, &axis, zooms);
         self.stage.scene = Some(Scene { axis, now, zooms, area, has_relief });
@@ -380,7 +387,8 @@ impl App {
             let on = on.filter(is_playable);
             self.wants.extend(on.map(|(index, id, at)| Want::From { index, id, at }));
         }
-        if resp.contains_pointer() {
+        let is_covered = ui.ctx().pointer_latest_pos().is_some_and(|at| self.stage.opening.covers(at));
+        if resp.contains_pointer() && !is_covered {
             let page = ui.ctx().screen_rect().height();
             let delta: f32 = ui.input_mut(|input| {
                 input.smooth_scroll_delta = Vec2::ZERO;

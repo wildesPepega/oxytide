@@ -8,7 +8,7 @@ use crate::theme::{look, popup_look, with_look};
 use crate::ui;
 
 const WIDTH: f32 = 360.0;
-const SECONDS: f32 = 0.24;
+pub(super) const SECONDS: f32 = 0.24;
 const PADDING: egui::Vec2 = vec2(16.0, 14.0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

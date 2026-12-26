@@ -118,7 +118,7 @@ impl App {
             half.max((bounds.min - middle).abs()).max((bounds.max - middle).abs())
         });
         let (rings, bands) = (relief::rings(&self.pulse, goal.amount), relief::bands(&self.pulse, goal.amount));
-        self.stage.painter.paint(ui.painter(), Rect::from_center_size(middle, half * 2.0), Frame { covers, rings, bands, rung, time });
+        self.stage.painter.paint(ui.painter(), Rect::from_center_size(middle, half * 2.0), Frame { covers, rings, bands, rung, time, opacity: ui.opacity() });
         self.stage.is_painted = true;
     }
 

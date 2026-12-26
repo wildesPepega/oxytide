@@ -10,6 +10,7 @@ mod library;
 mod more;
 #[cfg(test)]
 mod odd_designs;
+mod opening;
 #[cfg(test)]
 mod own_colors;
 mod page_room;
@@ -156,6 +157,8 @@ impl App {
     pub(super) fn draw_view(&mut self, ui: &mut Ui, view: &View) {
         let area = ui.max_rect();
         let drawing = view.drawing(area.width());
+        let is_detail = self.draws_detail();
+        ui.set_opacity(self.stage.opening.opacity());
         self.forget_scrub_of_another_song();
         if has(drawing, &|piece| piece.options == Options::Lyrics(LyricsStyle::Line)) {
             self.time_lyrics(ui.ctx());
@@ -197,7 +200,13 @@ impl App {
             self.rects.places = page_room::places(&placed);
         }
         self.find_search(ui.ctx(), &placed);
-        let tide = self.step_flood(ui.ctx(), view.background);
+        // Below the detail view the flood of the main view goes on, for the edges and for when it closes.
+        let tide = self.step_flood(ui.ctx(), if is_detail { self.design.main.background } else { view.background });
+        let edges = self.place_opening(ui.ctx(), tide.as_ref());
+        if is_detail {
+            self.flooded.moves = None;
+        }
+        let tide = tide.filter(|_| !is_detail);
         self.front = tide.as_ref().map(|tide| tide.front);
         if self.fit_texts(ui.ctx(), &placed) {
             self.start_texture_anew(ui.ctx(), drawing);
@@ -209,11 +218,12 @@ impl App {
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draws_view = true;
         let window = ui.ctx().screen_rect().size();
-        let flows = tide.is_some() && self.flooded.painter.can_keep();
+        let flows = self.wall_flows(tide.is_some());
         let wall = self.step_wall(ui.ctx(), flows).then(|| Covered::find(area, window, drawing, &placed)).flatten();
         if let Some(wall) = wall.as_ref().filter(|_| self.wall.t < 1.0) {
-            self.take_keyboard_from(ui, wall.area);
+            self.take_keyboard_from(ui, wall.area, !self.wall.is_open);
         }
+        self.take_covered_keyboard(ui);
         let hidden = wall.as_ref().filter(|_| self.wall.t == 1.0).map_or(&[][..], |wall| &wall.names);
         let nav = placed.iter().find(|placed| matches!(&placed.cell.what, What::Piece(piece) if piece.element == Element::Nav));
         let moving = wall.as_ref().filter(|_| flows && self.wall.t < 1.0).zip(tide.as_ref());
@@ -226,12 +236,15 @@ impl App {
             // egui matches a tap with the frame before it, which had no pointer. There the wall has to block the page.
             ui.ctx().pointer_latest_pos().is_none_or(|pointer| shore.is_on_wall(pointer, ui.ctx().screen_rect()))
         });
+        let is_covered = ui.ctx().pointer_latest_pos().is_some_and(|pointer| self.stage.opening.covers(pointer));
+        self.wall.has_pointer &= !is_covered;
         // The page is drawn first, and the first scroll area under the pointer takes the wheel.
         let is_over_wall = |wall: &Covered| self.wall.has_pointer && ui.rect_contains_pointer(wall.area);
-        let wheel = wall.as_ref().filter(|wall| is_over_wall(wall)).map(|_| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
+        let takes_wheel = is_covered || wall.as_ref().is_some_and(is_over_wall);
+        let mut wheel = takes_wheel.then(|| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
         let menus: Vec<&str> = titles(drawing).into_iter().map(|(title, group)| group.unwrap_or(title)).collect();
         self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menus: &menus, click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
-        if let Some(wheel) = wheel {
+        if let Some(wheel) = wheel.take_if(|_| !is_covered) {
             ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
         }
         let mut of_page = self.take_holes();
@@ -259,7 +272,12 @@ impl App {
             };
             self.paint_flood(ui.ctx(), tide, floods);
         }
-        if !self.shows_detail() {
+        self.paint_opening(ui, edges);
+        if let Some(wheel) = wheel {
+            // for what lies above the view
+            ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
+        }
+        if !is_detail {
             self.prepare_relief(ui);
         }
         self.carry_out_wants();
@@ -372,7 +390,7 @@ impl App {
     /// player and the top of the detail view first, in this order, everything is as high wherever a
     /// theme puts them.
     fn settle_fonts(&self, ctx: &egui::Context, drawing: &Drawing) {
-        let full = self.shows_detail();
+        let full = self.draws_detail();
         let has_status = has(drawing, &|piece| matches!(&piece.options, Options::Status(show) if self.status(show).is_some()));
         let fonts = [
             Some(FontId::proportional(header::SEARCH_ICON)),
@@ -740,6 +758,7 @@ fn section(ui: &Ui, name: &str, style: &Style, fill: Option<Color32>, ground: Gr
         .style(ui.style().clone());
     let mut child = Ui::new(ui.ctx().clone(), piece_id(name), builder);
     child.set_clip_rect(clip.intersect(ui.clip_rect()));
+    child.set_opacity(ui.opacity());
     child
 }
 
@@ -1547,6 +1566,7 @@ mod tests {
                 test.app.now_open = drawn;
                 test.app.cfg.transition = if drawn { TransitionMode::Crossfade } else { TransitionMode::Off };
                 let ctx = fresh();
+                test.app.stage_frame(&ctx);
                 test.app.settle_fonts(&ctx, &test.app.design.main.wide);
                 height(&ctx, size)
             };

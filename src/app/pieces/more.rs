@@ -179,7 +179,7 @@ impl App {
 
     fn find_missing(&mut self, ui: &Ui, drawing: &Drawing, placed: &[Placed]) -> Missing {
         let window = ui.ctx().screen_rect().size();
-        let in_detail = self.shows_detail();
+        let in_detail = self.draws_detail();
         let design = self.design.clone();
         let [main, detail_view] = [&design.main, &design.detail].map(|view| view.drawing(ui.max_rect().width()));
         let mut outline = self.outline(ui, if in_detail { main } else { detail_view });
@@ -459,7 +459,7 @@ impl App {
                 if icon == icons::DOTS_THREE {
                     self.more_menu(&resp, &[], true);
                 } else if resp.on_hover_text("Minimize (Esc)").clicked() {
-                    self.now_open = false;
+                    self.now_open = !self.now_open;
                 }
             });
         }

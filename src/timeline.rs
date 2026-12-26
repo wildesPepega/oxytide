@@ -235,6 +235,8 @@ pub struct Now {
     /// See [`margins`].
     pub margins: [f32; 2],
     pub playhead: f32,
+    /// While the view opens: the x that the playhead comes from, and how much of its way it has behind it.
+    pub comes_from: Option<(f32, f32)>,
 }
 
 pub fn share_of_way(rate: f32, dt: f32) -> f32 {
@@ -412,7 +414,8 @@ impl View {
         // the queue's zoom, not the shown one: with that one the playhead overshoots on its way to the song level
         let queue = f64::from(self.followed.unwrap_or(zooms).queue.exp());
         let moving = f64::from(now.margins[0]) + (self.shown(now) - self.row.unwrap_or(0.0)) * queue;
-        still + (moving - still) * f64::from(self.far(zooms))
+        let place = still + (moving - still) * f64::from(self.far(zooms));
+        now.comes_from.map_or(place, |(from, share)| f64::from(from) + (place - f64::from(from)) * f64::from(share))
     }
 
     pub fn playhead_x(&self, now: &Now, zooms: Zooms) -> f32 {
@@ -532,7 +535,7 @@ mod tests {
     }
 
     fn now(time: f64) -> Now {
-        Now { time, clock: 0.0, is_dragged: false, has_lyrics: false, width: WIDTH, margins: MARGINS, playhead: 0.34 }
+        Now { time, clock: 0.0, is_dragged: false, has_lyrics: false, width: WIDTH, margins: MARGINS, playhead: 0.34, comes_from: None }
     }
 
     fn settle(view: &mut View, now: &Now, axis: &Axis, zooms: Zooms) {

@@ -614,18 +614,32 @@ mod tests {
     }
 
     #[test]
-    fn the_flood_starts_afresh_after_another_view() {
+    fn the_flood_goes_on_below_the_detail_view() {
         let mut test = flood(WINDOW);
         frames(&mut test, 20);
         assert!((front(&test) - 720.0).abs() < 1.0);
         test.app.now_open = true;
         test.app.position = 180.0;
-        frames(&mut test, 5);
-        assert_eq!(test.app.front, None);
+        frames(&mut test, 20);
+        assert_eq!((test.app.front, floods(&test.frame(vec![])).len()), (None, 0), "nobody sees it");
         test.app.now_open = false;
         test.frame(vec![]);
-        assert!(front(&test) < 900.0, "it went on from where it was: {}", front(&test));
+        assert!((front(&test) - 1296.0).abs() < 1.0, "{}", front(&test));
+    }
+
+    #[test]
+    fn the_flood_starts_afresh_after_a_design_without_one() {
+        let mut test = flood(WINDOW);
         frames(&mut test, 20);
+        test.app.flooded.painter.set_state(State::Failed);
+        test.app.position = 180.0;
+        frames(&mut test, 5);
+        assert_eq!(test.app.front, None);
+        test.app.flooded.painter.set_state(State::Untried);
+        test.step = 0.01;
+        test.wait_for_fonts();
+        assert!(front(&test) < 600.0, "it went on from where it was: {}", front(&test));
+        frames(&mut test, 200);
         assert!((front(&test) - 1296.0).abs() < 1.0);
     }
 

@@ -43,6 +43,8 @@ pub struct TestApp {
     pub step: f64,
     /// The app waits between two frames as it does in a window.
     pub is_live: bool,
+    /// egui throws the first pass of each frame away.
+    pub discards: bool,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
     /// Goes away with the app.
@@ -94,6 +96,7 @@ impl TestApp {
             time: 0.0,
             step: 0.1,
             is_live: false,
+            discards: false,
             looked: Instant::now() + Duration::from_secs(3600),
             _downloads: downloads,
         }
@@ -185,7 +188,12 @@ impl TestApp {
             self.app.frame_at = Instant::now() - Duration::from_secs(1);
         }
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
-        let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
+        let output = self.ctx.run(input, |ctx| {
+            eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest());
+            if self.discards && ctx.output(|output| output.num_completed_passes) == 0 {
+                ctx.request_discard("a test");
+            }
+        });
         let sent = output.textures_delta.set.iter().map(|(_, delta)| &delta.image).filter(|image| matches!(image, egui::ImageData::Font(_)));
         Drawn {
             window: self.window,

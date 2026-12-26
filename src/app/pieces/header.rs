@@ -51,8 +51,11 @@ impl App {
         self.close_wall();
         let id = if let Some(name) = usable_search(placed, ctx.screen_rect().size()) {
             piece_id(name).with(FIELD)
-        } else if self.shows_detail() {
-            self.go_search();
+        } else if self.draws_detail() {
+            // the field is in the main view, or below the copy of it
+            if self.shows_detail() {
+                self.go_search();
+            }
             return self.focus_search(ctx);
         } else {
             self.go_search();
@@ -78,7 +81,7 @@ impl App {
         let l = look();
         // One field drawn by hand: egui's own frame is switched off, so the
         // field never shows a second outline when it gets focus.
-        let in_detail = self.shows_detail();
+        let in_detail = self.draws_detail();
         let focused = ui.ctx().memory(|m| m.has_focus(search_id));
         let hovered = ui.rect_contains_pointer(field);
         let border = if focused {

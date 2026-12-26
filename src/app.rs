@@ -3058,12 +3058,13 @@ impl App {
 
     // ------------------------------------------------------------------ draw
 
+    /// Whether the detail view is open or opens. Which view is drawn meanwhile, `draws_detail` says.
     fn shows_detail(&self) -> bool {
         self.now_open && self.current.is_some() && self.user.is_some()
     }
 
     fn shown_view<'a>(&self, design: &'a Design) -> &'a theme::read::View {
-        if self.shows_detail() { &design.detail } else { &design.main }
+        if self.draws_detail() { &design.detail } else { &design.main }
     }
 
     /// Where the first settings button is, or, where there is none (while signing in), would be in Glass.
@@ -5032,6 +5033,8 @@ impl App {
                 self.drawer = None;
             } else if self.shows_detail() {
                 self.now_open = false;
+            } else if self.stage.opening.is_turned_back() {
+                self.now_open = true;
             } else {
                 self.close_wall();
             }
@@ -5125,14 +5128,15 @@ impl App {
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
+        self.stage_frame(ctx);
         let view = self.shown_view(&design);
         let has_flood = self.user.is_some() && self.has_flood(view.background);
         if has_flood {
             ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
         }
-        let has_stage = self.shows_detail() && pieces::has_stage(view, ctx.screen_rect().width());
+        let has_stage = self.draws_detail() && pieces::has_stage(view, ctx.screen_rect().width());
         self.stage.is_open = has_stage;
-        if has_stage {
+        if has_stage || self.stage.opening.moves() {
             ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
         }
         let song = self.current.as_ref().map(|track| track.id);
@@ -5252,6 +5256,9 @@ impl App {
         let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
         let of_stage = has_stage.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
         ui::repaint_in(ctx, [of_flood, of_stage, of_timeline].into_iter().flatten().fold(interval, Duration::min));
+        if self.is_opening(ctx) {
+            ui::repaint_in(ctx, Duration::ZERO);
+        }
     }
 }
 

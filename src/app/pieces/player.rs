@@ -59,7 +59,7 @@ impl App {
     /// What a cover of this size needs, for the song that plays and the next one.
     pub(super) fn load_cover(&mut self, cover: Rect) {
         let size = picture_size(cover);
-        self.main_has_large_cover |= !self.shows_detail() && size != COVER_NOW;
+        self.main_has_large_cover |= !self.draws_detail() && size != COVER_NOW;
         if let Some(url) = self.current.as_ref().and_then(|t| t.cover_url(size)) {
             self.request_cover(&url);
         }
