@@ -354,13 +354,15 @@ impl App {
     }
 
     pub(super) fn pick_output(&mut self, device: String) {
+        if device == self.cfg.output_device {
+            return;
+        }
         self.cfg.output_device.clone_from(&device);
         // this throws away what the engine has loaded
         self.audio.send(AudioCmd::SetDevice(device));
         self.touch();
         if self.current.is_some() && !self.finished && !self.in_jam() {
-            self.remember_position();
-            self.wait_for_play();
+            self.lose_output();
             self.toast("Press Play to go on with the new output.".into());
         }
     }

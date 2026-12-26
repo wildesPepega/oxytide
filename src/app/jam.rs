@@ -944,8 +944,27 @@ pub(super) mod tests {
     }
 
     fn breaks_off(test: &mut TestApp, said: &Sender<AudioEv>) {
-        said.send(AudioEv::BrokeOff { at: 30.0, message: "Playback failed: gone".into(), is_saved: false }).unwrap();
+        let track_id = test.app.current.as_ref().unwrap().id;
+        song_breaks_off(test, said, track_id);
+    }
+
+    fn song_breaks_off(test: &mut TestApp, said: &Sender<AudioEv>, track_id: u64) {
+        said.send(AudioEv::BrokeOff { track_id, at: 30.0, message: "Playback failed: gone".into(), is_saved: false, is_lost: true }).unwrap();
         (0..3).for_each(|_| drop(test.frame(vec![])));
+    }
+
+    #[test]
+    fn a_song_of_ones_own_that_breaks_off_says_nothing_about_the_jam() {
+        let (mut test, _ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        room_plays(&mut test, plays, 2);
+        begins(&mut test, &said);
+        test.app.toast = None;
+        song_breaks_off(&mut test, &said, 9);
+        assert!(test.app.loading.is_none() && test.app.toast.is_none());
+        breaks_off(&mut test, &said);
+        assert_eq!(test.app.loading, Some(2));
     }
 
     #[test]

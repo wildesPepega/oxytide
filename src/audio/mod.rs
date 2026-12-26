@@ -174,8 +174,8 @@ pub enum AudioEv {
     PreloadFailed { track_id: u64 },
     /// The song is over.
     Ended,
-    /// The song that played has ended at `at`, before its end.
-    BrokeOff { at: f64, message: String, is_saved: bool },
+    /// The song that played has ended at `at`, before its end. `is_lost`: for lack of a connection.
+    BrokeOff { track_id: u64, at: f64, message: String, is_saved: bool, is_lost: bool },
     OutputFailed,
     /// A song could not begin. `is_lost`: for lack of a connection.
     Error { message: String, is_lost: bool },
@@ -731,13 +731,13 @@ impl Engine {
             // the next song, taken over by the engine itself (see `MixEv::Ended`)
             let followed = matches!(cur.announce, Some((true, ..)));
             let at = self.output.as_ref().map_or(cur.begin, |out| cur.position(out.rate));
-            let is_saved = matches!(cur.req.source, Source::Local(_));
+            let (track_id, is_saved) = (cur.req.track.id, matches!(cur.req.source, Source::Local(_)));
             self.cur = None;
             self.send(MixCmd::Clear);
             self.next = None;
             let message = format!("Playback failed: {}", failure.message);
             if announced {
-                ev.send(AudioEv::BrokeOff { at, message, is_saved });
+                ev.send(AudioEv::BrokeOff { track_id, at, message, is_saved, is_lost: failure.is_lost });
                 return;
             }
             ev.send(AudioEv::Error { message, is_lost: failure.is_lost });
@@ -1383,7 +1383,9 @@ mod broken_stream_tests {
             self.engine.tick(&self.tx);
             let name = |ev| match ev {
                 AudioEv::Started { track, .. } => Some(format!("started {}", track.id)),
-                AudioEv::BrokeOff { at, is_saved: false, .. } => Some(format!("broke off at {at:.1}")),
+                AudioEv::BrokeOff { track_id: 7 | 8, at, is_saved: false, is_lost, .. } => {
+                    Some(format!("{} at {at:.1}", if is_lost { "lost" } else { "broke off" }))
+                }
                 AudioEv::Ended => Some("ended".into()),
                 AudioEv::Error { is_lost, .. } => Some(if is_lost { "lost".into() } else { "error".into() }),
                 AudioEv::PreloadFailed { track_id } => Some(format!("no {track_id}")),
@@ -1448,7 +1450,7 @@ mod broken_stream_tests {
         let mut player = Player::given_up();
         assert!(player.engine.cur.is_some());
         let (told, heard) = player.hear_on();
-        assert_eq!(told, ["broke off at 3.0"]);
+        assert_eq!(told, ["lost at 3.0"]);
         assert!((heard - (ARRIVES - 1.0)).abs() < 0.05, "{heard} s after the first");
         player.stays_quiet();
     }
@@ -1458,7 +1460,7 @@ mod broken_stream_tests {
         let mut player = Player::new();
         player.engine.load(request(7, &breaks_off()), true, 1.5);
         assert_eq!(player.until_told(), ["started 7"]);
-        assert_eq!(player.hear_on().0, ["broke off at 3.0"]);
+        assert_eq!(player.hear_on().0, ["lost at 3.0"]);
     }
 
     #[test]
@@ -1467,7 +1469,7 @@ mod broken_stream_tests {
         player.engine.load(request(7, &breaks_off()), true, 0.0);
         assert_eq!(player.until_told(), ["started 7"]);
         let (told, before) = player.hear_on();
-        assert_eq!(told, ["broke off at 3.0"]);
+        assert_eq!(told, ["lost at 3.0"]);
         player.engine.load(request(7, &good(10.0)), true, ARRIVES);
         assert_eq!(player.until_told(), ["started 7"]);
         let (told, after) = player.hear_on();
@@ -1504,7 +1506,7 @@ mod broken_stream_tests {
         player.engine.preload(request(8, &good(5.0)));
         player.until("the mixer has it", |player| player.engine.next.as_ref().is_some_and(|next| next.held.is_none()));
         player.until_it_gives_up();
-        assert_eq!(player.hear_on().0, ["broke off at 3.0"]);
+        assert_eq!(player.hear_on().0, ["lost at 3.0"]);
         assert!(player.engine.next.is_none());
         player.stays_quiet();
     }
@@ -1529,7 +1531,7 @@ mod broken_stream_tests {
         // the server is still not there
         let mut player = Player::given_up();
         handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
-        assert_eq!(player.hear_on().0, ["broke off at 1.0"]);
+        assert_eq!(player.hear_on().0, ["lost at 1.0"]);
         player.stays_quiet();
     }
 
@@ -1543,7 +1545,7 @@ mod broken_stream_tests {
         player.stays_quiet();
         handle(AudioCmd::Toggle, &mut player.engine, &player.tx);
         let (told, heard) = player.hear_on();
-        assert_eq!(told, ["broke off at 3.0"]);
+        assert_eq!(told, ["lost at 3.0"]);
         assert!((heard - (ARRIVES - 1.0)).abs() < 0.05, "{heard} s after the pause");
 
         // with nothing left to hear
@@ -1555,7 +1557,7 @@ mod broken_stream_tests {
         player.until_it_gives_up();
         player.stays_quiet();
         handle(AudioCmd::Toggle, &mut player.engine, &player.tx);
-        assert_eq!(player.hear_on().0, ["broke off at 1.0"]);
+        assert_eq!(player.hear_on().0, ["lost at 1.0"]);
         player.stays_quiet();
     }
 

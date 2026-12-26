@@ -304,10 +304,13 @@ Settled while planning step 5:
 - A file is downloaded once, from front to back. Only an MP4 file whose index
   comes after the audio is opened a second time, within the same limits.
 - When the stream of the playing song breaks off, the app asks for a new one and
-  goes on at the same place. The next song comes if the stream breaks off again
-  within ten seconds of music, or if there is no stream for the song. Without a
-  connection the app stays on the song, and *Play* goes on at that place. Saved
-  songs are not tried again, and a jam has its own rule.
+  goes on at the same place. If the connection is gone, also at a second break,
+  the app stays on the song, and *Play* goes on at that place. The next song
+  comes only if TIDAL has no stream for the song, or if the stream itself breaks
+  off again within ten seconds of music. If no song follows, the last one keeps
+  its place, unless it cannot be played from there. A song that waits and is
+  picked anew from a list begins at its start. Saved songs are not tried again,
+  and a jam has its own rule.
 - The loader uses a quarter of one processor core. Songs longer than 20 minutes
   and songs without a length are not loaded.
 - On the queue level, saved songs in view are read from disk as well.
