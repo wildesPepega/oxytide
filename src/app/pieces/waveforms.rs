@@ -33,13 +33,10 @@ impl App {
         if self.waveforms.loads().is_some_and(|id| !self.wants_waveform(id)) {
             self.waveforms.stop();
         }
-        if !self.fed {
-            return;
-        }
         if let Some((id, info)) = arrived.filter(|(id, _)| self.wants_waveform(*id)) {
             self.waveforms.keep_address(id, info);
         }
-        if self.waveforms.loads().is_some() {
+        if !self.fed || self.waveforms.loads().is_some() {
             return;
         }
         let Some(Turn { song, seconds, stream }) = self.next_waveform() else { return };
@@ -734,6 +731,27 @@ mod tests {
         test.app.downloads.save(&short(2), &wav());
         test.frame(vec![]);
         assert_eq!(test.app.waveforms.loads(), Some(2), "from disk");
+    }
+
+    #[test]
+    fn an_answer_is_kept_while_playback_is_not_ahead() {
+        let (mut test, said) = settled();
+        assert_eq!(asked(&mut test), [2]);
+        supply(&mut test, &said, false, false);
+        answer(&mut test, 2, &test_silent_server(None).0);
+        assert_eq!(test.app.waveforms.loads(), None);
+        pass(&mut test, 59.0);
+        supply(&mut test, &said, true, false);
+        assert_eq!(test.app.waveforms.loads(), Some(2));
+        assert!(asked(&mut test).is_empty());
+
+        let (mut test, said) = settled();
+        assert_eq!(asked(&mut test), [2]);
+        supply(&mut test, &said, false, false);
+        answer(&mut test, 2, &test_silent_server(None).0);
+        pass(&mut test, 60.0);
+        supply(&mut test, &said, true, false);
+        assert_eq!(asked(&mut test), [2], "it is too old");
     }
 
     #[test]
