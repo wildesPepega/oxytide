@@ -543,8 +543,10 @@ pub struct App {
     bg_glide: ui::Glide<[Color32; 3]>,
     /// Only while a theme with three colours is in use.
     duo_glide: Option<ui::Glide<color::Duo>>,
-    /// The song of the last frame.
+    /// The song of the last frame of this window.
     drawn_song: Option<u64>,
+    /// The colours of the first song in this window have not been there yet. They do not glide when they come.
+    awaits_colors: bool,
     /// The three colours of the file and the palette of the cover, and what came of them.
     own_duo: Option<(color::Duo, Option<[Color32; 3]>, color::Duo)>,
     /// What the large cover's reflection consists of, eased like the others.
@@ -813,6 +815,7 @@ impl App {
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             duo_glide: None,
             drawn_song: None,
+            awaits_colors: false,
             own_duo: None,
             cover_ends: color::any_cover(),
             ends_glide: ui::Glide::new(color::any_cover()),
@@ -2878,10 +2881,7 @@ impl App {
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();
-        self.theme_glide.settle();
-        self.bg_glide.settle();
-        self.ends_glide.settle();
-        self.duo_glide = None;
+        (self.awaits_colors, self.drawn_song) = (true, None);
         (self.pointed, self.wall.aimed) = Default::default();
         self.remember_position();
         self.maybe_save();
@@ -5126,6 +5126,16 @@ impl App {
         };
         // a theme with fixed colours has no blurred cover behind it
         let use_cover_backdrop = self.cfg.cover_backdrop && from_cover;
+        let song = self.current.as_ref().map(|track| track.id);
+        // a cover that never comes must not hold up the glides of the next songs
+        self.awaits_colors &= self.drawn_song.is_none() || self.drawn_song == song;
+        if self.awaits_colors {
+            self.theme_glide.settle();
+            self.bg_glide.settle();
+            self.ends_glide.settle();
+            self.duo_glide = None;
+            self.awaits_colors = colors_are_late;
+        }
         // The colours glide to the next song's over as long as its cover transition (the
         // crossfade, if there is one) and start with the song, not when the cover arrives.
         let now = ctx.input(|i| i.time);
@@ -5151,7 +5161,6 @@ impl App {
         if has_stage || self.stage.opening.moves() {
             ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
         }
-        let song = self.current.as_ref().map(|track| track.id);
         let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
             // The flood of the last song runs out over the colours of the new one.

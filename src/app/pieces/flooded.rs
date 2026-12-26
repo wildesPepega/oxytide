@@ -600,6 +600,58 @@ mod tests {
     }
 
     #[test]
+    fn colours_that_come_late_into_a_new_window_are_there_at_once() {
+        for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Flood", || flood(WINDOW))] {
+            for frames_before in [1, 30] {
+                let mut test = in_blue(start());
+                frames(&mut test, 100);
+                test.reopen(|test| play(test, 3));
+                test.wait_for_fonts();
+                frames(&mut test, frames_before);
+                paint(&mut test, 3, RED);
+                test.step = 0.001;
+                frames(&mut test, 1);
+                let colors = |test: &TestApp| (test.app.bg_colors, test.app.cover_ends, file_look());
+                let seen = colors(&test);
+                test.step = 0.1;
+                frames(&mut test, 200);
+                assert!(seen == colors(&test), "{theme}, after {frames_before} frames");
+                glides_to(&mut test, 2, theme);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cover_that_never_comes_does_not_stop_the_glides_of_other_songs() {
+        for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Flood", || flood(WINDOW))] {
+            for is_late in [false, true] {
+                let mut test = in_blue(start());
+                test.reopen(|test| play(test, 3));
+                test.wait_for_fonts();
+                frames(&mut test, 30);
+                if is_late {
+                    play(&mut test, 4);
+                    frames(&mut test, 3);
+                }
+                paint(&mut test, 4, RED);
+                glides_to(&mut test, 4, theme);
+            }
+        }
+    }
+
+    /// Plays a song whose colours are known.
+    #[track_caller]
+    fn glides_to(test: &mut TestApp, id: u64, theme: &str) {
+        let before = test.app.bg_colors;
+        play(test, id);
+        test.step = 0.1;
+        frames(test, 4);
+        let between = test.app.bg_colors;
+        frames(test, 200);
+        assert!(between != before && between != test.app.bg_colors, "{theme}: it jumped");
+    }
+
+    #[test]
     fn a_new_window_tries_the_shaders_again() {
         let mut test = flood(WINDOW);
         test.app.flooded.painter.set_state(State::Failed);
