@@ -80,6 +80,8 @@ impl App {
         let is_covered = self.frame_watch.as_mut().map(|watch| watch.is_hidden(self.frame_at));
         #[cfg(not(target_os = "linux"))]
         let is_covered = None;
+        #[cfg(test)]
+        let is_covered = is_covered.or(self.is_covered);
         let (is_minimized, has_focus) = ctx.input(|input| (input.viewport().minimized == Some(true), input.viewport().focused != Some(false)));
         let is_minimized = self.minimized.update(is_minimized, has_focus);
         let sight = Sight::new(self.window_hidden || is_minimized, is_covered, has_focus);
@@ -235,13 +237,14 @@ mod tests {
             let mut test = open_flood(level);
             let seen = asked(&mut test);
             assert!(is_about(seen, 1.0 / 60.0), "{level:?}: {seen:?}");
-            for (is_covered, seconds) in [(Sight::Unfocused, 1.0 / 30.0), (Sight::Unknown, 0.15)] {
-                assert!(is_about(pace(is_covered, true, test.app.stage.moves), seconds), "{level:?}");
-            }
             test.viewport.focused = Some(false);
-            let seen = asked(&mut test);
-            assert_eq!(test.app.sight(), Sight::Unknown, "no compositor says whether the window is covered");
-            assert!(is_about(seen, 0.15), "{level:?}: {seen:?}");
+            // What the compositor says about the window, if it says anything.
+            for (is_covered, sight, seconds) in [(Some(false), Sight::Unfocused, 1.0 / 30.0), (None, Sight::Unknown, 0.15)] {
+                test.app.is_covered = is_covered;
+                let seen = asked(&mut test);
+                assert_eq!(test.app.sight(), sight);
+                assert!(is_about(seen, seconds), "{level:?}, {sight:?}: {seen:?}");
+            }
         }
     }
 

@@ -231,9 +231,9 @@ impl Stage {
         self.scene.as_ref().map_or(0.0, |scene| scene.far(&self.view))
     }
 
-    /// As in [`timeline::View::nearness`], 1 without a timeline.
-    pub fn nearness(&self) -> f32 {
-        self.scene.as_ref().map_or(1.0, |scene| self.view.nearness(scene.zooms))
+    /// As in [`timeline::View::closeness`], 1 without a timeline.
+    pub fn closeness(&self) -> f32 {
+        self.scene.as_ref().map_or(1.0, |scene| self.view.closeness(scene.zooms))
     }
 
     /// The middle of the song `away` places from the current one in the window and how wide it is, if it is

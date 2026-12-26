@@ -377,6 +377,12 @@ impl View {
         ((self.zoom - queue) / (lyrics - queue)).clamp(0.0, 1.0)
     }
 
+    /// 0 up to the song level, 1 on the lyrics level.
+    pub fn closeness(&self, zooms: Zooms) -> f32 {
+        let Zooms { song, lyrics, .. } = self.followed.unwrap_or(zooms);
+        ((self.zoom - song) / (lyrics - song)).clamp(0.0, 1.0)
+    }
+
     pub fn far(&self, zooms: Zooms) -> f32 {
         let Zooms { queue, song, .. } = self.followed.unwrap_or(zooms);
         1.0 - smoothstep(0.0, 0.9, (self.zoom - queue) / (song - queue))
@@ -722,9 +728,10 @@ mod tests {
         let now = Now { has_lyrics: true, ..now(50.0) };
         for (level, nearness) in [(Level::Queue, 0.0), (Level::Lyrics, 1.0)] {
             let (view, zooms) = settled(Wish::Level(level), &now, &axis);
-            assert!(close(view.nearness(zooms), nearness));
+            assert!(close(view.nearness(zooms), nearness) && view.closeness(zooms) == nearness);
         }
         let (view, zooms) = settled(Wish::Level(Level::Song), &now, &axis);
+        assert_eq!(view.closeness(zooms), 0.0);
         let expected = (zooms.song - zooms.queue) / (235_f32.ln() - zooms.queue);
         assert!(close(view.nearness(zooms), expected));
     }

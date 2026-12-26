@@ -348,6 +348,9 @@ pub struct App {
     /// Goes before the surface does.
     #[cfg(target_os = "linux")]
     frame_watch: Option<crate::activation::FrameWatch>,
+    /// What a compositor would say in a test.
+    #[cfg(test)]
+    is_covered: Option<bool>,
     /// The surface of the window just closed to the tray, until it is off the screen.
     #[cfg(target_os = "linux")]
     closed_surface: Option<crate::activation::Surface>,
@@ -682,6 +685,8 @@ impl App {
             surface: None,
             #[cfg(target_os = "linux")]
             frame_watch: None,
+            #[cfg(test)]
+            is_covered: None,
             #[cfg(target_os = "linux")]
             closed_surface: None,
             window_opened: Instant::now(),

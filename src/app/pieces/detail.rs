@@ -28,10 +28,10 @@ pub const LINE: f32 = 15.0;
 const TABS: [NowTab; 2] = [NowTab::Lyrics, NowTab::Credits];
 
 impl App {
-    /// Where the detail view has levels, one of them is called "Lyrics".
+    /// In a view with levels, one of them is called "Lyrics".
     pub(super) fn tab_labels(&self, ui: &egui::Ui) -> [&'static str; 2] {
-        let detail = self.design.detail.drawing(ui.ctx().screen_rect().width());
-        [if has(detail, &|piece| piece.element == Element::Levels) { "Text" } else { "Lyrics" }, "Credits"]
+        let view = self.shown_view(&self.design).drawing(ui.ctx().screen_rect().width());
+        [if has(view,&|piece| piece.element == Element::Levels) { "Text" } else { "Lyrics" }, "Credits"]
     }
 
     pub(super) fn tabs_size(&self, ui: &egui::Ui) -> Vec2 {
@@ -548,6 +548,26 @@ pub mod tests {
                     assert!(seen.contains_rect(rect), "{window:?}, {text}: {rect:?} in {seen:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn floods_title_is_whole_where_it_can_be() {
+        for (window, title, sizes) in [
+            (WINDOW, "Midnight Drive", 30.0..=36.0),
+            (vec2(700.0, 500.0), "Midnight Drive", 16.0..=32.0),
+            (vec2(480.0, 300.0), "Midnight", 24.0..=24.0),
+            (vec2(1440.0, 900.0), "The Loneliest Lighthouse Keeper in the Northern Sea", 24.0..=32.0),
+        ] {
+            let mut test = flood(window);
+            test.app.current.as_mut().unwrap().title = title.into();
+            let drawn = open(test).frame(vec![]);
+            let galley = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(shape) if shape.galley.text() == title => Some(shape.galley.clone()),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{window:?}: no title"));
+            let size = galley.job.sections[0].format.font_id.size;
+            assert!(!galley.elided && sizes.contains(&size), "{window:?}, {title}: {size}, cut: {}", galley.elided);
         }
     }
 

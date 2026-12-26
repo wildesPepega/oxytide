@@ -111,8 +111,10 @@ mod tests {
     use crate::app::{Dialog, NowTab, View as Page};
     use crate::config::RepeatMode;
     use crate::model::{CreditGroup, Lyrics, SearchResults};
+    use crate::theme::parts::Note;
     use crate::theme::read::read;
     use crate::theme::test_fonts::{largest, sized_boxes};
+    use crate::transition::TransitionMode;
     use crate::ui::icons;
 
     const BOARD: &str = include_str!("../../../examples/themes/board.toml");
@@ -228,11 +230,16 @@ mod tests {
         drawn
     }
 
-    /// Where exactly `text` is in the element with this `name`.
+    /// Where exactly `text` is in the element with this `name`, or one like `title-small`.
     fn in_element(test: &mut TestApp, name: &str, text: &str) -> Option<Pos2> {
         let drawn = settled(test);
-        let area = test.app.rects.places.iter().find(|(own, _)| own == name)?.1;
+        let area = test.app.rects.places.iter().find(|(own, _)| own.split('-').next() == Some(name))?.1;
         drawn.texts(text).into_iter().map(|text| text.center()).find(|at| area.contains(*at))
+    }
+
+    fn on_the_jam_note(test: &mut TestApp) -> Option<Pos2> {
+        let (_, note) = test.app.status(&[Note::Jam])?;
+        in_element(test, "status", &note)
     }
 
     /// From the settings menu, or without it where a `nav` of words has the entry itself.
@@ -368,6 +375,20 @@ mod tests {
         ("the jam", |test| {
             test.app.join_silent_jam();
             settings_menu(test, "Open the jam");
+            test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
+        }),
+        ("the jam in the detail view", |test| {
+            test.app.join_silent_jam();
+            open_detail(test);
+            match on_the_jam_note(test) {
+                Some(at) => {
+                    test.click(at);
+                    settled(test);
+                }
+                None => {
+                    settings_menu(test, "Open the jam");
+                }
+            }
             test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
         }),
         ("the detail view", |test| {
@@ -588,6 +609,34 @@ mod tests {
             open_detail(&mut test);
             assert!(on_timeline(&mut test, 50.0).is_some(), "{window:?}");
         }
+    }
+
+    #[test]
+    fn floods_detail_view_says_what_the_old_one_said() {
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(640.0, 300.0)] {
+            let mut test = flood(window);
+            open_detail(&mut test);
+            let buttons = |test: &mut TestApp| settled(test).texts(icons::QUEUE).len();
+            let before = buttons(&mut test);
+            test.app.cfg.transition = TransitionMode::Crossfade;
+            let (_, note) = test.app.status(&[Note::Crossfade]).unwrap();
+            assert!(in_element(&mut test, "status", &note).is_some(), "{window:?}: {note}");
+            assert!(before == 1 && buttons(&mut test) == 1, "{window:?}: the note takes the room of a button");
+            test.app.join_silent_jam();
+            assert!(on_the_jam_note(&mut test).is_some(), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn in_the_main_view_the_lyrics_are_called_lyrics() {
+        // Too narrow for lyrics in this view, and for the tabs in the detail view.
+        let mut test = flood(vec2(600.0, 700.0));
+        let menu = choose(&mut test, MORE);
+        assert!(menu.containing("Lyrics").len() == 1 && menu.containing("Text").is_empty(), "the menu");
+        key(&mut test, Key::Escape, Modifiers::NONE);
+        test.app.open_drawer(Drawer::Text);
+        let drawn = settled(&mut test);
+        assert!(drawn.contains("Lyrics") && !drawn.contains("Text"), "the drawer");
     }
 
     #[test]

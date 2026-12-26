@@ -119,16 +119,16 @@ padding = ["4vh", "3.2vw", "14", "3.2vw"]
 columns = ["1fr", "auto", "auto", "auto"]
 column_gap = 10
 # The title and the artist below it are 66 high.
-rows = ["clamp(66, 10vh, 96)", "1fr", "27vh", "60"]
+rows = ["clamp(66, 8.4vh, 96)", "1fr", "27vh", "60"]
 layout = """
 names    tabs     levels   close
 relief   relief   relief   relief
 timeline timeline timeline timeline
-controls controls controls controls
+foot     foot     foot     foot
 """
 
 [detail.names]
-rows = ["auto", "auto"]
+rows = ["44", "auto"]
 layout = """
 title
 artist
@@ -136,7 +136,13 @@ artist
 
 [detail.title]
 font = "display"
-size = 34
+size = "fit"
+valign = "end"
+color = "light"
+
+[detail.title-small]
+font = "display"
+size = 24
 color = "light"
 
 [detail.artist]
@@ -148,6 +154,15 @@ style = "drawer"
 [detail.timeline]
 playhead = "34%"
 
+[detail.foot]
+columns = ["1fr", "auto"]
+column_gap = 16
+layout = "controls status"
+
+[detail.status]
+size = 13
+valign = "center"
+
 [detail.controls]
 style = "plain"
 valign = "center"
@@ -158,8 +173,8 @@ below = 640
 columns = ["1fr", "auto", "auto"]
 rows = ["44", "1fr", "27vh", "48"]
 layout = """
-title    levels   close
-relief   relief   relief
-timeline timeline timeline
-controls controls controls
+title-small levels   close
+relief      relief   relief
+timeline    timeline timeline
+controls    controls controls
 """

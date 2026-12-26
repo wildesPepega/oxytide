@@ -656,7 +656,7 @@ mod tests {
     }
 
     fn flat() -> Cover {
-        let scene = Scene { window: Vec2::new(1440.0, 900.0), focus: 0.0, nearness: 1.0, far: 0.0, mouse: Vec2::ZERO, time: 0.0 };
+        let scene = Scene { window: Vec2::new(1440.0, 900.0), area: egui::Rangef::new(0.0, 900.0), focus: 0.0, closeness: 1.0, far: 0.0, mouse: Vec2::ZERO, time: 0.0 };
         cover(&scene, 0.0, 0.0, None, Rung::Fine)
     }
 
@@ -761,7 +761,7 @@ mod tests {
         for (frame, (width, height)) in windows.enumerate() {
             let window = Vec2::new(width, height);
             let time = frame as f32 / 60.0;
-            let scene = Scene { window, focus: 0.0, nearness: 1.0, far: 0.0, mouse: mouse(time), time: f64::from(time) };
+            let scene = Scene { window, area: egui::Rangef::new(0.0, height), focus: 0.0, closeness: 1.0, far: 0.0, mouse: mouse(time), time: f64::from(time) };
             let clip_rect = Rect::from_min_size(Pos2::ZERO, window);
             let info = egui::PaintCallbackInfo { viewport: clip_rect, clip_rect, pixels_per_point: 1.0, screen_size_px: [width as u32, height as u32] };
             let [_, _, wide, high] = place(&cover(&scene, 0.0, 1.0, None, Rung::Fine), &info).unwrap();

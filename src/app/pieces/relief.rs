@@ -10,6 +10,7 @@ use crate::config::Motion;
 use crate::model::Track;
 use crate::relief::{self, Cover, Rung, Scene};
 use crate::relief_gl::{Frame, State};
+use crate::theme::layout::inside;
 use crate::theme::parts::{Element, Options, Piece};
 use crate::theme::read::{has, Background, View};
 use crate::theme::{look, window_ground};
@@ -45,7 +46,8 @@ impl App {
         }
     }
 
-    pub(super) fn piece_relief(&mut self, ui: &mut egui::Ui, piece: &Piece) {
+    /// `cell` is the whole area, with the padding.
+    pub(super) fn piece_relief(&mut self, ui: &mut egui::Ui, piece: &Piece, cell: Rect) {
         let Some(track) = self.current.clone() else { return self.piece_cover(ui, piece, false, false) };
         let ctx = ui.ctx().clone();
         let screen = ctx.screen_rect();
@@ -72,8 +74,9 @@ impl App {
 
         let mut scene = Scene {
             window: screen.size(),
+            area: inside(cell, &piece.style.padding, screen.size()).y_range(),
             focus: 0.0,
-            nearness: self.stage.nearness(),
+            closeness: self.stage.closeness(),
             far: goal.far,
             mouse: Vec2::ZERO,
             // it sways slowly, which is a movement too
@@ -208,15 +211,16 @@ fn one_color(ctx: &egui::Context, color: Color32) -> egui::TextureHandle {
 pub mod tests {
     use std::time::Duration;
 
-    use eframe::egui::{pos2, Event, Modifiers, PointerButton, Shape};
+    use eframe::egui::{pos2, vec2, Event, Modifiers, PointerButton, Shape};
 
     use super::super::detail::tests::{detailed, effects, load, pictures, play};
-    use super::super::tests::WINDOW;
+    use super::super::tests::{flood, WINDOW};
     use super::*;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::config::RepeatMode;
     use crate::net::Cmd;
     use crate::pulse::BANDS;
+    use crate::timeline::{Level, Wish};
 
     const RELIEF: &str = "layout = \"relief\"\n";
     const ON_COVER: Pos2 = pos2(720.0, 340.0);
@@ -287,8 +291,45 @@ pub mod tests {
             let places = effects(&test.frame(vec![]));
             assert_eq!(places.len(), 1, "{detail}");
             let middle = places[0].center();
-            assert!((middle - pos2(720.0, 0.365 * WINDOW.y)).length() < 0.01, "{detail}: {middle}");
+            if detail == RELIEF {
+                assert!((middle - pos2(720.0, 0.365 * WINDOW.y)).length() < 0.01, "{detail}: {middle}");
+            } else {
+                assert!((middle.x - 720.0).abs() < 0.01 && cover(&test, 2).body().top() > 199.9, "{detail}: {middle}");
+            }
             assert!(places[0].expand(0.01).contains_rect(cover(&test, 2).bounds()));
+        }
+    }
+
+    #[test]
+    fn no_cover_lies_behind_floods_title_row() {
+        for window in [vec2(480.0, 300.0), vec2(640.0, 400.0), vec2(720.0, 300.0), vec2(700.0, 500.0), WINDOW] {
+            let mut test = flood(window);
+            for id in 1..=4 {
+                load(&mut test, id, 750);
+            }
+            test.app.now_open = true;
+            test.step = 1.0 / 60.0;
+            test.frame(vec![]);
+            for (level, playing) in [Level::Queue, Level::Song, Level::Lyrics].into_iter().flat_map(|level| [(level, false), (level, true)]) {
+                test.app.stage.view.wish(Wish::Level(level));
+                test.app.playing = playing;
+                for at in [pos2(window.x / 2.0, window.y / 2.0), pos2(window.x, 0.0), pos2(0.0, 0.0)] {
+                    test.frame(vec![Event::PointerMoved(at)]);
+                    for _ in 0..90 {
+                        let drawn = test.frame(vec![]);
+                        let rows: Vec<Rect> = test.app.rects.places.iter().filter(|(name, _)| ["title", "title-small", "artist", "tabs", "levels", "close"].contains(&name.as_str())).map(|(_, rect)| *rect).collect();
+                        // a button reaches 8 points beyond its text
+                        let texts = drawn.shapes.iter().filter_map(|clipped| if let Shape::Text(text) = &clipped.shape { Some(text.visual_bounding_rect()) } else { None });
+                        let row: Vec<Rect> = texts.filter(|text| rows.iter().any(|row| row.contains(text.center()))).map(|text| text.expand(8.0)).collect();
+                        assert!(row.len() > 3, "{window:?}: {row:?}");
+                        for (song, cover) in &test.app.stage.drawn {
+                            let cover = cover.body().shrink(0.5);
+                            let hit = row.iter().find(|text| text.intersects(cover));
+                            assert!(hit.is_none(), "{window:?}, {level:?}, playing {playing}, mouse at {at}: song {song} at {cover:?} meets {hit:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 

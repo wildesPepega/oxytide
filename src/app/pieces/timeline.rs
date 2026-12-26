@@ -20,7 +20,7 @@ use crate::app::App;
 use crate::lyrics::{active_line, ribbon_at, smoothstep};
 use crate::model::format_duration;
 use crate::theme::layout::{inside, Drawing, Placed, What};
-use crate::theme::parts::{Element, Options, Piece, PLAYHEAD};
+use crate::theme::parts::{Element, GroupStyle, Options, Piece, PLAYHEAD};
 use crate::theme::read::has;
 use crate::theme::{file_look, look};
 use crate::timeline::{bars, margins, same_entry, zooms, Axis, Level, Now, View, Wish};
@@ -159,15 +159,17 @@ impl App {
             scene.area.size()
         } else {
             let placed = self.arranged(ui, drawing);
-            find(&placed, Element::Timeline).map_or(window, |(piece, rect)| inside(rect, &piece.style.padding, window).size())
+            area_in(drawing, ui.max_rect(), ui.ctx().screen_rect(), &placed).map_or(window, |(_, area)| area.size())
         };
         let half = (window.y * HALF.start()).min(area.y / 2.0);
         self.stage.ribbon.measure(ui.ctx(), &mut self.large_text, &self.lyrics_view, half, area.x);
     }
 
     /// Before the relief and the timeline are drawn, in whatever order: moves everything on by one frame.
-    pub(super) fn step_stage(&mut self, ctx: &egui::Context, placed: &[Placed]) {
-        let (timeline, has_relief) = (find(placed, Element::Timeline), find(placed, Element::Relief).is_some());
+    pub(super) fn step_stage(&mut self, ui: &egui::Ui, drawing: &Drawing, placed: &[Placed]) {
+        let ctx = ui.ctx();
+        let timeline = area_in(drawing, ui.max_rect(), ctx.screen_rect(), placed);
+        let has_relief = find(placed, Element::Relief).is_some();
         let last = self.stage.scene.take();
         if self.current.is_none() || timeline.is_none() && !has_relief {
             self.end_drag();
@@ -175,12 +177,12 @@ impl App {
         }
         let pass = ctx.cumulative_pass_nr();
         self.stage.opens = self.stage.pass.replace(pass).is_none_or(|last| pass > last + 1);
-        let Some((piece, rect)) = timeline else {
+        let Some((piece, area)) = timeline else {
             self.end_drag();
             return;
         };
         let last = last.filter(|_| !self.stage.opens);
-        self.step_timeline(ctx, piece, rect, has_relief, last);
+        self.step_timeline(ctx, piece, area, has_relief, last);
         self.stage.moves |= self.stage.live > 0.0 && self.motion_amount() > 0.0;
         if !has_relief {
             let goal = Goal { is_live: self.playing && !self.finished, mouse: Vec2::ZERO, amount: self.motion_amount(), far: 0.0 };
@@ -191,8 +193,7 @@ impl App {
         }
     }
 
-    fn step_timeline(&mut self, ctx: &egui::Context, piece: &Piece, rect: Rect, has_relief: bool, last: Option<Scene>) {
-        let area = inside(rect, &piece.style.padding, ctx.screen_rect().size());
+    fn step_timeline(&mut self, ctx: &egui::Context, piece: &Piece, area: Rect, has_relief: bool, last: Option<Scene>) {
         let playhead = if let Options::Timeline { playhead } = piece.options { playhead } else { PLAYHEAD };
         self.stage.ribbon.lay_out(&self.large_text);
         let clock = ctx.input(|input| input.time);
@@ -459,7 +460,9 @@ impl App {
                 if galley.elided && galley.rows.first().is_none_or(|row| row.glyphs.len() <= LEAST_LETTERS) {
                     continue;
                 }
-                let at = pos2(reach.min + GAP, middle + half + 20.0).round_to_pixels(painter.pixels_per_point());
+                // in a low area they come closer to the band, or they would meet what is below
+                let below = (area.bottom() + 4.0 - middle - half).clamp(15.0, 20.0);
+                let at = pos2(reach.min + GAP, middle + half + below).round_to_pixels(painter.pixels_per_point());
                 let ink = if is_current { inks.sung } else { inks.text };
                 draw_text(painter, galley, at, ink.gamma_multiply(far));
             }
@@ -467,9 +470,11 @@ impl App {
     }
 
     fn draw_playhead(&self, painter: &Painter, scene: &Scene, bounds: &Bounds, inks: &Inks) {
-        let Bounds { area, middle, half, pixel, playhead, .. } = *bounds;
+        let Bounds { area, middle, half, pixel, playhead, far, .. } = *bounds;
         let mut mesh = Mesh::default();
-        strip(&mut mesh, Rangef::new(playhead - 1.5, playhead + 1.5), Rangef::new(middle - half - 12.0, middle + half + 12.0), inks.text, pixel);
+        // on the queue level the titles are below the band
+        let ends = Rangef::new(middle - half - 12.0, middle + half + 12.0 * (1.0 - far));
+        strip(&mut mesh, Rangef::new(playhead - 1.5, playhead + 1.5), ends, inks.text, pixel);
         painter.add(mesh);
         let Some((_, seconds)) = scene.axis.at(self.stage.view.shown(&scene.now)) else { return };
         let time = lay_out(painter, &format_duration(seconds), FontId::new(TIME, ui::strong_family()));
@@ -546,6 +551,35 @@ fn find<'a>(placed: &[Placed<'a>], element: Element) -> Option<(&'a Piece, Rect)
     })
 }
 
+/// Where the timeline draws if its `drawing` lies in `outer`: inside its padding, and up to the edges of the
+/// window where only padding is between them.
+fn area_in<'a>(drawing: &Drawing, outer: Rect, window: Rect, placed: &[Placed<'a>]) -> Option<(&'a Piece, Rect)> {
+    let (piece, rect) = find(placed, Element::Timeline)?;
+    let mut area = inside(rect, &piece.style.padding, window.size());
+    let [left, right] = is_free_to_edges(drawing, outer, window.size(), placed)?;
+    if left {
+        area.min.x = window.left();
+    }
+    if right {
+        area.max.x = window.right();
+    }
+    Some((piece, area))
+}
+
+/// Whether nothing but padding lies left and right of the timeline in this `drawing`. A card ends where it ends.
+fn is_free_to_edges(drawing: &Drawing, outer: Rect, window: Vec2, placed: &[Placed]) -> Option<[bool; 2]> {
+    let inner = inside(outer, &drawing.padding, window);
+    drawing.cells.iter().find_map(|cell| {
+        let rect = super::place_of(placed, cell)?;
+        let (style, is_free) = match &cell.what {
+            What::Piece(piece) => (&piece.style, (piece.element == Element::Timeline).then_some([true; 2])?),
+            What::Group(group, GroupStyle(style)) => (style, is_free_to_edges(group, rect, window, placed)?),
+        };
+        let touches = [rect.left() - inner.left(), inner.right() - rect.right()].map(|gap| gap < 0.5 && style.background.is_none());
+        Some([is_free[0] && touches[0], is_free[1] && touches[1]])
+    })
+}
+
 /// The song at `time`: its index in the queue, its id and the second to play it from.
 fn on_axis(axis: &Axis, time: f64) -> Option<(usize, u64, f64)> {
     let (span, seconds) = axis.at(time)?;
@@ -587,6 +621,7 @@ pub mod tests {
 
     use super::super::detail::tests::{detailed, load, play};
     use super::super::stage::Scene;
+    use super::super::tests::flood;
     use super::*;
     use crate::app::jam::tests::in_jam;
     use crate::app::test_app::{song, Drawn, TestApp};
@@ -598,6 +633,7 @@ pub mod tests {
     use crate::relief_gl::State;
     use crate::theme::read::read;
     use crate::timeline::{Level, Wish};
+    use crate::ui::icons;
 
     pub const VIEW: &str = "padding = 0\ncolumns = [\"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\", \"60\"]\nrow_gap = 0\nlayout = \"\"\"\nlevels\nrelief\ntimeline\ntabs\n\"\"\"\n[detail.tabs]\nstyle = \"drawer\"\n";
     const ALONE: &str = "padding = 0\ncolumns = [\"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\"]\nrow_gap = 0\nlayout = \"\"\"\nlevels\ntitle\ntimeline\n\"\"\"\n";
@@ -1388,7 +1424,7 @@ pub mod tests {
     #[test]
     fn the_queue_starts_as_far_from_the_window_with_any_padding() {
         // The padding left and right, and where the nine songs start and end in a window 1440 wide.
-        for (left, right, starts, ends) in [("0", "0", 46.08, 1393.92), ("20", "0", 46.08, 1393.92), ("3.2vw", "3.2vw", 46.08, 1393.92), ("100", "60", 100.0, 1380.0)] {
+        for (left, right, starts, ends) in [("0", "0", 46.08, 1393.92), ("20", "0", 46.08, 1393.92), ("3.2vw", "3.2vw", 46.08, 1393.92), ("100", "60", 46.08, 1393.92)] {
             let view = VIEW.replacen("padding = 0", &format!("padding = [0, \"{right}\", 0, \"{left}\"]").replace("\"0\"", "0"), 1);
             let mut test = on(Some(Level::Queue), &view);
             test.app.queue = (1..=12).map(song).collect();
@@ -1396,6 +1432,81 @@ pub mod tests {
             let reach = |away| scene(&test).reach(&test.app.stage.view, scene(&test).span(away).unwrap());
             let row = (reach(-1).min, reach(7).max);
             assert!((row.0 - starts).abs() < 1.0 && (row.1 - ends).abs() < 1.0, "{left}, {right}: {row:?}");
+        }
+    }
+
+    #[test]
+    fn the_songs_reach_the_window_through_padding_only() {
+        let padded = VIEW.replacen("padding = 0", "padding = 40", 1);
+        let own = format!("{padded}[detail.timeline]\npadding = [0, 10]\n");
+        let group = |style: &str| format!("{}[detail.box]\ncolumns = [\"1fr\"]\nrows = [\"1fr\"]\nlayout = \"timeline\"\npadding = [0, 12]\n{style}", padded.replacen("\ntimeline\n", "\nbox\n", 1));
+        let beside = |columns: &str, row: &str| {
+            let text = padded.replacen("columns = [\"1fr\"]", &format!("columns = {columns}\ncolumn_gap = 0"), 1);
+            text.replacen("levels\nrelief\ntimeline\ntabs", &format!("levels levels\nrelief relief\n{row}\ntabs tabs"), 1)
+        };
+        // What it says about the padding, and from where to where the timeline draws.
+        let cases = [
+            ("only padding", padded.clone(), 0.0, 1440.0),
+            ("padding of its own", own, 0.0, 1440.0),
+            ("in a group", group(""), 0.0, 1440.0),
+            ("in a card", group("background = \"panel\"\n"), 52.0, 1388.0),
+            ("a card itself", format!("{padded}[detail.timeline]\nbackground = \"panel\"\n"), 40.0, 1400.0),
+            ("with a neighbour at its left", beside("[\"100\", \"1fr\"]", "artist timeline"), 140.0, 1440.0),
+            ("with a neighbour at its right", beside("[\"1fr\", \"100\"]", "timeline artist"), 0.0, 1300.0),
+            ("beside an empty cell", beside("[\"100\", \"1fr\"]", ". timeline"), 140.0, 1440.0),
+        ];
+        for (name, view, from, to) in cases {
+            let mut test = on(Some(Level::Song), &view);
+            let x = scene(&test).area.x_range();
+            assert!((x.min - from).abs() < 0.01 && (x.max - to).abs() < 0.01, "{name}: {x:?}");
+            let playhead = scene(&test).playhead(&test.app.stage.view);
+            assert!(from > 0.0 || to < 1440.0 || (playhead - 0.34 * 1440.0).abs() < 0.01, "{name}: {playhead}");
+            // a click counts where it is drawn, and only there
+            let y = scene(&test).area.center().y;
+            let is_taken = |test: &mut TestApp, x: f32| {
+                let before = test.app.stage.view.shown(&scene(test).now);
+                test.click(pos2(x, y));
+                let is_taken = test.app.stage.view.shown(&scene(test).now) != before || test.app.position != 100.0;
+                test.app.position = 100.0;
+                is_taken
+            };
+            assert!(is_taken(&mut test, from + 3.0), "{name}: a click at its left end");
+            if from > 0.0 {
+                let mut test = on(Some(Level::Song), &view);
+                // egui gives a click up to 5 points beside something to it
+                assert!(!is_taken(&mut test, from - 8.0), "{name}: a click beside it");
+            }
+        }
+    }
+
+    #[test]
+    fn the_titles_of_the_queue_stay_above_the_buttons() {
+        for window in [vec2(480.0, 300.0), vec2(640.0, 300.0), vec2(640.0, 400.0), vec2(700.0, 500.0), vec2(1440.0, 900.0)] {
+            let mut test = flood(window);
+            test.app.now_open = true;
+            test.step = 1.0 / 60.0;
+            test.app.queue[2] = crate::model::Track { title: "Gyp".into(), duration: 600, ..song(3) };
+            test.frame(vec![]);
+            test.app.stage.view.wish(Wish::Level(Level::Queue));
+            let drawn = frames(&mut test, 400);
+            let buttons = drawn.texts(icons::PLAY).into_iter().chain(drawn.texts(icons::QUEUE)).map(|icon| icon.top()).fold(f32::MAX, f32::min);
+            let titles: Vec<Rect> = drawn.texts("Gyp").into_iter().filter(|text| text.top() > scene(&test).area.center().y).collect();
+            assert_eq!(titles.len(), 1, "{window:?}");
+            assert!(titles.iter().all(|title| title.bottom() + 4.0 < buttons), "{window:?}: {titles:?} and buttons from {buttons}");
+        }
+    }
+
+    #[test]
+    fn the_playhead_ends_above_the_titles_of_the_queue() {
+        for (level, below) in [(Level::Song, 12.0), (Level::Queue, 0.0)] {
+            let mut test = on(Some(level), VIEW);
+            let drawn = frames(&mut test, 2);
+            let (area, x) = (scene(&test).area, scene(&test).playhead(&test.app.stage.view));
+            let ends = drawn.shapes.iter().filter_map(|clipped| if let Shape::Mesh(mesh) = &clipped.shape { Some(mesh.calc_bounds()) } else { None });
+            let line = ends.filter(|rect| rect.width() < 6.0 && (rect.center().x - x).abs() < 1.0).map(|rect| rect.bottom()).fold(0.0, f32::max);
+            let far = if level == Level::Queue { 1.0 } else { 0.0 };
+            let band = area.center().y + (test.window.y * lerp(HALF, far)).min(area.height() / 2.0);
+            assert!((line - band - below).abs() < 1.5, "{level:?}: the line ends at {line}, the band at {band}");
         }
     }
 

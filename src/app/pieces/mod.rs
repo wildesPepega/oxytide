@@ -190,7 +190,7 @@ impl App {
         }
         self.pointed = pointed;
         let placed = self.arrange_pointed(ui, drawing, placed);
-        self.step_stage(ui.ctx(), &placed);
+        self.step_stage(ui, drawing, &placed);
         #[cfg(test)]
         {
             self.rects.needed = page_room::found(&placed, ui.ctx().screen_rect().size());
@@ -453,8 +453,9 @@ impl App {
                         child.set_clip_rect(Rect::from_x_y_ranges(free_beside(rect, around.placed), child.clip_rect().y_range()).intersect(reach));
                     }
                     if piece.element == Element::Timeline {
-                        // Its playhead, and the time beside it, reach a little higher.
-                        child.set_clip_rect(rect.expand2(vec2(0.0, timeline::REACH)).intersect(around.card));
+                        // Its playhead, and the time beside it, reach a little higher, and the songs to the window's edge.
+                        let reach = self.stage.scene.as_ref().map_or(rect, |scene| rect.union(scene.area));
+                        child.set_clip_rect(reach.expand2(vec2(0.0, timeline::REACH)).intersect(around.card));
                     }
                     if reaches_beyond_itself(piece) {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
@@ -514,7 +515,7 @@ impl App {
             (Element::Search, _) => self.piece_search(ui),
             (Element::Settings, _) => self.piece_settings(ui),
             (Element::Cover, Options::Cover { effects, .. }) => self.piece_cover(ui, piece, *effects, opens),
-            (Element::Relief, _) => self.piece_relief(ui, piece),
+            (Element::Relief, _) => self.piece_relief(ui, piece, cell),
             (Element::Timeline, _) => self.piece_timeline(ui),
             (Element::Levels, _) => self.piece_levels(ui),
             (Element::Title, _) => self.piece_title(ui, piece),
