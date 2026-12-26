@@ -416,6 +416,31 @@ pub mod tests {
     }
 
     #[test]
+    fn only_frames_that_were_asked_for_at_full_speed_cost_a_rung() {
+        type Before = fn(&mut TestApp, usize);
+        let ways: [(&str, f64, bool, Before); 9] = [
+            ("a slow card", 0.25, true, |_, _| {}),
+            ("a very slow card", 0.9, true, |_, _| {}),
+            ("a pause", 0.5, false, |test, _| test.app.playing = false),
+            ("Calm", 0.1, false, |test, _| test.app.cfg.motion = Motion::Calm),
+            ("hidden", 0.5, false, |test, _| test.app.window_hidden = true),
+            ("no focus", 1.0 / 30.0, false, |test, _| (test.viewport.focused, test.app.is_covered) = (Some(false), Some(false))),
+            ("nothing known", 0.15, false, |test, _| test.viewport.focused = Some(false)),
+            ("hidden and back", 0.5, false, |test, frame| test.app.window_hidden = frame % 2 == 0),
+            ("the focus goes and comes", 1.0 / 30.0, false, |test, frame| (test.viewport.focused, test.app.is_covered) = (Some(frame % 2 == 1), Some(false))),
+        ];
+        for (name, step, steps_down, before) in ways {
+            let mut test = relief(RELIEF);
+            test.step = step;
+            for frame in 0..300 {
+                before(&mut test, frame);
+                test.frame(vec![]);
+            }
+            assert_eq!(test.app.stage.ladder.rung() != Some(Rung::Fine), steps_down, "{name}");
+        }
+    }
+
+    #[test]
     fn a_paused_relief_comes_to_rest() {
         let mut test = relief(RELIEF);
         assert!(frames(&mut test, 1).repaint < Duration::from_millis(40));

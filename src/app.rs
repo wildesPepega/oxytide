@@ -5004,7 +5004,7 @@ impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
         self.front = None;
-        self.stage.begin_frame();
+        self.stage.begin_frame(self.sight);
         self.frame_at = Instant::now();
         self.find_sight(ctx);
         ui::set_least_gap(ctx, Duration::ZERO);

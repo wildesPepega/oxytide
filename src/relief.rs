@@ -88,7 +88,7 @@ impl Rung {
 
 /// Gaps longer than these, in seconds, are late, or a pause that says nothing about the card.
 const LATE: f32 = 0.022;
-const PAUSE: f32 = 0.2;
+const PAUSE: f32 = 1.0;
 /// As many as [`Ladder::late`] has bits for.
 const GAPS: u32 = 120;
 /// How long a rung has to hold after it was tried again, in seconds.
@@ -132,7 +132,7 @@ impl Ladder {
         // the median is late
         if self.late.count_ones() > GAPS / 2 {
             if let Some(lower) = self.rung.lower() {
-                self.rung = lower;
+                self.step_to(lower, "frames come too late");
                 self.stepped_down = now;
                 if self.tried.take().is_some() {
                     self.lost += 1;
@@ -148,8 +148,12 @@ impl Ladder {
     /// The target was incomplete, or OpenGL reported an error.
     pub fn failed(&mut self) {
         match self.rung.lower() {
-            Some(lower) => self.rung = lower,
-            None => self.is_flat = true,
+            Some(lower) => self.step_to(lower, "it could not be drawn"),
+            None if self.is_flat => {}
+            None => {
+                log::info!("the relief goes from {:?} to a flat cover: it could not be drawn", self.rung);
+                self.is_flat = true;
+            }
         }
         self.best = self.rung;
         self.tried = None;
@@ -163,9 +167,14 @@ impl Ladder {
         if self.tried.is_some() {
             self.tried = Some(now);
         } else if self.rung != self.best && now - self.stepped_down >= wait {
-            self.rung = self.rung.higher();
+            self.step_to(self.rung.higher(), "another try");
             self.tried = Some(now);
         }
+    }
+
+    fn step_to(&mut self, rung: Rung, why: &str) {
+        log::info!("the relief goes from {:?} to {rung:?}: {why}", self.rung);
+        self.rung = rung;
     }
 
     fn forget_gaps(&mut self) {
@@ -613,6 +622,53 @@ mod tests {
     }
 
     #[test]
+    fn very_slow_frames_step_down_too() {
+        for gap in [0.21, 0.5, 1.0] {
+            let mut ladder = Ladder::default();
+            let now = frames(&mut ladder, 120, gap, 0.0);
+            assert_eq!(ladder.rung(), Some(Rung::Coarse), "{gap}");
+            frames(&mut ladder, 120, gap, now);
+            assert_eq!(ladder.rung(), Some(Rung::Plain), "{gap}");
+        }
+    }
+
+    thread_local! {
+        static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct Kept;
+
+    impl log::Log for Kept {
+        fn enabled(&self, about: &log::Metadata) -> bool {
+            about.target() == "oxytide::relief"
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                LOGGED.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn each_step_is_logged_once() {
+        log::set_logger(&Kept).expect("no other test has a logger");
+        log::set_max_level(log::LevelFilter::Info);
+        let mut ladder = Ladder::default();
+        let now = frames(&mut ladder, 1000, LATE, 0.0);
+        ladder.opened(now + RETRY);
+        ladder.opened(now + RETRY + 1.0);
+        for _ in 0..4 {
+            ladder.failed();
+        }
+        let lines = LOGGED.take();
+        let steps = ["from Fine to Coarse", "from Coarse to Plain", "from Plain to Coarse", "from Coarse to Plain", "from Plain to a flat cover"];
+        assert!(lines.len() == steps.len() && lines.iter().zip(steps).all(|(line, step)| line.contains(step)), "{lines:?}");
+    }
+
+    #[test]
     fn a_pause_and_a_few_late_frames_do_not_count() {
         let mut ladder = Ladder::default();
         for _ in 0..200 {
@@ -665,8 +721,8 @@ mod tests {
 
     #[test]
     fn a_weak_card_is_tried_less_and_less_often() {
-        // the frames of the slower one fill more than ten seconds before anything is known of it
-        for gap in [LATE, 0.15] {
+        // the frames of the slower ones fill more than ten seconds before anything is known of them
+        for gap in [LATE, 0.15, 0.9] {
             let mut ladder = Ladder::default();
             let mut now = fall(&mut ladder, gap, 0.0);
             for wait in [300.0, 600.0, 1200.0, 2400.0, 3600.0, 3600.0] {

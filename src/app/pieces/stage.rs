@@ -6,6 +6,7 @@ use eframe::egui::{Color32, Pos2, Rangef, Rect, TextureHandle, Vec2};
 
 use super::opening::Opening;
 use super::ribbon::Ribbon;
+use crate::app::sight::Sight;
 use crate::lyrics::smoothstep;
 use crate::model::Track;
 use crate::relief::Ladder;
@@ -39,7 +40,7 @@ pub struct Stage {
     awaited: Option<(u64, f64)>,
     /// Whether the detail view asked for the next frame at once.
     pub moves: bool,
-    /// The same of the frame before.
+    /// Whether the frame before asked for this one at full speed.
     pub asked: bool,
     /// The pass in which it was last drawn.
     pub pass: Option<u64>,
@@ -136,8 +137,9 @@ fn follow(value: &mut f32, goal: f32, rate: f32, dt: f32, near: f32) -> bool {
 }
 
 impl Stage {
-    pub fn begin_frame(&mut self) {
-        self.asked = std::mem::take(&mut self.moves);
+    /// `last`: how much of the window could be seen in the frame before.
+    pub fn begin_frame(&mut self, last: Sight) {
+        self.asked = std::mem::take(&mut self.moves) && last == Sight::Full;
         self.is_open = false;
     }
 
@@ -278,7 +280,7 @@ mod tests {
     }
 
     fn frame(stage: &mut Stage, goal: Goal) {
-        stage.begin_frame();
+        stage.begin_frame(Sight::Full);
         stage.step(1.0 / 60.0, goal);
     }
 
@@ -394,7 +396,7 @@ mod tests {
     #[test]
     fn a_frame_that_already_moves_goes_on_moving() {
         let mut stage = stage(RESTS);
-        stage.begin_frame();
+        stage.begin_frame(Sight::Full);
         stage.moves = true;
         stage.step(1.0 / 60.0, RESTS);
         assert!(stage.moves, "the timeline has asked for the next frame");
