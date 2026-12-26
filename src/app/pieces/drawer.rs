@@ -671,6 +671,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_main_view_lists_the_lyrics_that_a_detail_view_without_levels_leaves_out() {
+        const WITH_TABS: &str = "columns = [\"1fr\", \"44\"]\nrows = [\"44\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntabs close\nlyrics lyrics\ncontrols controls\n\"\"\"\n";
+        const WITHOUT: &str = "columns = [\"1fr\"]\nrows = [\"1fr\"]\nlayout = \"controls\"\n";
+        let main = &SMALLEST[..SMALLEST.find("[detail]").unwrap()];
+        for (wide, narrow, lacking, having) in [(WITH_TABS, WITHOUT, 600.0, WINDOW.x), (WITHOUT, WITH_TABS, WINDOW.x, 600.0)] {
+            let design = format!("{main}[detail]\n{wide}[detail.controls]\nbuttons = [\"play\"]\n[detail.tabs]\nstyle = \"switch\"\n[[detail.narrow]]\nbelow = 900\n{narrow}");
+            for (width, is_there) in [(lacking, true), (having, false)] {
+                let mut test = with(&design, vec2(width, 700.0));
+                let menu = choose(&mut test, MORE);
+                let entries = ["Lyrics", "Credits", "Song", "Full-screen player"].map(|entry| menu.contains(&format!("  {entry}")));
+                assert_eq!(entries, [is_there, is_there, true, true], "{width} in\n{design}");
+            }
+        }
+    }
+
     /// The letters of the title of song 2, and a place beside them.
     fn on_the_title(test: &mut TestApp) -> (Pos2, Pos2) {
         let letters = in_element(test, "title", "Song 2").expect("the title");

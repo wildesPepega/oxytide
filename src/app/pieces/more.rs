@@ -66,7 +66,7 @@ impl Missing {
         self.text || self.detail || self.song || self.settings_menu || !self.buttons.is_empty()
     }
 
-    /// What does not depend on which of the two is shown, if every drawing of the detail view has the same tabs.
+    /// What does not depend on which of the two is shown. With `levels`, the last one can.
     #[cfg(test)]
     pub fn of_the_views(&self) -> [bool; 5] {
         [self.search, self.search_entry, self.queue, self.nav, self.text]
@@ -222,10 +222,11 @@ impl App {
         let tabs = |style: TabsStyle| has_room(in_detail_view, tabs, &|piece| piece.options == Options::Tabs(style));
         let column = has_room(in_detail_view, LEAST_QUEUE, &|piece| piece.options == Options::Lyrics(LyricsStyle::Column));
         let text = tabs(TabsStyle::Drawer) || column && tabs(TabsStyle::Switch);
-        // The main view does not change with what only a narrow detail view leaves out.
+        // The main view does not change with what only one drawing of the detail view leaves out. Without `levels` it
+        // does: themes from before there were any rely on it.
         let has_tabs = |drawing: &Drawing| has(drawing, &element(Element::Tabs));
-        let every_width = || design.detail.narrow.iter().map(|(_, narrow)| narrow).chain([&design.detail.wide]);
-        let is_left_out = !has_tabs(detail_view) && every_width().any(has_tabs);
+        let mut every_width = design.detail.narrow.iter().map(|(_, narrow)| narrow).chain([&design.detail.wide]);
+        let is_left_out = has(detail_view, &element(Element::Levels)) && !has_tabs(detail_view) && every_width.any(has_tabs);
         let text = text || !in_detail && is_left_out;
         // A menu that opens with the right button is easy to miss: only the usual title does without the entry.
         let song = super::titles(drawing).into_iter().find(|(title, _)| *title == "title").and_then(|(_, group)| group);

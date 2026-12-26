@@ -467,7 +467,7 @@ A design does not need a place for everything. The functions that it leaves out,
 | `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. |
 | `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has them there too, and with them Home, *Playlists* and *Search*, unless it has these itself. |
 | `queue` | The queue button opens a drawer, also for the jam. |
-| `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. If only a narrow drawing of the detail view leaves out `tabs`, the main view does not get these entries. |
+| `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
 | `close` | A tile in the top right corner |
 | `seek` | The left and right arrow keys move 10 seconds. Dragging works in areas with `drag = "seek"`. |
 | A button of `controls` | In the "…" menu |
