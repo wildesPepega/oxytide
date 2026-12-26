@@ -129,7 +129,7 @@ impl App {
                 continue;
             }
             let stream = self.downloads.local(song.id).or_else(|| self.waveforms.address(song.id));
-            if stream.is_some() || may_ask && may_ask_now {
+            if stream.is_some() || may_ask && may_ask_now && !self.waveforms.is_refused(song.id) {
                 // one request at a time
                 let can_begin = stream.is_some() || !self.waveforms.is_asked();
                 return can_begin.then_some(Turn { song: song.id, seconds, stream });
@@ -727,30 +727,31 @@ mod tests {
         fail(&mut test, 2, true, false);
         pass(&mut test, REFUSED.as_secs_f64() - 1.0);
         assert!(asked(&mut test).is_empty() && test.app.toast.is_none());
-        test.app.downloads.save(&short(3), &wav());
-        test.frame(vec![]);
-        assert_eq!(test.app.waveforms.loads(), Some(3), "from disk");
-        until_idle(&mut test);
         pass(&mut test, 1.0);
-        assert_eq!(asked(&mut test), [2]);
+        assert_eq!(asked(&mut test), [3], "not the song that was refused");
         pass(&mut test, 10.0);
         assert!(asked(&mut test).is_empty());
+        test.app.downloads.save(&short(2), &wav());
+        test.frame(vec![]);
+        assert_eq!(test.app.waveforms.loads(), Some(2), "from disk");
     }
 
     #[test]
     fn a_second_refusal_stops_them_for_the_run() {
         let (mut test, _) = listening();
         pass(&mut test, 2.0);
-        for _ in 0..2 {
-            assert_eq!(asked(&mut test), [2]);
-            fail(&mut test, 2, true, false);
+        for id in [2, 3] {
+            assert_eq!(asked(&mut test), [id]);
+            fail(&mut test, id, true, false);
             pass(&mut test, REFUSED.as_secs_f64());
         }
+        (test.app.queue_index, test.app.current) = (3, Some(short(4)));
+        pass(&mut test, 1.0);
         pass(&mut test, 1e6);
         assert!(asked(&mut test).is_empty());
-        test.app.downloads.save(&short(2), &wav());
+        test.app.downloads.save(&short(4), &wav());
         test.frame(vec![]);
-        assert_eq!(test.app.waveforms.loads(), Some(2));
+        assert_eq!(test.app.waveforms.loads(), Some(4));
     }
 
     #[test]

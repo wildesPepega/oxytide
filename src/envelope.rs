@@ -440,6 +440,8 @@ struct Asked {
 #[derive(Default)]
 struct Past {
     has_failed: bool,
+    /// Its request was: it is not asked for again, but can still come from disk.
+    is_refused: bool,
     /// How often it was stopped because playback ran short.
     stops: u8,
     /// How often the connection was lost over it.
@@ -486,6 +488,10 @@ impl Waveforms {
         self.current.is_some_and(|(_, since)| self.has_passed(Some(since + SETTLED)))
     }
 
+    pub fn is_refused(&self, song: u64) -> bool {
+        self.past.get(&song).is_some_and(|past| past.is_refused)
+    }
+
     /// Whether this song may be tried (again) now.
     pub fn may_try(&self, song: u64) -> bool {
         self.past.get(&song).is_none_or(|past| !past.has_failed && past.stops < GIVE_WAY && self.has_passed(past.again))
@@ -522,6 +528,9 @@ impl Waveforms {
                 self.fail(song, is_lost);
             }
             return;
+        }
+        if !asked.is_void {
+            self.past.entry(song).or_default().is_refused = true;
         }
         self.refusals += 1;
         self.quiet_until = Some(self.now() + REFUSED);
@@ -565,6 +574,9 @@ impl Waveforms {
         match self.loader.take()? {
             Loaded::Done { song, envelope } => {
                 self.address = None;
+                if !self.is_local {
+                    self.refusals = 0;
+                }
                 Some((song, envelope))
             }
             Loaded::Failed { song, is_lost } => {
@@ -1322,6 +1334,40 @@ mod tests {
                 assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()));
             }
         }
+    }
+
+    #[test]
+    fn a_waveform_from_tidal_makes_up_for_refusals() {
+        let refuse = |waveforms: &mut Waveforms, song| {
+            waveforms.note_asked(song);
+            waveforms.not_answered(song, true, false);
+        };
+        let load = |waveforms: &mut Waveforms, is_local| {
+            waveforms.load(5, StreamInfo { source: served(audio::test_wav(8000, 1.0)), ..StreamInfo::default() }, 1.0);
+            waveforms.is_local = is_local;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while waveforms.take(false).is_none() {
+                assert!(Instant::now() < deadline && waveforms.loads().is_some());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        for (is_local, may_ask) in [(false, true), (true, false)] {
+            let mut waveforms = Waveforms::default();
+            refuse(&mut waveforms, 1);
+            load(&mut waveforms, is_local);
+            assert!(!waveforms.may_ask(), "the quarter of an hour is not over");
+            waveforms.clock += REFUSED;
+            assert!(waveforms.may_ask());
+            refuse(&mut waveforms, 2);
+            waveforms.clock += REFUSED;
+            assert_eq!(waveforms.may_ask(), may_ask, "from disk: {is_local}");
+        }
+
+        let mut waveforms = Waveforms::default();
+        waveforms.note_asked(1);
+        waveforms.forget();
+        waveforms.not_answered(1, true, false);
+        assert!(!waveforms.may_ask() && !waveforms.is_refused(1), "the next user may ask for it");
     }
 
     #[test]

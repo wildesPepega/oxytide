@@ -393,7 +393,9 @@ impl TidalClient {
             }
             let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
             if !status.is_success() {
-                return Err(failed(status, format!("HTTP {status} for {url}: {}", truncate(&body, 200))));
+                let message = format!("HTTP {status} for {url}: {}", truncate(&body, 200));
+                let is_about_the_song = status == reqwest::StatusCode::FORBIDDEN && is_playbackinfo_sub_status(&body);
+                return Err(if is_about_the_song { anyhow!(message) } else { failed(status, message) });
             }
             return serde_json::from_str(&body).context("invalid JSON response");
         }
@@ -1657,6 +1659,8 @@ mod waveform_tests {
         for (status, name, body, refused) in [
             (429, "429 Too Many Requests", "slow down", Some(429)),
             (403, "403 Forbidden", "no", Some(403)),
+            (403, "403 Forbidden", r#"{"subStatus":4035}"#, None),
+            (429, "429 Too Many Requests", r#"{"subStatus":4035}"#, Some(429)),
             (404, "404 Not Found", "{}", None),
             (500, "500 Internal Server Error", "", None),
             (401, "401 Unauthorized", r#"{"subStatus":4005}"#, None),

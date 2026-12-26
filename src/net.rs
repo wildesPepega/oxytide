@@ -1344,6 +1344,12 @@ mod waveform_tests {
             let told = answers(&address, &Prepared::default());
             assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused, is_lost: false }] if *is_refused == refused), "{status}");
         }
+        // a 403 can be about this song alone
+        for (body, refused) in [(r#"{"subStatus":4033}"#, false), (r#"{"subStatus":1002}"#, true)] {
+            let (address, _) = serve(move |_| (403, body.into()));
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused, is_lost: false }] if *is_refused == refused), "{body}");
+        }
         // the sign-in is refused, and so is its renewal
         let (address, seen) = serve(|line| if line.contains("/token") { (400, r#"{"error":"invalid_grant"}"#.into()) } else { (401, "{}".into()) });
         let told = answers(&address, &Prepared::default());
