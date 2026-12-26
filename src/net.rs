@@ -73,7 +73,6 @@ pub enum Cmd {
         preload: bool,
     },
     /// Look up the smallest stream of a song, to measure its loudness.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no waveform is loaded yet"))]
     ResolveEnvelope {
         track_id: u64,
     },
@@ -188,16 +187,16 @@ pub enum Ev {
         info: StreamInfo,
         preload: bool,
     },
-    #[cfg_attr(not(test), expect(dead_code, reason = "no waveform is loaded yet"))]
     EnvelopeStream {
         track_id: u64,
         info: StreamInfo,
     },
-    /// `is_refused`: TIDAL wants no more of these requests for now.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no waveform is loaded yet"))]
+    /// `is_refused`: TIDAL wants no more of these requests for now. `is_lost`: no answer came, or a part of
+    /// one, which says nothing about the song.
     EnvelopeFailed {
         track_id: u64,
         is_refused: bool,
+        is_lost: bool,
     },
     /// The stream of the track to play right now could not be fetched.
     StreamFailed {
@@ -577,7 +576,7 @@ async fn worker(
 #[derive(Clone, Default)]
 struct Prepared(Arc<std::sync::Mutex<HashMap<u64, (StreamInfo, std::time::Instant)>>>);
 
-const PREPARED_FOR: Duration = Duration::from_secs(60);
+pub const PREPARED_FOR: Duration = Duration::from_secs(60);
 const PREPARED_MAX: usize = 32;
 
 impl Prepared {
@@ -674,7 +673,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
                 Ok(info) => Ev::EnvelopeStream { track_id, info },
                 Err(e) => {
                     log::debug!("no stream for the waveform of {track_id}: {}", crate::http::describe(&e));
-                    Ev::EnvelopeFailed { track_id, is_refused: crate::tidal::refusal(&e).is_some() }
+                    Ev::EnvelopeFailed { track_id, is_refused: crate::tidal::refusal(&e).is_some(), is_lost: is_cut_off(&e) }
                 }
             });
         }
@@ -1249,6 +1248,14 @@ pub fn is_offline(error: &anyhow::Error) -> bool {
     error.chain().any(|e| e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout()))
 }
 
+/// Without a connection, or with one that broke off before the answer was complete.
+fn is_cut_off(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| {
+        let is_unanswered = e.downcast_ref::<reqwest::Error>().is_some_and(|e| !e.is_builder() && !e.is_redirect());
+        is_unanswered || e.downcast_ref::<serde_json::Error>().is_some_and(serde_json::Error::is_eof)
+    })
+}
+
 fn send_error(ev: &Sender<Ev>, error: &anyhow::Error) {
     send_failure(ev, error, Ev::Error);
 }
@@ -1335,17 +1342,32 @@ mod waveform_tests {
         for (status, refused) in [(404, false), (500, false), (429, true), (403, true)] {
             let (address, _) = serve(move |_| (status, "{}".into()));
             let told = answers(&address, &Prepared::default());
-            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused }] if *is_refused == refused), "{status}");
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused, is_lost: false }] if *is_refused == refused), "{status}");
         }
         // the sign-in is refused, and so is its renewal
         let (address, seen) = serve(|line| if line.contains("/token") { (400, r#"{"error":"invalid_grant"}"#.into()) } else { (401, "{}".into()) });
         let told = answers(&address, &Prepared::default());
-        assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false }]));
+        assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false, is_lost: false }]));
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
 
+    #[test]
+    fn a_lost_connection_is_not_the_fault_of_the_song() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let told = answers(&format!("http://{closed}"), &Prepared::default());
-        assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false }]));
+        let hangs_up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs_up_at = hangs_up.local_addr().unwrap();
+        std::thread::spawn(move || hangs_up.incoming().for_each(drop));
+        let (cut_off, _) = serve(|_| (200, r#"{"manifest": "#.into()));
+        for address in [format!("http://{closed}"), format!("http://{hangs_up_at}"), cut_off] {
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false, is_lost: true }]), "{address}");
+        }
+        // an encrypted song, one without a stream, and an answer nobody can read
+        for body in [playback_info("https://a.example/a.mp4", "OLD_AES"), "{}".into(), "<html>".into()] {
+            let (address, _) = serve(move |_| (200, body.clone()));
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false, is_lost: false }]));
+        }
     }
 
     #[test]
@@ -1353,7 +1375,7 @@ mod waveform_tests {
         for status in [429, 403] {
             let (address, seen) = serve(move |line| (if line.contains("/token") { status } else { 401 }, "{}".into()));
             let told = answers(&address, &Prepared::default());
-            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: true }]), "{status}");
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: true, .. }]), "{status}");
             assert_eq!(seen.lock().unwrap().len(), 2);
         }
     }

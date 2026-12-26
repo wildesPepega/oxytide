@@ -503,6 +503,9 @@ pub struct App {
     pulse: Pulse,
     /// How loud the songs are that were played or prepared.
     envelopes: crate::envelope::Store,
+    waveforms: crate::envelope::Waveforms,
+    /// Playback has enough of its streams for others to load something too, see [`AudioEv::Fed`].
+    fed: bool,
     design: Arc<Design>,
     fonts: theme_fonts::ThemeFonts,
     /// Where this frame has drawn what other things keep to.
@@ -769,6 +772,8 @@ impl App {
             viz_ref: -40.0,
             pulse: Pulse::default(),
             envelopes: crate::envelope::Store::default(),
+            waveforms: crate::envelope::Waveforms::default(),
+            fed: true,
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
             rects: pieces::PieceRects::default(),
@@ -1138,7 +1143,8 @@ impl App {
                         self.playback_failed(&message);
                     }
                 }
-                Ev::EnvelopeStream { .. } | Ev::EnvelopeFailed { .. } => {}
+                Ev::EnvelopeStream { track_id, info } => self.waveforms.answered(track_id, info),
+                Ev::EnvelopeFailed { track_id, is_refused, is_lost } => self.waveforms.not_answered(track_id, is_refused, is_lost || self.offline),
                 Ev::SessionExpired => {
                     if self.user.is_some() {
                         self.logout();
@@ -1308,7 +1314,7 @@ impl App {
                     });
                 }
                 AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
-                AudioEv::Fed(_) => {}
+                AudioEv::Fed { is_fed, ran_short } => self.supply_changed(is_fed, ran_short),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
@@ -2887,6 +2893,7 @@ impl App {
         let ladder = std::mem::take(&mut self.stage.ladder).in_new_window();
         self.stage = pieces::Stage::default();
         self.stage.ladder = ladder;
+        self.waveforms.stop();
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();
@@ -3004,6 +3011,7 @@ impl App {
         if crate::wake::quit_requested() && !self.quitting {
             self.quit();
         }
+        self.load_waveforms();
         self.maybe_save();
     }
 
@@ -3064,6 +3072,7 @@ impl App {
         self.queue.clear();
         self.current = None;
         self.playing = false;
+        self.waveforms.forget();
         self.audio.send(AudioCmd::Stop);
         self.discord.send(DiscordCmd::Clear);
         // the network side forgets the tokens too (requests under way can no longer use them)

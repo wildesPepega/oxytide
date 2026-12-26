@@ -477,6 +477,18 @@ impl Downloads {
         self.paused = true;
     }
 
+    /// As if `track` had been downloaded, with this audio.
+    #[cfg(test)]
+    pub fn save(&mut self, track: &Track, audio: &[u8]) {
+        self.demo(std::slice::from_ref(track), &[]);
+        let key = self.key.get_or_insert_with(|| Key::derive(&[0; 32], 1));
+        let path = self.store.audio(track.id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut writer = Writer::open(&path, key, track.id).unwrap();
+        writer.write(audio).unwrap();
+        writer.finish().unwrap();
+    }
+
     /// How to play a saved song: as a stream from disk.
     pub fn local(&self, track_id: u64) -> Option<StreamInfo> {
         if self.locked() {

@@ -176,6 +176,11 @@ impl Halt {
         self.0.stop.load(Ordering::Relaxed)
     }
 
+    /// See `Stopper::is_lost`.
+    pub fn is_lost(&self) -> bool {
+        self.0.stopper.lock().is_ok_and(|stopper| stopper.as_ref().is_some_and(Stopper::is_lost))
+    }
+
     /// Stops `reader` too, now if it was stopped before.
     fn hold(&self, reader: StreamReader) -> StreamReader {
         if let Ok(mut s) = self.0.stopper.lock() {

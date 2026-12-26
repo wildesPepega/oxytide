@@ -8,6 +8,8 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::audio::{self, Halt};
 use crate::manifest::Source;
+use crate::model::StreamInfo;
+use crate::net::PREPARED_FOR;
 
 pub const PER_SECOND: usize = 100;
 /// The RMS that is drawn at full height.
@@ -19,6 +21,22 @@ pub const BYTES: usize = 8 * 1024 * 1024;
 pub const LONGEST: f64 = 20.0 * 60.0;
 /// The part of the time in which the loader works.
 pub const WORK_SHARE: f32 = 0.25;
+
+/// Songs after the current one that are loaded before they play.
+pub const AHEAD: usize = 1;
+/// After so many stops because playback ran short, a song is left alone for the rest of the run.
+pub const GIVE_WAY: u8 = 3;
+/// When TIDAL has refused a request, nothing is asked for so long.
+pub const REFUSED: Duration = Duration::from_secs(15 * 60);
+/// A song must have been the current one for so long, or skipping through songs would cost a request each.
+const SETTLED: Duration = Duration::from_secs(2);
+/// When the connection was lost over a song, it is tried again after so long, and so many times.
+const LOST: Duration = Duration::from_secs(60);
+const LOST_AGAIN: u8 = 3;
+/// More than an answer can take: a request, the renewal of the sign-in and the request again have 60 seconds each.
+const UNANSWERED: Duration = Duration::from_secs(5 * 60);
+/// Between two attempts to hand a request to a network thread that takes none.
+const BUSY: Duration = Duration::from_secs(1);
 
 /// Values in 24 hours; nothing is kept beyond that.
 const DAY: usize = 24 * 60 * 60 * PER_SECOND;
@@ -157,13 +175,6 @@ impl Envelope {
         // `share` of the mean stored value; the unknown ones add nothing to either number
         (known > 0).then(|| ((sum - known) as f64 / known as f64 / 254.0) as f32)
     }
-
-    /// The second up to which everything from the start is known.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the loader of whole songs"))]
-    pub fn known_to(&self) -> f64 {
-        let known = self.values.iter().position(|&v| v == 0).unwrap_or(self.values.len());
-        known as f64 / PER_SECOND as f64
-    }
 }
 
 #[derive(Default)]
@@ -198,14 +209,13 @@ impl Collector {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "for the app, which decides when a song is loaded"))]
 pub enum Loaded {
     Done { song: u64, envelope: Envelope },
-    Failed { song: u64 },
+    /// `is_lost`: the connection broke off, which says nothing about the song.
+    Failed { song: u64, is_lost: bool },
 }
 
 /// Loads the loudness of one song at a time, on a thread of its own.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the app, which decides when a song is loaded"))]
 #[derive(Default)]
 pub struct Loader {
     run: Option<Run>,
@@ -214,11 +224,11 @@ pub struct Loader {
 struct Run {
     song: u64,
     halt: Halt,
-    /// Of this thread alone, so nothing of a stopped one can get through.
-    result: Receiver<Option<Envelope>>,
+    /// Of this thread alone, so nothing of a stopped one can get through. Instead of an envelope: whether the
+    /// connection was lost.
+    result: Receiver<Result<Envelope, bool>>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "for the app, which decides when a song is loaded"))]
 impl Loader {
     /// Stops what it was loading. `seconds` is the length the song should have.
     pub fn load(&mut self, song: u64, source: Source, codec: Option<String>, seconds: f64) {
@@ -236,7 +246,7 @@ impl Loader {
                 Ok(_) => log::debug!("waveform of {song} loaded in {:?}", began.elapsed()),
                 Err(e) => log::warn!("no waveform of {song}: {}", crate::http::describe(e)),
             }
-            if sender.send(loaded.ok()).is_ok() {
+            if sender.send(loaded.map_err(|_| halted.is_lost())).is_ok() {
                 crate::wake::wake();
             }
         });
@@ -262,9 +272,10 @@ impl Loader {
         let run = self.run.as_ref()?;
         let song = run.song;
         let loaded = match run.result.try_recv() {
-            Ok(Some(envelope)) => Loaded::Done { song, envelope },
-            // without a result the thread never began, or it panicked
-            Ok(None) | Err(TryRecvError::Disconnected) => Loaded::Failed { song },
+            Ok(Ok(envelope)) => Loaded::Done { song, envelope },
+            Ok(Err(is_lost)) => Loaded::Failed { song, is_lost },
+            // the thread never began, or it panicked
+            Err(TryRecvError::Disconnected) => Loaded::Failed { song, is_lost: false },
             Err(TryRecvError::Empty) => return None,
         };
         self.run = None;
@@ -316,6 +327,199 @@ fn rest(time: Duration, halt: &Halt) {
     }
 }
 
+/// What was asked for and loaded in this run, and what came of it. The app decides which song is next.
+#[derive(Default)]
+pub struct Waveforms {
+    loader: Loader,
+    /// What `loader` reads comes from disk.
+    is_local: bool,
+    /// The one request that is under way, also when nobody wants its answer any more.
+    asked: Option<Asked>,
+    /// An answer of which the app has not yet said whether it still wants it.
+    arrived: Option<(u64, StreamInfo)>,
+    /// The last stream that was wanted, for a load that was stopped and starts again soon.
+    address: Option<(u64, StreamInfo, Instant)>,
+    past: HashMap<u64, Past>,
+    refusals: u8,
+    /// Nothing is asked before this.
+    quiet_until: Option<Instant>,
+    /// The current song, and since when it is.
+    current: Option<(u64, Instant)>,
+    /// How much time has passed here: in a test, as much as it says.
+    #[cfg(test)]
+    pub clock: Duration,
+}
+
+struct Asked {
+    song: u64,
+    at: Instant,
+    /// The user has signed out since: the answer says nothing about this session.
+    is_void: bool,
+}
+
+#[derive(Default)]
+struct Past {
+    has_failed: bool,
+    /// How often it was stopped because playback ran short.
+    stops: u8,
+    /// How often the connection was lost over it.
+    losses: u8,
+    /// Not to be tried before this.
+    again: Option<Instant>,
+}
+
+impl Waveforms {
+    #[cfg(not(test))]
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    #[cfg(test)]
+    fn now(&self) -> Instant {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(Instant::now) + self.clock
+    }
+
+    fn has_passed(&self, at: Option<Instant>) -> bool {
+        at.is_none_or(|at| self.now() >= at)
+    }
+
+    /// `current`: unless it is only on its way.
+    pub fn follow(&mut self, current: Option<u64>) {
+        let now = self.now();
+        if self.current.map(|(song, _)| song) != current {
+            self.current = current.map(|song| (song, now));
+        }
+        self.asked.take_if(|asked| now.saturating_duration_since(asked.at) > UNANSWERED);
+    }
+
+    pub fn loads(&self) -> Option<u64> {
+        self.loader.song()
+    }
+
+    pub fn is_asked(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    /// Whether the current song has stayed for long enough to load anything.
+    pub fn is_settled(&self) -> bool {
+        self.current.is_some_and(|(_, since)| self.has_passed(Some(since + SETTLED)))
+    }
+
+    /// Whether this song may be tried (again) now.
+    pub fn may_try(&self, song: u64) -> bool {
+        self.past.get(&song).is_none_or(|past| !past.has_failed && past.stops < GIVE_WAY && self.has_passed(past.again))
+    }
+
+    pub fn may_ask(&self) -> bool {
+        self.refusals < 2 && self.has_passed(self.quiet_until)
+    }
+
+    pub fn note_asked(&mut self, song: u64) {
+        self.asked = Some(Asked { song, at: self.now(), is_void: false });
+    }
+
+    /// The network took no request.
+    pub fn ask_later(&mut self) {
+        self.quiet_until = Some(self.now() + BUSY);
+    }
+
+    /// Whether this is the answer to a request of this session.
+    fn is_answer(&mut self, song: u64) -> bool {
+        self.asked.take_if(|asked| asked.song == song).is_some_and(|asked| !asked.is_void)
+    }
+
+    pub fn answered(&mut self, song: u64, info: StreamInfo) {
+        if self.is_answer(song) {
+            self.arrived = Some((song, info));
+        }
+    }
+
+    pub fn not_answered(&mut self, song: u64, is_refused: bool, is_lost: bool) {
+        if !self.is_answer(song) {
+            return;
+        }
+        if !is_refused {
+            return self.fail(song, is_lost);
+        }
+        self.refusals += 1;
+        self.quiet_until = Some(self.now() + REFUSED);
+        if self.refusals < 2 {
+            log::warn!("TIDAL refused the stream for a waveform: none is asked for in the next {} minutes", REFUSED.as_secs() / 60);
+        } else {
+            log::warn!("TIDAL refused the stream for a waveform again: none is asked for until the next start");
+        }
+    }
+
+    fn fail(&mut self, song: u64, is_lost: bool) {
+        let again = self.now() + LOST;
+        let past = self.past.entry(song).or_default();
+        past.losses += u8::from(is_lost);
+        past.has_failed |= !is_lost || past.losses > LOST_AGAIN;
+        past.again = Some(again);
+    }
+
+    /// The answer that has come since the last call, if any.
+    pub fn take_arrived(&mut self) -> Option<(u64, StreamInfo)> {
+        self.arrived.take()
+    }
+
+    pub fn keep_address(&mut self, song: u64, info: StreamInfo) {
+        self.address = Some((song, info, self.now()));
+    }
+
+    pub fn address(&self, song: u64) -> Option<StreamInfo> {
+        let now = self.now();
+        let known = self.address.as_ref().filter(|(of, _, since)| *of == song && now.saturating_duration_since(*since) < PREPARED_FOR);
+        known.map(|(_, info, _)| info.clone())
+    }
+
+    pub fn load(&mut self, song: u64, info: StreamInfo, seconds: f64) {
+        self.is_local = matches!(info.source, Source::Local(_));
+        self.loader.load(song, info.source, info.codec, seconds);
+    }
+
+    /// What was loaded since the last call.
+    pub fn take(&mut self, is_offline: bool) -> Option<(u64, Envelope)> {
+        match self.loader.take()? {
+            Loaded::Done { song, envelope } => {
+                self.address = None;
+                Some((song, envelope))
+            }
+            Loaded::Failed { song, is_lost } => {
+                self.address = None;
+                self.fail(song, is_lost || is_offline && !self.is_local);
+                None
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.loader.stop();
+    }
+
+    /// Playback needs the connection. If it `ran_short`, that counts against the song.
+    pub fn give_way(&mut self, ran_short: bool) {
+        let song = self.loads().or(self.asked.as_ref().filter(|asked| !asked.is_void).map(|asked| asked.song));
+        self.stop();
+        if let Some(song) = song.filter(|_| ran_short) {
+            let past = self.past.entry(song).or_default();
+            past.stops = past.stops.saturating_add(1);
+        }
+    }
+
+    /// The user has signed out. A request that is under way stays the only one until it is answered.
+    pub fn forget(&mut self) {
+        let asked = self.asked.take().map(|asked| Asked { is_void: true, ..asked });
+        *self = Self {
+            asked,
+            #[cfg(test)]
+            clock: self.clock,
+            ..Self::default()
+        };
+    }
+}
+
 /// Not `Lru`: that one keeps whatever the last two frames read, and has a single budget.
 #[derive(Default)]
 pub struct Store {
@@ -323,9 +527,15 @@ pub struct Store {
     songs: HashMap<u64, (Envelope, u64)>,
     uses: u64,
     bytes: usize,
+    /// The song that plays: nobody may read it for hours, and still it must not go.
+    playing: Option<u64>,
 }
 
 impl Store {
+    pub fn set_playing(&mut self, song: Option<u64>) {
+        self.playing = song;
+    }
+
     pub fn get(&mut self, song: u64) -> Option<&Envelope> {
         let (envelope, used) = self.songs.get_mut(&song)?;
         self.uses += 1;
@@ -333,7 +543,6 @@ impl Store {
         Some(envelope)
     }
 
-    #[cfg_attr(not(any(test, debug_assertions)), expect(dead_code, reason = "for the loader of whole songs, and the demo"))]
     pub fn has_whole(&self, song: u64) -> bool {
         self.songs.get(&song).is_some_and(|(envelope, _)| envelope.is_whole())
     }
@@ -354,7 +563,6 @@ impl Store {
         self.trim(song);
     }
 
-    #[cfg_attr(not(any(test, debug_assertions)), expect(dead_code, reason = "for the loader of whole songs, and the demo"))]
     pub fn set_whole(&mut self, song: u64, envelope: Envelope) {
         self.uses += 1;
         self.bytes += envelope.values.len();
@@ -366,7 +574,7 @@ impl Store {
 
     fn trim(&mut self, written: u64) {
         while self.songs.len() > SONGS || self.bytes > BYTES {
-            let others = self.songs.iter().filter(|(&song, _)| song != written);
+            let others = self.songs.iter().filter(|(&song, _)| song != written && Some(song) != self.playing);
             let Some(oldest) = others.min_by_key(|(_, (_, used))| *used).map(|(&song, _)| song) else { break };
             if let Some((envelope, _)) = self.songs.remove(&oldest) {
                 self.bytes -= envelope.values.len();
@@ -502,12 +710,11 @@ mod tests {
     #[test]
     fn pieces_join_and_gaps_stay_unknown() {
         let mut envelope = Envelope::default();
-        assert_eq!(envelope.known_to(), 0.0);
         assert_eq!(envelope.level(0.0, 1.0), None);
         envelope.put(10.0, &[255; 200]);
-        assert_eq!(envelope.known_to(), 0.0);
+        assert_eq!(envelope.level(0.0, 10.0), None);
         envelope.put(0.0, &[128; 200]);
-        assert_eq!(envelope.known_to(), 2.0);
+        assert_eq!(envelope.level(2.0, 10.0), None);
         assert_eq!(envelope.level(4.0, 5.0), None);
         assert_eq!(envelope.level(1.0, 11.0), Some(0.75));
         assert_eq!(envelope.level(-5.0, 1.0), Some(0.5));
@@ -518,7 +725,7 @@ mod tests {
             assert_eq!(envelope.level(from, to), None, "{from} to {to}");
         }
         envelope.put(2.0, &[1; 800]);
-        assert_eq!(envelope.known_to(), 12.0);
+        assert!(!envelope.values.contains(&0) && envelope.values.len() == 1200);
         assert!(!envelope.is_whole());
     }
 
@@ -527,7 +734,7 @@ mod tests {
         let mut envelope = whole(vec![128; 100]);
         assert!(envelope.is_whole());
         envelope.put(0.0, &[255; 200]);
-        assert_eq!((envelope.known_to(), envelope.level(0.0, 2.0)), (1.0, Some(0.5)));
+        assert_eq!((envelope.values.len(), envelope.level(0.0, 2.0)), (100, Some(0.5)));
 
         let mut store = Store::default();
         store.put(7, 0.0, &[1; 50]);
@@ -536,7 +743,24 @@ mod tests {
         assert!(store.has_whole(7) && !store.has_whole(8));
         store.put(7, 0.0, &[255; 200]);
         let kept = store.get(7).expect("the song");
-        assert_eq!((kept.known_to(), kept.level(0.0, 2.0)), (1.0, Some(0.5)));
+        assert_eq!((kept.values.len(), kept.level(0.0, 2.0)), (100, Some(0.5)));
+    }
+
+    #[test]
+    fn the_song_that_plays_is_never_forgotten() {
+        let mut store = Store::default();
+        store.put(0, 0.0, &[9; 10]);
+        store.set_playing(Some(0));
+        for song in 1..500 {
+            store.put(song, 0.0, &[9; 10]);
+        }
+        assert_eq!(store.songs.len(), SONGS);
+        store.set_whole(500, whole(vec![9; BYTES]));
+        assert!(store.songs.len() == 2 && store.songs.contains_key(&0));
+
+        store.set_playing(None);
+        store.put(501, 0.0, &[9; 10]);
+        assert!(!store.songs.contains_key(&0));
     }
 
     #[test]
@@ -747,7 +971,7 @@ mod tests {
         }
 
         std::fs::write(&whole.path, [0; 100]).unwrap();
-        assert!(matches!(load(Source::Local(whole), 3.0), Loaded::Failed { song: 7 }));
+        assert!(matches!(load(Source::Local(whole), 3.0), Loaded::Failed { song: 7, is_lost: false }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -755,7 +979,7 @@ mod tests {
     fn a_stream_that_breaks_off_is_a_failure() {
         let mut wav = audio::test_wav(44_100, 10.0);
         wav.truncate(44 + 5 * 44_100 * 4);
-        assert!(matches!(load(served(wav.clone()), 10.0), Loaded::Failed { song: 7 }));
+        assert!(matches!(load(served(wav.clone()), 10.0), Loaded::Failed { song: 7, is_lost: false }));
         // it is the promise that counts
         assert_eq!(done(load(served(wav), 5.0)).1.len(), 500);
     }
@@ -763,20 +987,34 @@ mod tests {
     #[test]
     fn a_file_that_is_no_audio_is_a_failure() {
         for junk in [Vec::new(), vec![0; 300_000], b"<html>not here</html>".repeat(100)] {
-            assert!(matches!(load(served(junk), 3.0), Loaded::Failed { song: 7 }));
+            assert!(matches!(load(served(junk), 3.0), Loaded::Failed { song: 7, is_lost: false }));
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let nobody = format!("ftp://{}/t", listener.local_addr().unwrap());
-        assert!(matches!(load(Source::File(nobody), 3.0), Loaded::Failed { song: 7 }));
+        assert!(matches!(load(Source::File(nobody), 3.0), Loaded::Failed { song: 7, is_lost: false }));
     }
 
     #[test]
     fn nobody_is_asked_for_a_song_of_a_wrong_length() {
         let (url, requests) = audio::test_server(Arc::new(audio::test_wav(44_100, 1.0)), true);
         for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY, LONGEST + 1.0] {
-            assert!(matches!(load(Source::File(url.clone()), seconds), Loaded::Failed { song: 7 }));
+            assert!(matches!(load(Source::File(url.clone()), seconds), Loaded::Failed { song: 7, is_lost: false }));
         }
         assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_connection_that_is_lost_is_not_the_fault_of_the_song() {
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(matches!(load(Source::File(format!("http://{nobody}/t")), 3.0), Loaded::Failed { song: 7, is_lost: true }));
+        assert!(matches!(load(Source::Segments { init: format!("http://{nobody}/i"), media: vec![format!("http://{nobody}/m")], starts: vec![0.0] }, 3.0), Loaded::Failed { song: 7, is_lost: true }));
+        // in the middle of the song
+        let wav = audio::test_wav(44_100, 10.0);
+        let url = audio::test_broken_server(wav.len(), wav[..500_000].to_vec());
+        assert!(matches!(load(Source::File(url), 10.0), Loaded::Failed { song: 7, is_lost: true }));
+        // the server answers that there is none
+        let (refuses, _) = crate::tidal::test_server::serve(|_| (404, String::new()));
+        assert!(matches!(load(Source::File(refuses), 3.0), Loaded::Failed { song: 7, is_lost: false }));
     }
 
     #[test]
@@ -785,7 +1023,7 @@ mod tests {
         let mut loader = Loader { run: Some(Run { song: 7, halt: Halt::default(), result }) };
         assert!(loader.take().is_none());
         drop(sender);
-        assert!(matches!(loader.take(), Some(Loaded::Failed { song: 7 })));
+        assert!(matches!(loader.take(), Some(Loaded::Failed { song: 7, is_lost: false })));
         assert_eq!(loader.song(), None);
     }
 

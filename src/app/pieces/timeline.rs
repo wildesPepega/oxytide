@@ -702,7 +702,7 @@ pub mod tests {
         vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]
     }
 
-    fn started(id: u64) -> AudioEv {
+    pub fn started(id: u64) -> AudioEv {
         AudioEv::Started {
             track: Box::new(song(id)),
             duration: 200.0,
@@ -731,7 +731,7 @@ pub mod tests {
     }
 
     /// Everything that was painted as a strip with soft edges, and its colour.
-    fn strips(drawn: &Drawn) -> Vec<(Rect, Color32)> {
+    pub fn strips(drawn: &Drawn) -> Vec<(Rect, Color32)> {
         let meshes = drawn.shapes.iter().filter_map(|clipped| if let Shape::Mesh(mesh) = &clipped.shape { Some(mesh) } else { None });
         let strips = meshes.filter(|mesh| mesh.vertices.len() % 8 == 0).flat_map(|mesh| {
             mesh.vertices.chunks(8).map(|v| {

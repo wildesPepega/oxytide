@@ -73,11 +73,18 @@ struct Shared {
     hangs_up: bool,
     /// Signalled with `cancel`, for `hangs_up`.
     cancelled: Notify,
+    /// It ended because nothing came any more, not because of what the server said.
+    is_lost: AtomicBool,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lose<E>(&self, error: E) -> E {
+        self.is_lost.store(true, Ordering::Relaxed);
+        error
     }
 }
 
@@ -199,6 +206,7 @@ impl StreamReader {
             cancel: AtomicBool::new(false),
             hangs_up,
             cancelled: Notify::new(),
+            is_lost: AtomicBool::new(false),
         });
         let seekable = matches!(plan, Plan::File(_));
         let checked = match &plan {
@@ -287,7 +295,7 @@ fn wait(shared: &Shared, ready: impl Fn(&State) -> bool) -> io::Result<MutexGuar
             since = std::time::Instant::now();
         }
         if since.elapsed() >= STALL {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "the stream stalled"));
+            return Err(shared.lose(io::Error::new(io::ErrorKind::TimedOut, "the stream stalled")));
         }
         state = shared.arrived.wait_timeout(state, Duration::from_millis(100)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
     }
@@ -304,6 +312,11 @@ impl Stopper {
         self.0.moved.notify_one();
         self.0.cancelled.notify_one();
         self.0.arrived.notify_all();
+    }
+
+    /// Whether the download gave up for lack of a connection.
+    pub fn is_lost(&self) -> bool {
+        self.0.is_lost.load(Ordering::Relaxed)
     }
 }
 
@@ -351,7 +364,7 @@ impl Read for StreamReader {
             }
             drop(state);
             state = wait(&self.shared, |s| {
-                s.error.is_some() || (s.want.is_none() && ((pos >= s.base && pos < s.end()) || s.done || s.len.is_some_and(|l| pos >= l)))
+                s.want.is_none() && ((pos >= s.base && pos < s.end()) || s.done || s.len.is_some_and(|l| pos >= l))
             })?;
         }
         let offset = (pos - state.base) as usize;
@@ -525,7 +538,7 @@ async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
             Err(e) => {
                 failures += 1;
                 if failures > RETRIES {
-                    return Err(e);
+                    return Err(shared.lose(e));
                 }
                 tokio::time::sleep(Duration::from_millis(250 << failures)).await;
                 continue;
@@ -556,7 +569,7 @@ async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
                 }
                 failures += 1;
                 if failures > RETRIES {
-                    return Err(e);
+                    return Err(shared.lose(e));
                 }
                 log::debug!("stream interrupted ({e}), going on");
             }
@@ -606,7 +619,7 @@ async fn fetch_sequence(urls: &[String], shared: &Shared) -> Result<(), String> 
                 Err(e) => {
                     failures += 1;
                     if failures > RETRIES {
-                        return Err(e);
+                        return Err(shared.lose(e));
                     }
                     tokio::time::sleep(Duration::from_millis(250 << failures)).await;
                 }
@@ -768,6 +781,36 @@ pub mod tests {
             }
         });
         (url, asked, gone)
+    }
+
+    /// Answers one request with `body` of a file of `length` bytes. Then nobody is there any more.
+    pub fn break_off(length: usize, body: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/t", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut request = Vec::new();
+            let mut b = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && s.read(&mut b).is_ok_and(|n| n == 1) {
+                request.push(b[0]);
+            }
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").as_bytes());
+            let _ = s.write_all(&body);
+        });
+        url
+    }
+
+    #[test]
+    fn a_reader_hears_that_the_download_gave_up() {
+        let mut reader = StreamReader::start(Plan::File(break_off(10_000, vec![7; 4000])));
+        let (sender, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let is_error = reader.read_to_end(&mut bytes).is_err();
+            let _ = sender.send((bytes.len(), is_error));
+        });
+        assert_eq!(heard.recv_timeout(Duration::from_secs(20)), Ok((4000, true)));
     }
 
     /// How often the client that all downloads of this process share has been replaced.

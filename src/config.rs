@@ -46,6 +46,9 @@ pub struct Settings {
     pub theme: String,
     #[serde(deserialize_with = "or_default")]
     pub motion: Motion,
+    /// Load a small stream of the current song and the next one, to draw their loudness ahead of the music.
+    #[serde(deserialize_with = "or_on")]
+    pub whole_waveform: bool,
     /// A mirror image below the cover in the full-screen player.
     pub cover_reflection: bool,
     /// A rainbow foil sheen on the cover that follows the mouse.
@@ -184,6 +187,11 @@ fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D)
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// As `or_default`, for a switch that is on by default.
+fn or_on<'de, D: Deserializer<'de>>(from: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(from)?.as_bool().unwrap_or(true))
+}
+
 /// The best stream quality to ask TIDAL for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StreamQuality {
@@ -239,6 +247,7 @@ impl Default for Settings {
             animated_covers: true,
             theme: String::new(),
             motion: Motion::Full,
+            whole_waveform: true,
             cover_reflection: true,
             cover_holo: true,
             fluid_backdrop: false,
@@ -461,6 +470,23 @@ mod tests {
         }
         let calm = Settings { motion: Motion::Calm, refresh_token: "r".into(), ..Settings::default() };
         assert_eq!(motion(&serde_json::to_string(&calm).unwrap()), Motion::Calm);
+    }
+
+    #[test]
+    fn a_waveform_setting_nobody_knows_is_on_and_costs_nothing_else() {
+        let is_on = |text: &str| {
+            let settings: Settings = serde_json::from_str(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!((settings.refresh_token.as_str(), settings.motion), ("r", Motion::Calm), "{text}");
+            settings.whole_waveform
+        };
+        assert!(is_on(r#"{"refresh_token": "r", "motion": "Calm"}"#));
+        for unknown in [r#""Next""#, "3", "null", r#"{"songs": 1}"#, "[]", r#""false""#] {
+            assert!(is_on(&format!(r#"{{"whole_waveform": {unknown}, "refresh_token": "r", "motion": "Calm"}}"#)), "{unknown}");
+        }
+        for chosen in [true, false] {
+            let settings = Settings { whole_waveform: chosen, motion: Motion::Calm, refresh_token: "r".into(), ..Settings::default() };
+            assert_eq!(is_on(&serde_json::to_string(&settings).unwrap()), chosen);
+        }
     }
 
     #[test]

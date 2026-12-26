@@ -39,6 +39,8 @@ pub fn settings(mut cfg: Settings) -> Settings {
     cfg.auto_update = false;
     cfg.overlay = false;
     cfg.overlay_api = false;
+    // without a test stream there is nothing to load
+    cfg.whole_waveform &= std::env::var_os("OXYTIDE_DEMO_STREAM").is_some();
     cfg.shuffle = false;
     cfg.volume = 0.8;
     // a gentle smile curve, so the equalizer has something to show

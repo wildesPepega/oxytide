@@ -43,7 +43,7 @@ pub fn warm(source: &Source) {
 #[cfg(test)]
 pub use decode::tests::{he_aac as test_he_aac, pieces as test_pieces, wav as test_wav};
 #[cfg(test)]
-pub use stream::tests::{hush as test_silent_server, serve as test_server};
+pub use stream::tests::{break_off as test_broken_server, hush as test_silent_server, serve as test_server};
 use decode::Feed;
 pub use output::epoch;
 use output::{ClockSnap, MixCmd, MixEv, Output, Slot};
@@ -167,7 +167,9 @@ pub enum AudioEv {
     /// is heard, and for the next song before that plays.
     Envelope { track_id: u64, from: f64, values: Vec<u8> },
     /// Whether the streams that play are far enough ahead for others to load something too; true until told.
-    Fed(#[cfg_attr(not(test), expect(dead_code, reason = "for the app, which decides when a song is loaded"))] bool),
+    /// `ran_short`: one of them had been ahead and no longer is. A stream that has only begun, as after every
+    /// seek, says nothing about the connection.
+    Fed { is_fed: bool, ran_short: bool },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
     Ended,
@@ -178,7 +180,7 @@ pub enum AudioEv {
 impl AudioEv {
     /// The window picks it up with its next frame, whenever that is: the position moves by itself there.
     fn is_quiet(&self) -> bool {
-        matches!(self, Self::Progress { .. } | Self::Timing { .. } | Self::Buffered { .. } | Self::Envelope { .. } | Self::Fed(_))
+        matches!(self, Self::Progress { .. } | Self::Timing { .. } | Self::Buffered { .. } | Self::Envelope { .. })
     }
 }
 
@@ -272,9 +274,19 @@ struct Deck {
     /// Its slot while the mixer does not have it: until its rate is picked, and for a next deck at
     /// another rate, until the current one has ended.
     held: Option<Slot>,
+    /// Its stream was far enough ahead for others to load something too.
+    was_ahead: bool,
 }
 
 impl Deck {
+    /// Whether its stream had been ahead and with this no longer is (see `Status::ahead`).
+    fn runs_short(&mut self, ahead: Option<(u64, bool)>) -> bool {
+        // before it is ready the decoder jumps in the stream, and what had arrived is gone
+        let Some((ahead, has_end)) = ahead.filter(|_| self.feed.status.ready().is_some()) else { return false };
+        self.was_ahead |= has_end || ahead >= FED;
+        self.was_ahead && !has_end && ahead < HUNGRY
+    }
+
     fn position(&self, rate: u32) -> f64 {
         let start = self.feed.status.ready().map_or(self.begin, |r| r.start);
         start + self.played.load(Ordering::Relaxed) as f64 / f64::from(rate)
@@ -447,7 +459,7 @@ impl Engine {
         let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), out_rate.clone(), producer);
         let played = Arc::new(AtomicU64::new(0));
         let slot = Slot::new(id, consumer, played.clone(), feed.status.clone(), self.level(req.loudness));
-        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None };
+        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None, was_ahead: false };
         (deck, slot)
     }
 
@@ -802,12 +814,18 @@ impl Engine {
     }
 
     fn tell_fed(&mut self, ev: &Events) {
-        let streams = self.cur.iter().chain(&self.next).filter(|deck| !matches!(deck.req.source, Source::Local(_)));
-        let decks: Vec<_> = streams.map(|deck| deck.feed.status.ahead()).collect();
+        let streams = self.cur.iter_mut().chain(&mut self.next).filter(|deck| !matches!(deck.req.source, Source::Local(_)));
+        let mut ran_short = false;
+        let mut decks = Vec::with_capacity(2);
+        for deck in streams {
+            let ahead = deck.feed.status.ahead();
+            ran_short |= deck.runs_short(ahead);
+            decks.push(ahead);
+        }
         let is_fed = fed(self.fed, &decks);
         if is_fed != self.fed {
             self.fed = is_fed;
-            ev.send(AudioEv::Fed(is_fed));
+            ev.send(AudioEv::Fed { is_fed, ran_short: ran_short && !is_fed });
         }
     }
 
@@ -1184,7 +1202,59 @@ mod envelope_tests {
             assert!(!fed(was, &[None]));
             assert!(!fed(was, &[Some((0, true)), None]));
         }
-        assert!(AudioEv::Fed(false).is_quiet());
+    }
+
+    #[test]
+    fn news_about_the_supply_wakes_a_window_that_rests() {
+        assert!([true, false].iter().all(|is_fed| !AudioEv::Fed { is_fed: *is_fed, ran_short: false }.is_quiet()));
+    }
+
+    #[test]
+    fn only_a_stream_that_had_been_ahead_runs_short() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let told = || events.try_iter().filter_map(|ev| if let AudioEv::Fed { is_fed, ran_short } = ev { Some((is_fed, ran_short)) } else { None }).collect::<Vec<_>>();
+        let next = |engine: &mut Engine| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                engine.tell_fed(&tx);
+                let told = told();
+                if !told.is_empty() {
+                    return told;
+                }
+                assert!(Instant::now() < deadline, "nothing was told");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let wav = test_wav(44_100, 40.0);
+        let (url, ..) = test_silent_server(Some((wav.len(), wav[..4 * 1024 * 1024].to_vec())));
+        let mut engine = engine();
+        engine.load(request(7, &url), true, 0.0);
+        assert_eq!(next(&mut engine), [(false, false)], "a new song");
+        assert_eq!(next(&mut engine), [(true, false)]);
+        handle(AudioCmd::Seek(1.0), &mut engine, &tx);
+        assert_eq!(next(&mut engine), [(false, false)], "a seek");
+        assert_eq!(next(&mut engine), [(true, false)]);
+        let (silent, ..) = test_silent_server(None);
+        engine.preload(request(8, &silent));
+        assert_eq!(next(&mut engine), [(false, false)], "the next song");
+        // the first jump in a stream that is being opened
+        let opens = engine.next.as_mut().unwrap();
+        assert!(!opens.runs_short(Some((FED, false))) && !opens.runs_short(Some((0, false))));
+        handle(AudioCmd::ClearPreload, &mut engine, &tx);
+        assert_eq!(next(&mut engine), [(true, false)]);
+
+        let deck = engine.cur.as_mut().unwrap();
+        deck.out_rate.store(44_100, Ordering::Release);
+        let ring = &mut deck.held.as_mut().unwrap().ring;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while deck.feed.status.ahead().unwrap().0 >= HUNGRY {
+            assert!(Instant::now() < deadline);
+            if ring.pop().is_err() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(next(&mut engine), [(false, true)]);
     }
 
     #[test]
@@ -1193,7 +1263,7 @@ mod envelope_tests {
         let tx = Events(tx);
         let answers = |engine: &mut Engine| {
             engine.tick(&tx);
-            events.try_iter().filter_map(|ev| if let AudioEv::Fed(is_fed) = ev { Some(is_fed) } else { None }).collect::<Vec<_>>()
+            events.try_iter().filter_map(|ev| if let AudioEv::Fed { is_fed, .. } = ev { Some(is_fed) } else { None }).collect::<Vec<_>>()
         };
         let mut engine = engine();
         assert!(answers(&mut engine).is_empty());

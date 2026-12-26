@@ -1073,7 +1073,8 @@ pub mod tests {
         assert!(test.app.queue.iter().all(|track| track.id != 7), "a song can be ready before it is in the queue");
         test.app.audio = Audio::that_says(AudioEv::Envelope { track_id: 7, from: 0.0, values: vec![9; 100] });
         test.frame(vec![]);
-        assert_eq!(test.app.envelopes.get(7).map(|envelope| envelope.known_to()), Some(1.0));
+        let level = |test: &mut TestApp, from, to| test.app.envelopes.get(7).and_then(|envelope| envelope.level(from, to));
+        assert!(level(&mut test, 0.0, 0.01).is_some() && level(&mut test, 0.99, 1.0).is_some() && level(&mut test, 1.0, 2.0).is_none());
         assert!(test.app.envelopes.get(2).is_none());
     }
 
