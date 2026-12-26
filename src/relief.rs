@@ -172,6 +172,21 @@ impl Ladder {
         }
     }
 
+    /// For the next window, whose clock starts at 0. It has an OpenGL context of its own, so what went wrong in
+    /// this one says nothing about it.
+    pub fn in_new_window(mut self) -> Self {
+        if self.best != Rung::Fine && self.rung == self.best {
+            let last = if self.is_flat { "a flat cover".to_owned() } else { format!("{:?}", self.rung) };
+            log::info!("the relief goes from {last} to Fine: the window is a new one");
+            return Self::default();
+        }
+        self.best = Rung::Fine;
+        self.stepped_down = 0.0;
+        self.tried = self.tried.map(|_| 0.0);
+        self.forget_gaps();
+        self
+    }
+
     fn step_to(&mut self, rung: Rung, why: &str) {
         log::info!("the relief goes from {:?} to {rung:?}: {why}", self.rung);
         self.rung = rung;
@@ -767,6 +782,46 @@ mod tests {
         let now = frames(&mut ladder, 660, GOOD, now + RETRY + 400.0);
         ladder.opened(now);
         assert_eq!(ladder.rung(), Some(Rung::Fine));
+    }
+
+    #[test]
+    fn a_weak_card_stays_one_in_a_new_window() {
+        let mut ladder = Ladder::default();
+        fall(&mut ladder, LATE, 5000.0);
+        let mut ladder = ladder.in_new_window();
+        let now = retry(&mut ladder, RETRY, 0.0);
+        fall(&mut ladder, LATE, now);
+        let mut ladder = ladder.in_new_window();
+        retry(&mut ladder, 2.0 * RETRY, 0.0);
+
+        // the window closes in the middle of a trial
+        let mut ladder = ladder.in_new_window();
+        ladder.opened(1.0);
+        assert_eq!(ladder.rung(), Some(Rung::Fine));
+        let now = fall(&mut ladder, LATE, 1.0);
+        retry(&mut ladder, 4.0 * RETRY, now);
+    }
+
+    #[test]
+    fn a_new_window_forgets_errors_but_no_late_frames() {
+        for errors in 1..=3 {
+            let mut ladder = Ladder::default();
+            for _ in 0..errors {
+                ladder.failed();
+            }
+            assert_eq!(ladder.in_new_window().rung(), Some(Rung::Fine), "{errors}");
+        }
+        let mut ladder = Ladder::default();
+        ladder.failed();
+        frames(&mut ladder, 120, LATE, 5000.0);
+        let mut ladder = ladder.in_new_window();
+        ladder.opened(RETRY - 1.0);
+        assert_eq!(ladder.rung(), Some(Rung::Plain));
+        ladder.opened(RETRY);
+        assert_eq!(ladder.rung(), Some(Rung::Coarse));
+        let now = frames(&mut ladder, 660, GOOD, RETRY);
+        ladder.opened(now);
+        assert_eq!(ladder.rung(), Some(Rung::Fine), "no error stands in the way");
     }
 
     #[test]

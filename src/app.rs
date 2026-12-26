@@ -2872,7 +2872,9 @@ impl App {
         self.cover_preview = None;
         self.cover3d = crate::cover3d::Cover3d::default();
         self.flooded = pieces::Flooded::default();
+        let ladder = std::mem::take(&mut self.stage.ladder).in_new_window();
         self.stage = pieces::Stage::default();
+        self.stage.ladder = ladder;
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();

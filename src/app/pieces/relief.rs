@@ -495,6 +495,22 @@ pub mod tests {
     }
 
     #[test]
+    fn a_weak_card_stays_on_its_rung_over_the_tray() {
+        let mut test = relief(RELIEF);
+        test.step = 0.25;
+        frames(&mut test, 130);
+        assert_eq!(test.app.stage.ladder.rung(), Some(Rung::Coarse));
+        test.step = 1.0 / 60.0;
+        test.reopen(|_| {});
+        for id in 1..=4 {
+            load(&mut test, id, 750);
+        }
+        test.app.stage.painter.set_state(State::Works);
+        frames(&mut test, 60);
+        assert_eq!((test.app.stage.ladder.rung(), test.app.stage.drawn.is_empty()), (Some(Rung::Coarse), false));
+    }
+
+    #[test]
     fn the_target_goes_after_the_view_has_closed() {
         let mut test = relief(RELIEF);
         test.app.stage.painter.hold_target();
