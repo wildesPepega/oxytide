@@ -854,6 +854,11 @@ impl App {
         }
     }
 
+    /// The room plays a song that cannot be played here.
+    pub(super) fn jam_has_failed(&self) -> bool {
+        self.jam.as_ref().is_some_and(|state| state.engine.failed)
+    }
+
     pub(super) fn jam_output_failed(&mut self) {
         if let Some(state) = &mut self.jam {
             state.hold_until = Some(Instant::now() + OUTPUT_RETRY);
@@ -965,6 +970,33 @@ pub(super) mod tests {
         assert!(test.app.loading.is_none() && test.app.toast.is_none());
         breaks_off(&mut test, &said);
         assert_eq!(test.app.loading, Some(2));
+    }
+
+    #[test]
+    fn a_song_that_is_not_available_waits_for_no_connection() {
+        let (mut test, _ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        let is_told_to_wait = |test: &mut TestApp| {
+            test.app.toast = None;
+            test.frame(vec![]);
+            test.app.silence.rewind(Duration::from_secs(4));
+            test.frame(vec![]);
+            test.app.toast.as_ref().is_some_and(|(text, _)| text == crate::app::WAITING)
+        };
+        room_plays(&mut test, plays, 2);
+        test.events.send(Ev::StreamFailed { track_id: 2, message: "none".into(), is_lost: false }).unwrap();
+        // the next song is fetched ahead
+        said.send(AudioEv::Fed { is_fed: false, ran_short: false }).unwrap();
+        test.frame(vec![]);
+        assert!(test.app.playing && test.app.loading.is_none());
+        assert!(!is_told_to_wait(&mut test));
+
+        room_plays(&mut test, plays, 3);
+        assert_eq!(test.app.loading, Some(3));
+        assert!(is_told_to_wait(&mut test), "the next one loads");
+        begins(&mut test, &said);
+        assert!(is_told_to_wait(&mut test), "it has run dry");
     }
 
     #[test]

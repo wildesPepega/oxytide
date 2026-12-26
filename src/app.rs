@@ -2754,7 +2754,8 @@ impl App {
     fn tell_silence(&mut self) {
         let now = Instant::now();
         let is_starved = self.loading.map_or(!self.fed, |id| !self.downloads.is_saved(id));
-        let is_silent = self.silence.look(now, self.playing && !self.finished, is_starved);
+        let plays = self.playing && !self.finished && !self.jam_has_failed();
+        let is_silent = self.silence.look(now, plays, is_starved);
         let ago = |secs| now.checked_sub(Duration::from_secs_f32(secs)).unwrap_or(now);
         match &mut self.toast {
             // it neither ages while it holds nor stays for the rest of its life afterwards
