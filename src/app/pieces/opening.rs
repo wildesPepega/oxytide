@@ -37,8 +37,8 @@ enum Way {
     Arrive,
 }
 
-/// Which page the main view shows: the view, the artist, the playlist.
-type Page = (View, Option<u64>, Option<String>);
+/// Which page the main view shows: the view, the artist, the playlist, and whether the wall is open over it.
+type Page = (View, Option<u64>, Option<String>, bool);
 
 #[derive(Default)]
 pub struct Opening {
@@ -153,7 +153,7 @@ impl App {
     }
 
     fn page(&self) -> Page {
-        (self.view, self.current_artist, self.open_playlist.as_ref().map(|open| open.uuid.clone()))
+        (self.view, self.current_artist, self.open_playlist.as_ref().map(|open| open.uuid.clone()), self.wall.is_open)
     }
 
     /// Which view this frame draws, and whether its picture is copied at the end.
@@ -1128,6 +1128,37 @@ mod tests {
         test.app.open_playlist.as_mut().unwrap().uuid = "Evening".into();
         test.frame(vec![]);
         assert!(moves(&test), "nobody goes back to that page");
+    }
+
+    fn moves_the_wall_at_once(was_open: bool, choose: fn(&mut App)) {
+        let mut test = ready();
+        test.app.go_home();
+        if was_open {
+            test.app.open_wall();
+        }
+        frames(&mut test, 120);
+        halfway(&mut test, 0.6);
+        choose(&mut test.app);
+        let mut before = f32::from(u8::from(was_open));
+        assert_eq!(test.app.wall.t, before);
+        for i in 0..5 {
+            let drawn = test.frame(vec![]);
+            assert!(!moves(&test) && drawn_view(&test, &drawn) == Live::Main, "frame {i}");
+            let step = (test.app.wall.t - before).abs();
+            assert!(step > 0.0 && step < 0.1, "from {before} to {}", test.app.wall.t);
+            before = test.app.wall.t;
+            assert_eq!(effects(&drawn).len(), 4, "page, curtain and two floods in frame {i}");
+        }
+    }
+
+    #[test]
+    fn home_from_a_turned_back_opening_closes_the_wall_at_once() {
+        moves_the_wall_at_once(true, App::go_home);
+    }
+
+    #[test]
+    fn the_wall_opens_at_once_from_a_turned_back_opening() {
+        moves_the_wall_at_once(false, App::open_wall);
     }
 
     #[test]
