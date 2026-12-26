@@ -411,7 +411,7 @@ mod waveform_tests {
     use crate::app::jam::tests::in_jam;
     use crate::app::test_app::{allocations, song, Drawn, TestApp};
     use crate::app::SettingsTab;
-    use crate::audio::{test_server, test_silent_server, test_wav, Audio, AudioEv};
+    use crate::audio::{test_server, test_silent_server, test_wav, Audio, AudioEv, TEST_NOBODY};
     use crate::config::RepeatMode;
     use crate::envelope::{Envelope, GIVE_WAY, LONGEST, REFUSED};
     use crate::manifest::Source;
@@ -828,8 +828,7 @@ mod waveform_tests {
     fn a_load_whose_connection_is_lost_is_tried_again() {
         let (mut test, _) = settled();
         assert_eq!(asked(&mut test), [2]);
-        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        answer(&mut test, 2, &format!("http://{nobody}/t"));
+        answer(&mut test, 2, TEST_NOBODY);
         until_idle(&mut test);
         pass(&mut test, 59.0);
         assert!(asked(&mut test).is_empty() && test.app.waveforms.loads().is_none());

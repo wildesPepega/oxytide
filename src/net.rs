@@ -1353,12 +1353,11 @@ mod waveform_tests {
 
     #[test]
     fn a_lost_connection_is_not_the_fault_of_the_song() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let hangs_up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let hangs_up_at = hangs_up.local_addr().unwrap();
         std::thread::spawn(move || hangs_up.incoming().for_each(drop));
         let (cut_off, _) = serve(|_| (200, r#"{"manifest": "#.into()));
-        for address in [format!("http://{closed}"), format!("http://{hangs_up_at}"), cut_off] {
+        for address in ["http://127.0.0.1:1".into(), format!("http://{hangs_up_at}"), cut_off] {
             let told = answers(&address, &Prepared::default());
             assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false, is_lost: true }]), "{address}");
         }

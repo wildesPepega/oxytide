@@ -1039,9 +1039,9 @@ mod tests {
 
     #[test]
     fn a_connection_that_is_lost_is_not_the_fault_of_the_song() {
-        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        assert!(matches!(load(Source::File(format!("http://{nobody}/t")), 3.0), Loaded::Failed { song: 7, is_lost: true }));
-        assert!(matches!(load(Source::Segments { init: format!("http://{nobody}/i"), media: vec![format!("http://{nobody}/m")], starts: vec![0.0] }, 3.0), Loaded::Failed { song: 7, is_lost: true }));
+        let nobody = audio::TEST_NOBODY.to_string();
+        assert!(matches!(load(Source::File(nobody.clone()), 3.0), Loaded::Failed { song: 7, is_lost: true }));
+        assert!(matches!(load(Source::Segments { init: nobody.clone(), media: vec![nobody], starts: vec![0.0] }, 3.0), Loaded::Failed { song: 7, is_lost: true }));
         // in the middle of the song
         let wav = audio::test_wav(44_100, 10.0);
         let url = audio::test_broken_server(wav.len(), wav[..500_000].to_vec());

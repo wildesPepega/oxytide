@@ -43,7 +43,7 @@ pub fn warm(source: &Source) {
 #[cfg(test)]
 pub use decode::tests::{he_aac as test_he_aac, pieces as test_pieces, wav as test_wav};
 #[cfg(test)]
-pub use stream::tests::{break_off as test_broken_server, hush as test_silent_server, serve as test_server};
+pub use stream::tests::{break_off as test_broken_server, hush as test_silent_server, serve as test_server, NOBODY as TEST_NOBODY};
 use decode::Feed;
 pub use output::epoch;
 use output::{ClockSnap, MixCmd, MixEv, Output, Slot};
@@ -1323,10 +1323,6 @@ mod broken_stream_tests {
         test_server(Arc::new(test_wav(RATE, seconds)), true).0
     }
 
-    fn nobody() -> String {
-        format!("http://{}/t", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap())
-    }
-
     impl Player {
         fn new() -> Self {
             let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
@@ -1492,7 +1488,7 @@ mod broken_stream_tests {
         let mut player = Player::a_second_in();
         handle(AudioCmd::Pause, &mut player.engine, &player.tx);
         player.listener.hear(1000);
-        player.engine.cur.as_mut().unwrap().req.source = Source::File(nobody());
+        player.engine.cur.as_mut().unwrap().req.source = Source::File(TEST_NOBODY.into());
         handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
         player.until_it_gives_up();
         player.stays_quiet();
@@ -1505,12 +1501,12 @@ mod broken_stream_tests {
     fn a_song_that_never_began_is_given_up_at_once() {
         for play in [true, false] {
             let mut player = Player::new();
-            player.engine.load(request(7, &nobody()), play, 0.0);
+            player.engine.load(request(7, TEST_NOBODY), play, 0.0);
             assert_eq!(player.until_told(), ["error"], "play: {play}");
         }
         let mut player = Player::a_second_in();
         handle(AudioCmd::Pause, &mut player.engine, &player.tx);
-        player.engine.preload(request(8, &nobody()));
+        player.engine.preload(request(8, TEST_NOBODY));
         assert_eq!(player.until_told(), ["no 8"]);
         assert!(player.engine.cur.is_some());
     }
@@ -1519,7 +1515,7 @@ mod broken_stream_tests {
     fn a_song_was_not_broken_off_by_the_one_that_follows() {
         let mut player = Player::new();
         player.engine.load(request(7, &good(1.0)), true, 0.0);
-        player.engine.preload(request(8, &nobody()));
+        player.engine.preload(request(8, TEST_NOBODY));
         assert_eq!(player.until_told(), ["started 7"]);
         assert_eq!(player.hear_on().0, ["error", "ended"]);
         player.stays_quiet();

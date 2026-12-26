@@ -783,13 +783,15 @@ pub mod tests {
         (url, asked, gone)
     }
 
-    /// Answers one request with `body` of a file of `length` bytes. Then nobody is there any more.
+    /// Refuses every connection. A port that a test has given back can belong to the server of another one.
+    pub const NOBODY: &str = "http://127.0.0.1:1/t";
+
+    /// Answers one request with `body` of a file of `length` bytes, and hangs up on all others.
     pub fn break_off(length: usize, body: Vec<u8>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}/t", listener.local_addr().unwrap().port());
         std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            drop(listener);
             let mut request = Vec::new();
             let mut b = [0u8; 1];
             while !request.ends_with(b"\r\n\r\n") && s.read(&mut b).is_ok_and(|n| n == 1) {
@@ -797,6 +799,8 @@ pub mod tests {
             }
             let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").as_bytes());
             let _ = s.write_all(&body);
+            drop(s);
+            listener.incoming().for_each(drop);
         });
         url
     }
@@ -934,9 +938,6 @@ pub mod tests {
 
     #[test]
     fn a_dead_server_ends_the_read_with_an_error() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}/x", listener.local_addr().unwrap().port());
-        drop(listener);
-        assert!(StreamReader::open(Plan::File(url)).is_err());
+        assert!(StreamReader::open(Plan::File(NOBODY.into())).is_err());
     }
 }
