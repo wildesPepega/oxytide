@@ -119,6 +119,8 @@ pub struct Ladder {
     rung: Rung,
     /// Errors allow nothing better.
     best: Rung,
+    /// Where late frames alone have led.
+    in_time: Rung,
     is_flat: bool,
     /// There is no graphics card behind this window.
     is_software: bool,
@@ -152,6 +154,7 @@ impl Ladder {
         if self.late.count_ones() > GAPS / 2 {
             if let Some(lower) = self.rung.lower() {
                 self.step_to(lower, "frames come too late");
+                self.in_time = lower;
                 self.stepped_down = now;
                 if self.tried.take().is_some() {
                     self.lost += 1;
@@ -161,6 +164,7 @@ impl Ladder {
         } else if self.tried.is_some_and(|since| now - since >= PROOF) {
             self.tried = None;
             self.lost = 0;
+            self.in_time = if self.rung == self.best { Rung::Fine } else { self.rung };
         }
     }
 
@@ -203,12 +207,12 @@ impl Ladder {
         if self.is_software {
             return Self::default();
         }
-        if self.best != Rung::Fine && self.rung == self.best {
-            let last = if self.is_flat { "a flat cover".to_owned() } else { format!("{:?}", self.rung) };
-            log::info!("the relief goes from {last} to Fine: the window is a new one");
-            return Self::default();
+        // `failed` ends a trial, so one that still runs is free of errors
+        if self.tried.is_none() {
+            self.rung = self.in_time;
         }
         self.best = Rung::Fine;
+        self.is_flat = false;
         self.stepped_down = 0.0;
         self.tried = self.tried.map(|_| 0.0);
         self.forget_gaps();
@@ -706,6 +710,8 @@ mod tests {
         for _ in 0..4 {
             ladder.failed();
         }
+        // the window can close because the app ends
+        let _ = ladder.in_new_window();
         let lines = LOGGED.take();
         let steps = ["from Fine to Coarse", "from Coarse to Plain", "from Plain to Coarse", "from Coarse to Plain", "from Plain to a flat cover"];
         assert!(lines.len() == steps.len() && lines.iter().zip(steps).all(|(line, step)| line.contains(step)), "{lines:?}");
@@ -912,6 +918,41 @@ mod tests {
         let now = frames(&mut ladder, 660, GOOD, RETRY);
         ladder.opened(now);
         assert_eq!(ladder.rung(), Some(Rung::Fine), "no error stands in the way");
+    }
+
+    #[test]
+    fn a_new_window_keeps_late_steps_that_errors_followed() {
+        for errors in 1..=3 {
+            let mut ladder = Ladder::default();
+            frames(&mut ladder, 120, LATE, 5000.0);
+            for _ in 0..errors {
+                ladder.failed();
+            }
+            let mut ladder = ladder.in_new_window();
+            assert_eq!(ladder.rung(), Some(Rung::Coarse), "{errors}");
+            retry(&mut ladder, RETRY, 0.0);
+            // an error in the trial says nothing about the frames
+            ladder.failed();
+            assert_eq!(ladder.in_new_window().rung(), Some(Rung::Coarse), "{errors}");
+        }
+    }
+
+    #[test]
+    fn a_new_window_forgets_late_steps_that_a_trial_took_back() {
+        let mut ladder = Ladder::default();
+        let now = fall(&mut ladder, LATE, 0.0) + RETRY;
+        ladder.opened(now);
+        frames(&mut ladder, 660, GOOD, now);
+        ladder.failed();
+        assert_eq!(ladder.in_new_window().rung(), Some(Rung::Fine));
+
+        let mut ladder = Ladder::default();
+        ladder.failed();
+        let now = frames(&mut ladder, 120, LATE, 0.0) + RETRY;
+        ladder.opened(now);
+        frames(&mut ladder, 660, GOOD, now);
+        assert_eq!(ladder.rung(), Some(Rung::Coarse));
+        assert_eq!(ladder.in_new_window().rung(), Some(Rung::Fine), "only the error is left");
     }
 
     #[test]
