@@ -8,7 +8,7 @@ use crate::theme::{look, popup_look, with_look};
 use crate::ui;
 
 const WIDTH: f32 = 360.0;
-const SECONDS: f32 = 0.24;
+pub(super) const SECONDS: f32 = 0.24;
 const PADDING: egui::Vec2 = vec2(16.0, 14.0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,10 +79,11 @@ impl App {
         ui::use_look(&mut ui);
         ui.set_clip_rect(panel.shrink2(vec2(2.0, PADDING.y)).intersect(ui.clip_rect()));
         let ui = &mut ui;
+        let [words, credits] = self.tab_labels(ui);
         let (title, tab) = match what {
             Drawer::Queue | Drawer::Jam => return self.queue_panel(ui),
-            Drawer::Text => ("Lyrics", NowTab::Lyrics),
-            Drawer::Credits => ("Credits", NowTab::Credits),
+            Drawer::Text => (words, NowTab::Lyrics),
+            Drawer::Credits => (credits, NowTab::Credits),
         };
         let close = drawer_header(ui, title);
         self.drawer_info(ui, tab);
@@ -110,8 +111,10 @@ mod tests {
     use crate::app::{Dialog, NowTab, View as Page};
     use crate::config::RepeatMode;
     use crate::model::{CreditGroup, Lyrics, SearchResults};
+    use crate::theme::parts::Note;
     use crate::theme::read::read;
     use crate::theme::test_fonts::{largest, sized_boxes};
+    use crate::transition::TransitionMode;
     use crate::ui::icons;
 
     const BOARD: &str = include_str!("../../../examples/themes/board.toml");
@@ -175,7 +178,7 @@ mod tests {
         test.app.now_open = true;
         settled(test);
         test.app.info_for = Some(2);
-        test.app.lyrics = Some(Lyrics { plain: "Alpha\nBeta".into(), synced: vec![] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: "Alpha\nBeta".into(), synced: vec![] });
         test.app.credits = Some(vec![CreditGroup { role: "Composer".into(), people: vec![("Clara".into(), Some(7))] }]);
         settled(test);
     }
@@ -227,11 +230,16 @@ mod tests {
         drawn
     }
 
-    /// Where exactly `text` is in the element with this `name`.
+    /// Where exactly `text` is in the element with this `name`, or one like `title-small`.
     fn in_element(test: &mut TestApp, name: &str, text: &str) -> Option<Pos2> {
         let drawn = settled(test);
-        let area = test.app.rects.places.iter().find(|(own, _)| own == name)?.1;
+        let area = test.app.rects.places.iter().find(|(own, _)| own.split('-').next() == Some(name))?.1;
         drawn.texts(text).into_iter().map(|text| text.center()).find(|at| area.contains(*at))
+    }
+
+    fn on_the_jam_note(test: &mut TestApp) -> Option<Pos2> {
+        let (_, note) = test.app.status(&[Note::Jam])?;
+        in_element(test, "status", &note)
     }
 
     /// From the settings menu, or without it where a `nav` of words has the entry itself.
@@ -273,6 +281,15 @@ mod tests {
             }
             None => from_menu(test, MORE, &[entry]),
         }
+    }
+
+    /// Where a second of the current song is on the timeline, if there is one, once it is at rest.
+    fn on_timeline(test: &mut TestApp, time: f64) -> Option<Pos2> {
+        for _ in 0..60 {
+            test.frame(vec![]);
+        }
+        let scene = test.app.stage.scene.as_ref()?;
+        Some(pos2(scene.area.left() + test.app.stage.view.x_of(time, &scene.now, scene.zooms), scene.area.center().y))
     }
 
     /// What it is, and how the app gets there. The answer is whether it did.
@@ -360,6 +377,20 @@ mod tests {
             settings_menu(test, "Open the jam");
             test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
         }),
+        ("the jam in the detail view", |test| {
+            test.app.join_silent_jam();
+            open_detail(test);
+            match on_the_jam_note(test) {
+                Some(at) => {
+                    test.click(at);
+                    settled(test);
+                }
+                None => {
+                    settings_menu(test, "Open the jam");
+                }
+            }
+            test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
+        }),
         ("the detail view", |test| {
             more(test, "Full-screen player");
             test.app.shows_detail()
@@ -375,8 +406,17 @@ mod tests {
         }),
         ("lyrics", |test| {
             open_detail(test);
-            more(test, "Lyrics");
+            let label = if test.app.stage.scene.is_some() { "Text" } else { "Lyrics" };
+            more(test, label);
             can_read(test, "Beta")
+        }),
+        ("a line of the lyrics", |test| {
+            open_detail(test);
+            test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (50.0, "Beta".into())] });
+            let label = if test.app.stage.scene.is_some() { "Text" } else { "Lyrics" };
+            more(test, label);
+            choose(test, "Beta");
+            test.app.position == 50.0
         }),
         ("credits", |test| {
             open_detail(test);
@@ -446,6 +486,81 @@ mod tests {
             key(test, Key::ArrowRight, Modifiers::NONE);
             test.app.position == 110.0
         }),
+        ("a place in the song with the mouse", |test| {
+            open_detail(test);
+            if let Some(at) = on_timeline(test, 50.0) {
+                test.click(at);
+                return (test.app.position - 50.0).abs() < 1.0 && test.app.queue_index == 1;
+            }
+            more(test, "Lyrics");
+            test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (50.0, "Beta".into())] });
+            choose(test, "Beta");
+            test.app.position == 50.0
+        }),
+        ("a place in the next song", |test| {
+            open_detail(test);
+            if let Some(at) = on_timeline(test, 210.0) {
+                test.click(at);
+                return (test.app.position - 10.0).abs() < 1.0 && test.app.queue_index == 2;
+            }
+            more(test, "Next");
+            key(test, Key::ArrowRight, Modifiers::NONE);
+            test.app.queue_index == 2 && test.app.position == 10.0
+        }),
+        ("the song's album from the detail view", |test| {
+            open_detail(test);
+            match in_element(test, "title", "Song 2") {
+                Some(at) => {
+                    test.click(at);
+                }
+                None => {
+                    from_menu(test, MORE, &["Song", "Go to album"]);
+                }
+            }
+            !test.app.now_open && test.app.open_playlist.as_ref().is_some_and(|open| open.title == "Album 2")
+        }),
+        ("the artist from the detail view", |test| {
+            open_detail(test);
+            match in_element(test, "artist", "Artist 2") {
+                Some(at) => {
+                    test.click(at);
+                }
+                None => {
+                    from_menu(test, MORE, &["Song", "Go to artist"]);
+                }
+            }
+            !test.app.now_open && test.app.view == Page::Artist
+        }),
+        ("home from the detail view", |test| {
+            test.app.view = Page::Search;
+            open_detail(test);
+            from_menu(test, MORE, &["Settings", "Home"]);
+            !test.app.now_open && test.app.view == Page::Playlists
+        }),
+        ("the playlists from the detail view", |test| {
+            open_detail(test);
+            from_menu(test, MORE, &["Settings", "Playlists"]);
+            !test.app.now_open && on_page(test, "Evening")
+        }),
+        ("search from the detail view", |test| {
+            open_detail(test);
+            from_menu(test, MORE, &["Settings", "Search"]);
+            test.frame(vec![Event::Text("neon".into())]);
+            !test.app.now_open && test.app.view == Page::Search && test.app.search_query == "neon"
+        }),
+        ("settings from the detail view", |test| {
+            open_detail(test);
+            from_menu(test, MORE, &["Settings", "Settings"]);
+            test.app.settings_open
+        }),
+        ("closing the detail view with the keyboard", |test| {
+            open_detail(test);
+            key(test, Key::Escape, Modifiers::NONE);
+            let by_escape = !test.app.now_open;
+            open_detail(test);
+            key(test, Key::F, Modifiers::NONE);
+            by_escape && !test.app.now_open
+        }),
         ("the song's menu", |test| {
             match test.app.rects.places.iter().find(|(name, _)| name == "foot").map(|(_, foot)| foot.left_bottom() + vec2(3.0, -3.0)) {
                 Some(free) => {
@@ -488,8 +603,195 @@ mod tests {
 
     #[test]
     fn nothing_is_lost_in_flood() {
-        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(480.0, 300.0)] {
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(640.0, 400.0), vec2(480.0, 300.0)] {
             assert_eq!(missed(|| flood(window)), [""; 0], "{window:?}");
+            let mut test = flood(window);
+            open_detail(&mut test);
+            assert!(on_timeline(&mut test, 50.0).is_some(), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn floods_detail_view_says_what_the_old_one_said() {
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(640.0, 300.0)] {
+            let mut test = flood(window);
+            open_detail(&mut test);
+            let buttons = |test: &mut TestApp| settled(test).texts(icons::QUEUE).len();
+            let before = buttons(&mut test);
+            test.app.cfg.transition = TransitionMode::Crossfade;
+            let (_, note) = test.app.status(&[Note::Crossfade]).unwrap();
+            assert!(in_element(&mut test, "status", &note).is_some(), "{window:?}: {note}");
+            assert!(before == 1 && buttons(&mut test) == 1, "{window:?}: the note takes the room of a button");
+            test.app.join_silent_jam();
+            assert!(on_the_jam_note(&mut test).is_some(), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn in_the_main_view_the_lyrics_are_called_lyrics() {
+        // Too narrow for lyrics in this view.
+        let mut test = flood(vec2(600.0, 700.0));
+        test.app.open_drawer(Drawer::Text);
+        let drawn = settled(&mut test);
+        assert!(drawn.contains("Lyrics") && !drawn.contains("Text"));
+    }
+
+    #[test]
+    fn floods_main_view_does_not_change_with_what_its_detail_view_leaves_out() {
+        const LAST: &[(&str, &str)] = &[("volume", icons::SPEAKER_HIGH), ("queue", icons::QUEUE), ("more", MORE)];
+        const ENTRIES: [&str; 8] = ["Add to Liked Songs", "Queue", "Lyrics", "Text", "Credits", "Full-screen player", "Song", "Settings"];
+        // The end of its row and where that is, how long the line of the volume is, and what is in the menu.
+        for (width, last, slider, entries) in [
+            (480.0, "more 454", 0.0, "Add to Liked Songs, Queue"),
+            (639.0, "more 608", 0.0, "Queue"),
+            (640.0, "more 609", 0.0, "Queue"),
+            (700.0, "more 667", 0.0, "Queue"),
+            (701.0, "volume 577, queue 668", 36.0, ""),
+            (800.0, "volume 622, queue 764", 86.0, ""),
+            (899.0, "volume 718, queue 860", 86.0, ""),
+            (900.0, "volume 719, queue 861", 86.0, ""),
+            (1440.0, "volume 1242, queue 1383", 86.0, ""),
+        ] {
+            let mut test = flood(vec2(width, 600.0));
+            let drawn = settled(&mut test);
+            let row = test.app.rects.places.iter().find(|(name, _)| name == "controls").unwrap().1;
+            let shown = LAST.iter().flat_map(|(name, icon)| drawn.texts(icon).into_iter().map(move |at| format!("{name} {:.0}", at.center().x)));
+            let shown = Vec::from_iter(shown).join(", ");
+            let lines = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                Shape::Rect(line) if line.rect.height() == 4.0 && row.contains(line.rect.center()) => Some(line.rect.width()),
+                _ => None,
+            });
+            let line = lines.fold(0.0, f32::max).round();
+            let in_menu = drawn.texts(MORE).first().map_or(String::new(), |more| {
+                test.click(more.center());
+                let menu = settled(&mut test);
+                ENTRIES.into_iter().filter(|entry| menu.contains(&format!("  {entry}"))).collect::<Vec<_>>().join(", ")
+            });
+            assert_eq!((shown.as_str(), line, in_menu.as_str()), (last, slider, entries), "{width}");
+        }
+    }
+
+    #[test]
+    fn a_main_view_lists_the_lyrics_that_a_detail_view_without_levels_leaves_out() {
+        const WITH_TABS: &str = "columns = [\"1fr\", \"44\"]\nrows = [\"44\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntabs close\nlyrics lyrics\ncontrols controls\n\"\"\"\n";
+        const WITHOUT: &str = "columns = [\"1fr\"]\nrows = [\"1fr\"]\nlayout = \"controls\"\n";
+        let main = &SMALLEST[..SMALLEST.find("[detail]").unwrap()];
+        for (wide, narrow, lacking, having) in [(WITH_TABS, WITHOUT, 600.0, WINDOW.x), (WITHOUT, WITH_TABS, WINDOW.x, 600.0)] {
+            let design = format!("{main}[detail]\n{wide}[detail.controls]\nbuttons = [\"play\"]\n[detail.tabs]\nstyle = \"switch\"\n[[detail.narrow]]\nbelow = 900\n{narrow}");
+            for (width, is_there) in [(lacking, true), (having, false)] {
+                let mut test = with(&design, vec2(width, 700.0));
+                let menu = choose(&mut test, MORE);
+                let entries = ["Lyrics", "Credits", "Song", "Full-screen player"].map(|entry| menu.contains(&format!("  {entry}")));
+                assert_eq!(entries, [is_there, is_there, true, true], "{width} in\n{design}");
+            }
+        }
+    }
+
+    /// The letters of the title of song 2, and a place beside them.
+    fn on_the_title(test: &mut TestApp) -> (Pos2, Pos2) {
+        let letters = in_element(test, "title", "Song 2").expect("the title");
+        let (_, cell) = test.app.rects.places.iter().find(|(name, area)| name.starts_with("title") && area.contains(letters)).unwrap();
+        (letters, pos2(cell.right() - 3.0, letters.y))
+    }
+
+    const FLOODS: [Vec2; 5] = [vec2(480.0, 600.0), vec2(640.0, 600.0), vec2(899.0, 600.0), vec2(900.0, 600.0), WINDOW];
+
+    #[test]
+    fn a_right_click_on_the_title_opens_the_menu_of_its_song() {
+        for in_detail in [true, false] {
+            let start = |mut test: TestApp| {
+                test.app.now_open = in_detail;
+                settled(&mut test);
+                test
+            };
+            for window in FLOODS {
+                for is_beside in [false, true] {
+                    let mut test = start(flood(window));
+                    let (letters, beside) = on_the_title(&mut test);
+                    let menu = test.press(if is_beside { beside } else { letters }, PointerButton::Secondary);
+                    assert!(menu.contains("Add to queue"), "{window:?}, detail view: {in_detail}, beside: {is_beside}");
+                }
+            }
+            for (name, test) in [("glass", glass()), ("board", with(BOARD, WINDOW))] {
+                let mut test = start(test);
+                let (letters, _) = on_the_title(&mut test);
+                assert!(test.press(letters, PointerButton::Secondary).contains("Add to queue"), "{name}, detail view: {in_detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_of_the_title_stays_on_its_song() {
+        for window in FLOODS {
+            for is_beside in [false, true] {
+                let mut test = flood(window);
+                open_detail(&mut test);
+                let (letters, beside) = on_the_title(&mut test);
+                let at = if is_beside { beside } else { letters };
+                test.press(at, PointerButton::Secondary);
+                test.app.advance(false);
+                assert_eq!(test.app.current.as_ref().unwrap().id, 3);
+                assert!(settled(&mut test).contains("Add to queue"), "{window:?}, beside: {is_beside}: it closed");
+                choose(&mut test, "Add to queue");
+                assert_eq!(test.app.queue.last().unwrap().id, 2, "{window:?}, beside: {is_beside}");
+
+                assert!(!settled(&mut test).contains("Add to queue"));
+                test.press(at, PointerButton::Secondary);
+                choose(&mut test, "Add to queue");
+                assert_eq!(test.app.queue.last().unwrap().id, 3, "{window:?}, beside: {is_beside}: a new menu");
+            }
+        }
+    }
+
+    #[test]
+    fn a_left_click_on_the_title_does_what_it_did() {
+        for window in FLOODS {
+            for in_detail in [true, false] {
+                let mut test = flood(window);
+                test.app.now_open = in_detail;
+                let (letters, _) = on_the_title(&mut test);
+                test.click(letters);
+                let open = test.app.open_playlist.as_ref().map(|open| open.title.as_str());
+                assert_eq!((open, test.app.now_open), (Some("Album 2"), false), "{window:?}, {in_detail}");
+            }
+            // A video has no album, and its title is no link.
+            let mut test = flood(window);
+            test.app.current.as_mut().unwrap().album = None;
+            let (letters, _) = on_the_title(&mut test);
+            assert!(test.press(letters, PointerButton::Secondary).contains("Add to queue"), "{window:?}: a video");
+            key(&mut test, Key::Escape, Modifiers::NONE);
+            test.click(letters);
+            assert!(test.app.now_open, "{window:?}: the area below the title of a video");
+            let (letters, _) = on_the_title(&mut test);
+            assert!(test.press(letters, PointerButton::Secondary).contains("Add to queue"), "{window:?}: a video in the detail view");
+        }
+    }
+
+    #[test]
+    fn the_song_stays_in_the_menu_of_the_narrow_drawings() {
+        for (window, is_there) in FLOODS.into_iter().zip([true, true, true, false, false]) {
+            let mut test = flood(window);
+            open_detail(&mut test);
+            assert_eq!(choose(&mut test, MORE).contains("  Song"), is_there, "{window:?}");
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_song_have_one_name_in_a_view() {
+        for (window, is_flood, name, other) in [(WINDOW, true, "Text", "Lyrics"), (vec2(899.0, 600.0), true, "Text", "Lyrics"), (vec2(640.0, 400.0), true, "Text", "Lyrics"), (vec2(480.0, 300.0), true, "Text", "Lyrics"), (WINDOW, false, "Lyrics", "Text")] {
+            let mut test = if is_flood { flood(window) } else { smallest() };
+            open_detail(&mut test);
+            if window.x < 900.0 || !is_flood {
+                let count = settled(&mut test).texts(other).len();
+                let menu = choose(&mut test, MORE);
+                assert!(menu.containing(name).len() == 1 && menu.texts(other).len() == count, "{window:?}, {is_flood}: the menu");
+                key(&mut test, Key::Escape, Modifiers::NONE);
+            }
+            test.app.open_drawer(Drawer::Text);
+            let drawn = settled(&mut test);
+            let left = panel(&drawn).left();
+            let in_drawer = |text: &str| drawn.texts(text).iter().filter(|text| text.left() > left && text.top() < 60.0).count();
+            assert!(in_drawer(name) >= 1 && in_drawer(other) == 0 || window.x < 900.0 && in_drawer(name) >= 1, "{window:?}, {is_flood}: the drawer");
         }
     }
 

@@ -16,8 +16,8 @@ pub const GRID_KEYS: &[&str] = &["layout", "columns", "rows", "column_gap", "row
 pub const STYLE_KEYS: &[&str] =
     &["background", "radius", "border", "border_color", "padding", "align", "valign", "click", "drag"];
 pub const TEXT_KEYS: &[&str] = &["color", "font", "size"];
-const OPTION_KEYS: &[&str] = &["show", "buttons", "effects", "style", "follow"];
-const LATER_KEYS: &[&str] = &["playhead"];
+const OPTION_KEYS: &[&str] = &["show", "buttons", "effects", "style", "follow", "playhead"];
+const LATER_KEYS: &[&str] = &[];
 
 pub type Read<T> = Result<T, Problem>;
 

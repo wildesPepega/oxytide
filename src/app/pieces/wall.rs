@@ -44,6 +44,8 @@ pub struct Wall {
     pub is_open: bool,
     /// How far it has come, at an even speed: 0 is closed, 1 is open.
     pub t: f32,
+    /// It began to move while the detail view had the copy of the page, so it does not flow.
+    pub fades: bool,
     /// Whether the pointer is over the wall and not over the page.
     pub has_pointer: bool,
     /// The id of the playlist under the pointer, and since when it has been the same.
@@ -214,11 +216,22 @@ impl App {
         }
     }
 
+    /// Whether a wall in motion flows in and does not fade, in a view that has a flood or not.
+    pub(super) fn wall_flows(&mut self, has_flood: bool) -> bool {
+        if !self.draws_detail() {
+            self.wall.fades = self.wall.t != self.wall.goal() && (self.wall.fades || self.stage.opening.has_the_copy());
+        }
+        has_flood && self.flooded.painter.can_keep() && !self.wall.fades
+    }
+
     /// Answers whether anything of it can be seen. It `flows` in or fades.
     pub(super) fn step_wall(&mut self, ctx: &egui::Context, flows: bool) -> bool {
         let goal = self.wall.goal();
-        if self.shows_detail() {
-            self.wall.t = goal;
+        if self.draws_detail() {
+            // The copy shows how far it has come, and it goes on from there if the detail view turns back.
+            if !self.stage.opening.moves() {
+                self.wall.t = goal;
+            }
             return false;
         }
         if self.wall.t != goal {
@@ -233,10 +246,10 @@ impl App {
         self.wall.t > 0.0
     }
 
-    /// While the wall moves over `area`, the keyboard could set off something there that nobody sees.
-    pub(super) fn take_keyboard_from(&self, ui: &Ui, area: Rect) {
+    /// While something moves over `area`, the keyboard could set off something there that nobody sees.
+    pub(super) fn take_keyboard_from(&self, ui: &Ui, area: Rect, but_for_text: bool) {
         let Some(id) = ui.memory(egui::Memory::focused) else { return };
-        if !self.wall.is_open && egui::TextEdit::load_state(ui.ctx(), id).is_some() {
+        if but_for_text && egui::TextEdit::load_state(ui.ctx(), id).is_some() {
             return;
         }
         let Some(response) = ui.ctx().read_response(id) else { return };
@@ -247,7 +260,7 @@ impl App {
     }
 
     pub(super) fn forget_pointed_without_wall(&mut self) {
-        if !self.wall.is_open || self.shows_detail() {
+        if !self.wall.is_open || self.draws_detail() {
             (self.pointed, self.wall.aimed) = Default::default();
         }
     }
@@ -1655,6 +1668,7 @@ mod tests {
             let mut test = TestApp::new(WINDOW);
             test.pick(read(crate::theme::read::FLOOD_TEXT).unwrap());
             test.wait_for_fonts();
+            test.app.stage.painter.set_state(State::Works);
             settled(&mut test);
             test
         };
@@ -2066,6 +2080,21 @@ mod tests {
                 assert_eq!(shown(&test, &drawn).0, [song.0], "{theme}: the wall closes");
             }
         }
+    }
+
+    #[test]
+    fn a_tile_is_named_in_a_window_opened_again() {
+        let mut test = opened(counted(flood(WINDOW)));
+        let at = cover_of(&mut test, "Many").center();
+        test.step = 0.01;
+        test.frame(vec![Event::PointerMoved(at)]);
+        assert!(test.app.wall.aimed.0.is_some() && test.app.pointed.is_none());
+        // the window comes back below the pointer
+        test.reopen(|_| {});
+        test.frame(vec![Event::PointerMoved(at)]);
+        test.wait_for_fonts();
+        settled(&mut test);
+        assert_eq!(test.app.pointed.as_ref().map(|pointed| pointed.title.as_str()), Some("Many"));
     }
 
     #[test]

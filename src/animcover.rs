@@ -90,8 +90,8 @@ impl Covers {
     }
 
     #[cfg(test)]
-    pub fn is_paused(&self) -> bool {
-        self.active.as_ref().expect("an animation").player.shared.paused.load(Ordering::Relaxed)
+    pub fn is_paused(&self) -> Option<bool> {
+        self.active.as_ref().map(|active| active.player.shared.paused.load(Ordering::Relaxed))
     }
 
     /// Once per frame. `video` is where the current song's video is (if it has one and it should

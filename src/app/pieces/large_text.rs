@@ -242,6 +242,12 @@ impl LargeText {
         if widest == 0.0 { Vec2::ZERO } else { size * vec2(widest, self.shapes.line(family)) }
     }
 
+    /// About how wide each of `texts` is at a font size of 1, without a letter of it in the font texture.
+    pub fn widths(&mut self, ctx: &egui::Context, family: &FontFamily, texts: &[String]) -> Vec<f32> {
+        self.shapes.learn(ctx, texts.iter().flat_map(|text| text.chars()).map(|letter| (family, letter)));
+        texts.iter().map(|text| text.chars().map(|letter| self.shapes.advance(family, letter)).sum()).collect()
+    }
+
     /// The size at which the text of an element fills its area.
     pub fn fitted_size(&self, name: &str) -> f32 {
         self.fitted.get(name).map_or(SMALLEST, |fitted| size_of(fitted.step))
@@ -562,7 +568,7 @@ mod tests {
         test.app.current = Some(Track { title: text.into(), artists: Some(artists.to_vec()), artist: None, ..song(2) });
         test.app.lyrics_view.clear();
         test.app.info_for = Some(2);
-        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, text.to_lowercase())] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, text.to_lowercase())] });
     }
 
     /// The same as long as egui has not started anew.
@@ -632,7 +638,7 @@ mod tests {
                 app.view = View::Search;
                 app.results = Some(SearchResults { tracks: vec![track], ..Default::default() });
             }),
-            ("playlist", |app, track| app.open_playlist.as_mut().unwrap().tracks = vec![song(1), track]),
+            ("playlist", |app, track| app.open_playlist.as_mut().unwrap().tracks = vec![song(1), track].into()),
             ("artist", |app, track| {
                 app.view = View::Artist;
                 app.current_artist = Some(9);
@@ -725,7 +731,7 @@ mod tests {
                     for title in [TITLES[1], "Bohemian Rhapsody", TITLES[0]] {
                         say(&mut test, title);
                         let synced = if is_timed { vec![(0.0, latin.clone())] } else { Vec::new() };
-                        test.app.lyrics = Some(Lyrics { plain: latin.clone(), synced });
+                        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: latin.clone(), synced });
                         test.app.drawer_lyrics.clear();
                         for _ in 0..20 {
                             test.frame(vec![]);
@@ -794,7 +800,7 @@ mod tests {
                 (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
                 say(&mut test, "Bohemian Rhapsody");
                 let synced = lines.iter().enumerate().map(|(i, line)| (10.0 * i as f64, (*line).into())).collect();
-                test.app.lyrics = Some(Lyrics { plain: String::new(), synced });
+                test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced });
                 test.app.playing = false;
                 let mut at = |line: usize| {
                     test.app.position = 10.0 * line as f64 + 5.0;

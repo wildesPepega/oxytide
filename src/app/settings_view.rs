@@ -349,9 +349,21 @@ impl App {
             });
         });
         if let Some(device) = picked {
-            self.cfg.output_device.clone_from(&device);
-            self.audio.send(AudioCmd::SetDevice(device));
-            self.touch();
+            self.pick_output(device);
+        }
+    }
+
+    pub(super) fn pick_output(&mut self, device: String) {
+        if device == self.cfg.output_device {
+            return;
+        }
+        self.cfg.output_device.clone_from(&device);
+        // this throws away what the engine has loaded
+        self.audio.send(AudioCmd::SetDevice(device));
+        self.touch();
+        if self.current.is_some() && !self.finished && !self.in_jam() {
+            self.lose_output();
+            self.toast("Press Play to go on with the new output.".into());
         }
     }
 
@@ -515,6 +527,15 @@ impl App {
             let picked = row_below(ui, "Movement with the music", help, |ui| ui::segmented(ui, egui::Id::new("motion"), &MOTIONS.map(|(_, l)| l), chosen));
             if let Some(i) = picked.filter(|i| MOTIONS[*i].0 != self.cfg.motion) {
                 self.cfg.motion = MOTIONS[i].0;
+                self.touch();
+            }
+        });
+
+        section(ui, "Timeline", |ui| {
+            let mut is_on = self.cfg.whole_waveform;
+            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. Only in designs with a timeline.";
+            if switch_row(ui, &mut is_on, "Waveform of the whole song", help) {
+                self.cfg.whole_waveform = is_on;
                 self.touch();
             }
         });

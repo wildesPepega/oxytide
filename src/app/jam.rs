@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{clock_seed, App};
+use super::{clock_seed, App, JAM_UNAVAILABLE};
 use crate::audio::AudioCmd;
 use crate::config::RepeatMode;
 use crate::jam::clock::{ClockView, RoomClock};
@@ -23,6 +23,8 @@ use crate::transition::{Transition, TransitionMode};
 
 /// After the audio output failed, the jam waits this long before it loads the song again.
 const OUTPUT_RETRY: Duration = Duration::from_secs(3);
+/// After so many breaks in a row, a song is left alone until the room moves on.
+const BREAKS: u8 = 3;
 /// The output latency goes to the room at most this often, and only when it changed this much.
 const LATENCY_EVERY: Duration = Duration::from_secs(10);
 const LATENCY_STEP_MS: u32 = 10;
@@ -85,6 +87,8 @@ pub(super) struct JamState {
     hold_until: Option<Instant>,
     /// The engine's output rate last seen (another one: the device was opened again).
     out_rate: u32,
+    /// The song that broke off last, and how often in a row.
+    broken: Option<(u64, u8)>,
     #[cfg(debug_assertions)]
     drift_logged: Option<Instant>,
 }
@@ -371,6 +375,19 @@ impl App {
         }
     }
 
+    /// Takes the room to `pos` of an entry, which need not be the one that is heard: the room is ahead of that.
+    pub(super) fn jam_play_from(&mut self, idx: usize, pos: f64, is_heard: bool) {
+        let Some(entry) = self.jam_entry_at(idx) else { return };
+        if self.jam_current().is_none_or(|(current, _)| current != entry) {
+            self.forget_pending_music();
+            self.jam_op(Op::PlayEntry { entry, pos, play: true });
+        } else if is_heard {
+            self.seek(pos);
+        } else {
+            self.jam_seek_current(pos);
+        }
+    }
+
     pub(super) fn jam_next(&mut self) {
         if let Some((expect, _)) = self.jam_current() {
             self.forget_pending_music();
@@ -409,11 +426,17 @@ impl App {
     }
 
     pub(super) fn jam_seek(&mut self, pos: f64) {
+        if self.jam_current().is_some() {
+            self.position = pos;
+            self.position_at = Instant::now();
+            self.jam_seek_current(pos);
+        }
+    }
+
+    fn jam_seek_current(&mut self, pos: f64) {
         let Some((expect, _)) = self.jam_current() else { return };
         // a seek rebuilds the engine's deck: give it the time for that, and the op its way there
         let at = self.jam_at(START_MARGIN + Duration::from_millis(100));
-        self.position = pos;
-        self.position_at = Instant::now();
         self.jam_op(Op::Seek { expect, pos, at });
     }
 
@@ -648,6 +671,7 @@ impl App {
             latency_sent: None,
             hold_until: None,
             out_rate: 0,
+            broken: None,
             #[cfg(debug_assertions)]
             drift_logged: None,
         };
@@ -788,6 +812,7 @@ impl App {
     /// The engine started a song (`auto`: on its own, the preloaded one).
     pub(super) fn jam_started(&mut self, track_id: u64, duration: f64, playing: bool, out_rate: u32) {
         let Some(state) = &mut self.jam else { return };
+        state.broken = state.broken.filter(|(song, _)| *song == track_id);
         state.engine.track_id = Some(track_id);
         state.engine.duration = (duration > 0.0).then_some(duration);
         state.engine.playing = playing;
@@ -809,10 +834,17 @@ impl App {
         }
     }
 
-    pub(super) fn jam_ended(&mut self) {
-        if let Some(state) = &mut self.jam {
-            state.engine.idle = true;
-            state.engine.playing = false;
+    pub(super) fn jam_ended(&mut self, broke_off: bool) {
+        let Some(state) = &mut self.jam else { return };
+        state.engine.idle = true;
+        state.engine.playing = false;
+        let times = state.broken.take().map_or(0, |(_, times)| times) + 1;
+        if broke_off && times < BREAKS {
+            state.broken = state.engine.track_id.map(|song| (song, times));
+        } else if broke_off {
+            // as if it had not loaded: with `idle` the follower would load it again
+            state.engine = EngineState { failed: true, out_latency: state.engine.out_latency, ..EngineState::default() };
+            self.toast(JAM_UNAVAILABLE.into());
         }
     }
 
@@ -820,6 +852,11 @@ impl App {
         if let Some(state) = &mut self.jam {
             state.engine.failed = true;
         }
+    }
+
+    /// The room plays a song that cannot be played here.
+    pub(super) fn jam_has_failed(&self) -> bool {
+        self.jam.as_ref().is_some_and(|state| state.engine.failed)
     }
 
     pub(super) fn jam_output_failed(&mut self) {
@@ -857,10 +894,15 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use std::sync::mpsc::Sender;
+
     use super::*;
+    use crate::app::pieces::started;
     use crate::app::test_app::{song, TestApp};
     use crate::app::PlAction;
+    use crate::audio::{Audio, AudioEv};
+    use crate::jam::clock::Clock;
     use crate::jam::room::Entry;
     use crate::model::Playlist;
     use crate::net::Ev;
@@ -870,7 +912,7 @@ mod tests {
     }
 
     /// In a jam with so many songs, of which the second one is paused.
-    fn in_jam(songs: u32) -> (TestApp, impl FnMut() -> Vec<Op>) {
+    pub fn in_jam(songs: u32) -> (TestApp, impl FnMut() -> Vec<Op>) {
         let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
         let (jam, mut asked) = Jam::watched();
         test.app.jam_opened(jam, Code::from_bytes([7; 10]), None, SenderId::default(), false);
@@ -879,6 +921,142 @@ mod tests {
         test.app.jam.as_mut().unwrap().room = Arc::new(room);
         let ops = move || std::iter::from_fn(|| asked.try_recv().ok()).filter_map(|cmd| if let JamCmd::Op(op) = cmd { Some(op) } else { None }).collect();
         (test, ops)
+    }
+
+    /// The room as a member hears it, with a clock that is known.
+    fn room_plays(test: &mut TestApp, play: impl FnOnce((SenderId, u32), u64) -> Play, entry: u32) {
+        let mut clock = Clock::new();
+        clock.sample(0, 100_000_000, 0);
+        let now = clock.room_now(Instant::now()).unwrap();
+        let mut room = Room::clone(&test.app.jam.as_ref().unwrap().room);
+        room.play = play((SenderId::default(), entry), now);
+        test.app.jam_room(Arc::new(room), clock.view());
+        test.frame(vec![]);
+    }
+
+    fn plays(entry: EntryId, at: u64) -> Play {
+        Play::Playing { entry, pos: 1.0, at }
+    }
+
+    /// The song that loads begins.
+    fn begins(test: &mut TestApp, said: &Sender<AudioEv>) {
+        let mut event = started(test.app.loading.expect("a song to load"));
+        if let AudioEv::Started { auto, .. } = &mut event {
+            *auto = false;
+        }
+        said.send(event).unwrap();
+        test.frame(vec![]);
+    }
+
+    fn breaks_off(test: &mut TestApp, said: &Sender<AudioEv>) {
+        let track_id = test.app.current.as_ref().unwrap().id;
+        song_breaks_off(test, said, track_id);
+    }
+
+    fn song_breaks_off(test: &mut TestApp, said: &Sender<AudioEv>, track_id: u64) {
+        said.send(AudioEv::BrokeOff { track_id, at: 30.0, message: "Playback failed: gone".into(), is_saved: false, is_lost: true }).unwrap();
+        (0..3).for_each(|_| drop(test.frame(vec![])));
+    }
+
+    #[test]
+    fn a_song_of_ones_own_that_breaks_off_says_nothing_about_the_jam() {
+        let (mut test, _ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        room_plays(&mut test, plays, 2);
+        begins(&mut test, &said);
+        test.app.toast = None;
+        song_breaks_off(&mut test, &said, 9);
+        assert!(test.app.loading.is_none() && test.app.toast.is_none());
+        breaks_off(&mut test, &said);
+        assert_eq!(test.app.loading, Some(2));
+    }
+
+    #[test]
+    fn a_song_that_is_not_available_waits_for_no_connection() {
+        let (mut test, _ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        let is_told_to_wait = |test: &mut TestApp| {
+            test.app.toast = None;
+            test.frame(vec![]);
+            test.app.silence.rewind(Duration::from_secs(4));
+            test.frame(vec![]);
+            test.app.toast.as_ref().is_some_and(|(text, _)| text == crate::app::WAITING)
+        };
+        room_plays(&mut test, plays, 2);
+        test.events.send(Ev::StreamFailed { track_id: 2, message: "none".into(), is_lost: false }).unwrap();
+        // the next song is fetched ahead
+        said.send(AudioEv::Fed { is_fed: false, ran_short: false }).unwrap();
+        test.frame(vec![]);
+        assert!(test.app.playing && test.app.loading.is_none());
+        assert!(!is_told_to_wait(&mut test));
+
+        room_plays(&mut test, plays, 3);
+        assert_eq!(test.app.loading, Some(3));
+        assert!(is_told_to_wait(&mut test), "the next one loads");
+        begins(&mut test, &said);
+        assert!(is_told_to_wait(&mut test), "it has run dry");
+    }
+
+    #[test]
+    fn a_song_that_breaks_off_three_times_is_left_alone() {
+        let (mut test, mut ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        // the second time, the room has come back to it
+        for _ in 0..2 {
+            room_plays(&mut test, plays, 2);
+            for _ in 0..2 {
+                begins(&mut test, &said);
+                breaks_off(&mut test, &said);
+                assert_eq!(test.app.loading, Some(2), "it is tried again");
+            }
+            begins(&mut test, &said);
+            ops();
+            breaks_off(&mut test, &said);
+            assert_eq!(test.app.loading, None);
+            assert_eq!(test.app.toast.as_ref().unwrap().0, JAM_UNAVAILABLE);
+            room_plays(&mut test, |entry, _| Play::Paused { entry, pos: 20.0 }, 2);
+            room_plays(&mut test, plays, 2);
+            assert_eq!(test.app.loading, None, "the room is still at this song");
+            let told = ops();
+            assert!(told.is_empty(), "{told:?}");
+
+            room_plays(&mut test, plays, 3);
+            assert_eq!(test.app.loading, Some(3));
+        }
+    }
+
+    #[test]
+    fn only_breaks_of_one_song_in_a_row_count_in_a_jam() {
+        type Between = (&'static str, fn(&mut TestApp, &Sender<AudioEv>));
+        let betweens: [Between; 2] = [
+            ("it reached its end", |test, said| {
+                begins(test, said);
+                said.send(AudioEv::Ended).unwrap();
+                test.frame(vec![]);
+            }),
+            ("another song played", |test, said| {
+                room_plays(test, plays, 3);
+                begins(test, said);
+                room_plays(test, plays, 2);
+            }),
+        ];
+        for (what, between) in betweens {
+            let (mut test, _ops) = in_jam(3);
+            let (audio, _asked, said) = Audio::watched();
+            test.app.audio = audio;
+            room_plays(&mut test, plays, 2);
+            for breaks in [1, 2, 2] {
+                for _ in 0..breaks {
+                    begins(&mut test, &said);
+                    breaks_off(&mut test, &said);
+                }
+                between(&mut test, &said);
+                assert_eq!(test.app.loading, Some(2), "{what}");
+            }
+        }
     }
 
     #[test]

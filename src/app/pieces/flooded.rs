@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, LayerId};
 
 use super::App;
-use crate::config::Motion;
 #[cfg(debug_assertions)]
 use crate::flood::Shore;
 use crate::flood::{mesh, Flood, Hole, Now, Side, Tide};
@@ -100,10 +99,7 @@ impl App {
             is_dragged: self.scrubbing,
             playing: self.playing && !self.finished,
             ground,
-            amount: match self.cfg.motion {
-                Motion::Full => self.design.motion,
-                Motion::Calm => 0.0,
-            },
+            amount: self.motion_amount(),
         };
         let tide = self.flooded.flood.step(now, dt, ctx.screen_rect(), &self.pulse);
         self.flooded.moves = Some(tide.moves);
@@ -126,16 +122,21 @@ impl App {
         if self.scrubbing {
             return self.scrub;
         }
+        self.sought_place().unwrap_or(self.position)
+    }
+
+    /// The place that was sought, until the player has reported one from there.
+    pub(super) fn sought_place(&mut self) -> Option<f64> {
         let song = self.song_id();
-        let sought = self.flooded.sought.take().filter(|sought| sought.song == song && sought.at.elapsed() < SEEK);
-        let Some(mut sought) = sought else { return self.position };
+        let mut sought = self.flooded.sought.take().filter(|sought| sought.song == song && sought.at.elapsed() < SEEK)?;
         let since = std::mem::replace(&mut sought.seen, Instant::now()).elapsed();
         if self.playing {
             sought.played += since.as_secs_f64();
         }
         // a stream that has to load first stands at the place that was sought
-        let is_there = (sought.position - 1.0..=sought.position + sought.played + 1.0).contains(&self.position);
-        let place = if is_there { self.position } else { sought.position };
+        let reach = sought.position - 1.0..=sought.position + sought.played + 1.0;
+        let is_there = self.position != sought.position && reach.contains(&self.position);
+        let place = (!is_there).then_some(sought.position);
         self.flooded.sought = Some(sought);
         place
     }
@@ -336,9 +337,10 @@ mod tests {
             test.app.cfg.theme = FLOOD.into();
             set(&mut test.app);
             let first = test.frame(vec![]);
-            assert_eq!(floods(&first).len(), 1, "{name}");
-            assert!(floods(&frames(&mut test, 3)).len() == 1, "{name}: nobody knows yet");
+            assert_eq!(floods(&first).len(), 2, "{name}: those of the relief as well");
+            assert!(floods(&frames(&mut test, 3)).len() == 2, "{name}: nobody knows yet");
             test.app.flooded.painter.set_state(State::Works);
+            test.app.stage.painter.set_state(State::Works);
             assert!(floods(&frames(&mut test, 2)).is_empty(), "{name}: there is nothing to draw");
         }
     }
@@ -539,14 +541,22 @@ mod tests {
 
     #[test]
     fn an_animated_cover_rests_where_nobody_sees_it() {
-        for (mut test, is_paused) in [(flood(WINDOW), true), (glass(), false)] {
+        // Flood does not show it in either view, and the other one has the detail view of Glass.
+        let own = || {
+            let mut test = TestApp::new(WINDOW);
+            let (without_detail, _) = read::FLOOD_TEXT.split_once("[detail]").unwrap();
+            test.pick(read(without_detail).unwrap());
+            test.frame(vec![]);
+            test
+        };
+        for (mut test, in_main, in_detail) in [(flood(WINDOW), None, None), (own(), Some(true), Some(false)), (glass(), Some(false), Some(false))] {
             test.app.current.as_mut().unwrap().album.as_mut().unwrap().video_cover = Some("own".into());
             test.app.animated = Covers::of_song(2);
             frames(&mut test, 2);
-            assert_eq!(test.app.animated.is_paused(), is_paused);
+            assert_eq!(test.app.animated.is_paused(), in_main);
             test.app.now_open = true;
             frames(&mut test, 2);
-            assert!(!test.app.animated.is_paused(), "in the detail view");
+            assert_eq!(test.app.animated.is_paused(), in_detail, "in the detail view");
         }
     }
 
@@ -566,6 +576,82 @@ mod tests {
     }
 
     #[test]
+    fn a_window_opened_again_has_the_colours_of_its_song() {
+        for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Flood", || flood(WINDOW))] {
+            for in_the_tray in [false, true] {
+                let mut test = in_blue(start());
+                frames(&mut test, 100);
+                if !in_the_tray {
+                    play(&mut test, 3);
+                    frames(&mut test, 2);
+                }
+                paint(&mut test, 3, RED);
+                frames(&mut test, 2);
+                test.step = 0.001;
+                test.reopen(|test| if in_the_tray { play(test, 3) });
+                test.wait_for_fonts();
+                let colors = |test: &TestApp| (test.app.bg_colors, test.app.cover_ends, file_look());
+                let seen = colors(&test);
+                test.step = 0.1;
+                frames(&mut test, 200);
+                assert!(seen == colors(&test), "{theme}, the song changed in the tray: {in_the_tray}");
+            }
+        }
+    }
+
+    #[test]
+    fn colours_that_come_late_into_a_new_window_are_there_at_once() {
+        for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Flood", || flood(WINDOW))] {
+            for frames_before in [1, 30] {
+                let mut test = in_blue(start());
+                frames(&mut test, 100);
+                test.reopen(|test| play(test, 3));
+                test.wait_for_fonts();
+                frames(&mut test, frames_before);
+                paint(&mut test, 3, RED);
+                test.step = 0.001;
+                frames(&mut test, 1);
+                let colors = |test: &TestApp| (test.app.bg_colors, test.app.cover_ends, file_look());
+                let seen = colors(&test);
+                test.step = 0.1;
+                frames(&mut test, 200);
+                assert!(seen == colors(&test), "{theme}, after {frames_before} frames");
+                glides_to(&mut test, 2, theme);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cover_that_never_comes_does_not_stop_the_glides_of_other_songs() {
+        for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Flood", || flood(WINDOW))] {
+            for is_late in [false, true] {
+                let mut test = in_blue(start());
+                test.reopen(|test| play(test, 3));
+                test.wait_for_fonts();
+                frames(&mut test, 30);
+                if is_late {
+                    play(&mut test, 4);
+                    frames(&mut test, 3);
+                }
+                paint(&mut test, 4, RED);
+                glides_to(&mut test, 4, theme);
+            }
+        }
+    }
+
+    /// Plays a song whose colours are known.
+    #[track_caller]
+    fn glides_to(test: &mut TestApp, id: u64, theme: &str) {
+        let before = test.app.bg_colors;
+        play(test, id);
+        test.step = 0.1;
+        frames(test, 4);
+        let between = test.app.bg_colors;
+        frames(test, 200);
+        assert!(between != before && between != test.app.bg_colors, "{theme}: it jumped");
+    }
+
+    #[test]
     fn a_new_window_tries_the_shaders_again() {
         let mut test = flood(WINDOW);
         test.app.flooded.painter.set_state(State::Failed);
@@ -574,7 +660,7 @@ mod tests {
         test.app.detach();
         assert_eq!(test.app.flooded.painter.state(), State::Untried);
         test.app.attach(&eframe::CreationContext::_new_kittest(test.ctx.clone()));
-        assert_eq!(floods(&frames(&mut test, 5)).len(), 1);
+        assert_eq!(floods(&frames(&mut test, 5)).len(), 2, "those of the relief as well");
     }
 
     #[test]
@@ -592,6 +678,7 @@ mod tests {
 
         let mut test = TestApp::new(WINDOW);
         test.pick(own_flood(""));
+        test.app.stage.painter.set_state(State::Works);
         frames(&mut test, 3);
         let places = test.app.rects.places.clone();
         test.app.flooded.painter.set_state(State::Failed);
@@ -603,18 +690,32 @@ mod tests {
     }
 
     #[test]
-    fn the_flood_starts_afresh_after_another_view() {
+    fn the_flood_goes_on_below_the_detail_view() {
         let mut test = flood(WINDOW);
         frames(&mut test, 20);
         assert!((front(&test) - 720.0).abs() < 1.0);
         test.app.now_open = true;
         test.app.position = 180.0;
-        frames(&mut test, 5);
-        assert_eq!(test.app.front, None);
+        frames(&mut test, 20);
+        assert_eq!((test.app.front, floods(&test.frame(vec![])).len()), (None, 0), "nobody sees it");
         test.app.now_open = false;
         test.frame(vec![]);
-        assert!(front(&test) < 900.0, "it went on from where it was: {}", front(&test));
+        assert!((front(&test) - 1296.0).abs() < 1.0, "{}", front(&test));
+    }
+
+    #[test]
+    fn the_flood_starts_afresh_after_a_design_without_one() {
+        let mut test = flood(WINDOW);
         frames(&mut test, 20);
+        test.app.flooded.painter.set_state(State::Failed);
+        test.app.position = 180.0;
+        frames(&mut test, 5);
+        assert_eq!(test.app.front, None);
+        test.app.flooded.painter.set_state(State::Untried);
+        test.step = 0.01;
+        test.wait_for_fonts();
+        assert!(front(&test) < 600.0, "it went on from where it was: {}", front(&test));
+        frames(&mut test, 200);
         assert!((front(&test) - 1296.0).abs() < 1.0);
     }
 
@@ -865,7 +966,7 @@ mod tests {
     /// The lyrics in the drawer go to a line 20 further on: the part of the way done in the first frame, and
     /// the seconds until 90 % of it are. With `is_woken`, the first frame comes from outside, as after a media key.
     fn glide(mut test: TestApp, has_focus: bool, playing: bool, is_woken: bool) -> (f32, f64) {
-        test.app.lyrics = Some(Lyrics { plain: String::new(), synced: (0..40).map(|i| (f64::from(i) * 5.0, format!("Line {i}"))).collect() });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: (0..40).map(|i| (f64::from(i) * 5.0, format!("Line {i}"))).collect() });
         test.app.info_for = Some(2);
         test.app.open_drawer(Drawer::Text);
         test.app.position = 12.0;

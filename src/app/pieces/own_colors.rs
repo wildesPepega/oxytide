@@ -19,6 +19,7 @@ use crate::theme::color::{contrast, ends_between, CoverColors, Duo, COMPARED, DE
 use crate::theme::parts::Role;
 use crate::theme::read::{glass, read, Background, Design};
 use crate::theme::{file_look, look, mirror, window_ground, Ground, Look, Song};
+use crate::timeline::{Level, Wish};
 use crate::ui::icons;
 
 const WINDOW: Vec2 = vec2(1440.0, 900.0);
@@ -199,6 +200,10 @@ fn ground_at(below: &[(Rect, &Shape)], at: Pos2) -> Option<Color32> {
 
 /// Every text that has less contrast to what it lies on.
 fn unreadable(drawn: &Drawn, needed: f32) -> BTreeSet<String> {
+    unreadable_but(drawn, needed, |_, _| false)
+}
+
+fn unreadable_but(drawn: &Drawn, needed: f32, is_exempt: impl Fn(&str, Pos2) -> bool) -> BTreeSet<String> {
     let all = flat(drawn);
     let mut found = BTreeSet::new();
     for (index, (clip, shape)) in all.iter().enumerate() {
@@ -228,7 +233,7 @@ fn unreadable(drawn: &Drawn, needed: f32) -> BTreeSet<String> {
                 let Some(ground) = ground_at(&all[..index], at).filter(|_| !is_covered) else { continue };
                 let ground = ground.blend(format.background);
                 let contrast = contrast(ground.blend(color), ground);
-                if contrast < needed {
+                if contrast < needed && !is_exempt(text.galley.text(), at) {
                     found.insert(format!("{:?} at {at:?}: {:?} on {ground:?} is {contrast:.1}", text.galley.text(), ground.blend(color)));
                 }
             }
@@ -262,7 +267,7 @@ const SCENES: &[Scene] = &[
     ("lyrics", |test| {
         test.app.now_open = true;
         settle(test);
-        test.app.lyrics = Some(Lyrics { plain: "First line\nSecond line".into(), synced: vec![] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: "First line\nSecond line".into(), synced: vec![] });
     }),
     ("credits", |test| {
         test.app.now_open = true;
@@ -273,7 +278,7 @@ const SCENES: &[Scene] = &[
     ("queue in the drawer", |test| in_drawer(test, Drawer::Queue)),
     ("lyrics in the drawer", |test| {
         in_drawer(test, Drawer::Text);
-        test.app.lyrics = Some(Lyrics { plain: "First line\nSecond line".into(), synced: vec![] });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: "First line\nSecond line".into(), synced: vec![] });
     }),
     ("credits in the drawer", |test| {
         in_drawer(test, Drawer::Credits);
@@ -637,6 +642,50 @@ fn the_pages_fit_beside_the_cover_of_flood() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// Every text with less contrast than [`READABLE_AS_PAINTED`]. The level that a song without timed lyrics does not
+/// have is greyed out, and 3 is enough for it.
+fn unreadable_as_painted(test: &TestApp, drawn: &Drawn) -> BTreeSet<String> {
+    let is_timed = test.app.stage.scene.as_ref().is_none_or(|scene| scene.now.has_lyrics);
+    let levels = test.app.rects.places.iter().find(|(name, _)| name == "levels").filter(|_| !is_timed && test.app.shows_detail());
+    let is_greyed_out = |text: &str, at: Pos2| text == "Lyrics" && levels.is_some_and(|(_, area)| area.contains(at));
+    &unreadable_but(drawn, READABLE_AS_PAINTED, is_greyed_out) | &unreadable(drawn, 3.0)
+}
+
+#[test]
+fn only_the_level_that_is_not_there_may_be_faint() {
+    let faint = |is_timed: bool, moved: f32| {
+        let mut test = flood(WINDOW);
+        test.app.now_open = true;
+        test.frame(vec![]);
+        // The chosen level lies on a ground of its own.
+        test.app.stage.view.wish(Wish::Level(Level::Song));
+        test.app.info_for = Some(2);
+        test.app.lyrics = Some(Lyrics { word_times: vec![], plain: "la".into(), synced: if is_timed { vec![(0.0, "la".into())] } else { vec![] } });
+        for _ in 0..200 {
+            test.frame(vec![]);
+        }
+        let mut drawn = test.frame(vec![]);
+        // 3.5 times as light as the ground
+        let faint = Color32::from_rgb(128, 118, 143);
+        for clipped in &mut drawn.shapes {
+            if let Shape::Text(text) = &mut clipped.shape {
+                if ["Lyrics", "Queue", "Text"].contains(&text.galley.text()) {
+                    text.override_text_color = Some(faint);
+                }
+                if text.galley.text() == "Lyrics" && moved > 0.0 {
+                    text.pos.x -= moved;
+                    clipped.clip_rect = Rect::EVERYTHING;
+                }
+            }
+        }
+        let found = unreadable_as_painted(&test, &drawn);
+        ["Lyrics", "Queue", "Text"].map(|name| found.iter().any(|text| text.starts_with(&format!("{name:?}"))))
+    };
+    assert_eq!(faint(false, 0.0), [false, true, true], "without timed lyrics");
+    assert_eq!(faint(true, 0.0), [true, true, true], "with them");
+    assert_eq!(faint(false, 304.0), [true, true, true], "on the tabs");
+}
+
 fn report(theme: &str, scene: &str, found: &BTreeSet<String>) -> Vec<String> {
     found.iter().map(|text| format!("{theme}, {scene}: {text}")).collect()
 }
@@ -652,7 +701,8 @@ fn every_text_can_be_read_in_every_theme() {
             set(&mut test);
             test.frame(vec![]);
             test.frame(vec![]);
-            unreadable(&test.frame(vec![]), READABLE_AS_PAINTED)
+            let drawn = test.frame(vec![]);
+            unreadable_as_painted(&test, &drawn)
         };
         // Glass keeps its colours where it is not changed, also the few with less contrast.
         let of_glass = unreadable_in(glass());
@@ -810,7 +860,8 @@ fn every_text_can_be_read_under_the_pointer() {
                 for _ in 0..3 {
                     test.frame(vec![]);
                 }
-                let mut found = unreadable(&test.frame(vec![]), READABLE_AS_PAINTED);
+                let drawn = test.frame(vec![]);
+                let mut found = unreadable_as_painted(&test, &drawn);
                 // The heart of the liked songs steps back with its tile, as in Glass.
                 found.retain(|text| !text.starts_with(&format!("{:?}", crate::ui::icons::HEART)));
                 if theme == "built-in Glass" {

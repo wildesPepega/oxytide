@@ -7,6 +7,7 @@ mod pieces;
 mod settings_kit;
 mod settings_view;
 mod sight;
+mod silence;
 #[cfg(test)]
 mod test_app;
 mod theme_folder;
@@ -39,7 +40,10 @@ use crate::pulse::Pulse;
 use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
+use crate::timeline::Axis;
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
+#[cfg(test)]
+pub use pieces::covers_of_a_glide;
 use pieces::{beside, HEADER_HEIGHT};
 use sight::Sight;
 
@@ -122,6 +126,9 @@ const LIKED_UUID: &str = "liked";
 
 /// A song in a jam that does not play here.
 const JAM_UNAVAILABLE: &str = "This song isn't available for you, the others keep listening";
+
+/// So many seconds have to be heard after a break before the same song is loaded again for another one.
+const FURTHER: f64 = 10.0;
 
 /// A track as the overlay API describes it.
 fn overlay_brief(t: &Track) -> crate::overlay::Brief {
@@ -242,7 +249,7 @@ struct OpenPlaylist {
     creator: String,
     description: String,
     cover: Option<String>,
-    tracks: Vec<Track>,
+    tracks: Arc<Vec<Track>>,
     loading: bool,
 }
 
@@ -345,6 +352,9 @@ pub struct App {
     /// Goes before the surface does.
     #[cfg(target_os = "linux")]
     frame_watch: Option<crate::activation::FrameWatch>,
+    /// What a compositor would say in a test.
+    #[cfg(test)]
+    is_covered: Option<bool>,
     /// The surface of the window just closed to the tray, until it is off the screen.
     #[cfg(target_os = "linux")]
     closed_surface: Option<crate::activation::Surface>,
@@ -389,10 +399,17 @@ pub struct App {
     loading: Option<u64>,
     /// Tracks in a row that could not be played.
     stream_failures: u32,
-    /// The song of the last session and where it stopped: play continues from there.
+    /// Where play goes on with a song: the one of the last session, or one that has stopped since.
     resume: Option<(u64, f64)>,
     /// Seek to this as soon as the song has loaded.
     start_seek: Option<f64>,
+    /// The song that is loaded again because its stream broke off, and where it goes on. Until it has come
+    /// `FURTHER` than that.
+    broken: Option<(u64, f64)>,
+    /// The song that stopped in the middle, until it plays again: it is still the same listen, and it is asked for
+    /// without a connection too.
+    interrupted: Option<u64>,
+    silence: silence::Silence,
     /// When the playing position was last written to the settings.
     position_saved: Instant,
     /// What the song cache takes on disk, and when that was measured.
@@ -413,6 +430,7 @@ pub struct App {
     /// How far from the left the flood reaches: to the place in the song. `None` in a view without one.
     front: Option<f32>,
     flooded: pieces::Flooded,
+    stage: pieces::Stage,
 
     devices: Vec<OutputDevice>,
     settings_open: bool,
@@ -422,6 +440,8 @@ pub struct App {
     drawer: Option<pieces::Drawer>,
     /// What the drawer shows, also while it slides out.
     drawer_content: Option<pieces::Drawer>,
+    /// The song that the menu of the title was opened for.
+    menu_song: Option<Track>,
     wall: pieces::Wall,
     pointed: Option<pieces::Pointed>,
     /// The cursor belongs in the search field as soon as a view is drawn.
@@ -483,6 +503,8 @@ pub struct App {
     now_tab: NowTab,
     info_for: Option<u64>,
     lyrics: Option<Lyrics>,
+    /// Raised with every change of `lyrics`: a song can get a second answer.
+    lyrics_rev: u64,
     credits: Option<Vec<CreditGroup>>,
     lyrics_view: crate::lyrics::View,
     drawer_lyrics: crate::lyrics::View,
@@ -490,6 +512,11 @@ pub struct App {
     viz_ref: f32,
     /// Bass and bands, by the time since [`crate::audio::epoch`] at which they are heard.
     pulse: Pulse,
+    /// How loud the songs are that were played or prepared.
+    envelopes: crate::envelope::Store,
+    waveforms: crate::envelope::Waveforms,
+    /// Playback has enough of its streams for others to load something too, see [`AudioEv::Fed`].
+    fed: bool,
     design: Arc<Design>,
     fonts: theme_fonts::ThemeFonts,
     /// Where this frame has drawn what other things keep to.
@@ -530,8 +557,10 @@ pub struct App {
     bg_glide: ui::Glide<[Color32; 3]>,
     /// Only while a theme with three colours is in use.
     duo_glide: Option<ui::Glide<color::Duo>>,
-    /// The song of the last frame.
+    /// The song of the last frame of this window.
     drawn_song: Option<u64>,
+    /// The colours of the first song in this window have not been there yet. They do not glide when they come.
+    awaits_colors: bool,
     /// The three colours of the file and the palette of the cover, and what came of them.
     own_duo: Option<(color::Duo, Option<[Color32; 3]>, color::Duo)>,
     /// What the large cover's reflection consists of, eased like the others.
@@ -674,6 +703,8 @@ impl App {
             surface: None,
             #[cfg(target_os = "linux")]
             frame_watch: None,
+            #[cfg(test)]
+            is_covered: None,
             #[cfg(target_os = "linux")]
             closed_surface: None,
             window_opened: Instant::now(),
@@ -706,6 +737,9 @@ impl App {
             stream_failures: 0,
             resume: None,
             start_seek: None,
+            broken: None,
+            interrupted: None,
+            silence: silence::Silence::default(),
             position_saved: Instant::now(),
             cache_total: Measured::default(),
             autoplay: true,
@@ -718,6 +752,7 @@ impl App {
             name_size: None,
             front: None,
             flooded: pieces::Flooded::default(),
+            stage: pieces::Stage::default(),
             devices: Vec::new(),
             settings_open: false,
             import: None,
@@ -725,6 +760,7 @@ impl App {
             queue_open: false,
             drawer: None,
             drawer_content: None,
+            menu_song: None,
             wall: pieces::Wall::default(),
             search_wanted: false,
             sidebar_t: 0.0,
@@ -742,12 +778,16 @@ impl App {
             now_tab: NowTab::Lyrics,
             info_for: None,
             lyrics: None,
+            lyrics_rev: 0,
             credits: None,
             lyrics_view: crate::lyrics::View::default(),
             drawer_lyrics: crate::lyrics::View::default(),
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
             pulse: Pulse::default(),
+            envelopes: crate::envelope::Store::default(),
+            waveforms: crate::envelope::Waveforms::default(),
+            fed: true,
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
             rects: pieces::PieceRects::default(),
@@ -794,6 +834,7 @@ impl App {
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             duo_glide: None,
             drawn_song: None,
+            awaits_colors: false,
             own_duo: None,
             cover_ends: color::any_cover(),
             ends_glide: ui::Glide::new(color::any_cover()),
@@ -985,7 +1026,7 @@ impl App {
                     }
                     if let Some(open) = &mut self.open_playlist {
                         if open.uuid == uuid {
-                            open.tracks = tracks;
+                            open.tracks = tracks.into();
                             open.loading = false;
                         }
                     }
@@ -1018,7 +1059,7 @@ impl App {
                             self.rebuild_shuffle(self.queue_index);
                         }
                         // the last song ran out before the answer came: go on with the new ones
-                        if self.finished && self.queue.len() > from && self.current.as_ref().is_some_and(|c| c.id == track_id) {
+                        if self.finished && self.resume.is_none() && self.queue.len() > from && self.current.as_ref().is_some_and(|c| c.id == track_id) {
                             self.advance(true);
                         }
                     }
@@ -1075,6 +1116,7 @@ impl App {
                 Ev::Lyrics { track_id, lyrics } => {
                     if self.info_for == Some(track_id) {
                         self.lyrics = Some(lyrics);
+                        self.lyrics_rev += 1;
                     }
                 }
                 Ev::Credits { track_id, groups } => {
@@ -1110,11 +1152,13 @@ impl App {
                     Opened::Artist(artist) => self.open_artist(artist.id, Some(*artist)),
                     Opened::Playlist(pl) => self.open_playlist_from(&pl),
                 },
-                Ev::StreamFailed { track_id, message } => {
+                Ev::StreamFailed { track_id, message, is_lost } => {
                     if self.loading == Some(track_id) {
-                        self.playback_failed(&message);
+                        self.playback_failed(&message, is_lost);
                     }
                 }
+                Ev::EnvelopeStream { track_id, info } => self.waveforms.answered(track_id, info),
+                Ev::EnvelopeFailed { track_id, is_refused, is_lost } => self.waveforms.not_answered(track_id, is_refused, is_lost || self.offline),
                 Ev::SessionExpired => {
                     if self.user.is_some() {
                         self.logout();
@@ -1150,6 +1194,9 @@ impl App {
             match ev {
                 // A temporarily missing sink must not stop playback or erase the saved choice.
                 AudioEv::Devices(devices) => self.devices = devices,
+                // said before the engine lost its song
+                AudioEv::Started { auto: true, .. } | AudioEv::Progress { .. } | AudioEv::Paused(_) | AudioEv::Ended | AudioEv::BrokeOff { .. }
+                    if self.waits_for_play() => {}
                 AudioEv::OutputFailed if self.in_jam() => {
                     self.loading = None;
                     self.preload = None;
@@ -1158,13 +1205,7 @@ impl App {
                 }
                 AudioEv::OutputFailed => {
                     // A broken output affects the entire queue. Retry this song on Play.
-                    self.remember_position();
-                    self.resume = self.current.as_ref().map(|t| (t.id, self.position));
-                    self.loading = None;
-                    self.preload = None;
-                    self.finished = true;
-                    self.playing = false;
-                    self.discord.send(DiscordCmd::SetPlaying { playing: false, position: self.position });
+                    self.lose_output();
                     self.toast("Audio output stopped. Check the output device and press Play to retry.".into());
                 }
                 AudioEv::Started {
@@ -1189,9 +1230,10 @@ impl App {
                     }
                     let track_id = track.id;
                     self.loading = None;
-                    self.stream_failures = 0;
                     if auto {
-                        // the engine moved on to the preloaded track by itself
+                        // the engine moved on to the preloaded track by itself, at the end of the one before
+                        self.stream_failures = 0;
+                        self.broken = None;
                         if let Some((idx, shuffle_pos, id)) = self.preload.take() {
                             if self.queue.get(idx).map(|t| t.id) == Some(id) {
                                 self.queue_index = idx;
@@ -1210,9 +1252,12 @@ impl App {
                         self.finished = false;
                     }
                     self.discord_track(&track, &quality);
-                    // the cover of the full-screen player floods over as long as the crossfade
-                    self.cover_flood_secs = if auto && fade > 0.2 { fade.clamp(0.5, 20.0) } else { 1.4 };
-                    self.track_changed = Instant::now();
+                    let goes_on = self.interrupted.take().is_some();
+                    if !goes_on {
+                        // the cover of the full-screen player floods over as long as the crossfade
+                        self.cover_flood_secs = if auto && fade > 0.2 { fade.clamp(0.5, 20.0) } else { 1.4 };
+                        self.track_changed = Instant::now();
+                    }
                     self.current = Some(*track);
                     self.duration = duration;
                     self.position = 0.0;
@@ -1228,7 +1273,13 @@ impl App {
                         self.audio.send(AudioCmd::Toggle);
                     }
                     // picking up where the last session stopped: the engine began there already
-                    self.start_seek = None;
+                    let wanted = self.start_seek.take().filter(|_| !auto && self.jam.is_none());
+                    // sought after the engine had been told where to begin: that seek is still on its way to it
+                    let sought = wanted.filter(|wanted| (wanted - start).abs() > 1.0);
+                    if let Some(sought) = sought {
+                        self.note_seek(sought);
+                    }
+                    let start = sought.unwrap_or(start);
                     if start > 0.0 {
                         self.position = start;
                         self.position_at = Instant::now();
@@ -1236,12 +1287,13 @@ impl App {
                             self.cfg.last_position = start;
                         }
                     }
+                    self.silence.begins_at(start);
                     self.jam_started(track_id, duration, engine_playing, out_rate);
                     self.discord.send(DiscordCmd::SetPlaying {
                         playing: self.playing,
                         position: self.position,
                     });
-                    if let Some(track) = &self.current {
+                    if let Some(track) = self.current.as_ref().filter(|_| !goes_on) {
                         self.listen.start(track.id, self.position);
                         if self.playing && self.cfg.scrobble_accounts().any() {
                             self.scrobbler.send(ScrobbleCmd::NowPlaying(crate::scrobble::Song::of(track, self.duration)));
@@ -1249,6 +1301,10 @@ impl App {
                     }
                 }
                 AudioEv::Progress { position, duration } => {
+                    if self.loading.is_none() {
+                        self.silence.plays_at(position);
+                    }
+                    self.broken.take_if(|(_, from)| position >= *from + FURTHER);
                     if self.listen.progress(position, duration) && self.cfg.scrobble_accounts().any() {
                         if let Some(track) = &self.current {
                             let song = crate::scrobble::Song::of(track, duration);
@@ -1277,19 +1333,33 @@ impl App {
                         position: self.position,
                     });
                 }
+                AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
+                AudioEv::Fed { is_fed, ran_short } => self.supply_changed(is_fed, ran_short),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
                 // in a jam the room says when a song is over
-                AudioEv::Ended if self.in_jam() => self.jam_ended(),
+                AudioEv::Ended if self.in_jam() => self.jam_ended(false),
+                // the last word of a song that was left, as when a jam begins or ends
+                AudioEv::BrokeOff { track_id, .. } if self.current.as_ref().is_none_or(|track| track.id != track_id) => {}
+                AudioEv::BrokeOff { message, .. } if self.in_jam() => {
+                    self.toast(message);
+                    self.jam_ended(true);
+                }
                 AudioEv::Ended => {
                     if self.loading.is_none() {
+                        self.stream_failures = 0;
                         self.advance(true);
                     }
                 }
-                AudioEv::Error(message) => {
+                AudioEv::BrokeOff { track_id, at, message, is_saved, is_lost } => {
+                    if self.loading.is_none() {
+                        self.song_broke_off(track_id, at, message, is_saved, is_lost);
+                    }
+                }
+                AudioEv::Error { message, is_lost } => {
                     if self.loading.is_some() {
-                        self.playback_failed(&message);
+                        self.playback_failed(&message, is_lost);
                     } else {
                         self.toast(message);
                     }
@@ -1356,7 +1426,8 @@ impl App {
     /// The track that was to start could not be played: nothing may keep playing under its
     /// title, and an unavailable track should not stop the music, so go on to the next one
     /// (a few times in a row at most, in case the whole connection is down).
-    fn playback_failed(&mut self, message: &str) {
+    /// A song that broke off for lack of a connection waits for it.
+    fn playback_failed(&mut self, message: &str, is_lost: bool) {
         if let Some(id) = self.current.as_ref().map(|t| t.id).filter(|id| self.downloads.is_saved(*id)) {
             if message.contains("damaged") {
                 self.downloads.damaged(id);
@@ -1371,14 +1442,99 @@ impl App {
             self.toast(JAM_UNAVAILABLE.into());
             return;
         }
-        self.stream_failures += 1;
-        if self.stream_failures <= 3 && self.cfg.repeat != RepeatMode::One && self.nav().next().is_some() {
+        if is_lost && self.interrupted.is_some() {
+            self.wait_for_connection(self.position);
+            return;
+        }
+        // the next requests must not get the address that did not work
+        if let Some(track) = &self.current {
+            self.net.forget_stream(track.id);
+        }
+        if !self.is_last_failure() && self.cfg.repeat != RepeatMode::One && self.nav().next().is_some() {
             self.toast(format!("Can't play “{title}” ({message}), skipping it"));
             self.advance(true);
         } else {
-            self.playing = false;
+            // it may be the place that cannot be played
+            self.wait_for_play(if is_lost { self.position } else { 0.0 });
+            (self.broken, self.interrupted) = (None, None);
             self.toast(format!("Can't play “{title}”: {message}"));
         }
+    }
+
+    /// The engine has no song: play loads the current one again, at `at`.
+    fn wait_for_play(&mut self, at: f64) {
+        self.resume = self.current.as_ref().map(|track| (track.id, at));
+        self.position = at;
+        self.position_at = Instant::now();
+        if self.jam.is_none() {
+            self.cfg.last_position = at;
+            self.dirty = true;
+        }
+        self.loading = None;
+        self.preload = None;
+        self.finished = true;
+        self.playing = false;
+        self.discord.send(DiscordCmd::SetPlaying { playing: false, position: at });
+    }
+
+    fn waits_for_play(&self) -> bool {
+        self.finished && self.resume.is_some() && !self.in_jam()
+    }
+
+    fn wait_for_connection(&mut self, at: f64) {
+        self.wait_for_play(at);
+        let title = self.current.as_ref().map_or_default(|t| t.title.clone());
+        self.toast(format!("Can't go on with “{title}”: the connection is gone. Press Play to try again."));
+    }
+
+    /// The engine has dropped the song with its output.
+    fn lose_output(&mut self) {
+        if self.finished {
+            return;
+        }
+        if self.loading.is_none() {
+            self.interrupted = self.current.as_ref().map(|track| track.id);
+        }
+        self.wait_for_play(self.position);
+    }
+
+    /// Goes on with the song from `at` over a new stream. If that has been tried already, the song waits for the
+    /// connection, or the next one comes. A saved song has no other stream.
+    fn song_broke_off(&mut self, id: u64, at: f64, message: String, is_saved: bool, is_lost: bool) {
+        if is_saved {
+            self.toast(message);
+            if self.is_last_failure() {
+                self.stop_at_end();
+            } else {
+                self.advance(true);
+            }
+            return;
+        }
+        self.net.forget_stream(id);
+        self.interrupted = Some(id);
+        if self.broken.is_none_or(|(song, _)| song != id) {
+            log::info!("{message}: loading {id} again, from {at:.1} s");
+            self.broken = Some((id, at));
+            self.resume = Some((id, at));
+            self.start_current();
+        } else if is_lost {
+            self.broken = Some((id, at));
+            self.wait_for_connection(at);
+        } else {
+            self.toast(message);
+            self.broken = None;
+            if self.is_last_failure() || self.cfg.repeat != RepeatMode::One && self.nav().next().is_none() {
+                self.wait_for_play(at);
+            } else {
+                self.advance(true);
+            }
+        }
+    }
+
+    /// Counts a song that did not load or broke off, and says whether the music is to stop there.
+    fn is_last_failure(&mut self) -> bool {
+        self.stream_failures += 1;
+        self.stream_failures > 3
     }
 
     fn play_tracks(&mut self, tracks: Vec<Track>, index: usize, source: Option<String>) {
@@ -1392,6 +1548,7 @@ impl App {
         if self.in_jam() {
             return self.jam_play(tracks, index);
         }
+        self.resume = None;
         self.playing_from = source;
         if tracks.len() > 1 {
             self.radio_for = None;
@@ -1485,7 +1642,7 @@ impl App {
         };
         // the same song can be in a playlist more than once: TIDAL is told which of them it is
         let occurrence = open.tracks.iter().take(index).filter(|t| t.id == track.id).count();
-        open.tracks.remove(index);
+        Arc::make_mut(&mut open.tracks).remove(index);
         self.net.send(Cmd::RemoveFromPlaylist { uuid: open.uuid.clone(), title: open.title.clone(), track_id: track.id, occurrence });
     }
 
@@ -1511,6 +1668,42 @@ impl App {
         } else {
             (self.queue_index + 1..self.queue.len()).collect()
         }
+    }
+
+    /// Where the current song is in the order they play in.
+    fn place(&self) -> usize {
+        if self.shuffled() { self.shuffle_pos } else { self.queue_index }
+    }
+
+    /// The song at that place in the order they play in, and its index in the queue.
+    fn song_at(&self, place: usize) -> Option<(usize, &Track)> {
+        let index = if self.shuffled() { *self.shuffle_order.get(place)? } else { place };
+        Some((index, self.queue.get(index)?))
+    }
+
+    /// [`Self::place`] of the song that is heard: in a jam the room is at the next one before the engine is.
+    fn heard_place(&self) -> Option<usize> {
+        let current = self.current.as_ref()?;
+        let place = self.place();
+        let is_current = |place: &usize| self.song_at(*place).is_some_and(|(_, song)| song.id == current.id);
+        let nearest = || (0..self.queue.len()).filter(is_current).min_by_key(|other| other.abs_diff(place));
+        Some(place).filter(is_current).or_else(nearest)
+    }
+
+    /// The song before the current one, that one and up to [`AXIS_AHEAD`] after it, in the order they play in.
+    fn axis(&self) -> Axis {
+        let Some(current) = &self.current else { return Axis::default() };
+        let Some(place) = self.heard_place() else {
+            return Axis::new(&[(self.queue_index, current.id, self.duration)], 0);
+        };
+        let first = place.saturating_sub(1);
+        let songs: Vec<(usize, u64, f64)> = (first..place + 1 + AXIS_AHEAD)
+            .map_while(|at| {
+                let (index, song) = self.song_at(at)?;
+                Some((index, song.id, if at == place { self.duration } else { f64::from(song.duration) }))
+            })
+            .collect();
+        Axis::new(&songs, place - first)
     }
 
     /// Put a track right after the current one (`next`) or at the end of the queue.
@@ -1545,6 +1738,7 @@ impl App {
         }
         if self.queue.is_empty() {
             // Not chosen to be heard at once: a list that waits to be played still comes.
+            self.stream_failures = 0;
             let start = self.start_among(tracks.len());
             return self.start_tracks(tracks, start, source);
         }
@@ -1590,9 +1784,20 @@ impl App {
 
     /// Skip ahead to a track in the queue.
     fn queue_jump(&mut self, idx: usize) {
-        if idx >= self.queue.len() {
-            return;
+        if idx < self.queue.len() {
+            self.resume = None;
+            self.jump(idx);
         }
+    }
+
+    /// Plays the song at `idx` from `at` seconds.
+    fn queue_jump_to(&mut self, idx: usize, at: f64) {
+        let Some(song) = self.queue.get(idx) else { return };
+        self.resume = Some((song.id, at));
+        self.jump(idx);
+    }
+
+    fn jump(&mut self, idx: usize) {
         self.forget_pending_music();
         if self.in_jam() {
             return self.jam_jump(idx);
@@ -1661,11 +1866,17 @@ impl App {
         if self.jam.is_none() {
             self.cfg.last_track = Some(track.clone());
             self.cfg.last_source = self.playing_from.clone();
-            self.cfg.last_position = 0.0;
+            self.cfg.last_position = self.resume.filter(|(id, _)| *id == track.id).map_or(0.0, |(_, at)| at);
             self.dirty = true;
         }
         // the song of the last session starts where that session stopped (once)
         self.start_seek = self.resume.take().filter(|(id, _)| *id == track.id).map(|(_, at)| at);
+        let picked_up = self.start_seek.filter(|_| !self.in_jam()).map(|_| track.id);
+        self.broken.take_if(|(id, _)| Some(*id) != picked_up);
+        self.interrupted.take_if(|id| Some(*id) != picked_up);
+        if self.interrupted.is_none() {
+            self.silence = silence::Silence::default();
+        }
         self.current = Some(track.clone());
         // a song that is picked up again shows its old position while it loads, not 0:00
         self.position = self.start_seek.unwrap_or(0.0);
@@ -1692,7 +1903,7 @@ impl App {
             self.toast(JAM_UNAVAILABLE.into());
             return;
         }
-        if self.offline {
+        if self.offline && self.interrupted.is_none() {
             // without a connection only saved songs play: go on to the next one there is
             let n = self.queue.len();
             let from = self.queue_index;
@@ -1700,8 +1911,7 @@ impl App {
                 self.queue_index = i;
                 self.start_current();
             } else {
-                self.loading = None;
-                self.playing = false;
+                self.wait_for_play(self.position);
                 self.toast("You're offline, and no song in the queue is downloaded".into());
             }
             return;
@@ -1840,7 +2050,9 @@ impl App {
         if self.preload_retry.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        if self.current.is_none() || self.finished {
+        // the engine throws away what waits when it loads a song
+        let is_loading = self.loading.is_some() && !self.in_jam();
+        if self.current.is_none() || self.finished || is_loading {
             return;
         }
         let want = if self.in_jam() {
@@ -1949,6 +2161,7 @@ impl App {
             // already at the beginning of the queue: play this track again from its start
             None if self.finished || self.loading.is_some() => {
                 self.forget_pending_music();
+                self.resume = None;
                 self.start_current();
             }
             None => self.seek(0.0),
@@ -1980,6 +2193,12 @@ impl App {
         self.note_seek(pos);
         if self.in_jam() {
             return self.jam_seek(pos);
+        }
+        if self.loading.is_some() {
+            self.start_seek = Some(pos);
+        }
+        for (_, at) in self.resume.iter_mut().chain(&mut self.broken) {
+            *at = pos;
         }
         self.position = pos;
         self.position_at = Instant::now();
@@ -2015,10 +2234,19 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        if ctx.wants_keyboard_input() {
+        let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
+        // A search that was asked for gets its field within a few frames, and all keys are for it.
+        if ctx.wants_keyboard_input() || shows_view && self.search_wanted {
             return;
         }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let slash = pressed(Modifiers::NONE, Key::Slash);
+        if (pressed(Modifiers::COMMAND, Key::F) || slash) && shows_view {
+            if slash {
+                ctx.input_mut(|i| i.events.retain(|event| !matches!(event, egui::Event::Text(text) if text == "/")));
+            }
+            return self.focus_search(ctx);
+        }
         if pressed(Modifiers::NONE, Key::Space) {
             self.toggle_play();
         }
@@ -2028,11 +2256,6 @@ impl App {
         }
         if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
             self.previous();
-        }
-        let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
-        let find = pressed(Modifiers::COMMAND, Key::F) || pressed(Modifiers::NONE, Key::Slash);
-        if find && shows_view {
-            self.focus_search(ctx);
         }
         if pressed(Modifiers::NONE, Key::ArrowRight) {
             self.seek_by(10.0);
@@ -2527,6 +2750,22 @@ impl App {
         self.toast = Some((message, Instant::now()));
     }
 
+    /// Says that a song makes no sound for want of data, unless another message is there.
+    fn tell_silence(&mut self) {
+        let now = Instant::now();
+        let is_starved = self.loading.map_or(!self.fed, |id| !self.downloads.is_saved(id));
+        let plays = self.playing && !self.finished && !self.jam_has_failed();
+        let is_silent = self.silence.look(now, plays, is_starved);
+        let ago = |secs| now.checked_sub(Duration::from_secs_f32(secs)).unwrap_or(now);
+        match &mut self.toast {
+            // it neither ages while it holds nor stays for the rest of its life afterwards
+            Some((text, at)) if text == WAITING => *at = if is_silent { (*at).max(ago(1.0)) } else { (*at).min(ago(TOAST_LIFE - TOAST_GOES)) },
+            Some((_, at)) if at.elapsed().as_secs_f32() <= TOAST_LIFE => {}
+            _ if is_silent => self.toast(WAITING.into()),
+            _ => {}
+        }
+    }
+
     /// A toast that shows a secret (a jam code): the log gets only `logged`.
     fn toast_secret(&mut self, message: String, logged: &str) {
         log::info!("{logged}");
@@ -2749,6 +2988,13 @@ impl App {
         self.egui_ctx = Some(cc.egui_ctx.clone());
         crate::wake::set_window(Some(cc.egui_ctx.clone()));
         self.system.set_window(cc);
+        if let Some(gl) = &cc.gl {
+            // SAFETY: eframe has made the context current for this call
+            let renderer = unsafe { eframe::glow::HasContext::get_parameter_string(&**gl, eframe::glow::RENDERER) };
+            if crate::relief::is_software(&renderer) {
+                self.stage.ladder.stay_plain(&renderer);
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             self.surface = crate::activation::Surface::of(cc, cc);
@@ -2795,9 +3041,16 @@ impl App {
         self.cover_preview = None;
         self.cover3d = crate::cover3d::Cover3d::default();
         self.flooded = pieces::Flooded::default();
+        self.tidy_waves(None);
+        let ladder = std::mem::take(&mut self.stage.ladder).in_new_window();
+        self.stage = pieces::Stage::default();
+        self.stage.ladder = ladder;
+        self.waveforms.stop();
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();
+        (self.awaits_colors, self.drawn_song) = (true, None);
+        (self.pointed, self.wall.aimed) = Default::default();
         self.remember_position();
         self.maybe_save();
         crate::fsx::trim_heap();
@@ -2897,6 +3150,7 @@ impl App {
         self.handle_jam_events();
         self.jam_discord();
         self.jam_follow();
+        self.tell_silence();
         self.handle_scrobbling();
         self.handle_system();
         self.handle_updates();
@@ -2910,6 +3164,7 @@ impl App {
         if crate::wake::quit_requested() && !self.quitting {
             self.quit();
         }
+        self.load_waveforms();
         self.maybe_save();
     }
 
@@ -2970,6 +3225,9 @@ impl App {
         self.queue.clear();
         self.current = None;
         self.playing = false;
+        (self.resume, self.start_seek, self.broken, self.interrupted) = (None, None, None, None);
+        self.stream_failures = 0;
+        self.waveforms.forget();
         self.audio.send(AudioCmd::Stop);
         self.discord.send(DiscordCmd::Clear);
         // the network side forgets the tokens too (requests under way can no longer use them)
@@ -2984,12 +3242,13 @@ impl App {
 
     // ------------------------------------------------------------------ draw
 
+    /// Whether the detail view is open or opens. Which view is drawn meanwhile, `draws_detail` says.
     fn shows_detail(&self) -> bool {
         self.now_open && self.current.is_some() && self.user.is_some()
     }
 
     fn shown_view<'a>(&self, design: &'a Design) -> &'a theme::read::View {
-        if self.shows_detail() { &design.detail } else { &design.main }
+        if self.draws_detail() { &design.detail } else { &design.main }
     }
 
     /// Where the first settings button is, or, where there is none (while signing in), would be in Glass.
@@ -3050,11 +3309,12 @@ impl App {
                             });
                             ui.add_space(4.0);
                             ui.separator();
-                            if self.rects.missing.nav {
+                            let missing = &self.rects.missing;
+                            if missing.nav || missing.is_home_covered {
                                 go_home = menu_item(ui, icons::HOUSE, "Home").clicked();
                                 open_library = menu_item(ui, icons::PLAYLIST, "Playlists").clicked();
                             }
-                            if self.rects.missing.search_entry {
+                            if missing.search_entry || missing.is_search_covered {
                                 search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
                             }
                             // the year in review: in December only
@@ -3604,8 +3864,10 @@ impl App {
         self.pending.extract_if(.., |(pl, _)| pl.uuid == uuid).collect()
     }
 
-    /// Music that is started by hand is what the user wants to hear, not a list that is still to come.
+    /// Music that is started by hand is what the user wants to hear, not a list that is still to come, whatever
+    /// has failed before it.
     fn forget_pending_music(&mut self) {
+        self.stream_failures = 0;
         self.pending.retain(|(_, action)| !matches!(action, PlAction::Play | PlAction::Shuffle));
     }
 
@@ -3979,8 +4241,8 @@ impl App {
             creator,
             description: pl.description.clone().unwrap_or_default(),
             cover: pl.cover_url(),
-            tracks: cached.clone().unwrap_or_default(),
             loading: cached.is_none(),
+            tracks: cached.unwrap_or_default().into(),
         });
         self.request_collection(&pl.uuid);
     }
@@ -4146,7 +4408,7 @@ impl App {
             }
             None => {
                 if !open.loading && !open.tracks.is_empty() && action_button(ui, icons::DOWNLOAD_SIMPLE, "Download", false).clicked() {
-                    self.keep_collection(&open.uuid, &open.title, open.cover.clone(), open.tracks.clone());
+                    self.keep_collection(&open.uuid, &open.title, open.cover.clone(), open.tracks.to_vec());
                 }
             }
         }
@@ -4746,13 +5008,12 @@ impl App {
     }
 
     fn status_toast(&mut self, ctx: &egui::Context) {
-        const LIFE: f32 = 3.6;
         let l = look();
         let Some((message, at)) = &self.toast else {
             return;
         };
         let age = at.elapsed().as_secs_f32();
-        if age > LIFE {
+        if age > TOAST_LIFE {
             self.toast = None;
             return;
         }
@@ -4760,8 +5021,9 @@ impl App {
             let t = x.clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let appear = smooth(age / 0.25);
-        let alpha = appear * (1.0 - smooth((age - (LIFE - 0.4)) / 0.4));
+        let appear = smooth(age / TOAST_COMES);
+        let goes_in = TOAST_LIFE - TOAST_GOES - age;
+        let alpha = appear * (1.0 - smooth(-goes_in / TOAST_GOES));
         let (icon, tone) = toast_kind(message);
         let fade = |c: Color32, a: f32| color::with_alpha(c, (a * alpha).clamp(0.0, 255.0) as u8);
         // clear of the player where that lies at the lower edge, as it does in Glass
@@ -4794,9 +5056,16 @@ impl App {
                 ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
             });
-        ui::repaint_in(ctx, Duration::ZERO);
+        let stands_for = if age < TOAST_COMES { 0.0 } else { goes_in.max(0.0) };
+        ui::repaint_in(ctx, Duration::from_secs_f32(stands_for));
     }
 }
+
+/// How long a message is there, and how long it takes to come and to go (s).
+const TOAST_LIFE: f32 = 3.6;
+const TOAST_COMES: f32 = 0.25;
+const TOAST_GOES: f32 = 0.4;
+const WAITING: &str = "Waiting for the connection…";
 
 /// Icon and colour of a notification, judged by what it says.
 fn toast_kind(message: &str) -> (&'static str, Color32) {
@@ -4904,6 +5173,7 @@ impl eframe::App for App {
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
             self.tidy_flood(ctx);
+            self.tidy_stage(ctx);
             self.check_font_texture(ctx);
         }
     }
@@ -4923,6 +5193,7 @@ impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
         self.front = None;
+        self.stage.begin_frame(self.sight);
         self.frame_at = Instant::now();
         self.find_sight(ctx);
         ui::set_least_gap(ctx, Duration::ZERO);
@@ -4947,13 +5218,16 @@ impl App {
         self.prefetch_covers();
         // dialogs and open menus close by themselves
         let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !closes_itself {
+        let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escaped && !self.end_drag() && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
                 self.profile_menu_open = false;
             } else if self.drawer.is_some() {
                 self.drawer = None;
             } else if self.shows_detail() {
                 self.now_open = false;
+            } else if self.stage.opening.is_turned_back() {
+                self.now_open = true;
             } else {
                 self.close_wall();
             }
@@ -5034,6 +5308,16 @@ impl App {
         };
         // a theme with fixed colours has no blurred cover behind it
         let use_cover_backdrop = self.cfg.cover_backdrop && from_cover;
+        let song = self.current.as_ref().map(|track| track.id);
+        // a cover that never comes must not hold up the glides of the next songs
+        self.awaits_colors &= self.drawn_song.is_none() || self.drawn_song == song;
+        if self.awaits_colors {
+            self.theme_glide.settle();
+            self.bg_glide.settle();
+            self.ends_glide.settle();
+            self.duo_glide = None;
+            self.awaits_colors = colors_are_late;
+        }
         // The colours glide to the next song's over as long as its cover transition (the
         // crossfade, if there is one) and start with the song, not when the cover arrives.
         let now = ctx.input(|i| i.time);
@@ -5047,12 +5331,18 @@ impl App {
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
+        self.search_from_detail();
+        self.stage_frame(ctx);
         let view = self.shown_view(&design);
         let has_flood = self.user.is_some() && self.has_flood(view.background);
         if has_flood {
             ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
         }
-        let song = self.current.as_ref().map(|track| track.id);
+        let has_stage = self.draws_detail() && pieces::has_stage(view, ctx.screen_rect().width());
+        self.stage.is_open = has_stage;
+        if has_stage || self.stage.opening.moves() {
+            ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
+        }
         let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
             // The flood of the last song runs out over the colours of the new one.
@@ -5074,17 +5364,19 @@ impl App {
         }
         self.ensure_wallpaper();
         // animated cover: its pictures also move the backdrop a little
+        let width = ctx.screen_rect().width();
+        let shows_video = |view: &theme::read::View| !self.has_flood(view.background) && !pieces::has_still_cover(view, width, use_cover_backdrop);
+        let (is_shown, is_ever_shown) = (shows_video(view), shows_video(&design.main) || shows_video(&design.detail));
         let video = self
             .current
             .as_ref()
-            .filter(|_| self.cfg.animated_covers && !self.window_hidden && self.user.is_some())
+            .filter(|_| is_ever_shown && self.cfg.animated_covers && !self.window_hidden && self.user.is_some())
             .and_then(|t| self.video_source(t));
         let thumb = self.animated.update(
             ctx,
             self.current.as_ref().map(|t| t.id),
             video,
-            // a view with a flood does not show it
-            self.playing && !self.finished && self.sight() != Sight::Hidden && !has_flood,
+            self.playing && !self.finished && self.sight() != Sight::Hidden && is_shown,
             self.cover_flood_secs + 1.5,
             use_cover_backdrop,
         );
@@ -5151,10 +5443,13 @@ impl App {
         self.status_toast(ctx);
         self.offline_pill(ctx);
 
+        let of_timeline = self.timeline_gap(ctx).filter(|_| has_stage);
         let interval = if self.playing && self.settings_open && self.settings_tab == SettingsTab::Equalizer {
             33
-        } else if self.playing && (self.now_open || self.drawer == Some(pieces::Drawer::Text)) {
+        } else if self.playing && (self.now_open && !has_stage || self.drawer == Some(pieces::Drawer::Text)) {
             16
+        } else if of_timeline.is_some() {
+            250
         } else if self.playing || self.login_busy || self.playlists_loading {
             150
         } else {
@@ -5162,7 +5457,11 @@ impl App {
         };
         let interval = Duration::from_millis(interval);
         let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
-        ui::repaint_in(ctx, of_flood.map_or(interval, |gap| gap.min(interval)));
+        let of_stage = has_stage.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
+        ui::repaint_in(ctx, [of_flood, of_stage, of_timeline].into_iter().flatten().fold(interval, Duration::min));
+        if self.is_opening(ctx) {
+            ui::repaint_in(ctx, Duration::ZERO);
+        }
     }
 }
 
@@ -5186,6 +5485,8 @@ const LATE_COLORS: f32 = 0.3;
 const BACKDROPS: usize = 4;
 /// Small things kept per album, artist or cover (Discord details, pictures, palettes).
 const METADATA_ENTRIES: usize = 2048;
+/// Songs after the current one on the timeline. About twenty times as many as its queue level shows at once.
+const AXIS_AHEAD: usize = 150;
 /// Artist pages kept for going back.
 const ARTIST_PAGES: usize = 32;
 
@@ -5619,7 +5920,7 @@ fn track_row(
     if ctx.offline && !ctx.downloads.playable(track.id) {
         ui.multiply_opacity(0.4);
     }
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     if hovered {
         // the app gets the song ready in case it is clicked (see `prepare_hovered`)
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(HOVERED_TRACK), track.id));
@@ -5831,19 +6132,19 @@ fn underline(ui: &egui::Ui, rect: egui::Rect) {
     ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(1.0_f32, look().text));
 }
 
-/// A song's title as a link to its album; returns the album when it was clicked.
-fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>) -> Option<Album> {
+/// A song's title as a link to its album; also returns the album when it was clicked.
+fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>) -> (egui::Response, Option<Album>) {
     let label = egui::Label::new(title).truncate();
     let Some(album) = track.and_then(album_of) else {
-        ui.add(label);
-        return None;
+        return (ui.add(label), None);
     };
     let resp = ui.add(label.sense(egui::Sense::click()));
     pointer_on_hover(&resp);
     if resp.hovered() {
         underline(ui, resp.rect);
     }
-    resp.clicked().then_some(album)
+    let clicked = resp.clicked();
+    (resp, clicked.then_some(album))
 }
 
 fn text_width(ui: &egui::Ui, text: impl Into<egui::WidgetText>) -> f32 {
@@ -6211,7 +6512,7 @@ fn media_card(
     let img = card_w - 32.0;
     let (rect, resp) = allocate_for(ui, egui::vec2(card_w, img + 74.0), st.id);
     pointer_on_hover(&resp);
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     // In the flood there is no card, and the cover begins where the texts and song rows do.
     let inset = if l.is_flooded { 0.0 } else { 16.0 };
     if hovered && !l.is_flooded {
@@ -6691,7 +6992,7 @@ mod debug_shot {
                 if let Some(open) = self.open_playlist.clone().filter(|o| !o.tracks.is_empty()) {
                     let kind = super::collection_kind(&open.uuid);
                     self.downloads.demo(&open.tracks[..open.tracks.len().min(5)], &[]);
-                    self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.clone() });
+                    self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.to_vec() });
                     let loading: Vec<(u64, f32)> = open.tracks.iter().skip(5).take(2).zip([0.62, 0.18]).map(|(t, f)| (t.id, f)).collect();
                     self.downloads.demo(&[], &loading);
                 }
@@ -6701,7 +7002,7 @@ mod debug_shot {
                 if let Some(open) = self.open_playlist.as_ref().filter(|o| !o.tracks.is_empty()) {
                     self.shot.started_play = true;
                     self.playing_from = Some(open.uuid.clone());
-                    self.queue = open.tracks.clone();
+                    self.queue = open.tracks.to_vec();
                     // `last`: from the last song of the playlist (autoplay)
                     let last = std::env::var("OXYTIDE_SHOT_REALPLAY").is_ok_and(|v| v == "last");
                     self.queue_jump(if last { self.queue.len() - 1 } else { 0 });
@@ -6713,7 +7014,7 @@ mod debug_shot {
                 self.shot.started_play = true;
                 let (uuid, tracks) = match &self.open_playlist {
                     _ if std::env::var("OXYTIDE_SHOT_PLAY").is_ok_and(|v| v == "liked") => (super::LIKED_UUID.to_string(), crate::demo::tracks_for("liked")),
-                    Some(open) => (open.uuid.clone(), open.tracks.clone()),
+                    Some(open) => (open.uuid.clone(), open.tracks.to_vec()),
                     None => (super::LIKED_UUID.to_string(), Vec::new()),
                 };
                 if !tracks.is_empty() {
@@ -6818,6 +7119,857 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_copies_no_songs_of_the_open_playlist() {
+        let of_a_frame = |songs| {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.open_songs(songs);
+            for _ in 0..5 {
+                test.frame(vec![]);
+            }
+            let before = test_app::allocations();
+            test.frame(vec![]);
+            test_app::allocations() - before
+        };
+        let (few, many) = (of_a_frame(100), of_a_frame(1100));
+        assert!(many < few + 100, "{few} allocations with 100 songs, {many} with 1100");
+    }
+
+    /// Plays songs whose streams break off, as the engine would report it.
+    struct Evening {
+        test: test_app::TestApp,
+        asked: std::sync::mpsc::Receiver<AudioCmd>,
+        said: std::sync::mpsc::Sender<AudioEv>,
+    }
+
+    impl Evening {
+        fn new(repeat: RepeatMode, songs: u64) -> Self {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            let (audio, asked, said) = Audio::watched();
+            test.app.audio = audio;
+            test.app.cfg.repeat = repeat;
+            test.app.play_tracks((1..=songs).map(test_app::song).collect(), 0, None);
+            Self { test, asked, said }
+        }
+
+        fn say(&mut self, events: Vec<AudioEv>) {
+            for event in events {
+                self.said.send(event).unwrap();
+            }
+            self.test.frame(vec![]);
+        }
+
+        /// The song that loads begins where it was to begin.
+        #[track_caller]
+        fn begins(&mut self) -> u64 {
+            let id = self.test.app.loading.expect("a song to load");
+            self.starts(id, false);
+            id
+        }
+
+        fn starts(&mut self, id: u64, auto: bool) {
+            let start = self.test.app.start_seek.filter(|_| !auto).unwrap_or(0.0);
+            self.say(vec![AudioEv::Started {
+                track: Box::new(test_app::song(id)),
+                duration: 200.0,
+                quality: String::new(),
+                auto,
+                fade: 0.0,
+                playing: auto || self.test.app.autoplay,
+                start,
+                codec: None,
+                rate: 44100,
+                channels: 2,
+                bits: None,
+                loudness: None,
+                out_rate: 44100,
+                out_format: String::new(),
+            }]);
+        }
+
+        fn plays_to(&mut self, position: f64) {
+            self.say(vec![AudioEv::Progress { position, duration: 200.0 }]);
+        }
+
+        fn breaks_off(&mut self, at: f64) {
+            self.say(vec![self.a_break(at, false)]);
+        }
+
+        fn loses_its_connection(&mut self, at: f64) {
+            self.say(vec![self.a_break(at, true)]);
+        }
+
+        fn a_break(&self, at: f64, is_lost: bool) -> AudioEv {
+            let track_id = self.test.app.current.as_ref().map_or(1, |track| track.id);
+            AudioEv::BrokeOff { track_id, at, message: "Playback failed: gone".into(), is_saved: false, is_lost }
+        }
+
+        /// The song that loads begins and breaks off, and so again.
+        fn is_given_up(&mut self) {
+            let id = self.begins();
+            self.breaks_off(50.0);
+            assert_eq!(self.begins(), id);
+            self.breaks_off(50.0);
+        }
+
+        /// The stream of the song that loads cannot be had.
+        fn is_refused(&mut self, is_lost: bool) {
+            let track_id = self.test.app.loading.expect("a song to load");
+            if is_lost {
+                self.test.events.send(Ev::Offline).unwrap();
+            }
+            self.test.events.send(Ev::StreamFailed { track_id, message: "none".into(), is_lost }).unwrap();
+            self.test.frame(vec![]);
+        }
+
+        /// How many songs in a row are given up until the music stops, at most ten.
+        fn broken(&mut self) -> usize {
+            for n in 0..10 {
+                if self.test.app.loading.is_none() {
+                    return n;
+                }
+                self.is_given_up();
+            }
+            10
+        }
+
+        /// The songs whose stream was asked for, for now and not ahead.
+        fn requests(&mut self) -> Vec<u64> {
+            std::iter::from_fn(|| self.test.commands.try_recv().ok())
+                .filter_map(|cmd| if let Cmd::ResolveTrack { track_id, preload: false } = cmd { Some(track_id) } else { None })
+                .collect()
+        }
+
+        /// What the engine is to load, from where, and whether it plays then.
+        fn loads(&mut self) -> Vec<(u64, f64, bool)> {
+            self.asked
+                .try_iter()
+                .filter_map(|cmd| if let AudioCmd::Load { track, start_at, play, .. } = cmd { Some((track.id, start_at, play)) } else { None })
+                .collect()
+        }
+
+        fn is_answered(&mut self, track_id: u64) {
+            self.test.events.send(Ev::Stream { track_id, info: crate::model::StreamInfo::default(), preload: false }).unwrap();
+            self.test.frame(vec![]);
+        }
+
+        fn waits(&mut self, secs: f32) {
+            self.test.frame(vec![]);
+            let by = Duration::from_secs_f32(secs);
+            self.test.app.silence.rewind(by);
+            if let Some((_, at)) = &mut self.test.app.toast {
+                *at = at.checked_sub(by).unwrap();
+            }
+            self.test.frame(vec![]);
+        }
+
+        fn message(&self) -> Option<&str> {
+            self.test.app.toast.as_ref().map(|(text, _)| text.as_str())
+        }
+
+        /// The song that plays, whether it is to play, whether play has to load it, and its place.
+        fn now(&self) -> (u64, bool, bool, f64) {
+            let app = &self.test.app;
+            (app.current.as_ref().unwrap().id, app.playing, app.finished, app.position)
+        }
+    }
+
+    #[test]
+    fn a_song_that_breaks_off_goes_on_at_its_place() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.plays_to(99.9);
+        evening.test.app.net.know_stream(1);
+        let since = evening.test.app.track_changed;
+        drop((evening.requests(), evening.loads()));
+
+        evening.breaks_off(100.0);
+        assert_eq!(evening.now(), (1, true, false, 100.0));
+        assert_eq!(evening.test.app.cfg.last_position, 100.0);
+        assert_eq!(evening.requests(), [1]);
+        assert!(!evening.test.app.net.knows_stream(1), "the address that broke off");
+        assert!(evening.test.app.toast.is_none() && evening.test.app.stream_failures == 0);
+        evening.is_answered(1);
+        assert_eq!(evening.loads(), [(1, 100.0, true)]);
+        evening.begins();
+        assert_eq!(evening.now(), (1, true, false, 100.0));
+        assert_eq!(evening.test.app.track_changed, since, "no new song has begun");
+
+        // each time ten seconds further on
+        for at in [110.0, 120.0, 130.0] {
+            evening.plays_to(at);
+            evening.breaks_off(at);
+            assert_eq!(evening.requests(), [1]);
+            evening.begins();
+            assert_eq!(evening.now(), (1, true, false, at));
+        }
+        evening.plays_to(139.9);
+        evening.breaks_off(139.9);
+        assert_eq!(evening.requests(), [2]);
+        assert_eq!((evening.now(), evening.test.app.stream_failures), ((2, true, false, 0.0), 1));
+        assert!(evening.test.app.toast.as_ref().unwrap().0.contains("gone"));
+    }
+
+    #[test]
+    fn a_song_that_goes_on_counts_as_one_that_was_heard_through() {
+        type Stop = fn(&mut Evening);
+        let stops: [(&str, Stop); 3] = [
+            ("a break", |evening| evening.breaks_off(59.0)),
+            ("another output", |evening| {
+                evening.test.app.pick_output("another".into());
+                evening.test.app.toggle_play();
+            }),
+            ("the output is gone", |evening| {
+                evening.say(vec![AudioEv::OutputFailed]);
+                evening.test.app.toggle_play();
+            }),
+        ];
+        let counted = |evening: &mut Evening, from| (from..200).find(|second| evening.test.app.listen.progress(f64::from(*second), 200.0));
+        for (what, stop) in stops {
+            let mut evening = Evening::new(RepeatMode::Off, 1);
+            evening.begins();
+            for second in 0..60 {
+                assert!(!evening.test.app.listen.progress(f64::from(second), 200.0));
+            }
+            evening.plays_to(59.0);
+            let since = evening.test.app.track_changed;
+            stop(&mut evening);
+            evening.begins();
+            assert_eq!(evening.now(), (1, true, false, 59.0), "{what}");
+            assert_eq!(evening.test.app.track_changed, since, "{what}");
+            assert_eq!(counted(&mut evening, 60), Some(100), "{what}");
+        }
+
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.test.app.pick_output("another".into());
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert_eq!(counted(&mut evening, 0), Some(100), "a song that had not begun");
+    }
+
+    #[test]
+    fn a_second_break_without_a_connection_waits_too() {
+        for repeat in [RepeatMode::Off, RepeatMode::One, RepeatMode::All] {
+            let mut evening = Evening::new(repeat, 3);
+            evening.test.app.downloads.save(&test_app::song(2), &[0; 100]);
+            evening.begins();
+            evening.loses_its_connection(100.0);
+            assert_eq!(evening.begins(), 1);
+            drop(evening.requests());
+            evening.test.app.net.know_stream(1);
+            evening.loses_its_connection(103.0);
+            assert_eq!((evening.now(), evening.requests()), ((1, false, true, 103.0), vec![]));
+            assert!(!evening.test.app.net.knows_stream(1), "the address that broke off");
+            assert_eq!((evening.test.app.loading, evening.test.app.stream_failures, evening.test.app.cfg.last_position), (None, 0, 103.0));
+            assert!(evening.test.app.toast.as_ref().unwrap().0.contains("connection"));
+
+            evening.test.app.offline = true;
+            evening.test.app.toggle_play();
+            assert_eq!((evening.now(), evening.requests()), ((1, true, false, 103.0), vec![1]));
+            evening.begins();
+            evening.plays_to(111.0);
+            evening.loses_its_connection(111.0);
+            assert_eq!(evening.now(), (1, false, true, 111.0));
+        }
+
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.loses_its_connection(100.0);
+        evening.begins();
+        evening.loses_its_connection(103.0);
+        evening.test.app.toggle_play();
+        evening.begins();
+        evening.plays_to(111.0);
+        evening.breaks_off(111.0);
+        assert_eq!(evening.now(), (2, true, false, 0.0), "now it is the stream, less than ten seconds further");
+    }
+
+    #[test]
+    fn the_last_song_that_is_given_up_keeps_its_place() {
+        for repeat in [RepeatMode::Off, RepeatMode::One] {
+            let mut evening = Evening::new(repeat, 1);
+            while !evening.test.app.finished {
+                evening.is_given_up();
+            }
+            assert_eq!((evening.now(), evening.test.app.cfg.last_position), ((1, false, true, 50.0), 50.0));
+            assert!(evening.test.app.toast.as_ref().unwrap().0.contains("gone"));
+            drop((evening.requests(), evening.loads()));
+            evening.test.app.toggle_play();
+            evening.is_answered(1);
+            assert_eq!((evening.requests(), evening.loads()), (vec![1], vec![(1, 50.0, true)]));
+            evening.begins();
+            evening.breaks_off(53.0);
+            assert_eq!(evening.requests(), [1], "with a try of its own");
+        }
+    }
+
+    #[test]
+    fn a_break_of_another_song_changes_nothing() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.plays_to(20.0);
+        drop(evening.requests());
+        evening.say(vec![AudioEv::BrokeOff { track_id: 9, at: 150.0, message: "gone".into(), is_saved: false, is_lost: false }]);
+        assert_eq!((evening.now(), evening.requests()), ((1, true, false, 20.0), vec![]));
+    }
+
+    #[test]
+    fn what_the_engine_said_before_it_lost_its_song_is_too_late() {
+        type Late = fn(&mut Evening);
+        let news: [(&str, Late); 5] = [
+            ("the next song begins", |evening| evening.starts(2, true)),
+            ("its place", |evening| evening.plays_to(0.1)),
+            ("it plays", |evening| evening.say(vec![AudioEv::Paused(false)])),
+            ("the end", |evening| evening.say(vec![AudioEv::Ended])),
+            ("a break", |evening| evening.breaks_off(41.0)),
+        ];
+        for (what, late) in news {
+            let mut evening = Evening::new(RepeatMode::Off, 3);
+            evening.begins();
+            evening.plays_to(40.0);
+            evening.test.app.pick_output("another".into());
+            drop((evening.requests(), evening.loads()));
+            late(&mut evening);
+            assert_eq!((evening.now(), evening.requests()), ((1, false, true, 40.0), vec![]), "{what}");
+            evening.test.app.toggle_play();
+            evening.is_answered(1);
+            assert_eq!((evening.requests(), evening.loads()), (vec![1], vec![(1, 40.0, true)]), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_waiting_song_that_is_chosen_anew_begins_at_its_start() {
+        type Choose = fn(&mut App);
+        let choices: [(&str, f64, Choose); 5] = [
+            ("in a list", 0.0, |app| app.play_tracks(vec![test_app::song(1), test_app::song(5)], 0, None)),
+            ("alone", 0.0, |app| app.play_single(test_app::song(1))),
+            ("in the queue", 0.0, |app| app.queue_jump(0)),
+            ("play", 100.0, App::toggle_play),
+            ("on the timeline", 70.0, |app| app.queue_jump_to(0, 70.0)),
+        ];
+        for (what, at, choose) in choices {
+            let mut evening = Evening::new(RepeatMode::Off, 3);
+            evening.begins();
+            evening.breaks_off(100.0);
+            evening.is_refused(true);
+            evening.test.app.offline = false;
+            drop((evening.requests(), evening.loads()));
+            choose(&mut evening.test.app);
+            assert_eq!(evening.now(), (1, true, false, at), "{what}");
+            evening.is_answered(1);
+            assert_eq!((evening.requests(), evening.loads()), (vec![1], vec![(1, at, true)]), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_output_that_fails_after_the_music_has_stopped_changes_nothing() {
+        let mut evening = Evening::new(RepeatMode::Off, 2);
+        evening.begins();
+        evening.plays_to(199.9);
+        evening.say(vec![AudioEv::Ended]);
+        evening.is_refused(false);
+        assert_eq!(evening.now(), (2, false, true, 0.0));
+        let since = evening.test.app.track_changed;
+        evening.say(vec![AudioEv::OutputFailed]);
+        evening.test.app.toggle_play();
+        assert_eq!(evening.begins(), 2);
+        assert!(evening.test.app.track_changed > since, "a song that never began is a new listen");
+
+        evening.plays_to(199.9);
+        evening.say(vec![AudioEv::Ended]);
+        evening.say(vec![AudioEv::OutputFailed]);
+        assert_eq!(evening.test.app.cfg.last_position, 0.0);
+        let since = evening.test.app.track_changed;
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert_eq!(evening.now(), (2, true, false, 0.0), "a song that is over starts again");
+        assert!(evening.test.app.track_changed > since);
+
+        evening.plays_to(50.0);
+        evening.breaks_off(50.0);
+        evening.is_refused(true);
+        let since = evening.test.app.track_changed;
+        evening.say(vec![AudioEv::OutputFailed]);
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert_eq!(evening.now(), (2, true, false, 50.0), "a song that waits keeps its place");
+        assert_eq!(evening.test.app.track_changed, since, "and its listen");
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_opened_is_dropped() {
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.begins();
+        evening.breaks_off(100.0);
+        evening.test.app.seek(199.9);
+        evening.say(vec![AudioEv::Error { message: "Playback failed: nothing there".into(), is_lost: false }]);
+        assert_eq!((evening.now(), evening.test.app.cfg.last_position), ((1, false, true, 0.0), 0.0));
+        drop((evening.requests(), evening.loads()));
+        evening.test.app.toggle_play();
+        evening.is_answered(1);
+        assert_eq!((evening.requests(), evening.loads()), (vec![1], vec![(1, 0.0, true)]));
+        let since = evening.test.app.track_changed;
+        evening.begins();
+        assert!(evening.test.app.track_changed > since, "it begins anew");
+        evening.breaks_off(5.0);
+        assert_eq!((evening.now(), evening.requests()), ((1, true, false, 5.0), vec![1]), "with a try of its own");
+
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.test.app.queue_jump_to(0, 40.0);
+        evening.is_refused(true);
+        assert_eq!((evening.now(), evening.test.app.cfg.last_position), ((1, false, true, 40.0), 40.0), "it is the connection");
+    }
+
+    #[test]
+    fn a_click_on_the_selected_output_does_nothing() {
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.begins();
+        evening.plays_to(40.0);
+        for device in ["", "another"] {
+            evening.test.app.cfg.output_device = device.into();
+            evening.asked.try_iter().for_each(drop);
+            evening.test.app.pick_output(device.into());
+            assert_eq!(evening.now(), (1, true, false, 40.0));
+            assert!(!evening.asked.try_iter().any(|cmd| matches!(cmd, AudioCmd::SetDevice(_))));
+            assert!(evening.test.app.toast.is_none());
+        }
+    }
+
+    #[test]
+    fn a_song_without_an_output_is_tried_first_without_a_connection_too() {
+        type Stop = fn(&mut Evening);
+        let stops: [(&str, Stop); 2] =
+            [("another output", |evening| evening.test.app.pick_output("another".into())), ("it is gone", |evening| evening.say(vec![AudioEv::OutputFailed]))];
+        for (what, stop) in stops {
+            let mut evening = Evening::new(RepeatMode::Off, 3);
+            evening.test.app.downloads.save(&test_app::song(2), &[0; 100]);
+            evening.begins();
+            evening.plays_to(40.0);
+            evening.test.app.offline = true;
+            stop(&mut evening);
+            drop(evening.requests());
+            evening.test.app.toggle_play();
+            assert_eq!((evening.now(), evening.requests()), ((1, true, false, 40.0), vec![1]), "{what}");
+            evening.is_refused(true);
+            assert_eq!(evening.now(), (1, false, true, 40.0), "{what}");
+            assert!(evening.test.app.toast.as_ref().unwrap().0.contains("connection"), "{what}");
+        }
+    }
+
+    #[test]
+    fn missing_sound_is_told_until_it_is_back() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.plays_to(40.0);
+        evening.say(vec![AudioEv::Fed { is_fed: false, ran_short: true }]);
+        evening.waits(2.0);
+        assert_eq!(evening.message(), None);
+        evening.waits(1.1);
+        assert_eq!(evening.message(), Some(WAITING));
+        for _ in 0..20 {
+            evening.waits(2.0);
+            assert_eq!(evening.message(), Some(WAITING), "as long as it takes");
+        }
+        assert!(evening.test.frame(vec![]).repaint >= Duration::from_millis(100), "it stands still");
+
+        evening.plays_to(40.2);
+        assert_eq!(evening.message(), Some(WAITING));
+        for position in [40.4, 40.6, 40.8, 41.0, 41.2] {
+            evening.waits(0.2);
+            evening.plays_to(position);
+        }
+        evening.waits(0.5);
+        assert_eq!(evening.message(), None, "it does not stay for the time of other messages");
+    }
+
+    #[test]
+    fn a_song_that_loads_is_told_like_one_that_runs_dry() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.waits(2.0);
+        assert_eq!(evening.message(), None);
+        evening.waits(1.1);
+        assert_eq!(evening.message(), Some(WAITING));
+        evening.test.app.queue_jump(1);
+        evening.waits(0.5);
+        evening.waits(1.5);
+        assert_eq!(evening.message(), None, "another song was picked");
+        evening.waits(1.1);
+        assert_eq!(evening.message(), Some(WAITING));
+
+        // the silence is as long as it is, whatever the app tries meanwhile
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.plays_to(40.0);
+        evening.say(vec![AudioEv::Fed { is_fed: false, ran_short: true }]);
+        evening.waits(1.0);
+        evening.breaks_off(40.1);
+        evening.waits(1.0);
+        evening.plays_to(40.05);
+        evening.begins();
+        evening.plays_to(40.1);
+        evening.waits(1.1);
+        assert_eq!(evening.message(), Some(WAITING));
+
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.test.app.downloads.save(&test_app::song(2), &[0; 100]);
+        evening.test.app.queue_jump(1);
+        evening.waits(3.5);
+        assert_eq!(evening.message(), None, "a saved song needs no connection");
+    }
+
+    #[test]
+    fn missing_sound_gives_way_to_other_messages() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.plays_to(40.0);
+        evening.say(vec![AudioEv::Fed { is_fed: false, ran_short: true }]);
+        evening.test.app.toast("Saved".into());
+        evening.waits(3.1);
+        assert_eq!(evening.message(), Some("Saved"));
+        evening.waits(0.6);
+        assert_eq!(evening.message(), Some(WAITING));
+        evening.test.app.toast("Saved".into());
+        evening.waits(1.0);
+        assert_eq!(evening.message(), Some("Saved"));
+        evening.waits(3.0);
+        assert_eq!(evening.message(), Some(WAITING), "it is still silent");
+
+        evening.breaks_off(40.0);
+        assert_eq!(evening.message(), Some(WAITING), "it is loaded again");
+        evening.is_refused(true);
+        assert!(evening.message().unwrap().contains("Can't go on"));
+        evening.waits(4.0);
+        assert_eq!(evening.message(), None);
+    }
+
+    #[test]
+    fn a_song_without_a_connection_waits_for_play() {
+        for by_the_engine in [false, true] {
+            for repeat in [RepeatMode::Off, RepeatMode::One, RepeatMode::All] {
+                let mut evening = Evening::new(repeat, 3);
+                evening.test.app.downloads.save(&test_app::song(2), &[0; 100]);
+                evening.begins();
+                evening.breaks_off(100.0);
+                if by_the_engine {
+                    evening.say(vec![AudioEv::Error { message: "Playback failed: nobody there".into(), is_lost: true }]);
+                } else {
+                    evening.is_refused(true);
+                }
+                evening.test.app.offline = true;
+                (0..3).for_each(|_| drop(evening.test.frame(vec![])));
+                assert_eq!(evening.now(), (1, false, true, 100.0));
+                assert_eq!((evening.test.app.loading, evening.test.app.queue_index, evening.test.app.stream_failures), (None, 0, 0));
+                assert_eq!(evening.test.app.cfg.last_position, 100.0);
+                assert!(evening.test.app.toast.as_ref().unwrap().0.contains("connection"));
+                drop((evening.requests(), evening.loads()));
+
+                // still nobody there
+                evening.test.app.toggle_play();
+                assert_eq!((evening.requests(), evening.now()), (vec![1], (1, true, false, 100.0)));
+                evening.is_refused(true);
+                assert_eq!(evening.now(), (1, false, true, 100.0));
+
+                evening.test.app.toggle_play();
+                evening.is_answered(1);
+                assert_eq!(evening.loads(), [(1, 100.0, true)]);
+                evening.begins();
+                assert_eq!(evening.now(), (1, true, false, 100.0));
+            }
+        }
+
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.begins();
+        evening.breaks_off(100.0);
+        evening.is_refused(true);
+        evening.test.app.offline = false;
+        evening.test.app.previous();
+        assert_eq!(evening.now(), (1, true, false, 0.0), "from its start");
+    }
+
+    #[test]
+    fn songs_like_the_last_one_do_not_take_the_place_of_one_that_waits() {
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.begins();
+        evening.breaks_off(100.0);
+        evening.is_refused(true);
+        evening.test.app.radio_for = Some(1);
+        evening.test.events.send(Ev::Radio { track_id: 1, tracks: vec![test_app::song(8)] }).unwrap();
+        evening.test.frame(vec![]);
+        assert_eq!((evening.now(), evening.test.app.queue.len()), ((1, false, true, 100.0), 2));
+    }
+
+    #[test]
+    fn without_a_stream_for_a_song_that_broke_off_the_next_one_comes() {
+        let mut evening = Evening::new(RepeatMode::Off, 2);
+        evening.begins();
+        evening.breaks_off(100.0);
+        evening.is_refused(false);
+        assert_eq!((evening.now(), evening.test.app.stream_failures), ((2, true, false, 0.0), 1));
+
+        // nothing comes after it
+        evening.begins();
+        evening.breaks_off(70.0);
+        evening.is_refused(false);
+        assert_eq!(evening.now(), (2, false, true, 0.0));
+        evening.test.app.toggle_play();
+        assert_eq!(evening.now(), (2, true, false, 0.0));
+    }
+
+    #[test]
+    fn the_user_decides_while_a_song_is_loaded_again() {
+        let again = || {
+            let mut evening = Evening::new(RepeatMode::Off, 3);
+            evening.begins();
+            evening.breaks_off(100.0);
+            drop((evening.requests(), evening.loads()));
+            evening
+        };
+        let mut evening = again();
+        evening.test.app.toggle_play();
+        evening.is_answered(1);
+        assert_eq!(evening.loads(), [(1, 100.0, false)]);
+        evening.begins();
+        assert_eq!(evening.now(), (1, false, false, 100.0), "a pause");
+
+        let mut evening = again();
+        evening.test.app.toggle_play();
+        evening.is_refused(true);
+        assert_eq!(evening.now(), (1, false, true, 100.0), "a pause without a connection");
+
+        let mut evening = again();
+        evening.test.app.seek(30.0);
+        evening.is_answered(1);
+        assert_eq!(evening.loads(), [(1, 30.0, true)]);
+        evening.begins();
+        evening.plays_to(45.0);
+        evening.breaks_off(45.0);
+        assert_eq!((evening.now(), evening.requests()), ((1, true, false, 45.0), vec![1]), "ten seconds after the seek");
+
+        let mut evening = again();
+        evening.test.app.seek(30.0);
+        evening.is_refused(true);
+        assert_eq!(evening.now(), (1, false, true, 30.0), "a seek without a connection");
+        evening.test.app.toggle_play();
+        assert_eq!(evening.now(), (1, true, false, 30.0));
+
+        type Skip = fn(&mut App);
+        let skips: [(&str, Skip); 2] = [("next", |app| app.advance(false)), ("another song", |app| app.queue_jump(1))];
+        for (what, skip) in skips {
+            let mut evening = again();
+            skip(&mut evening.test.app);
+            evening.is_answered(1);
+            assert_eq!((evening.now(), evening.loads()), ((2, true, false, 0.0), vec![]), "{what}");
+            evening.begins();
+            evening.breaks_off(5.0);
+            assert_eq!(evening.now(), (2, true, false, 5.0), "{what}: it has its own try");
+        }
+
+        let mut evening = again();
+        evening.test.app.logout();
+        evening.is_answered(1);
+        evening.breaks_off(100.0);
+        let app = &evening.test.app;
+        assert!(app.current.is_none() && app.loading.is_none() && app.resume.is_none() && !app.playing);
+        assert_eq!((evening.requests(), evening.loads()), (vec![], vec![]));
+
+        let mut evening = again();
+        evening.is_refused(true);
+        evening.test.app.logout();
+        evening.test.app.offline = false;
+        evening.test.app.play_tracks(vec![test_app::song(1)], 0, None);
+        assert_eq!(evening.now(), (1, true, false, 0.0), "the next user hears it from the start");
+        evening.begins();
+        evening.breaks_off(5.0);
+        assert_eq!((evening.now(), evening.test.app.stream_failures), ((1, true, false, 5.0), 0), "with a try of its own");
+    }
+
+    #[test]
+    fn a_saved_song_that_breaks_off_is_not_tried_again() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.say(vec![AudioEv::BrokeOff { track_id: 1, at: 100.0, message: "Playback failed: damaged".into(), is_saved: true, is_lost: false }]);
+        assert_eq!((evening.now(), evening.test.app.stream_failures), ((2, true, false, 0.0), 1));
+
+        // it was saved while it played from the net
+        evening.begins();
+        evening.test.app.downloads.save(&test_app::song(2), &[0; 100]);
+        drop((evening.requests(), evening.loads()));
+        evening.test.app.offline = true;
+        evening.breaks_off(100.0);
+        assert_eq!((evening.requests(), evening.loads()), (vec![], vec![(2, 100.0, true)]));
+    }
+
+    #[test]
+    fn the_next_song_is_fetched_only_once_the_broken_one_is_back() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.breaks_off(100.0);
+        evening.is_answered(1);
+        assert!(evening.test.app.preload.is_none(), "loading the song would throw it away");
+        evening.begins();
+        evening.test.frame(vec![]);
+        assert!(evening.test.app.preload.is_some_and(|(_, _, id)| id == 2));
+
+        let since = evening.test.app.track_changed;
+        evening.starts(2, true);
+        assert!(evening.test.app.track_changed > since && evening.test.app.broken.is_none(), "a new song has begun");
+    }
+
+    #[test]
+    fn play_loads_the_song_whenever_the_engine_has_none() {
+        type Stop = fn(&mut Evening);
+        let stops: [(&str, f64, Stop); 5] = [
+            ("the last song does not load", 0.0, |evening| {
+                evening.test.app.net.know_stream(1);
+                evening.is_refused(false);
+                assert!(!evening.test.app.net.knows_stream(1), "the address that did not work");
+            }),
+            ("nothing can be loaded", 0.0, |evening| {
+                evening.test.app.offline = true;
+                evening.test.app.start_current();
+            }),
+            ("the output is gone", 40.0, |evening| {
+                evening.begins();
+                evening.plays_to(40.0);
+                evening.say(vec![AudioEv::OutputFailed]);
+            }),
+            ("another output", 40.0, |evening| {
+                evening.begins();
+                evening.plays_to(40.0);
+                evening.test.app.pick_output("another".into());
+            }),
+            ("another output while it loads", 0.0, |evening| evening.test.app.pick_output("another".into())),
+        ];
+        for (what, at, stop) in stops {
+            let mut evening = Evening::new(RepeatMode::Off, 1);
+            stop(&mut evening);
+            assert_eq!((evening.now(), evening.test.app.loading), ((1, false, true, at), None), "{what}");
+            evening.test.app.offline = false;
+            drop(evening.requests());
+            evening.test.app.toggle_play();
+            assert_eq!((evening.now(), evening.requests()), ((1, true, false, at), vec![1]), "{what}");
+        }
+
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.begins();
+        evening.say(vec![AudioEv::Ended]);
+        evening.test.app.pick_output("another".into());
+        assert_eq!(evening.test.app.resume, None, "a song that is over begins anew");
+    }
+
+    #[test]
+    fn a_stream_that_always_breaks_off_is_given_up() {
+        for (repeat, songs) in [(RepeatMode::One, 1), (RepeatMode::One, 3), (RepeatMode::All, 1), (RepeatMode::All, 3), (RepeatMode::Off, 10)] {
+            let mut evening = Evening::new(repeat, songs);
+            assert_eq!(evening.broken(), 4, "{repeat:?}, {songs} songs");
+            assert_eq!(evening.requests().len(), 8, "{repeat:?}, {songs} songs");
+            let (_, plays, is_finished, at) = evening.now();
+            assert_eq!((plays, is_finished, at, evening.test.app.resume.is_some()), (false, true, 50.0, true));
+            assert!(evening.test.app.toast.as_ref().unwrap().0.contains("gone"));
+
+            // the user wants it all the same
+            evening.test.app.toggle_play();
+            assert!(evening.test.app.playing);
+            assert_eq!(evening.broken(), 4, "{repeat:?}, {songs} songs");
+        }
+    }
+
+    #[test]
+    fn a_break_now_and_then_does_not_stop_the_music() {
+        type Good = fn(&mut Evening, u64);
+        let goods: [(&str, Good, usize); 2] = [
+            (
+                "the app starts the next one",
+                |evening, _| {
+                    evening.begins();
+                    evening.say(vec![AudioEv::Ended]);
+                },
+                4,
+            ),
+            (
+                "the engine starts the next one",
+                |evening, id| {
+                    evening.begins();
+                    // far enough for the next one to be fetched
+                    evening.plays_to(50.0);
+                    evening.starts(id % 3 + 1, true);
+                    evening.breaks_off(50.0);
+                    evening.begins();
+                    evening.breaks_off(50.0);
+                },
+                3,
+            ),
+        ];
+        for (name, good, left) in goods {
+            let mut evening = Evening::new(RepeatMode::All, 3);
+            for round in 0..10 {
+                for is_good in [false, false, true] {
+                    let id = evening.test.app.loading.unwrap_or_else(|| panic!("{name}: silent in round {round}"));
+                    if is_good {
+                        good(&mut evening, id);
+                    } else {
+                        evening.is_given_up();
+                    }
+                }
+            }
+            assert_eq!(evening.broken(), left, "{name}");
+        }
+    }
+
+    #[test]
+    fn songs_that_break_off_and_songs_that_do_not_load_count_together() {
+        let mut evening = Evening::new(RepeatMode::All, 3);
+        for is_loaded in [true, false, true] {
+            if is_loaded {
+                evening.is_given_up();
+            } else {
+                evening.say(vec![AudioEv::Error { message: "Playback failed: nobody there".into(), is_lost: true }]);
+            }
+        }
+        assert_eq!(evening.broken(), 1);
+    }
+
+    #[test]
+    fn a_new_queue_and_a_new_user_have_all_tries() {
+        let mut evening = Evening::new(RepeatMode::All, 3);
+        assert_eq!(evening.broken(), 4);
+        evening.test.app.queue.clear();
+        evening.test.app.queue_all((1..=3).map(test_app::song).collect(), None);
+        assert_eq!(evening.broken(), 4);
+        evening.test.app.logout();
+        assert_eq!(evening.test.app.stream_failures, 0);
+    }
+
+    #[test]
+    fn a_break_does_not_get_in_the_way_of_another_song() {
+        let mut evening = Evening::new(RepeatMode::Off, 5);
+        evening.begins();
+        evening.test.app.queue_jump(3);
+        evening.asked.try_iter().for_each(drop);
+        evening.breaks_off(50.0);
+        assert_eq!((evening.test.app.loading, evening.test.app.stream_failures), (Some(4), 0));
+        assert!(!evening.asked.try_iter().any(|cmd| matches!(cmd, AudioCmd::Halt)), "it goes on loading");
+    }
+
+    #[test]
+    fn a_song_taken_out_stays_in_what_has_the_list_already() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.open_songs(4);
+        test.app.downloads.sign_in(1);
+        let open = test.app.open_playlist.clone().unwrap();
+        test.app.play_tracks(open.tracks.to_vec(), 0, None);
+        test.app.keep_collection("Morning", "Morning", None, open.tracks.to_vec());
+        test.app.push_history();
+        test.app.remove_from_open_playlist(&test_app::song(2), 1);
+
+        let ids = |tracks: &[Track]| tracks.iter().map(|track| track.id).collect::<Vec<u64>>();
+        let Some(Loc::Playlist(last)) = test.app.history.last() else { panic!("no page to go back to") };
+        assert_eq!(ids(&last.tracks), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.queue), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.downloads.collection("playlist", "Morning").unwrap().tracks), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.open_playlist.as_ref().unwrap().tracks), [1, 3, 4]);
+    }
+
+    #[test]
     fn a_click_on_the_title_opens_the_album_if_there_is_one() {
         let click = |track: &Track| {
             let ctx = egui::Context::default();
@@ -6829,7 +7981,7 @@ mod tests {
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0))), events, ..Default::default() };
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track)));
+                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track)).1);
                     });
                 });
             }

@@ -30,6 +30,7 @@ use crate::model::Track;
 use crate::transition::{self, Transition};
 #[cfg(test)]
 pub use decode::decode_some;
+pub use decode::{measure, read_all, Halt};
 
 /// Open a connection to where a track's bytes come from (see `stream::warm`).
 pub fn warm(source: &Source) {
@@ -40,12 +41,13 @@ pub fn warm(source: &Source) {
     }
 }
 #[cfg(test)]
-pub use decode::tests::wav as test_wav;
+pub use decode::tests::{he_aac as test_he_aac, mp4 as test_mp4, pieces as test_pieces, wav as test_wav};
 #[cfg(test)]
-pub use stream::tests::serve as test_server;
+pub use stream::tests::{break_off as test_broken_server, hush as test_silent_server, serve as test_server, NOBODY as TEST_NOBODY};
 use decode::Feed;
 pub use output::epoch;
 use output::{ClockSnap, MixCmd, MixEv, Output, Slot};
+use stream::{FED, HUNGRY};
 
 /// How loud a song is mastered (from TIDAL), for volume normalization.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -161,11 +163,29 @@ pub enum AudioEv {
     Timing { position: f64, audible_at: Instant },
     /// While the current track waits paused: how much of it is buffered (s), and whether all of it.
     Buffered { track_id: u64, secs: f64, complete: bool },
+    /// How loud a song is from the second `from` on (see `envelope`), as its decoder reads it: ahead of what
+    /// is heard, and for the next song before that plays.
+    Envelope { track_id: u64, from: f64, values: Vec<u8> },
+    /// Whether the streams that play are far enough ahead for others to load something too; true until told.
+    /// `ran_short`: one of them had been ahead and no longer is. A stream that has only begun, as after every
+    /// seek, says nothing about the connection.
+    Fed { is_fed: bool, ran_short: bool },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
+    /// The song is over.
     Ended,
+    /// The song that played has ended at `at`, before its end. `is_lost`: for lack of a connection.
+    BrokeOff { track_id: u64, at: f64, message: String, is_saved: bool, is_lost: bool },
     OutputFailed,
-    Error(String),
+    /// A song could not begin. `is_lost`: for lack of a connection.
+    Error { message: String, is_lost: bool },
+}
+
+impl AudioEv {
+    /// The window picks it up with its next frame, whenever that is: the position moves by itself there.
+    fn is_quiet(&self) -> bool {
+        matches!(self, Self::Progress { .. } | Self::Timing { .. } | Self::Buffered { .. } | Self::Envelope { .. })
+    }
 }
 
 /// Handle used by the UI thread.
@@ -200,6 +220,14 @@ impl Audio {
         Self { tx: mpsc::channel().0, rx }
     }
 
+    /// With what the app asks of it and what it reports.
+    #[cfg(test)]
+    pub fn watched() -> (Self, Receiver<AudioCmd>, Sender<AudioEv>) {
+        let (tx, asked) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        (Self { tx, rx }, asked, events)
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }
@@ -214,8 +242,7 @@ struct Events(Sender<AudioEv>);
 
 impl Events {
     fn send(&self, ev: AudioEv) {
-        // the position: the window shows it moving by itself and picks this up with its next frame
-        let quiet = matches!(ev, AudioEv::Progress { .. } | AudioEv::Timing { .. } | AudioEv::Buffered { .. });
+        let quiet = ev.is_quiet();
         let _ = self.0.send(ev);
         if quiet {
             crate::wake::nudge();
@@ -251,9 +278,19 @@ struct Deck {
     /// Its slot while the mixer does not have it: until its rate is picked, and for a next deck at
     /// another rate, until the current one has ended.
     held: Option<Slot>,
+    /// Its stream was far enough ahead for others to load something too.
+    was_ahead: bool,
 }
 
 impl Deck {
+    /// Whether its stream had been ahead and with this no longer is (see `Status::ahead`).
+    fn runs_short(&mut self, ahead: Option<(u64, bool)>) -> bool {
+        // before it is ready the decoder jumps in the stream, and what had arrived is gone
+        let Some((ahead, has_end)) = ahead.filter(|_| self.feed.status.ready().is_some()) else { return false };
+        self.was_ahead |= has_end || ahead >= FED;
+        self.was_ahead && !has_end && ahead < HUNGRY
+    }
+
     fn position(&self, rate: u32) -> f64 {
         let start = self.feed.status.ready().map_or(self.begin, |r| r.start);
         start + self.played.load(Ordering::Relaxed) as f64 / f64::from(rate)
@@ -331,6 +368,14 @@ struct Engine {
     last_buffered: Instant,
     /// The buffer last told (deck, s, complete): only news is sent (a new deck is news).
     told_buffer: Option<(u64, f64, bool)>,
+    /// As told last.
+    fed: bool,
+}
+
+/// `decks`: what each deck's stream has ahead; `None` while it is not open. Saved songs are left out.
+fn fed(was: bool, decks: &[Option<(u64, bool)>]) -> bool {
+    let all = |is: fn(u64) -> bool| decks.iter().all(|deck| deck.is_some_and(|(ahead, has_end)| has_end || is(ahead)));
+    all(|ahead| ahead >= FED) || (was && all(|ahead| ahead >= HUNGRY))
 }
 
 impl Engine {
@@ -354,6 +399,7 @@ impl Engine {
             start_at: None,
             last_buffered: Instant::now(),
             told_buffer: None,
+            fed: true,
         }
     }
 
@@ -417,7 +463,7 @@ impl Engine {
         let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), out_rate.clone(), producer);
         let played = Arc::new(AtomicU64::new(0));
         let slot = Slot::new(id, consumer, played.clone(), feed.status.clone(), self.level(req.loudness));
-        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None };
+        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None, was_ahead: false };
         (deck, slot)
     }
 
@@ -504,10 +550,7 @@ impl Engine {
         let rate = match self.output_at(want) {
             Ok(rate) => rate,
             Err(e) => {
-                let e = crate::http::describe(&e);
-                log::warn!("playback failed: {e}");
-                self.cur = None;
-                ev.send(AudioEv::Error(format!("Playback failed: {e}")));
+                self.fail_to_open(ev, &crate::http::describe(&e));
                 return;
             }
         };
@@ -532,6 +575,16 @@ impl Engine {
         self.send(MixCmd::Start(slot));
         if let Some(at) = self.start_at.take() {
             self.resume_at(at, rate);
+        }
+    }
+
+    /// There is no output for the current song.
+    fn fail_to_open(&mut self, ev: &Events, why: &str) {
+        log::warn!("playback failed: {why}");
+        let followed = self.cur.take().is_some_and(|cur| matches!(cur.announce, Some((true, ..))));
+        ev.send(AudioEv::Error { message: format!("Playback failed: {why}"), is_lost: false });
+        if followed {
+            ev.send(AudioEv::Ended);
         }
     }
 
@@ -591,18 +644,31 @@ impl Engine {
 
     /// Called every few milliseconds: decoder news, the mixer's events, transitions, progress.
     fn tick(&mut self, ev: &Events) {
+        self.tell_fed(ev);
         if self.output.as_ref().is_some_and(|o| o.broken.load(Ordering::Relaxed)) {
             log::warn!("audio output stopped responding");
+            self.collect(ev);
             self.release_output();
             ev.send(AudioEv::OutputFailed);
             return;
         }
-        let mut events = Vec::new();
-        if let Some(out) = &mut self.output {
-            while let Ok(e) = out.events.pop() {
-                events.push(e);
+        self.follow(ev, |engine| {
+            let mut events = Vec::new();
+            if let Some(out) = &mut engine.output {
+                while let Ok(e) = out.events.pop() {
+                    events.push(e);
+                }
             }
-        }
+            events
+        });
+        self.play_on(ev);
+    }
+
+    /// Does what the mixer's events ask for; `read` gets them.
+    fn follow(&mut self, ev: &Events, read: impl FnOnce(&mut Self) -> Vec<MixEv>) {
+        let events = read(self);
+        // after the events: a deck that has ended had handed over its rest before that
+        self.collect(ev);
         for e in events {
             match e {
                 MixEv::Done(slot) => {
@@ -646,7 +712,9 @@ impl Engine {
                 }
             }
         }
+    }
 
+    fn play_on(&mut self, ev: &Events) {
         // the next deck failed before it was needed
         if let Some(failed) = self.next.as_ref().filter(|n| n.feed.status.failed().is_some()).map(|n| n.req.track.id) {
             self.unqueue();
@@ -655,16 +723,26 @@ impl Engine {
         self.settle(ev);
         let Some(cur) = &mut self.cur else { return };
 
-        if let Some(e) = cur.feed.status.failed() {
-            let announced = cur.announce.is_none();
+        let announced = cur.announce.is_none();
+        let failed = cur.feed.status.failed();
+        // what has arrived of a song that has begun is still to be heard
+        let has_rest = announced && (self.paused || cur.played.load(Ordering::Relaxed) < cur.feed.status.written());
+        if let Some(failure) = failed.clone().filter(|_| !has_rest) {
             // the next song, taken over by the engine itself (see `MixEv::Ended`)
             let followed = matches!(cur.announce, Some((true, ..)));
+            let at = self.output.as_ref().map_or(cur.begin, |out| cur.position(out.rate));
+            let (track_id, is_saved) = (cur.req.track.id, matches!(cur.req.source, Source::Local(_)));
             self.cur = None;
             self.send(MixCmd::Clear);
             self.next = None;
-            ev.send(AudioEv::Error(format!("Playback failed: {e}")));
-            if announced || followed {
-                // it broke off in the middle, or the song before has ended: the app goes on
+            let message = format!("Playback failed: {}", failure.message);
+            if announced {
+                ev.send(AudioEv::BrokeOff { track_id, at, message, is_saved, is_lost: failure.is_lost });
+                return;
+            }
+            ev.send(AudioEv::Error { message, is_lost: failure.is_lost });
+            if followed {
+                // the song before has ended: the app goes on
                 ev.send(AudioEv::Ended);
             }
             return;
@@ -734,7 +812,7 @@ impl Engine {
                     self.last_buffered = Instant::now();
                     #[allow(clippy::cast_precision_loss, reason = "a ring holds a few hundred thousand frames")]
                     let secs = cur.feed.status.filled() as f64 / f64::from(deck_rate);
-                    let now = (cur.id, secs, cur.feed.status.finished());
+                    let now = (cur.id, secs, cur.feed.status.finished() || failed.is_some());
                     // a full (or stalled) buffer says nothing: a long pause stays quiet
                     if buffer_news(self.told_buffer, now) {
                         self.told_buffer = Some(now);
@@ -742,6 +820,33 @@ impl Engine {
                     }
                 }
             }
+        }
+    }
+
+    /// Pass on what the decoders have measured. Before anything that can drop a deck: it goes with the deck.
+    fn collect(&self, ev: &Events) {
+        for deck in self.cur.iter().chain(&self.next).chain(&self.fading) {
+            if let Some((from, values)) = deck.feed.status.take_measured() {
+                let track_id = deck.req.track.id;
+                log::debug!("loudness of {track_id} from {from:.2} s on: {} values", values.len());
+                ev.send(AudioEv::Envelope { track_id, from, values });
+            }
+        }
+    }
+
+    fn tell_fed(&mut self, ev: &Events) {
+        let streams = self.cur.iter_mut().chain(&mut self.next).filter(|deck| !matches!(deck.req.source, Source::Local(_)));
+        let mut ran_short = false;
+        let mut decks = Vec::with_capacity(2);
+        for deck in streams {
+            let ahead = deck.feed.status.ahead();
+            ran_short |= deck.runs_short(ahead);
+            decks.push(ahead);
+        }
+        let is_fed = fed(self.fed, &decks);
+        if is_fed != self.fed {
+            self.fed = is_fed;
+            ev.send(AudioEv::Fed { is_fed, ran_short: ran_short && !is_fed });
         }
     }
 
@@ -765,6 +870,7 @@ fn audio_thread(rx: &Receiver<AudioCmd>, ev: &Events, volume: f32, device: Strin
 }
 
 fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
+    engine.collect(ev);
     match cmd {
         AudioCmd::Load { source, codec, track, play, quality, start_at, loudness } => engine.load(Request { source, codec, track, quality, loudness }, play, start_at),
         AudioCmd::Preload { source, codec, track, quality, loudness } => engine.preload(Request { source, codec, track, quality, loudness }),
@@ -996,6 +1102,531 @@ fn startup_leaves_audio_devices_alone() {
     let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
     audio_thread(&rx, &Events(events), 1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, Normalize::Off);
     assert!(received.try_iter().next().is_none());
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+
+    fn request(track_id: u64, url: &str) -> Request {
+        let track = serde_json::from_value(serde_json::json!({ "id": track_id, "duration": 5 })).unwrap();
+        Request { source: Source::File(url.into()), codec: None, track, quality: String::new(), loudness: None }
+    }
+
+    fn engine() -> Engine {
+        let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
+        Engine::new(1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, Normalize::Off)
+    }
+
+    /// Plays `deck` to its end, as the mixer would, without any output.
+    fn hear(deck: &mut Deck) {
+        deck.out_rate.store(44_100, Ordering::Release);
+        let ring = &mut deck.held.as_mut().unwrap().ring;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < deadline && deck.feed.status.failed().is_none());
+            let is_over = deck.feed.status.finished();
+            match ring.pop() {
+                Ok(_) => {}
+                Err(_) if is_over => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    /// Song, first second and number of values of each piece.
+    fn told(events: &Receiver<AudioEv>) -> Vec<(u64, f64, usize)> {
+        events.try_iter().filter_map(|ev| if let AudioEv::Envelope { track_id, from, values } = ev { Some((track_id, from, values.len())) } else { None }).collect()
+    }
+
+    #[test]
+    fn loudness_does_not_wake_a_hidden_window() {
+        assert!(AudioEv::Envelope { track_id: 7, from: 0.0, values: vec![9; 100] }.is_quiet());
+        assert!(AudioEv::Progress { position: 1.0, duration: 2.0 }.is_quiet());
+        assert!(!AudioEv::Paused(true).is_quiet() && !AudioEv::Ended.is_quiet());
+    }
+
+    #[test]
+    fn every_deck_tells_the_loudness_of_its_own_song() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let mut engine = engine();
+        let [first, second, third] = [1.0, 2.0, 3.0].map(|secs| test_server(Arc::new(test_wav(44_100, secs)), true).0);
+        engine.load(request(2, &second), true, 0.0);
+        let (mut fading, slot) = engine.deck(request(1, &first), 0.0, None);
+        fading.held = Some(slot);
+        engine.fading.push(fading);
+        engine.preload(request(3, &third));
+        for deck in engine.fading.iter_mut().chain(&mut engine.cur).chain(&mut engine.next) {
+            hear(deck);
+        }
+        engine.collect(&tx);
+        let mut pieces = told(&events);
+        pieces.sort_by_key(|piece| piece.0);
+        assert_eq!(pieces, [(1, 0.0, 100), (2, 0.0, 200), (3, 0.0, 300)]);
+        engine.collect(&tx);
+        assert_eq!(told(&events), []);
+    }
+
+    #[test]
+    fn a_deck_that_goes_tells_what_it_has_measured() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let (url, _) = test_server(Arc::new(test_wav(44_100, 5.0)), true);
+        let mut engine = engine();
+        engine.load(request(7, &url), true, 0.0);
+        hear(engine.cur.as_mut().unwrap());
+        handle(AudioCmd::Seek(2.0), &mut engine, &tx);
+        assert_eq!(told(&events), [(7, 0.0, 500)]);
+
+        hear(engine.cur.as_mut().unwrap());
+        engine.preload(request(8, &url));
+        hear(engine.next.as_mut().unwrap());
+        handle(AudioCmd::ClearPreload, &mut engine, &tx);
+        assert_eq!(told(&events), [(7, 2.0, 300), (8, 0.0, 500)]);
+
+        engine.preload(request(9, &url));
+        hear(engine.next.as_mut().unwrap());
+        handle(AudioCmd::Stop, &mut engine, &tx);
+        assert_eq!(told(&events), [(9, 0.0, 500)]);
+    }
+
+    #[test]
+    fn a_deck_that_ends_while_the_events_are_read_loses_nothing() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let (url, _) = test_server(Arc::new(test_wav(44_100, 5.0)), true);
+        let mut engine = engine();
+        engine.load(request(7, &url), true, 0.0);
+        // what is measured before this is there to be collected too early
+        engine.follow(&tx, |engine| {
+            let deck = engine.cur.as_mut().unwrap();
+            hear(deck);
+            vec![MixEv::Ended { id: deck.id }]
+        });
+        assert!(engine.cur.is_none());
+        assert_eq!(told(&events), [(7, 0.0, 500)]);
+    }
+
+    #[test]
+    fn playback_is_fed_or_it_is_not() {
+        const MIB: u64 = 1024 * 1024;
+        for was in [true, false] {
+            assert!(fed(was, &[]));
+            assert_eq!(fed(was, &[Some((5 * MIB / 2, false))]), was);
+            assert!(!fed(was, &[Some((MIB, false))]));
+            assert!(fed(was, &[Some((3 * MIB, false))]));
+            assert!(fed(was, &[Some((100_000, true))]));
+            assert!(!fed(was, &[Some((4 * MIB, false)), Some((MIB, false))]));
+            assert!(!fed(was, &[Some((MIB, false)), Some((4 * MIB, false))]));
+            assert_eq!(fed(was, &[Some((4 * MIB, false)), Some((2 * MIB, false))]), was);
+            assert!(!fed(was, &[None]));
+            assert!(!fed(was, &[Some((0, true)), None]));
+        }
+    }
+
+    #[test]
+    fn news_about_the_supply_wakes_a_window_that_rests() {
+        assert!([true, false].iter().all(|is_fed| !AudioEv::Fed { is_fed: *is_fed, ran_short: false }.is_quiet()));
+    }
+
+    #[test]
+    fn only_a_stream_that_had_been_ahead_runs_short() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let told = || events.try_iter().filter_map(|ev| if let AudioEv::Fed { is_fed, ran_short } = ev { Some((is_fed, ran_short)) } else { None }).collect::<Vec<_>>();
+        let next = |engine: &mut Engine| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                engine.tell_fed(&tx);
+                let told = told();
+                if !told.is_empty() {
+                    return told;
+                }
+                assert!(Instant::now() < deadline, "nothing was told");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let wav = test_wav(44_100, 40.0);
+        let (url, ..) = test_silent_server(Some((wav.len(), wav[..4 * 1024 * 1024].to_vec())));
+        let mut engine = engine();
+        engine.load(request(7, &url), true, 0.0);
+        assert_eq!(next(&mut engine), [(false, false)], "a new song");
+        assert_eq!(next(&mut engine), [(true, false)]);
+        handle(AudioCmd::Seek(1.0), &mut engine, &tx);
+        assert_eq!(next(&mut engine), [(false, false)], "a seek");
+        assert_eq!(next(&mut engine), [(true, false)]);
+        let (silent, ..) = test_silent_server(None);
+        engine.preload(request(8, &silent));
+        assert_eq!(next(&mut engine), [(false, false)], "the next song");
+        // the first jump in a stream that is being opened
+        let opens = engine.next.as_mut().unwrap();
+        assert!(!opens.runs_short(Some((FED, false))) && !opens.runs_short(Some((0, false))));
+        handle(AudioCmd::ClearPreload, &mut engine, &tx);
+        assert_eq!(next(&mut engine), [(true, false)]);
+
+        let deck = engine.cur.as_mut().unwrap();
+        deck.out_rate.store(44_100, Ordering::Release);
+        let ring = &mut deck.held.as_mut().unwrap().ring;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while deck.feed.status.ahead().unwrap().0 >= HUNGRY {
+            assert!(Instant::now() < deadline);
+            if ring.pop().is_err() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(next(&mut engine), [(false, true)]);
+    }
+
+    #[test]
+    fn the_engine_tells_when_others_may_load() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let answers = |engine: &mut Engine| {
+            engine.tick(&tx);
+            events.try_iter().filter_map(|ev| if let AudioEv::Fed { is_fed, .. } = ev { Some(is_fed) } else { None }).collect::<Vec<_>>()
+        };
+        let mut engine = engine();
+        assert!(answers(&mut engine).is_empty());
+        let (silent, ..) = test_silent_server(None);
+        engine.load(request(7, &silent), true, 0.0);
+        assert_eq!(answers(&mut engine), [false]);
+        assert!(answers(&mut engine).is_empty());
+        handle(AudioCmd::Halt, &mut engine, &tx);
+        assert_eq!(answers(&mut engine), [true]);
+        assert!(answers(&mut engine).is_empty());
+        engine.preload(request(8, &silent));
+        assert_eq!(answers(&mut engine), [false]);
+        handle(AudioCmd::ClearPreload, &mut engine, &tx);
+        assert_eq!(answers(&mut engine), [true]);
+
+        // from disk, even if the file is not there; `tick` would open the sound card for one that is
+        let key = crate::download::crypto::Key::derive(&[1; 32], 1);
+        let saved = crate::download::Local { path: "/nowhere".into(), track_id: 9, key, segments: None };
+        engine.load(Request { source: Source::Local(saved), ..request(9, "") }, true, 0.0);
+        engine.tell_fed(&tx);
+        assert!(engine.fed);
+    }
+}
+
+/// The engine and its mixer, with a song whose server goes away in the middle.
+#[cfg(test)]
+mod broken_stream_tests {
+    use super::output::Listener;
+    use super::*;
+
+    const RATE: u32 = 44_100;
+    /// More than a ring holds.
+    const ARRIVES: f64 = 3.0;
+
+    struct Player {
+        engine: Engine,
+        listener: Listener,
+        tx: Events,
+        events: Receiver<AudioEv>,
+    }
+
+    fn request(track_id: u64, url: &str) -> Request {
+        let track = serde_json::from_value(serde_json::json!({ "id": track_id, "duration": 10 })).unwrap();
+        Request { source: Source::File(url.into()), codec: None, track, quality: String::new(), loudness: None }
+    }
+
+    fn breaks_off() -> String {
+        let wav = test_wav(RATE, 10.0);
+        test_broken_server(wav.len(), wav[..(ARRIVES * f64::from(RATE)) as usize * 4].to_vec())
+    }
+
+    fn good(seconds: f64) -> String {
+        test_server(Arc::new(test_wav(RATE, seconds)), true).0
+    }
+
+    impl Player {
+        fn new() -> Self {
+            let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
+            let mut engine = Engine::new(1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, Normalize::Off);
+            #[cfg(target_os = "linux")]
+            {
+                engine.rates.clock = Some((Some(server::Clock { default: RATE, allowed: Vec::new() }), Instant::now()));
+            }
+            let (output, listener) = Output::to_a_listener(RATE);
+            engine.output = Some(output);
+            let (tx, events) = mpsc::channel();
+            Self { engine, listener, tx: Events(tx), events }
+        }
+
+        /// Plays the song that breaks off for a second.
+        fn a_second_in() -> Self {
+            let mut player = Self::new();
+            player.engine.load(request(7, &breaks_off()), true, 0.0);
+            assert_eq!(player.until_told(), ["started 7"]);
+            let mut heard = 0;
+            player.until("a second was heard", |player| {
+                heard += player.listener.hear(441);
+                heard >= RATE as usize
+            });
+            player
+        }
+
+        /// The download has given up, and what had arrived waits in the ring.
+        fn given_up() -> Self {
+            let mut player = Self::a_second_in();
+            player.until_it_gives_up();
+            player
+        }
+
+        fn until_it_gives_up(&mut self) {
+            let status = self.engine.cur.as_ref().unwrap().feed.status.clone();
+            self.until("it gives up", |_| status.failed().is_some());
+        }
+
+        fn told(&mut self) -> Vec<String> {
+            self.engine.tick(&self.tx);
+            let name = |ev| match ev {
+                AudioEv::Started { track, .. } => Some(format!("started {}", track.id)),
+                AudioEv::BrokeOff { track_id: 7 | 8, at, is_saved: false, is_lost, .. } => {
+                    Some(format!("{} at {at:.1}", if is_lost { "lost" } else { "broke off" }))
+                }
+                AudioEv::Ended => Some("ended".into()),
+                AudioEv::Error { is_lost, .. } => Some(if is_lost { "lost".into() } else { "error".into() }),
+                AudioEv::PreloadFailed { track_id } => Some(format!("no {track_id}")),
+                _ => None,
+            };
+            self.events.try_iter().filter_map(name).collect()
+        }
+
+        #[track_caller]
+        fn until(&mut self, what: &str, mut holds: impl FnMut(&mut Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !holds(self) {
+                assert!(Instant::now() < deadline, "{what}");
+                assert_eq!(self.told(), [""; 0], "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[track_caller]
+        fn until_told(&mut self) -> Vec<String> {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let told = self.told();
+                if !told.is_empty() {
+                    return told;
+                }
+                assert!(Instant::now() < deadline, "nothing was told");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Listens until something is told; that and the seconds of music until then.
+        #[track_caller]
+        fn hear_on(&mut self) -> (Vec<String>, f64) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut heard = 0;
+            loop {
+                heard += self.listener.hear(441);
+                let told = self.told();
+                if !told.is_empty() {
+                    // the limiter looks ahead, so the last frames come a little later
+                    heard += self.listener.hear(441);
+                    return (told, heard as f64 / f64::from(RATE));
+                }
+                assert!(Instant::now() < deadline, "nothing was told after {heard} frames");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Neither a sound nor news for as long as it could take.
+        #[track_caller]
+        fn stays_quiet(&mut self) {
+            for _ in 0..200 {
+                assert_eq!(self.told(), [""; 0]);
+                assert_eq!(self.listener.hear(441), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn what_has_arrived_is_heard_before_a_song_is_given_up() {
+        let mut player = Player::given_up();
+        assert!(player.engine.cur.is_some());
+        let (told, heard) = player.hear_on();
+        assert_eq!(told, ["lost at 3.0"]);
+        assert!((heard - (ARRIVES - 1.0)).abs() < 0.05, "{heard} s after the first");
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn a_song_that_begins_in_the_middle_breaks_off_at_its_own_place() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &breaks_off()), true, 1.5);
+        assert_eq!(player.until_told(), ["started 7"]);
+        assert_eq!(player.hear_on().0, ["lost at 3.0"]);
+    }
+
+    #[test]
+    fn a_song_loaded_again_goes_on_where_the_sound_ended() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &breaks_off()), true, 0.0);
+        assert_eq!(player.until_told(), ["started 7"]);
+        let (told, before) = player.hear_on();
+        assert_eq!(told, ["lost at 3.0"]);
+        player.engine.load(request(7, &good(10.0)), true, ARRIVES);
+        assert_eq!(player.until_told(), ["started 7"]);
+        let (told, after) = player.hear_on();
+        assert_eq!(told, ["ended"]);
+        assert!((before + after - 10.0).abs() < 0.1, "{before} s and {after} s");
+    }
+
+    #[test]
+    fn a_place_the_server_does_not_give_any_more_is_a_break() {
+        let wav = test_wav(RATE, 10.0);
+        let (url, _) = crate::tidal::test_server::serve(|_| (403, String::new()));
+        let mut player = Player::new();
+        player.engine.load(request(7, &test_server(Arc::new(wav), true).0), true, 0.0);
+        assert_eq!(player.until_told(), ["started 7"]);
+        player.engine.cur.as_mut().unwrap().req.source = Source::File(url);
+        handle(AudioCmd::Seek(8.0), &mut player.engine, &player.tx);
+        assert_eq!(player.hear_on().0, ["broke off at 8.0"]);
+    }
+
+    #[test]
+    fn a_song_that_follows_goes_on_in_the_app_if_there_is_no_output() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &good(1.0)), true, 0.0);
+        assert_eq!(player.until_told(), ["started 7"]);
+        player.engine.cur.as_mut().unwrap().announce = Some((true, 0.0, true));
+        player.engine.fail_to_open(&player.tx, "no device");
+        assert_eq!(player.events.try_iter().map(|ev| matches!(ev, AudioEv::Ended)).collect::<Vec<_>>(), [false, true]);
+        assert!(player.engine.cur.is_none());
+    }
+
+    #[test]
+    fn the_next_song_does_not_begin_by_itself_when_one_breaks_off() {
+        let mut player = Player::a_second_in();
+        player.engine.preload(request(8, &good(5.0)));
+        player.until("the mixer has it", |player| player.engine.next.as_ref().is_some_and(|next| next.held.is_none()));
+        player.until_it_gives_up();
+        assert_eq!(player.hear_on().0, ["lost at 3.0"]);
+        assert!(player.engine.next.is_none());
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn a_seek_or_another_song_takes_the_place_of_the_rest() {
+        let mut player = Player::given_up();
+        player.listener.hear(441);
+        player.engine.cur.as_mut().unwrap().req.source = Source::File(good(3.0));
+        handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
+        let (told, heard) = player.hear_on();
+        assert_eq!(told, ["ended"]);
+        assert!((heard - 2.0).abs() < 0.05, "{heard}");
+        player.stays_quiet();
+
+        let mut player = Player::given_up();
+        player.listener.hear(441);
+        player.engine.load(request(8, &good(2.0)), true, 0.0);
+        assert_eq!(player.hear_on().0, ["started 8"]);
+        assert_eq!(player.hear_on().0, ["ended"]);
+
+        // the server is still not there
+        let mut player = Player::given_up();
+        handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
+        assert_eq!(player.hear_on().0, ["lost at 1.0"]);
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn a_paused_song_that_breaks_off_waits_for_play() {
+        let mut player = Player::a_second_in();
+        handle(AudioCmd::Pause, &mut player.engine, &player.tx);
+        // the ramp of the pause
+        player.listener.hear(1000);
+        player.until_it_gives_up();
+        player.stays_quiet();
+        handle(AudioCmd::Toggle, &mut player.engine, &player.tx);
+        let (told, heard) = player.hear_on();
+        assert_eq!(told, ["lost at 3.0"]);
+        assert!((heard - (ARRIVES - 1.0)).abs() < 0.05, "{heard} s after the pause");
+
+        // with nothing left to hear
+        let mut player = Player::a_second_in();
+        handle(AudioCmd::Pause, &mut player.engine, &player.tx);
+        player.listener.hear(1000);
+        player.engine.cur.as_mut().unwrap().req.source = Source::File(TEST_NOBODY.into());
+        handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
+        player.until_it_gives_up();
+        player.stays_quiet();
+        handle(AudioCmd::Toggle, &mut player.engine, &player.tx);
+        assert_eq!(player.hear_on().0, ["lost at 1.0"]);
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn a_song_that_never_began_is_given_up_at_once() {
+        for play in [true, false] {
+            let mut player = Player::new();
+            player.engine.load(request(7, TEST_NOBODY), play, 0.0);
+            assert_eq!(player.until_told(), ["lost"], "play: {play}");
+        }
+        let mut player = Player::a_second_in();
+        handle(AudioCmd::Pause, &mut player.engine, &player.tx);
+        player.engine.preload(request(8, TEST_NOBODY));
+        assert_eq!(player.until_told(), ["no 8"]);
+        assert!(player.engine.cur.is_some());
+    }
+
+    #[test]
+    fn a_song_was_not_broken_off_by_the_one_that_follows() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &good(1.0)), true, 0.0);
+        player.engine.preload(request(8, TEST_NOBODY));
+        assert_eq!(player.until_told(), ["started 7"]);
+        assert_eq!(player.hear_on().0, ["lost", "ended"]);
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn a_song_that_breaks_off_in_a_crossfade_is_gone_after_it() {
+        let mut player = Player::new();
+        player.engine.transition = Transition { mode: transition::TransitionMode::Crossfade, seconds: 2.0 };
+        let wav = test_wav(RATE, 10.0);
+        // half a second of it is left when the fade begins
+        let url = test_broken_server(wav.len(), wav[..RATE as usize * 4 / 2 * 17].to_vec());
+        player.engine.load(request(7, &url), true, 0.0);
+        player.engine.preload(request(8, &good(5.0)));
+        assert_eq!(player.until_told(), ["started 7"]);
+        player.until("the mixer has the next one", |player| player.engine.next.as_ref().is_some_and(|next| next.held.is_none()));
+        assert_eq!(player.hear_on().0, ["started 8"]);
+        assert_eq!(player.engine.fading.len(), 1);
+        for _ in 0..210 {
+            player.listener.hear(441);
+            assert_eq!(player.told(), [""; 0]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(player.engine.fading.is_empty());
+        assert_eq!(player.hear_on().0, ["ended"]);
+        assert!(!player.engine.active());
+    }
+
+    /// A jam starts a song once enough of it, or all there is, waits in the buffer.
+    #[test]
+    fn nothing_more_comes_from_a_stream_that_broke_off() {
+        let mut player = Player::new();
+        let wav = test_wav(RATE, 10.0);
+        let url = test_broken_server(wav.len(), wav[..RATE as usize].to_vec());
+        player.engine.load(request(7, &url), false, 0.0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let secs = loop {
+            player.engine.tick(&player.tx);
+            let complete = player.events.try_iter().find_map(|ev| if let AudioEv::Buffered { secs, complete: true, .. } = ev { Some(secs) } else { None });
+            if let Some(secs) = complete {
+                break secs;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(secs > 0.1 && secs < 0.3, "{secs}");
+    }
 }
 
 /// The latency of an output reading: as reported, or a buffer's length if nothing was (ns).

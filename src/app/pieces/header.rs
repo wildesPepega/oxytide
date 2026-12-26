@@ -40,7 +40,19 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Goes to the main view for a search, before it is decided which view this frame draws.
+    pub(in crate::app) fn search_from_detail(&mut self) {
+        if self.search_wanted && self.draws_detail() && self.shows_detail() && !self.rects.has_search {
+            // `find_search` has to see that there was a drawer.
+            let drawer = self.drawer;
+            self.go_search();
+            self.drawer = drawer;
+        }
+    }
+
     pub(super) fn find_search(&mut self, ctx: &egui::Context, placed: &[Placed]) {
+        let field = usable_search(placed, ctx.screen_rect().size());
+        self.rects.has_search = field.is_some();
         if !std::mem::take(&mut self.search_wanted) {
             return;
         }
@@ -49,10 +61,10 @@ impl App {
             return self.focus_search(ctx);
         }
         self.close_wall();
-        let id = if let Some(name) = usable_search(placed, ctx.screen_rect().size()) {
+        let id = if let Some(name) = field {
             piece_id(name).with(FIELD)
-        } else if self.shows_detail() {
-            self.go_search();
+        } else if self.draws_detail() {
+            // The field is in the main view, which comes with the next frame.
             return self.focus_search(ctx);
         } else {
             self.go_search();
@@ -78,9 +90,9 @@ impl App {
         let l = look();
         // One field drawn by hand: egui's own frame is switched off, so the
         // field never shows a second outline when it gets focus.
-        let in_detail = self.shows_detail();
+        let in_detail = self.draws_detail();
         let focused = ui.ctx().memory(|m| m.has_focus(search_id));
-        let hovered = ui.rect_contains_pointer(field);
+        let hovered = ui::is_pointed_at(ui, field);
         let border = if focused {
             egui::Stroke::new(1.5_f32, l.accent)
         } else if hovered {

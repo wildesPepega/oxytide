@@ -13,7 +13,7 @@ use crate::app::PlAction;
 use crate::model::{Lyrics, Playlist};
 use crate::theme::parts::Element;
 use crate::theme::read::{read, Design};
-use crate::theme::reader::{words_of, Word};
+use crate::theme::reader::Word;
 use crate::transition::TransitionMode;
 use crate::ui::icons;
 
@@ -187,17 +187,22 @@ impl Random {
 
     fn view(&mut self, view: &str, floods: bool, used: &mut BTreeSet<&'static str>) -> String {
         let (mut names, other): (Vec<String>, &[Element]) = if view == "main" {
-            (["content", "controls", "settings"].map(str::to_owned).into(), &[Element::Content, Element::Tabs, Element::Close])
+            let of_detail = &[Element::Content, Element::Relief, Element::Timeline, Element::Levels, Element::Tabs, Element::Close];
+            (["content", "controls", "settings"].map(str::to_owned).into(), of_detail)
         } else {
             (Vec::new(), &[Element::Content, Element::Nav])
         };
         for (word, element) in Element::WORDS {
-            for copy in 1..=2 {
+            let copies = if matches!(element, Element::Relief | Element::Timeline | Element::Levels) { 1 } else { 2 };
+            for copy in 1..=copies {
                 if !other.contains(element) && self.one_in(2) {
                     names.push(format!("{word}-{copy}"));
                     used.insert(word);
                 }
             }
+        }
+        if names.contains(&"timeline-1".to_owned()) && !names.contains(&"levels-1".to_owned()) {
+            names.push("levels-1".into());
         }
         if names.is_empty() {
             names.push("title".into());
@@ -281,7 +286,7 @@ fn a_hundred_odd_designs_can_be_drawn() {
                 test.app.current = None;
             }
             test.app.wall = Wall { is_open: random.one_in(2), t: random.pick(&[0.0, 0.5, 1.0]), ..Default::default() };
-            test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, "Alpha".into()), (99.0, "Beta".into())] });
+            test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (99.0, "Beta".into())] });
             let pointer = pos2(random.below(1 + test.window.x as usize) as f32, random.below(1 + test.window.y as usize) as f32);
             check(&test.press(pointer, PointerButton::Primary), &text);
             // Only now, or the click could sign out or change to the WinAMP look.
@@ -305,7 +310,8 @@ fn a_hundred_odd_designs_can_be_drawn() {
             assert!(full < 1.0 && width * height <= TEXTURE_LIMIT, "{full} of {width} x {height} in\n{text}");
         }
     }
-    let all: BTreeSet<&str> = words_of::<Element>().filter(|word| *word != "content").collect();
+    let all = Element::WORDS.iter().filter(|(_, element)| *element != Element::Content);
+    let all: BTreeSet<&str> = all.map(|(word, _)| *word).collect();
     assert_eq!(used, all);
     assert_eq!(accepted, 100);
     assert!(deep > 20, "only {deep} designs have several groups");

@@ -205,9 +205,9 @@ pub mod tests {
         for (name, keys) in cases {
             for key in ["columns", "rows"] {
                 let is_wide = key == "columns";
-                let of_detail = ["tabs-x", "close-x"].contains(&name.as_str());
+                let of_detail = ["relief-x", "timeline-x", "levels-x", "tabs-x", "close-x"].contains(&name.as_str());
                 let view = if of_detail { "detail" } else { "main" };
-                let rest = match name.as_str() { "content-x" => "cover-y", _ if of_detail => "lyrics-y", _ => "content" };
+                let rest = match name.as_str() { "content-x" => "cover-y", "timeline-x" => "levels", _ if of_detail => "lyrics-y", _ => "content" };
                 let between = if is_wide { " " } else { "\n" };
                 let [outer, inner] = [vec![rest, "bar"], vec![&name, "controls", "settings"]].map(|names| names.join(between));
                 let text = format!(

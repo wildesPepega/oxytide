@@ -72,6 +72,10 @@ pub enum Cmd {
         /// For the next track (preloading), not for immediate playback.
         preload: bool,
     },
+    /// Look up the smallest stream of a song, to measure its loudness.
+    ResolveEnvelope {
+        track_id: u64,
+    },
     Image(String),
     /// The pointer rests on a song: fetch its stream address and open a connection to where its
     /// bytes come from, so a click starts it at once.
@@ -183,10 +187,23 @@ pub enum Ev {
         info: StreamInfo,
         preload: bool,
     },
+    EnvelopeStream {
+        track_id: u64,
+        info: StreamInfo,
+    },
+    /// `is_refused`: TIDAL wants no more of these requests for now. `is_lost`: no answer came, or a part of
+    /// one, which says nothing about the song.
+    EnvelopeFailed {
+        track_id: u64,
+        is_refused: bool,
+        is_lost: bool,
+    },
     /// The stream of the track to play right now could not be fetched.
     StreamFailed {
         track_id: u64,
         message: String,
+        /// For lack of a connection.
+        is_lost: bool,
     },
     Image {
         url: String,
@@ -258,6 +275,7 @@ const PARALLEL_IMAGES: usize = 6;
 pub struct Net {
     tx: CmdSender<Cmd>,
     rx: Receiver<Ev>,
+    prepared: Prepared,
     _rt: Runtime,
 }
 
@@ -285,18 +303,35 @@ impl Net {
             prune_cover_cache();
             crate::cache::prune();
         });
+        let prepared = Prepared::default();
         #[cfg(debug_assertions)]
         if crate::demo::enabled() {
             rt.spawn(crate::demo::worker(cmd_rx, ev_tx));
-            return Ok(Self { tx: cmd_tx, rx: ev_rx, _rt: rt });
+            return Ok(Self { tx: cmd_tx, rx: ev_rx, prepared, _rt: rt });
         }
-        rt.spawn(worker(client, cmd_rx, cmd_tx.clone(), ev_tx));
+        rt.spawn(worker(client, cmd_rx, cmd_tx.clone(), ev_tx, prepared.clone()));
 
         Ok(Self {
             tx: cmd_tx,
             rx: ev_rx,
+            prepared,
             _rt: rt,
         })
+    }
+
+    /// The next request for the stream of this song gets a new address.
+    pub fn forget_stream(&self, track_id: u64) {
+        self.prepared.lock().remove(&track_id);
+    }
+
+    #[cfg(test)]
+    pub fn know_stream(&self, track_id: u64) {
+        self.prepared.put(track_id, StreamInfo::default());
+    }
+
+    #[cfg(test)]
+    pub fn knows_stream(&self, track_id: u64) -> bool {
+        self.prepared.get(track_id).is_some()
     }
 
     /// What was asked for comes out of the receiver, and only the sender answers.
@@ -305,7 +340,7 @@ impl Net {
         let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
         let (events, rx) = mpsc::channel();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        (Self { tx, rx, _rt: rt }, commands, events)
+        (Self { tx, rx, prepared: Prepared::default(), _rt: rt }, commands, events)
     }
 
     /// Answers whether the request was taken. If not, no event will ever come of it.
@@ -330,11 +365,11 @@ async fn worker(
     mut rx: CmdReceiver<Cmd>,
     tx: CmdSender<Cmd>,
     ev: Sender<Ev>,
+    prepared: Prepared,
 ) {
     let mut import_job = 0u64;
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
-    let prepared = Prepared::default();
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -350,6 +385,12 @@ async fn worker(
             // covers: from disk at once, downloads a few at a time; never behind other commands
             Cmd::Image(url) => {
                 tokio::spawn(fetch_image(client.http(), url, ev.clone(), images.clone()));
+                continue;
+            }
+            // takes no turn from the reads: a song to play may be waiting for one
+            Cmd::ResolveEnvelope { .. } => {
+                let (client, ev, prepared) = (client.clone(), ev.clone(), prepared.clone());
+                tokio::spawn(async move { read_only(client, cmd, ev, &prepared).await });
                 continue;
             }
             Cmd::ResolveTrack { .. }
@@ -384,6 +425,7 @@ async fn worker(
             }
             Cmd::LoadUser => load_user(&mut client, &ev).await,
             Cmd::ResolveTrack { .. }
+            | Cmd::ResolveEnvelope { .. }
             | Cmd::ResolveDownload { .. }
             | Cmd::LoadRewind { .. }
             | Cmd::LoadTrackInfo { .. }
@@ -554,7 +596,7 @@ async fn worker(
 #[derive(Clone, Default)]
 struct Prepared(Arc<std::sync::Mutex<HashMap<u64, (StreamInfo, std::time::Instant)>>>);
 
-const PREPARED_FOR: Duration = Duration::from_secs(60);
+pub const PREPARED_FOR: Duration = Duration::from_secs(60);
 const PREPARED_MAX: usize = 32;
 
 impl Prepared {
@@ -626,7 +668,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             Err(e) if crate::tidal::is_session_expired(&e) => {
                 let _ = ev.send(Ev::SessionExpired);
                 if !preload {
-                    let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()) });
+                    let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()), is_lost: false });
                 }
             }
             // the app tries again a little later
@@ -642,9 +684,19 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
                 if is_offline(&e) {
                     let _ = ev.send(Ev::Offline);
                 }
-                let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()) });
+                let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()), is_lost: is_cut_off(&e) });
             }
         },
+        // an expired session is left to the next request the user waits for
+        Cmd::ResolveEnvelope { track_id } => {
+            let _ = ev.send(match client.envelope_info(track_id).await {
+                Ok(info) => Ev::EnvelopeStream { track_id, info },
+                Err(e) => {
+                    log::debug!("no stream for the waveform of {track_id}: {}", crate::http::describe(&e));
+                    Ev::EnvelopeFailed { track_id, is_refused: crate::tidal::refusal(&e).is_some(), is_lost: is_cut_off(&e) }
+                }
+            });
+        }
         Cmd::LoadRewind { year } => match client.rewind(year).await {
             Ok(rewind) => {
                 crate::cache::write(&format!("rewind-{}", rewind.year), &rewind);
@@ -1216,6 +1268,14 @@ pub fn is_offline(error: &anyhow::Error) -> bool {
     error.chain().any(|e| e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout()))
 }
 
+/// Without a connection, or with one that broke off before the answer was complete.
+fn is_cut_off(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| {
+        let is_unanswered = e.downcast_ref::<reqwest::Error>().is_some_and(|e| !e.is_builder() && !e.is_redirect());
+        is_unanswered || e.downcast_ref::<serde_json::Error>().is_some_and(serde_json::Error::is_eof)
+    })
+}
+
 fn send_error(ev: &Sender<Ev>, error: &anyhow::Error) {
     send_failure(ev, error, Ev::Error);
 }
@@ -1250,6 +1310,171 @@ mod failure_tests {
         };
         assert!(matches!(&told(anyhow::anyhow!("no route"))[..], [Ev::TracksFailed { uuid, message }] if uuid == "a" && message == "no route"));
         assert!(matches!(&told(crate::tidal::SessionExpired.into())[..], [Ev::SessionExpired]));
+    }
+}
+
+#[cfg(test)]
+mod waveform_tests {
+    use super::{read_only, worker, Cmd, Ev, Prepared};
+    use crate::manifest::Source;
+    use crate::model::StreamInfo;
+    use crate::tidal::test_server::{client, playback_info, serve};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    fn answers(address: &str, prepared: &Prepared) -> Vec<Ev> {
+        let (sender, events) = mpsc::channel();
+        let mut client = client(address);
+        let tokens = sender.clone();
+        client.on_tokens(std::sync::Arc::new(move |new| {
+            let _ = tokens.send(Ev::Tokens(new));
+        }));
+        runtime().block_on(read_only(client, Cmd::ResolveEnvelope { track_id: 7 }, sender, prepared));
+        events.try_iter().collect()
+    }
+
+    #[test]
+    fn a_failed_stream_says_whether_the_connection_was_lost() {
+        let failure = |address: &str| {
+            let (sender, events) = mpsc::channel();
+            let resolve = Cmd::ResolveTrack { track_id: 7, preload: false };
+            runtime().block_on(read_only(client(address), resolve, sender, &Prepared::default()));
+            match events.try_iter().last() {
+                Some(Ev::StreamFailed { track_id: 7, is_lost, .. }) => is_lost,
+                _ => panic!("no failure"),
+            }
+        };
+        assert!(failure("http://127.0.0.1:1"));
+        assert!(!failure(&serve(|_| (404, "{}".into())).0));
+    }
+
+    #[test]
+    fn a_waveform_request_leaves_prepared_alone() {
+        let (audio, fetched) = serve(|_| (200, String::new()));
+        let low = Source::File(format!("{audio}/low.mp4"));
+        let (address, seen) = serve(move |_| (200, playback_info(&format!("{audio}/low.mp4"), "NONE")));
+        let best = Source::File("https://a.example/best.flac".into());
+        for known in [None, Some(best)] {
+            let prepared = Prepared::default();
+            if let Some(source) = known.clone() {
+                prepared.put(7, StreamInfo { source, ..StreamInfo::default() });
+            }
+            let told = answers(&address, &prepared);
+            assert!(matches!(&told[..], [Ev::EnvelopeStream { track_id: 7, info }] if info.source == low));
+            assert_eq!(prepared.get(7).map(|info| info.source), known);
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(fetched.lock().unwrap().is_empty(), "the connection was warmed");
+    }
+
+    #[test]
+    fn its_failure_is_silent() {
+        for (status, refused) in [(404, false), (500, false), (429, true), (403, true)] {
+            let (address, _) = serve(move |_| (status, "{}".into()));
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused, is_lost: false }] if *is_refused == refused), "{status}");
+        }
+        // a 403 can be about this song alone
+        for (body, refused) in [(r#"{"subStatus":4033}"#, false), (r#"{"subStatus":1002}"#, true)] {
+            let (address, _) = serve(move |_| (403, body.into()));
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused, is_lost: false }] if *is_refused == refused), "{body}");
+        }
+        // the sign-in is refused, and so is its renewal
+        let (address, seen) = serve(|line| if line.contains("/token") { (400, r#"{"error":"invalid_grant"}"#.into()) } else { (401, "{}".into()) });
+        let told = answers(&address, &Prepared::default());
+        assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false, is_lost: false }]));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_lost_connection_is_not_the_fault_of_the_song() {
+        let hangs_up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs_up_at = hangs_up.local_addr().unwrap();
+        std::thread::spawn(move || hangs_up.incoming().for_each(drop));
+        let (cut_off, _) = serve(|_| (200, r#"{"manifest": "#.into()));
+        for address in ["http://127.0.0.1:1".into(), format!("http://{hangs_up_at}"), cut_off] {
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false, is_lost: true }]), "{address}");
+        }
+        // an encrypted song, one without a stream, and an answer nobody can read
+        for body in [playback_info("https://a.example/a.mp4", "OLD_AES"), "{}".into(), "<html>".into()] {
+            let (address, _) = serve(move |_| (200, body.clone()));
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: false, is_lost: false }]));
+        }
+    }
+
+    #[test]
+    fn a_refused_renewal_counts_as_a_refusal() {
+        for status in [429, 403] {
+            let (address, seen) = serve(move |line| (if line.contains("/token") { status } else { 401 }, "{}".into()));
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: true, .. }]), "{status}");
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_song_after_a_silent_failure_still_tells_that_the_session_expired() {
+        let (address, _) = serve(|line| if line.contains("/token") { (400, "invalid_grant".into()) } else { (401, "{}".into()) });
+        let (client, prepared) = (client(&address), Prepared::default());
+        let (sender, events) = mpsc::channel();
+        runtime().block_on(async {
+            read_only(client.clone(), Cmd::ResolveEnvelope { track_id: 7 }, sender.clone(), &prepared).await;
+            read_only(client.clone(), Cmd::ResolveTrack { track_id: 7, preload: false }, sender, &prepared).await;
+        });
+        let told: Vec<Ev> = events.try_iter().collect();
+        assert!(matches!(&told[..], [Ev::EnvelopeFailed { is_refused: false, .. }, Ev::SessionExpired, Ev::StreamFailed { track_id: 7, .. }]));
+    }
+
+    #[test]
+    fn a_renewed_sign_in_is_still_saved() {
+        let (address, seen) = serve(|line| {
+            if line.contains("/token") {
+                (200, r#"{"access_token":"new","refresh_token":"next"}"#.into())
+            } else {
+                (401, "{}".into())
+            }
+        });
+        let told = answers(&address, &Prepared::default());
+        assert!(matches!(&told[..], [Ev::Tokens(new), Ev::EnvelopeFailed { is_refused: false, .. }] if new.access_token == "new" && new.refresh_token == "next"));
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_song_does_not_wait_for_waveforms() {
+        let gate = std::sync::Arc::new(std::sync::RwLock::new(()));
+        let closed = gate.write().unwrap();
+        let waiting = gate.clone();
+        let (address, seen) = serve(move |line| {
+            if line.contains("audioquality=LOW&") {
+                drop(waiting.read());
+            }
+            (200, playback_info("https://a.example/a.flac", "NONE"))
+        });
+        let (sender, events) = mpsc::channel();
+        let (commands, queue) = tokio::sync::mpsc::channel(64);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.spawn(worker(client(&address), queue, commands.clone(), sender, Prepared::default()));
+        for track_id in 0..super::PARALLEL_READS as u64 {
+            assert!(commands.try_send(Cmd::ResolveEnvelope { track_id }).is_ok());
+        }
+        let began = std::time::Instant::now();
+        while seen.lock().unwrap().len() < super::PARALLEL_READS {
+            assert!(began.elapsed() < Duration::from_secs(10), "the waveforms were not asked for");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(commands.try_send(Cmd::ResolveTrack { track_id: 100, preload: false }).is_ok());
+        assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Stream { track_id: 100, .. })));
+        drop(closed);
+        assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::EnvelopeStream { .. })));
+        rt.shutdown_background();
     }
 }
 
