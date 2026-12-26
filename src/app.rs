@@ -7060,18 +7060,26 @@ mod tests {
     #[test]
     fn a_break_now_and_then_does_not_stop_the_music() {
         type Good = fn(&mut Evening, u64);
-        let goods: [(&str, Good); 2] = [
-            ("the app starts the next one", |evening, id| {
-                evening.starts(id, false);
-                evening.say(vec![AudioEv::Ended { broke_off: false }]);
-            }),
-            ("the engine starts the next one", |evening, id| {
-                evening.starts(id, false);
-                evening.starts(id % 3 + 1, true);
-                evening.breaks_off();
-            }),
+        let goods: [(&str, Good, usize); 2] = [
+            (
+                "the app starts the next one",
+                |evening, id| {
+                    evening.starts(id, false);
+                    evening.say(vec![AudioEv::Ended { broke_off: false }]);
+                },
+                4,
+            ),
+            (
+                "the engine starts the next one",
+                |evening, id| {
+                    evening.starts(id, false);
+                    evening.starts(id % 3 + 1, true);
+                    evening.breaks_off();
+                },
+                3,
+            ),
         ];
-        for (name, good) in goods {
+        for (name, good, left) in goods {
             let mut evening = Evening::new(RepeatMode::All, 3);
             for round in 0..10 {
                 for is_good in [false, false, true] {
@@ -7084,6 +7092,7 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(evening.broken(), left, "{name}");
         }
     }
 
