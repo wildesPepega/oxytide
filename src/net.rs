@@ -1349,6 +1349,29 @@ mod waveform_tests {
     }
 
     #[test]
+    fn a_refused_renewal_counts_as_a_refusal() {
+        for status in [429, 403] {
+            let (address, seen) = serve(move |line| (if line.contains("/token") { status } else { 401 }, "{}".into()));
+            let told = answers(&address, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::EnvelopeFailed { track_id: 7, is_refused: true }]), "{status}");
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_song_after_a_silent_failure_still_tells_that_the_session_expired() {
+        let (address, _) = serve(|line| if line.contains("/token") { (400, "invalid_grant".into()) } else { (401, "{}".into()) });
+        let (client, prepared) = (client(&address), Prepared::default());
+        let (sender, events) = mpsc::channel();
+        runtime().block_on(async {
+            read_only(client.clone(), Cmd::ResolveEnvelope { track_id: 7 }, sender.clone(), &prepared).await;
+            read_only(client.clone(), Cmd::ResolveTrack { track_id: 7, preload: false }, sender, &prepared).await;
+        });
+        let told: Vec<Ev> = events.try_iter().collect();
+        assert!(matches!(&told[..], [Ev::EnvelopeFailed { is_refused: false, .. }, Ev::SessionExpired, Ev::StreamFailed { track_id: 7, .. }]));
+    }
+
+    #[test]
     fn a_renewed_sign_in_is_still_saved() {
         let (address, seen) = serve(|line| {
             if line.contains("/token") {
@@ -1364,9 +1387,12 @@ mod waveform_tests {
 
     #[test]
     fn a_song_does_not_wait_for_waveforms() {
-        let (address, seen) = serve(|line| {
+        let gate = std::sync::Arc::new(std::sync::RwLock::new(()));
+        let closed = gate.write().unwrap();
+        let waiting = gate.clone();
+        let (address, seen) = serve(move |line| {
             if line.contains("audioquality=LOW&") {
-                std::thread::sleep(Duration::from_secs(4));
+                drop(waiting.read());
             }
             (200, playback_info("https://a.example/a.flac", "NONE"))
         });
@@ -1379,11 +1405,12 @@ mod waveform_tests {
         }
         let began = std::time::Instant::now();
         while seen.lock().unwrap().len() < super::PARALLEL_READS {
-            assert!(began.elapsed() < Duration::from_secs(3), "the waveforms were not asked for");
+            assert!(began.elapsed() < Duration::from_secs(10), "the waveforms were not asked for");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(commands.try_send(Cmd::ResolveTrack { track_id: 100, preload: false }).is_ok());
-        assert!(matches!(events.recv_timeout(Duration::from_secs(3)), Ok(Ev::Stream { track_id: 100, .. })));
+        assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Stream { track_id: 100, .. })));
+        drop(closed);
         assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::EnvelopeStream { .. })));
         rt.shutdown_background();
     }

@@ -118,6 +118,13 @@ pub fn is_session_expired(error: &anyhow::Error) -> bool {
 #[error("refused by TIDAL")]
 pub struct Refused(pub u16);
 
+fn failed(status: reqwest::StatusCode, message: String) -> anyhow::Error {
+    match status.as_u16() {
+        refused @ (403 | 429) => anyhow::Error::new(Refused(refused)).context(message),
+        _ => anyhow!(message),
+    }
+}
+
 pub fn refusal(error: &anyhow::Error) -> Option<u16> {
     error.chain().find_map(|e| e.downcast_ref::<Refused>()).map(|refused| refused.0)
 }
@@ -244,7 +251,7 @@ impl TidalClient {
         ];
         let resp = self
             .http
-            .post(format!("{AUTH_URL}/device_authorization"))
+            .post(self.address(&format!("{AUTH_URL}/device_authorization")))
             .form(&form)
             .send()
             .await?;
@@ -266,7 +273,7 @@ impl TidalClient {
         ];
         let resp = self
             .http
-            .post(format!("{AUTH_URL}/token"))
+            .post(self.address(&format!("{AUTH_URL}/token")))
             .form(&form)
             .send()
             .await?;
@@ -328,7 +335,7 @@ impl TidalClient {
             {
                 return Err(anyhow::Error::new(SessionExpired));
             }
-            return Err(anyhow!("token refresh failed ({status}): {}", truncate(&body, 200)));
+            return Err(failed(status, format!("token refresh failed ({status}): {}", truncate(&body, 200))));
         }
         let tokens: Tokens = serde_json::from_str(&body).context("parsing refreshed tokens")?;
         if tokens.access_token.is_empty() {
@@ -386,11 +393,7 @@ impl TidalClient {
             }
             let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
             if !status.is_success() {
-                let message = format!("HTTP {status} for {url}: {}", truncate(&body, 200));
-                return Err(match status.as_u16() {
-                    refused @ (403 | 429) => anyhow::Error::new(Refused(refused)).context(message),
-                    _ => anyhow!(message),
-                });
+                return Err(failed(status, format!("HTTP {status} for {url}: {}", truncate(&body, 200))));
             }
             return serde_json::from_str(&body).context("invalid JSON response");
         }
@@ -409,7 +412,7 @@ impl TidalClient {
             let token = self.access();
             let mut req = self
                 .http
-                .request(method.clone(), url)
+                .request(method.clone(), self.address(url))
                 .header("Authorization", format!("Bearer {token}"));
             if !form.is_empty() {
                 req = req.form(form);
@@ -468,7 +471,7 @@ impl TidalClient {
             let token = self.access();
             let resp = self
                 .http
-                .get(format!("{API_URL}/playlists/{uuid}"))
+                .get(self.address(&format!("{API_URL}/playlists/{uuid}")))
                 .query(&[("countryCode", &cc)])
                 .header("Authorization", format!("Bearer {token}"))
                 .send()
@@ -513,7 +516,7 @@ impl TidalClient {
             let token = self.access();
             let mut req = self
                 .http
-                .request(method.clone(), format!("{OPENAPI_URL}{path}"))
+                .request(method.clone(), self.address(&format!("{OPENAPI_URL}{path}")))
                 .header("Authorization", format!("Bearer {token}"))
                 .header("x-tidal-client-version", CLIENT_VERSION)
                 .query(&[("countryCode", self.country_code.as_str())]);
@@ -571,7 +574,7 @@ impl TidalClient {
         // 2. upload the bytes (no authorization here)
         let put = self
             .http
-            .put(&href)
+            .put(self.address(&href))
             .header("content-md5", content_md5)
             .header("Content-Type", "image/jpeg")
             .timeout(Duration::from_secs(120))
@@ -1566,6 +1569,8 @@ pub mod test_server {
         let mut client = TidalClient::new("DE".into()).unwrap();
         client.set_tokens(&Tokens { access_token: "old".into(), refresh_token: "renewal".into(), ..Tokens::default() });
         client.server = Some(address.to_string());
+        // whatever still asks a real host ends up at the test server, too
+        client.http = reqwest::Client::builder().proxy(reqwest::Proxy::https(address).unwrap()).build().unwrap();
         client
     }
 
@@ -1605,6 +1610,45 @@ mod waveform_tests {
         assert!(error.to_string().contains("encrypted"), "{error}");
         assert_eq!(refusal(&error), None);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_test_client_reaches_the_test_server_only() {
+        let (address, seen) = serve(|_| (200, "{}".into()));
+        let mut client = client(&address);
+        client.user_id = Some(1);
+        assert!(wait(client.http().get("https://a.example/").send()).is_err());
+        assert!(seen.lock().unwrap()[0].starts_with("CONNECT a.example:443 "));
+        wait(async {
+            let _ = client.device_authorization().await;
+            let _ = client.poll_device_token("d").await;
+            let _ = client.set_liked(7, true).await;
+            let _ = client.playlist_state("u").await;
+            let _ = client.openapi(reqwest::Method::GET, "/artworks/a", None).await;
+        });
+        let asked: Vec<String> = seen.lock().unwrap()[1..].iter().map(|line| line.split([' ', '?']).take(2).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(asked, ["POST /v1/oauth2/device_authorization", "POST /v1/oauth2/token", "POST /v1/users/1/favorites/tracks", "GET /v1/playlists/u", "GET /v2/artworks/a"]);
+    }
+
+    #[test]
+    fn a_refused_renewal_is_a_refusal_and_a_rejected_one_is_not() {
+        for (status, name, body, refused) in [
+            (429, "429 Too Many Requests", "slow down", Some(429)),
+            (403, "403 Forbidden", "invalid_grant", Some(403)),
+            (400, "400 Bad Request", "no", None),
+            (500, "500 Internal Server Error", "", None),
+        ] {
+            let (address, _) = serve(move |_| (status, body.into()));
+            let error = wait(client(&address).refresh()).unwrap_err();
+            assert_eq!(refusal(&error), refused, "{status}");
+            assert_eq!(error.to_string(), format!("token refresh failed ({name}): {body}"));
+            assert!(!is_session_expired(&error));
+        }
+        for (status, body) in [(401, "no"), (400, "invalid_grant")] {
+            let (address, _) = serve(move |_| (status, body.into()));
+            let error = wait(client(&address).refresh()).unwrap_err();
+            assert!(is_session_expired(&error) && refusal(&error).is_none(), "{status}");
+        }
     }
 
     #[test]
