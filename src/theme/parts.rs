@@ -15,7 +15,7 @@ pub const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
 const NAME_SIZE: RangeInclusive<f32> = 1.0..=64.0;
 /// The background that is no colour.
 pub const FLOOD: &str = "flood";
-const PLAYHEAD: f32 = 0.34;
+pub const PLAYHEAD: f32 = 0.34;
 const PLAYHEAD_SHARES: RangeInclusive<f32> = 0.2..=0.5;
 
 words!(Element {
@@ -255,7 +255,7 @@ impl Piece {
     pub fn fills(&self, is_row: bool) -> bool {
         self.is_large(is_row)
             || match (self.element, &self.options) {
-                (Element::Relief, _) => true,
+                (Element::Relief | Element::Timeline, _) => true,
                 (Element::Cover, Options::Cover { size, .. }) => size.is_share(),
                 (Element::Search | Element::Seek, _) => !is_row,
                 _ => self.style.size == Some(TextSize::Fit),

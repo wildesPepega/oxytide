@@ -1,7 +1,5 @@
 //! One time axis for the songs of the queue: its zoom levels, the playhead and the waveform's bars.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "nothing draws the timeline yet"))]
-
 use std::collections::HashMap;
 
 use crate::envelope::Envelope;
@@ -379,7 +377,8 @@ impl View {
         self.bar_step() - 1.4
     }
 
-    fn shown(&self, now: &Now) -> f64 {
+    /// The time at the playhead.
+    pub fn shown(&self, now: &Now) -> f64 {
         self.shown.unwrap_or(now.time)
     }
 
@@ -407,6 +406,7 @@ impl View {
 
     /// `points`: how far the covers were dragged to the right. 0 keeps a moved row where it is for longer.
     /// Where the covers cannot be touched it does nothing.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the covers cannot be dragged yet"))]
     pub fn move_row(&mut self, points: f32, at: f64, axis: &Axis) {
         if !points.is_finite() || axis.spans.is_empty() || (points == 0.0 && self.moved_at.is_none()) {
             return;

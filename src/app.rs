@@ -39,6 +39,7 @@ use crate::pulse::Pulse;
 use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
+use crate::timeline::Axis;
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 #[cfg(test)]
 pub use pieces::covers_of_a_glide;
@@ -1525,6 +1526,42 @@ impl App {
         }
     }
 
+    /// Where the current song is in the order they play in.
+    fn place(&self) -> usize {
+        if self.shuffled() { self.shuffle_pos } else { self.queue_index }
+    }
+
+    /// The song at that place in the order they play in, and its index in the queue.
+    fn song_at(&self, place: usize) -> Option<(usize, &Track)> {
+        let index = if self.shuffled() { *self.shuffle_order.get(place)? } else { place };
+        Some((index, self.queue.get(index)?))
+    }
+
+    /// [`Self::place`] of the song that is heard: in a jam the room is at the next one before the engine is.
+    fn heard_place(&self) -> Option<usize> {
+        let current = self.current.as_ref()?;
+        let place = self.place();
+        let is_current = |place: &usize| self.song_at(*place).is_some_and(|(_, song)| song.id == current.id);
+        let nearest = || (0..self.queue.len()).filter(is_current).min_by_key(|other| other.abs_diff(place));
+        Some(place).filter(is_current).or_else(nearest)
+    }
+
+    /// The song before the current one, that one and up to [`AXIS_AHEAD`] after it, in the order they play in.
+    fn axis(&self) -> Axis {
+        let Some(current) = &self.current else { return Axis::default() };
+        let Some(place) = self.heard_place() else {
+            return Axis::new(&[(self.queue_index, current.id, self.duration)], 0);
+        };
+        let first = place.saturating_sub(1);
+        let songs: Vec<(usize, u64, f64)> = (first..place + 1 + AXIS_AHEAD)
+            .map_while(|at| {
+                let (index, song) = self.song_at(at)?;
+                Some((index, song.id, if at == place { self.duration } else { f64::from(song.duration) }))
+            })
+            .collect();
+        Axis::new(&songs, place - first)
+    }
+
     /// Put a track right after the current one (`next`) or at the end of the queue.
     fn queue_insert(&mut self, track: Track, next: bool) {
         if self.in_jam() {
@@ -1616,6 +1653,17 @@ impl App {
         }
         self.queue_index = idx;
         self.start_current();
+    }
+
+    /// Plays the song at `idx` from `at` seconds.
+    fn queue_jump_to(&mut self, idx: usize, at: f64) {
+        if self.in_jam() {
+            self.forget_pending_music();
+            return self.jam_jump_to(idx, at);
+        }
+        let Some(song) = self.queue.get(idx) else { return };
+        self.resume = Some((song.id, at));
+        self.queue_jump(idx);
     }
 
     fn rebuild_shuffle(&mut self, start: usize) {
@@ -4962,7 +5010,8 @@ impl App {
         self.prefetch_covers();
         // dialogs and open menus close by themselves
         let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !closes_itself {
+        let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escaped && !self.end_drag() && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
                 self.profile_menu_open = false;
             } else if self.drawer.is_some() {
@@ -5067,9 +5116,9 @@ impl App {
         if has_flood {
             ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
         }
-        let has_relief = self.shows_detail() && pieces::has_relief(view, ctx.screen_rect().width());
-        self.stage.is_open = has_relief;
-        if has_relief {
+        let has_stage = self.shows_detail() && pieces::has_stage(view, ctx.screen_rect().width());
+        self.stage.is_open = has_stage;
+        if has_stage {
             ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
         }
         let song = self.current.as_ref().map(|track| track.id);
@@ -5171,10 +5220,13 @@ impl App {
         self.status_toast(ctx);
         self.offline_pill(ctx);
 
+        let of_timeline = self.timeline_gap(ctx).filter(|_| has_stage);
         let interval = if self.playing && self.settings_open && self.settings_tab == SettingsTab::Equalizer {
             33
-        } else if self.playing && (self.now_open && !has_relief || self.drawer == Some(pieces::Drawer::Text)) {
+        } else if self.playing && (self.now_open && !has_stage || self.drawer == Some(pieces::Drawer::Text)) {
             16
+        } else if of_timeline.is_some() {
+            250
         } else if self.playing || self.login_busy || self.playlists_loading {
             150
         } else {
@@ -5182,8 +5234,8 @@ impl App {
         };
         let interval = Duration::from_millis(interval);
         let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
-        let of_relief = has_relief.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
-        ui::repaint_in(ctx, [of_flood, of_relief].into_iter().flatten().fold(interval, Duration::min));
+        let of_stage = has_stage.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
+        ui::repaint_in(ctx, [of_flood, of_stage, of_timeline].into_iter().flatten().fold(interval, Duration::min));
     }
 }
 
@@ -5207,6 +5259,8 @@ const LATE_COLORS: f32 = 0.3;
 const BACKDROPS: usize = 4;
 /// Small things kept per album, artist or cover (Discord details, pictures, palettes).
 const METADATA_ENTRIES: usize = 2048;
+/// Songs after the current one on the timeline. About twenty times as many as its queue level shows at once.
+const AXIS_AHEAD: usize = 150;
 /// Artist pages kept for going back.
 const ARTIST_PAGES: usize = 32;
 

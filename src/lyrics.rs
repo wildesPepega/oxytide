@@ -54,7 +54,6 @@ pub const CHANGE: f64 = 0.45;
 const WAY_IN: f32 = 6.0;
 
 /// How far the ribbon of lines has run at `time`. `starts[i]` is where line `i` begins on it.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing draws the timeline yet"))]
 pub fn ribbon_at(lines: &[Line], starts: &[f32], time: f64, font: f32) -> f32 {
     let place = |i: usize| starts.get(i).or(starts.last()).copied().unwrap_or(0.0);
     let sung = active_line(lines, time);
@@ -69,7 +68,6 @@ pub fn ribbon_at(lines: &[Line], starts: &[f32], time: f64, font: f32) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing draws the timeline yet"))]
 pub struct Placed {
     pub x: f32,
     pub stretch: f32,
@@ -95,7 +93,6 @@ fn moment(at: f64) -> f64 {
 ///
 /// A word stands where it is sung. Where that leaves no room, neighbours move aside together, by the least
 /// sum of squares (pool adjacent violators over the room that is wanted before each word).
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing draws the timeline yet"))]
 pub fn place(natural: &[f32], times: &[(f64, f64)], zoom: f32, space: f32) -> Vec<Placed> {
     let (zoom, space) = (size(zoom), size(space));
     let mut words: Vec<(f64, f64)> = Vec::with_capacity(natural.len());
@@ -120,7 +117,6 @@ pub fn place(natural: &[f32], times: &[(f64, f64)], zoom: f32, space: f32) -> Ve
 /// The zoom in points per second and the font size for word times.
 ///
 /// At the font size `zoom · fit` a word and its space end before the next word is sung for 95 % of the words.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing draws the timeline yet"))]
 pub fn word_fit(natural_at_100: &[f32], times: &[(f64, f64)], half_height: f32) -> (f32, f32) {
     let mut fits: Vec<f64> = natural_at_100
         .iter()

@@ -188,6 +188,7 @@ impl App {
             self.large_text = LargeText::default();
             self.lyrics_view.forget_layout();
             self.drawer_lyrics.forget_layout();
+            self.stage.ribbon = Default::default();
         }
         let screen = (ctx.pixels_per_point(), self.fonts.card.min(LARGEST_SIDE));
         let has_arrived = self.fonts.follow(&self.design, &self.themes.dir);

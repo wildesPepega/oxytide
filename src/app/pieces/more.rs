@@ -213,7 +213,7 @@ impl App {
         let settings = has_room(placed, LEAST, &element(Element::Settings));
         let settings_in_nav = !settings && nav_has(NavPart::Settings);
 
-        let tabs = detail::tabs_size(ui) * vec2(LEAST_TABS, 0.5);
+        let tabs = self.tabs_size(ui) * vec2(LEAST_TABS, 0.5);
         let tabs = |style: TabsStyle| has_room(in_detail_view, tabs, &|piece| piece.options == Options::Tabs(style));
         let column = has_room(in_detail_view, LEAST_QUEUE, &|piece| piece.options == Options::Lyrics(LyricsStyle::Column));
         let text = tabs(TabsStyle::Drawer) || column && tabs(TabsStyle::Switch);
@@ -260,7 +260,7 @@ impl App {
     pub(super) fn estimate(&mut self, ui: &Ui, cell: &Cell, room: Vec2) -> Vec2 {
         let What::Piece(piece) = &cell.what else { return Vec2::ZERO };
         let size = match (piece.element, &piece.options) {
-            (Element::Tabs, _) => detail::tabs_size(ui),
+            (Element::Tabs, _) => self.tabs_size(ui),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => {
                 let line = self.sung_line().into_iter().collect();
                 self.large_text.estimate(ui.ctx(), &family(piece.font()), points(piece), &[line])

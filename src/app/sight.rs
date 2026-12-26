@@ -161,7 +161,11 @@ mod tests {
     }
 
     fn open_relief(app: &mut App) {
-        let design = read("format = 2\nname = \"Test\"\n[detail]\nlayout = \"relief\"\n").unwrap();
+        open_detail(app, "relief");
+    }
+
+    fn open_detail(app: &mut App, layout: &str) {
+        let design = read(&format!("format = 2\nname = \"Test\"\n[detail]\nlayout = \"{layout}\"\n")).unwrap();
         (app.now_open, app.themes.found, app.cfg.theme) = (true, vec![("test".into(), Found::Design(Arc::new(design)))], "test".into());
         let cover = app.current.as_ref().unwrap().cover_url(750).unwrap();
         let texture = app.egui_ctx.as_ref().unwrap().load_texture("cover", ColorImage::example(), TextureOptions::LINEAR);
@@ -190,8 +194,10 @@ mod tests {
     #[test]
     fn nothing_moves_in_a_hidden_window_while_music_plays() {
         type Open = fn(&mut App);
-        let views: [(&str, Open); 5] = [
+        let views: [(&str, Open); 7] = [
             ("a relief", open_relief),
+            ("a timeline", |app| open_detail(app, "levels timeline")),
+            ("both", |app| open_detail(app, "relief levels timeline")),
             ("lyrics", |app| {
                 (app.now_open, app.info_for) = (true, Some(2));
                 app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (150.0, "Beta".into())] });

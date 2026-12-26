@@ -1,16 +1,17 @@
 //! What the detail view keeps from frame to frame: how far everything in it is on its way.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use eframe::egui::{Color32, TextureHandle, Vec2};
+use eframe::egui::{Color32, Pos2, Rangef, Rect, TextureHandle, Vec2};
 
+use super::ribbon::Ribbon;
 use crate::lyrics::smoothstep;
 use crate::model::Track;
 use crate::relief::Ladder;
 #[cfg(test)]
 use crate::relief::Cover;
 use crate::relief_gl::Painter;
-use crate::timeline;
+use crate::timeline::{self, Axis, Now, Span, Zooms};
 
 /// Belongs to one window.
 #[derive(Default)]
@@ -25,15 +26,20 @@ pub struct Stage {
     pub focus: f32,
     /// How far the cover of each song has risen.
     pub rise: HashMap<u64, f32>,
-    #[expect(dead_code, reason = "the timeline is not drawn yet")]
     pub view: timeline::View,
+    /// What `view` was asked last, unless there is no timeline.
+    pub scene: Option<Scene>,
+    pub grab: Option<Grab>,
+    pub ribbon: Ribbon,
     /// Whether the detail view asked for the next frame at once.
     pub moves: bool,
     /// The same of the frame before.
     pub asked: bool,
     /// The pass in which it was last drawn.
     pub pass: Option<u64>,
-    /// Whether this frame shows a view with a relief.
+    /// It was not drawn in the pass before this one.
+    pub opens: bool,
+    /// Whether this frame shows a view with a relief or a timeline.
     pub is_open: bool,
     /// The one in the middle in the last frame.
     pub song: Option<Track>,
@@ -49,12 +55,58 @@ pub struct Stage {
     pub drawn: Vec<(u64, Cover)>,
 }
 
+/// The timeline of one frame. `area` is where it lies; the `x` of [`timeline::View`] count from its left.
+pub struct Scene {
+    pub axis: Axis,
+    pub now: Now,
+    pub zooms: Zooms,
+    pub area: Rect,
+}
+
+impl Scene {
+    /// From where to where a song reaches in the window.
+    pub fn reach(&self, view: &timeline::View, span: &Span) -> Rangef {
+        let x = |time| self.area.left() + view.x_of(time, &self.now, self.zooms);
+        Rangef::new(x(span.start), x(span.start + span.length))
+    }
+
+    pub fn playhead(&self, view: &timeline::View) -> f32 {
+        self.area.left() + view.playhead_x(&self.now, self.zooms)
+    }
+
+    pub fn time_at(&self, view: &timeline::View, x: f32) -> f64 {
+        view.time_at(x - self.area.left(), &self.now, self.zooms)
+    }
+
+    pub fn far(&self, view: &timeline::View) -> f32 {
+        view.far(self.zooms)
+    }
+
+    /// The song that many places from the current one.
+    pub fn span(&self, away: i32) -> Option<&Span> {
+        self.axis.spans.get(self.axis.current.checked_add_signed(away as isize)?)
+    }
+}
+
+/// The mouse button went down on the timeline.
+pub struct Grab {
+    pub at: Pos2,
+    /// What lay there: a song's index in the queue, its id and the seconds into it.
+    pub on: Option<(usize, u64, f64)>,
+    /// Where a drag is on the axis, once it is one.
+    pub place: Option<f64>,
+    /// Where the pointer was then.
+    pub pointer: f32,
+}
+
 #[derive(Clone, Copy)]
 pub struct Goal {
     pub is_live: bool,
     pub mouse: Vec2,
     /// How much of the movement the user and the design want.
     pub amount: f32,
+    /// As in [`timeline::View::far`].
+    pub far: f32,
 }
 
 /// How near something is to its goal when it is there.
@@ -83,7 +135,7 @@ impl Stage {
     pub fn settle(&mut self, song: &Track, goal: Goal) {
         self.lie_flat(song, goal);
         self.rise.insert(song.id, self.live);
-        self.moves = self.is_moved_by_music(goal);
+        self.moves |= self.is_moved_by_music(goal);
     }
 
     /// There is nothing to see of the relief. It rises from there when there is.
@@ -94,7 +146,12 @@ impl Stage {
         self.rise.clear();
         self.passing.clear();
         self.song = Some(song.clone());
-        self.moves = false;
+    }
+
+    /// The part of [`Self::step`] that a timeline without a relief needs.
+    pub fn step_live(&mut self, dt: f32, goal: Goal) {
+        self.moves |= follow(&mut self.live, f32::from(goal.is_live), 3.2, dt, NEAR);
+        self.moves |= self.is_moved_by_music(goal);
     }
 
     /// Another song is the current one. It comes from the right if `is_later`.
@@ -118,8 +175,8 @@ impl Stage {
             moves |= follow(rise, if *id == song { self.live } else { 0.0 }, 3.6, dt, NEAR);
         }
         self.rise.retain(|id, rise| *id == song || *rise > 0.0);
-        // the mouse turns nothing that lies flat
-        if self.rise.values().any(|rise| *rise > 0.0) {
+        // the mouse turns nothing that lies flat, and in the row everything is tilted
+        if goal.far > 0.0 || self.rise.values().any(|rise| *rise > 0.0) {
             moves |= follow(&mut self.mouse.x, goal.mouse.x, 4.0, dt, NEAR);
             moves |= follow(&mut self.mouse.y, goal.mouse.y, 4.0, dt, NEAR);
         } else {
@@ -129,7 +186,7 @@ impl Stage {
         if self.focus == 0.0 {
             self.passing.clear();
         }
-        self.moves = moves || self.is_moved_by_music(goal);
+        self.moves |= moves || self.is_moved_by_music(goal);
     }
 
     fn is_moved_by_music(&self, goal: Goal) -> bool {
@@ -137,9 +194,33 @@ impl Stage {
     }
 
     /// The places that can be seen, the current one last, so that it lies on top.
-    pub fn places(&self) -> impl Iterator<Item = i32> {
-        let (first, last) = ((self.focus - REACH).ceil() as i32, (self.focus + REACH).floor() as i32);
-        (first..=last).filter(|away| *away != 0).chain((first <= 0 && last >= 0).then_some(0))
+    pub fn places(&self) -> Vec<i32> {
+        let mut places: BTreeSet<i32> = ((self.focus - REACH).ceil() as i32..=(self.focus + REACH).floor() as i32).collect();
+        if let Some(scene) = self.scene.as_ref().filter(|_| self.far() > 0.0) {
+            let seen = |away: &i32| scene.span(*away).is_some_and(|span| scene.reach(&self.view, span).intersects(scene.area.x_range()));
+            let current = scene.axis.current as i32;
+            places.extend((-current..scene.axis.spans.len() as i32 - current).filter(seen));
+        }
+        let has_current = places.remove(&0);
+        places.into_iter().chain(has_current.then_some(0)).collect()
+    }
+
+    /// As in [`timeline::View::far`], 0 without a timeline.
+    pub fn far(&self) -> f32 {
+        self.scene.as_ref().map_or(0.0, |scene| scene.far(&self.view))
+    }
+
+    /// As in [`timeline::View::nearness`], 1 without a timeline.
+    pub fn nearness(&self) -> f32 {
+        self.scene.as_ref().map_or(1.0, |scene| self.view.nearness(scene.zooms))
+    }
+
+    /// The middle of the song `away` places from the current one in the window and how wide it is, if it is
+    /// this `song`.
+    pub fn on_axis(&self, away: i32, song: u64) -> Option<(f32, f32)> {
+        let scene = self.scene.as_ref()?;
+        let reach = scene.reach(&self.view, scene.span(away).filter(|span| span.id == song)?);
+        Some((reach.center(), reach.span()))
     }
 
     pub fn passing(&self, away: i32) -> Option<&Track> {
@@ -164,7 +245,7 @@ mod tests {
     use super::*;
     use crate::app::test_app::song;
 
-    const PLAYS: Goal = Goal { is_live: true, mouse: Vec2::ZERO, amount: 1.0 };
+    const PLAYS: Goal = Goal { is_live: true, mouse: Vec2::ZERO, amount: 1.0, far: 0.0 };
     const RESTS: Goal = Goal { is_live: false, ..PLAYS };
 
     fn stage(goal: Goal) -> Stage {
@@ -173,15 +254,20 @@ mod tests {
         stage
     }
 
+    fn frame(stage: &mut Stage, goal: Goal) {
+        stage.begin_frame();
+        stage.step(1.0 / 60.0, goal);
+    }
+
     fn steps(stage: &mut Stage, seconds: f32, goal: Goal) {
         for _ in 0..(seconds * 60.0) as u32 {
-            stage.step(1.0 / 60.0, goal);
+            frame(stage, goal);
         }
     }
 
     /// Where the covers are seen, from the middle of the view.
     fn seen(stage: &Stage) -> Vec<(i32, f32)> {
-        stage.places().map(|away| (away, away as f32 - stage.focus)).collect()
+        stage.places().into_iter().map(|away| (away, away as f32 - stage.focus)).collect()
     }
 
     #[test]
@@ -255,10 +341,10 @@ mod tests {
     fn without_movement_only_the_mouse_moves_it() {
         let calm = Goal { amount: 0.0, ..PLAYS };
         let mut stage = stage(calm);
-        stage.step(1.0 / 60.0, calm);
+        frame(&mut stage, calm);
         assert!(!stage.moves);
         let turned = Goal { mouse: Vec2::new(1.0, -0.5), ..calm };
-        stage.step(1.0 / 60.0, turned);
+        frame(&mut stage, turned);
         assert!(stage.moves && stage.mouse.x > 0.0 && stage.mouse.x < 1.0);
         steps(&mut stage, 3.0, turned);
         assert_eq!((stage.mouse, stage.moves), (turned.mouse, false));
@@ -268,7 +354,28 @@ mod tests {
     fn the_mouse_over_a_flat_cover_costs_no_frames() {
         let mut stage = stage(RESTS);
         let turned = Goal { mouse: Vec2::new(1.0, -0.5), ..RESTS };
-        stage.step(1.0 / 60.0, turned);
+        frame(&mut stage, turned);
         assert_eq!((stage.mouse, stage.moves), (turned.mouse, false));
+    }
+
+    #[test]
+    fn the_mouse_turns_the_flat_covers_of_the_row() {
+        let mut stage = stage(RESTS);
+        let turned = Goal { mouse: Vec2::new(1.0, -0.5), far: 1.0, ..RESTS };
+        frame(&mut stage, turned);
+        assert!(stage.moves && stage.mouse.x > 0.0 && stage.mouse.x < 1.0);
+        steps(&mut stage, 3.0, turned);
+        assert_eq!((stage.mouse, stage.moves), (turned.mouse, false));
+    }
+
+    #[test]
+    fn a_frame_that_already_moves_goes_on_moving() {
+        let mut stage = stage(RESTS);
+        stage.begin_frame();
+        stage.moves = true;
+        stage.step(1.0 / 60.0, RESTS);
+        assert!(stage.moves, "the timeline has asked for the next frame");
+        stage.settle(&song(2), RESTS);
+        assert!(stage.moves);
     }
 }

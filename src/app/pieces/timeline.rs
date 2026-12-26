@@ -1,0 +1,1079 @@
+//! The timeline of the detail view: the waveforms and lyrics of the queue on one axis, and its three levels.
+
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::emath::{lerp, GuiRounding as _};
+use eframe::egui::epaint::TextShape;
+use eframe::egui::text::{LayoutJob, TextWrapping};
+use eframe::egui::{
+    self, pos2, vec2, Color32, Event, FontId, Galley, Id, Mesh, MouseWheelUnit, Painter, Pos2, Rangef, Rect, Sense, TextFormat, Vec2,
+};
+
+use super::ribbon::{self, Places};
+use super::stage::{Goal, Grab, Scene};
+use super::Want;
+use crate::app::sight::pace;
+use crate::app::App;
+use crate::lyrics::{active_line, ribbon_at, smoothstep};
+use crate::model::format_duration;
+use crate::theme::layout::{inside, Drawing, Placed, What};
+use crate::theme::parts::{Element, Options, Piece, PLAYHEAD};
+use crate::theme::read::has;
+use crate::theme::{file_look, look};
+use crate::timeline::{bars, zooms, Axis, Level, Now, Wish};
+use crate::ui;
+
+/// How far above and below its area it draws.
+pub const REACH: f32 = 24.0;
+const LEVELS: [(&str, Level); 3] = [("Queue", Level::Queue), ("Song", Level::Song), ("Lyrics", Level::Lyrics)];
+/// Of the window's height, on the lyrics level and on the queue level.
+const HALF: RangeInclusive<f32> = 0.135..=0.105;
+const BAND: Color32 = Color32::from_black_alpha(0x38);
+/// Between two songs.
+const GAP: f32 = 2.0;
+/// Of the time and the titles.
+const TEXT: f32 = 15.0;
+/// A song narrower than this has no title.
+const LEAST_TITLE: f32 = 24.0;
+/// How much smaller a long title gets before it is cut.
+const SMALLEST_TITLE: f32 = 0.7;
+/// egui lays out all letters of a text before it cuts it.
+const LONGEST_TITLE: usize = 200;
+/// How far around the playhead the bars jump with the kick drum.
+const BUMP_REACH: f32 = 70.0;
+/// The lyrics can be seen above the first nearness, and all of them from the second one on.
+const LYRICS_SEEN: (f32, f32) = (0.55, 0.78);
+/// Between the playhead and the sung line.
+const BEFORE_LINE: f32 = 14.0;
+/// egui counts a notch of a mouse wheel as less.
+const NOTCH: f32 = 100.0;
+/// The end of a song is no place to start it from.
+const BEFORE_END: f64 = 0.5;
+
+/// The seconds between two frames while nothing moves but the song.
+const FRAME_GAPS: RangeInclusive<f32> = 1.0 / 60.0..=0.25;
+
+fn labels() -> [&'static str; 3] {
+    LEVELS.map(|(label, _)| label)
+}
+
+pub fn levels_size(ui: &egui::Ui) -> Vec2 {
+    ui::segmented_size(ui, &labels())
+}
+
+/// A filled rectangle with soft edges on the left and right, so that it can move by less than a pixel.
+fn strip(mesh: &mut Mesh, x: Rangef, y: Rangef, color: Color32, pixel: f32) {
+    let soft = pixel.min(x.span()) / 2.0;
+    let color = color.gamma_multiply((x.span() / pixel).min(1.0));
+    let first = mesh.vertices.len() as u32;
+    let edges = [(x.min - soft, Color32::TRANSPARENT), (x.min + soft, color), (x.max - soft, color), (x.max + soft, Color32::TRANSPARENT)];
+    for (x, color) in edges {
+        mesh.colored_vertex(pos2(x, y.min), color);
+        mesh.colored_vertex(pos2(x, y.max), color);
+    }
+    for corner in [0, 2, 4].map(|corner| first + corner) {
+        mesh.add_triangle(corner, corner + 1, corner + 2);
+        mesh.add_triangle(corner + 2, corner + 1, corner + 3);
+    }
+}
+
+/// One row of text that begins at `at` on its baseline and is scaled from there. egui would put it on whole pixels.
+fn draw_text(painter: &Painter, galley: &Galley, at: Pos2, scale: Vec2, color: Color32) {
+    let Some(baseline) = galley.rows.first().and_then(|row| row.glyphs.first()).map(|glyph| glyph.pos.y) else { return };
+    let place = |pos: Pos2| at + vec2(pos.x, pos.y - baseline) * scale;
+    let mut galley = galley.clone();
+    for row in &mut galley.rows {
+        for vertex in &mut row.visuals.mesh.vertices {
+            vertex.pos = place(vertex.pos);
+        }
+        let bounds = row.visuals.mesh_bounds;
+        row.visuals.mesh_bounds = Rect::from_min_max(place(bounds.min), place(bounds.max));
+    }
+    galley.mesh_bounds = Rect::from_min_max(place(galley.mesh_bounds.min), place(galley.mesh_bounds.max));
+    painter.add(TextShape::new(Pos2::ZERO, Arc::new(galley), color).with_override_text_color(color));
+}
+
+fn lay_out(painter: &Painter, text: &str, font: FontId) -> Arc<Galley> {
+    painter.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+}
+
+/// What the timeline is drawn in, on its band.
+struct Inks {
+    /// Of the current song and of the others.
+    bars: [Color32; 2],
+    sung: Color32,
+    text: Color32,
+}
+
+impl Inks {
+    fn new() -> Self {
+        let l = look();
+        let under = l.background.blend(BAND);
+        match file_look().duo {
+            Some(duo) => Self { bars: [duo.light, duo.mid], sung: l.ink(duo.light, under), text: l.ink(Color32::WHITE, under) },
+            None => Self { bars: [l.accent, l.text_dim], sung: l.accent, text: l.text },
+        }
+    }
+}
+
+/// The sizes of the timeline in this frame.
+struct Bounds {
+    area: Rect,
+    middle: f32,
+    half: f32,
+    pixel: f32,
+    playhead: f32,
+    far: f32,
+    nearness: f32,
+}
+
+impl App {
+    /// Finds the size of the lyrics on the timeline, before the font texture is filled.
+    pub(super) fn measure_ribbon(&mut self, ui: &egui::Ui, drawing: &Drawing) {
+        if self.current.is_none() || !has(drawing, &|piece| piece.element == Element::Timeline) {
+            return;
+        }
+        self.load_track_info();
+        self.set_timed_lines();
+        let window = ui.ctx().screen_rect().size();
+        let area = self.stage.scene.as_ref().map_or(window, |scene| scene.area.size());
+        let half = (window.y * HALF.start()).min(area.y / 2.0);
+        self.stage.ribbon.measure(ui.ctx(), &mut self.large_text, &self.lyrics_view, half, area.x);
+    }
+
+    /// Before the relief and the timeline are drawn, in whatever order: moves everything on by one frame.
+    pub(super) fn step_stage(&mut self, ctx: &egui::Context, placed: &[Placed]) {
+        let find = |element| {
+            placed.iter().find_map(|Placed { cell, rect }| match &cell.what {
+                What::Piece(piece) if piece.element == element => Some((piece, *rect)),
+                _ => None,
+            })
+        };
+        let (timeline, has_relief) = (find(Element::Timeline), find(Element::Relief).is_some());
+        let last = self.stage.scene.take();
+        if self.current.is_none() || timeline.is_none() && !has_relief {
+            self.end_drag();
+            return;
+        }
+        let pass = ctx.cumulative_pass_nr();
+        self.stage.opens = self.stage.pass.replace(pass).is_none_or(|last| pass > last + 1);
+        let Some((piece, rect)) = timeline else {
+            self.end_drag();
+            return;
+        };
+        let last = last.filter(|_| !self.stage.opens);
+        self.step_timeline(ctx, piece, rect, last);
+        self.stage.moves |= self.stage.live > 0.0 && self.motion_amount() > 0.0;
+        if !has_relief {
+            let goal = Goal { is_live: self.playing && !self.finished, mouse: Vec2::ZERO, amount: self.motion_amount(), far: 0.0 };
+            self.stage.step_live(ui::glide_time(ctx), goal);
+        }
+        if self.stage.moves {
+            ui::repaint_in(ctx, Duration::ZERO);
+        }
+    }
+
+    fn step_timeline(&mut self, ctx: &egui::Context, piece: &Piece, rect: Rect, last: Option<Scene>) {
+        let area = inside(rect, &piece.style.padding, ctx.screen_rect().size());
+        let playhead = if let Options::Timeline { playhead } = piece.options { playhead } else { PLAYHEAD };
+        self.stage.ribbon.lay_out(&self.large_text);
+        let axis = self.axis();
+        let zooms = zooms(area.width(), &axis, self.stage.ribbon.zoom());
+        let current = |axis: &Axis| axis.spans.get(axis.current).map(|span| (span.index, span.id));
+        match &last {
+            Some(last) if current(&last.axis) != current(&axis) => {
+                self.stage.view.follow_song(&last.axis, &axis);
+                self.end_drag();
+            }
+            Some(last) => self.follow_drag(ctx, last, &axis),
+            None => {
+                self.end_drag();
+                self.stage.view.open(Wish::Auto, zooms);
+            }
+        }
+        let dragged = self.stage.grab.as_ref().and_then(|grab| grab.place).or(self.scrubbing.then_some(self.scrub));
+        let now = Now {
+            time: dragged.unwrap_or_else(|| self.time_on(&axis)),
+            clock: ctx.input(|input| input.time),
+            is_dragged: dragged.is_some(),
+            has_lyrics: self.stage.ribbon.has_lyrics(),
+            width: area.width(),
+            playhead,
+        };
+        self.stage.moves |= self.stage.view.step(ui::glide_time(ctx), &now, &axis, zooms);
+        self.stage.scene = Some(Scene { axis, now, zooms, area });
+    }
+
+    /// Where the song is. One that is over is at its end, even if the last position is from a moment before.
+    fn time_on(&self, axis: &Axis) -> f64 {
+        let length = axis.spans.get(axis.current).map_or(0.0, |span| span.length);
+        let position = self.heard_position().max(0.0).min(length);
+        if self.finished && length - position < 1.0 { length } else { position }
+    }
+
+    /// Nothing is sought. Returns whether there was a drag.
+    pub(in crate::app) fn end_drag(&mut self) -> bool {
+        let was_dragged = self.stage.grab.take().is_some_and(|grab| grab.place.is_some());
+        if was_dragged {
+            self.scrubbing = false;
+        }
+        was_dragged
+    }
+
+    fn follow_drag(&mut self, ctx: &egui::Context, last: &Scene, axis: &Axis) {
+        if !self.can_seek() {
+            self.end_drag();
+        }
+        let (slack, view) = (ctx.options(|options| options.input_options.max_click_dist), &self.stage.view);
+        let (is_down, pointer) = ctx.input(|input| (input.pointer.primary_down(), input.pointer.latest_pos()));
+        let Some(grab) = &mut self.stage.grab else { return };
+        let pointer = pointer.unwrap_or(pos2(grab.pointer, grab.at.y));
+        if grab.place.is_none() && (!is_down || pointer.distance(grab.at) <= slack) {
+            return;
+        }
+        let from = grab.place.unwrap_or_else(|| view.shown(&last.now));
+        let zoom = f64::from(view.points_per_second());
+        let to = if last.far(view) > 0.5 { last.time_at(view, pointer.x) } else { from - f64::from(pointer.x - grab.pointer) / zoom };
+        let (first, end) = axis.ends();
+        let to = to.max(first).min(end);
+        self.stage.moves |= (to - from).abs() * zoom > 0.25;
+        (grab.place, grab.pointer) = (Some(to), pointer.x);
+        self.start_scrub();
+        self.scrub = to.clamp(0.0, self.duration.max(0.0));
+        if !is_down {
+            if let Some((index, id, at)) = on_axis(axis, to) {
+                self.wants.push(Want::From { index, id, at });
+            }
+        }
+    }
+
+    /// Plays that song of the queue from `at` seconds, if it still is there.
+    pub(super) fn play_from(&mut self, index: usize, id: u64, at: f64) {
+        let axis = self.axis();
+        if axis.spans.get(axis.current).is_some_and(|span| (span.index, span.id) == (index, id)) {
+            self.seek(at);
+        } else if self.queue.get(index).is_some_and(|song| song.id == id) {
+            self.queue_jump_to(index, at);
+        }
+    }
+
+    /// How soon the playhead has moved on by a pixel.
+    pub(in crate::app) fn timeline_gap(&self, ctx: &egui::Context) -> Option<Duration> {
+        let scene = self.stage.scene.as_ref().filter(|_| self.runs())?;
+        let shows_lyrics = scene.now.has_lyrics && self.stage.view.nearness(scene.zooms) > LYRICS_SEEN.0;
+        let per_pixel = if shows_lyrics { 0.0 } else { 1.0 / (self.stage.view.points_per_second() * ctx.pixels_per_point()) };
+        let gap = per_pixel.max(*FRAME_GAPS.start()).min(*FRAME_GAPS.end());
+        Some(Duration::from_secs_f32(gap).max(pace(self.sight, true, true)))
+    }
+
+    pub(super) fn piece_levels(&mut self, ui: &mut egui::Ui) {
+        let Some(scene) = &self.stage.scene else { return };
+        let level = self.stage.view.level(scene.zooms);
+        let selected = LEVELS.iter().position(|(_, other)| *other == level);
+        let without = (!scene.now.has_lyrics).then_some((2, "This song has no timed lyrics"));
+        if let Some(clicked) = ui::segmented_without(ui, ui.id().with("levels"), &labels(), selected, without) {
+            self.stage.view.wish(Wish::Level(LEVELS[clicked].1));
+            ui::repaint_in(ui.ctx(), Duration::ZERO);
+        }
+    }
+
+    pub(super) fn piece_timeline(&mut self, ui: &mut egui::Ui) {
+        let Some(scene) = self.stage.scene.take() else { return };
+        self.take_mouse(ui, &scene);
+        let (view, height) = (&self.stage.view, ui.ctx().screen_rect().height());
+        let (far, pixel) = (scene.far(view), 1.0 / ui.pixels_per_point());
+        let bounds = Bounds {
+            area: scene.area,
+            middle: scene.area.center().y.round_to_pixels(ui.pixels_per_point()),
+            half: (height * lerp(HALF, far)).min(scene.area.height() / 2.0),
+            pixel,
+            playhead: scene.playhead(view),
+            far,
+            nearness: view.nearness(scene.zooms),
+        };
+        if bounds.half > 0.0 && scene.area.width() > 0.0 {
+            let inks = Inks::new();
+            self.draw_songs(ui.painter(), &scene, &bounds, &inks);
+            self.draw_lyrics(ui.painter(), &scene, &bounds, &inks);
+            self.draw_playhead(ui.painter(), &scene, &bounds, &inks);
+        }
+        self.stage.scene = Some(scene);
+    }
+
+    fn take_mouse(&mut self, ui: &egui::Ui, scene: &Scene) {
+        let song = self.current.as_ref().map(|song| song.id);
+        // not `Sense::click_and_drag`: the keyboard has nothing to do here
+        let resp = ui.interact(scene.area, Id::new(("timeline", song)), Sense::CLICK | Sense::DRAG);
+        if self.can_seek() {
+            ui::pointer_on_hover(&resp);
+            let (is_pressed, pointer) = ui.input(|input| (input.pointer.primary_pressed(), input.pointer.interact_pos()));
+            // it can be let go in the same frame
+            if let Some(at) = pointer.filter(|_| is_pressed && (resp.is_pointer_button_down_on() || resp.clicked())) {
+                let on = on_axis(&scene.axis, scene.time_at(&self.stage.view, at.x));
+                self.stage.grab = Some(Grab { at, on, place: None, pointer: at.x });
+            }
+            if resp.clicked() {
+                // with another button down, egui takes the end of a drag for a click
+                let on = self.stage.grab.take_if(|grab| grab.place.is_none()).and_then(|grab| grab.on);
+                self.wants.extend(on.map(|(index, id, at)| Want::From { index, id, at }));
+            }
+        }
+        if resp.contains_pointer() {
+            let page = ui.ctx().screen_rect().height();
+            let delta: f32 = ui.input_mut(|input| {
+                input.smooth_scroll_delta = Vec2::ZERO;
+                input.events.iter().map(|event| wheel(event, page)).sum()
+            });
+            if delta != 0.0 {
+                self.stage.view.wheel(-delta, scene.zooms, scene.now.has_lyrics);
+                ui::repaint_in(ui.ctx(), Duration::ZERO);
+            }
+        }
+    }
+
+    fn draw_songs(&mut self, painter: &Painter, scene: &Scene, bounds: &Bounds, inks: &Inks) {
+        let Bounds { area, middle, half, pixel, playhead, far, nearness } = *bounds;
+        let kick = self.stage.live * self.pulse.kick(0.0) * self.motion_amount() * 0.25;
+        let behind_lyrics = lerp(1.0..=0.5, smoothstep(0.55, 0.8, nearness));
+        for (place, span) in scene.axis.spans.iter().enumerate() {
+            let reach = scene.reach(&self.stage.view, span);
+            if reach.max < area.left() || reach.min > area.right() {
+                continue;
+            }
+            #[cfg(debug_assertions)]
+            if crate::demo::is_silent() && !self.envelopes.has_whole(span.id) {
+                self.envelopes.set_whole(span.id, crate::demo::envelope(span.id, span.length));
+            }
+            let is_current = place == scene.axis.current;
+            let ink = inks.bars[usize::from(!is_current)].gamma_multiply(if is_current { behind_lyrics } else { 1.0 });
+            let alpha = |is_played| if is_played { 0.9 } else { 0.38 };
+            let mut mesh = Mesh::default();
+            // as far as it can be seen: a song can be millions of points wide
+            let band = Rangef::new(reach.min.max(area.left() - GAP), (reach.max - GAP).min(area.right() + GAP));
+            if band.min < band.max {
+                strip(&mut mesh, band, Rangef::new(middle - half, middle + half), BAND, pixel);
+            }
+            let view = &self.stage.view;
+            let width = view.bar_width();
+            let envelope = self.envelopes.get(span.id);
+            let mut line: Option<(Rangef, bool)> = None;
+            let draw_line = |mesh: &mut Mesh, line: Option<(Rangef, bool)>| {
+                if let Some((x, is_played)) = line.filter(|_| far <= 0.5) {
+                    strip(mesh, x, Rangef::new(middle - 0.75, middle + 0.75), ink.gamma_multiply(alpha(is_played)), pixel);
+                }
+            };
+            for bar in bars(span, envelope, view, &scene.now, scene.zooms, -width, area.width(), is_current) {
+                let x = Rangef::new(area.left() + bar.x, area.left() + bar.x + width);
+                if bar.is_known {
+                    draw_line(&mut mesh, line.take());
+                    let bump = kick * (1.0 - (x.center() - playhead).abs() / BUMP_REACH).max(0.0);
+                    let height = ((bar.share * 0.74 + bump).min(0.94) * half).max(1.0);
+                    strip(&mut mesh, x, Rangef::new(middle - height, middle + height), ink.gamma_multiply(alpha(bar.is_played)), pixel);
+                } else if let Some((drawn, _)) = line.as_mut().filter(|(_, is_played)| *is_played == bar.is_played) {
+                    drawn.max = x.max;
+                } else {
+                    // it goes on where the last one ended
+                    let from = line.map_or(x.min, |(last, _)| last.max);
+                    draw_line(&mut mesh, line.replace((Rangef::new(from, x.max), bar.is_played)));
+                }
+            }
+            draw_line(&mut mesh, line);
+            painter.add(mesh);
+
+            let room = reach.span() - 2.0 * GAP;
+            if far > 0.02 && room >= LEAST_TITLE {
+                let song = self.current.as_ref().filter(|_| is_current).or_else(|| self.queue.get(span.index));
+                let Some(song) = song.filter(|song| song.id == span.id) else { continue };
+                let title: String = song.title.chars().take(LONGEST_TITLE).map(|letter| if letter.is_control() { ' ' } else { letter }).collect();
+                let format = TextFormat::simple(FontId::new(TEXT, ui::display_family()), Color32::PLACEHOLDER);
+                let mut job = LayoutJob::single_section(title, format);
+                job.wrap = TextWrapping::truncate_at_width(room / SMALLEST_TITLE);
+                let galley = painter.layout_job(job);
+                let scale = (room / galley.size().x.max(1.0)).min(1.0);
+                let at = pos2(reach.min + GAP, (middle + half + 20.0).round_to_pixels(painter.pixels_per_point()));
+                let ink = if is_current { inks.sung } else { inks.text };
+                draw_text(painter, &galley, at, Vec2::splat(scale), ink.gamma_multiply(far));
+            }
+        }
+    }
+
+    fn draw_playhead(&self, painter: &Painter, scene: &Scene, bounds: &Bounds, inks: &Inks) {
+        let Bounds { area, middle, half, pixel, playhead, .. } = *bounds;
+        let mut mesh = Mesh::default();
+        strip(&mut mesh, Rangef::new(playhead - 1.5, playhead + 1.5), Rangef::new(middle - half - 12.0, middle + half + 12.0), inks.text, pixel);
+        painter.add(mesh);
+        let Some((_, seconds)) = scene.axis.at(self.stage.view.shown(&scene.now)) else { return };
+        let time = lay_out(painter, &format_duration(seconds), FontId::new(TEXT, ui::strong_family()));
+        let right = playhead + 9.0;
+        let x = if right + time.size().x > area.right() { playhead - 9.0 - time.size().x } else { right };
+        draw_text(painter, &time, pos2(x, middle - half - 4.0).round_to_pixels(painter.pixels_per_point()), Vec2::splat(1.0), inks.text);
+    }
+
+    fn draw_lyrics(&self, painter: &Painter, scene: &Scene, bounds: &Bounds, inks: &Inks) {
+        let Bounds { area, middle, playhead, nearness, .. } = *bounds;
+        let opacity = smoothstep(LYRICS_SEEN.0, LYRICS_SEEN.1, nearness);
+        if opacity <= 0.0 {
+            return;
+        }
+        let ribbon = &self.stage.ribbon;
+        let font = FontId::new(ribbon.font, ribbon::family());
+        let time = self.stage.view.shown(&scene.now) + self.lyric_shift();
+        let sung = inks.sung.gamma_multiply(opacity);
+        let shown = |x: f32, width: f32| width > 0.0 && x < area.right() && x + width > area.left();
+        match &ribbon.places {
+            Places::Lines(starts) => {
+                let lines = &self.lyrics_view.lines;
+                let origin = playhead + BEFORE_LINE - ribbon_at(lines, starts, time, ribbon.font);
+                let active = active_line(lines, time);
+                for (i, (text, (start, width))) in ribbon.texts.iter().zip(starts.iter().zip(&ribbon.widths)).enumerate() {
+                    if !shown(origin + start, width * ribbon.font) {
+                        continue;
+                    }
+                    let color = match active {
+                        Some(active) if i == active && lines.get(i).is_some_and(|line| time < line.end) => sung,
+                        Some(active) if i < active => inks.text.gamma_multiply(0.28 * opacity),
+                        _ => inks.text.gamma_multiply(0.5 * opacity),
+                    };
+                    let at = pos2(origin + start, middle + 0.34 * ribbon.font).round_to_pixels(painter.pixels_per_point());
+                    draw_text(painter, &lay_out(painter, text, font.clone()), at, Vec2::splat(1.0), color);
+                }
+            }
+            Places::Words { places, zoom } => {
+                let points_per_second = self.stage.view.points_per_second();
+                let scale = points_per_second / zoom;
+                let y = (middle + 0.34 * ribbon.font * scale).round_to_pixels(painter.pixels_per_point());
+                let [before, after] = [Rangef::new(f32::NEG_INFINITY, playhead), Rangef::new(playhead, f32::INFINITY)]
+                    .map(|side| painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_x_y_ranges(side, Rangef::EVERYTHING))));
+                for (text, (placed, width)) in ribbon.texts.iter().zip(places.iter().zip(&ribbon.widths)) {
+                    let x = playhead + (f64::from(placed.x * scale) - time * f64::from(points_per_second)) as f32;
+                    let width = width * ribbon.font * scale * placed.stretch;
+                    if !shown(x, width) {
+                        continue;
+                    }
+                    let galley = lay_out(painter, text, font.clone());
+                    // as wide as it was placed: that was an estimate
+                    let scale = vec2(width / galley.size().x.max(1.0), scale);
+                    if x < playhead {
+                        draw_text(&before, &galley, pos2(x, y), scale, sung);
+                    }
+                    if x + width > playhead {
+                        draw_text(&after, &galley, pos2(x, y), scale, inks.text.gamma_multiply(opacity));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The song at `time`: its index in the queue, its id and the second to play it from.
+fn on_axis(axis: &Axis, time: f64) -> Option<(usize, u64, f64)> {
+    let (span, seconds) = axis.at(time)?;
+    let seconds = if span.has_length { seconds.min(span.length - BEFORE_END).max(0.0) } else { 0.0 };
+    Some((span.index, span.id, seconds))
+}
+
+/// The points that `event` scrolls up. Sideways and with a key held, the wheel is for something else.
+fn wheel(event: &Event, page: f32) -> f32 {
+    let Event::MouseWheel { unit, delta, modifiers } = event else { return 0.0 };
+    if modifiers.any() || delta.x.abs() > delta.y.abs() {
+        return 0.0;
+    }
+    match unit {
+        MouseWheelUnit::Point => delta.y,
+        MouseWheelUnit::Line => delta.y * NOTCH,
+        MouseWheelUnit::Page => delta.y * page,
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::time::{Duration, Instant};
+
+    use eframe::egui::{pos2, vec2, Color32, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, Vec2};
+
+    use super::super::detail::tests::{detailed, load, play};
+    use super::super::stage::Scene;
+    use super::*;
+    use crate::app::jam::tests::in_jam;
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::audio::{Audio, AudioCmd, AudioEv};
+    use crate::config::Motion;
+    use crate::jam::room::Op;
+    use crate::model::{Lyrics, StreamInfo};
+    use crate::net::Ev;
+    use crate::relief_gl::State;
+    use crate::theme::read::read;
+    use crate::timeline::{Level, Wish};
+
+    pub const VIEW: &str = "padding = 0\ncolumns = [\"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\", \"60\"]\nrow_gap = 0\nlayout = \"\"\"\nlevels\nrelief\ntimeline\ntabs\n\"\"\"\n[detail.tabs]\nstyle = \"drawer\"\n";
+    const ALONE: &str = "padding = 0\ncolumns = [\"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\"]\nrow_gap = 0\nlayout = \"\"\"\nlevels\ntitle\ntimeline\n\"\"\"\n";
+
+    /// Paused at 100 of 200 s in the second of four songs, with everything at rest on this level.
+    fn on(level: Option<Level>, view: &str) -> TestApp {
+        let mut test = detailed(view);
+        for id in 1..=4 {
+            load(&mut test, id, 750);
+        }
+        test.app.stage.painter.set_state(State::Works);
+        test.step = 1.0 / 60.0;
+        if let Some(level) = level {
+            test.app.stage.view.wish(Wish::Level(level));
+        }
+        frames(&mut test, 400);
+        test
+    }
+
+    fn frames(test: &mut TestApp, count: usize) -> Drawn {
+        for _ in 1..count {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    fn listen(test: &mut TestApp) -> (Receiver<AudioCmd>, Sender<AudioEv>) {
+        let (audio, asked, events) = Audio::watched();
+        test.app.audio = audio;
+        (asked, events)
+    }
+
+    fn seeks(asked: &Receiver<AudioCmd>) -> Vec<f64> {
+        asked.try_iter().filter_map(|cmd| if let AudioCmd::Seek(at) = cmd { Some(at) } else { None }).collect()
+    }
+
+    fn scene(test: &TestApp) -> &Scene {
+        test.app.stage.scene.as_ref().expect("there is no timeline")
+    }
+
+    fn level(test: &TestApp) -> Level {
+        test.app.stage.view.level(scene(test).zooms)
+    }
+
+    fn playhead(test: &TestApp) -> f32 {
+        scene(test).playhead(&test.app.stage.view)
+    }
+
+    /// Where a second of the current song is, half way up the timeline.
+    fn at(test: &TestApp, time: f64) -> Pos2 {
+        let scene = scene(test);
+        pos2(scene.area.left() + test.app.stage.view.x_of(time, &scene.now, scene.zooms), scene.area.center().y)
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Vec<Event> {
+        vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]
+    }
+
+    fn started(id: u64) -> AudioEv {
+        AudioEv::Started {
+            track: Box::new(song(id)),
+            duration: 200.0,
+            quality: String::new(),
+            auto: true,
+            fade: 0.0,
+            playing: true,
+            start: 0.0,
+            codec: None,
+            rate: 44100,
+            channels: 2,
+            bits: None,
+            loudness: None,
+            out_rate: 44100,
+            out_format: String::new(),
+        }
+    }
+
+    fn timed(lines: &[(f64, &str)]) -> Lyrics {
+        Lyrics { word_times: Vec::new(), plain: String::new(), synced: lines.iter().map(|(at, line)| (*at, (*line).into())).collect() }
+    }
+
+    fn answer(test: &mut TestApp, track_id: u64, lyrics: Lyrics) {
+        test.events.send(Ev::Lyrics { track_id, lyrics }).unwrap();
+        test.frame(vec![]);
+    }
+
+    /// Everything that was painted as a strip with soft edges, and its colour.
+    fn strips(drawn: &Drawn) -> Vec<(Rect, Color32)> {
+        let meshes = drawn.shapes.iter().filter_map(|clipped| if let Shape::Mesh(mesh) = &clipped.shape { Some(mesh) } else { None });
+        let strips = meshes.filter(|mesh| mesh.vertices.len() % 8 == 0).flat_map(|mesh| {
+            mesh.vertices.chunks(8).map(|v| {
+                let left = f32::midpoint(v[0].pos.x, v[2].pos.x);
+                let right = f32::midpoint(v[4].pos.x, v[6].pos.x);
+                (Rect::from_min_max(pos2(left, v[0].pos.y), pos2(right, v[1].pos.y)), v[2].color)
+            })
+        });
+        strips.collect()
+    }
+
+    /// The size and the colour of each `text`.
+    fn inks(drawn: &Drawn, text: &str) -> Vec<(f32, Color32)> {
+        let texts = drawn.shapes.iter().filter_map(|clipped| if let Shape::Text(shape) = &clipped.shape { Some(shape) } else { None });
+        let texts = texts.filter(|shape| shape.galley.text() == text);
+        texts.map(|shape| (shape.galley.job.sections[0].format.font_id.size, shape.override_text_color.unwrap_or_default())).collect()
+    }
+
+    #[test]
+    fn a_click_seeks_in_the_song() {
+        let mut test = on(Some(Level::Song), VIEW);
+        test.app.duration = 226.0;
+        frames(&mut test, 200);
+        let (asked, _events) = listen(&mut test);
+        let place = pos2(playhead(&test) + 115.2, at(&test, 0.0).y);
+        test.click(place);
+        let sent = seeks(&asked);
+        assert!(sent.len() == 1 && (sent[0] - 122.6).abs() < 0.1, "{sent:?}");
+        assert_eq!(test.app.position, sent[0]);
+    }
+
+    #[test]
+    fn a_click_on_the_next_song_starts_it_there() {
+        let mut test = on(Some(Level::Queue), VIEW);
+        let (asked, _events) = listen(&mut test);
+        let place = at(&test, 200.0 + 200.0 / 3.0);
+        test.click(place);
+        assert_eq!((test.app.queue_index, test.app.current.as_ref().unwrap().id), (2, 3));
+        assert!((test.app.position - 200.0 / 3.0).abs() < 1.0, "{}", test.app.position);
+        test.events.send(Ev::Stream { track_id: 3, info: StreamInfo::default(), preload: false }).unwrap();
+        test.frame(vec![]);
+        let starts: Vec<f64> = asked.try_iter().filter_map(|cmd| if let AudioCmd::Load { start_at, .. } = cmd { Some(start_at) } else { None }).collect();
+        assert!(starts.len() == 1 && (starts[0] - 200.0 / 3.0).abs() < 1.0, "{starts:?}");
+    }
+
+    #[test]
+    fn a_drag_seeks_when_let_go_and_not_before() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (asked, _events) = listen(&mut test);
+        let from = at(&test, 110.0);
+        test.frame(button(from, true));
+        for moved in [4.0, 30.0, 60.0, 100.0] {
+            test.frame(vec![Event::PointerMoved(from - vec2(moved, 0.0))]);
+            assert_eq!(test.app.scrubbing, moved > 6.0, "{moved}");
+        }
+        assert_eq!(seeks(&asked), Vec::<f64>::new());
+        let goal = 100.0 + 100.0 / 5.76;
+        assert!((scene(&test).now.time - goal).abs() < 0.01 && (test.app.scrub - goal).abs() < 0.01, "{}", scene(&test).now.time);
+        assert!((at(&test, 110.0).x - (from.x - 100.0)).abs() < 0.1, "what was grabbed stays under the pointer");
+        test.frame(button(from - vec2(100.0, 0.0), false));
+        assert!((scene(&test).now.time - goal).abs() < 0.01, "it does not go back for a frame");
+        frames(&mut test, 3);
+        let sent = seeks(&asked);
+        assert!(sent.len() == 1 && (sent[0] - goal).abs() < 0.01, "{sent:?}");
+        assert!(!test.app.scrubbing);
+    }
+
+    #[test]
+    fn a_drag_seeks_once_even_if_another_button_is_still_down() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (asked, _events) = listen(&mut test);
+        let (from, to) = (at(&test, 110.0), at(&test, 90.0));
+        test.frame(button(from, true));
+        test.frame(vec![Event::PointerMoved(to)]);
+        test.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+        test.frame(button(to, false));
+        frames(&mut test, 5);
+        assert_eq!(seeks(&asked).len(), 1);
+        assert!(!test.app.scrubbing);
+    }
+
+    #[test]
+    fn a_drag_on_the_queue_follows_the_pointer() {
+        let mut test = on(Some(Level::Queue), VIEW);
+        let (asked, _events) = listen(&mut test);
+        let (from, to) = (at(&test, 20.0), at(&test, 150.0));
+        test.frame(button(from, true));
+        test.frame(vec![Event::PointerMoved(to)]);
+        assert!((playhead(&test) - to.x).abs() < 0.1, "{} {}", playhead(&test), to.x);
+        test.frame(button(to, false));
+        frames(&mut test, 3);
+        let sent = seeks(&asked);
+        assert!(sent.len() == 1 && (sent[0] - 150.0).abs() < 0.5, "{sent:?}");
+    }
+
+    #[test]
+    fn a_drag_does_not_outlive_its_song() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (asked, events) = listen(&mut test);
+        let from = at(&test, 110.0);
+        test.frame(button(from, true));
+        test.frame(vec![Event::PointerMoved(from - vec2(80.0, 0.0))]);
+        assert!(test.app.scrubbing);
+        test.app.preload = Some((2, None, 3));
+        events.send(started(3)).unwrap();
+        test.frame(vec![Event::PointerMoved(from - vec2(90.0, 0.0))]);
+        assert!(!test.app.scrubbing);
+        test.frame(button(from - vec2(90.0, 0.0), false));
+        frames(&mut test, 3);
+        assert_eq!(seeks(&asked), Vec::<f64>::new());
+        assert_eq!(test.app.queue_index, 2);
+    }
+
+    #[test]
+    fn a_drag_across_the_end_starts_the_next_song() {
+        let mut test = on(Some(Level::Lyrics), VIEW);
+        test.app.position = 190.0;
+        frames(&mut test, 200);
+        let from = at(&test, 190.5);
+        test.frame(button(from, true));
+        for part in [0.3, 1.0] {
+            test.frame(vec![Event::PointerMoved(from - vec2(part * 13.0 * 235.0, 0.0))]);
+        }
+        assert_eq!(test.app.scrub, 200.0, "the time in the player ends with the song");
+        test.frame(button(from - vec2(13.0 * 235.0, 0.0), false));
+        test.frame(vec![]);
+        assert_eq!(test.app.queue_index, 2);
+        assert!((test.app.position - 3.0).abs() < 0.05, "{}", test.app.position);
+    }
+
+    #[test]
+    fn a_gapless_change_moves_on_without_a_jump() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (_asked, events) = listen(&mut test);
+        (test.app.position, test.app.position_at, test.app.playing) = (200.0, Instant::now(), true);
+        frames(&mut test, 200);
+        let before = (playhead(&test), at(&test, 200.0).x);
+        test.app.preload = Some((2, None, 3));
+        events.send(started(3)).unwrap();
+        test.frame(vec![]);
+        assert_eq!(scene(&test).axis.spans[scene(&test).axis.current].id, 3);
+        let after = (playhead(&test), at(&test, 0.0).x);
+        assert_eq!(before.0, after.0);
+        assert!((before.1 - after.1).abs() < 0.5, "{before:?} {after:?}");
+    }
+
+    #[test]
+    fn escape_ends_a_drag_without_seeking() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (asked, _events) = listen(&mut test);
+        let from = at(&test, 110.0);
+        test.frame(button(from, true));
+        test.frame(vec![Event::PointerMoved(from - vec2(80.0, 0.0))]);
+        let escape = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        test.frame(vec![escape(true)]);
+        assert!(test.app.now_open && !test.app.scrubbing);
+        test.frame(vec![escape(false), Event::PointerMoved(from - vec2(90.0, 0.0))]);
+        test.frame(button(from - vec2(90.0, 0.0), false));
+        frames(&mut test, 3);
+        assert_eq!(seeks(&asked), Vec::<f64>::new());
+        assert_eq!(scene(&test).now.time, 100.0);
+        test.frame(vec![escape(true)]);
+        assert!(!test.app.now_open);
+    }
+
+    fn ids(test: &TestApp) -> (Vec<u64>, usize) {
+        let axis = test.app.axis();
+        (axis.spans.iter().map(|span| span.id).collect(), axis.current)
+    }
+
+    #[test]
+    fn the_axis_follows_the_shuffled_order() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        assert_eq!(ids(&test), (vec![1, 2, 3, 4], 1));
+        (test.app.cfg.shuffle, test.app.shuffle_order, test.app.shuffle_pos) = (true, vec![3, 1, 0, 2], 1);
+        assert_eq!(ids(&test), (vec![4, 2, 1, 3], 1));
+        assert_eq!(test.app.axis().spans.iter().map(|span| span.index).collect::<Vec<_>>(), [3, 1, 0, 2]);
+    }
+
+    #[test]
+    fn the_axis_shows_at_most_150_songs_after_the_current_one() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.queue = (1..=400).map(song).collect();
+        (test.app.queue_index, test.app.current) = (10, Some(song(11)));
+        let (ids, current) = ids(&test);
+        assert_eq!((ids.first(), ids.last(), ids.len(), current), (Some(&10), Some(&161), 152, 1));
+    }
+
+    #[test]
+    fn the_axis_of_one_song_has_no_neighbours() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.current = Some(song(9));
+        assert_eq!(ids(&test), (vec![9], 0), "it is not in the queue");
+        (test.app.queue, test.app.queue_index) = (vec![song(9)], 0);
+        assert_eq!(ids(&test), (vec![9], 0));
+        test.app.current = None;
+        assert_eq!(ids(&test), (vec![], 0));
+    }
+
+    #[test]
+    fn a_room_that_is_ahead_leaves_the_axis_on_the_song_that_plays() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.queue_index = 2;
+        assert_eq!(ids(&test), (vec![1, 2, 3, 4], 1));
+        assert_eq!(test.app.axis().spans[1].index, 1);
+    }
+
+    #[test]
+    fn the_view_opens_on_lyrics_if_the_song_has_timed_ones() {
+        let test = on(None, VIEW);
+        assert_eq!(level(&test), Level::Lyrics);
+        assert_eq!(test.app.stage.view.nearness(scene(&test).zooms), 1.0);
+        let mut test = on(Some(Level::Queue), VIEW);
+        test.app.now_open = false;
+        frames(&mut test, 2);
+        test.app.now_open = true;
+        frames(&mut test, 2);
+        assert_eq!(level(&test), Level::Lyrics, "each opening starts anew");
+    }
+
+    #[test]
+    fn lyrics_that_arrive_later_move_an_untouched_view_there() {
+        let mut test = detailed(VIEW);
+        answer(&mut test, 2, Lyrics { plain: "Only words".into(), ..Lyrics::default() });
+        frames(&mut test, 100);
+        assert_eq!(level(&test), Level::Song);
+        assert!(test.app.stage.view.nearness(scene(&test).zooms) < 0.7);
+        answer(&mut test, 2, timed(&[(0.0, "Alpha")]));
+        frames(&mut test, 100);
+        assert_eq!(level(&test), Level::Lyrics);
+        assert_eq!(test.app.stage.view.nearness(scene(&test).zooms), 1.0);
+    }
+
+    #[test]
+    fn a_chosen_level_stays() {
+        let mut test = on(None, VIEW);
+        let place = test.frame(vec![]).texts("Song")[0].center();
+        test.click(place);
+        assert_eq!(level(&test), Level::Song);
+        answer(&mut test, 2, timed(&[(0.0, "Alpha")]));
+        frames(&mut test, 3);
+        assert_eq!(level(&test), Level::Song);
+        play(&mut test, 3);
+        test.frame(vec![]);
+        answer(&mut test, 3, timed(&[(0.0, "Alpha")]));
+        frames(&mut test, 3);
+        assert_eq!(level(&test), Level::Song);
+        let place = test.frame(vec![]).texts("Queue")[0].center();
+        test.click(place);
+        assert_eq!(level(&test), Level::Queue);
+    }
+
+    #[test]
+    fn the_lyrics_level_is_greyed_out_without_timed_lyrics() {
+        let mut test = on(None, VIEW);
+        answer(&mut test, 2, Lyrics { plain: "Only words".into(), ..Lyrics::default() });
+        let drawn = frames(&mut test, 3);
+        let places = drawn.texts("Lyrics");
+        assert_eq!((places.len(), drawn.texts("Text").len()), (1, 1), "the tab has another name");
+        test.click(places[0].center());
+        assert_eq!(level(&test), Level::Song);
+        // egui says nothing about what was just clicked
+        let hint_after = |test: &mut TestApp, x| {
+            frames(test, 60);
+            test.frame(vec![Event::PointerMoved(places[0].center() + vec2(x, 0.0))]);
+            frames(test, 60).contains("This song has no timed lyrics")
+        };
+        assert!(hint_after(&mut test, 1.0));
+        answer(&mut test, 2, timed(&[(0.0, "Alpha")]));
+        test.click(places[0].center());
+        assert!(!hint_after(&mut test, 2.0));
+        assert_eq!(level(&test), Level::Lyrics);
+    }
+
+    #[test]
+    fn the_sung_line_begins_at_the_playhead() {
+        for view in [VIEW, ALONE] {
+            let mut test = on(Some(Level::Lyrics), view);
+            test.app.position = 99.07;
+            let drawn = frames(&mut test, 100);
+            let lines = drawn.texts("Beta");
+            assert_eq!(lines.len(), 1);
+            let left = lines[0].left() - playhead(&test);
+            // the letter itself begins a little further right
+            assert!((13.0..22.0).contains(&left), "{left}");
+            assert_eq!(inks(&drawn, "Beta")[0].1, look().accent);
+            assert!(drawn.texts("Alpha").iter().all(|line| line.right() < playhead(&test)));
+        }
+    }
+
+    #[test]
+    fn a_word_begins_at_the_playhead_when_it_is_sung() {
+        let mut test = on(None, VIEW);
+        let words = Lyrics { word_times: vec![vec![(90.0, 90.5), (100.0, 100.6), (102.0, 103.0)]], plain: String::new(), synced: vec![(90.0, "one two three".into())] };
+        answer(&mut test, 2, words);
+        test.app.position = 100.06;
+        let drawn = frames(&mut test, 300);
+        let left = drawn.texts("two")[0].left() - playhead(&test);
+        assert!((-1.0..6.0).contains(&left), "{left}");
+        assert!(drawn.texts("three")[0].left() > playhead(&test) + 200.0);
+        test.app.position = 100.36;
+        let inks = inks(&frames(&mut test, 100), "two");
+        assert_eq!(inks.len(), 2, "the part that was sung and the rest");
+        assert_ne!(inks[0].1, inks[1].1);
+    }
+
+    #[test]
+    fn the_lyrics_follow_the_offset_from_the_settings() {
+        let mut test = on(Some(Level::Lyrics), VIEW);
+        let mut is_sung = |offset, position| {
+            (test.app.cfg.lyric_offset_ms, test.app.position) = (offset, position);
+            inks(&frames(&mut test, 100), "Beta")[0].1 == look().accent
+        };
+        assert_eq!([is_sung(0, 99.05), is_sung(0, 99.07)], [false, true]);
+        assert_eq!([is_sung(500, 98.55), is_sung(500, 98.57)], [false, true]);
+    }
+
+    #[test]
+    fn what_was_heard_is_drawn_and_the_rest_is_a_line() {
+        let mut test = on(Some(Level::Song), VIEW);
+        test.app.envelopes.put(2, 0.0, &[200; 5000]);
+        let drawn = test.frame(vec![]);
+        let y = at(&test, 0.0).y;
+        let heights = |from: f64, to: f64| -> Vec<f32> {
+            let (from, to) = (at(&test, from).x, at(&test, to).x);
+            // the band and the playhead are higher
+            let bars = strips(&drawn).into_iter().map(|(rect, _)| rect).filter(|rect| rect.height() < 240.0);
+            bars.filter(|bar| bar.left() >= from && bar.right() <= to && (bar.center().y - y).abs() < 0.6).map(|bar| bar.height()).collect()
+        };
+        let heard = heights(1.0, 49.0);
+        assert!(heard.len() > 60 && heard.iter().all(|height| *height > 100.0), "{heard:?}");
+        let rest = heights(51.0, 200.0);
+        assert!(!rest.is_empty() && rest.iter().all(|height| (*height - 1.5).abs() < 1e-3), "{rest:?}");
+        test.app.stage.view.wish(Wish::Level(Level::Queue));
+        let drawn = frames(&mut test, 400);
+        let thin = strips(&drawn).into_iter().filter(|(rect, _)| (rect.height() - 1.5).abs() < 1e-3).count();
+        assert_eq!(thin, 0, "only the bands are there");
+    }
+
+    #[test]
+    fn the_wheel_zooms_and_does_not_scroll_anything_else() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let place = at(&test, 100.0);
+        test.frame(vec![Event::PointerMoved(place)]);
+        let mut wheel = |delta: Vec2, modifiers: Modifiers| {
+            test.app.stage.view.wish(Wish::Level(Level::Song));
+            frames(&mut test, 200);
+            let before = test.app.stage.view.points_per_second();
+            test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta, modifiers }]);
+            assert_eq!(test.ctx.input(|input| input.smooth_scroll_delta), Vec2::ZERO);
+            frames(&mut test, 200);
+            (test.app.stage.view.points_per_second() / before).ln()
+        };
+        let out = wheel(vec2(0.0, -1.0), Modifiers::NONE);
+        assert!((out + 0.35).abs() < 0.01, "a notch down zooms out, {out}");
+        let closer = wheel(vec2(0.0, 1.0), Modifiers::NONE);
+        assert!((closer - 0.35).abs() < 0.01, "{closer}");
+        assert_eq!(wheel(vec2(0.0, -1.0), Modifiers::SHIFT), 0.0);
+        assert_eq!(wheel(vec2(-2.0, -1.0), Modifiers::NONE), 0.0);
+    }
+
+    #[test]
+    fn a_song_that_ended_leaves_the_playhead_at_its_end() {
+        let mut test = on(Some(Level::Song), VIEW);
+        (test.app.position, test.app.playing) = (199.7, true);
+        test.frame(vec![]);
+        test.app.stop_at_end();
+        frames(&mut test, 300);
+        assert_eq!(scene(&test).now.time, 200.0);
+        let before = (playhead(&test), at(&test, 200.0));
+        let drawn = frames(&mut test, 100);
+        assert_eq!((playhead(&test), at(&test, 200.0)), before);
+        assert!(drawn.repaint > Duration::from_millis(400), "{:?}", drawn.repaint);
+        assert!((before.0 - before.1.x).abs() < 0.01);
+    }
+
+    #[test]
+    fn seeking_goes_to_the_room_in_a_jam() {
+        let (mut test, mut ops) = in_jam(4);
+        test.pick(read(&format!("format = 2\nname = \"Test\"\n[detail]\n{VIEW}")).unwrap());
+        (test.app.now_open, test.app.playing, test.step) = (true, false, 1.0 / 60.0);
+        test.frame(vec![]);
+        test.app.stage.view.wish(Wish::Level(Level::Queue));
+        frames(&mut test, 400);
+        ops();
+        let (own, next) = (at(&test, 50.0), at(&test, 250.0));
+        test.click(next);
+        let asked = ops();
+        let [Op::PlayEntry { entry, pos, play: true }] = &asked[..] else { panic!("{asked:?}") };
+        assert!(entry.1 == 3 && (pos - 50.0).abs() < 1.0, "{asked:?}");
+        test.click(own);
+        let asked = ops();
+        let [Op::Seek { pos, .. }] = &asked[..] else { panic!("{asked:?}") };
+        assert!((pos - 50.0).abs() < 1.0, "{asked:?}");
+    }
+
+    #[test]
+    fn the_text_size_changes_only_with_song_lyrics_or_height() {
+        let mut test = on(Some(Level::Lyrics), VIEW);
+        let sizes = |test: &mut TestApp| {
+            let mut sizes = std::collections::BTreeSet::new();
+            for frame in 0..300 {
+                test.app.position = 95.0 + f64::from(frame) / 60.0;
+                let drawn = test.frame(vec![]);
+                sizes.extend(["Alpha", "Beta", "Gamma"].iter().flat_map(|line| inks(&drawn, line)).map(|(size, _)| size as i32));
+            }
+            sizes.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(&mut test), [72]);
+        test.window.y = 300.0;
+        frames(&mut test, 2);
+        assert_eq!(sizes(&mut test), [24]);
+    }
+
+    #[test]
+    fn the_covers_stand_over_their_songs_on_the_queue_level() {
+        let test = on(Some(Level::Queue), VIEW);
+        let mut drawn: Vec<(u64, f32)> = test.app.stage.drawn.iter().map(|(id, cover)| (*id, cover.center.x)).collect();
+        drawn.sort_by_key(|(id, _)| *id);
+        assert_eq!(drawn.len(), 4);
+        for (id, x) in drawn {
+            let span = scene(&test).axis.spans.iter().find(|span| span.id == id).unwrap();
+            let reach = scene(&test).reach(&test.app.stage.view, span);
+            assert!((x - reach.center()).abs() < 1.0, "song {id}: {x} in {reach:?}");
+        }
+    }
+
+    #[test]
+    fn songs_have_their_titles_on_the_queue_level_only() {
+        let mut test = on(Some(Level::Queue), VIEW);
+        let titles = |drawn: &Drawn| (1..=4).filter(|id| drawn.contains(&format!("Song {id}"))).count();
+        assert_eq!(titles(&test.frame(vec![])), 4);
+        test.app.stage.view.wish(Wish::Level(Level::Song));
+        assert_eq!(titles(&frames(&mut test, 400)), 0);
+    }
+
+    #[test]
+    fn a_calm_timeline_draws_when_it_has_moved_a_pixel() {
+        let mut test = on(Some(Level::Song), ALONE);
+        (test.app.cfg.motion, test.app.playing) = (Motion::Calm, true);
+        let mut repaint = |level| {
+            test.app.stage.view.wish(Wish::Level(level));
+            frames(&mut test, 400);
+            (0..5).map(|_| { test.app.position_at = Instant::now(); test.frame(vec![]).repaint }).max().unwrap().as_secs_f32()
+        };
+        let [queue, song, lyrics] = [Level::Queue, Level::Song, Level::Lyrics].map(&mut repaint);
+        assert!((queue - 0.25).abs() < 0.002, "{queue}");
+        assert!((song - 1.0 / 5.76).abs() < 0.002, "{song}");
+        assert!(lyrics < 0.02, "{lyrics}");
+        test.app.playing = false;
+        assert!(frames(&mut test, 400).repaint > Duration::from_millis(400));
+    }
+
+    #[test]
+    fn what_the_network_says_cannot_break_the_timeline() {
+        let endless = "la ".repeat(40_000);
+        let odd: Vec<Lyrics> = vec![
+            timed(&[(0.0, &endless), (0.0, ""), (0.0, "x"), (1e300, "y"), (f64::NAN, "z")]),
+            Lyrics { word_times: vec![vec![(5.0, 5.0); 40_000]], plain: String::new(), synced: vec![(5.0, endless.clone())] },
+            timed(&[(3.0, ""), (4.0, "")]),
+            Lyrics { word_times: vec![vec![(99.0, 1e9)]], plain: String::new(), synced: vec![(99.0, "one".into())] },
+        ];
+        for lyrics in odd {
+            for (length, count) in [(0, 1), (1, 4000), (u32::MAX, 3)] {
+                let mut test = detailed(VIEW);
+                test.app.queue = (1..=count).map(|id| crate::model::Track { duration: length, title: endless.clone(), ..song(id) }).collect();
+                (test.app.queue_index, test.app.current) = (0, Some(song(1)));
+                test.app.duration = f64::from(length);
+                test.frame(vec![]);
+                answer(&mut test, 1, lyrics.clone());
+                for level in [Level::Lyrics, Level::Queue] {
+                    test.app.stage.view.wish(Wish::Level(level));
+                    let drawn = frames(&mut test, 30);
+                    assert!(strips(&drawn).iter().all(|(rect, _)| rect.is_finite()));
+                }
+                let place = at(&test, 0.5);
+                test.click(place);
+                assert!(test.app.position.is_finite());
+            }
+        }
+    }
+}

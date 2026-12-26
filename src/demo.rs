@@ -9,6 +9,7 @@ use image::RgbaImage;
 use tokio::sync::mpsc::Receiver as CmdReceiver;
 
 use crate::config::Settings;
+use crate::envelope::{self, Envelope, PER_SECOND};
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, Lyrics, Playlist, PlaylistCreator, SearchResults, Track};
 use crate::net::{Cmd, Ev};
 use crate::pulse::Pulse;
@@ -519,6 +520,18 @@ pub fn play(pulse: &mut Pulse, song: u64, position: f64) {
         let kick = level.unwrap_or_else(|| beat.kick(at as f32));
         pulse.put(at, kick, std::array::from_fn(|band| level.unwrap_or_else(|| beat.band(at as f32, band))));
     }
+}
+
+/// The loudness of the made-up music of `song`, at most an hour of it.
+pub fn envelope(song: u64, seconds: f64) -> Envelope {
+    let beat = Beat { seed: (song % 97) as f32 };
+    let count = (seconds.clamp(0.0, 3600.0) * PER_SECOND as f64) as usize;
+    let share = |n: usize| {
+        let at = n as f32 / PER_SECOND as f32;
+        let noise = Beat::noise((at * 9.0).floor() + beat.seed);
+        (beat.energy(at) * (0.3 + 0.4 * noise) + 0.45 * beat.kick(at)).min(1.0)
+    };
+    Envelope::whole((0..count).map(|n| envelope::value(share(n).powi(2) * envelope::FULL)).collect())
 }
 
 // ----------------------------------------------------------------- cover art

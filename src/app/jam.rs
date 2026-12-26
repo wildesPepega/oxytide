@@ -366,8 +366,12 @@ impl App {
     }
 
     pub(super) fn jam_jump(&mut self, idx: usize) {
+        self.jam_jump_to(idx, 0.0);
+    }
+
+    pub(super) fn jam_jump_to(&mut self, idx: usize, pos: f64) {
         if let Some(entry) = self.jam_entry_at(idx) {
-            self.jam_op(Op::PlayEntry { entry, pos: 0.0, play: true });
+            self.jam_op(Op::PlayEntry { entry, pos, play: true });
         }
     }
 
@@ -857,7 +861,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app::test_app::{song, TestApp};
     use crate::app::PlAction;
@@ -870,7 +874,7 @@ mod tests {
     }
 
     /// In a jam with so many songs, of which the second one is paused.
-    fn in_jam(songs: u32) -> (TestApp, impl FnMut() -> Vec<Op>) {
+    pub fn in_jam(songs: u32) -> (TestApp, impl FnMut() -> Vec<Op>) {
         let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
         let (jam, mut asked) = Jam::watched();
         test.app.jam_opened(jam, Code::from_bytes([7; 10]), None, SenderId::default(), false);

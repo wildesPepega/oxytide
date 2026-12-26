@@ -1030,6 +1030,11 @@ pub fn segmented_size(ui: &Ui, labels: &[&str]) -> egui::Vec2 {
 
 /// Tabs in one glass capsule; the highlight slides to the chosen one. Returns the index clicked.
 pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into<Option<usize>>) -> Option<usize> {
+    segmented_without(ui, id, labels, selected, None)
+}
+
+/// `without` is one that cannot be chosen, and why.
+pub fn segmented_without(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into<Option<usize>>, without: Option<(usize, &str)>) -> Option<usize> {
     let selected = selected.into();
     let l = look();
     let font = FontId::proportional(SEGMENT);
@@ -1076,12 +1081,18 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into
 
     let mut clicked = None;
     for (i, (slot, label)) in slots.iter().zip(labels).enumerate() {
+        let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
+        if let Some((_, why)) = without.filter(|(at, _)| *at == i) {
+            ui.interact(*slot, id.with(i), Sense::hover()).on_hover_text(why);
+            let ink = l.ink(l.text_dim, under).gamma_multiply(0.4);
+            ui.painter().text(slot.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
+            continue;
+        }
         let resp = ui.interact(*slot, id.with(i), Sense::click());
         pointer_on_hover(&resp);
         if resp.clicked() {
             clicked = Some(i);
         }
-        let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
         let ink = if selected == Some(i) {
             l.accent
         } else if resp.hovered() {

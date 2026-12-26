@@ -15,7 +15,7 @@ use crate::model::{Artist, Track};
 use crate::net::Cmd;
 use crate::theme::layout::Align;
 use crate::theme::look;
-use crate::theme::parts::{Options, Piece, TabsStyle};
+use crate::theme::parts::{Element, Options, Piece, TabsStyle};
 use crate::theme::read::has;
 use crate::ui::{self, icons, pointer_on_hover};
 
@@ -25,13 +25,19 @@ pub const TITLE: f32 = 28.0;
 pub const ARTIST: f32 = 17.0;
 /// The sung line on its own.
 pub const LINE: f32 = 15.0;
-const TABS: [(&str, NowTab); 2] = [("Lyrics", NowTab::Lyrics), ("Credits", NowTab::Credits)];
-
-pub fn tabs_size(ui: &egui::Ui) -> Vec2 {
-    ui::segmented_size(ui, &TABS.map(|(label, _)| label))
-}
+const TABS: [NowTab; 2] = [NowTab::Lyrics, NowTab::Credits];
 
 impl App {
+    /// Where the view has levels, one of them is called "Lyrics".
+    fn tab_labels(&self, ui: &egui::Ui) -> [&'static str; 2] {
+        let detail = self.design.detail.drawing(ui.ctx().screen_rect().width());
+        [if has(detail, &|piece| piece.element == Element::Levels) { "Text" } else { "Lyrics" }, "Credits"]
+    }
+
+    pub(super) fn tabs_size(&self, ui: &egui::Ui) -> Vec2 {
+        ui::segmented_size(ui, &self.tab_labels(ui))
+    }
+
     pub(super) fn piece_close(&mut self, ui: &mut egui::Ui) {
         // an icon-only tile in the look of the home and settings buttons
         let (tile, resp) = ui.allocate_exact_size(Vec2::splat(CLOSE), egui::Sense::click());
@@ -48,9 +54,9 @@ impl App {
             TabsStyle::Switch => Some(usize::from(self.now_tab != NowTab::Lyrics)),
             TabsStyle::Drawer => drawers.iter().position(|drawer| self.drawer == Some(*drawer)),
         };
-        let clicked = ui::segmented(ui, ui.id().with("tabs"), &TABS.map(|(label, _)| label), selected);
+        let clicked = ui::segmented(ui, ui.id().with("tabs"), &self.tab_labels(ui), selected);
         match (clicked, style) {
-            (Some(i), TabsStyle::Switch) => self.now_tab = TABS[i].1,
+            (Some(i), TabsStyle::Switch) => self.now_tab = TABS[i],
             (Some(i), TabsStyle::Drawer) => self.open_drawer(drawers[i]),
             (None, _) => {}
         }
@@ -163,7 +169,7 @@ impl App {
     }
 
     /// Whether the song has any with a time that can be.
-    fn set_timed_lines(&mut self) -> bool {
+    pub(super) fn set_timed_lines(&mut self) -> bool {
         let Some(lyrics) = self.lyrics.as_ref().filter(|lyrics| !lyrics.synced.is_empty()) else {
             self.lyrics_view.clear();
             return false;
@@ -227,14 +233,24 @@ impl App {
         ui.painter().galley(egui::pos2(x, area.top()), galley, look().text);
     }
 
-    /// The song's time as the ear has it: the engine's count, run on smoothly, a hair behind.
+    /// Whether the place in the song moves on by itself.
+    pub(super) fn runs(&self) -> bool {
+        self.playing && !self.finished && self.loading.is_none() && !self.scrubbing
+    }
+
+    /// The engine's count, run on smoothly.
+    pub(super) fn heard_position(&self) -> f64 {
+        let ahead = if self.runs() { self.position_at.elapsed().as_secs_f64().min(0.6) } else { 0.0 };
+        self.position + ahead
+    }
+
+    /// The song's time as the ear has it, a hair behind.
     fn lyric_time(&self) -> f64 {
-        let ahead = if self.playing && !self.finished && self.loading.is_none() && !self.scrubbing {
-            self.position_at.elapsed().as_secs_f64().min(0.6)
-        } else {
-            0.0
-        };
-        self.position + ahead - 0.06 + f64::from(self.cfg.lyric_offset_ms) / 1000.0
+        self.heard_position() + self.lyric_shift()
+    }
+
+    pub(super) fn lyric_shift(&self) -> f64 {
+        f64::from(self.cfg.lyric_offset_ms) / 1000.0 - 0.06
     }
 
     /// Songwriters, performers and crew; returns a clicked person who has an artist page.

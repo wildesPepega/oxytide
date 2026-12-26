@@ -210,6 +210,14 @@ impl Audio {
         Self { tx: mpsc::channel().0, rx }
     }
 
+    /// With what the app asks of it and what it reports.
+    #[cfg(test)]
+    pub fn watched() -> (Self, Receiver<AudioCmd>, Sender<AudioEv>) {
+        let (tx, asked) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        (Self { tx, rx }, asked, events)
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }

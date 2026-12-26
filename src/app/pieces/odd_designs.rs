@@ -35,11 +35,6 @@ const WINDOWS: &[Vec2] = &[
     vec2(1440.0, 900.0), vec2(960.0, 600.0), vec2(3840.0, 500.0), vec2(480.0, 1400.0), vec2(300.0, 200.0), vec2(90.0, 60.0), vec2(1.0, 1.0),
 ];
 
-// Nothing draws these two yet.
-fn is_drawn(element: Element) -> bool {
-    !matches!(element, Element::Timeline | Element::Levels)
-}
-
 struct Random(u64);
 
 impl Random {
@@ -192,18 +187,22 @@ impl Random {
 
     fn view(&mut self, view: &str, floods: bool, used: &mut BTreeSet<&'static str>) -> String {
         let (mut names, other): (Vec<String>, &[Element]) = if view == "main" {
-            (["content", "controls", "settings"].map(str::to_owned).into(), &[Element::Content, Element::Relief, Element::Tabs, Element::Close])
+            let of_detail = &[Element::Content, Element::Relief, Element::Timeline, Element::Levels, Element::Tabs, Element::Close];
+            (["content", "controls", "settings"].map(str::to_owned).into(), of_detail)
         } else {
             (Vec::new(), &[Element::Content, Element::Nav])
         };
-        for (word, element) in Element::WORDS.iter().filter(|(_, element)| is_drawn(*element)) {
-            let copies = if *element == Element::Relief { 1 } else { 2 };
+        for (word, element) in Element::WORDS {
+            let copies = if matches!(element, Element::Relief | Element::Timeline | Element::Levels) { 1 } else { 2 };
             for copy in 1..=copies {
                 if !other.contains(element) && self.one_in(2) {
                     names.push(format!("{word}-{copy}"));
                     used.insert(word);
                 }
             }
+        }
+        if names.contains(&"timeline-1".to_owned()) && !names.contains(&"levels-1".to_owned()) {
+            names.push("levels-1".into());
         }
         if names.is_empty() {
             names.push("title".into());
@@ -311,7 +310,7 @@ fn a_hundred_odd_designs_can_be_drawn() {
             assert!(full < 1.0 && width * height <= TEXTURE_LIMIT, "{full} of {width} x {height} in\n{text}");
         }
     }
-    let all = Element::WORDS.iter().filter(|(_, element)| is_drawn(*element) && *element != Element::Content);
+    let all = Element::WORDS.iter().filter(|(_, element)| *element != Element::Content);
     let all: BTreeSet<&str> = all.map(|(word, _)| *word).collect();
     assert_eq!(used, all);
     assert_eq!(accepted, 100);

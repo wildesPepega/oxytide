@@ -13,10 +13,19 @@ use crate::relief_gl::{Frame, State};
 use crate::theme::parts::{Element, Piece};
 use crate::theme::read::{has, View};
 use crate::theme::{look, window_ground};
+use crate::timeline::TOUCHABLE_FAR;
 use crate::ui;
 
-pub fn has_relief(view: &View, width: f32) -> bool {
+/// Songs in the row that are narrower than this have no cover, in points.
+const SMALLEST: f32 = 2.0;
+
+fn has_relief(view: &View, width: f32) -> bool {
     has(view.drawing(width), &|piece| piece.element == Element::Relief)
+}
+
+/// Whether anything in it moves by itself: a relief or a timeline.
+pub fn has_stage(view: &View, width: f32) -> bool {
+    has(view.drawing(width), &|piece| matches!(piece.element, Element::Relief | Element::Timeline))
 }
 
 impl App {
@@ -38,10 +47,10 @@ impl App {
             is_live: self.playing && !self.finished,
             mouse: mouse.clamp(Vec2::splat(-1.0), Vec2::splat(1.0)),
             amount: self.motion_amount(),
+            far: self.stage.far(),
         };
 
-        let pass = ctx.cumulative_pass_nr();
-        let opens = self.stage.pass.replace(pass).is_none_or(|last| pass > last + 1);
+        let opens = self.stage.opens || self.stage.song.is_none();
         let place = self.place();
         let last_place = self.stage.place.replace(place);
         if self.stage.painter.take_failure() {
@@ -56,8 +65,8 @@ impl App {
         let mut scene = Scene {
             window: screen.size(),
             focus: 0.0,
-            nearness: 1.0,
-            far: 0.0,
+            nearness: self.stage.nearness(),
+            far: goal.far,
             mouse: Vec2::ZERO,
             // it sways slowly, which is a movement too
             time: if goal.amount > 0.0 { time } else { 0.0 },
@@ -81,7 +90,7 @@ impl App {
         } else {
             if let Some(last) = self.stage.song.as_ref().map(|song| song.id).filter(|last| *last != track.id) {
                 // another queue is there if the last song is not at its place any more
-                let last_place = last_place.filter(|place| self.song_at(*place).is_some_and(|song| song.id == last));
+                let last_place = last_place.filter(|place| self.song_at(*place).is_some_and(|(_, song)| song.id == last));
                 self.stage.change(&track, last_place.is_none_or(|last| place >= last));
             }
             self.stage.step(ui::glide_time(&ctx), goal);
@@ -107,14 +116,22 @@ impl App {
         let mut covers = Vec::new();
         #[cfg(test)]
         self.stage.drawn.clear();
+        // A song on its way out has no place in the row.
+        let is_row = scene.far > TOUCHABLE_FAR;
         for away in self.stage.places() {
             let song = if away == 0 {
                 Some(current.0)
+            } else if is_row {
+                self.neighbour(away)
             } else {
                 self.stage.passing(away).or_else(|| self.neighbour(away).filter(|song| !self.stage.is_passing(song.id)))
             };
             let Some(song) = song.cloned() else { continue };
-            let cover = relief::cover(scene, away as f32, self.stage.risen(away, song.id), None, rung);
+            let on_axis = self.stage.on_axis(away, song.id);
+            if is_row && on_axis.is_none_or(|(_, width)| width < SMALLEST) {
+                continue;
+            }
+            let cover = relief::cover(scene, away as f32, self.stage.risen(away, song.id), on_axis, rung);
             if away == 0 {
                 self.click_relief(ui, cover.body(), song.id);
                 covers.push((cover, current.1));
@@ -152,19 +169,9 @@ impl App {
         }
     }
 
-    /// Where the current song is in the order they play in.
-    fn place(&self) -> usize {
-        if self.shuffled() { self.shuffle_pos } else { self.queue_index }
-    }
-
-    fn song_at(&self, place: usize) -> Option<&Track> {
-        let index = if self.shuffled() { *self.shuffle_order.get(place)? } else { place };
-        self.queue.get(index)
-    }
-
     /// The song that many places from the current one.
     fn neighbour(&self, away: i32) -> Option<&Track> {
-        self.song_at(self.place().checked_add_signed(away as isize)?)
+        self.song_at(self.heard_place()?.checked_add_signed(away as isize)?).map(|(_, song)| song)
     }
 
     fn loaded_cover(&self, track: &Track) -> Option<String> {

@@ -404,7 +404,7 @@ impl App {
         if self.scrubbing { self.scrub } else { self.position }
     }
 
-    fn start_scrub(&mut self) {
+    pub(super) fn start_scrub(&mut self) {
         self.scrubbing = true;
         self.scrub_song = self.current.as_ref().map(|track| track.id);
     }
@@ -423,7 +423,7 @@ impl App {
         }
     }
 
-    fn can_seek(&self) -> bool {
+    pub(super) fn can_seek(&self) -> bool {
         let has_song = if self.in_jam() { self.jam_current().is_some() } else { self.current.is_some() };
         has_song && !self.finished && self.duration > 0.0
     }

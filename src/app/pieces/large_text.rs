@@ -242,6 +242,12 @@ impl LargeText {
         if widest == 0.0 { Vec2::ZERO } else { size * vec2(widest, self.shapes.line(family)) }
     }
 
+    /// About how wide each of `texts` is at a font size of 1, without a letter of it in the font texture.
+    pub fn widths(&mut self, ctx: &egui::Context, family: &FontFamily, texts: &[String]) -> Vec<f32> {
+        self.shapes.learn(ctx, texts.iter().flat_map(|text| text.chars()).map(|letter| (family, letter)));
+        texts.iter().map(|text| text.chars().map(|letter| self.shapes.advance(family, letter)).sum()).collect()
+    }
+
     /// The size at which the text of an element fills its area.
     pub fn fitted_size(&self, name: &str) -> f32 {
         self.fitted.get(name).map_or(SMALLEST, |fitted| size_of(fitted.step))

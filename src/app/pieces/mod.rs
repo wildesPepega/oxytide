@@ -16,8 +16,10 @@ mod page_room;
 mod player;
 mod queue;
 mod relief;
+mod ribbon;
 mod stage;
 mod text_nav;
+mod timeline;
 mod wall;
 
 use std::borrow::Cow;
@@ -45,7 +47,7 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, CLOSE};
-pub use relief::has_relief;
+pub use relief::has_stage;
 #[cfg(test)]
 pub use relief::tests::covers_of_a_glide;
 pub use stage::Stage;
@@ -108,6 +110,8 @@ pub enum Want {
     Album(Album),
     /// Loads the current song of the queue, and plays it if this is true.
     Load(bool),
+    /// Plays a song of the queue from this second. The index alone can be another song by now.
+    From { index: usize, id: u64, at: f64 },
     LeaveJam,
 }
 
@@ -157,6 +161,7 @@ impl App {
             self.time_lyrics(ui.ctx());
         }
         self.settle_fonts(ui.ctx(), drawing);
+        self.measure_ribbon(ui, drawing);
         self.forget_pointed_without_wall();
         let (mut texts, fitted) = (self.texts_with_a_size(drawing), has(drawing, &is_fit));
         let pointed = self.pointed.take();
@@ -185,6 +190,7 @@ impl App {
         }
         self.pointed = pointed;
         let placed = self.arrange_pointed(ui, drawing, placed);
+        self.step_stage(ui.ctx(), &placed);
         #[cfg(test)]
         {
             self.rects.needed = page_room::found(&placed, ui.ctx().screen_rect().size());
@@ -261,6 +267,9 @@ impl App {
             self.scrubbing = false;
             self.seek_drag = None;
         }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.end_drag();
+        }
     }
 
     fn arranged<'d>(&self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
@@ -329,6 +338,7 @@ impl App {
             // The commas come last in the parts, and between the names on the screen.
             Element::Artist => widest.into_iter().map(|parts| text(parts, 1.0)).chain([text(vec![", ".into()], f32::INFINITY)]).collect(),
             Element::Time | Element::Lyrics => widest.into_iter().map(|parts| text(parts, f32::INFINITY)).collect(),
+            Element::Timeline => self.stage.ribbon.text().into_iter().collect(),
             _ => widest.into_iter().map(|parts| text(parts, 1.0)).collect(),
         }
     }
@@ -442,6 +452,10 @@ impl App {
                         let reach = ui.clip_rect().expand2(vec2(player::overhang(ControlsStyle::Plain), 0.0));
                         child.set_clip_rect(Rect::from_x_y_ranges(free_beside(rect, around.placed), child.clip_rect().y_range()).intersect(reach));
                     }
+                    if piece.element == Element::Timeline {
+                        // Its playhead, and the time beside it, reach a little higher.
+                        child.set_clip_rect(rect.expand2(vec2(0.0, timeline::REACH)).intersect(around.card));
+                    }
                     if reaches_beyond_itself(piece) {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
                         child.set_clip_rect(around.card);
@@ -501,7 +515,8 @@ impl App {
             (Element::Settings, _) => self.piece_settings(ui),
             (Element::Cover, Options::Cover { effects, .. }) => self.piece_cover(ui, piece, *effects, opens),
             (Element::Relief, _) => self.piece_relief(ui, piece),
-            (Element::Timeline | Element::Levels, _) => {}
+            (Element::Timeline, _) => self.piece_timeline(ui),
+            (Element::Levels, _) => self.piece_levels(ui),
             (Element::Title, _) => self.piece_title(ui, piece),
             (Element::Artist, _) => self.piece_artist(ui, piece),
             (Element::Time, _) => {
@@ -554,7 +569,9 @@ impl App {
             // One endless line would otherwise take the room from everything else.
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner, 2),
             (Element::Lyrics, _) if self.current.is_some() => inner,
-            (Element::Tabs, _) if self.current.is_some() => detail::tabs_size(ui),
+            (Element::Timeline, _) if self.current.is_some() => inner,
+            (Element::Levels, _) if self.current.is_some() => timeline::levels_size(ui),
+            (Element::Tabs, _) if self.current.is_some() => self.tabs_size(ui),
             (Element::Close, _) => Vec2::splat(detail::CLOSE),
             _ => Vec2::ZERO,
         };
@@ -654,6 +671,7 @@ impl App {
             Want::Artist(artist) => self.open_artist(artist.id, Some(artist)),
             Want::Album(album) => self.open_playlist_from(&album.as_playlist()),
             Want::Load(play) => self.load_current(play),
+            Want::From { index, id, at } => self.play_from(index, id, at),
             Want::LeaveJam => self.jam_leave(Some("You left the jam".into())),
         }
     }

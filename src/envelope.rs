@@ -1,7 +1,5 @@
 //! The loudness of songs over time, `PER_SECOND` values a second, for the waveform.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "nothing draws waveforms yet"))]
-
 use std::collections::HashMap;
 
 pub const PER_SECOND: usize = 100;
@@ -20,6 +18,7 @@ pub fn value(rms: f32) -> u8 {
 }
 
 /// From a stored value to the share of the height, 0 to 1.
+#[cfg(test)]
 pub fn share(value: u8) -> f32 {
     f32::from(value.saturating_sub(1)) / 254.0
 }
@@ -111,6 +110,7 @@ impl Envelope {
         true
     }
 
+    #[cfg_attr(not(any(test, debug_assertions)), expect(dead_code, reason = "for the loader of whole songs, and the demo"))]
     pub fn whole(mut values: Vec<u8>) -> Self {
         values.shrink_to_fit();
         Self { values, is_whole: true }
@@ -140,6 +140,7 @@ impl Envelope {
     }
 
     /// The second up to which everything from the start is known.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the loader of whole songs"))]
     pub fn known_to(&self) -> f64 {
         let known = self.values.iter().position(|&v| v == 0).unwrap_or(self.values.len());
         known as f64 / PER_SECOND as f64
@@ -163,6 +164,7 @@ impl Store {
         Some(envelope)
     }
 
+    #[cfg_attr(not(any(test, debug_assertions)), expect(dead_code, reason = "for the loader of whole songs, and the demo"))]
     pub fn has_whole(&self, song: u64) -> bool {
         self.songs.get(&song).is_some_and(|(envelope, _)| envelope.is_whole())
     }
@@ -183,6 +185,7 @@ impl Store {
         self.trim(song);
     }
 
+    #[cfg_attr(not(any(test, debug_assertions)), expect(dead_code, reason = "for the loader of whole songs, and the demo"))]
     pub fn set_whole(&mut self, song: u64, envelope: Envelope) {
         self.uses += 1;
         self.bytes += envelope.values.len();
