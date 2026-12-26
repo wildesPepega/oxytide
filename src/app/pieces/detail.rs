@@ -28,8 +28,8 @@ pub const LINE: f32 = 15.0;
 const TABS: [NowTab; 2] = [NowTab::Lyrics, NowTab::Credits];
 
 impl App {
-    /// Where the view has levels, one of them is called "Lyrics".
-    fn tab_labels(&self, ui: &egui::Ui) -> [&'static str; 2] {
+    /// Where the detail view has levels, one of them is called "Lyrics".
+    pub(super) fn tab_labels(&self, ui: &egui::Ui) -> [&'static str; 2] {
         let detail = self.design.detail.drawing(ui.ctx().screen_rect().width());
         [if has(detail, &|piece| piece.element == Element::Levels) { "Text" } else { "Lyrics" }, "Credits"]
     }
@@ -342,13 +342,14 @@ pub mod tests {
 
     use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, TextureOptions, Vec2};
 
-    use super::super::tests::{glass, only, themed, COVER, FREE, WINDOW};
+    use super::super::tests::{flood, glass, only, themed, COVER, FREE, WINDOW};
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::View as Page;
     use crate::audio::{Audio, AudioEv};
     use crate::model::{CreditGroup, Lyrics};
     use crate::net::{Cmd, Ev};
     use crate::relief_gl::State;
+    use crate::theme::files::FLOOD;
     use crate::theme::read::read;
     use crate::ui::{display_family, icons};
 
@@ -487,6 +488,67 @@ pub mod tests {
         let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
         assert!(!test.frame(vec![escape]).contains(icons::ARROWS_IN_SIMPLE));
         assert!(!test.app.now_open);
+    }
+
+    #[test]
+    fn glass_keeps_its_player() {
+        let mut test = open(glass());
+        // the lyrics glide by themselves
+        (test.app.playing, test.app.now_tab) = (true, crate::app::NowTab::Credits);
+        test.app.track_changed -= Duration::from_secs(10);
+        load(&mut test, 2, 750);
+        let drawn = (0..80).map(|_| test.frame(vec![])).last().unwrap();
+        assert_eq!(effects(&drawn).len(), 1, "the large cover alone");
+        assert!(test.app.stage.scene.is_none() && !test.app.stage.is_open);
+        let asked = drawn.repaint.as_secs_f32();
+        assert!((asked - 0.016).abs() < 0.001, "{asked}");
+        assert!(["Lyrics", "Credits"].iter().all(|tab| drawn.contains(tab)) && !drawn.contains("Text"));
+    }
+
+    #[test]
+    fn a_theme_change_keeps_the_view_open() {
+        let mut test = open(flood(WINDOW));
+        assert!(test.app.stage.scene.is_some());
+        test.app.cfg.theme = String::new();
+        let drawn = (0..5).map(|_| test.frame(vec![])).last().unwrap();
+        assert!(test.app.shows_detail() && test.app.stage.scene.is_none() && drawn.contains("Lyrics"));
+        test.app.cfg.theme = FLOOD.into();
+        test.wait_for_fonts();
+        assert!(test.app.shows_detail() && test.app.stage.scene.is_some());
+    }
+
+    #[test]
+    fn signing_out_closes_it() {
+        let mut test = open(flood(WINDOW));
+        assert!(test.app.shows_detail());
+        test.app.logout();
+        let drawn = test.frame(vec![]);
+        assert!(!test.app.shows_detail() && !drawn.contains(icons::ARROWS_IN_SIMPLE));
+        assert!(!test.app.stage.is_open);
+    }
+
+    #[test]
+    fn nothing_in_floods_title_row_is_cut() {
+        // The second is an interface size of 200 % in the smallest window.
+        for window in [vec2(480.0, 300.0), vec2(639.0, 420.0), vec2(640.0, 300.0), vec2(700.0, 500.0), vec2(960.0, 600.0), vec2(1440.0, 300.0), WINDOW, vec2(1920.0, 1080.0), vec2(3840.0, 2160.0)] {
+            for title in ["Song 2", "A very long title that no window in the world has enough room for, not even this one"] {
+                let mut test = flood(window);
+                test.app.current.as_mut().unwrap().title = title.into();
+                let drawn = open(test).frame(vec![]);
+                let mut texts = vec![title, "Queue", "Song", icons::ARROWS_IN_SIMPLE, icons::PLAY];
+                if window.x >= 640.0 {
+                    texts.extend(["Artist 2", "Text", "Credits"]);
+                }
+                for text in texts {
+                    let (rect, clip) = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+                        Shape::Text(shape) if shape.galley.text() == text => Some((shape.visual_bounding_rect(), clipped.clip_rect)),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{window:?}: no {text}"));
+                    let seen = clip.intersect(Rect::from_min_size(Pos2::ZERO, window)).expand(0.5);
+                    assert!(seen.contains_rect(rect), "{window:?}, {text}: {rect:?} in {seen:?}");
+                }
+            }
+        }
     }
 
     #[test]

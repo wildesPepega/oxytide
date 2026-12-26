@@ -42,6 +42,9 @@ pub struct Missing {
     pub queue: bool,
     /// Home or the playlists.
     pub nav: bool,
+    /// The main view may have them, but a detail view that has neither them nor the settings covers it.
+    pub is_home_covered: bool,
+    pub is_search_covered: bool,
     /// In the view that is shown.
     pub settings: bool,
     /// They are missing, and `nav` has them.
@@ -53,7 +56,7 @@ pub struct Missing {
     detail: bool,
     /// The song's menu.
     song: bool,
-    /// Nothing in the main view opens the settings menu.
+    /// Nothing in the view that is shown opens the settings menu.
     settings_menu: bool,
     buttons: Vec<Button>,
 }
@@ -212,6 +215,8 @@ impl App {
         let nav_has = |part: NavPart| covers || words_have(part);
         let settings = has_room(placed, LEAST, &element(Element::Settings));
         let settings_in_nav = !settings && nav_has(NavPart::Settings);
+        let settings_menu = !settings && (in_detail || !settings_in_nav);
+        let is_covered = |own: Element| in_detail && settings_menu && !has_room(placed, LEAST, &element(own));
 
         let tabs = self.tabs_size(ui) * vec2(LEAST_TABS, 0.5);
         let tabs = |style: TabsStyle| has_room(in_detail_view, tabs, &|piece| piece.options == Options::Tabs(style));
@@ -230,13 +235,15 @@ impl App {
             search_entry: search && !words_have(NavPart::Search),
             queue: !queue,
             nav: !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists)),
+            is_home_covered: is_covered(Element::Home),
+            is_search_covered: is_covered(Element::Search),
             settings: !settings,
             settings_in_nav,
             close: in_detail && !has_room(placed, LEAST, &element(Element::Close)),
             text: !text,
             detail: !in_detail && !opens_detail(drawing, placed, None),
             song: !song,
-            settings_menu: !in_detail && !settings && !settings_in_nav,
+            settings_menu,
             buttons: buttons.filter(|button| !offered.contains(button)).collect(),
         }
     }
@@ -335,9 +342,10 @@ impl App {
         }
         let has_song = self.current.is_some();
         let Missing { text, detail, song, settings_menu, .. } = self.rects.missing;
+        let [words, credits] = self.tab_labels(ui);
         let entries = [
-            (text, icons::QUOTES, "Lyrics", Want::Open(Drawer::Text)),
-            (text, icons::IDENTIFICATION_CARD, "Credits", Want::Open(Drawer::Credits)),
+            (text, icons::QUOTES, words, Want::Open(Drawer::Text)),
+            (text, icons::IDENTIFICATION_CARD, credits, Want::Open(Drawer::Credits)),
             (detail, icons::ARROWS_OUT_SIMPLE, "Full-screen player", Want::Detail),
         ];
         for (_, icon, label, want) in entries.into_iter().filter(|(is_missing, ..)| *is_missing) {

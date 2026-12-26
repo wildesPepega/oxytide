@@ -896,6 +896,7 @@ mod tests {
     use super::super::{App, View as Page};
     use crate::model::{ArtistPage, Playlist, SearchResults};
     use crate::net::Cmd;
+    use crate::relief_gl::State;
     use crate::theme::files::{Found, FLOOD};
     use crate::theme::old::CustomTheme;
     use crate::theme::parts::{ColorName, ColorRef, Shade};
@@ -924,10 +925,11 @@ mod tests {
         test
     }
 
-    /// With its fonts, and once everything that moves has arrived.
+    /// With its fonts, once everything that moves has arrived and the shaders of the relief are ready.
     pub fn flood(window: egui::Vec2) -> TestApp {
         let mut test = TestApp::new(window);
         test.app.cfg.theme = FLOOD.into();
+        test.app.stage.painter.set_state(State::Works);
         test.frame(vec![]);
         test.wait_for_fonts();
         for _ in 0..5 {

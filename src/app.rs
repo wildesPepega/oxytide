@@ -3116,11 +3116,12 @@ impl App {
                             });
                             ui.add_space(4.0);
                             ui.separator();
-                            if self.rects.missing.nav {
+                            let missing = &self.rects.missing;
+                            if missing.nav || missing.is_home_covered {
                                 go_home = menu_item(ui, icons::HOUSE, "Home").clicked();
                                 open_library = menu_item(ui, icons::PLAYLIST, "Playlists").clicked();
                             }
-                            if self.rects.missing.search_entry {
+                            if missing.search_entry || missing.is_search_covered {
                                 search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
                             }
                             // the year in review: in December only

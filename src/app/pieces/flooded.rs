@@ -337,9 +337,10 @@ mod tests {
             test.app.cfg.theme = FLOOD.into();
             set(&mut test.app);
             let first = test.frame(vec![]);
-            assert_eq!(floods(&first).len(), 1, "{name}");
-            assert!(floods(&frames(&mut test, 3)).len() == 1, "{name}: nobody knows yet");
+            assert_eq!(floods(&first).len(), 2, "{name}: those of the relief as well");
+            assert!(floods(&frames(&mut test, 3)).len() == 2, "{name}: nobody knows yet");
             test.app.flooded.painter.set_state(State::Works);
+            test.app.stage.painter.set_state(State::Works);
             assert!(floods(&frames(&mut test, 2)).is_empty(), "{name}: there is nothing to draw");
         }
     }
@@ -540,14 +541,22 @@ mod tests {
 
     #[test]
     fn an_animated_cover_rests_where_nobody_sees_it() {
-        for (mut test, is_paused) in [(flood(WINDOW), true), (glass(), false)] {
+        // Flood does not show it in either view, and the other one has the detail view of Glass.
+        let own = || {
+            let mut test = TestApp::new(WINDOW);
+            let (without_detail, _) = read::FLOOD_TEXT.split_once("[detail]").unwrap();
+            test.pick(read(without_detail).unwrap());
+            test.frame(vec![]);
+            test
+        };
+        for (mut test, in_main, in_detail) in [(flood(WINDOW), None, None), (own(), Some(true), Some(false)), (glass(), Some(false), Some(false))] {
             test.app.current.as_mut().unwrap().album.as_mut().unwrap().video_cover = Some("own".into());
             test.app.animated = Covers::of_song(2);
             frames(&mut test, 2);
-            assert_eq!(test.app.animated.is_paused(), Some(is_paused));
+            assert_eq!(test.app.animated.is_paused(), in_main);
             test.app.now_open = true;
             frames(&mut test, 2);
-            assert_eq!(test.app.animated.is_paused(), Some(false), "in the detail view");
+            assert_eq!(test.app.animated.is_paused(), in_detail, "in the detail view");
         }
     }
 
@@ -575,7 +584,7 @@ mod tests {
         test.app.detach();
         assert_eq!(test.app.flooded.painter.state(), State::Untried);
         test.app.attach(&eframe::CreationContext::_new_kittest(test.ctx.clone()));
-        assert_eq!(floods(&frames(&mut test, 5)).len(), 1);
+        assert_eq!(floods(&frames(&mut test, 5)).len(), 2, "those of the relief as well");
     }
 
     #[test]
@@ -593,6 +602,7 @@ mod tests {
 
         let mut test = TestApp::new(WINDOW);
         test.pick(own_flood(""));
+        test.app.stage.painter.set_state(State::Works);
         frames(&mut test, 3);
         let places = test.app.rects.places.clone();
         test.app.flooded.painter.set_state(State::Failed);

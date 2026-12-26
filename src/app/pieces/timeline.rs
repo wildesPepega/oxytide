@@ -23,7 +23,7 @@ use crate::theme::layout::{inside, Drawing, Placed, What};
 use crate::theme::parts::{Element, Options, Piece, PLAYHEAD};
 use crate::theme::read::has;
 use crate::theme::{file_look, look};
-use crate::timeline::{bars, same_entry, zooms, Axis, Level, Now, View, Wish};
+use crate::timeline::{bars, margins, same_entry, zooms, Axis, Level, Now, View, Wish};
 use crate::ui;
 
 /// How far above and below its area it draws.
@@ -32,6 +32,9 @@ const LEVELS: [(&str, Level); 3] = [("Queue", Level::Queue), ("Song", Level::Son
 /// Of the window's height, on the lyrics level and on the queue level.
 const HALF: RangeInclusive<f32> = 0.135..=0.105;
 const BAND: Color32 = Color32::from_black_alpha(0x38);
+/// How much of the page's ground lies between a text and a cover of the relief behind it. White on a white cover
+/// is still readable.
+const SHADE: f32 = 0.75;
 /// Between two songs.
 const GAP: f32 = 2.0;
 /// Of the time at the playhead.
@@ -117,15 +120,17 @@ struct Inks {
     bars: [Color32; 2],
     sung: Color32,
     text: Color32,
+    /// Between a cover and the text on it.
+    shade: Color32,
 }
 
 impl Inks {
     fn new() -> Self {
         let l = look();
-        let under = l.background.blend(BAND);
+        let (under, shade) = (l.background.blend(BAND), l.background.gamma_multiply(SHADE));
         match file_look().duo {
-            Some(duo) => Self { bars: [duo.light, duo.mid], sung: l.ink(duo.light, under), text: l.ink(Color32::WHITE, under) },
-            None => Self { bars: [l.accent, l.text_dim], sung: l.accent, text: l.text },
+            Some(duo) => Self { bars: [duo.light, duo.mid], sung: l.ink(duo.light, under), text: l.ink(Color32::WHITE, under), shade },
+            None => Self { bars: [l.accent, l.text_dim], sung: l.accent, text: l.text, shade },
         }
     }
 }
@@ -175,7 +180,7 @@ impl App {
             return;
         };
         let last = last.filter(|_| !self.stage.opens);
-        self.step_timeline(ctx, piece, rect, last);
+        self.step_timeline(ctx, piece, rect, has_relief, last);
         self.stage.moves |= self.stage.live > 0.0 && self.motion_amount() > 0.0;
         if !has_relief {
             let goal = Goal { is_live: self.playing && !self.finished, mouse: Vec2::ZERO, amount: self.motion_amount(), far: 0.0 };
@@ -186,7 +191,7 @@ impl App {
         }
     }
 
-    fn step_timeline(&mut self, ctx: &egui::Context, piece: &Piece, rect: Rect, last: Option<Scene>) {
+    fn step_timeline(&mut self, ctx: &egui::Context, piece: &Piece, rect: Rect, has_relief: bool, last: Option<Scene>) {
         let area = inside(rect, &piece.style.padding, ctx.screen_rect().size());
         let playhead = if let Options::Timeline { playhead } = piece.options { playhead } else { PLAYHEAD };
         self.stage.ribbon.lay_out(&self.large_text);
@@ -198,7 +203,8 @@ impl App {
         self.stage.note_lyrics(song.filter(|_| self.lyrics.is_none()), clock);
         let (has_lyrics, lyrics_zoom) = self.stage.lyrics;
         let axis = self.axis();
-        let zooms = zooms(area.width(), &axis, lyrics_zoom);
+        let margins = margins(area.x_range(), ctx.screen_rect().x_range());
+        let zooms = zooms(area.width(), margins, &axis, lyrics_zoom);
         let current = |axis: &Axis| axis.spans.get(axis.current).map(|span| (span.index, span.id));
         match &last {
             Some(last) => {
@@ -222,10 +228,11 @@ impl App {
             is_dragged: dragged.is_some(),
             has_lyrics,
             width: area.width(),
+            margins,
             playhead,
         };
         self.stage.moves |= self.stage.view.step(ui::glide_time(ctx), &now, &axis, zooms);
-        self.stage.scene = Some(Scene { axis, now, zooms, area });
+        self.stage.scene = Some(Scene { axis, now, zooms, area, has_relief });
     }
 
     /// Where the song is. One that is over is at its end, even if the last position is from a moment before.
@@ -338,6 +345,11 @@ impl App {
         };
         if bounds.half > 0.0 && scene.area.width() > 0.0 {
             let inks = Inks::new();
+            let lyrics = smoothstep(LYRICS_SEEN.0, LYRICS_SEEN.1, bounds.nearness);
+            if scene.has_relief && lyrics > 0.0 {
+                let band = Rect::from_x_y_ranges(scene.area.x_range(), Rangef::new(bounds.middle - bounds.half, bounds.middle + bounds.half));
+                ui.painter().rect_filled(band, 0.0, inks.shade.gamma_multiply(lyrics));
+            }
             self.draw_songs(ui.painter(), &scene, &bounds, &inks);
             self.draw_lyrics(ui.painter(), &scene, &bounds, &inks);
             self.draw_playhead(ui.painter(), &scene, &bounds, &inks);
@@ -463,7 +475,12 @@ impl App {
         let time = lay_out(painter, &format_duration(seconds), FontId::new(TIME, ui::strong_family()));
         let right = playhead + 9.0;
         let x = if right + time.size().x > area.right() { playhead - 9.0 - time.size().x } else { right };
-        draw_text(painter, time, pos2(x, middle - half - 4.0).round_to_pixels(painter.pixels_per_point()), inks.text);
+        let at = pos2(x, middle - half - 4.0).round_to_pixels(painter.pixels_per_point());
+        if let Some(baseline) = baseline(&time).filter(|_| scene.has_relief) {
+            let letters = time.mesh_bounds.translate(at.to_vec2() - vec2(0.0, baseline));
+            painter.rect_filled(letters.expand(5.0), 5.0, inks.shade);
+        }
+        draw_text(painter, time, at, inks.text);
     }
 
     fn draw_lyrics(&self, painter: &Painter, scene: &Scene, bounds: &Bounds, inks: &Inks) {
@@ -1369,6 +1386,20 @@ pub mod tests {
     }
 
     #[test]
+    fn the_queue_starts_as_far_from_the_window_with_any_padding() {
+        // The padding left and right, and where the nine songs start and end in a window 1440 wide.
+        for (left, right, starts, ends) in [("0", "0", 46.08, 1393.92), ("20", "0", 46.08, 1393.92), ("3.2vw", "3.2vw", 46.08, 1393.92), ("100", "60", 100.0, 1380.0)] {
+            let view = VIEW.replacen("padding = 0", &format!("padding = [0, \"{right}\", 0, \"{left}\"]").replace("\"0\"", "0"), 1);
+            let mut test = on(Some(Level::Queue), &view);
+            test.app.queue = (1..=12).map(song).collect();
+            frames(&mut test, 400);
+            let reach = |away| scene(&test).reach(&test.app.stage.view, scene(&test).span(away).unwrap());
+            let row = (reach(-1).min, reach(7).max);
+            assert!((row.0 - starts).abs() < 1.0 && (row.1 - ends).abs() < 1.0, "{left}, {right}: {row:?}");
+        }
+    }
+
+    #[test]
     fn the_covers_stand_over_their_songs_on_the_queue_level() {
         let test = on(Some(Level::Queue), VIEW);
         let mut drawn: Vec<(u64, f32)> = test.app.stage.drawn.iter().map(|(id, cover)| (*id, cover.center.x)).collect();
@@ -1378,6 +1409,29 @@ pub mod tests {
             let span = scene(&test).axis.spans.iter().find(|span| span.id == id).unwrap();
             let reach = scene(&test).reach(&test.app.stage.view, span);
             assert!((x - reach.center()).abs() < 1.0, "song {id}: {x} in {reach:?}");
+        }
+    }
+
+    #[test]
+    fn a_light_cover_behind_a_text_does_not_hide_it() {
+        let shades = |drawn: &Drawn| -> Vec<Rect> {
+            let rects = drawn.shapes.iter().filter_map(|clipped| if let Shape::Rect(shape) = &clipped.shape { Some(shape) } else { None });
+            let ground = crate::theme::look().background;
+            rects.filter(|shape| shape.fill == ground.gamma_multiply(SHADE)).map(|shape| shape.rect).collect()
+        };
+        for level in [Level::Queue, Level::Song, Level::Lyrics] {
+            let mut test = on(Some(level), VIEW);
+            let drawn = test.frame(vec![]);
+            let time = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(shape) if shape.galley.text() == "1:40" => Some(shape.visual_bounding_rect()),
+                _ => None,
+            });
+            let time = time.expect("there is no time at the playhead");
+            assert!(shades(&drawn).iter().any(|shade| shade.contains_rect(time)), "{level:?}: {time:?} in {:?}", shades(&drawn));
+            let area = scene(&test).area;
+            let behind_lyrics = shades(&drawn).iter().any(|shade| shade.width() >= area.width());
+            assert_eq!(behind_lyrics, level == Level::Lyrics, "{level:?}");
+            assert_eq!(shades(&on(Some(level), ALONE).frame(vec![])), [], "{level:?}, without a relief");
         }
     }
 

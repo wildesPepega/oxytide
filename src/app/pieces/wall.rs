@@ -1655,6 +1655,7 @@ mod tests {
             let mut test = TestApp::new(WINDOW);
             test.pick(read(crate::theme::read::FLOOD_TEXT).unwrap());
             test.wait_for_fonts();
+            test.app.stage.painter.set_state(State::Works);
             settled(&mut test);
             test
         };

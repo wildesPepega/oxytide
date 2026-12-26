@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use eframe::egui::Rangef;
+
 use crate::envelope::Envelope;
 use crate::lyrics::smoothstep;
 
@@ -13,8 +15,8 @@ const SHORTEST: f64 = 1.0;
 const LONGEST: f64 = 24.0 * 60.0 * 60.0;
 /// The lyrics zoom of line times, in points a second.
 const LINE_ZOOM: f32 = 235.0;
-/// The share of the width left of the row on the queue level.
-const MARGIN: f64 = 0.032;
+/// The share of the window left and right of the row on the queue level.
+const MARGIN: f32 = 0.032;
 /// How far off, in seconds, the view begins to glide instead of being there at once.
 const JUMP: f64 = 1.5;
 /// A position that is corrected by this much, in seconds, is still the song playing on.
@@ -202,13 +204,21 @@ pub struct Zooms {
     pub lyrics: f32,
 }
 
+/// How far inside `area`, the timeline, the row on the queue level starts and ends. What a design leaves free
+/// beside the timeline is part of the margin, so the row lies at the same place with any padding.
+pub fn margins(area: Rangef, window: Rangef) -> [f32; 2] {
+    let margin = MARGIN * window.span();
+    [area.min - window.min, window.max - area.max].map(|free| (margin - free).clamp(0.0, margin.max(0.0)))
+}
+
 /// `lyrics`: the points per second that word times ask for, `None` without them.
-pub fn zooms(width: f32, axis: &Axis, lyrics: Option<f32>) -> Zooms {
+pub fn zooms(width: f32, margins: [f32; 2], axis: &Axis, lyrics: Option<f32>) -> Zooms {
+    let row = f64::from((width - margins[0] - margins[1]).max(1.0));
     let width = f64::from(width.max(1.0));
     let length = axis.spans.get(axis.current).map_or(NO_LENGTH, |span| span.length);
     let song = (0.8 * width / length).ln() as f32;
     // 0.635 is ln(1 / 0.53): a short queue must not look like the song level
-    let queue = ((0.936 * width / axis.nine()).ln() as f32).min(song - 0.635);
+    let queue = ((row / axis.nine()).ln() as f32).min(song - 0.635);
     let lyrics = lyrics.unwrap_or(LINE_ZOOM).ln();
     let lyrics = if lyrics.is_finite() { lyrics.max(song + 0.1) } else { song + 0.1 };
     Zooms { queue, song, lyrics }
@@ -222,6 +232,8 @@ pub struct Now {
     pub is_dragged: bool,
     pub has_lyrics: bool,
     pub width: f32,
+    /// See [`margins`].
+    pub margins: [f32; 2],
     pub playhead: f32,
 }
 
@@ -393,7 +405,7 @@ impl View {
         let still = f64::from(now.playhead) * width;
         // the queue's zoom, not the shown one: with that one the playhead overshoots on its way to the song level
         let queue = f64::from(self.followed.unwrap_or(zooms).queue.exp());
-        let moving = MARGIN * width + (self.shown(now) - self.row.unwrap_or(0.0)) * queue;
+        let moving = f64::from(now.margins[0]) + (self.shown(now) - self.row.unwrap_or(0.0)) * queue;
         still + (moving - still) * f64::from(self.far(zooms))
     }
 
@@ -504,6 +516,8 @@ mod tests {
     use super::*;
 
     const WIDTH: f32 = 1440.0;
+    /// Without a padding.
+    const MARGINS: [f32; 2] = [46.08; 2];
 
     /// Songs with the ids 1, 2, …; `current` counts from 0.
     fn axis(lengths: &[f64], current: usize) -> Axis {
@@ -512,7 +526,7 @@ mod tests {
     }
 
     fn now(time: f64) -> Now {
-        Now { time, clock: 0.0, is_dragged: false, has_lyrics: false, width: WIDTH, playhead: 0.34 }
+        Now { time, clock: 0.0, is_dragged: false, has_lyrics: false, width: WIDTH, margins: MARGINS, playhead: 0.34 }
     }
 
     fn settle(view: &mut View, now: &Now, axis: &Axis, zooms: Zooms) {
@@ -526,7 +540,7 @@ mod tests {
 
     /// A view that was opened with a wish and has come to rest.
     fn settled(wish: Wish, now: &Now, axis: &Axis) -> (View, Zooms) {
-        let zooms = zooms(now.width, axis, None);
+        let zooms = zooms(now.width, now.margins, axis, None);
         let mut view = View::default();
         view.open(wish, zooms);
         settle(&mut view, now, axis, zooms);
@@ -570,7 +584,7 @@ mod tests {
         for axis in [empty, axis(&[0.0, f64::NAN], 0), axis(&[1e300, 1e-300, 86_400.0], 0), axis(&[1e-300], 0), axis(&[200.0], 9)] {
             for width in [WIDTH, 0.0, f32::NAN] {
                 for lyrics in [None, Some(300.0), Some(0.0), Some(f32::NAN), Some(f32::INFINITY)] {
-                    let zooms = zooms(width, &axis, lyrics);
+                    let zooms = zooms(width, MARGINS, &axis, lyrics);
                     assert!(finite(zooms), "{zooms:?} for {axis:?}");
                 }
                 let now = Now { width: width.max(0.0), ..now(f64::NAN) };
@@ -596,15 +610,15 @@ mod tests {
     #[test]
     fn one_song_alone_still_has_three_levels() {
         for length in [1.0, 200.0, 3600.0, 86_400.0] {
-            let zooms = zooms(WIDTH, &axis(&[length], 0), None);
+            let zooms = zooms(WIDTH, MARGINS, &axis(&[length], 0), None);
             assert!(zooms.queue <= zooms.song - 0.635, "{zooms:?}");
             assert!(zooms.lyrics >= zooms.song + 0.1, "{zooms:?}");
         }
-        let short = zooms(WIDTH, &axis(&[2.0], 0), None);
+        let short = zooms(WIDTH, MARGINS, &axis(&[2.0], 0), None);
         assert_eq!(short.lyrics, short.song + 0.1);
-        let usual = zooms(WIDTH, &axis(&[226.0], 0), None);
+        let usual = zooms(WIDTH, MARGINS, &axis(&[226.0], 0), None);
         assert_eq!(usual.lyrics, 235_f32.ln());
-        assert_eq!(zooms(WIDTH, &axis(&[226.0], 0), Some(300.0)).lyrics, 300_f32.ln());
+        assert_eq!(zooms(WIDTH, MARGINS, &axis(&[226.0], 0), Some(300.0)).lyrics, 300_f32.ln());
     }
 
     #[test]
@@ -636,7 +650,7 @@ mod tests {
             let axis = axis(&lengths, current);
             for has_lyrics in [false, true] {
                 let mut view = View::default();
-                let zooms = zooms(WIDTH, &axis, None);
+                let zooms = zooms(WIDTH, MARGINS, &axis, None);
                 view.open(Wish::Level(Level::Song), zooms);
                 let now = Now { has_lyrics, ..now(20.0) };
                 settle(&mut view, &now, &axis, zooms);
@@ -657,7 +671,7 @@ mod tests {
             let (mut view, _) = settled(Wish::Level(Level::Song), &ended, &first);
             view.follow_song(&first, &second);
             let started = now(0.0);
-            let zooms = zooms(WIDTH, &second, None);
+            let zooms = zooms(WIDTH, MARGINS, &second, None);
             for _ in 0..600 {
                 view.step(1.0 / 60.0, &started, &second, zooms);
                 assert_eq!(view.far(zooms), 0.0, "{before} to {after}");
@@ -719,7 +733,7 @@ mod tests {
     fn the_zoom_glides_at_the_same_speed_at_any_frame_rate() {
         let axis = axis(&[200.0; 3], 1);
         let now = now(50.0);
-        let zooms = zooms(WIDTH, &axis, None);
+        let zooms = zooms(WIDTH, MARGINS, &axis, None);
         let after = |steps: usize, dt: f32| {
             let mut view = View::default();
             view.open(Wish::Level(Level::Queue), zooms);
@@ -740,7 +754,7 @@ mod tests {
     #[test]
     fn the_wheel_stops_at_the_song_without_lyrics() {
         let axis = axis(&[200.0; 3], 1);
-        let zooms = zooms(WIDTH, &axis, None);
+        let zooms = zooms(WIDTH, MARGINS, &axis, None);
         for (has_lyrics, top) in [(false, zooms.song), (true, zooms.lyrics + 0.4)] {
             let now = Now { has_lyrics, ..now(50.0) };
             let mut view = View::default();
@@ -768,7 +782,7 @@ mod tests {
             let (mut view, zooms) = settled(Wish::Auto, &now(50.0), &first);
             view.wheel(delta, zooms, false);
             let second = axis(&next, 1);
-            let zooms = self::zooms(WIDTH, &second, None);
+            let zooms = self::zooms(WIDTH, MARGINS, &second, None);
             settle(&mut view, &now(10.0), &second, zooms);
             let stop = if delta < 0.0 { zooms.song } else { zooms.queue };
             assert!((view.points_per_second().ln() - stop).abs() < 0.001, "{delta}: {}", view.points_per_second());
@@ -778,7 +792,7 @@ mod tests {
     #[test]
     fn a_wheel_that_does_not_turn_is_no_wish() {
         let axis = axis(&[200.0; 3], 1);
-        let zooms = zooms(WIDTH, &axis, None);
+        let zooms = zooms(WIDTH, MARGINS, &axis, None);
         let mut view = View::default();
         view.open(Wish::Auto, zooms);
         view.wheel(0.0, zooms, false);
@@ -790,7 +804,7 @@ mod tests {
     #[test]
     fn a_wish_for_lyrics_falls_back_to_the_song() {
         let axis = axis(&[200.0; 3], 1);
-        let zooms = zooms(WIDTH, &axis, None);
+        let zooms = zooms(WIDTH, MARGINS, &axis, None);
         let with = Now { has_lyrics: true, ..now(50.0) };
         let mut view = View::default();
         view.open(Wish::Auto, zooms);
@@ -806,7 +820,7 @@ mod tests {
     #[test]
     fn automatic_follows_the_lyrics_when_they_arrive() {
         let axis = axis(&[200.0; 3], 1);
-        let zooms = zooms(WIDTH, &axis, None);
+        let zooms = zooms(WIDTH, MARGINS, &axis, None);
         let with = Now { has_lyrics: true, ..now(50.0) };
         let mut view = View::default();
         view.open(Wish::Auto, zooms);
@@ -957,7 +971,7 @@ mod tests {
         view.follow_song(&after, &without);
         assert!(close(left_of(&view, &without, 3, &now, zooms), third));
         assert!(view.step(1.0 / 60.0, &now, &without, zooms));
-        let zooms = self::zooms(WIDTH, &without, None);
+        let zooms = self::zooms(WIDTH, MARGINS, &without, None);
         settle(&mut view, &now, &without, zooms);
         assert!(close(left_of(&view, &without, 2, &now, zooms), 46.08));
     }
@@ -984,7 +998,7 @@ mod tests {
             assert!(last.iter().zip(&is).all(|(a, b)| close(*a, *b)), "{clicked}: {last:?} to {is:?}");
             last = is;
 
-            let zooms = self::zooms(WIDTH, &after, None);
+            let zooms = self::zooms(WIDTH, MARGINS, &after, None);
             let way = (last[0] - 46.08).abs();
             // within the four seconds of the drag, then after them
             for clock in [1.0, 10.0] {
@@ -1013,7 +1027,7 @@ mod tests {
         let after = queue(&[2, 3, 4, 5], 1);
         let end = now(101.9);
         let (mut view, _) = settled(Wish::Level(Level::Queue), &end, &before);
-        let zooms = zooms(WIDTH, &before, None);
+        let zooms = zooms(WIDTH, MARGINS, &before, None);
         let was = left_of(&view, &before, 3, &end, zooms);
 
         view.follow_song(&before, &after);
@@ -1023,7 +1037,7 @@ mod tests {
         let moved = was - left_of(&view, &after, 3, &start, zooms);
         let way = 101.0 * zooms.queue.exp();
         assert!(moved > 0.0 && moved < way * 0.1, "{moved} of {way}");
-        let zooms = self::zooms(WIDTH, &after, None);
+        let zooms = self::zooms(WIDTH, MARGINS, &after, None);
         settle(&mut view, &start, &after, zooms);
         assert!(close(left_of(&view, &after, 2, &start, zooms), 46.08));
     }
@@ -1048,7 +1062,7 @@ mod tests {
             let mut last = places(&view, &after, &now(time), zooms);
             assert!(was.iter().zip(&last).all(|(a, b)| close(*a, *b)), "{old} to {new}: {was:?} to {last:?}");
 
-            let zooms = self::zooms(WIDTH, &after, None);
+            let zooms = self::zooms(WIDTH, MARGINS, &after, None);
             // the row travels the songs between the old and the new place
             let way = (old.min(new)..old.max(new)).map(|id| 99 + id).sum::<usize>() as f32 * zooms.queue.exp();
             for frame in 0.. {
@@ -1085,7 +1099,7 @@ mod tests {
         view.move_row(-50.0, 0.0, &before);
         view.follow_song(&before, &after);
         let start = now(3.0);
-        let zooms = zooms(WIDTH, &after, None);
+        let zooms = zooms(WIDTH, MARGINS, &after, None);
         view.step(1.0 / 60.0, &start, &after, zooms);
         let shown = view.time_at(view.playhead_x(&start, zooms), &start, zooms);
         assert!((shown - 3.0).abs() < 1e-3, "{shown}");
@@ -1405,7 +1419,7 @@ mod tests {
     fn bars_know_played_and_unknown() {
         let axis = axis(&[200.0], 0);
         let now = now(5.0);
-        let zooms = zooms(WIDTH, &axis, None);
+        let zooms = zooms(WIDTH, MARGINS, &axis, None);
         let mut envelope = Envelope::default();
         envelope.put(0.0, &[128; 1000]);
         for level in [Level::Song, Level::Lyrics] {
@@ -1440,7 +1454,7 @@ mod tests {
     #[test]
     fn bars_stay_on_their_song() {
         let axis = axis(&[200.0; 3], 1);
-        let zooms = zooms(WIDTH, &axis, None);
+        let zooms = zooms(WIDTH, MARGINS, &axis, None);
         let (mut view, _) = settled(Wish::Level(Level::Song), &now(5.0), &axis);
         // the whole of the song before, in a window that begins far left of it
         let of = |view: &View, now: &Now| bars(&axis.spans[0], None, view, now, zooms, -5000.0, 5000.0, false).collect::<Vec<_>>();

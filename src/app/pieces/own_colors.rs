@@ -637,6 +637,14 @@ fn the_pages_fit_beside_the_cover_of_flood() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// Every text with less contrast than [`READABLE_AS_PAINTED`]. The level that a song without timed lyrics does not
+/// have is greyed out, and 3 is enough for it.
+fn unreadable_as_painted(drawn: &Drawn, theme: &str) -> BTreeSet<String> {
+    let (mut found, far_off) = (unreadable(drawn, READABLE_AS_PAINTED), unreadable(drawn, 3.0));
+    found.retain(|text| far_off.contains(text) || !(theme == "Flood" && text.starts_with("\"Lyrics\"")));
+    found
+}
+
 fn report(theme: &str, scene: &str, found: &BTreeSet<String>) -> Vec<String> {
     found.iter().map(|text| format!("{theme}, {scene}: {text}")).collect()
 }
@@ -645,19 +653,19 @@ fn report(theme: &str, scene: &str, found: &BTreeSet<String>) -> Vec<String> {
 fn every_text_can_be_read_in_every_theme() {
     let mut wrong = vec![];
     for (scene, set) in SCENES {
-        let unreadable_in = |design: &Design| {
+        let unreadable_in = |theme: &str, design: &Design| {
             let mut test = TestApp::new(WINDOW);
             test.pick(design.clone());
             settle(&mut test);
             set(&mut test);
             test.frame(vec![]);
             test.frame(vec![]);
-            unreadable(&test.frame(vec![]), READABLE_AS_PAINTED)
+            unreadable_as_painted(&test.frame(vec![]), theme)
         };
         // Glass keeps its colours where it is not changed, also the few with less contrast.
-        let of_glass = unreadable_in(glass());
+        let of_glass = unreadable_in("", glass());
         for (theme, design) in themes() {
-            let mut found = unreadable_in(&design);
+            let mut found = unreadable_in(theme, &design);
             if theme.starts_with("Glass") {
                 found = &found - &of_glass;
             }
@@ -810,7 +818,7 @@ fn every_text_can_be_read_under_the_pointer() {
                 for _ in 0..3 {
                     test.frame(vec![]);
                 }
-                let mut found = unreadable(&test.frame(vec![]), READABLE_AS_PAINTED);
+                let mut found = unreadable_as_painted(&test.frame(vec![]), theme);
                 // The heart of the liked songs steps back with its tile, as in Glass.
                 found.retain(|text| !text.starts_with(&format!("{:?}", crate::ui::icons::HEART)));
                 if theme == "built-in Glass" {

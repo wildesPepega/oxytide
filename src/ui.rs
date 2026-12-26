@@ -1084,7 +1084,7 @@ pub fn segmented_without(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: i
         let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
         if let Some((_, why)) = without.filter(|(at, _)| *at == i) {
             ui.interact(*slot, id.with(i), Sense::hover()).on_hover_text(why);
-            let ink = l.ink(l.text_dim, under).gamma_multiply(0.4);
+            let ink = l.ink(l.text_dim, under).gamma_multiply(0.6);
             ui.painter().text(slot.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
             continue;
         }

@@ -101,14 +101,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Instant;
 
     use eframe::egui::{ColorImage, TextureOptions};
 
-    use super::super::test_app::TestApp;
+    use super::super::test_app::{song, TestApp};
     use super::*;
+    use crate::config::Motion;
     use crate::model::Lyrics;
-    use crate::theme::files::Found;
+    use crate::relief_gl::State;
+    use crate::theme::files::{Found, FLOOD};
     use crate::theme::read::read;
+    use crate::timeline::{Level, Wish};
 
     #[test]
     fn a_view_is_drawn_as_often_as_it_can_be_seen() {
@@ -189,6 +193,79 @@ mod tests {
         test.app.cfg.winamp.enabled = true;
         test.frame(vec![]);
         assert_eq!(test.app.shortest_gap(false), Duration::ZERO, "the WinAMP look has no relief");
+    }
+
+    /// Flood's detail view on this level, at rest except for what the song moves.
+    fn open_flood(level: Level) -> TestApp {
+        let mut test = TestApp::new(egui::vec2(1440.0, 900.0));
+        test.app.cfg.theme = FLOOD.into();
+        test.step = 1.0 / 60.0;
+        test.app.now_open = true;
+        test.frame(vec![]);
+        test.wait_for_fonts();
+        for id in 1..=4 {
+            let url = song(id).cover_url(750).unwrap();
+            let texture = test.ctx.load_texture(url.clone(), ColorImage::example(), TextureOptions::LINEAR);
+            test.app.textures.insert(&url, texture, 4);
+        }
+        test.app.stage.painter.set_state(State::Works);
+        test.app.info_for = Some(2);
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (150.0, "Beta".into())] });
+        test.app.credits = Some(vec![]);
+        test.app.stage.view.wish(Wish::Level(level));
+        asked(&mut test);
+        test
+    }
+
+    /// The longest wait of the last few of many frames.
+    fn asked(test: &mut TestApp) -> Duration {
+        for _ in 0..500 {
+            test.frame(vec![]);
+        }
+        (0..5).map(|_| { test.app.position_at = Instant::now(); test.frame(vec![]).repaint }).max().unwrap()
+    }
+
+    fn is_about(asked: Duration, seconds: f32) -> bool {
+        (asked.as_secs_f32() - seconds).abs() < 0.002
+    }
+
+    #[test]
+    fn the_detail_view_draws_60_frames_with_focus_and_30_without() {
+        for level in [Level::Queue, Level::Song, Level::Lyrics] {
+            let mut test = open_flood(level);
+            let seen = asked(&mut test);
+            assert!(is_about(seen, 1.0 / 60.0), "{level:?}: {seen:?}");
+            for (is_covered, seconds) in [(Sight::Unfocused, 1.0 / 30.0), (Sight::Unknown, 0.15)] {
+                assert!(is_about(pace(is_covered, true, test.app.stage.moves), seconds), "{level:?}");
+            }
+            test.viewport.focused = Some(false);
+            let seen = asked(&mut test);
+            assert_eq!(test.app.sight(), Sight::Unknown, "no compositor says whether the window is covered");
+            assert!(is_about(seen, 0.15), "{level:?}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_paused_detail_view_wakes_twice_a_second() {
+        for level in [Level::Queue, Level::Song, Level::Lyrics] {
+            let mut test = open_flood(level);
+            test.app.playing = false;
+            let seen = asked(&mut test);
+            assert!(is_about(seen, 0.5), "{level:?}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn calm_draws_the_song_level_a_few_times_a_second() {
+        let of = |level| {
+            let mut test = open_flood(level);
+            test.app.cfg.motion = Motion::Calm;
+            asked(&mut test).as_secs_f32()
+        };
+        let song = of(Level::Song);
+        assert!((1.0 / 50.0..=0.252).contains(&song), "{song}");
+        let lyrics = of(Level::Lyrics);
+        assert!((lyrics - 1.0 / 60.0).abs() < 0.002, "{lyrics}");
     }
 
     #[test]

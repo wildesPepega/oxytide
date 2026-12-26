@@ -65,6 +65,8 @@ pub struct Scene {
     pub now: Now,
     pub zooms: Zooms,
     pub area: Rect,
+    /// A cover can lie behind the timeline.
+    pub has_relief: bool,
 }
 
 impl Scene {
