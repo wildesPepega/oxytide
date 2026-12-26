@@ -371,6 +371,19 @@ impl App {
         }
     }
 
+    /// Takes the room to `pos` of an entry, which need not be the one that is heard: the room is ahead of that.
+    pub(super) fn jam_play_from(&mut self, idx: usize, pos: f64, is_heard: bool) {
+        let Some(entry) = self.jam_entry_at(idx) else { return };
+        if self.jam_current().is_none_or(|(current, _)| current != entry) {
+            self.forget_pending_music();
+            self.jam_op(Op::PlayEntry { entry, pos, play: true });
+        } else if is_heard {
+            self.seek(pos);
+        } else {
+            self.jam_seek_current(pos);
+        }
+    }
+
     pub(super) fn jam_next(&mut self) {
         if let Some((expect, _)) = self.jam_current() {
             self.forget_pending_music();
@@ -409,11 +422,17 @@ impl App {
     }
 
     pub(super) fn jam_seek(&mut self, pos: f64) {
+        if self.jam_current().is_some() {
+            self.position = pos;
+            self.position_at = Instant::now();
+            self.jam_seek_current(pos);
+        }
+    }
+
+    fn jam_seek_current(&mut self, pos: f64) {
         let Some((expect, _)) = self.jam_current() else { return };
         // a seek rebuilds the engine's deck: give it the time for that, and the op its way there
         let at = self.jam_at(START_MARGIN + Duration::from_millis(100));
-        self.position = pos;
-        self.position_at = Instant::now();
         self.jam_op(Op::Seek { expect, pos, at });
     }
 
@@ -857,7 +876,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app::test_app::{song, TestApp};
     use crate::app::PlAction;
@@ -870,7 +889,7 @@ mod tests {
     }
 
     /// In a jam with so many songs, of which the second one is paused.
-    fn in_jam(songs: u32) -> (TestApp, impl FnMut() -> Vec<Op>) {
+    pub fn in_jam(songs: u32) -> (TestApp, impl FnMut() -> Vec<Op>) {
         let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
         let (jam, mut asked) = Jam::watched();
         test.app.jam_opened(jam, Code::from_bytes([7; 10]), None, SenderId::default(), false);

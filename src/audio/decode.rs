@@ -20,6 +20,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use super::stream::{Plan, StreamReader, Stopper};
+use crate::envelope::{Meter, PER_SECOND};
 use crate::manifest::Source;
 
 /// A saved song that cannot be read (changed on disk, or another installation's).
@@ -102,6 +103,9 @@ pub struct Status {
     finished: AtomicBool,
     /// Frames in the ring after the decoder's last write.
     filled: AtomicU64,
+    /// The loudness the engine has not taken yet, and the second it begins at. One decoder's pieces follow
+    /// each other, so there is never more than one here.
+    measured: Mutex<Option<(f64, Vec<u8>)>>,
     failed: Mutex<Option<String>>,
 }
 
@@ -118,6 +122,19 @@ impl Status {
     /// ring is full, so a paused deck that is ready shows a full ring).
     pub fn filled(&self) -> u64 {
         self.filled.load(Ordering::Relaxed)
+    }
+
+    fn hand_over(&self, meter: &mut Meter) {
+        let Ok(mut measured) = self.measured.lock() else { return };
+        let Some((from, values)) = meter.take() else { return };
+        match &mut *measured {
+            Some((_, waiting)) => waiting.extend(values),
+            None => *measured = Some((from, values)),
+        }
+    }
+
+    pub fn take_measured(&self) -> Option<(f64, Vec<u8>)> {
+        self.measured.lock().ok()?.take()
     }
 
     pub fn failed(&self) -> Option<String> {
@@ -183,6 +200,13 @@ impl Drop for Feed {
         // the thread ends on its own; nobody needs to wait for it
         drop(self.thread.take());
     }
+}
+
+/// `rate` is the packet's own: for HE-AAC the container names twice the rate the core is decoded at.
+fn measure(meter: &mut Option<Meter>, rate: u32, start: f64, stereo: &[f32]) {
+    let meter = meter.get_or_insert_with(|| Meter::new(rate, start));
+    meter.set_rate(rate);
+    meter.push(stereo);
 }
 
 struct Job {
@@ -317,6 +341,7 @@ impl Job {
         let mut out = Output::new(rate, out_rate)?;
         let mut samples: Option<SampleBuffer<f32>> = None;
         let mut stereo: Vec<f32> = Vec::new();
+        let mut meter = None;
         loop {
             if self.stopped() {
                 return Ok(());
@@ -366,6 +391,13 @@ impl Job {
             out.push(&stereo[from..], &mut self.ring, &self.stop)?;
             let waiting = self.ring.buffer().capacity() - self.ring.slots();
             status.filled.store((waiting / 2) as u64, Ordering::Relaxed);
+            measure(&mut meter, spec.rate, start.max(0.0), &stereo[from..]);
+            if let Some(meter) = meter.as_mut().filter(|m| m.finished() >= PER_SECOND) {
+                status.hand_over(meter);
+            }
+        }
+        if let Some(meter) = &mut meter {
+            status.hand_over(meter);
         }
         out.finish(&mut self.ring, &self.stop)?;
         status.finished.store(true, Ordering::Release);
@@ -542,6 +574,93 @@ pub mod tests {
         assert!((ready.start - 4.0).abs() < 0.01, "{}", ready.start);
         let first = (pcm[1] * 32768.0).round() as i64;
         assert!((first - (4 * 48_000) % 30_000).abs() <= 1, "{first}");
+    }
+
+    /// The values of `wav`, worked out from its samples.
+    fn loudness_of(wav: &[u8]) -> Vec<u8> {
+        let samples: Vec<f64> = wav[44..].as_chunks().0.iter().map(|&b| f64::from(i16::from_le_bytes(b)) / 32768.0).collect();
+        samples.as_chunks::<882>().0.iter().map(|w| crate::envelope::value((w.iter().map(|s| s * s).sum::<f64>() / 882.0).sqrt() as f32)).collect()
+    }
+
+    /// Plays `source` to its end; the engine looks for pieces all the time, or only then.
+    fn pieces(source: Source, start_at: f64, out_rate: u32, is_quick: bool) -> Vec<(f64, Vec<u8>)> {
+        let (producer, mut consumer) = rtrb::RingBuffer::new(out_rate as usize);
+        let feed = Feed::start(source, None, start_at, 0.0, Arc::new(AtomicU32::new(out_rate)), producer);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut pieces = Vec::new();
+        loop {
+            assert!(std::time::Instant::now() < deadline && feed.status.failed().is_none());
+            let is_over = feed.status.finished();
+            match consumer.pop() {
+                Ok(_) => {}
+                Err(_) if is_over => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+            if is_quick {
+                pieces.extend(feed.status.take_measured());
+            }
+        }
+        pieces.extend(feed.status.take_measured());
+        pieces
+    }
+
+    #[test]
+    fn the_decoder_measures_what_it_decodes() {
+        let data = wav(44_100, 3.0);
+        let expected = loudness_of(&data);
+        assert_eq!(expected.len(), 300);
+        let (url, _) = super::super::stream::tests::serve(Arc::new(data), true);
+
+        // the values are those of the song, whatever the output's rate
+        for out_rate in [44_100, 48_000] {
+            let pieces = pieces(Source::File(url.clone()), 0.0, out_rate, true);
+            assert!(pieces.len() >= 3, "at {out_rate} Hz: {}", pieces.len());
+            let mut at = 0;
+            for (i, (from, values)) in pieces.iter().enumerate() {
+                assert!((from * 100.0 - at as f64).abs() < 1e-6, "piece {i} at {from}");
+                assert!(values.len() >= 100 || i + 1 == pieces.len(), "piece {i}: {}", values.len());
+                assert!(values.iter().zip(&expected[at..]).all(|(a, b)| a.abs_diff(*b) <= 1), "piece {i}");
+                at += values.len();
+            }
+            assert_eq!(at, 300);
+        }
+
+        let from_the_middle = pieces(Source::File(url), 1.5, 44_100, true);
+        let (from, _) = from_the_middle[0];
+        assert!((from - 1.5).abs() <= 0.01, "{from}");
+        let values: Vec<u8> = from_the_middle.into_iter().flat_map(|(_, values)| values).collect();
+        assert_eq!(values.len(), 150);
+        assert!(values.iter().zip(&expected[150..]).all(|(a, b)| a.abs_diff(*b) <= 1));
+    }
+
+    #[test]
+    fn pieces_nobody_takes_become_one() {
+        let (url, _) = super::super::stream::tests::serve(Arc::new(wav(44_100, 5.0)), true);
+        let pieces = pieces(Source::File(url), 0.0, 44_100, false);
+        assert_eq!(pieces.iter().map(|(from, values)| (*from, values.len())).collect::<Vec<_>>(), [(0.0, 500)]);
+    }
+
+    #[test]
+    fn the_meter_goes_by_the_rate_of_the_packets() {
+        let packets = |meter: &mut Option<Meter>, rate: u32, frames: usize, sample: f32| {
+            for packet in vec![sample; frames * 2].chunks(2048) {
+                measure(meter, rate, 0.0, packet);
+            }
+        };
+        let mut meter = None;
+        packets(&mut meter, 22_050, 220_500, 0.5);
+        let (from, values) = meter.as_mut().and_then(Meter::take).expect("values");
+        assert_eq!((from, values.len()), (0.0, 1000));
+        assert!(values.iter().all(|&v| v == 255));
+
+        // the change comes 5.004 s into the song, inside a value
+        let mut meter = None;
+        packets(&mut meter, 22_050, 110_338, 0.0);
+        packets(&mut meter, 44_100, 220_324, 0.5);
+        let (from, values) = meter.as_mut().and_then(Meter::take).expect("values");
+        assert_eq!((from, values.len()), (0.0, 1000));
+        assert_eq!(values.iter().position(|&v| v > 1), Some(500));
+        assert!(values[501..].iter().all(|&v| v == 255));
     }
 
     #[test]

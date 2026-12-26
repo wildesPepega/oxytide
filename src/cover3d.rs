@@ -293,7 +293,7 @@ impl Cover3d {
         let tex = best.or(if age > 0.8 { fallback } else { None });
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
-        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let dt = crate::ui::glide_time(&ctx);
         let (from, to, progress) = self.anim.update(now, track, tex, flood_secs, age, effect);
 
         let failed = matches!(*self.gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner), GpuState::Failed);
@@ -325,7 +325,7 @@ impl Cover3d {
         }
         let moving = (target - self.tilt).length() > 0.002 || (over - self.hover).abs() > 0.002;
         if moving || self.anim.busy(now) {
-            ctx.request_repaint();
+            crate::ui::repaint_in(&ctx, std::time::Duration::ZERO);
         }
 
         // how far the plate is turned over (the flip effect), and how much of it is left together (the explosion)
@@ -1471,6 +1471,35 @@ mod tests {
     #[allow(clippy::unnecessary_wraps, reason = "shaped like the texture the animation is given")]
     fn tex(n: u64) -> Option<TextureId> {
         Some(TextureId::User(n))
+    }
+
+    #[test]
+    fn the_cover_tilts_as_fast_at_30_frames_as_at_60() {
+        use std::time::Duration;
+        let tilt_after = |rate: u32, frames: u32| {
+            let (ctx, mut cover) = (egui::Context::default(), Cover3d::default());
+            let gap = Duration::from_secs(1) / rate;
+            let mut time = 1.0;
+            for frame in 0..=frames {
+                time += gap.as_secs_f64();
+                let events = if frame == 0 { vec![egui::Event::PointerMoved(egui::pos2(190.0, 190.0))] } else { vec![] };
+                let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+                let output = ctx.run(input, |ctx| {
+                    crate::ui::set_least_gap(ctx, gap);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(200.0));
+                        cover.show(ui, rect, 1, tex(1), None, 5.0, 1.4, CoverEffect::Liquid, |_, _| ());
+                    });
+                });
+                let asked = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                if frame > 1 {
+                    assert!(asked.abs_diff(gap) < Duration::from_millis(1), "{asked:?} at {rate} frames, frame {frame}");
+                }
+            }
+            cover.tilt
+        };
+        let (slow, fast) = (tilt_after(30, 6), tilt_after(60, 12));
+        assert!(fast.x > 0.5 && (slow - fast).length() < 0.01, "{slow:?} {fast:?}");
     }
 
     #[test]

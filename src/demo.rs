@@ -9,6 +9,7 @@ use image::RgbaImage;
 use tokio::sync::mpsc::Receiver as CmdReceiver;
 
 use crate::config::Settings;
+use crate::envelope::{self, Envelope, PER_SECOND};
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, Lyrics, Playlist, PlaylistCreator, SearchResults, Track};
 use crate::net::{Cmd, Ev};
 use crate::pulse::Pulse;
@@ -296,7 +297,12 @@ fn artist_page(id: u64) -> ArtistPage {
     }
 }
 
+/// `OXYTIDE_DEMO_LYRICS=lines`: without times for the words, as TIDAL delivers them.
 fn lyrics() -> Lyrics {
+    lyrics_with(std::env::var_os("OXYTIDE_DEMO_LYRICS").is_none_or(|mode| mode != "lines"))
+}
+
+pub(crate) fn lyrics_with(has_word_times: bool) -> Lyrics {
     const LINES: &[&str] = &[
         "The city hums its low electric tune",
         "while I count the lights along the avenue",
@@ -325,7 +331,18 @@ fn lyrics() -> Lyrics {
     ];
     let synced: Vec<(f64, String)> = LINES.iter().enumerate().map(|(i, l)| (8.0 + i as f64 * 6.5, (*l).to_string())).collect();
     let plain = LINES.join("\n");
-    Lyrics { plain, synced }
+    let words_of = |(i, (start, line)): (usize, &(f64, String))| {
+        let next = synced.get(i + 1).map_or(f64::INFINITY, |&(at, _)| at);
+        let mut at = *start;
+        let word = |word: &str| {
+            let from = at.min(next);
+            at = from + 0.18 + 0.05 * word.chars().count() as f64;
+            (from, at.min(next))
+        };
+        line.split_whitespace().map(word).collect()
+    };
+    let word_times = if has_word_times { synced.iter().enumerate().map(words_of).collect() } else { Vec::new() };
+    Lyrics { plain, synced, word_times }
 }
 
 fn credits() -> Vec<CreditGroup> {
@@ -503,6 +520,18 @@ pub fn play(pulse: &mut Pulse, song: u64, position: f64) {
         let kick = level.unwrap_or_else(|| beat.kick(at as f32));
         pulse.put(at, kick, std::array::from_fn(|band| level.unwrap_or_else(|| beat.band(at as f32, band))));
     }
+}
+
+/// The loudness of the made-up music of `song`, at most an hour of it.
+pub fn envelope(song: u64, seconds: f64) -> Envelope {
+    let beat = Beat { seed: (song % 97) as f32 };
+    let count = (seconds.clamp(0.0, 3600.0) * PER_SECOND as f64) as usize;
+    let share = |n: usize| {
+        let at = n as f32 / PER_SECOND as f32;
+        let noise = Beat::noise((at * 9.0).floor() + beat.seed);
+        (beat.energy(at) * (0.3 + 0.4 * noise) + 0.45 * beat.kick(at)).min(1.0)
+    };
+    Envelope::whole((0..count).map(|n| envelope::value(share(n).powi(2) * envelope::FULL)).collect())
 }
 
 // ----------------------------------------------------------------- cover art

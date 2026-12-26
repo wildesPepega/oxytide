@@ -280,6 +280,8 @@ pub struct ImportTrack {
 pub struct Lyrics {
     pub plain: String,
     pub synced: Vec<(f64, String)>,
+    /// Start and end of every word of a line, one list per entry of `synced`. Empty if not known.
+    pub word_times: Vec<Vec<(f64, f64)>>,
 }
 
 /// One credit role (Composer, Producer, …) and the people in it.

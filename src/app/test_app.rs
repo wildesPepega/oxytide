@@ -1,6 +1,8 @@
 //! The whole app for tests, drawn without a window. Nobody listens to its channels, and nothing of
 //! the person who runs the tests is read or written.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +25,46 @@ use crate::theme::files::{Found, Watch};
 use crate::theme::fonts::{are_of_a_theme, Family, FontChoice, Fonts};
 use crate::theme::read::Design;
 
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How often this thread has asked for memory.
+pub fn allocations() -> usize {
+    ALLOCATIONS.get()
+}
+
+struct Counting;
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+// SAFETY: the system's allocator does it all. The counter is a plain number that needs neither memory nor
+// a destructor, so it can be used at any time in the life of a thread.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        // SAFETY: as the caller promises
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // SAFETY: as the caller promises
+        unsafe { System.dealloc(at, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        // SAFETY: as the caller promises
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: as the caller promises
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
+
 pub struct TestApp {
     pub app: App,
     /// What the app asked of the network.
@@ -43,6 +85,8 @@ pub struct TestApp {
     pub step: f64,
     /// The app waits between two frames as it does in a window.
     pub is_live: bool,
+    /// egui throws the first pass of each frame away.
+    pub discards: bool,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
     /// Goes away with the app.
@@ -94,6 +138,7 @@ impl TestApp {
             time: 0.0,
             step: 0.1,
             is_live: false,
+            discards: false,
             looked: Instant::now() + Duration::from_secs(3600),
             _downloads: downloads,
         }
@@ -107,9 +152,24 @@ impl TestApp {
             creator: String::new(),
             description: String::new(),
             cover: None,
-            tracks: (1..=count).map(song).collect(),
+            tracks: Arc::new((1..=count).map(song).collect()),
             loading: false,
         });
+    }
+
+    /// Those of the open playlist.
+    pub fn songs(&mut self) -> &mut Vec<Track> {
+        Arc::make_mut(&mut self.app.open_playlist.as_mut().unwrap().tracks)
+    }
+
+    /// Into the tray and back, with a new window whose clock starts anew.
+    pub fn reopen(&mut self, meanwhile: impl FnOnce(&mut Self)) {
+        self.app.closing_to_tray = true;
+        self.app.detach();
+        meanwhile(self);
+        self.ctx = egui::Context::default();
+        (self.time, self.told_side) = (0.0, 0);
+        self.app.attach(&eframe::CreationContext::_new_kittest(self.ctx.clone()));
     }
 
     /// Picks a design as if it came from the themes folder.
@@ -185,7 +245,12 @@ impl TestApp {
             self.app.frame_at = Instant::now() - Duration::from_secs(1);
         }
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
-        let output = self.ctx.run(input, |ctx| eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest()));
+        let output = self.ctx.run(input, |ctx| {
+            eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest());
+            if self.discards && ctx.output(|output| output.num_completed_passes) == 0 {
+                ctx.request_discard("a test");
+            }
+        });
         let sent = output.textures_delta.set.iter().map(|(_, delta)| &delta.image).filter(|image| matches!(image, egui::ImageData::Font(_)));
         Drawn {
             window: self.window,

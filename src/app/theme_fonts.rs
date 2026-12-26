@@ -188,6 +188,7 @@ impl App {
             self.large_text = LargeText::default();
             self.lyrics_view.forget_layout();
             self.drawer_lyrics.forget_layout();
+            self.stage.ribbon = Default::default();
         }
         let screen = (ctx.pixels_per_point(), self.fonts.card.min(LARGEST_SIDE));
         let has_arrived = self.fonts.follow(&self.design, &self.themes.dir);
@@ -446,7 +447,7 @@ size = 40
         let (mut test, folder) = with_fonts("measured-again", &[("text.ttf", real()), ("strong.ttf", real())], &fit);
         let lines = |test: &mut TestApp| {
             (test.app.now_open, test.app.info_for) = (true, Some(2));
-            test.app.lyrics = Some(Lyrics { plain: String::new(), synced: vec![(0.0, "iiii iiii iiii".into()), (150.0, "iiii".into())] });
+            test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "iiii iiii iiii".into()), (150.0, "iiii".into())] });
             test.frame(vec![]);
             let drawn = test.frame(vec![]);
             test.app.now_open = false;
@@ -485,7 +486,7 @@ size = 40
                 test.wait_for_fonts();
                 (test.app.cfg.sidebar_expanded, test.app.queue_open) = (true, true);
                 test.open_songs(40);
-                test.app.open_playlist.as_mut().unwrap().tracks = (100..140).map(chinese_song).collect();
+                *test.songs() = (100..140).map(chinese_song).collect();
                 test.app.queue = (1..40).map(chinese_song).collect();
                 let mut largest = 0;
                 let mut look = |test: &mut TestApp, what: &str| {
@@ -502,7 +503,7 @@ size = 40
                     let synced: Vec<(f64, String)> = (0..200).map(line).collect();
                     // All of it is laid out in every frame. No song has more different letters than this.
                     let plain = synced[..20].iter().map(|(_, line)| format!("{line}\n")).collect::<String>().repeat(10);
-                    test.app.lyrics = Some(Lyrics { plain, synced: if round % 2 == 0 { synced } else { Vec::new() } });
+                    test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain, synced: if round % 2 == 0 { synced } else { Vec::new() } });
                     look(&mut test, "the main view");
                     test.app.now_open = true;
                     look(&mut test, "the detail view");
@@ -620,7 +621,7 @@ size = 40
         test.app.current = Some(song(2));
         (test.app.now_open, test.app.info_for) = (true, Some(2));
         let plain = (0..20).map(|line| words(line, 1000) + "\n").collect();
-        test.app.lyrics = Some(Lyrics { plain, synced: Vec::new() });
+        test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain, synced: Vec::new() });
         test.frame(vec![]);
         assert!(!has_own(&test));
         assert!(problems(&mut test).contains("do not fit into the font texture"));
@@ -645,11 +646,11 @@ size = 40
         for (side, pixels_per_point) in [(2048, 1.0), (2048, 2.0), (2048, 3.0), (2048, 4.0), (4096, 2.0), (8192, 3.0), (16384, 1.5), (16384, 4.0)] {
             for size in (500..=1700).step_by(120) {
                 let (mut test, _folder) = with_boxes("boxes-again", size, size, side, pixels_per_point);
-                test.app.open_playlist.as_mut().unwrap().tracks = (100..140).map(chinese_song).collect();
+                *test.songs() = (100..140).map(chinese_song).collect();
                 test.app.current = Some(song(2));
                 (test.app.now_open, test.app.info_for) = (true, Some(2));
                 let plain = (0..60).map(|line| words(line, 20) + "\n").collect();
-                test.app.lyrics = Some(Lyrics { plain, synced: Vec::new() });
+                test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain, synced: Vec::new() });
                 test.frame(vec![]);
                 test.frame(vec![]);
                 own += usize::from(has_own(&test));
@@ -705,7 +706,7 @@ size = 100
         test.wait_for_fonts();
         test.open_songs(40);
         (test.app.cfg.sidebar_expanded, test.app.queue_open) = (true, true);
-        test.app.open_playlist.as_mut().unwrap().tracks = (300..340).map(chinese_song).collect();
+        *test.songs() = (300..340).map(chinese_song).collect();
         test.app.queue = (400..440).map(chinese_song).collect();
         test.app.current = Some(chinese_song(200));
         let again = (0..MOST_FILLED + 6).map(|_| !test.frame(vec![]).font_images.is_empty()).collect::<Vec<_>>();
@@ -728,7 +729,7 @@ size = 100
         test.wait_for_themes();
         test.wait_for_fonts();
         test.open_songs(40);
-        test.app.open_playlist.as_mut().unwrap().tracks = (100..140).map(chinese_song).collect();
+        *test.songs() = (100..140).map(chinese_song).collect();
         test.app.queue = (1..40).map(chinese_song).collect();
         test.app.queue_open = true;
         test.after_seconds(2);
@@ -749,7 +750,7 @@ size = 100
             for wide in [1000, 200] {
                 let (mut test, _folder) = with_boxes("boxes-memory", wide, high, side, pixels_per_point);
                 for round in 0..6 {
-                    test.app.open_playlist.as_mut().unwrap().tracks = (round * 40..round * 40 + 40).map(chinese_song).collect();
+                    *test.songs() = (round * 40..round * 40 + 40).map(chinese_song).collect();
                     test.app.now_open = round % 3 == 2;
                     let images = test.frame(vec![]).font_images;
                     let pixels: usize = images.iter().map(|[wide, high]| wide * high).sum();
@@ -847,11 +848,12 @@ size = 100
                 let _ = send.send(());
             }
         });
-        crate::wake::set_window(Some(new.clone()));
         let start = Instant::now();
         while woken.try_recv().is_err() {
             assert!(start.elapsed() < Duration::from_secs(10), "it waits for something else to draw");
-            // egui says nothing if another test has woken the window just before, so there is more than one check.
+            // Other tests open and close windows too, and egui says nothing if one of them has woken this one
+            // just before, so there is more than one check.
+            crate::wake::set_window(Some(new.clone()));
             test.app.fonts.check_again();
             test.frame(vec![]);
             let _ = new.run(Default::default(), |_| {});

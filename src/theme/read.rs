@@ -146,7 +146,7 @@ const DEFAULT_DUO: Duo = Duo {
     mid: Color32::from_rgb(0x5b, 0x3f, 0x9e),
     light: Color32::from_rgb(0xd9, 0xc8, 0xff),
 };
-const LATER_ELEMENTS: &[&str] = &["relief", "timeline", "levels"];
+const LATER_ELEMENTS: &[&str] = &[];
 
 pub fn read(text: &str) -> Result<Design, Problem> {
     if text.len() > MAX_BYTES {
@@ -176,6 +176,8 @@ struct Walk<'a> {
     names: BTreeSet<String>,
     /// Also in the current drawing.
     elements: Vec<Element>,
+    /// Where its layout says `timeline`.
+    timeline_at: usize,
     groups: usize,
     /// In any drawing of the view.
     drawn: BTreeSet<String>,
@@ -375,6 +377,7 @@ impl<'a> Reader<'a> {
             is_flooded: background == Background::Flood,
             names: BTreeSet::new(),
             elements: Vec::new(),
+            timeline_at: 0,
             groups: 0,
             drawn: BTreeSet::new(),
             large_sizes: Vec::new(),
@@ -556,6 +559,10 @@ impl<'a> Reader<'a> {
             let what = self.what(walk, &name, at, depth)?;
             cells.push(Cell { name, columns, rows, what });
         }
+        let has = |element| walk.elements.contains(&element);
+        if depth == 0 && has(Element::Timeline) && !has(Element::Levels) {
+            return Err(self.problem(walk.timeline_at, "a \"timeline\" needs \"levels\" in the same drawing"));
+        }
         self.check_fitted(walk, &cells, &columns, &rows)?;
         self.warn_of_shares(walk, depth, &cells, &columns, &rows);
         Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells, fitted: [None, None] })
@@ -615,14 +622,18 @@ impl<'a> Reader<'a> {
         if let Some(element) = find::<Element>(first) {
             let has_place = match element {
                 Element::Content | Element::Nav => walk.name == "main",
-                Element::Tabs | Element::Close => walk.name == "detail",
+                Element::Relief | Element::Timeline | Element::Levels | Element::Tabs | Element::Close => walk.name == "detail",
                 _ => true,
             };
             if !has_place {
                 return Err(self.problem(at, format!("\"{name}\" has no place in {}", walk.section.path)));
             }
-            if element == Element::Content && walk.elements.contains(&element) {
-                return Err(self.problem(at, format!("\"{name}\" is a second \"content\", one is allowed")));
+            let is_single = matches!(element, Element::Content | Element::Relief | Element::Timeline | Element::Levels);
+            if is_single && walk.elements.contains(&element) {
+                return Err(self.problem(at, format!("\"{name}\" is a second \"{first}\", one is allowed")));
+            }
+            if element == Element::Timeline {
+                walk.timeline_at = at;
             }
             walk.elements.push(element);
             self.check_count(at, name, "element", walk.elements.len())?;
@@ -864,6 +875,28 @@ settings
 
     fn near(a: Rect, b: Rect, limit: f32) -> bool {
         (a.min - b.min).abs().max_elem() <= limit && (a.max - b.max).abs().max_elem() <= limit
+    }
+
+    #[test]
+    fn flood_has_its_own_detail_view() {
+        for width in [1440.0, 700.0, 480.0] {
+            let drawing = flood().detail.drawing(width);
+            for element in [Element::Relief, Element::Timeline, Element::Levels, Element::Close, Element::Controls] {
+                assert!(has(drawing, &|piece| piece.element == element), "{element:?} at {width}");
+            }
+        }
+        assert_eq!(warnings(flood()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn everything_in_floods_detail_view_has_room() {
+        for (w, h) in [(480.0, 300.0), (639.0, 300.0), (640.0, 300.0), (640.0, 400.0), (700.0, 500.0), (899.0, 600.0), (900.0, 600.0), (960.0, 600.0), (1440.0, 900.0), (1920.0, 1080.0), (3840.0, 2160.0)] {
+            let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+            for (name, rect) in place(&flood().detail, w, h, 0.0, false) {
+                assert!(rect.width() >= 1.0 && rect.height() >= 1.0, "{w} × {h}: {name} is {rect:?}");
+                assert!(window.expand(0.01).contains_rect(rect), "{w} × {h}: {name} is {rect:?}");
+            }
+        }
     }
 
     #[track_caller]
@@ -1365,18 +1398,78 @@ settings
 
     #[test]
     fn parts_of_later_versions_say_so() {
-        let detail = |name: &str| (format!("[detail]\nlayout = \"{name}-2\""), 11, name.to_owned());
-        let key = |section: &str, line: &str, word: &str| (format!("[{section}]\n{line}"), 11, word.to_owned());
-        let cases = [
-            detail("relief"),
-            detail("timeline"),
-            detail("levels"),
-            key("main.settings", "playhead = \"34%\"", "playhead"),
-        ];
-        for (more, line, word) in cases {
-            assert_eq!(small_refused(&more), format!("line {line}: \"{word}\" needs a newer version of Oxytide"), "{more}");
-        }
         assert_eq!(refused("format = 3\nname = \"x\""), "line 1: \"format = 3\" needs a newer version of Oxytide");
+        accepted("[detail]\nlayout = \"relief timeline levels\"\n[detail.timeline]\nplayhead = \"34%\"\n");
+        let design = accepted("[main.settings]\nplayhead = \"34%\"\n");
+        assert_eq!(warnings(&design), ["line 11: \"playhead\" does nothing in [main.settings]"]);
+    }
+
+    /// Line 11 has the layout, and what comes after `[detail.timeline]` starts in line 13.
+    const STAGE: &str = "[detail]\nlayout = \"relief timeline levels\"\n[detail.timeline]\n";
+
+    fn playhead(design: &Design) -> f32 {
+        match piece(&design.detail.wide, "timeline").options {
+            Options::Timeline { playhead } => playhead,
+            ref other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_detail_view_takes_relief_timeline_and_levels() {
+        let design = accepted(STAGE);
+        assert_eq!(warnings(&design), Vec::<String>::new());
+        let elements = ["relief", "timeline", "levels"].map(|name| piece(&design.detail.wide, name).element);
+        assert_eq!(elements, [Element::Relief, Element::Timeline, Element::Levels]);
+        assert_eq!(playhead(&design), 0.34);
+        for (written, share) in [("25%", 0.25), ("20%", 0.2), ("50%", 0.5)] {
+            assert_eq!(playhead(&accepted(&format!("{STAGE}playhead = \"{written}\""))), share);
+        }
+    }
+
+    #[test]
+    fn the_new_elements_are_refused_in_main() {
+        for word in ["relief", "timeline", "levels"] {
+            let text = SMALL.replace("settings\n", &format!("settings\n{word}\n"));
+            assert_eq!(refused(&text), format!("line 9: \"{word}\" has no place in [main]"));
+        }
+    }
+
+    #[test]
+    fn a_timeline_needs_levels() {
+        let needs = |line: usize| format!("line {line}: a \"timeline\" needs \"levels\" in the same drawing");
+        assert_eq!(small_refused("[detail]\nlayout = \"relief timeline\""), needs(11));
+        assert_eq!(small_refused("[detail]\nlayout = \"relief bar\"\n[detail.bar]\nlayout = \"timeline\""), needs(13));
+        let narrow = |wide: &str, narrow: &str| {
+            format!("[detail]\nlayout = \"{wide}\"\n[[detail.narrow]]\nbelow = 700\nlayout = \"{narrow}\"")
+        };
+        assert_eq!(small_refused(&narrow("timeline levels", "timeline")), needs(14));
+        assert_eq!(small_refused(&narrow("timeline", "timeline levels")), needs(11));
+        accepted(&narrow("timeline levels", "relief"));
+        accepted("[detail]\nlayout = \"bar levels\"\n[detail.bar]\nlayout = \"timeline\"");
+        accepted("[detail]\nlayout = \"levels\"");
+    }
+
+    #[test]
+    fn each_of_them_only_once() {
+        for word in ["relief", "timeline", "levels"] {
+            let twice = format!("[detail]\nlayout = \"{word} {word}-2\"");
+            assert_eq!(small_refused(&twice), format!("line 11: \"{word}-2\" is a second \"{word}\", one is allowed"));
+        }
+        let in_a_group = "[detail]\nlayout = \"relief bar\"\n[detail.bar]\nlayout = \"relief-2\"";
+        assert_eq!(small_refused(in_a_group), "line 13: \"relief-2\" is a second \"relief\", one is allowed");
+        assert_eq!(small_refused("[detail]\nlayout = \"relief . relief\""), "line 11: \"relief\" is not a rectangle");
+        accepted("[detail]\nlayout = \"relief\"\n[[detail.narrow]]\nbelow = 700\nlayout = \"relief-2\"");
+    }
+
+    #[test]
+    fn the_playhead_stays_between_a_fifth_and_a_half() {
+        for written in ["\"10%\"", "\"19.9%\"", "\"50.1%\"", "\"60%\"", "\"34\"", "34", "0.34", "\"nan%\""] {
+            assert_eq!(
+                small_refused(&format!("{STAGE}playhead = {written}")),
+                "line 13: \"playhead\" must be a share of the width from \"20%\" to \"50%\", such as \"34%\"",
+                "{written}"
+            );
+        }
     }
 
     const FLOODED: &str = include_str!("testdata/flooded.toml");
@@ -2294,6 +2387,23 @@ settings
         assert!(problem.text.chars().count() <= 200 && !problem.text.contains('\n'), "{problem}");
     }
 
+    const STAGED: &str = r#"format = 2
+name = "Stage"
+
+[detail]
+layout = """
+relief relief
+timeline levels
+"""
+
+[detail.timeline]
+playhead = "34%"
+
+[[detail.narrow]]
+below = 700
+layout = "relief timeline levels"
+"#;
+
     #[test]
     fn broken_files_never_crash_the_reader() {
         let use_it = |text: &str| match read(text) {
@@ -2308,7 +2418,7 @@ settings
                 false
             }
         };
-        for file in [GLASS, FLOODED] {
+        for file in [GLASS, FLOODED, STAGED] {
             for end in 0..file.len() {
                 if let Some(cut) = file.get(..end) {
                     use_it(cut);
@@ -2323,7 +2433,7 @@ settings
             state ^= state << 17;
             (state % below as u64) as usize
         };
-        for file in [GLASS, FLOODED] {
+        for file in [GLASS, FLOODED, STAGED] {
             let mut still_good = 0;
             for _ in 0..20_000 {
                 let mut bytes = file.as_bytes().to_vec();

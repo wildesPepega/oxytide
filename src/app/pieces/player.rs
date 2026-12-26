@@ -59,7 +59,7 @@ impl App {
     /// What a cover of this size needs, for the song that plays and the next one.
     pub(super) fn load_cover(&mut self, cover: Rect) {
         let size = picture_size(cover);
-        self.main_has_large_cover |= !self.shows_detail() && size != COVER_NOW;
+        self.main_has_large_cover |= !self.draws_detail() && size != COVER_NOW;
         if let Some(url) = self.current.as_ref().and_then(|t| t.cover_url(size)) {
             self.request_cover(&url);
         }
@@ -93,7 +93,9 @@ impl App {
     pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         let title = self.title_text(ui, piece);
         let track = self.current.as_ref().filter(|_| self.pointed.is_none());
-        self.wants.extend(title_link(ui, title, track).map(Want::Album));
+        let (link, album) = title_link(ui, title, track);
+        self.wants.extend(album.map(Want::Album));
+        self.song_menu(&link);
     }
 
     fn artist_text(&self, ui: &egui::Ui, piece: &Piece, name: &str) -> WidgetText {
@@ -404,7 +406,7 @@ impl App {
         if self.scrubbing { self.scrub } else { self.position }
     }
 
-    fn start_scrub(&mut self) {
+    pub(super) fn start_scrub(&mut self) {
         self.scrubbing = true;
         self.scrub_song = self.current.as_ref().map(|track| track.id);
     }
@@ -423,7 +425,7 @@ impl App {
         }
     }
 
-    fn can_seek(&self) -> bool {
+    pub(super) fn can_seek(&self) -> bool {
         let has_song = if self.in_jam() { self.jam_current().is_some() } else { self.current.is_some() };
         has_song && !self.finished && self.duration > 0.0
     }
@@ -548,7 +550,9 @@ mod tests {
     use super::Note;
     use crate::app::test_app::{song, TestApp};
     use crate::app::App;
-    use crate::net::Cmd;
+    use crate::audio::{Audio, AudioCmd};
+    use crate::model::StreamInfo;
+    use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::transition::TransitionMode;
     use crate::ui::icons;
@@ -616,6 +620,19 @@ mod tests {
         assert_eq!(test.app.position.round(), 80.0);
         assert!(!test.app.now_open, "a drag is not a click");
         only(&test.frame(vec![]), "1:20 / 3:20");
+    }
+
+    #[test]
+    fn a_seek_while_a_song_loads_is_where_it_starts() {
+        let mut test = seeking();
+        let (audio, asked, _events) = Audio::watched();
+        test.app.audio = audio;
+        test.app.start_current();
+        assert_eq!(after_drag(&mut test, EMPTY, TENTH), 20.0);
+        test.events.send(Ev::Stream { track_id: 2, info: StreamInfo::default(), preload: false }).unwrap();
+        test.frame(vec![]);
+        let starts: Vec<f64> = asked.try_iter().filter_map(|cmd| if let AudioCmd::Load { start_at, .. } = cmd { Some(start_at.round()) } else { None }).collect();
+        assert_eq!(starts, [20.0]);
     }
 
     #[test]

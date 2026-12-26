@@ -42,6 +42,9 @@ pub struct Missing {
     pub queue: bool,
     /// Home or the playlists.
     pub nav: bool,
+    /// The main view may have them, but a detail view that has neither them nor the settings covers it.
+    pub is_home_covered: bool,
+    pub is_search_covered: bool,
     /// In the view that is shown.
     pub settings: bool,
     /// They are missing, and `nav` has them.
@@ -53,7 +56,7 @@ pub struct Missing {
     detail: bool,
     /// The song's menu.
     song: bool,
-    /// Nothing in the main view opens the settings menu.
+    /// Nothing in the view that is shown opens the settings menu.
     settings_menu: bool,
     buttons: Vec<Button>,
 }
@@ -63,7 +66,7 @@ impl Missing {
         self.text || self.detail || self.song || self.settings_menu || !self.buttons.is_empty()
     }
 
-    /// What does not depend on which of the two is shown.
+    /// What does not depend on which of the two is shown. With `levels`, the last one can.
     #[cfg(test)]
     pub fn of_the_views(&self) -> [bool; 5] {
         [self.search, self.search_entry, self.queue, self.nav, self.text]
@@ -176,7 +179,7 @@ impl App {
 
     fn find_missing(&mut self, ui: &Ui, drawing: &Drawing, placed: &[Placed]) -> Missing {
         let window = ui.ctx().screen_rect().size();
-        let in_detail = self.shows_detail();
+        let in_detail = self.draws_detail();
         let design = self.design.clone();
         let [main, detail_view] = [&design.main, &design.detail].map(|view| view.drawing(ui.max_rect().width()));
         let mut outline = self.outline(ui, if in_detail { main } else { detail_view });
@@ -212,12 +215,21 @@ impl App {
         let nav_has = |part: NavPart| covers || words_have(part);
         let settings = has_room(placed, LEAST, &element(Element::Settings));
         let settings_in_nav = !settings && nav_has(NavPart::Settings);
+        let settings_menu = !settings && (in_detail || !settings_in_nav);
+        let is_covered = |own: Element| in_detail && settings_menu && !has_room(placed, LEAST, &element(own));
 
-        let tabs = detail::tabs_size(ui) * vec2(LEAST_TABS, 0.5);
+        let tabs = self.tabs_size(ui) * vec2(LEAST_TABS, 0.5);
         let tabs = |style: TabsStyle| has_room(in_detail_view, tabs, &|piece| piece.options == Options::Tabs(style));
         let column = has_room(in_detail_view, LEAST_QUEUE, &|piece| piece.options == Options::Lyrics(LyricsStyle::Column));
         let text = tabs(TabsStyle::Drawer) || column && tabs(TabsStyle::Switch);
-        let song = super::song_group(drawing);
+        // The main view does not change with what only one drawing of the detail view leaves out. Without `levels` it
+        // does: themes from before there were any rely on it.
+        let has_tabs = |drawing: &Drawing| has(drawing, &element(Element::Tabs));
+        let mut every_width = design.detail.narrow.iter().map(|(_, narrow)| narrow).chain([&design.detail.wide]);
+        let is_left_out = has(detail_view, &element(Element::Levels)) && !has_tabs(detail_view) && every_width.any(has_tabs);
+        let text = text || !in_detail && is_left_out;
+        // A menu that opens with the right button is easy to miss: only the usual title does without the entry.
+        let song = super::titles(drawing).into_iter().find(|(title, _)| *title == "title").and_then(|(_, group)| group);
         let song = placed.iter().any(|Placed { cell, rect }| Some(cell.name.as_str()) == song && is_enough(rect.size(), LEAST_PLACE));
         let offered: Vec<Button> = self
             .rows(ui, placed)
@@ -230,13 +242,15 @@ impl App {
             search_entry: search && !words_have(NavPart::Search),
             queue: !queue,
             nav: !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists)),
+            is_home_covered: is_covered(Element::Home),
+            is_search_covered: is_covered(Element::Search),
             settings: !settings,
             settings_in_nav,
             close: in_detail && !has_room(placed, LEAST, &element(Element::Close)),
             text: !text,
             detail: !in_detail && !opens_detail(drawing, placed, None),
             song: !song,
-            settings_menu: !in_detail && !settings && !settings_in_nav,
+            settings_menu,
             buttons: buttons.filter(|button| !offered.contains(button)).collect(),
         }
     }
@@ -260,7 +274,7 @@ impl App {
     pub(super) fn estimate(&mut self, ui: &Ui, cell: &Cell, room: Vec2) -> Vec2 {
         let What::Piece(piece) = &cell.what else { return Vec2::ZERO };
         let size = match (piece.element, &piece.options) {
-            (Element::Tabs, _) => detail::tabs_size(ui),
+            (Element::Tabs, _) => self.tabs_size(ui),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => {
                 let line = self.sung_line().into_iter().collect();
                 self.large_text.estimate(ui.ctx(), &family(piece.font()), points(piece), &[line])
@@ -335,9 +349,10 @@ impl App {
         }
         let has_song = self.current.is_some();
         let Missing { text, detail, song, settings_menu, .. } = self.rects.missing;
+        let [words, credits] = self.tab_labels(ui);
         let entries = [
-            (text, icons::QUOTES, "Lyrics", Want::Open(Drawer::Text)),
-            (text, icons::IDENTIFICATION_CARD, "Credits", Want::Open(Drawer::Credits)),
+            (text, icons::QUOTES, words, Want::Open(Drawer::Text)),
+            (text, icons::IDENTIFICATION_CARD, credits, Want::Open(Drawer::Credits)),
             (detail, icons::ARROWS_OUT_SIMPLE, "Full-screen player", Want::Detail),
         ];
         for (_, icon, label, want) in entries.into_iter().filter(|(is_missing, ..)| *is_missing) {
@@ -444,7 +459,7 @@ impl App {
                 if icon == icons::DOTS_THREE {
                     self.more_menu(&resp, &[], true);
                 } else if resp.on_hover_text("Minimize (Esc)").clicked() {
-                    self.now_open = false;
+                    self.now_open = !self.now_open;
                 }
             });
         }
@@ -454,7 +469,7 @@ impl App {
     fn controls_on_screen(&self, ui: &Ui, placed: &[Placed]) -> Vec<Rect> {
         let window = ui.ctx().screen_rect().size();
         let area = |Placed { cell, rect }: &Placed| match &cell.what {
-            What::Piece(piece) if !matches!(piece.element, Element::Content | Element::Lyrics | Element::Cover | Element::Status | Element::Time) => {
+            What::Piece(piece) if !matches!(piece.element, Element::Content | Element::Lyrics | Element::Cover | Element::Relief | Element::Status | Element::Time) => {
                 let size = self.measure(ui, &cell.name, &self.sized(&cell.name, piece), rect.size());
                 (size != Vec2::ZERO).then(|| content_rect(*rect, size, piece, window))
             }

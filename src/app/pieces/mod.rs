@@ -10,12 +10,17 @@ mod library;
 mod more;
 #[cfg(test)]
 mod odd_designs;
+mod opening;
 #[cfg(test)]
 mod own_colors;
 mod page_room;
 mod player;
 mod queue;
+mod relief;
+mod ribbon;
+mod stage;
 mod text_nav;
+mod timeline;
 mod wall;
 
 use std::borrow::Cow;
@@ -43,6 +48,10 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, CLOSE};
+pub use relief::{has_stage, has_still_cover};
+#[cfg(test)]
+pub use relief::tests::covers_of_a_glide;
+pub use stage::Stage;
 pub use wall::{Pointed, Wall};
 use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
@@ -68,6 +77,8 @@ pub struct PieceRects {
     /// A cover has the effects.
     pub effects: bool,
     pub missing: Missing,
+    /// The view has a search field of its own, with enough room.
+    has_search: bool,
     extras: Extras,
     /// A "…" menu is open.
     pub menu_open: bool,
@@ -102,6 +113,8 @@ pub enum Want {
     Album(Album),
     /// Loads the current song of the queue, and plays it if this is true.
     Load(bool),
+    /// Plays a song of the queue from this second. The index alone can be another song by now.
+    From { index: usize, id: u64, at: f64 },
     LeaveJam,
 }
 
@@ -113,8 +126,8 @@ struct Around<'a> {
     hidden: &'a [&'a str],
     /// The cells below a wall that flows in, and its area. What they paint beyond it would lie beside the wall.
     below: Option<(&'a [&'a str], Rect)>,
-    /// The group with the song's menu.
-    menu: Option<&'a str>,
+    /// The cells with the song's menu.
+    menus: &'a [&'a str],
     /// What a click does that nothing takes, and whether the pointer is where it would.
     click: Option<Click>,
     hovered: bool,
@@ -146,11 +159,14 @@ impl App {
     pub(super) fn draw_view(&mut self, ui: &mut Ui, view: &View) {
         let area = ui.max_rect();
         let drawing = view.drawing(area.width());
+        let is_detail = self.draws_detail();
+        ui.set_opacity(self.stage.opening.opacity());
         self.forget_scrub_of_another_song();
         if has(drawing, &|piece| piece.options == Options::Lyrics(LyricsStyle::Line)) {
             self.time_lyrics(ui.ctx());
         }
         self.settle_fonts(ui.ctx(), drawing);
+        self.measure_ribbon(ui, drawing);
         self.forget_pointed_without_wall();
         let (mut texts, fitted) = (self.texts_with_a_size(drawing), has(drawing, &is_fit));
         let pointed = self.pointed.take();
@@ -179,13 +195,20 @@ impl App {
         }
         self.pointed = pointed;
         let placed = self.arrange_pointed(ui, drawing, placed);
+        self.step_stage(ui, drawing, &placed);
         #[cfg(test)]
         {
             self.rects.needed = page_room::found(&placed, ui.ctx().screen_rect().size());
             self.rects.places = page_room::places(&placed);
         }
         self.find_search(ui.ctx(), &placed);
-        let tide = self.step_flood(ui.ctx(), view.background);
+        // Below the detail view the flood of the main view goes on, for the edges and for when it closes.
+        let tide = self.step_flood(ui.ctx(), if is_detail { self.design.main.background } else { view.background });
+        let edges = self.place_opening(ui.ctx(), tide.as_ref());
+        if is_detail {
+            self.flooded.moves = None;
+        }
+        let tide = tide.filter(|_| !is_detail);
         self.front = tide.as_ref().map(|tide| tide.front);
         if self.fit_texts(ui.ctx(), &placed) {
             self.start_texture_anew(ui.ctx(), drawing);
@@ -197,11 +220,12 @@ impl App {
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draws_view = true;
         let window = ui.ctx().screen_rect().size();
-        let flows = tide.is_some() && self.flooded.painter.can_keep();
+        let flows = self.wall_flows(tide.is_some());
         let wall = self.step_wall(ui.ctx(), flows).then(|| Covered::find(area, window, drawing, &placed)).flatten();
         if let Some(wall) = wall.as_ref().filter(|_| self.wall.t < 1.0) {
-            self.take_keyboard_from(ui, wall.area);
+            self.take_keyboard_from(ui, wall.area, !self.wall.is_open);
         }
+        self.take_covered_keyboard(ui);
         let hidden = wall.as_ref().filter(|_| self.wall.t == 1.0).map_or(&[][..], |wall| &wall.names);
         let nav = placed.iter().find(|placed| matches!(&placed.cell.what, What::Piece(piece) if piece.element == Element::Nav));
         let moving = wall.as_ref().filter(|_| flows && self.wall.t < 1.0).zip(tide.as_ref());
@@ -214,11 +238,16 @@ impl App {
             // egui matches a tap with the frame before it, which had no pointer. There the wall has to block the page.
             ui.ctx().pointer_latest_pos().is_none_or(|pointer| shore.is_on_wall(pointer, ui.ctx().screen_rect()))
         });
+        let is_covered = ui.ctx().pointer_latest_pos().is_some_and(|pointer| self.stage.opening.covers(pointer));
+        self.wall.has_pointer &= !is_covered;
+        ui::set_covered(ui.ctx(), is_covered);
         // The page is drawn first, and the first scroll area under the pointer takes the wheel.
         let is_over_wall = |wall: &Covered| self.wall.has_pointer && ui.rect_contains_pointer(wall.area);
-        let wheel = wall.as_ref().filter(|wall| is_over_wall(wall)).map(|_| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
-        self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
-        if let Some(wheel) = wheel {
+        let takes_wheel = is_covered || wall.as_ref().is_some_and(is_over_wall);
+        let mut wheel = takes_wheel.then(|| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
+        let menus: Vec<&str> = titles(drawing).into_iter().map(|(title, group)| group.unwrap_or(title)).collect();
+        self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menus: &menus, click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
+        if let Some(wheel) = wheel.take_if(|_| !is_covered) {
             ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
         }
         let mut of_page = self.take_holes();
@@ -246,11 +275,22 @@ impl App {
             };
             self.paint_flood(ui.ctx(), tide, floods);
         }
+        self.paint_opening(ui, edges);
+        if let Some(wheel) = wheel {
+            // for what lies above the view
+            ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
+        }
+        if !is_detail {
+            self.prepare_relief(ui);
+        }
         self.carry_out_wants();
         if !ui.input(|i| i.pointer.any_down()) {
             // The seek bar may be gone before the mouse button is let go.
             self.scrubbing = false;
             self.seek_drag = None;
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.end_drag();
         }
     }
 
@@ -320,6 +360,7 @@ impl App {
             // The commas come last in the parts, and between the names on the screen.
             Element::Artist => widest.into_iter().map(|parts| text(parts, 1.0)).chain([text(vec![", ".into()], f32::INFINITY)]).collect(),
             Element::Time | Element::Lyrics => widest.into_iter().map(|parts| text(parts, f32::INFINITY)).collect(),
+            Element::Timeline => self.stage.ribbon.text().into_iter().collect(),
             _ => widest.into_iter().map(|parts| text(parts, 1.0)).collect(),
         }
     }
@@ -352,7 +393,7 @@ impl App {
     /// player and the top of the detail view first, in this order, everything is as high wherever a
     /// theme puts them.
     fn settle_fonts(&self, ctx: &egui::Context, drawing: &Drawing) {
-        let full = self.shows_detail();
+        let full = self.draws_detail();
         let has_status = has(drawing, &|piece| matches!(&piece.options, Options::Status(show) if self.status(show).is_some()));
         let fonts = [
             Some(FontId::proportional(header::SEARCH_ICON)),
@@ -380,7 +421,10 @@ impl App {
     fn draw_cells(&mut self, ui: &mut Ui, drawing: &Drawing, around: Around) {
         let window = ui.ctx().screen_rect().size();
         let downwards = Layout::top_down(egui::Align::Min);
-        for cell in &drawing.cells {
+        // The relief reaches over the rest of its view, so it is drawn first and lies below.
+        let has_relief = |cell: &&Cell| cell_has(cell, &|piece| piece.element == Element::Relief);
+        let others = drawing.cells.iter().filter(|cell| !has_relief(cell));
+        for cell in drawing.cells.iter().filter(has_relief).chain(others) {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
@@ -429,6 +473,11 @@ impl App {
                         // The first and the last button reach out of the cell, but take no clicks from what is beside it.
                         let reach = ui.clip_rect().expand2(vec2(player::overhang(ControlsStyle::Plain), 0.0));
                         child.set_clip_rect(Rect::from_x_y_ranges(free_beside(rect, around.placed), child.clip_rect().y_range()).intersect(reach));
+                    }
+                    if piece.element == Element::Timeline {
+                        // Its playhead, and the time beside it, reach a little higher, and the songs to the window's edge.
+                        let reach = self.stage.scene.as_ref().map_or(rect, |scene| rect.union(scene.area));
+                        child.set_clip_rect(reach.expand2(vec2(0.0, timeline::REACH)).intersect(around.card));
                     }
                     if reaches_beyond_itself(piece) {
                         // So do its shadow and reflection, up to the edges of the card it lies on.
@@ -488,6 +537,9 @@ impl App {
             (Element::Search, _) => self.piece_search(ui),
             (Element::Settings, _) => self.piece_settings(ui),
             (Element::Cover, Options::Cover { effects, .. }) => self.piece_cover(ui, piece, *effects, opens),
+            (Element::Relief, _) => self.piece_relief(ui, piece, cell),
+            (Element::Timeline, _) => self.piece_timeline(ui),
+            (Element::Levels, _) => self.piece_levels(ui),
             (Element::Title, _) => self.piece_title(ui, piece),
             (Element::Artist, _) => self.piece_artist(ui, piece),
             (Element::Time, _) => {
@@ -528,6 +580,7 @@ impl App {
                 let side = inner.min_elem();
                 Vec2::splat(size.fixed(side, window).map_or(side, |size| size.min(side)))
             }
+            (Element::Relief, _) => Vec2::splat(inner.min_elem()),
             (Element::Title, _) => text(self.title_text(ui, piece)),
             (Element::Artist, _) => self.artist_size(ui, piece).min(vec2(inner.x, f32::INFINITY)),
             (Element::Time, _) => self.time_size(ui, piece, inner.x).map_or(Vec2::ZERO, |size| with_a_hair(size, inner.x)),
@@ -539,7 +592,9 @@ impl App {
             // One endless line would otherwise take the room from everything else.
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner, 2),
             (Element::Lyrics, _) if self.current.is_some() => inner,
-            (Element::Tabs, _) if self.current.is_some() => detail::tabs_size(ui),
+            (Element::Timeline, _) if self.current.is_some() => inner,
+            (Element::Levels, _) if self.current.is_some() => timeline::levels_size(ui),
+            (Element::Tabs, _) if self.current.is_some() => self.tabs_size(ui),
             (Element::Close, _) => Vec2::splat(detail::CLOSE),
             _ => Vec2::ZERO,
         };
@@ -566,7 +621,7 @@ impl App {
 
     /// Comes before what lies in the area, so that the buttons and links there win.
     fn click_area<'a>(&mut self, ui: &Ui, name: &str, style: &Style, rect: Rect, around: Around<'a>) -> Around<'a> {
-        let menu = around.menu == Some(name);
+        let menu = around.menus.contains(&name);
         if self.current.is_none() || !(menu || style.click.is_some() || style.drag.is_some()) {
             return around;
         }
@@ -590,14 +645,27 @@ impl App {
         if resp.clicked() {
             self.wants.extend(want);
         }
-        if let Some(track) = self.current.as_ref().filter(|_| menu) {
-            let mut action = None;
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
-            let liked = self.liked_ids.contains(&track.id);
-            resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
-            self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
+        if menu {
+            self.song_menu(&resp);
         }
         Around { click, hovered, drag, ..around }
+    }
+
+    /// The menu of the current song. It stays on that song when the next one starts.
+    pub(super) fn song_menu(&mut self, resp: &egui::Response) {
+        // egui would make a place for clicks out of one that is none.
+        if !resp.sense.senses_click() && !resp.context_menu_opened() {
+            return;
+        }
+        if resp.secondary_clicked() {
+            self.menu_song = self.current.clone();
+        }
+        let Some(track) = &self.menu_song else { return };
+        let mut action = None;
+        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
+        let liked = self.liked_ids.contains(&track.id);
+        resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
+        self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
     }
 
     pub(super) fn carry_out_wants(&mut self) {
@@ -639,6 +707,7 @@ impl App {
             Want::Artist(artist) => self.open_artist(artist.id, Some(artist)),
             Want::Album(album) => self.open_playlist_from(&album.as_playlist()),
             Want::Load(play) => self.load_current(play),
+            Want::From { index, id, at } => self.play_from(index, id, at),
             Want::LeaveJam => self.jam_leave(Some("You left the jam".into())),
         }
     }
@@ -692,6 +761,7 @@ fn section(ui: &Ui, name: &str, style: &Style, fill: Option<Color32>, ground: Gr
         .style(ui.style().clone());
     let mut child = Ui::new(ui.ctx().clone(), piece_id(name), builder);
     child.set_clip_rect(clip.intersect(ui.clip_rect()));
+    child.set_opacity(ui.opacity());
     child
 }
 
@@ -704,8 +774,12 @@ fn corner(radius: Option<f32>) -> CornerRadius {
     CornerRadius::same(radius.unwrap_or(look().radius).round() as u8)
 }
 
-/// The cover with a reflection and a shadow, which spill over what surrounds it.
+/// The relief, and the cover with a reflection and a shadow, spill over what surrounds them.
 fn reaches_beyond_itself(piece: &Piece) -> bool {
+    piece.element == Element::Relief || casts_reflection(piece)
+}
+
+fn casts_reflection(piece: &Piece) -> bool {
     matches!(piece.options, Options::Cover { effects: true, .. }) && piece.style.background.is_none()
 }
 
@@ -714,7 +788,7 @@ fn mirrored_cover(drawing: &Drawing) -> Option<(&Cell, &Piece)> {
     drawing.cells.iter().find_map(|cell| match &cell.what {
         What::Group(inner, GroupStyle(style)) if style.background.is_none() => mirrored_cover(inner),
         What::Group(..) => None,
-        What::Piece(piece) => reaches_beyond_itself(piece).then_some((cell, piece)),
+        What::Piece(piece) => casts_reflection(piece).then_some((cell, piece)),
     })
 }
 
@@ -755,23 +829,29 @@ fn free_beside(rect: Rect, placed: &[Placed]) -> Rangef {
     Rangef::new(left, right)
 }
 
-/// The smallest group around the title that has the song's cover too, or else just the smallest.
-fn song_group(drawing: &Drawing) -> Option<&str> {
-    fn collect<'a>(drawing: &'a Drawing, around: &mut Vec<(&'a str, &'a Drawing)>) -> bool {
-        drawing.cells.iter().any(|cell| match &cell.what {
-            What::Piece(_) => cell.name == "title",
-            What::Group(inner, _) => {
-                around.push((&cell.name, inner));
-                let found = collect(inner, around);
-                if !found {
+/// The names of all titles, each with the smallest group around it that has the song's cover too, or else just
+/// the smallest.
+fn titles(drawing: &Drawing) -> Vec<(&str, Option<&str>)> {
+    fn collect<'a>(drawing: &'a Drawing, around: &mut Vec<(&'a str, &'a Drawing)>, titles: &mut Vec<(&'a str, Option<&'a str>)>) {
+        for cell in &drawing.cells {
+            match &cell.what {
+                What::Piece(piece) if piece.element == Element::Title => titles.push((&cell.name, song_group(around))),
+                What::Piece(_) => {}
+                What::Group(inner, _) => {
+                    around.push((&cell.name, inner));
+                    collect(inner, around, titles);
                     around.pop();
                 }
-                found
             }
-        })
+        }
     }
-    let mut around = Vec::new();
-    collect(drawing, &mut around);
+    let mut titles = Vec::new();
+    collect(drawing, &mut Vec::new(), &mut titles);
+    titles
+}
+
+/// Of the groups `around` a title, the largest first.
+fn song_group<'a>(around: &[(&'a str, &Drawing)]) -> Option<&'a str> {
     let holds = |drawing: &Drawing, element| has(drawing, &|piece| piece.element == element);
     let with_cover = around.iter().rev().find(|(_, group)| holds(group, Element::Cover) && !holds(group, Element::Content));
     with_cover.or(around.last()).map(|(name, _)| *name)
@@ -859,6 +939,7 @@ mod tests {
     use super::super::{App, View as Page};
     use crate::model::{ArtistPage, Playlist, SearchResults};
     use crate::net::Cmd;
+    use crate::relief_gl::State;
     use crate::theme::files::{Found, FLOOD};
     use crate::theme::old::CustomTheme;
     use crate::theme::parts::{ColorName, ColorRef, Shade};
@@ -887,10 +968,11 @@ mod tests {
         test
     }
 
-    /// With its fonts, and once everything that moves has arrived.
+    /// With its fonts, once everything that moves has arrived and the shaders of the relief are ready.
     pub fn flood(window: egui::Vec2) -> TestApp {
         let mut test = TestApp::new(window);
         test.app.cfg.theme = FLOOD.into();
+        test.app.stage.painter.set_state(State::Works);
         test.frame(vec![]);
         test.wait_for_fonts();
         for _ in 0..5 {
@@ -1061,7 +1143,7 @@ mod tests {
             let mut test = flood(window);
             let line = "just the pulse of a song that carries us through";
             test.app.lyrics_view.clear();
-            test.app.lyrics = Some(crate::model::Lyrics { plain: String::new(), synced: vec![(0.0, line.into())] });
+            test.app.lyrics = Some(crate::model::Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, line.into())] });
             test.frame(vec![]);
             let drawn = test.frame(vec![]);
             let is_cut_off = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
@@ -1076,7 +1158,7 @@ mod tests {
     fn names_in_rows(window: egui::Vec2, title: &str, artists: &[&str]) -> Vec<(String, bool)> {
         let mut test = flood(window);
         test.open_songs(4);
-        let track = &mut test.app.open_playlist.as_mut().unwrap().tracks[0];
+        let track = &mut test.songs()[0];
         track.title = title.into();
         let first = track.artist.clone().unwrap();
         track.artists = Some(artists.iter().map(|name| crate::model::Artist { name: (*name).into(), ..first.clone() }).collect());
@@ -1158,7 +1240,7 @@ mod tests {
         let mut test = flood(vec2(1000.0, 1200.0));
         test.open_songs(4);
         let name = "The Saffron Drive Orchestra and Choir";
-        let track = &mut test.app.open_playlist.as_mut().unwrap().tracks[0];
+        let track = &mut test.songs()[0];
         track.title = "Midnight Skyline Boulevard".into();
         track.artist.as_mut().unwrap().name = name.into();
         test.frame(vec![]);
@@ -1176,7 +1258,7 @@ mod tests {
         assert_eq!(names, [("Neon".to_owned(), false)]);
         let mut test = flood(WINDOW);
         test.open_songs(4);
-        test.app.open_playlist.as_mut().unwrap().tracks[2].title = title.into();
+        test.songs()[2].title = title.into();
         test.frame(vec![]);
         let drawn = test.frame(vec![]);
         let title = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
@@ -1192,7 +1274,7 @@ mod tests {
         let mut test = flood(WINDOW);
         test.open_songs(4);
         let long = "A title that is so long that nobody could ever read all of it in one row of a list of songs, not even in a wide window";
-        test.app.open_playlist.as_mut().unwrap().tracks[2].title = long.into();
+        test.songs()[2].title = long.into();
         test.frame(vec![]);
         let drawn = test.frame(vec![]);
         let page = place(&test, "content");
@@ -1487,6 +1569,7 @@ mod tests {
                 test.app.now_open = drawn;
                 test.app.cfg.transition = if drawn { TransitionMode::Crossfade } else { TransitionMode::Off };
                 let ctx = fresh();
+                test.app.stage_frame(&ctx);
                 test.app.settle_fonts(&ctx, &test.app.design.main.wide);
                 height(&ctx, size)
             };
@@ -1812,10 +1895,10 @@ mod tests {
     fn a_song_menu_never_goes_over_to_another_song() {
         for rows in ["covers", "text"] {
             let (mut test, _) = with_song_menu(rows);
-            test.app.open_playlist.as_mut().unwrap().tracks.insert(0, song(200));
+            test.songs().insert(0, song(200));
             test.frame(vec![]);
             assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: song 3 is in the place of song 4");
-            test.app.open_playlist.as_mut().unwrap().tracks.remove(0);
+            test.songs().remove(0);
             test.frame(vec![]);
             assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: it opened again by itself");
         }

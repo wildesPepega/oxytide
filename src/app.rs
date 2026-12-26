@@ -39,7 +39,10 @@ use crate::pulse::Pulse;
 use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
+use crate::timeline::Axis;
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
+#[cfg(test)]
+pub use pieces::covers_of_a_glide;
 use pieces::{beside, HEADER_HEIGHT};
 use sight::Sight;
 
@@ -242,7 +245,7 @@ struct OpenPlaylist {
     creator: String,
     description: String,
     cover: Option<String>,
-    tracks: Vec<Track>,
+    tracks: Arc<Vec<Track>>,
     loading: bool,
 }
 
@@ -345,6 +348,9 @@ pub struct App {
     /// Goes before the surface does.
     #[cfg(target_os = "linux")]
     frame_watch: Option<crate::activation::FrameWatch>,
+    /// What a compositor would say in a test.
+    #[cfg(test)]
+    is_covered: Option<bool>,
     /// The surface of the window just closed to the tray, until it is off the screen.
     #[cfg(target_os = "linux")]
     closed_surface: Option<crate::activation::Surface>,
@@ -413,6 +419,7 @@ pub struct App {
     /// How far from the left the flood reaches: to the place in the song. `None` in a view without one.
     front: Option<f32>,
     flooded: pieces::Flooded,
+    stage: pieces::Stage,
 
     devices: Vec<OutputDevice>,
     settings_open: bool,
@@ -422,6 +429,8 @@ pub struct App {
     drawer: Option<pieces::Drawer>,
     /// What the drawer shows, also while it slides out.
     drawer_content: Option<pieces::Drawer>,
+    /// The song that the menu of the title was opened for.
+    menu_song: Option<Track>,
     wall: pieces::Wall,
     pointed: Option<pieces::Pointed>,
     /// The cursor belongs in the search field as soon as a view is drawn.
@@ -483,6 +492,8 @@ pub struct App {
     now_tab: NowTab,
     info_for: Option<u64>,
     lyrics: Option<Lyrics>,
+    /// Raised with every change of `lyrics`: a song can get a second answer.
+    lyrics_rev: u64,
     credits: Option<Vec<CreditGroup>>,
     lyrics_view: crate::lyrics::View,
     drawer_lyrics: crate::lyrics::View,
@@ -490,6 +501,8 @@ pub struct App {
     viz_ref: f32,
     /// Bass and bands, by the time since [`crate::audio::epoch`] at which they are heard.
     pulse: Pulse,
+    /// How loud the songs are that were played or prepared.
+    envelopes: crate::envelope::Store,
     design: Arc<Design>,
     fonts: theme_fonts::ThemeFonts,
     /// Where this frame has drawn what other things keep to.
@@ -530,8 +543,10 @@ pub struct App {
     bg_glide: ui::Glide<[Color32; 3]>,
     /// Only while a theme with three colours is in use.
     duo_glide: Option<ui::Glide<color::Duo>>,
-    /// The song of the last frame.
+    /// The song of the last frame of this window.
     drawn_song: Option<u64>,
+    /// The colours of the first song in this window have not been there yet. They do not glide when they come.
+    awaits_colors: bool,
     /// The three colours of the file and the palette of the cover, and what came of them.
     own_duo: Option<(color::Duo, Option<[Color32; 3]>, color::Duo)>,
     /// What the large cover's reflection consists of, eased like the others.
@@ -674,6 +689,8 @@ impl App {
             surface: None,
             #[cfg(target_os = "linux")]
             frame_watch: None,
+            #[cfg(test)]
+            is_covered: None,
             #[cfg(target_os = "linux")]
             closed_surface: None,
             window_opened: Instant::now(),
@@ -718,6 +735,7 @@ impl App {
             name_size: None,
             front: None,
             flooded: pieces::Flooded::default(),
+            stage: pieces::Stage::default(),
             devices: Vec::new(),
             settings_open: false,
             import: None,
@@ -725,6 +743,7 @@ impl App {
             queue_open: false,
             drawer: None,
             drawer_content: None,
+            menu_song: None,
             wall: pieces::Wall::default(),
             search_wanted: false,
             sidebar_t: 0.0,
@@ -742,12 +761,14 @@ impl App {
             now_tab: NowTab::Lyrics,
             info_for: None,
             lyrics: None,
+            lyrics_rev: 0,
             credits: None,
             lyrics_view: crate::lyrics::View::default(),
             drawer_lyrics: crate::lyrics::View::default(),
             viz: [0.0; VIZ_BARS],
             viz_ref: -40.0,
             pulse: Pulse::default(),
+            envelopes: crate::envelope::Store::default(),
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
             rects: pieces::PieceRects::default(),
@@ -794,6 +815,7 @@ impl App {
             bg_glide: ui::Glide::new(color::DEFAULT_PALETTE),
             duo_glide: None,
             drawn_song: None,
+            awaits_colors: false,
             own_duo: None,
             cover_ends: color::any_cover(),
             ends_glide: ui::Glide::new(color::any_cover()),
@@ -985,7 +1007,7 @@ impl App {
                     }
                     if let Some(open) = &mut self.open_playlist {
                         if open.uuid == uuid {
-                            open.tracks = tracks;
+                            open.tracks = tracks.into();
                             open.loading = false;
                         }
                     }
@@ -1075,6 +1097,7 @@ impl App {
                 Ev::Lyrics { track_id, lyrics } => {
                     if self.info_for == Some(track_id) {
                         self.lyrics = Some(lyrics);
+                        self.lyrics_rev += 1;
                     }
                 }
                 Ev::Credits { track_id, groups } => {
@@ -1228,7 +1251,13 @@ impl App {
                         self.audio.send(AudioCmd::Toggle);
                     }
                     // picking up where the last session stopped: the engine began there already
-                    self.start_seek = None;
+                    let wanted = self.start_seek.take().filter(|_| !auto && self.jam.is_none());
+                    // sought after the engine had been told where to begin: that seek is still on its way to it
+                    let sought = wanted.filter(|wanted| (wanted - start).abs() > 1.0);
+                    if let Some(sought) = sought {
+                        self.note_seek(sought);
+                    }
+                    let start = sought.unwrap_or(start);
                     if start > 0.0 {
                         self.position = start;
                         self.position_at = Instant::now();
@@ -1277,6 +1306,7 @@ impl App {
                         position: self.position,
                     });
                 }
+                AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
@@ -1485,7 +1515,7 @@ impl App {
         };
         // the same song can be in a playlist more than once: TIDAL is told which of them it is
         let occurrence = open.tracks.iter().take(index).filter(|t| t.id == track.id).count();
-        open.tracks.remove(index);
+        Arc::make_mut(&mut open.tracks).remove(index);
         self.net.send(Cmd::RemoveFromPlaylist { uuid: open.uuid.clone(), title: open.title.clone(), track_id: track.id, occurrence });
     }
 
@@ -1511,6 +1541,42 @@ impl App {
         } else {
             (self.queue_index + 1..self.queue.len()).collect()
         }
+    }
+
+    /// Where the current song is in the order they play in.
+    fn place(&self) -> usize {
+        if self.shuffled() { self.shuffle_pos } else { self.queue_index }
+    }
+
+    /// The song at that place in the order they play in, and its index in the queue.
+    fn song_at(&self, place: usize) -> Option<(usize, &Track)> {
+        let index = if self.shuffled() { *self.shuffle_order.get(place)? } else { place };
+        Some((index, self.queue.get(index)?))
+    }
+
+    /// [`Self::place`] of the song that is heard: in a jam the room is at the next one before the engine is.
+    fn heard_place(&self) -> Option<usize> {
+        let current = self.current.as_ref()?;
+        let place = self.place();
+        let is_current = |place: &usize| self.song_at(*place).is_some_and(|(_, song)| song.id == current.id);
+        let nearest = || (0..self.queue.len()).filter(is_current).min_by_key(|other| other.abs_diff(place));
+        Some(place).filter(is_current).or_else(nearest)
+    }
+
+    /// The song before the current one, that one and up to [`AXIS_AHEAD`] after it, in the order they play in.
+    fn axis(&self) -> Axis {
+        let Some(current) = &self.current else { return Axis::default() };
+        let Some(place) = self.heard_place() else {
+            return Axis::new(&[(self.queue_index, current.id, self.duration)], 0);
+        };
+        let first = place.saturating_sub(1);
+        let songs: Vec<(usize, u64, f64)> = (first..place + 1 + AXIS_AHEAD)
+            .map_while(|at| {
+                let (index, song) = self.song_at(at)?;
+                Some((index, song.id, if at == place { self.duration } else { f64::from(song.duration) }))
+            })
+            .collect();
+        Axis::new(&songs, place - first)
     }
 
     /// Put a track right after the current one (`next`) or at the end of the queue.
@@ -1604,6 +1670,13 @@ impl App {
         }
         self.queue_index = idx;
         self.start_current();
+    }
+
+    /// Plays the song at `idx` from `at` seconds.
+    fn queue_jump_to(&mut self, idx: usize, at: f64) {
+        let Some(song) = self.queue.get(idx) else { return };
+        self.resume = Some((song.id, at));
+        self.queue_jump(idx);
     }
 
     fn rebuild_shuffle(&mut self, start: usize) {
@@ -1981,6 +2054,9 @@ impl App {
         if self.in_jam() {
             return self.jam_seek(pos);
         }
+        if self.loading.is_some() {
+            self.start_seek = Some(pos);
+        }
         self.position = pos;
         self.position_at = Instant::now();
         self.cfg.last_position = pos;
@@ -2015,10 +2091,19 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        if ctx.wants_keyboard_input() {
+        let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
+        // A search that was asked for gets its field within a few frames, and all keys are for it.
+        if ctx.wants_keyboard_input() || shows_view && self.search_wanted {
             return;
         }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let slash = pressed(Modifiers::NONE, Key::Slash);
+        if (pressed(Modifiers::COMMAND, Key::F) || slash) && shows_view {
+            if slash {
+                ctx.input_mut(|i| i.events.retain(|event| !matches!(event, egui::Event::Text(text) if text == "/")));
+            }
+            return self.focus_search(ctx);
+        }
         if pressed(Modifiers::NONE, Key::Space) {
             self.toggle_play();
         }
@@ -2028,11 +2113,6 @@ impl App {
         }
         if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
             self.previous();
-        }
-        let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
-        let find = pressed(Modifiers::COMMAND, Key::F) || pressed(Modifiers::NONE, Key::Slash);
-        if find && shows_view {
-            self.focus_search(ctx);
         }
         if pressed(Modifiers::NONE, Key::ArrowRight) {
             self.seek_by(10.0);
@@ -2749,6 +2829,13 @@ impl App {
         self.egui_ctx = Some(cc.egui_ctx.clone());
         crate::wake::set_window(Some(cc.egui_ctx.clone()));
         self.system.set_window(cc);
+        if let Some(gl) = &cc.gl {
+            // SAFETY: eframe has made the context current for this call
+            let renderer = unsafe { eframe::glow::HasContext::get_parameter_string(&**gl, eframe::glow::RENDERER) };
+            if crate::relief::is_software(&renderer) {
+                self.stage.ladder.stay_plain(&renderer);
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             self.surface = crate::activation::Surface::of(cc, cc);
@@ -2795,9 +2882,14 @@ impl App {
         self.cover_preview = None;
         self.cover3d = crate::cover3d::Cover3d::default();
         self.flooded = pieces::Flooded::default();
+        let ladder = std::mem::take(&mut self.stage.ladder).in_new_window();
+        self.stage = pieces::Stage::default();
+        self.stage.ladder = ladder;
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();
+        (self.awaits_colors, self.drawn_song) = (true, None);
+        (self.pointed, self.wall.aimed) = Default::default();
         self.remember_position();
         self.maybe_save();
         crate::fsx::trim_heap();
@@ -2984,12 +3076,13 @@ impl App {
 
     // ------------------------------------------------------------------ draw
 
+    /// Whether the detail view is open or opens. Which view is drawn meanwhile, `draws_detail` says.
     fn shows_detail(&self) -> bool {
         self.now_open && self.current.is_some() && self.user.is_some()
     }
 
     fn shown_view<'a>(&self, design: &'a Design) -> &'a theme::read::View {
-        if self.shows_detail() { &design.detail } else { &design.main }
+        if self.draws_detail() { &design.detail } else { &design.main }
     }
 
     /// Where the first settings button is, or, where there is none (while signing in), would be in Glass.
@@ -3050,11 +3143,12 @@ impl App {
                             });
                             ui.add_space(4.0);
                             ui.separator();
-                            if self.rects.missing.nav {
+                            let missing = &self.rects.missing;
+                            if missing.nav || missing.is_home_covered {
                                 go_home = menu_item(ui, icons::HOUSE, "Home").clicked();
                                 open_library = menu_item(ui, icons::PLAYLIST, "Playlists").clicked();
                             }
-                            if self.rects.missing.search_entry {
+                            if missing.search_entry || missing.is_search_covered {
                                 search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
                             }
                             // the year in review: in December only
@@ -3979,8 +4073,8 @@ impl App {
             creator,
             description: pl.description.clone().unwrap_or_default(),
             cover: pl.cover_url(),
-            tracks: cached.clone().unwrap_or_default(),
             loading: cached.is_none(),
+            tracks: cached.unwrap_or_default().into(),
         });
         self.request_collection(&pl.uuid);
     }
@@ -4146,7 +4240,7 @@ impl App {
             }
             None => {
                 if !open.loading && !open.tracks.is_empty() && action_button(ui, icons::DOWNLOAD_SIMPLE, "Download", false).clicked() {
-                    self.keep_collection(&open.uuid, &open.title, open.cover.clone(), open.tracks.clone());
+                    self.keep_collection(&open.uuid, &open.title, open.cover.clone(), open.tracks.to_vec());
                 }
             }
         }
@@ -4904,6 +4998,7 @@ impl eframe::App for App {
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
             self.tidy_flood(ctx);
+            self.tidy_stage(ctx);
             self.check_font_texture(ctx);
         }
     }
@@ -4923,6 +5018,7 @@ impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
         self.front = None;
+        self.stage.begin_frame(self.sight);
         self.frame_at = Instant::now();
         self.find_sight(ctx);
         ui::set_least_gap(ctx, Duration::ZERO);
@@ -4947,13 +5043,16 @@ impl App {
         self.prefetch_covers();
         // dialogs and open menus close by themselves
         let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() && !closes_itself {
+        let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escaped && !self.end_drag() && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
                 self.profile_menu_open = false;
             } else if self.drawer.is_some() {
                 self.drawer = None;
             } else if self.shows_detail() {
                 self.now_open = false;
+            } else if self.stage.opening.is_turned_back() {
+                self.now_open = true;
             } else {
                 self.close_wall();
             }
@@ -5034,6 +5133,16 @@ impl App {
         };
         // a theme with fixed colours has no blurred cover behind it
         let use_cover_backdrop = self.cfg.cover_backdrop && from_cover;
+        let song = self.current.as_ref().map(|track| track.id);
+        // a cover that never comes must not hold up the glides of the next songs
+        self.awaits_colors &= self.drawn_song.is_none() || self.drawn_song == song;
+        if self.awaits_colors {
+            self.theme_glide.settle();
+            self.bg_glide.settle();
+            self.ends_glide.settle();
+            self.duo_glide = None;
+            self.awaits_colors = colors_are_late;
+        }
         // The colours glide to the next song's over as long as its cover transition (the
         // crossfade, if there is one) and start with the song, not when the cover arrives.
         let now = ctx.input(|i| i.time);
@@ -5047,12 +5156,18 @@ impl App {
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
+        self.search_from_detail();
+        self.stage_frame(ctx);
         let view = self.shown_view(&design);
         let has_flood = self.user.is_some() && self.has_flood(view.background);
         if has_flood {
             ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
         }
-        let song = self.current.as_ref().map(|track| track.id);
+        let has_stage = self.draws_detail() && pieces::has_stage(view, ctx.screen_rect().width());
+        self.stage.is_open = has_stage;
+        if has_stage || self.stage.opening.moves() {
+            ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
+        }
         let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
             // The flood of the last song runs out over the colours of the new one.
@@ -5074,17 +5189,19 @@ impl App {
         }
         self.ensure_wallpaper();
         // animated cover: its pictures also move the backdrop a little
+        let width = ctx.screen_rect().width();
+        let shows_video = |view: &theme::read::View| !self.has_flood(view.background) && !pieces::has_still_cover(view, width, use_cover_backdrop);
+        let (is_shown, is_ever_shown) = (shows_video(view), shows_video(&design.main) || shows_video(&design.detail));
         let video = self
             .current
             .as_ref()
-            .filter(|_| self.cfg.animated_covers && !self.window_hidden && self.user.is_some())
+            .filter(|_| is_ever_shown && self.cfg.animated_covers && !self.window_hidden && self.user.is_some())
             .and_then(|t| self.video_source(t));
         let thumb = self.animated.update(
             ctx,
             self.current.as_ref().map(|t| t.id),
             video,
-            // a view with a flood does not show it
-            self.playing && !self.finished && self.sight() != Sight::Hidden && !has_flood,
+            self.playing && !self.finished && self.sight() != Sight::Hidden && is_shown,
             self.cover_flood_secs + 1.5,
             use_cover_backdrop,
         );
@@ -5151,10 +5268,13 @@ impl App {
         self.status_toast(ctx);
         self.offline_pill(ctx);
 
+        let of_timeline = self.timeline_gap(ctx).filter(|_| has_stage);
         let interval = if self.playing && self.settings_open && self.settings_tab == SettingsTab::Equalizer {
             33
-        } else if self.playing && (self.now_open || self.drawer == Some(pieces::Drawer::Text)) {
+        } else if self.playing && (self.now_open && !has_stage || self.drawer == Some(pieces::Drawer::Text)) {
             16
+        } else if of_timeline.is_some() {
+            250
         } else if self.playing || self.login_busy || self.playlists_loading {
             150
         } else {
@@ -5162,7 +5282,11 @@ impl App {
         };
         let interval = Duration::from_millis(interval);
         let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
-        ui::repaint_in(ctx, of_flood.map_or(interval, |gap| gap.min(interval)));
+        let of_stage = has_stage.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
+        ui::repaint_in(ctx, [of_flood, of_stage, of_timeline].into_iter().flatten().fold(interval, Duration::min));
+        if self.is_opening(ctx) {
+            ui::repaint_in(ctx, Duration::ZERO);
+        }
     }
 }
 
@@ -5186,6 +5310,8 @@ const LATE_COLORS: f32 = 0.3;
 const BACKDROPS: usize = 4;
 /// Small things kept per album, artist or cover (Discord details, pictures, palettes).
 const METADATA_ENTRIES: usize = 2048;
+/// Songs after the current one on the timeline. About twenty times as many as its queue level shows at once.
+const AXIS_AHEAD: usize = 150;
 /// Artist pages kept for going back.
 const ARTIST_PAGES: usize = 32;
 
@@ -5619,7 +5745,7 @@ fn track_row(
     if ctx.offline && !ctx.downloads.playable(track.id) {
         ui.multiply_opacity(0.4);
     }
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     if hovered {
         // the app gets the song ready in case it is clicked (see `prepare_hovered`)
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(HOVERED_TRACK), track.id));
@@ -5831,19 +5957,19 @@ fn underline(ui: &egui::Ui, rect: egui::Rect) {
     ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(1.0_f32, look().text));
 }
 
-/// A song's title as a link to its album; returns the album when it was clicked.
-fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>) -> Option<Album> {
+/// A song's title as a link to its album; also returns the album when it was clicked.
+fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>) -> (egui::Response, Option<Album>) {
     let label = egui::Label::new(title).truncate();
     let Some(album) = track.and_then(album_of) else {
-        ui.add(label);
-        return None;
+        return (ui.add(label), None);
     };
     let resp = ui.add(label.sense(egui::Sense::click()));
     pointer_on_hover(&resp);
     if resp.hovered() {
         underline(ui, resp.rect);
     }
-    resp.clicked().then_some(album)
+    let clicked = resp.clicked();
+    (resp, clicked.then_some(album))
 }
 
 fn text_width(ui: &egui::Ui, text: impl Into<egui::WidgetText>) -> f32 {
@@ -6211,7 +6337,7 @@ fn media_card(
     let img = card_w - 32.0;
     let (rect, resp) = allocate_for(ui, egui::vec2(card_w, img + 74.0), st.id);
     pointer_on_hover(&resp);
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     // In the flood there is no card, and the cover begins where the texts and song rows do.
     let inset = if l.is_flooded { 0.0 } else { 16.0 };
     if hovered && !l.is_flooded {
@@ -6691,7 +6817,7 @@ mod debug_shot {
                 if let Some(open) = self.open_playlist.clone().filter(|o| !o.tracks.is_empty()) {
                     let kind = super::collection_kind(&open.uuid);
                     self.downloads.demo(&open.tracks[..open.tracks.len().min(5)], &[]);
-                    self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.clone() });
+                    self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.to_vec() });
                     let loading: Vec<(u64, f32)> = open.tracks.iter().skip(5).take(2).zip([0.62, 0.18]).map(|(t, f)| (t.id, f)).collect();
                     self.downloads.demo(&[], &loading);
                 }
@@ -6701,7 +6827,7 @@ mod debug_shot {
                 if let Some(open) = self.open_playlist.as_ref().filter(|o| !o.tracks.is_empty()) {
                     self.shot.started_play = true;
                     self.playing_from = Some(open.uuid.clone());
-                    self.queue = open.tracks.clone();
+                    self.queue = open.tracks.to_vec();
                     // `last`: from the last song of the playlist (autoplay)
                     let last = std::env::var("OXYTIDE_SHOT_REALPLAY").is_ok_and(|v| v == "last");
                     self.queue_jump(if last { self.queue.len() - 1 } else { 0 });
@@ -6713,7 +6839,7 @@ mod debug_shot {
                 self.shot.started_play = true;
                 let (uuid, tracks) = match &self.open_playlist {
                     _ if std::env::var("OXYTIDE_SHOT_PLAY").is_ok_and(|v| v == "liked") => (super::LIKED_UUID.to_string(), crate::demo::tracks_for("liked")),
-                    Some(open) => (open.uuid.clone(), open.tracks.clone()),
+                    Some(open) => (open.uuid.clone(), open.tracks.to_vec()),
                     None => (super::LIKED_UUID.to_string(), Vec::new()),
                 };
                 if !tracks.is_empty() {
@@ -6818,6 +6944,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_copies_no_songs_of_the_open_playlist() {
+        let of_a_frame = |songs| {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.open_songs(songs);
+            for _ in 0..5 {
+                test.frame(vec![]);
+            }
+            let before = test_app::allocations();
+            test.frame(vec![]);
+            test_app::allocations() - before
+        };
+        let (few, many) = (of_a_frame(100), of_a_frame(1100));
+        assert!(many < few + 100, "{few} allocations with 100 songs, {many} with 1100");
+    }
+
+    #[test]
+    fn a_song_taken_out_stays_in_what_has_the_list_already() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.open_songs(4);
+        test.app.downloads.sign_in(1);
+        let open = test.app.open_playlist.clone().unwrap();
+        test.app.play_tracks(open.tracks.to_vec(), 0, None);
+        test.app.keep_collection("Morning", "Morning", None, open.tracks.to_vec());
+        test.app.push_history();
+        test.app.remove_from_open_playlist(&test_app::song(2), 1);
+
+        let ids = |tracks: &[Track]| tracks.iter().map(|track| track.id).collect::<Vec<u64>>();
+        let Some(Loc::Playlist(last)) = test.app.history.last() else { panic!("no page to go back to") };
+        assert_eq!(ids(&last.tracks), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.queue), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.downloads.collection("playlist", "Morning").unwrap().tracks), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.open_playlist.as_ref().unwrap().tracks), [1, 3, 4]);
+    }
+
+    #[test]
     fn a_click_on_the_title_opens_the_album_if_there_is_one() {
         let click = |track: &Track| {
             let ctx = egui::Context::default();
@@ -6829,7 +6990,7 @@ mod tests {
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0))), events, ..Default::default() };
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track)));
+                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track)).1);
                     });
                 });
             }

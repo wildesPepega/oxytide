@@ -165,7 +165,7 @@ fn queue_row(
         want_cover_ahead(ui, rect, track, want);
         return QueueClick::None;
     }
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     if current {
         ui::paint_current_row(ui.painter(), rect);
     } else if hovered {

@@ -44,11 +44,18 @@ pub struct Glide<T> {
     goal: T,
     t0: f64,
     secs: f32,
+    /// It jumps to the next goal it is asked for.
+    is_settled: bool,
 }
 
 impl<T: Copy + PartialEq> Glide<T> {
     pub fn new(value: T) -> Self {
-        Self { from: value, goal: value, t0: 0.0, secs: 1.0 }
+        Self { from: value, goal: value, t0: 0.0, secs: 1.0, is_settled: false }
+    }
+
+    /// The window is gone, and the clock of the next one starts at 0.
+    pub fn settle(&mut self) {
+        *self = Self { is_settled: true, ..Self::new(self.goal) };
     }
 
     fn progress(&self, now: f64) -> f32 {
@@ -59,6 +66,9 @@ impl<T: Copy + PartialEq> Glide<T> {
     /// The value at `now`. A new `goal` starts a glide of `secs`, `head_start` seconds
     /// of which have already passed (the song changed a moment ago).
     pub fn at(&mut self, now: f64, goal: T, secs: f32, head_start: f32, lerp: impl Fn(T, T, f32) -> T) -> T {
+        if std::mem::take(&mut self.is_settled) {
+            *self = Self::new(goal);
+        }
         if goal != self.goal {
             self.from = lerp(self.from, self.goal, self.progress(now));
             self.goal = goal;
@@ -565,6 +575,24 @@ pub fn set_least_gap(ctx: &egui::Context, gap: Duration) {
     ctx.data_mut(|data| data.insert_temp(least_gap_id(), gap));
 }
 
+fn is_covered_id() -> egui::Id {
+    egui::Id::new("pointer-is-covered")
+}
+
+/// Whether the pointer is over a picture that lies over the view. egui knows nothing of it: it is in no layer.
+pub fn set_covered(ctx: &egui::Context, is_covered: bool) {
+    ctx.data_mut(|data| data.insert_temp(is_covered_id(), is_covered));
+}
+
+pub fn is_covered(ui: &Ui) -> bool {
+    ui.layer_id() == egui::LayerId::background() && ui.data(|data| data.get_temp(is_covered_id()).unwrap_or(false))
+}
+
+/// `Ui::rect_contains_pointer`, for what is drawn in a view.
+pub fn is_pointed_at(ui: &Ui, rect: egui::Rect) -> bool {
+    !is_covered(ui) && ui.rect_contains_pointer(rect)
+}
+
 /// The times of the last two frames that asked for the next one at once, the later one last.
 #[derive(Clone, Copy, Default)]
 struct MovedAt([Option<f64>; 2]);
@@ -1030,6 +1058,11 @@ pub fn segmented_size(ui: &Ui, labels: &[&str]) -> egui::Vec2 {
 
 /// Tabs in one glass capsule; the highlight slides to the chosen one. Returns the index clicked.
 pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into<Option<usize>>) -> Option<usize> {
+    segmented_without(ui, id, labels, selected, None)
+}
+
+/// `without` is one that cannot be chosen, and why.
+pub fn segmented_without(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into<Option<usize>>, without: Option<(usize, &str)>) -> Option<usize> {
     let selected = selected.into();
     let l = look();
     let font = FontId::proportional(SEGMENT);
@@ -1076,12 +1109,18 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into
 
     let mut clicked = None;
     for (i, (slot, label)) in slots.iter().zip(labels).enumerate() {
+        let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
+        if let Some((_, why)) = without.filter(|(at, _)| *at == i) {
+            ui.interact(*slot, id.with(i), Sense::hover()).on_hover_text(why);
+            let ink = l.ink(l.text_dim, under).gamma_multiply(0.6);
+            ui.painter().text(slot.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
+            continue;
+        }
         let resp = ui.interact(*slot, id.with(i), Sense::click());
         pointer_on_hover(&resp);
         if resp.clicked() {
             clicked = Some(i);
         }
-        let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
         let ink = if selected == Some(i) {
             l.accent
         } else if resp.hovered() {
@@ -1576,5 +1615,19 @@ mod theme_tests {
         let mut g = Glide::new(0.0_f32);
         g.at(5.0, 1.0, 4.0, 2.0, lerp);
         assert!((g.at(5.0, 1.0, 4.0, 2.0, lerp) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_settled_glide_is_at_its_goal_on_every_clock() {
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        for (goal, later) in [(1.0, 1.0), (3.0, 3.0)] {
+            let mut g = Glide::new(0.0_f32);
+            g.at(100.0, 1.0, 2.0, 0.0, lerp);
+            g.settle();
+            assert_eq!(g.at(0.0, goal, 2.0, 0.0, lerp), later);
+            // from then on it glides again
+            assert_eq!(g.at(1.0, 5.0, 2.0, 0.0, lerp), later);
+            assert_eq!(g.at(2.0, 5.0, 2.0, 0.0, lerp), (later + 5.0) / 2.0);
+        }
     }
 }
