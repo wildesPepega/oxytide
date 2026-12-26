@@ -2088,10 +2088,19 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        if ctx.wants_keyboard_input() {
+        let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
+        // A search that was asked for gets its field within a few frames, and all keys are for it.
+        if ctx.wants_keyboard_input() || shows_view && self.search_wanted {
             return;
         }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let slash = pressed(Modifiers::NONE, Key::Slash);
+        if (pressed(Modifiers::COMMAND, Key::F) || slash) && shows_view {
+            if slash {
+                ctx.input_mut(|i| i.events.retain(|event| !matches!(event, egui::Event::Text(text) if text == "/")));
+            }
+            return self.focus_search(ctx);
+        }
         if pressed(Modifiers::NONE, Key::Space) {
             self.toggle_play();
         }
@@ -2101,11 +2110,6 @@ impl App {
         }
         if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
             self.previous();
-        }
-        let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
-        let find = pressed(Modifiers::COMMAND, Key::F) || pressed(Modifiers::NONE, Key::Slash);
-        if find && shows_view {
-            self.focus_search(ctx);
         }
         if pressed(Modifiers::NONE, Key::ArrowRight) {
             self.seek_by(10.0);
@@ -5128,6 +5132,7 @@ impl App {
         self.bg_colors = self.bg_glide.at(now, target, secs, head, lerp3);
         ui::set_wall_colors(&self.bg_colors);
         let theme = self.theme_glide.at(now, target_theme, secs, head, color::lerp_song);
+        self.search_from_detail();
         self.stage_frame(ctx);
         let view = self.shown_view(&design);
         let has_flood = self.user.is_some() && self.has_flood(view.background);
@@ -5717,7 +5722,7 @@ fn track_row(
     if ctx.offline && !ctx.downloads.playable(track.id) {
         ui.multiply_opacity(0.4);
     }
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     if hovered {
         // the app gets the song ready in case it is clicked (see `prepare_hovered`)
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(HOVERED_TRACK), track.id));
@@ -6309,7 +6314,7 @@ fn media_card(
     let img = card_w - 32.0;
     let (rect, resp) = allocate_for(ui, egui::vec2(card_w, img + 74.0), st.id);
     pointer_on_hover(&resp);
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     // In the flood there is no card, and the cover begins where the texts and song rows do.
     let inset = if l.is_flooded { 0.0 } else { 16.0 };
     if hovered && !l.is_flooded {

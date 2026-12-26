@@ -565,6 +565,24 @@ pub fn set_least_gap(ctx: &egui::Context, gap: Duration) {
     ctx.data_mut(|data| data.insert_temp(least_gap_id(), gap));
 }
 
+fn is_covered_id() -> egui::Id {
+    egui::Id::new("pointer-is-covered")
+}
+
+/// Whether the pointer is over a picture that lies over the view. egui knows nothing of it: it is in no layer.
+pub fn set_covered(ctx: &egui::Context, is_covered: bool) {
+    ctx.data_mut(|data| data.insert_temp(is_covered_id(), is_covered));
+}
+
+pub fn is_covered(ui: &Ui) -> bool {
+    ui.layer_id() == egui::LayerId::background() && ui.data(|data| data.get_temp(is_covered_id()).unwrap_or(false))
+}
+
+/// `Ui::rect_contains_pointer`, for what is drawn in a view.
+pub fn is_pointed_at(ui: &Ui, rect: egui::Rect) -> bool {
+    !is_covered(ui) && ui.rect_contains_pointer(rect)
+}
+
 /// The times of the last two frames that asked for the next one at once, the later one last.
 #[derive(Clone, Copy, Default)]
 struct MovedAt([Option<f64>; 2]);

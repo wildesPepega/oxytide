@@ -77,6 +77,8 @@ pub struct PieceRects {
     /// A cover has the effects.
     pub effects: bool,
     pub missing: Missing,
+    /// The view has a search field of its own, with enough room.
+    has_search: bool,
     extras: Extras,
     /// A "…" menu is open.
     pub menu_open: bool,
@@ -238,6 +240,7 @@ impl App {
         });
         let is_covered = ui.ctx().pointer_latest_pos().is_some_and(|pointer| self.stage.opening.covers(pointer));
         self.wall.has_pointer &= !is_covered;
+        ui::set_covered(ui.ctx(), is_covered);
         // The page is drawn first, and the first scroll area under the pointer takes the wheel.
         let is_over_wall = |wall: &Covered| self.wall.has_pointer && ui.rect_contains_pointer(wall.area);
         let takes_wheel = is_covered || wall.as_ref().is_some_and(is_over_wall);

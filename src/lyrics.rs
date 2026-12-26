@@ -285,7 +285,7 @@ impl View {
         self.scroll = self.scroll.clamp(-rect.height() * 0.6, content_end + rect.height() * 0.2);
 
         let font = FontId::proportional(FONT_SIZE);
-        let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|&p| ctx.layer_id_at(p).is_none_or(|l| l == layer));
+        let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|&p| !ui::is_covered(ui) && ctx.layer_id_at(p).is_none_or(|l| l == layer));
         let mut seek = None;
         let view_mid = rect.height() * 0.5;
 

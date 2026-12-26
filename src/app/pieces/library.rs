@@ -167,7 +167,7 @@ fn top_row(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, reveal: f32
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
     pointer_on_hover(&resp);
     let resp = if reveal < 0.5 { resp.on_hover_text(label) } else { resp };
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     let row = if active { l.card_hover } else { l.card };
     if active || hovered {
         ui.painter().rect_filled(rect, l.round(10.0), row);
@@ -212,7 +212,7 @@ fn library_row(
     pointer_on_hover(&resp);
     // collapsed: the name moves into a tooltip
     let resp = if reveal < 0.5 { resp.on_hover_text(title) } else { resp };
-    let hovered = ui.rect_contains_pointer(rect);
+    let hovered = ui::is_pointed_at(ui, rect);
     if selected {
         ui.painter().rect_filled(rect, l.round(10.0), l.card_hover);
     } else if hovered {
@@ -221,7 +221,7 @@ fn library_row(
     let art = art_rect(rect);
     let collapsed = reveal < 0.5;
     // the dimming and the play button belong to the cover alone
-    let over_art = ui.rect_contains_pointer(art);
+    let over_art = ui::is_pointed_at(ui, art);
     let dim = if over_art {
         120
     } else if st.playing_here {

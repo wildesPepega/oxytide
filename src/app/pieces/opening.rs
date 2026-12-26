@@ -5,9 +5,9 @@ use eframe::egui::{self, Id, LayerId, Pos2, Rangef, Rect, Sense, Ui, Vec2};
 use super::drawer::SECONDS;
 use super::has_stage;
 use crate::app::sight::Sight;
-use crate::app::App;
+use crate::app::{App, View};
 use crate::flood::{Edge, Tide, EDGE_POINTS};
-use crate::flood_gl::State;
+use crate::flood_gl::{State, SOFT};
 use crate::lyrics::smoothstep;
 use crate::theme::read::Background;
 use crate::ui;
@@ -33,7 +33,12 @@ enum Way {
     Flow(Live),
     /// Without a copy, the detail view fades in.
     Fade,
+    /// The detail view fills the window, and its playhead still has a bit of its way to go.
+    Arrive,
 }
+
+/// Which page the main view shows: the view, the artist, the playlist.
+type Page = (View, Option<u64>, Option<String>);
 
 #[derive(Default)]
 pub struct Opening {
@@ -45,6 +50,10 @@ pub struct Opening {
     live: Live,
     /// The picture of this frame becomes the copy.
     keeps: bool,
+    /// This view fills the window by now, and nothing of the other one can be seen.
+    filled: Option<Live>,
+    /// The page in a copy of the main view.
+    page: Option<Page>,
     /// Where the front is in a copy of the main view.
     front: f32,
     /// The size of the window and the pixels per point that the copy was made in.
@@ -80,18 +89,23 @@ impl Opening {
         smoothstep(0.0, 1.0, self.now)
     }
 
+    /// Whether there is more to see than one view at rest.
     pub fn moves(&self) -> bool {
-        self.way != Way::Rest
+        matches!(self.way, Way::Flow(_) | Way::Fade)
     }
 
     /// The detail view is on its way back to where it came from.
     pub fn is_turned_back(&self) -> bool {
-        self.way == Way::Flow(Live::Main) && self.goal == 0.0
+        self.is_of_main() && self.goal == 0.0
     }
 
     /// The main view is drawn below a copy of the detail view, which can come back.
     pub fn keeps_detail(&self) -> bool {
         self.way == Way::Flow(Live::Detail)
+    }
+
+    fn is_of_main(&self) -> bool {
+        self.way == Way::Flow(Live::Main)
     }
 
     /// The one copy that there is room for belongs to the opening.
@@ -105,7 +119,9 @@ impl Opening {
 
     /// Where the playhead comes from, and how much of its way it has behind it.
     pub fn playhead(&self) -> Option<(f32, f32)> {
-        (self.way == Way::Flow(Live::Main)).then(|| (self.front, self.share()))
+        // a copy made on the way has it where it is
+        let is_on_its_way = matches!(self.way, Way::Flow(Live::Main) | Way::Arrive) || self.way == Way::Flow(Live::Detail) && self.keeps;
+        (is_on_its_way && self.now < 1.0).then(|| (self.front, self.share()))
     }
 
     pub fn covers(&self, at: Pos2) -> bool {
@@ -133,7 +149,11 @@ impl App {
 
     /// Whether the next frame has another picture than this one.
     pub(in crate::app) fn is_opening(&self, ctx: &egui::Context) -> bool {
-        self.stage.opening.moves() || self.draws_detail() != self.shows_detail() && self.opens_at_the_front(ctx)
+        self.stage.opening.way != Way::Rest || self.draws_detail() != self.shows_detail() && self.opens_at_the_front(ctx)
+    }
+
+    fn page(&self) -> Page {
+        (self.view, self.current_artist, self.open_playlist.as_ref().map(|open| open.uuid.clone()))
     }
 
     /// Which view this frame draws, and whether its picture is copied at the end.
@@ -145,19 +165,29 @@ impl App {
         let screen = (ctx.screen_rect().size(), ctx.pixels_per_point());
         let pass = ctx.cumulative_pass_nr();
         let first = pass.saturating_sub(ctx.output(|output| output.num_completed_passes) as u64);
+        // a turned-back opening would bring back a page that is no longer there, and the search field only at the end
+        let is_outdated = self.stage.opening.is_of_main() && view == Live::Main && (self.search_wanted || self.stage.opening.page != Some(self.page()));
 
         let opening = &mut self.stage.opening;
         let last = opening.passes.replace((pass, first));
-        let is_seen = can_move && last.is_some_and(|(last, _)| pass <= last + 1) && (!opening.moves() || opening.screen == screen);
-        if !is_seen {
+        let is_seen = can_move && last.is_some_and(|(last, _)| pass <= last + 1) && (opening.way == Way::Rest || opening.screen == screen);
+        if !is_seen || is_outdated {
             return opening.rest(view);
         }
-        if opening.moves() && last.is_some_and(|(_, of)| of == first) {
+        if opening.way != Way::Rest && last.is_some_and(|(_, of)| of == first) {
             // egui has thrown the last pass away, with the copy that it would have made
             return (opening.live, opening.keeps);
         }
         opening.keeps = false;
         opening.goal = if view == Live::Detail { 1.0 } else { 0.0 };
+        match opening.filled.take() {
+            Some(Live::Detail) if opening.is_of_main() => opening.way = Way::Arrive,
+            Some(filled) => _ = opening.rest(filled),
+            None => {}
+        }
+        if opening.way == Way::Arrive && opening.live == view && opening.step(ui::glide_time(ctx)) {
+            return (view, false);
+        }
         if !opening.moves() {
             if opening.live == view || state == State::Untried {
                 return opening.rest(view);
@@ -165,7 +195,9 @@ impl App {
             opening.screen = screen;
             if flows {
                 (opening.way, opening.keeps) = (Way::Flow(opening.live), true);
-                return (opening.live, true);
+                let live = opening.live;
+                self.stage.opening.page = (live == Live::Main).then(|| self.page());
+                return (live, true);
             }
         }
         if !(flows && has_copy) || opening.way == Way::Fade {
@@ -195,6 +227,16 @@ impl App {
         let screen = ctx.screen_rect();
         let wobble = tide.map_or([0.0; EDGE_POINTS], |tide| tide.edge.map(|x| x - tide.front));
         let (left, right) = opening.edges(opening.front, &wobble, screen.width());
+        opening.filled = if opening.goal == 1.0 {
+            let is_beyond = left.iter().all(|x| *x < -SOFT) && right.iter().all(|x| *x > screen.width() + SOFT);
+            is_beyond.then_some(Live::Detail)
+        } else {
+            let is_shut = left.iter().zip(&right).all(|(left, right)| (right - left) * ctx.pixels_per_point() < 1.0);
+            is_shut.then_some(Live::Main)
+        };
+        if opening.filled == Some(opening.live) {
+            return None;
+        }
         let (first, last) = (left.iter().copied().fold(f32::INFINITY, f32::min), right.iter().copied().fold(f32::NEG_INFINITY, f32::max));
         let parts = if opening.keeps_detail() {
             vec![Rangef::new(first, last)]
@@ -556,7 +598,7 @@ mod tests {
     #[test]
     fn the_close_button_turns_it_round_and_back() {
         let mut test = ready();
-        halfway(&mut test, 0.97);
+        halfway(&mut test, 0.78);
         test.step = 1e-4;
         let close = place(&test, "close").center();
         assert!(!test.app.stage.opening.covers(close));
@@ -817,7 +859,7 @@ mod tests {
             assert!((scene.time_at(&stage.view, head) - 180.0).abs() < 1.0, "and so does the pointer");
             assert!(head <= before + 0.01 && before - head < 100.0, "{head} after {before}");
             (last_step, before) = (before - head, head);
-            if !moves(&test) {
+            if test.app.stage.opening.way == Way::Rest {
                 break;
             }
         }
@@ -978,14 +1020,206 @@ mod tests {
     }
 
     #[test]
-    fn a_search_in_mid_opening_gets_the_keyboard() {
+    fn what_is_typed_after_a_search_goes_to_its_field() {
+        type Start = fn() -> TestApp;
+        fn at(share: f32) -> TestApp {
+            let mut test = ready();
+            halfway(&mut test, share);
+            test
+        }
+        fn turned_back() -> TestApp {
+            let mut test = at(0.6);
+            test.frame(vec![key(Key::Escape)]);
+            test
+        }
+        fn with_drawer(mut test: TestApp) -> TestApp {
+            test.app.open_drawer(Drawer::Queue);
+            frames(&mut test, 5);
+            test
+        }
+        fn closing() -> TestApp {
+            let mut test = open();
+            halfway(&mut test, 0.6);
+            test
+        }
+        let starts: [(&str, Start); 11] = [
+            ("the main view", ready),
+            ("just begun", || at(0.1)),
+            ("half way", || at(0.5)),
+            ("nearly open", || at(0.78)),
+            ("the playhead still moves", || {
+                let mut test = at(0.78);
+                to_the_end(&mut test);
+                test
+            }),
+            ("turned back", turned_back),
+            ("open", open),
+            ("closing", closing),
+            ("half way with a drawer", || with_drawer(at(0.05))),
+            ("open with a drawer", || with_drawer(open())),
+            ("Glass", || {
+                let mut test = glass();
+                test.app.now_open = true;
+                frames(&mut test, 20);
+                test
+            }),
+        ];
+        let command_f = Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+        for (name, start) in starts {
+            for find in [vec![command_f.clone()], vec![key(Key::Slash), Event::Text("/".into())]] {
+                let mut test = start();
+                let before = (test.app.cfg.volume, test.app.playing);
+                test.frame(find);
+                test.app.flooded.painter.hold_page();
+                for (letter, text) in [(Key::M, "m"), (Key::U, "u"), (Key::S, "s"), (Key::Space, " "), (Key::F, "f")] {
+                    test.frame(vec![key(letter), Event::Text(text.into())]);
+                }
+                assert_eq!((test.app.search_query.as_str(), test.app.now_open), ("mus f", false), "{name}");
+                assert_eq!((test.app.cfg.volume, test.app.playing), before, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_ends_an_opening_that_it_turns_back() {
         let mut test = ready();
-        halfway(&mut test, 0.4);
+        halfway(&mut test, 0.5);
+        let drawn = test.frame(vec![Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+        assert!(!moves(&test) && drawn_view(&test, &drawn) == Live::Main && test.app.view == crate::app::View::Search);
+
+        // from the open view it closes as ever
+        let mut test = open();
         test.frame(vec![Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
-        to_the_end(&mut test);
-        frames(&mut test, 2);
-        test.frame(vec![Event::Text("neon".into())]);
-        assert_eq!((test.app.search_query.as_str(), test.app.now_open), ("neon", false));
+        test.app.flooded.painter.hold_page();
+        frames(&mut test, 5);
+        assert!(moves(&test) && test.app.stage.opening.keeps_detail());
+    }
+
+    #[test]
+    fn another_page_ends_an_opening_that_is_turned_back() {
+        type Choose = fn(&mut TestApp);
+        let choices: [(&str, Choose, bool); 4] = [
+            ("an artist", |test| test.app.open_artist(7, None), true),
+            ("home", |test| test.app.go_home(), true),
+            ("another list", |test| {
+                test.app.now_open = false;
+                test.app.open_playlist.as_mut().unwrap().uuid = "Evening".into();
+            }, true),
+            ("the same page", |test| test.app.show_page(), false),
+        ];
+        for (name, choose, ends) in choices {
+            let mut test = ready();
+            halfway(&mut test, 0.5);
+            choose(&mut test);
+            let drawn = test.frame(vec![]);
+            assert_eq!(moves(&test), !ends, "{name}");
+            assert!(drawn_view(&test, &drawn) == if ends { Live::Main } else { Live::Detail }, "{name}");
+
+            let mut test = open();
+            choose(&mut test);
+            test.frame(vec![]);
+            test.app.flooded.painter.hold_page();
+            test.frame(vec![]);
+            assert!(moves(&test), "{name}: the new page is the one that comes");
+        }
+
+        let mut test = ready();
+        halfway(&mut test, 0.5);
+        test.app.open_playlist.as_mut().unwrap().uuid = "Evening".into();
+        test.frame(vec![]);
+        assert!(moves(&test), "nobody goes back to that page");
+    }
+
+    #[test]
+    fn it_is_over_when_nothing_is_left_to_be_seen() {
+        for (window, scale) in [(WINDOW, 1.0), (vec2(640.0, 400.0), 1.5)] {
+            for (closes, turns) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut test = ready_in(window);
+                test.pixels_per_point = scale;
+                frames(&mut test, 60);
+                if closes {
+                    press_f(&mut test);
+                    to_the_end(&mut test);
+                    frames(&mut test, 60);
+                }
+                press_f(&mut test);
+                if turns {
+                    until(&mut test, 0.5);
+                    test.frame(vec![key(Key::F)]);
+                }
+                let mut frames_without = 0;
+                while moves(&test) {
+                    let opening = &test.app.stage.opening;
+                    let waves = if opening.keeps { 0.0 } else { 20.0 * (1.0 - opening.share()) };
+                    let is_shut = opening.goal == 0.0 && opening.share() * (window.x + 180.0) * scale < 1.0;
+                    // by its front in the middle, either edge has as far to go
+                    let is_open = opening.goal == 1.0 && opening.share() * (window.x / 2.0 + 90.0) > window.x / 2.0 + 8.0 + waves;
+                    frames_without += usize::from(is_shut || is_open);
+                    assert!(frames_without <= 1, "{window}, closes {closes}, turns {turns}: at {}", opening.now);
+                    test.frame(vec![]);
+                }
+                assert!(closes == turns || frames_without == 1, "{window}, closes {closes}: over while there still was something to see");
+                assert!(test.app.stage.opening.covered.is_empty() && test.app.stage.opening.live == if closes == turns { Live::Detail } else { Live::Main });
+            }
+        }
+    }
+
+    #[test]
+    fn the_playhead_goes_on_without_the_copy() {
+        let head = |test: &TestApp| test.app.stage.scene.as_ref().unwrap().playhead(&test.app.stage.view);
+        let place = 0.34 * WINDOW.x;
+        let arriving = || {
+            let mut test = ready();
+            test.app.playing = false;
+            test.app.position = 180.0;
+            frames(&mut test, 60);
+            press_f(&mut test);
+            until(&mut test, 0.75);
+            let mut last = head(&test);
+            loop {
+                let drawn = test.frame(vec![]);
+                assert!(last - head(&test) < 25.0, "{} after {last}", head(&test));
+                last = head(&test);
+                if !moves(&test) {
+                    assert!(!test.app.stage.opening.has_the_copy() && drawn.repaint.as_secs_f32() < 0.04, "{:?}", drawn.repaint);
+                    break;
+                }
+            }
+            assert!(last > place + 5.0, "it is there already");
+            test
+        };
+        let mut test = arriving();
+        let mut last = head(&test);
+        for _ in 0..90 {
+            test.frame(vec![]);
+            assert!(head(&test) <= last + 0.01 && last - head(&test) < 12.0, "{} after {last}", head(&test));
+            last = head(&test);
+        }
+        assert!((last - place).abs() < 0.01);
+
+        // closed on the way, it does not jump in the copy
+        let mut test = arriving();
+        let before = head(&test);
+        press_f(&mut test);
+        assert!(moves(&test) && (head(&test) - before).abs() < 1.0, "{} after {before}", head(&test));
+    }
+
+    #[test]
+    fn a_song_below_the_copy_is_not_pointed_at() {
+        let mut test = open();
+        halfway(&mut test, 0.35);
+        test.step = 1e-4;
+        let drawn = test.frame(vec![]);
+        let row = only(&drawn, "Song 4").center();
+        let covered = test.app.stage.opening.covered[0];
+        assert!(place(&test, "content").contains(row));
+        for (x, is_seen) in [(covered.center().x, false), (covered.left() - 10.0, true)] {
+            let at = pos2(x, row.y);
+            assert!(place(&test, "content").contains(at) && test.app.stage.opening.covers(at) != is_seen, "{at} in {covered}");
+            test.frame(vec![Event::PointerMoved(at)]);
+            frames(&mut test, 2);
+            assert_eq!(test.app.hover.is_some(), is_seen, "{at}");
+        }
     }
 
     #[test]
