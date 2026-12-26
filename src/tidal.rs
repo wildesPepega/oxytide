@@ -113,6 +113,15 @@ pub fn is_session_expired(error: &anyhow::Error) -> bool {
     error.chain().any(<dyn std::error::Error + 'static>::is::<SessionExpired>)
 }
 
+/// TIDAL refused a request with this status (403 or 429), whatever was asked for.
+#[derive(Debug, thiserror::Error)]
+#[error("refused by TIDAL")]
+pub struct Refused(pub u16);
+
+pub fn refusal(error: &anyhow::Error) -> Option<u16> {
+    error.chain().find_map(|e| e.downcast_ref::<Refused>()).map(|refused| refused.0)
+}
+
 /// The tokens, shared by every copy of the client (a refresh by one is seen by all).
 #[derive(Default)]
 struct Auth {
@@ -136,6 +145,9 @@ pub struct TidalClient {
     /// Index into `QUALITIES` of the best quality to ask for.
     max_quality: Arc<AtomicUsize>,
     on_tokens: Option<TokenSink>,
+    /// Stands in for every host of TIDAL.
+    #[cfg(test)]
+    server: Option<String>,
 }
 
 impl TidalClient {
@@ -149,7 +161,22 @@ impl TidalClient {
             country_code,
             max_quality: Arc::new(AtomicUsize::new(0)),
             on_tokens: None,
+            #[cfg(test)]
+            server: None,
         })
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self, reason = "tests have a server of their own")]
+    fn address<'a>(&self, url: &'a str) -> &'a str {
+        url
+    }
+
+    #[cfg(test)]
+    fn address(&self, url: &str) -> String {
+        let Some(server) = &self.server else { return url.to_string() };
+        let path = url.splitn(4, '/').nth(3).unwrap_or_default();
+        format!("{server}/{path}")
     }
 
     pub fn http(&self) -> reqwest::Client {
@@ -288,7 +315,7 @@ impl TidalClient {
         ];
         let resp = self
             .http
-            .post(format!("{AUTH_URL}/token"))
+            .post(self.address(&format!("{AUTH_URL}/token")))
             .form(&form)
             .send()
             .await?;
@@ -333,7 +360,7 @@ impl TidalClient {
         let mut refreshed = false;
         loop {
             let token = self.access();
-            let mut req = self.http.get(url).query(query);
+            let mut req = self.http.get(self.address(url)).query(query);
             if url.contains("/v2/") {
                 req = req.header("x-tidal-client-version", CLIENT_VERSION);
             }
@@ -359,7 +386,11 @@ impl TidalClient {
             }
             let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
             if !status.is_success() {
-                return Err(anyhow!("HTTP {status} for {url}: {}", truncate(&body, 200)));
+                let message = format!("HTTP {status} for {url}: {}", truncate(&body, 200));
+                return Err(match status.as_u16() {
+                    refused @ (403 | 429) => anyhow::Error::new(Refused(refused)).context(message),
+                    _ => anyhow!(message),
+                });
             }
             return serde_json::from_str(&body).context("invalid JSON response");
         }
@@ -1238,6 +1269,11 @@ impl TidalClient {
         self.stream_info_from(track_id, max).await
     }
 
+    /// The smallest stream of a song, to measure its loudness, or none at all.
+    pub async fn envelope_info(&mut self, track_id: u64) -> Result<StreamInfo> {
+        self.stream_info_at(track_id, "LOW").await
+    }
+
     async fn stream_info_from(&mut self, track_id: u64, max: usize) -> Result<StreamInfo> {
         let mut last = anyhow!("no stream available");
         // the chosen quality and below; the better ones only if none of those exists
@@ -1484,6 +1520,110 @@ mod device_auth_tests {
         // what TIDAL sends
         assert_eq!(addresses("link.tidal.com", "link.tidal.com/ABCDE"), whole);
         assert_eq!(addresses("https://link.tidal.com", "https://link.tidal.com/ABCDE"), whole);
+    }
+}
+
+#[cfg(test)]
+pub mod test_server {
+    use super::{TidalClient, Tokens};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// The first lines of the requests that arrived.
+    pub type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// `answer` makes status and body from the first line of a request; each has its own thread.
+    pub fn serve(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (String, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, answer) = (Seen::default(), Arc::new(answer));
+        let requests = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (requests, answer) = (requests.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let length = request.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse::<usize>().ok());
+                    let _ = stream.read_exact(&mut vec![0; length.unwrap_or(0)]);
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    requests.lock().unwrap().push(line.clone());
+                    let (status, body) = answer(&line);
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        (address, seen)
+    }
+
+    /// Signed in, with `address` in place of TIDAL.
+    pub fn client(address: &str) -> TidalClient {
+        let mut client = TidalClient::new("DE".into()).unwrap();
+        client.set_tokens(&Tokens { access_token: "old".into(), refresh_token: "renewal".into(), ..Tokens::default() });
+        client.server = Some(address.to_string());
+        client
+    }
+
+    pub fn playback_info(url: &str, encryption: &str) -> String {
+        use base64::Engine;
+        let manifest = serde_json::json!({ "codecs": "mp4a.40.5", "encryptionType": encryption, "urls": [url] });
+        let manifest = base64::engine::general_purpose::STANDARD.encode(manifest.to_string());
+        serde_json::json!({ "manifestMimeType": "application/vnd.tidal.bts", "manifest": manifest, "audioQuality": "LOW" }).to_string()
+    }
+}
+
+#[cfg(test)]
+mod waveform_tests {
+    use super::test_server::{client, playback_info, serve};
+    use super::*;
+
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_waveform_asks_for_low_and_nothing_better() {
+        for (status, body) in [(200, playback_info("https://a.example/low.mp4", "NONE")), (404, "{}".into())] {
+            let (address, seen) = serve(move |_| (status, body.clone()));
+            let info = wait(client(&address).envelope_info(7));
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!(seen[0].starts_with("GET /v1/tracks/7/playbackinfopostpaywall?") && seen[0].contains("audioquality=LOW&"), "{seen:?}");
+            assert_eq!(info.ok().map(|info| info.source), (status == 200).then(|| crate::manifest::Source::File("https://a.example/low.mp4".into())));
+        }
+    }
+
+    #[test]
+    fn an_encrypted_low_stream_is_a_failure() {
+        let (address, seen) = serve(|_| (200, playback_info("https://a.example/low.mp4", "OLD_AES")));
+        let error = wait(client(&address).envelope_info(7)).unwrap_err();
+        assert!(error.to_string().contains("encrypted"), "{error}");
+        assert_eq!(refusal(&error), None);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_429_and_a_403_are_refusals() {
+        let url = format!("{API_URL}/tracks/7");
+        for (status, name, body, refused) in [
+            (429, "429 Too Many Requests", "slow down", Some(429)),
+            (403, "403 Forbidden", "no", Some(403)),
+            (404, "404 Not Found", "{}", None),
+            (500, "500 Internal Server Error", "", None),
+            (401, "401 Unauthorized", r#"{"subStatus":4005}"#, None),
+        ] {
+            let (address, seen) = serve(move |_| (status, body.into()));
+            let error = wait(client(&address).get_value(&url, &[])).unwrap_err();
+            assert_eq!(refusal(&error), refused, "{status}");
+            assert_eq!(error.to_string(), format!("HTTP {name} for {url}: {body}"));
+            assert!(!is_session_expired(&error) && !crate::net::is_offline(&error));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
     }
 }
 

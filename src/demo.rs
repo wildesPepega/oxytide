@@ -461,9 +461,24 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                     let _ = ev.send(Ev::Stream { track_id, info, preload });
                 }
             }
+            // `OXYTIDE_DEMO_WAVEFORM_STREAM`: another address than for playback, so that a test
+            // server can tell the two apart
+            Cmd::ResolveEnvelope { track_id } => {
+                let [waveform, stream] = ["OXYTIDE_DEMO_WAVEFORM_STREAM", "OXYTIDE_DEMO_STREAM"].map(|name| std::env::var(name).ok());
+                if let Some(url) = waveform_stream(waveform.as_deref(), stream.as_deref()) {
+                    let source = crate::manifest::Source::File(url.to_string());
+                    let info = crate::model::StreamInfo { source, audio_quality: Some("LOW".into()), ..Default::default() };
+                    let _ = ev.send(Ev::EnvelopeStream { track_id, info });
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// The first address of the first of the two variables that is set.
+fn waveform_stream<'a>(waveform: Option<&'a str>, stream: Option<&'a str>) -> Option<&'a str> {
+    waveform.or(stream)?.split_whitespace().next()
 }
 
 // -------------------------------------------------------------------- music
@@ -616,6 +631,13 @@ mod tests {
         assert_eq!(artist_page(100).albums.len(), 2);
         assert_eq!(tracks_for("album:9000").len(), cat.album_tracks[0].len());
         assert_eq!(tracks_for("liked").len(), 36);
+    }
+
+    #[test]
+    fn a_waveform_has_a_test_stream_of_its_own() {
+        assert_eq!(waveform_stream(Some("w"), Some("a b")), Some("w"));
+        assert_eq!(waveform_stream(None, Some("a b")), Some("a"));
+        assert_eq!(waveform_stream(None, None), None);
     }
 
     #[test]

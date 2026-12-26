@@ -1138,6 +1138,7 @@ impl App {
                         self.playback_failed(&message);
                     }
                 }
+                Ev::EnvelopeStream { .. } | Ev::EnvelopeFailed { .. } => {}
                 Ev::SessionExpired => {
                     if self.user.is_some() {
                         self.logout();
