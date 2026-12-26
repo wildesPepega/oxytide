@@ -1319,7 +1319,7 @@ impl App {
                 AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
                 // in a jam the room says when a song is over
-                AudioEv::Ended { .. } if self.in_jam() => self.jam_ended(),
+                AudioEv::Ended { broke_off } if self.in_jam() => self.jam_ended(broke_off),
                 AudioEv::Ended { broke_off } => {
                     if self.loading.is_none() {
                         if !broke_off {

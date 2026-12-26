@@ -53,6 +53,8 @@ pub use relief::{has_stage, has_still_cover};
 #[cfg(test)]
 pub use relief::tests::covers_of_a_glide;
 pub use stage::Stage;
+#[cfg(test)]
+pub use timeline::tests::started;
 pub use wall::{Pointed, Wall};
 use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
