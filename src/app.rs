@@ -5148,17 +5148,19 @@ impl App {
         }
         self.ensure_wallpaper();
         // animated cover: its pictures also move the backdrop a little
+        let width = ctx.screen_rect().width();
+        let shows_video = |view: &theme::read::View| !self.has_flood(view.background) && !pieces::has_still_cover(view, width, use_cover_backdrop);
+        let (is_shown, is_ever_shown) = (shows_video(view), shows_video(&design.main) || shows_video(&design.detail));
         let video = self
             .current
             .as_ref()
-            .filter(|_| self.cfg.animated_covers && !self.window_hidden && self.user.is_some())
+            .filter(|_| is_ever_shown && self.cfg.animated_covers && !self.window_hidden && self.user.is_some())
             .and_then(|t| self.video_source(t));
         let thumb = self.animated.update(
             ctx,
             self.current.as_ref().map(|t| t.id),
             video,
-            // a view with a flood does not show it
-            self.playing && !self.finished && self.sight() != Sight::Hidden && !has_flood,
+            self.playing && !self.finished && self.sight() != Sight::Hidden && is_shown,
             self.cover_flood_secs + 1.5,
             use_cover_backdrop,
         );

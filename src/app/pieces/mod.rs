@@ -47,7 +47,7 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, CLOSE};
-pub use relief::has_stage;
+pub use relief::{has_stage, has_still_cover};
 #[cfg(test)]
 pub use relief::tests::covers_of_a_glide;
 pub use stage::Stage;

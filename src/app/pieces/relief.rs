@@ -10,8 +10,8 @@ use crate::config::Motion;
 use crate::model::Track;
 use crate::relief::{self, Cover, Rung, Scene};
 use crate::relief_gl::{Frame, State};
-use crate::theme::parts::{Element, Piece};
-use crate::theme::read::{has, View};
+use crate::theme::parts::{Element, Options, Piece};
+use crate::theme::read::{has, Background, View};
 use crate::theme::{look, window_ground};
 use crate::timeline::TOUCHABLE_FAR;
 use crate::ui;
@@ -26,6 +26,14 @@ fn has_relief(view: &View, width: f32) -> bool {
 /// Whether anything in it moves by itself: a relief or a timeline.
 pub fn has_stage(view: &View, width: f32) -> bool {
     has(view.drawing(width), &|piece| matches!(piece.element, Element::Relief | Element::Timeline))
+}
+
+/// Whether the cover stands still in every place of a view: the relief is made from the picture alone.
+/// `has_backdrop`: a view that asks for it has the cover behind everything.
+pub fn has_still_cover(view: &View, width: f32, has_backdrop: bool) -> bool {
+    let shows_backdrop = has_backdrop && matches!(view.background, Background::Cover | Background::Fluid);
+    let has_effects = |piece: &Piece| matches!(piece.options, Options::Cover { effects: true, .. });
+    has_relief(view, width) && !shows_backdrop && !has(view.drawing(width), &has_effects)
 }
 
 impl App {
@@ -317,6 +325,36 @@ pub mod tests {
         test.frame(vec![button(false)]);
         test.frame(vec![]);
         assert!(test.app.playing);
+    }
+
+    #[cfg(feature = "animated-covers")]
+    #[test]
+    fn an_animated_cover_runs_only_where_it_is_seen() {
+        use crate::animcover::Covers;
+        const SEEN: &str = "layout = \"relief cover\"\n[detail.cover]\neffects = true\n";
+        let views = [
+            ("a relief", "background = \"#123456\"\nlayout = \"relief\"\n", false),
+            ("a small cover", "background = \"#123456\"\nlayout = \"relief cover\"\n", false),
+            ("a cover with effects", &*format!("background = \"#123456\"\n{SEEN}"), true),
+            ("a backdrop", "background = \"cover\"\nlayout = \"relief\"\n", true),
+            ("no relief", "background = \"#123456\"\nlayout = \"cover\"\n", true),
+        ];
+        for (name, view, runs) in views {
+            let mut test = detailed(view);
+            test.app.playing = true;
+            test.app.current.as_mut().unwrap().album.as_mut().unwrap().video_cover = Some("own".into());
+            test.app.animated = Covers::of_song(2);
+            for now_open in [true, false, true] {
+                test.app.now_open = now_open;
+                frames(&mut test, 2);
+                assert_eq!(test.app.animated.is_paused(), Some(now_open && !runs), "{name}, open: {now_open}");
+            }
+            if name == "a backdrop" {
+                test.app.cfg.cover_backdrop = false;
+                frames(&mut test, 2);
+                assert_eq!(test.app.animated.is_paused(), Some(true), "without its backdrop");
+            }
+        }
     }
 
     #[test]

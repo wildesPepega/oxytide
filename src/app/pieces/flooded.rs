@@ -544,10 +544,10 @@ mod tests {
             test.app.current.as_mut().unwrap().album.as_mut().unwrap().video_cover = Some("own".into());
             test.app.animated = Covers::of_song(2);
             frames(&mut test, 2);
-            assert_eq!(test.app.animated.is_paused(), is_paused);
+            assert_eq!(test.app.animated.is_paused(), Some(is_paused));
             test.app.now_open = true;
             frames(&mut test, 2);
-            assert!(!test.app.animated.is_paused(), "in the detail view");
+            assert_eq!(test.app.animated.is_paused(), Some(false), "in the detail view");
         }
     }
 
