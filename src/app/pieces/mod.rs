@@ -1158,7 +1158,7 @@ mod tests {
     fn names_in_rows(window: egui::Vec2, title: &str, artists: &[&str]) -> Vec<(String, bool)> {
         let mut test = flood(window);
         test.open_songs(4);
-        let track = &mut test.app.open_playlist.as_mut().unwrap().tracks[0];
+        let track = &mut test.songs()[0];
         track.title = title.into();
         let first = track.artist.clone().unwrap();
         track.artists = Some(artists.iter().map(|name| crate::model::Artist { name: (*name).into(), ..first.clone() }).collect());
@@ -1240,7 +1240,7 @@ mod tests {
         let mut test = flood(vec2(1000.0, 1200.0));
         test.open_songs(4);
         let name = "The Saffron Drive Orchestra and Choir";
-        let track = &mut test.app.open_playlist.as_mut().unwrap().tracks[0];
+        let track = &mut test.songs()[0];
         track.title = "Midnight Skyline Boulevard".into();
         track.artist.as_mut().unwrap().name = name.into();
         test.frame(vec![]);
@@ -1258,7 +1258,7 @@ mod tests {
         assert_eq!(names, [("Neon".to_owned(), false)]);
         let mut test = flood(WINDOW);
         test.open_songs(4);
-        test.app.open_playlist.as_mut().unwrap().tracks[2].title = title.into();
+        test.songs()[2].title = title.into();
         test.frame(vec![]);
         let drawn = test.frame(vec![]);
         let title = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
@@ -1274,7 +1274,7 @@ mod tests {
         let mut test = flood(WINDOW);
         test.open_songs(4);
         let long = "A title that is so long that nobody could ever read all of it in one row of a list of songs, not even in a wide window";
-        test.app.open_playlist.as_mut().unwrap().tracks[2].title = long.into();
+        test.songs()[2].title = long.into();
         test.frame(vec![]);
         let drawn = test.frame(vec![]);
         let page = place(&test, "content");
@@ -1895,10 +1895,10 @@ mod tests {
     fn a_song_menu_never_goes_over_to_another_song() {
         for rows in ["covers", "text"] {
             let (mut test, _) = with_song_menu(rows);
-            test.app.open_playlist.as_mut().unwrap().tracks.insert(0, song(200));
+            test.songs().insert(0, song(200));
             test.frame(vec![]);
             assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: song 3 is in the place of song 4");
-            test.app.open_playlist.as_mut().unwrap().tracks.remove(0);
+            test.songs().remove(0);
             test.frame(vec![]);
             assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: it opened again by itself");
         }

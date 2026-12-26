@@ -245,7 +245,7 @@ struct OpenPlaylist {
     creator: String,
     description: String,
     cover: Option<String>,
-    tracks: Vec<Track>,
+    tracks: Arc<Vec<Track>>,
     loading: bool,
 }
 
@@ -1004,7 +1004,7 @@ impl App {
                     }
                     if let Some(open) = &mut self.open_playlist {
                         if open.uuid == uuid {
-                            open.tracks = tracks;
+                            open.tracks = tracks.into();
                             open.loading = false;
                         }
                     }
@@ -1512,7 +1512,7 @@ impl App {
         };
         // the same song can be in a playlist more than once: TIDAL is told which of them it is
         let occurrence = open.tracks.iter().take(index).filter(|t| t.id == track.id).count();
-        open.tracks.remove(index);
+        Arc::make_mut(&mut open.tracks).remove(index);
         self.net.send(Cmd::RemoveFromPlaylist { uuid: open.uuid.clone(), title: open.title.clone(), track_id: track.id, occurrence });
     }
 
@@ -4059,8 +4059,8 @@ impl App {
             creator,
             description: pl.description.clone().unwrap_or_default(),
             cover: pl.cover_url(),
-            tracks: cached.clone().unwrap_or_default(),
             loading: cached.is_none(),
+            tracks: cached.unwrap_or_default().into(),
         });
         self.request_collection(&pl.uuid);
     }
@@ -4226,7 +4226,7 @@ impl App {
             }
             None => {
                 if !open.loading && !open.tracks.is_empty() && action_button(ui, icons::DOWNLOAD_SIMPLE, "Download", false).clicked() {
-                    self.keep_collection(&open.uuid, &open.title, open.cover.clone(), open.tracks.clone());
+                    self.keep_collection(&open.uuid, &open.title, open.cover.clone(), open.tracks.to_vec());
                 }
             }
         }
@@ -6794,7 +6794,7 @@ mod debug_shot {
                 if let Some(open) = self.open_playlist.clone().filter(|o| !o.tracks.is_empty()) {
                     let kind = super::collection_kind(&open.uuid);
                     self.downloads.demo(&open.tracks[..open.tracks.len().min(5)], &[]);
-                    self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.clone() });
+                    self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.to_vec() });
                     let loading: Vec<(u64, f32)> = open.tracks.iter().skip(5).take(2).zip([0.62, 0.18]).map(|(t, f)| (t.id, f)).collect();
                     self.downloads.demo(&[], &loading);
                 }
@@ -6804,7 +6804,7 @@ mod debug_shot {
                 if let Some(open) = self.open_playlist.as_ref().filter(|o| !o.tracks.is_empty()) {
                     self.shot.started_play = true;
                     self.playing_from = Some(open.uuid.clone());
-                    self.queue = open.tracks.clone();
+                    self.queue = open.tracks.to_vec();
                     // `last`: from the last song of the playlist (autoplay)
                     let last = std::env::var("OXYTIDE_SHOT_REALPLAY").is_ok_and(|v| v == "last");
                     self.queue_jump(if last { self.queue.len() - 1 } else { 0 });
@@ -6816,7 +6816,7 @@ mod debug_shot {
                 self.shot.started_play = true;
                 let (uuid, tracks) = match &self.open_playlist {
                     _ if std::env::var("OXYTIDE_SHOT_PLAY").is_ok_and(|v| v == "liked") => (super::LIKED_UUID.to_string(), crate::demo::tracks_for("liked")),
-                    Some(open) => (open.uuid.clone(), open.tracks.clone()),
+                    Some(open) => (open.uuid.clone(), open.tracks.to_vec()),
                     None => (super::LIKED_UUID.to_string(), Vec::new()),
                 };
                 if !tracks.is_empty() {
@@ -6919,6 +6919,41 @@ mod debug_shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_copies_no_songs_of_the_open_playlist() {
+        let of_a_frame = |songs| {
+            let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+            test.open_songs(songs);
+            for _ in 0..5 {
+                test.frame(vec![]);
+            }
+            let before = test_app::allocations();
+            test.frame(vec![]);
+            test_app::allocations() - before
+        };
+        let (few, many) = (of_a_frame(100), of_a_frame(1100));
+        assert!(many < few + 100, "{few} allocations with 100 songs, {many} with 1100");
+    }
+
+    #[test]
+    fn a_song_taken_out_stays_in_what_has_the_list_already() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.open_songs(4);
+        test.app.downloads.sign_in(1);
+        let open = test.app.open_playlist.clone().unwrap();
+        test.app.play_tracks(open.tracks.to_vec(), 0, None);
+        test.app.keep_collection("Morning", "Morning", None, open.tracks.to_vec());
+        test.app.push_history();
+        test.app.remove_from_open_playlist(&test_app::song(2), 1);
+
+        let ids = |tracks: &[Track]| tracks.iter().map(|track| track.id).collect::<Vec<u64>>();
+        let Some(Loc::Playlist(last)) = test.app.history.last() else { panic!("no page to go back to") };
+        assert_eq!(ids(&last.tracks), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.queue), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.downloads.collection("playlist", "Morning").unwrap().tracks), [1, 2, 3, 4]);
+        assert_eq!(ids(&test.app.open_playlist.as_ref().unwrap().tracks), [1, 3, 4]);
+    }
 
     #[test]
     fn a_click_on_the_title_opens_the_album_if_there_is_one() {

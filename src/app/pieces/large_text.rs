@@ -638,7 +638,7 @@ mod tests {
                 app.view = View::Search;
                 app.results = Some(SearchResults { tracks: vec![track], ..Default::default() });
             }),
-            ("playlist", |app, track| app.open_playlist.as_mut().unwrap().tracks = vec![song(1), track]),
+            ("playlist", |app, track| app.open_playlist.as_mut().unwrap().tracks = vec![song(1), track].into()),
             ("artist", |app, track| {
                 app.view = View::Artist;
                 app.current_artist = Some(9);

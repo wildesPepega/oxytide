@@ -486,7 +486,7 @@ size = 40
                 test.wait_for_fonts();
                 (test.app.cfg.sidebar_expanded, test.app.queue_open) = (true, true);
                 test.open_songs(40);
-                test.app.open_playlist.as_mut().unwrap().tracks = (100..140).map(chinese_song).collect();
+                *test.songs() = (100..140).map(chinese_song).collect();
                 test.app.queue = (1..40).map(chinese_song).collect();
                 let mut largest = 0;
                 let mut look = |test: &mut TestApp, what: &str| {
@@ -646,7 +646,7 @@ size = 40
         for (side, pixels_per_point) in [(2048, 1.0), (2048, 2.0), (2048, 3.0), (2048, 4.0), (4096, 2.0), (8192, 3.0), (16384, 1.5), (16384, 4.0)] {
             for size in (500..=1700).step_by(120) {
                 let (mut test, _folder) = with_boxes("boxes-again", size, size, side, pixels_per_point);
-                test.app.open_playlist.as_mut().unwrap().tracks = (100..140).map(chinese_song).collect();
+                *test.songs() = (100..140).map(chinese_song).collect();
                 test.app.current = Some(song(2));
                 (test.app.now_open, test.app.info_for) = (true, Some(2));
                 let plain = (0..60).map(|line| words(line, 20) + "\n").collect();
@@ -706,7 +706,7 @@ size = 100
         test.wait_for_fonts();
         test.open_songs(40);
         (test.app.cfg.sidebar_expanded, test.app.queue_open) = (true, true);
-        test.app.open_playlist.as_mut().unwrap().tracks = (300..340).map(chinese_song).collect();
+        *test.songs() = (300..340).map(chinese_song).collect();
         test.app.queue = (400..440).map(chinese_song).collect();
         test.app.current = Some(chinese_song(200));
         let again = (0..MOST_FILLED + 6).map(|_| !test.frame(vec![]).font_images.is_empty()).collect::<Vec<_>>();
@@ -729,7 +729,7 @@ size = 100
         test.wait_for_themes();
         test.wait_for_fonts();
         test.open_songs(40);
-        test.app.open_playlist.as_mut().unwrap().tracks = (100..140).map(chinese_song).collect();
+        *test.songs() = (100..140).map(chinese_song).collect();
         test.app.queue = (1..40).map(chinese_song).collect();
         test.app.queue_open = true;
         test.after_seconds(2);
@@ -750,7 +750,7 @@ size = 100
             for wide in [1000, 200] {
                 let (mut test, _folder) = with_boxes("boxes-memory", wide, high, side, pixels_per_point);
                 for round in 0..6 {
-                    test.app.open_playlist.as_mut().unwrap().tracks = (round * 40..round * 40 + 40).map(chinese_song).collect();
+                    *test.songs() = (round * 40..round * 40 + 40).map(chinese_song).collect();
                     test.app.now_open = round % 3 == 2;
                     let images = test.frame(vec![]).font_images;
                     let pixels: usize = images.iter().map(|[wide, high]| wide * high).sum();

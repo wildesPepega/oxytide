@@ -1,6 +1,8 @@
 //! The whole app for tests, drawn without a window. Nobody listens to its channels, and nothing of
 //! the person who runs the tests is read or written.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +24,46 @@ use crate::theme::files::tests::Folder;
 use crate::theme::files::{Found, Watch};
 use crate::theme::fonts::{are_of_a_theme, Family, FontChoice, Fonts};
 use crate::theme::read::Design;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How often this thread has asked for memory.
+pub fn allocations() -> usize {
+    ALLOCATIONS.get()
+}
+
+struct Counting;
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+// SAFETY: the system's allocator does it all. The counter is a plain number that needs neither memory nor
+// a destructor, so it can be used at any time in the life of a thread.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        // SAFETY: as the caller promises
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // SAFETY: as the caller promises
+        unsafe { System.dealloc(at, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        // SAFETY: as the caller promises
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: as the caller promises
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
 
 pub struct TestApp {
     pub app: App,
@@ -110,9 +152,14 @@ impl TestApp {
             creator: String::new(),
             description: String::new(),
             cover: None,
-            tracks: (1..=count).map(song).collect(),
+            tracks: Arc::new((1..=count).map(song).collect()),
             loading: false,
         });
+    }
+
+    /// Those of the open playlist.
+    pub fn songs(&mut self) -> &mut Vec<Track> {
+        Arc::make_mut(&mut self.app.open_playlist.as_mut().unwrap().tracks)
     }
 
     /// Picks a design as if it came from the themes folder.
