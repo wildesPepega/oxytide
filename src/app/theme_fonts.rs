@@ -848,11 +848,12 @@ size = 100
                 let _ = send.send(());
             }
         });
-        crate::wake::set_window(Some(new.clone()));
         let start = Instant::now();
         while woken.try_recv().is_err() {
             assert!(start.elapsed() < Duration::from_secs(10), "it waits for something else to draw");
-            // egui says nothing if another test has woken the window just before, so there is more than one check.
+            // Other tests open and close windows too, and egui says nothing if one of them has woken this one
+            // just before, so there is more than one check.
+            crate::wake::set_window(Some(new.clone()));
             test.app.fonts.check_again();
             test.frame(vec![]);
             let _ = new.run(Default::default(), |_| {});
