@@ -350,10 +350,8 @@ impl App {
         // not `Sense::click_and_drag`: the keyboard has nothing to do here
         let resp = ui.interact(scene.area, Id::new(("timeline", song)), Sense::CLICK | Sense::DRAG);
         let (can_seek, current) = (self.can_seek(), scene.axis.spans.get(scene.axis.current).map(|span| span.index));
-        let song_at = |view: &View, at: Pos2| {
-            let on = on_axis(&scene.axis, scene.time_at(view, at.x));
-            on.filter(|(index, ..)| can_seek || Some(*index) != current)
-        };
+        let is_playable = |(index, ..): &(usize, u64, f64)| can_seek || Some(*index) != current;
+        let song_at = |view: &View, at: Pos2| on_axis(&scene.axis, scene.time_at(view, at.x)).filter(is_playable);
         if can_seek || resp.hover_pos().is_some_and(|at| song_at(&self.stage.view, at).is_some()) {
             ui::pointer_on_hover(&resp);
         }
@@ -365,6 +363,8 @@ impl App {
         if resp.clicked() {
             // with another button down, egui takes the end of a drag for a click
             let on = self.stage.grab.take_if(|grab| grab.place.is_none()).and_then(|grab| grab.on);
+            // the song may have ended since the press
+            let on = on.filter(is_playable);
             self.wants.extend(on.map(|(index, id, at)| Want::From { index, id, at }));
         }
         if resp.contains_pointer() {
@@ -982,6 +982,26 @@ pub mod tests {
             assert_eq!(test.app.queue_index, 2, "{what}");
             assert!((test.app.position - 50.0).abs() < 1.0, "{what}: {}", test.app.position);
         }
+    }
+
+    #[test]
+    fn a_click_that_ends_after_the_last_song_seeks_nothing() {
+        let mut test = on(Some(Level::Queue), VIEW);
+        let (asked, _events) = listen(&mut test);
+        let place = at(&test, 50.0);
+        test.frame(button(place, true));
+        test.app.stop_at_end();
+        let end = test.app.position;
+        test.frame(button(place, false));
+        frames(&mut test, 2);
+        assert_eq!((seeks(&asked), test.app.position), (vec![], end));
+
+        test.app.finished = false;
+        let place = at(&test, scene(&test).axis.spans[2].start + 50.0);
+        test.frame(button(place, true));
+        test.app.stop_at_end();
+        test.frame(button(place, false));
+        assert_eq!(test.app.queue_index, 2, "another song plays all the same");
     }
 
     fn words(from: f64) -> Lyrics {
