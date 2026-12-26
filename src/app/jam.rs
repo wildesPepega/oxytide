@@ -944,8 +944,7 @@ pub(super) mod tests {
     }
 
     fn breaks_off(test: &mut TestApp, said: &Sender<AudioEv>) {
-        said.send(AudioEv::Error("Playback failed: gone".into())).unwrap();
-        said.send(AudioEv::Ended { broke_off: true }).unwrap();
+        said.send(AudioEv::BrokeOff { at: 30.0, message: "Playback failed: gone".into(), is_saved: false }).unwrap();
         (0..3).for_each(|_| drop(test.frame(vec![])));
     }
 
@@ -984,7 +983,7 @@ pub(super) mod tests {
         let betweens: [Between; 2] = [
             ("it reached its end", |test, said| {
                 begins(test, said);
-                said.send(AudioEv::Ended { broke_off: false }).unwrap();
+                said.send(AudioEv::Ended).unwrap();
                 test.frame(vec![]);
             }),
             ("another song played", |test, said| {

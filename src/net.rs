@@ -202,6 +202,8 @@ pub enum Ev {
     StreamFailed {
         track_id: u64,
         message: String,
+        /// For lack of a connection.
+        is_lost: bool,
     },
     Image {
         url: String,
@@ -273,6 +275,7 @@ const PARALLEL_IMAGES: usize = 6;
 pub struct Net {
     tx: CmdSender<Cmd>,
     rx: Receiver<Ev>,
+    prepared: Prepared,
     _rt: Runtime,
 }
 
@@ -300,18 +303,35 @@ impl Net {
             prune_cover_cache();
             crate::cache::prune();
         });
+        let prepared = Prepared::default();
         #[cfg(debug_assertions)]
         if crate::demo::enabled() {
             rt.spawn(crate::demo::worker(cmd_rx, ev_tx));
-            return Ok(Self { tx: cmd_tx, rx: ev_rx, _rt: rt });
+            return Ok(Self { tx: cmd_tx, rx: ev_rx, prepared, _rt: rt });
         }
-        rt.spawn(worker(client, cmd_rx, cmd_tx.clone(), ev_tx));
+        rt.spawn(worker(client, cmd_rx, cmd_tx.clone(), ev_tx, prepared.clone()));
 
         Ok(Self {
             tx: cmd_tx,
             rx: ev_rx,
+            prepared,
             _rt: rt,
         })
+    }
+
+    /// The next request for the stream of this song gets a new address.
+    pub fn forget_stream(&self, track_id: u64) {
+        self.prepared.lock().remove(&track_id);
+    }
+
+    #[cfg(test)]
+    pub fn know_stream(&self, track_id: u64) {
+        self.prepared.put(track_id, StreamInfo::default());
+    }
+
+    #[cfg(test)]
+    pub fn knows_stream(&self, track_id: u64) -> bool {
+        self.prepared.get(track_id).is_some()
     }
 
     /// What was asked for comes out of the receiver, and only the sender answers.
@@ -320,7 +340,7 @@ impl Net {
         let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
         let (events, rx) = mpsc::channel();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        (Self { tx, rx, _rt: rt }, commands, events)
+        (Self { tx, rx, prepared: Prepared::default(), _rt: rt }, commands, events)
     }
 
     /// Answers whether the request was taken. If not, no event will ever come of it.
@@ -345,11 +365,11 @@ async fn worker(
     mut rx: CmdReceiver<Cmd>,
     tx: CmdSender<Cmd>,
     ev: Sender<Ev>,
+    prepared: Prepared,
 ) {
     let mut import_job = 0u64;
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
-    let prepared = Prepared::default();
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -648,7 +668,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             Err(e) if crate::tidal::is_session_expired(&e) => {
                 let _ = ev.send(Ev::SessionExpired);
                 if !preload {
-                    let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()) });
+                    let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()), is_lost: false });
                 }
             }
             // the app tries again a little later
@@ -664,7 +684,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
                 if is_offline(&e) {
                     let _ = ev.send(Ev::Offline);
                 }
-                let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()) });
+                let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()), is_lost: is_cut_off(&e) });
             }
         },
         // an expired session is left to the next request the user waits for
@@ -1318,6 +1338,21 @@ mod waveform_tests {
     }
 
     #[test]
+    fn a_failed_stream_says_whether_the_connection_was_lost() {
+        let failure = |address: &str| {
+            let (sender, events) = mpsc::channel();
+            let resolve = Cmd::ResolveTrack { track_id: 7, preload: false };
+            runtime().block_on(read_only(client(address), resolve, sender, &Prepared::default()));
+            match events.try_iter().last() {
+                Some(Ev::StreamFailed { track_id: 7, is_lost, .. }) => is_lost,
+                _ => panic!("no failure"),
+            }
+        };
+        assert!(failure("http://127.0.0.1:1"));
+        assert!(!failure(&serve(|_| (404, "{}".into())).0));
+    }
+
+    #[test]
     fn a_waveform_request_leaves_prepared_alone() {
         let (audio, fetched) = serve(|_| (200, String::new()));
         let low = Source::File(format!("{audio}/low.mp4"));
@@ -1426,7 +1461,7 @@ mod waveform_tests {
         let (sender, events) = mpsc::channel();
         let (commands, queue) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client(&address), queue, commands.clone(), sender));
+        rt.spawn(worker(client(&address), queue, commands.clone(), sender, Prepared::default()));
         for track_id in 0..super::PARALLEL_READS as u64 {
             assert!(commands.try_send(Cmd::ResolveEnvelope { track_id }).is_ok());
         }

@@ -172,10 +172,13 @@ pub enum AudioEv {
     Fed { is_fed: bool, ran_short: bool },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
-    /// The song is over. `broke_off`: before its end, and an `Error` has said why.
-    Ended { broke_off: bool },
+    /// The song is over.
+    Ended,
+    /// The song that played has ended at `at`, before its end.
+    BrokeOff { at: f64, message: String, is_saved: bool },
     OutputFailed,
-    Error(String),
+    /// A song could not begin. `is_lost`: for lack of a connection.
+    Error { message: String, is_lost: bool },
 }
 
 impl AudioEv {
@@ -547,10 +550,7 @@ impl Engine {
         let rate = match self.output_at(want) {
             Ok(rate) => rate,
             Err(e) => {
-                let e = crate::http::describe(&e);
-                log::warn!("playback failed: {e}");
-                self.cur = None;
-                ev.send(AudioEv::Error(format!("Playback failed: {e}")));
+                self.fail_to_open(ev, &crate::http::describe(&e));
                 return;
             }
         };
@@ -575,6 +575,16 @@ impl Engine {
         self.send(MixCmd::Start(slot));
         if let Some(at) = self.start_at.take() {
             self.resume_at(at, rate);
+        }
+    }
+
+    /// There is no output for the current song.
+    fn fail_to_open(&mut self, ev: &Events, why: &str) {
+        log::warn!("playback failed: {why}");
+        let followed = self.cur.take().is_some_and(|cur| matches!(cur.announce, Some((true, ..))));
+        ev.send(AudioEv::Error { message: format!("Playback failed: {why}"), is_lost: false });
+        if followed {
+            ev.send(AudioEv::Ended);
         }
     }
 
@@ -695,7 +705,7 @@ impl Engine {
                             next => {
                                 self.next = next;
                                 self.cur = None;
-                                ev.send(AudioEv::Ended { broke_off: false });
+                                ev.send(AudioEv::Ended);
                             }
                         }
                     }
@@ -717,16 +727,23 @@ impl Engine {
         let failed = cur.feed.status.failed();
         // what has arrived of a song that has begun is still to be heard
         let has_rest = announced && (self.paused || cur.played.load(Ordering::Relaxed) < cur.feed.status.written());
-        if let Some(e) = failed.clone().filter(|_| !has_rest) {
+        if let Some(failure) = failed.clone().filter(|_| !has_rest) {
             // the next song, taken over by the engine itself (see `MixEv::Ended`)
             let followed = matches!(cur.announce, Some((true, ..)));
+            let at = self.output.as_ref().map_or(cur.begin, |out| cur.position(out.rate));
+            let is_saved = matches!(cur.req.source, Source::Local(_));
             self.cur = None;
             self.send(MixCmd::Clear);
             self.next = None;
-            ev.send(AudioEv::Error(format!("Playback failed: {e}")));
-            if announced || followed {
-                // it broke off in the middle, or the song before has ended: the app goes on
-                ev.send(AudioEv::Ended { broke_off: announced });
+            let message = format!("Playback failed: {}", failure.message);
+            if announced {
+                ev.send(AudioEv::BrokeOff { at, message, is_saved });
+                return;
+            }
+            ev.send(AudioEv::Error { message, is_lost: failure.is_lost });
+            if followed {
+                // the song before has ended: the app goes on
+                ev.send(AudioEv::Ended);
             }
             return;
         }
@@ -1126,7 +1143,7 @@ mod envelope_tests {
     fn loudness_does_not_wake_a_hidden_window() {
         assert!(AudioEv::Envelope { track_id: 7, from: 0.0, values: vec![9; 100] }.is_quiet());
         assert!(AudioEv::Progress { position: 1.0, duration: 2.0 }.is_quiet());
-        assert!(!AudioEv::Paused(true).is_quiet() && !AudioEv::Ended { broke_off: false }.is_quiet());
+        assert!(!AudioEv::Paused(true).is_quiet() && !AudioEv::Ended.is_quiet());
     }
 
     #[test]
@@ -1366,9 +1383,9 @@ mod broken_stream_tests {
             self.engine.tick(&self.tx);
             let name = |ev| match ev {
                 AudioEv::Started { track, .. } => Some(format!("started {}", track.id)),
-                AudioEv::Ended { broke_off: true } => Some("broke off".into()),
-                AudioEv::Ended { broke_off: false } => Some("ended".into()),
-                AudioEv::Error(_) => Some("error".into()),
+                AudioEv::BrokeOff { at, is_saved: false, .. } => Some(format!("broke off at {at:.1}")),
+                AudioEv::Ended => Some("ended".into()),
+                AudioEv::Error { is_lost, .. } => Some(if is_lost { "lost".into() } else { "error".into() }),
                 AudioEv::PreloadFailed { track_id } => Some(format!("no {track_id}")),
                 _ => None,
             };
@@ -1431,9 +1448,54 @@ mod broken_stream_tests {
         let mut player = Player::given_up();
         assert!(player.engine.cur.is_some());
         let (told, heard) = player.hear_on();
-        assert_eq!(told, ["error", "broke off"]);
+        assert_eq!(told, ["broke off at 3.0"]);
         assert!((heard - (ARRIVES - 1.0)).abs() < 0.05, "{heard} s after the first");
         player.stays_quiet();
+    }
+
+    #[test]
+    fn a_song_that_begins_in_the_middle_breaks_off_at_its_own_place() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &breaks_off()), true, 1.5);
+        assert_eq!(player.until_told(), ["started 7"]);
+        assert_eq!(player.hear_on().0, ["broke off at 3.0"]);
+    }
+
+    #[test]
+    fn a_song_loaded_again_goes_on_where_the_sound_ended() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &breaks_off()), true, 0.0);
+        assert_eq!(player.until_told(), ["started 7"]);
+        let (told, before) = player.hear_on();
+        assert_eq!(told, ["broke off at 3.0"]);
+        player.engine.load(request(7, &good(10.0)), true, ARRIVES);
+        assert_eq!(player.until_told(), ["started 7"]);
+        let (told, after) = player.hear_on();
+        assert_eq!(told, ["ended"]);
+        assert!((before + after - 10.0).abs() < 0.1, "{before} s and {after} s");
+    }
+
+    #[test]
+    fn a_place_the_server_does_not_give_any_more_is_a_break() {
+        let wav = test_wav(RATE, 10.0);
+        let (url, _) = crate::tidal::test_server::serve(|_| (403, String::new()));
+        let mut player = Player::new();
+        player.engine.load(request(7, &test_server(Arc::new(wav), true).0), true, 0.0);
+        assert_eq!(player.until_told(), ["started 7"]);
+        player.engine.cur.as_mut().unwrap().req.source = Source::File(url);
+        handle(AudioCmd::Seek(8.0), &mut player.engine, &player.tx);
+        assert_eq!(player.hear_on().0, ["broke off at 8.0"]);
+    }
+
+    #[test]
+    fn a_song_that_follows_goes_on_in_the_app_if_there_is_no_output() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &good(1.0)), true, 0.0);
+        assert_eq!(player.until_told(), ["started 7"]);
+        player.engine.cur.as_mut().unwrap().announce = Some((true, 0.0, true));
+        player.engine.fail_to_open(&player.tx, "no device");
+        assert_eq!(player.events.try_iter().map(|ev| matches!(ev, AudioEv::Ended)).collect::<Vec<_>>(), [false, true]);
+        assert!(player.engine.cur.is_none());
     }
 
     #[test]
@@ -1442,7 +1504,7 @@ mod broken_stream_tests {
         player.engine.preload(request(8, &good(5.0)));
         player.until("the mixer has it", |player| player.engine.next.as_ref().is_some_and(|next| next.held.is_none()));
         player.until_it_gives_up();
-        assert_eq!(player.hear_on().0, ["error", "broke off"]);
+        assert_eq!(player.hear_on().0, ["broke off at 3.0"]);
         assert!(player.engine.next.is_none());
         player.stays_quiet();
     }
@@ -1467,7 +1529,7 @@ mod broken_stream_tests {
         // the server is still not there
         let mut player = Player::given_up();
         handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
-        assert_eq!(player.hear_on().0, ["error", "broke off"]);
+        assert_eq!(player.hear_on().0, ["broke off at 1.0"]);
         player.stays_quiet();
     }
 
@@ -1481,7 +1543,7 @@ mod broken_stream_tests {
         player.stays_quiet();
         handle(AudioCmd::Toggle, &mut player.engine, &player.tx);
         let (told, heard) = player.hear_on();
-        assert_eq!(told, ["error", "broke off"]);
+        assert_eq!(told, ["broke off at 3.0"]);
         assert!((heard - (ARRIVES - 1.0)).abs() < 0.05, "{heard} s after the pause");
 
         // with nothing left to hear
@@ -1493,7 +1555,7 @@ mod broken_stream_tests {
         player.until_it_gives_up();
         player.stays_quiet();
         handle(AudioCmd::Toggle, &mut player.engine, &player.tx);
-        assert_eq!(player.hear_on().0, ["error", "broke off"]);
+        assert_eq!(player.hear_on().0, ["broke off at 1.0"]);
         player.stays_quiet();
     }
 
@@ -1502,7 +1564,7 @@ mod broken_stream_tests {
         for play in [true, false] {
             let mut player = Player::new();
             player.engine.load(request(7, TEST_NOBODY), play, 0.0);
-            assert_eq!(player.until_told(), ["error"], "play: {play}");
+            assert_eq!(player.until_told(), ["lost"], "play: {play}");
         }
         let mut player = Player::a_second_in();
         handle(AudioCmd::Pause, &mut player.engine, &player.tx);
@@ -1517,7 +1579,7 @@ mod broken_stream_tests {
         player.engine.load(request(7, &good(1.0)), true, 0.0);
         player.engine.preload(request(8, TEST_NOBODY));
         assert_eq!(player.until_told(), ["started 7"]);
-        assert_eq!(player.hear_on().0, ["error", "ended"]);
+        assert_eq!(player.hear_on().0, ["lost", "ended"]);
         player.stays_quiet();
     }
 

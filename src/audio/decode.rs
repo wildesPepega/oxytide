@@ -110,7 +110,14 @@ pub struct Status {
     measured: Mutex<Option<(f64, Vec<u8>)>>,
     /// For a stream, once it is open.
     supply: OnceLock<Supply>,
-    failed: Mutex<Option<String>>,
+    failed: Mutex<Option<Failure>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub message: String,
+    /// For lack of a connection.
+    pub is_lost: bool,
 }
 
 impl Status {
@@ -155,7 +162,7 @@ impl Status {
         self.supply.get().map(Supply::ahead)
     }
 
-    pub fn failed(&self) -> Option<String> {
+    pub fn failed(&self) -> Option<Failure> {
         self.failed.lock().ok()?.clone()
     }
 }
@@ -227,10 +234,10 @@ impl Feed {
                 let mut job = Job { halt: halted, ring, out_rate };
                 if let Err(e) = job.run(&source, codec.as_deref(), start_at, known_duration, &st) {
                     if !job.stopped() {
-                        let e = crate::http::describe(&e);
-                        log::warn!("decoding failed: {e}");
+                        let message = crate::http::describe(&e);
+                        log::warn!("decoding failed: {message}");
                         if let Ok(mut f) = st.failed.lock() {
-                            *f = Some(e);
+                            *f = Some(Failure { message, is_lost: job.halt.is_lost() });
                         }
                         crate::wake::wake();
                     }
@@ -240,7 +247,7 @@ impl Feed {
             .ok();
         if thread.is_none() {
             if let Ok(mut f) = status.failed.lock() {
-                *f = Some("no decoder thread".into());
+                *f = Some(Failure { message: "no decoder thread".into(), is_lost: false });
             }
         }
         Self { status, halt, thread }
@@ -732,7 +739,7 @@ pub fn decode_some(source: Source, codec: Option<String>, start_at: f64, out_rat
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while out.len() < frames * 2 && std::time::Instant::now() < deadline {
         if let Some(e) = feed.status.failed() {
-            return Err(anyhow!(e));
+            return Err(anyhow!(e.message));
         }
         match consumer.pop() {
             Ok(s) => out.push(s),
