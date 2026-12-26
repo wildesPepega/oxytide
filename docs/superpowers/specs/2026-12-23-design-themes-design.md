@@ -296,8 +296,18 @@ Settled while planning step 5:
   Only a lost connection is different: the song is tried again after a minute,
   up to three times. It is one stream request per song, like the one the app
   sends when the pointer rests on a song. If TIDAL refuses a request (429 or
-  403), nothing is asked for during the next 15 minutes, and after a second
-  refusal nothing for the rest of the run, also after signing out.
+  403), that song is not asked for again, and nothing is asked for during the
+  next 15 minutes. After a second refusal nothing is asked for in the rest of
+  the run, also after signing out, unless a waveform came from TIDAL in between.
+  A 403 about the song alone (sub status 4000 to 4999) is no refusal, but a
+  failure of that song.
+- A file is downloaded once, from front to back. Only an MP4 file whose index
+  comes after the audio is opened a second time, within the same limits.
+- When the stream of the playing song breaks off, the app asks for a new one and
+  goes on at the same place. The next song comes if the stream breaks off again
+  within ten seconds of music, or if there is no stream for the song. Without a
+  connection the app stays on the song, and *Play* goes on at that place. Saved
+  songs are not tried again, and a jam has its own rule.
 - The loader uses a quarter of one processor core. Songs longer than 20 minutes
   and songs without a length are not loaded.
 - On the queue level, saved songs in view are read from disk as well.
