@@ -6,20 +6,20 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use rubato::Resampler as _;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-use super::stream::{Plan, StreamReader, Stopper};
+use super::stream::{Plan, StreamReader, Stopper, Supply};
 use crate::envelope::{Meter, PER_SECOND};
 use crate::manifest::Source;
 
@@ -106,6 +106,8 @@ pub struct Status {
     /// The loudness the engine has not taken yet, and the second it begins at. One decoder's pieces follow
     /// each other, so there is never more than one here.
     measured: Mutex<Option<(f64, Vec<u8>)>>,
+    /// For a stream, once it is open.
+    supply: OnceLock<Supply>,
     failed: Mutex<Option<String>>,
 }
 
@@ -137,18 +139,66 @@ impl Status {
         self.measured.lock().ok()?.take()
     }
 
+    /// See `Supply::ahead`; `None` while the stream is not open.
+    pub fn ahead(&self) -> Option<(u64, bool)> {
+        // the end of the audio can come before that of the file, which is not fetched any further then
+        if self.finished() {
+            return Some((0, true));
+        }
+        self.supply.get().map(Supply::ahead)
+    }
+
     pub fn failed(&self) -> Option<String> {
         self.failed.lock().ok()?.clone()
+    }
+}
+
+/// Stops a decoder from another thread; it notices within a few milliseconds.
+#[derive(Clone, Default)]
+pub struct Halt(Arc<Halted>);
+
+#[derive(Default)]
+struct Halted {
+    stop: AtomicBool,
+    /// The stream's download, to wake a decoder waiting for bytes.
+    stopper: Mutex<Option<Stopper>>,
+}
+
+impl Halt {
+    pub fn stop(&self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+        if let Some(s) = self.0.stopper.lock().ok().and_then(|s| s.clone()) {
+            s.stop();
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.stop.load(Ordering::Relaxed)
+    }
+
+    /// Start downloading, unless it was stopped before.
+    fn start(&self, plan: Plan) -> StreamReader {
+        let reader = StreamReader::start(plan);
+        if let Ok(mut s) = self.0.stopper.lock() {
+            *s = Some(reader.stopper());
+        }
+        if self.is_stopped() {
+            reader.stopper().stop();
+        }
+        reader
+    }
+
+    /// How many threads and others hold on to this.
+    #[cfg(test)]
+    pub fn holders(&self) -> usize {
+        Arc::strong_count(&self.0)
     }
 }
 
 /// The decoder thread of a deck. Dropping it stops the thread (without waiting for it).
 pub struct Feed {
     pub status: Arc<Status>,
-    /// Ask the decoder to stop; it notices within a few milliseconds.
-    stop: Arc<AtomicBool>,
-    /// The stream's download, to wake a decoder waiting for bytes.
-    stopper: Arc<Mutex<Option<Stopper>>>,
+    halt: Halt,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -158,13 +208,12 @@ impl Feed {
     /// engine once the stream's own rate is known (see `Status::ready`): the decoder waits for it.
     pub fn start(source: Source, codec: Option<String>, start_at: f64, known_duration: f64, out_rate: Arc<AtomicU32>, ring: rtrb::Producer<f32>) -> Self {
         let status = Arc::new(Status::default());
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopper = Arc::new(Mutex::new(None));
-        let (st, sp, so) = (status.clone(), stop.clone(), stopper.clone());
+        let halt = Halt::default();
+        let (st, halted) = (status.clone(), halt.clone());
         let thread = std::thread::Builder::new()
             .name("oxytide-decode".into())
             .spawn(move || {
-                let mut job = Job { stop: sp, stopper: so, ring, out_rate };
+                let mut job = Job { halt: halted, ring, out_rate };
                 if let Err(e) = job.run(&source, codec.as_deref(), start_at, known_duration, &st) {
                     if !job.stopped() {
                         let e = crate::http::describe(&e);
@@ -183,14 +232,11 @@ impl Feed {
                 *f = Some("no decoder thread".into());
             }
         }
-        Self { status, stop, stopper, thread }
+        Self { status, halt, thread }
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(s) = self.stopper.lock().ok().and_then(|s| s.clone()) {
-            s.stop();
-        }
+        self.halt.stop();
     }
 }
 
@@ -203,15 +249,236 @@ impl Drop for Feed {
 }
 
 /// `rate` is the packet's own: for HE-AAC the container names twice the rate the core is decoded at.
-fn measure(meter: &mut Option<Meter>, rate: u32, start: f64, stereo: &[f32]) {
+pub fn measure(meter: &mut Option<Meter>, rate: u32, start: f64, stereo: &[f32]) {
     let meter = meter.get_or_insert_with(|| Meter::new(rate, start));
     meter.set_rate(rate);
     meter.push(stereo);
 }
 
+/// The bytes of `source` from `start_at` seconds on, or from the last segment before that, with what they
+/// probably are and the second they begin at. `fetch` opens what comes over the network.
+fn locate(source: &Source, codec: Option<&str>, start_at: f64, fetch: impl FnOnce(Plan) -> Result<Box<dyn MediaSource>>) -> Result<(Box<dyn MediaSource>, Hint, f64)> {
+    let mut hint = Hint::new();
+    let file_hint = match codec {
+        Some(c) if c.starts_with("FLAC") => "flac",
+        Some(c) if c.starts_with("MP4A") || c.starts_with("AAC") => "m4a",
+        _ => "flac",
+    };
+    let (reader, offset): (Box<dyn MediaSource>, f64) = match source {
+        Source::File(url) => {
+            hint.with_extension(file_hint);
+            (fetch(Plan::File(url.clone()))?, 0.0)
+        }
+        Source::Segments { init, media, starts } => {
+            hint.with_extension("mp4");
+            // start at the segment that holds start_at
+            let k = starts.iter().rposition(|s| *s <= start_at).unwrap_or(0);
+            let urls = std::iter::once(init.clone()).chain(media[k..].iter().cloned()).collect();
+            (fetch(Plan::Sequence(urls))?, starts.get(k).copied().unwrap_or(0.0))
+        }
+        Source::Local(local) => {
+            let reader = crate::download::crypto::Reader::open(&local.path, &local.key, local.track_id).map_err(|e| anyhow!(Damaged(e.to_string())))?;
+            match &local.segments {
+                None => {
+                    hint.with_extension(file_hint);
+                    (Box::new(reader), 0.0)
+                }
+                Some(seg) => {
+                    hint.with_extension("mp4");
+                    let k = seg.starts.iter().rposition(|s| *s <= start_at).unwrap_or(0);
+                    let jump = seg.offsets.get(k).copied().unwrap_or(seg.init_len);
+                    (Box::new(Spliced { inner: reader, init_len: seg.init_len, jump, pos: 0 }), seg.starts.get(k).copied().unwrap_or(0.0))
+                }
+            }
+        }
+    };
+    Ok((reader, hint, offset))
+}
+
+/// The audio track of a stream, packet by packet.
+struct Song {
+    format: Box<dyn FormatReader>,
+    track: Track,
+    decoder: Box<dyn Decoder>,
+    /// As the container names it, see `measure`.
+    rate: u32,
+    is_seekable: bool,
+    samples: Option<SampleBuffer<f32>>,
+    /// The last packet, interleaved.
+    stereo: Vec<f32>,
+}
+
+enum Next {
+    /// `stereo` holds a packet with this rate of its own.
+    Audio(u32),
+    /// A damaged packet, or one of another track.
+    Nothing,
+    End,
+}
+
+impl Song {
+    fn open(reader: Box<dyn MediaSource>, hint: &Hint) -> Result<Self> {
+        let is_seekable = reader.is_seekable();
+        let mss = MediaSourceStream::new(reader, MediaSourceStreamOptions::default());
+        let probed = symphonia::default::get_probe()
+            .format(hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
+            .map_err(|e| anyhow!("unknown stream format: {e}"))?;
+        let format = probed.format;
+        let track = format
+            .default_track()
+            .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .or_else(|| format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL))
+            .ok_or_else(|| anyhow!("no audio in the stream"))?
+            .clone();
+        let rate = track.codec_params.sample_rate.ok_or_else(|| anyhow!("stream without a sample rate"))?;
+        let decoder =
+            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| anyhow!("unsupported codec: {e}"))?;
+        Ok(Self { format, track, decoder, rate, is_seekable, samples: None, stereo: Vec::new() })
+    }
+
+    fn next(&mut self) -> Result<Next> {
+        let packet = match self.format.next_packet() {
+            Ok(p) => p,
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Next::End),
+            Err(SymError::ResetRequired) => return Ok(Next::End),
+            Err(e) => return Err(anyhow!("reading the stream: {e}")),
+        };
+        if packet.track_id() != self.track.id {
+            return Ok(Next::Nothing);
+        }
+        let decoded = match self.decoder.decode(&packet) {
+            Ok(d) => d,
+            // a damaged packet: skip it, as players do
+            Err(SymError::DecodeError(e)) => {
+                log::debug!("skipped a damaged packet: {e}");
+                return Ok(Next::Nothing);
+            }
+            Err(e) => return Err(anyhow!("decoding: {e}")),
+        };
+        let spec = *decoded.spec();
+        let frames = decoded.frames();
+        if frames == 0 {
+            return Ok(Next::Nothing);
+        }
+        let buf = match &mut self.samples {
+            Some(b) if b.capacity() >= frames * spec.channels.count() => b,
+            _ => self.samples.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
+        };
+        buf.copy_interleaved_ref(decoded);
+        let channels = spec.channels.count().max(1);
+        self.stereo.clear();
+        for frame in buf.samples().chunks_exact(channels) {
+            let (l, r) = if channels == 1 { (frame[0], frame[0]) } else { (frame[0], frame[1]) };
+            self.stereo.push(l);
+            self.stereo.push(r);
+        }
+        Ok(Next::Audio(spec.rate))
+    }
+}
+
+/// `read_all` takes no more than this from the network, and so no packet can be larger. 20 minutes at
+/// 320 kbit/s are 48 MB.
+const MOST_BYTES: u64 = 64 * 1024 * 1024;
+/// `read_all` takes no longer than this, whatever the server does.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+/// What `read_all` hands on.
+pub struct Piece<'a> {
+    /// The packet's own rate, see `measure`.
+    pub rate: u32,
+    /// Interleaved; empty for a packet that gave no audio.
+    pub stereo: &'a [f32],
+    /// How long it took, without the time spent waiting for the server.
+    pub worked: Duration,
+}
+
+/// Calls `each` with every packet of `source` from its start, until it says `false`.
+pub fn read_all(source: &Source, codec: Option<&str>, halt: &Halt, each: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
+    read_within(source, codec, halt, MOST_BYTES, PATIENCE, each)
+}
+
+fn read_within(source: &Source, codec: Option<&str>, halt: &Halt, bytes: u64, time: Duration, each: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
+    let mut began = Instant::now();
+    let until = began + time;
+    let waited = Arc::new(AtomicU64::new(0));
+    let (reader, hint, _) = locate(source, codec, 0.0, |plan| {
+        let inner = halt.start(plan);
+        let asked = Instant::now();
+        inner.ready().context("opening the stream")?;
+        let waited = waited.clone();
+        waited.store(nanoseconds(asked), Ordering::Relaxed);
+        Ok(Box::new(Bounded { inner, left: bytes, until, waited }))
+    })?;
+    let mut song = Song::open(reader, &hint)?;
+    loop {
+        if halt.is_stopped() {
+            return Err(anyhow!("stopped"));
+        }
+        if Instant::now() >= until {
+            return Err(anyhow!("the stream takes too long"));
+        }
+        let rate = match song.next()? {
+            Next::Audio(rate) => rate,
+            Next::Nothing => {
+                song.stereo.clear();
+                song.rate
+            }
+            Next::End => return Ok(()),
+        };
+        let worked = began.elapsed().saturating_sub(Duration::from_nanos(waited.swap(0, Ordering::Relaxed)));
+        if !each(Piece { rate, stereo: &song.stereo, worked }) {
+            return Ok(());
+        }
+        began = Instant::now();
+    }
+}
+
+fn nanoseconds(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// A stream for `read_all`.
+struct Bounded {
+    inner: StreamReader,
+    /// Bytes it may still take.
+    left: u64,
+    until: Instant,
+    /// Nanoseconds spent in the reader since `read_all` looked last.
+    waited: Arc<AtomicU64>,
+}
+
+impl std::io::Read for Bounded {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let began = Instant::now();
+        if self.left == 0 || began >= self.until {
+            return Err(std::io::Error::other("the stream is too long"));
+        }
+        let most = usize::try_from(self.left).unwrap_or(usize::MAX).min(out.len());
+        let n = self.inner.read(&mut out[..most])?;
+        self.left -= n as u64;
+        self.waited.fetch_add(nanoseconds(began), Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Bounded {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+impl MediaSource for Bounded {
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.inner.byte_len()
+    }
+}
+
 struct Job {
-    stop: Arc<AtomicBool>,
-    stopper: Arc<Mutex<Option<Stopper>>>,
+    halt: Halt,
     ring: rtrb::Producer<f32>,
     out_rate: Arc<AtomicU32>,
 }
@@ -231,76 +498,27 @@ struct Output {
 
 impl Job {
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed) || self.ring.is_abandoned()
+        self.halt.is_stopped() || self.ring.is_abandoned()
     }
 
-    fn open(&self, plan: Plan) -> Result<StreamReader> {
-        let reader = StreamReader::start(plan);
-        if let Ok(mut s) = self.stopper.lock() {
-            *s = Some(reader.stopper());
-        }
+    fn open(&self, plan: Plan, status: &Status) -> Result<StreamReader> {
+        let reader = self.halt.start(plan);
         if self.stopped() {
             reader.stopper().stop();
         }
         reader.ready().context("opening the stream")?;
+        let _ = status.supply.set(reader.supply());
         Ok(reader)
     }
 
     fn run(&mut self, source: &Source, codec: Option<&str>, start_at: f64, known_duration: f64, status: &Status) -> Result<()> {
         let began = std::time::Instant::now();
-        let mut hint = Hint::new();
-        // where the stream begins in the track, and how much to drop after that to reach start_at
-        let file_hint = match codec {
-            Some(c) if c.starts_with("FLAC") => "flac",
-            Some(c) if c.starts_with("MP4A") || c.starts_with("AAC") => "m4a",
-            _ => "flac",
-        };
-        let (reader, offset): (Box<dyn MediaSource>, f64) = match source {
-            Source::File(url) => {
-                hint.with_extension(file_hint);
-                (Box::new(self.open(Plan::File(url.clone()))?), 0.0)
-            }
-            Source::Segments { init, media, starts } => {
-                hint.with_extension("mp4");
-                // start at the segment that holds start_at
-                let k = starts.iter().rposition(|s| *s <= start_at).unwrap_or(0);
-                let urls = std::iter::once(init.clone()).chain(media[k..].iter().cloned()).collect();
-                (Box::new(self.open(Plan::Sequence(urls))?), starts.get(k).copied().unwrap_or(0.0))
-            }
-            Source::Local(local) => {
-                let reader = crate::download::crypto::Reader::open(&local.path, &local.key, local.track_id).map_err(|e| anyhow!(Damaged(e.to_string())))?;
-                match &local.segments {
-                    None => {
-                        hint.with_extension(file_hint);
-                        (Box::new(reader), 0.0)
-                    }
-                    Some(seg) => {
-                        hint.with_extension("mp4");
-                        let k = seg.starts.iter().rposition(|s| *s <= start_at).unwrap_or(0);
-                        let jump = seg.offsets.get(k).copied().unwrap_or(seg.init_len);
-                        (Box::new(Spliced { inner: reader, init_len: seg.init_len, jump, pos: 0 }), seg.starts.get(k).copied().unwrap_or(0.0))
-                    }
-                }
-            }
-        };
+        let (reader, hint, offset) = locate(source, codec, start_at, |plan| Ok(Box::new(self.open(plan, status)?)))?;
         log::debug!("stream open after {:?}", began.elapsed());
-        let seekable = reader.is_seekable();
-        let mss = MediaSourceStream::new(reader, MediaSourceStreamOptions::default());
-        let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
-            .map_err(|e| anyhow!("unknown stream format: {e}"))?;
-        let mut format = probed.format;
-        let track = format
-            .default_track()
-            .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-            .or_else(|| format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL))
-            .ok_or_else(|| anyhow!("no audio in the stream"))?
-            .clone();
-        let params = &track.codec_params;
-        let rate = params.sample_rate.ok_or_else(|| anyhow!("stream without a sample rate"))?;
-        let mut decoder = symphonia::default::get_codecs().make(params, &DecoderOptions::default()).map_err(|e| anyhow!("unsupported codec: {e}"))?;
-        let duration = match (source, params.n_frames) {
-            (_, Some(n)) if n > 0 && seekable => n as f64 / f64::from(rate),
+        let mut song = Song::open(reader, &hint)?;
+        let rate = song.rate;
+        let duration = match song.track.codec_params.n_frames {
+            Some(n) if n > 0 && song.is_seekable => n as f64 / f64::from(rate),
             _ => known_duration,
         };
 
@@ -308,11 +526,12 @@ impl Job {
         let mut skip: u64 = 0;
         let mut start = offset;
         if start_at - offset > 0.05 {
-            if seekable {
-                let seeked = format
-                    .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(start_at), track_id: Some(track.id) })
+            if song.is_seekable {
+                let seeked = song
+                    .format
+                    .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(start_at), track_id: Some(song.track.id) })
                     .map_err(|e| anyhow!("seeking failed: {e}"))?;
-                decoder.reset();
+                song.decoder.reset();
                 // a timestamp in the track's time base: with codecs we play that is the sample rate
                 start = seeked.required_ts as f64 / f64::from(rate);
                 skip = seeked.required_ts.saturating_sub(seeked.actual_ts);
@@ -322,6 +541,7 @@ impl Job {
             }
         }
         log::debug!("decoder ready after {:?} (at {start:.2} s)", began.elapsed());
+        let params = &song.track.codec_params;
         let channels = params.channels.map_or(2, |c| u16::try_from(c.count()).unwrap_or(2));
         let bits = params.bits_per_sample.filter(|b| (1..=64).contains(b));
         let _ = status.ready.set(Ready { duration, start: start.max(0.0), rate, channels, bits });
@@ -339,59 +559,27 @@ impl Job {
             std::thread::sleep(Duration::from_millis(2));
         };
         let mut out = Output::new(rate, out_rate)?;
-        let mut samples: Option<SampleBuffer<f32>> = None;
-        let mut stereo: Vec<f32> = Vec::new();
         let mut meter = None;
         loop {
             if self.stopped() {
                 return Ok(());
             }
-            let packet = match format.next_packet() {
-                Ok(p) => p,
-                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(SymError::ResetRequired) => break,
-                Err(e) => return Err(anyhow!("reading the stream: {e}")),
+            let packet_rate = match song.next()? {
+                Next::Audio(rate) => rate,
+                Next::Nothing => continue,
+                Next::End => break,
             };
-            if packet.track_id() != track.id {
-                continue;
-            }
-            let decoded = match decoder.decode(&packet) {
-                Ok(d) => d,
-                // a damaged packet: skip it, as players do
-                Err(SymError::DecodeError(e)) => {
-                    log::debug!("skipped a damaged packet: {e}");
-                    continue;
-                }
-                Err(e) => return Err(anyhow!("decoding: {e}")),
-            };
-            let spec = *decoded.spec();
-            let frames = decoded.frames();
-            if frames == 0 {
-                continue;
-            }
-            let buf = match &mut samples {
-                Some(b) if b.capacity() >= frames * spec.channels.count() => b,
-                _ => samples.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
-            };
-            buf.copy_interleaved_ref(decoded);
-            let channels = spec.channels.count().max(1);
-            let data = buf.samples();
-            stereo.clear();
-            for frame in data.chunks_exact(channels) {
-                let (l, r) = if channels == 1 { (frame[0], frame[0]) } else { (frame[0], frame[1]) };
-                stereo.push(l);
-                stereo.push(r);
-            }
+            let stereo = &song.stereo;
             let mut from = 0;
             if skip > 0 {
                 let n = (skip as usize).min(stereo.len() / 2);
                 skip -= n as u64;
                 from = n * 2;
             }
-            out.push(&stereo[from..], &mut self.ring, &self.stop)?;
+            out.push(&stereo[from..], &mut self.ring, &self.halt.0.stop)?;
             let waiting = self.ring.buffer().capacity() - self.ring.slots();
             status.filled.store((waiting / 2) as u64, Ordering::Relaxed);
-            measure(&mut meter, spec.rate, start.max(0.0), &stereo[from..]);
+            measure(&mut meter, packet_rate, start.max(0.0), &stereo[from..]);
             if let Some(meter) = meter.as_mut().filter(|m| m.finished() >= PER_SECOND) {
                 status.hand_over(meter);
             }
@@ -399,7 +587,7 @@ impl Job {
         if let Some(meter) = &mut meter {
             status.hand_over(meter);
         }
-        out.finish(&mut self.ring, &self.stop)?;
+        out.finish(&mut self.ring, &self.halt.0.stop)?;
         status.finished.store(true, Ordering::Release);
         crate::wake::wake();
         Ok(())
@@ -560,6 +748,63 @@ pub mod tests {
         out
     }
 
+    /// An AAC-LC packet in stereo.
+    const SILENCE: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
+
+    /// An MP4 file with `packets` packets of silence, 9 bytes each at its end, as HE-AAC comes: the container
+    /// names 44.1 kHz, and the core has half of that (1024 frames a packet).
+    pub fn he_aac(packets: u32) -> Vec<u8> {
+        fn atom(name: &[u8], body: &[&[u8]]) -> Vec<u8> {
+            let body = body.concat();
+            [&(body.len() as u32 + 8).to_be_bytes(), name, &body].concat()
+        }
+        /// The words of an atom, after its version and flags.
+        fn table(name: &[u8], words: &[u32]) -> Vec<u8> {
+            atom(name, &[&[0; 4], &words.iter().flat_map(|word| word.to_be_bytes()).collect::<Vec<_>>()])
+        }
+        let duration = packets * 2048;
+        // the last two bytes before 0x06 say AAC-LC, 22,050 Hz, stereo
+        let descriptor = [0x03, 25, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, 0x13, 0x90, 0x06, 1, 2];
+        let sound = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &[0; 8], &[0, 2, 0, 16, 0, 0, 0, 0], &(44_100_u32 << 16).to_be_bytes()].concat();
+        let mp4a = atom(b"mp4a", &[&sound, &atom(b"esds", &[&[0; 4], &descriptor])]);
+        let kind = atom(b"ftyp", &[b"M4A \0\0\0\0M4A mp42"]);
+        let index = |place: u32| {
+            let samples = atom(
+                b"stbl",
+                &[
+                    &atom(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &mp4a]),
+                    &table(b"stts", &[1, packets, 2048]),
+                    &table(b"stsc", &[1, 1, packets, 1]),
+                    &table(b"stsz", &[SILENCE.len() as u32, packets]),
+                    &table(b"stco", &[1, place]),
+                ],
+            );
+            let handler = table(b"hdlr", &[0, u32::from_be_bytes(*b"soun"), 0, 0, 0, 0]);
+            let media = atom(b"mdia", &[&table(b"mdhd", &[0, 0, 44_100, duration, 0]), &handler, &atom(b"minf", &[&table(b"smhd", &[0]), &samples])]);
+            let mut track = [0; 20];
+            (track[2], track[4]) = (1, duration);
+            let mut movie = [0; 24];
+            (movie[2], movie[3], movie[4], movie[5], movie[23]) = (44_100, duration, 0x1_0000, 0x100_0000, 2);
+            atom(b"moov", &[&table(b"mvhd", &movie), &atom(b"trak", &[&table(b"tkhd", &track), &media])])
+        };
+        let place = kind.len() + index(0).len() + 8;
+        [kind, index(place as u32), atom(b"mdat", &[&SILENCE.repeat(packets as usize)])].concat()
+    }
+
+    #[test]
+    fn all_packets_come_with_their_own_rate() {
+        let (url, _) = super::super::stream::tests::serve(Arc::new(he_aac(216)), true);
+        let source = Source::File(url);
+        assert_eq!(decode_some(source.clone(), None, 0.0, 44_100, 100).unwrap().0.rate, 44_100);
+        let mut packets = Vec::new();
+        read_all(&source, Some("MP4A.40.5"), &Halt::default(), &mut |piece| {
+            packets.push((piece.rate, piece.stereo.len()));
+            true
+        })
+        .unwrap();
+        assert_eq!(packets, [(22_050, 2048); 216]);
+    }
+
     #[test]
     fn decodes_a_stream_from_the_start_and_from_the_middle() {
         let (url, _) = super::super::stream::tests::serve(Arc::new(wav(48_000, 6.0)), true);
@@ -583,7 +828,7 @@ pub mod tests {
     }
 
     /// Plays `source` to its end; the engine looks for pieces all the time, or only then.
-    fn pieces(source: Source, start_at: f64, out_rate: u32, is_quick: bool) -> Vec<(f64, Vec<u8>)> {
+    pub fn pieces(source: Source, start_at: f64, out_rate: u32, is_quick: bool) -> Vec<(f64, Vec<u8>)> {
         let (producer, mut consumer) = rtrb::RingBuffer::new(out_rate as usize);
         let feed = Feed::start(source, None, start_at, 0.0, Arc::new(AtomicU32::new(out_rate)), producer);
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -661,6 +906,161 @@ pub mod tests {
         assert_eq!((from, values.len()), (0.0, 1000));
         assert_eq!(values.iter().position(|&v| v > 1), Some(500));
         assert!(values[501..].iter().all(|&v| v == 255));
+    }
+
+    /// Sends `head`, and then `again` for ever with this pause after each.
+    fn endless(head: Vec<u8>, again: Vec<u8>, pause: Duration) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/t", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let (head, again) = (head.clone(), again.clone());
+                std::thread::spawn(move || {
+                    let _ = s.read(&mut [0; 4096]);
+                    let mut sent = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9000000000000\r\n\r\n").and_then(|()| s.write_all(&head));
+                    while sent.is_ok() {
+                        std::thread::sleep(pause);
+                        sent = s.write_all(&again);
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    /// The head of a WAV file that says it is 4 GB long.
+    fn endless_wav() -> Vec<u8> {
+        let mut head = wav(44_100, 0.0);
+        head[4..8].copy_from_slice(&0xffff_fff0_u32.to_le_bytes());
+        head[40..44].copy_from_slice(&0xffff_ff00_u32.to_le_bytes());
+        head
+    }
+
+    #[test]
+    fn all_packets_of_a_file_or_of_segments_are_read() {
+        let data = wav(44_100, 3.0);
+        let serve = |data: &[u8]| super::super::stream::tests::serve(Arc::new(data.to_vec()), true).0;
+        let (init, rest) = data.split_at(44);
+        let (first, second) = rest.split_at(200_000);
+        let segments = Source::Segments { init: serve(init), media: vec![serve(first), serve(second)], starts: vec![0.0, 1.13] };
+        for source in [Source::File(serve(&data)), segments] {
+            let (mut samples, mut rates) = (Vec::new(), Vec::new());
+            read_all(&source, None, &Halt::default(), &mut |piece| {
+                samples.extend_from_slice(piece.stereo);
+                rates.push(piece.rate);
+                true
+            })
+            .unwrap();
+            assert_eq!(samples.len(), 3 * 2 * 44_100, "{source:?}");
+            assert!((samples[2 * 1000 + 1] * 32768.0 - 1000.0).abs() < 1.0);
+            assert!(rates.iter().all(|&rate| rate == 44_100));
+
+            let mut calls = 0;
+            read_all(&source, None, &Halt::default(), &mut |_| {
+                calls += 1;
+                calls < 3
+            })
+            .unwrap();
+            assert_eq!(calls, 3);
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_server_is_no_work() {
+        let data = wav(44_100, 1.0);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/t", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()).as_bytes());
+            let _ = s.write_all(&data[..100_000]);
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = s.write_all(&data[100_000..]);
+        });
+        let began = std::time::Instant::now();
+        let mut worked = Duration::ZERO;
+        read_all(&Source::File(url), None, &Halt::default(), &mut |piece| {
+            worked += piece.worked;
+            true
+        })
+        .unwrap();
+        assert!(worked > Duration::ZERO);
+        assert!(began.elapsed() - worked >= Duration::from_millis(900), "{worked:?} of {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_stream_without_an_end_is_given_up() {
+        let fast = Source::File(endless(endless_wav(), vec![0; 64 * 1024], Duration::ZERO));
+        let mut frames = 0;
+        let read = read_within(&fast, None, &Halt::default(), 1_000_000, PATIENCE, &mut |piece| {
+            frames += piece.stereo.len() / 2;
+            true
+        });
+        assert!(read.is_err());
+        assert!((200_000..=250_000).contains(&frames), "{frames}");
+
+        // the bytes keep coming, so nothing else would call it stalled
+        let slow = Source::File(endless(endless_wav(), vec![0; 100], Duration::from_millis(50)));
+        let began = Instant::now();
+        let read = read_within(&slow, None, &Halt::default(), MOST_BYTES, Duration::from_secs(1), &mut |_| began.elapsed() < Duration::from_secs(20));
+        assert!(read.is_err());
+        assert!(began.elapsed() >= Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn damaged_packets_are_told_too() {
+        // ADTS: AAC-LC at 44.1 kHz in stereo, a frame of silence (16 bytes) and one of nonsense (207 bytes) in turn
+        let mut frames = [&[0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc][..], &SILENCE, &[0xff, 0xf1, 0x50, 0x80, 0x19, 0xff, 0xfc]].concat();
+        frames.resize(16 + 207, 0);
+        let (url, _) = super::super::stream::tests::serve(Arc::new(frames.repeat(50)), true);
+        let mut lengths = Vec::new();
+        read_all(&Source::File(url), Some("MP4A.40.2"), &Halt::default(), &mut |piece| {
+            lengths.push(piece.stereo.len());
+            true
+        })
+        .unwrap();
+        assert_eq!(lengths, [2048, 0].repeat(50));
+    }
+
+    #[test]
+    fn a_stopped_reader_of_all_packets_fails() {
+        let (url, _) = super::super::stream::tests::serve(Arc::new(wav(44_100, 3.0)), true);
+        let halt = Halt::default();
+        let mut calls = 0;
+        let read = read_all(&Source::File(url), None, &halt, &mut |_| {
+            calls += 1;
+            halt.stop();
+            true
+        });
+        assert!(read.is_err());
+        assert_eq!(calls, 1);
+
+        let (silent, ..) = super::super::stream::tests::hush(None);
+        let began = Instant::now();
+        assert!(read_all(&Source::File(silent), None, &halt, &mut |_| true).is_err());
+        assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_deck_that_has_decoded_everything_needs_no_more() {
+        // the decoder ends with the audio, long before the end of the file
+        let mut data = wav(44_100, 0.5);
+        data.extend_from_slice(b"LIST");
+        data.extend_from_slice(&(8 * 1024 * 1024_u32).to_le_bytes());
+        data.resize(data.len() + 8 * 1024 * 1024, 0);
+        let (url, _) = super::super::stream::tests::serve(Arc::new(data), true);
+        let (producer, _consumer) = rtrb::RingBuffer::new(100_000);
+        let feed = Feed::start(Source::File(url), None, 0.0, 0.0, Arc::new(AtomicU32::new(44_100)), producer);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !feed.status.finished() {
+            assert!(std::time::Instant::now() < deadline && feed.status.failed().is_none());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(feed.status.ahead(), Some((0, true)));
     }
 
     #[test]

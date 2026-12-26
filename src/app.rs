@@ -1308,6 +1308,7 @@ impl App {
                     });
                 }
                 AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
+                AudioEv::Fed(_) => {}
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),

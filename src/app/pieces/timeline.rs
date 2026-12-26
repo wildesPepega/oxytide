@@ -412,7 +412,9 @@ impl App {
             }
             #[cfg(debug_assertions)]
             if crate::demo::is_silent() && !self.envelopes.has_whole(span.id) {
-                self.envelopes.set_whole(span.id, crate::demo::envelope(span.id, span.length));
+                if let Some(envelope) = crate::demo::envelope(span.id, span.length) {
+                    self.envelopes.set_whole(span.id, envelope);
+                }
             }
             let is_current = place == scene.axis.current;
             let ink = inks.bars[usize::from(!is_current)].gamma_multiply(if is_current { behind_lyrics } else { 1.0 });

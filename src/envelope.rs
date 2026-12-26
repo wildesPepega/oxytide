@@ -1,6 +1,13 @@
 //! The loudness of songs over time, `PER_SECOND` values a second, for the waveform.
 
 use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+
+use crate::audio::{self, Halt};
+use crate::manifest::Source;
 
 pub const PER_SECOND: usize = 100;
 /// The RMS that is drawn at full height.
@@ -8,8 +15,20 @@ pub const FULL: f32 = 0.5;
 pub const SONGS: usize = 200;
 pub const BYTES: usize = 8 * 1024 * 1024;
 
+/// Seconds of the longest song that is loaded as a whole.
+pub const LONGEST: f64 = 20.0 * 60.0;
+/// The part of the time in which the loader works.
+pub const WORK_SHARE: f32 = 0.25;
+
 /// Values in 24 hours; nothing is kept beyond that.
 const DAY: usize = 24 * 60 * 60 * PER_SECOND;
+/// Values of a whole song: ten seconds more than `LONGEST`, because TIDAL gives whole seconds and streams
+/// are padded.
+const MOST: usize = (LONGEST as usize + 10) * PER_SECOND;
+/// The loader works no longer than this without a rest, also where no audio comes out of it.
+const SPELL: Duration = Duration::from_millis(50);
+/// A computer that was suspended meanwhile looks like hours of work.
+const LONGEST_REST: Duration = Duration::from_secs(5);
 
 /// 0 where the loudness is not known, else 1..=255.
 pub fn value(rms: f32) -> u8 {
@@ -110,10 +129,10 @@ impl Envelope {
         true
     }
 
-    #[cfg_attr(not(any(test, debug_assertions)), expect(dead_code, reason = "for the loader of whole songs, and the demo"))]
-    pub fn whole(mut values: Vec<u8>) -> Self {
+    /// `None` without any values, or with more than a day of them.
+    pub fn whole(mut values: Vec<u8>) -> Option<Self> {
         values.shrink_to_fit();
-        Self { values, is_whole: true }
+        (1..=DAY).contains(&values.len()).then_some(Self { values, is_whole: true })
     }
 
     pub fn is_whole(&self) -> bool {
@@ -144,6 +163,156 @@ impl Envelope {
     pub fn known_to(&self) -> f64 {
         let known = self.values.iter().position(|&v| v == 0).unwrap_or(self.values.len());
         known as f64 / PER_SECOND as f64
+    }
+}
+
+#[derive(Default)]
+pub struct Collector {
+    meter: Option<Meter>,
+}
+
+impl Collector {
+    pub fn push(&mut self, rate: u32, stereo: &[f32]) {
+        if !stereo.is_empty() && !self.is_over() {
+            audio::measure(&mut self.meter, rate, 0.0, stereo);
+        }
+    }
+
+    fn finished(&self) -> usize {
+        self.meter.as_ref().map_or(0, Meter::finished)
+    }
+
+    /// Whether the song goes on where it should have ended long ago.
+    fn is_over(&self) -> bool {
+        self.finished() > MOST
+    }
+
+    /// `None` if fewer than 90 % of the promised seconds came, or far more than `LONGEST`.
+    pub fn finish(self, promised: f64) -> Option<Envelope> {
+        let seconds = self.finished() as f64 / PER_SECOND as f64;
+        if self.is_over() || !(promised > 0.0 && seconds >= 0.9 * promised) {
+            return None;
+        }
+        let (_, values) = self.meter?.take()?;
+        Envelope::whole(values)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "for the app, which decides when a song is loaded"))]
+pub enum Loaded {
+    Done { song: u64, envelope: Envelope },
+    Failed { song: u64 },
+}
+
+/// Loads the loudness of one song at a time, on a thread of its own.
+#[cfg_attr(not(test), expect(dead_code, reason = "for the app, which decides when a song is loaded"))]
+#[derive(Default)]
+pub struct Loader {
+    run: Option<Run>,
+}
+
+struct Run {
+    song: u64,
+    halt: Halt,
+    /// Of this thread alone, so nothing of a stopped one can get through.
+    result: Receiver<Option<Envelope>>,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "for the app, which decides when a song is loaded"))]
+impl Loader {
+    /// Stops what it was loading. `seconds` is the length the song should have.
+    pub fn load(&mut self, song: u64, source: Source, codec: Option<String>, seconds: f64) {
+        self.stop();
+        let halt = Halt::default();
+        let halted = halt.clone();
+        let (sender, result) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("oxytide-envelope".into()).spawn(move || {
+            let began = Instant::now();
+            let loaded = whole_song(&source, codec.as_deref(), seconds, &halted);
+            if halted.is_stopped() {
+                return;
+            }
+            match &loaded {
+                Ok(_) => log::debug!("waveform of {song} loaded in {:?}", began.elapsed()),
+                Err(e) => log::warn!("no waveform of {song}: {}", crate::http::describe(e)),
+            }
+            if sender.send(loaded.ok()).is_ok() {
+                crate::wake::wake();
+            }
+        });
+        if let Err(e) = spawned {
+            log::error!("no envelope thread: {e}");
+        }
+        self.run = Some(Run { song, halt, result });
+    }
+
+    /// Does not wait for the thread, which ends by itself.
+    pub fn stop(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.halt.stop();
+        }
+    }
+
+    pub fn song(&self) -> Option<u64> {
+        self.run.as_ref().map(|run| run.song)
+    }
+
+    /// What has become of the song, once.
+    pub fn take(&mut self) -> Option<Loaded> {
+        let run = self.run.as_ref()?;
+        let song = run.song;
+        let loaded = match run.result.try_recv() {
+            Ok(Some(envelope)) => Loaded::Done { song, envelope },
+            // without a result the thread never began, or it panicked
+            Ok(None) | Err(TryRecvError::Disconnected) => Loaded::Failed { song },
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.run = None;
+        Some(loaded)
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, halt: &Halt) -> Result<Envelope> {
+    if !(seconds > 0.0 && seconds <= LONGEST) {
+        bail!("a song of {seconds} s is not loaded");
+    }
+    let mut collector = Collector::default();
+    let mut worked = Duration::ZERO;
+    let mut due = PER_SECOND;
+    audio::read_all(source, codec, halt, &mut |piece| {
+        let began = Instant::now();
+        collector.push(piece.rate, piece.stereo);
+        worked += piece.worked + began.elapsed();
+        if collector.finished() >= due || worked >= SPELL {
+            rest(rest_after(worked), halt);
+            worked = Duration::ZERO;
+            due = collector.finished() + PER_SECOND;
+        }
+        !collector.is_over()
+    })?;
+    let came = collector.finished() as f64 / PER_SECOND as f64;
+    collector.finish(seconds).ok_or_else(|| anyhow!("{came} s came instead of {seconds} s"))
+}
+
+/// With this rest, `worked` was `WORK_SHARE` of the time.
+fn rest_after(worked: Duration) -> Duration {
+    worked.min(LONGEST_REST).mul_f32((1.0 - WORK_SHARE) / WORK_SHARE).min(LONGEST_REST)
+}
+
+fn rest(time: Duration, halt: &Halt) {
+    let until = Instant::now() + time;
+    while !halt.is_stopped() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
     }
 }
 
@@ -209,6 +378,11 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn whole(values: Vec<u8>) -> Envelope {
+        Envelope::whole(values).expect("values")
+    }
 
     /// Both channels alike.
     fn sine(rate: u32, seconds: f64, amplitude: f32) -> Vec<f32> {
@@ -350,7 +524,7 @@ mod tests {
 
     #[test]
     fn a_whole_envelope_is_not_overwritten() {
-        let mut envelope = Envelope::whole(vec![128; 100]);
+        let mut envelope = whole(vec![128; 100]);
         assert!(envelope.is_whole());
         envelope.put(0.0, &[255; 200]);
         assert_eq!((envelope.known_to(), envelope.level(0.0, 2.0)), (1.0, Some(0.5)));
@@ -358,7 +532,7 @@ mod tests {
         let mut store = Store::default();
         store.put(7, 0.0, &[1; 50]);
         assert!(!store.has_whole(7));
-        store.set_whole(7, Envelope::whole(vec![128; 100]));
+        store.set_whole(7, whole(vec![128; 100]));
         assert!(store.has_whole(7) && !store.has_whole(8));
         store.put(7, 0.0, &[255; 200]);
         let kept = store.get(7).expect("the song");
@@ -379,7 +553,7 @@ mod tests {
         store.put(201, 0.0, &[9; 10]);
         assert!(store.get(1).is_some() && store.get(2).is_none());
 
-        store.set_whole(500, Envelope::whole(vec![9; 9 * 1024 * 1024]));
+        store.set_whole(500, whole(vec![9; BYTES + 1]));
         assert!(store.get(500).is_some());
         assert!((0..202).all(|song| store.get(song).is_none()));
         store.put(501, 0.0, &[9; 10]);
@@ -403,7 +577,7 @@ mod tests {
     #[test]
     fn a_refused_piece_is_no_use_of_the_song() {
         let mut store = Store::default();
-        store.set_whole(0, Envelope::whole(vec![9; 10]));
+        store.set_whole(0, whole(vec![9; 10]));
         for song in 1..200 {
             store.put(song, 0.0, &[9; 10]);
         }
@@ -414,11 +588,321 @@ mod tests {
             store.put(new, 0.0, &[9; 10]);
             assert!(!store.songs.contains_key(&gone), "song {gone}");
         }
+    }
 
-        // nothing is known of it, and that is known
-        store.set_whole(300, Envelope::whole(Vec::new()));
-        store.put(300, 0.0, &[9; 10]);
-        assert!(store.has_whole(300));
+    #[test]
+    fn a_whole_song_is_neither_empty_nor_endless() {
+        assert!(Envelope::whole(Vec::new()).is_none());
+        assert!(Envelope::whole(vec![9; DAY + 1]).is_none());
+        assert!(Envelope::whole(vec![9; DAY]).is_some_and(|envelope| envelope.is_whole()));
+    }
+
+    /// `seconds` of a steady tone in packets of 1024 frames.
+    fn collected(rate: u32, seconds: f64) -> Collector {
+        let mut collector = Collector::default();
+        for packet in vec![0.5; (f64::from(rate) * seconds) as usize * 2].chunks(2048) {
+            collector.push(rate, packet);
+        }
+        collector
+    }
+
+    #[test]
+    fn the_collector_goes_by_the_rate_of_the_packets() {
+        let envelope = collected(22_050, 10.0).finish(10.0).expect("a whole song");
+        assert_eq!(envelope.values, [255; 1000]);
+        assert!(envelope.is_whole());
+
+        // the same packets at the rate the container names are five seconds
+        let mut collector = Collector::default();
+        for packet in vec![0.5; 22_050 * 10 * 2].chunks(2048) {
+            collector.push(44_100, packet);
+        }
+        assert_eq!(collector.finished(), 500);
+        assert!(collector.finish(10.0).is_none());
+    }
+
+    #[test]
+    fn the_collector_refuses_what_is_no_whole_song() {
+        assert!(collected(8000, 9.0).finish(10.0).is_some());
+        assert!(collected(8000, 8.98).finish(10.0).is_none());
+        // TIDAL's length is not that of the stream
+        assert!(collected(8000, 12.0).finish(10.0).is_some());
+        for promised in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(collected(8000, 1.0).finish(promised).is_none(), "{promised}");
+        }
+
+        let mut nothing = Collector::default();
+        nothing.push(44_100, &[]);
+        assert!(nothing.finish(0.001).is_none());
+
+        // the longest one, with what an encoder adds, and one that does not end
+        assert!(collected(100, LONGEST + 1.0).finish(LONGEST).is_some());
+        let endless = collected(100, 3.0 * LONGEST);
+        assert!(endless.is_over());
+        assert!(endless.finished() < MOST + 2048);
+        assert!(endless.finish(LONGEST).is_none());
+    }
+
+    #[test]
+    fn packets_without_audio_do_not_disturb() {
+        let mut collector = Collector::default();
+        for packet in vec![0.5; 22_050 * 2].chunks(2048) {
+            collector.push(22_050, packet);
+            // a damaged packet comes with the rate of the container
+            collector.push(48_000, &[]);
+        }
+        assert_eq!(collector.finished(), 100);
+    }
+
+    fn served(wav: Vec<u8>) -> Source {
+        Source::File(audio::test_server(Arc::new(wav), true).0)
+    }
+
+    /// What `loader` ends with; as the app does, it is asked again and again.
+    fn wait_for(loader: &mut Loader) -> Loaded {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(loaded) = loader.take() {
+                assert_eq!(loader.song(), None);
+                return loaded;
+            }
+            assert!(Instant::now() < deadline, "nothing came");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn load(source: Source, seconds: f64) -> Loaded {
+        let mut loader = Loader::default();
+        loader.load(7, source, None, seconds);
+        assert_eq!(loader.song(), Some(7));
+        wait_for(&mut loader)
+    }
+
+    fn done(loaded: Loaded) -> (u64, Vec<u8>) {
+        let Loaded::Done { song, envelope } = loaded else { panic!("it failed") };
+        assert!(envelope.is_whole());
+        (song, envelope.values)
+    }
+
+    /// The loader's thread is gone, although nobody waited for it.
+    fn assert_ends_soon(halt: &Halt) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while halt.holders() > 1 {
+            assert!(Instant::now() < deadline, "the thread is still there");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    const SOON: Duration = Duration::from_millis(500);
+
+    #[test]
+    fn a_whole_song_is_loaded() {
+        // 440 Hz at 16000 on the left, frame numbers from 0 to 30000 on the right
+        let (song, values) = done(load(served(audio::test_wav(44_100, 3.0)), 3.0));
+        assert_eq!((song, values.len()), (7, 300));
+        let left = 16_000.0 / 32_768.0 / 2_f32.sqrt();
+        for (at, right) in [(0, 220.0), (30, 13_450.0), (60, 26_680.0)] {
+            let right = right / 32_768.0;
+            let expected = value(((left * left + right * right) / 2.0_f32).sqrt());
+            assert!(values[at].abs_diff(expected) <= 2, "{at}: {} and {expected}", values[at]);
+        }
+    }
+
+    #[test]
+    fn it_matches_what_the_decoder_measures_while_playing() {
+        for rate in [22_050, 44_100, 48_000] {
+            let source = served(audio::test_wav(rate, 4.0));
+            let heard: Vec<u8> = audio::test_pieces(source.clone(), 0.0, 48_000, true).into_iter().flat_map(|(_, values)| values).collect();
+            let (_, loaded) = done(load(source, 4.0));
+            assert_eq!((heard.len(), loaded.len()), (400, 400));
+            assert!(heard.iter().zip(&loaded).all(|(a, b)| a.abs_diff(*b) <= 1), "at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn a_song_decoded_at_half_the_rate_keeps_its_length() {
+        // 216 packets of 1024 frames at 22,050 Hz
+        let (_, values) = done(load(served(audio::test_he_aac(216)), 10.0));
+        assert_eq!(values, [1; 1003]);
+    }
+
+    #[test]
+    fn a_saved_song_is_read_from_disk() {
+        use crate::download::{crypto, Local};
+        let dir = std::env::temp_dir().join(format!("oxytide-envelope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = crypto::Key::derive(&[3; 32], 42);
+        let path = dir.join("9.oxa");
+        let wav = audio::test_wav(44_100, 3.0);
+        let mut writer = crypto::Writer::open(&path, &key, 9).unwrap();
+        writer.write(&wav).unwrap();
+        writer.finish().unwrap();
+        let streamed = done(load(served(wav), 3.0));
+        let whole = Local { path, track_id: 9, key, segments: None };
+        let segments = serde_json::json!({ "init_len": 44, "offsets": [44], "starts": [0.0] });
+        let in_segments = Local { segments: serde_json::from_value(segments).unwrap(), ..whole.clone() };
+        assert!(in_segments.segments.is_some());
+        for local in [whole.clone(), in_segments] {
+            assert_eq!(done(load(Source::Local(local), 3.0)), streamed);
+        }
+
+        std::fs::write(&whole.path, [0; 100]).unwrap();
+        assert!(matches!(load(Source::Local(whole), 3.0), Loaded::Failed { song: 7 }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stream_that_breaks_off_is_a_failure() {
+        let mut wav = audio::test_wav(44_100, 10.0);
+        wav.truncate(44 + 5 * 44_100 * 4);
+        assert!(matches!(load(served(wav.clone()), 10.0), Loaded::Failed { song: 7 }));
+        // it is the promise that counts
+        assert_eq!(done(load(served(wav), 5.0)).1.len(), 500);
+    }
+
+    #[test]
+    fn a_file_that_is_no_audio_is_a_failure() {
+        for junk in [Vec::new(), vec![0; 300_000], b"<html>not here</html>".repeat(100)] {
+            assert!(matches!(load(served(junk), 3.0), Loaded::Failed { song: 7 }));
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = format!("ftp://{}/t", listener.local_addr().unwrap());
+        assert!(matches!(load(Source::File(nobody), 3.0), Loaded::Failed { song: 7 }));
+    }
+
+    #[test]
+    fn nobody_is_asked_for_a_song_of_a_wrong_length() {
+        let (url, requests) = audio::test_server(Arc::new(audio::test_wav(44_100, 1.0)), true);
+        for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY, LONGEST + 1.0] {
+            assert!(matches!(load(Source::File(url.clone()), seconds), Loaded::Failed { song: 7 }));
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_thread_that_dies_is_a_failure() {
+        let (sender, result) = mpsc::channel();
+        let mut loader = Loader { run: Some(Run { song: 7, halt: Halt::default(), result }) };
+        assert!(loader.take().is_none());
+        drop(sender);
+        assert!(matches!(loader.take(), Some(Loaded::Failed { song: 7 })));
+        assert_eq!(loader.song(), None);
+    }
+
+    /// A server that never answers, and two that stop in the middle of a song, one of them inside a packet.
+    fn silent_servers() -> [(String, Receiver<()>, Receiver<()>); 3] {
+        let (wav, mp4) = (audio::test_wav(44_100, 10.0), audio::test_he_aac(216));
+        let answers = [None, Some((wav.len(), wav[..500_000].to_vec())), Some((mp4.len(), mp4[..mp4.len() - 904].to_vec()))];
+        answers.map(audio::test_silent_server)
+    }
+
+    #[test]
+    fn a_stop_ends_it_soon() {
+        for (url, asked, _gone) in silent_servers() {
+            let mut loader = Loader::default();
+            loader.load(7, Source::File(url), None, 10.0);
+            asked.recv_timeout(Duration::from_secs(20)).unwrap();
+            let halt = loader.run.as_ref().unwrap().halt.clone();
+            let began = Instant::now();
+            loader.stop();
+            assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+            assert_eq!(loader.song(), None);
+            assert_ends_soon(&halt);
+            assert!(loader.take().is_none());
+        }
+    }
+
+    #[test]
+    fn a_stopped_loader_closes_its_connection() {
+        for is_dropped in [false, true] {
+            for (url, asked, gone) in silent_servers() {
+                let mut loader = Loader::default();
+                loader.load(7, Source::File(url), None, 10.0);
+                asked.recv_timeout(Duration::from_secs(20)).unwrap();
+                assert!(gone.try_recv().is_err());
+                if is_dropped {
+                    drop(loader);
+                } else {
+                    loader.stop();
+                }
+                // left alone, the download would be patient for five seconds
+                assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_nobody_has_taken_goes_with_the_stop() {
+        let mut loader = Loader::default();
+        loader.load(7, served(audio::test_wav(44_100, 1.0)), None, 1.0);
+        assert_ends_soon(&loader.run.as_ref().unwrap().halt);
+        loader.stop();
+        assert!(loader.take().is_none());
+
+        loader.load(7, served(audio::test_wav(44_100, 1.0)), None, 1.0);
+        assert_ends_soon(&loader.run.as_ref().unwrap().halt);
+        loader.load(8, served(audio::test_wav(44_100, 2.0)), None, 2.0);
+        assert_eq!(done(wait_for(&mut loader)).0, 8);
+        assert!(loader.take().is_none());
+    }
+
+    #[test]
+    fn a_new_song_replaces_the_one_loading() {
+        for (url, asked, gone) in silent_servers() {
+            let mut loader = Loader::default();
+            loader.load(7, Source::File(url), None, 10.0);
+            asked.recv_timeout(Duration::from_secs(20)).unwrap();
+            let halt = loader.run.as_ref().unwrap().halt.clone();
+            let began = Instant::now();
+            loader.load(8, served(audio::test_wav(44_100, 2.0)), None, 2.0);
+            assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+            assert_eq!(loader.song(), Some(8));
+            let (song, values) = done(wait_for(&mut loader));
+            assert_eq!((song, values.len()), (8, 200));
+            assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()));
+            assert_ends_soon(&halt);
+            assert!(loader.take().is_none());
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_the_rest() {
+        let halt = Halt::default();
+        let stopper = halt.clone();
+        let (begins, begun) = mpsc::channel();
+        let sleeper = std::thread::spawn(move || {
+            begins.send(()).unwrap();
+            let began = Instant::now();
+            rest(Duration::from_secs(10), &halt);
+            began.elapsed()
+        });
+        begun.recv().unwrap();
+        stopper.stop();
+        assert!(sleeper.join().unwrap() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_rest_is_three_times_the_work() {
+        assert_eq!(rest_after(Duration::ZERO), Duration::ZERO);
+        assert_eq!(rest_after(Duration::from_millis(20)), Duration::from_millis(60));
+        // a computer that slept in the middle has not worked for hours
+        assert_eq!(rest_after(Duration::from_secs(36_000)), Duration::from_secs(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn it_rests_three_quarters_of_the_time() {
+        /// The time this thread has spent on a processor.
+        fn used() -> Duration {
+            let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+            Duration::from_nanos(stat.split(' ').next().unwrap().parse().unwrap())
+        }
+        let source = served(audio::test_wav(44_100, 20.0));
+        let (began, before) = (Instant::now(), used());
+        assert!(whole_song(&source, None, 20.0, &Halt::default()).is_ok());
+        let (used, wall) = (used() - before, began.elapsed());
+        assert!(used > Duration::from_millis(20), "{used:?} are too little to tell");
+        assert!(used.as_secs_f64() <= 0.4 * wall.as_secs_f64(), "{used:?} of {wall:?}");
     }
 
     #[test]
@@ -426,9 +910,9 @@ mod tests {
         const MIB: usize = 1024 * 1024;
         let mut store = Store::default();
         for _ in 0..5 {
-            store.set_whole(1, Envelope::whole(vec![9; 3 * MIB]));
+            store.set_whole(1, whole(vec![9; 3 * MIB]));
         }
-        store.set_whole(2, Envelope::whole(vec![9; 3 * MIB]));
+        store.set_whole(2, whole(vec![9; 3 * MIB]));
         assert!(store.get(2).is_some() && store.get(1).is_some());
 
         // growing by pieces counts too; song 2 was read before song 1

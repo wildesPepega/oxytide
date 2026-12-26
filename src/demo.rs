@@ -538,7 +538,7 @@ pub fn play(pulse: &mut Pulse, song: u64, position: f64) {
 }
 
 /// The loudness of the made-up music of `song`, at most an hour of it.
-pub fn envelope(song: u64, seconds: f64) -> Envelope {
+pub fn envelope(song: u64, seconds: f64) -> Option<Envelope> {
     let beat = Beat { seed: (song % 97) as f32 };
     let count = (seconds.clamp(0.0, 3600.0) * PER_SECOND as f64) as usize;
     let share = |n: usize| {

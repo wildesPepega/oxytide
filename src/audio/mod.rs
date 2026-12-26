@@ -30,6 +30,7 @@ use crate::model::Track;
 use crate::transition::{self, Transition};
 #[cfg(test)]
 pub use decode::decode_some;
+pub use decode::{measure, read_all, Halt};
 
 /// Open a connection to where a track's bytes come from (see `stream::warm`).
 pub fn warm(source: &Source) {
@@ -40,12 +41,13 @@ pub fn warm(source: &Source) {
     }
 }
 #[cfg(test)]
-pub use decode::tests::wav as test_wav;
+pub use decode::tests::{he_aac as test_he_aac, pieces as test_pieces, wav as test_wav};
 #[cfg(test)]
-pub use stream::tests::serve as test_server;
+pub use stream::tests::{hush as test_silent_server, serve as test_server};
 use decode::Feed;
 pub use output::epoch;
 use output::{ClockSnap, MixCmd, MixEv, Output, Slot};
+use stream::{FED, HUNGRY};
 
 /// How loud a song is mastered (from TIDAL), for volume normalization.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -164,6 +166,8 @@ pub enum AudioEv {
     /// How loud a song is from the second `from` on (see `envelope`), as its decoder reads it: ahead of what
     /// is heard, and for the next song before that plays.
     Envelope { track_id: u64, from: f64, values: Vec<u8> },
+    /// Whether the streams that play are far enough ahead for others to load something too; true until told.
+    Fed(#[cfg_attr(not(test), expect(dead_code, reason = "for the app, which decides when a song is loaded"))] bool),
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
     Ended,
@@ -174,7 +178,7 @@ pub enum AudioEv {
 impl AudioEv {
     /// The window picks it up with its next frame, whenever that is: the position moves by itself there.
     fn is_quiet(&self) -> bool {
-        matches!(self, Self::Progress { .. } | Self::Timing { .. } | Self::Buffered { .. } | Self::Envelope { .. })
+        matches!(self, Self::Progress { .. } | Self::Timing { .. } | Self::Buffered { .. } | Self::Envelope { .. } | Self::Fed(_))
     }
 }
 
@@ -348,6 +352,14 @@ struct Engine {
     last_buffered: Instant,
     /// The buffer last told (deck, s, complete): only news is sent (a new deck is news).
     told_buffer: Option<(u64, f64, bool)>,
+    /// As told last.
+    fed: bool,
+}
+
+/// `decks`: what each deck's stream has ahead; `None` while it is not open. Saved songs are left out.
+fn fed(was: bool, decks: &[Option<(u64, bool)>]) -> bool {
+    let all = |is: fn(u64) -> bool| decks.iter().all(|deck| deck.is_some_and(|(ahead, has_end)| has_end || is(ahead)));
+    all(|ahead| ahead >= FED) || (was && all(|ahead| ahead >= HUNGRY))
 }
 
 impl Engine {
@@ -371,6 +383,7 @@ impl Engine {
             start_at: None,
             last_buffered: Instant::now(),
             told_buffer: None,
+            fed: true,
         }
     }
 
@@ -608,6 +621,7 @@ impl Engine {
 
     /// Called every few milliseconds: decoder news, the mixer's events, transitions, progress.
     fn tick(&mut self, ev: &Events) {
+        self.tell_fed(ev);
         if self.output.as_ref().is_some_and(|o| o.broken.load(Ordering::Relaxed)) {
             log::warn!("audio output stopped responding");
             self.collect(ev);
@@ -615,12 +629,21 @@ impl Engine {
             ev.send(AudioEv::OutputFailed);
             return;
         }
-        let mut events = Vec::new();
-        if let Some(out) = &mut self.output {
-            while let Ok(e) = out.events.pop() {
-                events.push(e);
+        self.follow(ev, |engine| {
+            let mut events = Vec::new();
+            if let Some(out) = &mut engine.output {
+                while let Ok(e) = out.events.pop() {
+                    events.push(e);
+                }
             }
-        }
+            events
+        });
+        self.play_on(ev);
+    }
+
+    /// Does what the mixer's events ask for; `read` gets them.
+    fn follow(&mut self, ev: &Events, read: impl FnOnce(&mut Self) -> Vec<MixEv>) {
+        let events = read(self);
         // after the events: a deck that has ended had handed over its rest before that
         self.collect(ev);
         for e in events {
@@ -666,7 +689,9 @@ impl Engine {
                 }
             }
         }
+    }
 
+    fn play_on(&mut self, ev: &Events) {
         // the next deck failed before it was needed
         if let Some(failed) = self.next.as_ref().filter(|n| n.feed.status.failed().is_some()).map(|n| n.req.track.id) {
             self.unqueue();
@@ -773,6 +798,16 @@ impl Engine {
                 log::debug!("loudness of {track_id} from {from:.2} s on: {} values", values.len());
                 ev.send(AudioEv::Envelope { track_id, from, values });
             }
+        }
+    }
+
+    fn tell_fed(&mut self, ev: &Events) {
+        let streams = self.cur.iter().chain(&self.next).filter(|deck| !matches!(deck.req.source, Source::Local(_)));
+        let decks: Vec<_> = streams.map(|deck| deck.feed.status.ahead()).collect();
+        let is_fed = fed(self.fed, &decks);
+        if is_fed != self.fed {
+            self.fed = is_fed;
+            ev.send(AudioEv::Fed(is_fed));
         }
     }
 
@@ -1115,6 +1150,71 @@ mod envelope_tests {
         hear(engine.next.as_mut().unwrap());
         handle(AudioCmd::Stop, &mut engine, &tx);
         assert_eq!(told(&events), [(9, 0.0, 500)]);
+    }
+
+    #[test]
+    fn a_deck_that_ends_while_the_events_are_read_loses_nothing() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let (url, _) = test_server(Arc::new(test_wav(44_100, 5.0)), true);
+        let mut engine = engine();
+        engine.load(request(7, &url), true, 0.0);
+        // what is measured before this is there to be collected too early
+        engine.follow(&tx, |engine| {
+            let deck = engine.cur.as_mut().unwrap();
+            hear(deck);
+            vec![MixEv::Ended { id: deck.id }]
+        });
+        assert!(engine.cur.is_none());
+        assert_eq!(told(&events), [(7, 0.0, 500)]);
+    }
+
+    #[test]
+    fn playback_is_fed_or_it_is_not() {
+        const MIB: u64 = 1024 * 1024;
+        for was in [true, false] {
+            assert!(fed(was, &[]));
+            assert_eq!(fed(was, &[Some((5 * MIB / 2, false))]), was);
+            assert!(!fed(was, &[Some((MIB, false))]));
+            assert!(fed(was, &[Some((3 * MIB, false))]));
+            assert!(fed(was, &[Some((100_000, true))]));
+            assert!(!fed(was, &[Some((4 * MIB, false)), Some((MIB, false))]));
+            assert!(!fed(was, &[Some((MIB, false)), Some((4 * MIB, false))]));
+            assert_eq!(fed(was, &[Some((4 * MIB, false)), Some((2 * MIB, false))]), was);
+            assert!(!fed(was, &[None]));
+            assert!(!fed(was, &[Some((0, true)), None]));
+        }
+        assert!(AudioEv::Fed(false).is_quiet());
+    }
+
+    #[test]
+    fn the_engine_tells_when_others_may_load() {
+        let (tx, events) = mpsc::channel();
+        let tx = Events(tx);
+        let answers = |engine: &mut Engine| {
+            engine.tick(&tx);
+            events.try_iter().filter_map(|ev| if let AudioEv::Fed(is_fed) = ev { Some(is_fed) } else { None }).collect::<Vec<_>>()
+        };
+        let mut engine = engine();
+        assert!(answers(&mut engine).is_empty());
+        let (silent, ..) = test_silent_server(None);
+        engine.load(request(7, &silent), true, 0.0);
+        assert_eq!(answers(&mut engine), [false]);
+        assert!(answers(&mut engine).is_empty());
+        handle(AudioCmd::Halt, &mut engine, &tx);
+        assert_eq!(answers(&mut engine), [true]);
+        assert!(answers(&mut engine).is_empty());
+        engine.preload(request(8, &silent));
+        assert_eq!(answers(&mut engine), [false]);
+        handle(AudioCmd::ClearPreload, &mut engine, &tx);
+        assert_eq!(answers(&mut engine), [true]);
+
+        // from disk, even if the file is not there; `tick` would open the sound card for one that is
+        let key = crate::download::crypto::Key::derive(&[1; 32], 1);
+        let saved = crate::download::Local { path: "/nowhere".into(), track_id: 9, key, segments: None };
+        engine.load(Request { source: Source::Local(saved), ..request(9, "") }, true, 0.0);
+        engine.tell_fed(&tx);
+        assert!(engine.fed);
     }
 }
 
