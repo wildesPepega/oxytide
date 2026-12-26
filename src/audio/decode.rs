@@ -883,14 +883,16 @@ pub mod tests {
 
     #[test]
     fn a_whole_stream_is_fetched_only_once() {
-        // more than `BEHIND` each, so that nobody can go back to the start without another request
+        use super::super::stream::{AHEAD, BEHIND};
+        // Nobody can go back to the start of these without another request. An MP4 file can be jumped through before
+        // it is read, so it must not fit in the window.
         let files = [
-            ("HE-AAC", "MP4A.40.5", mp4(3000, 1000, true, false), (3000 * 1024, 3000)),
-            ("AAC-LC", "MP4A.40.2", mp4(3000, 1000, false, false), (3000 * 1024, 3000)),
-            ("FLAC", "FLAC", flac(120), (120 * 4096, 120)),
+            ("HE-AAC", "MP4A.40.5", mp4(3000, 2000, true, false), (3000 * 1024, 3000), AHEAD + BEHIND),
+            ("AAC-LC", "MP4A.40.2", mp4(3000, 2000, false, false), (3000 * 1024, 3000), AHEAD + BEHIND),
+            ("FLAC", "FLAC", flac(120), (120 * 4096, 120), 3 * BEHIND / 2),
         ];
-        for (name, codec, file, expected) in files {
-            assert!(file.len() > 3 * super::super::stream::BEHIND / 2, "{name}: {}", file.len());
+        for (name, codec, file, expected, least) in files {
+            assert!(file.len() > least, "{name}: {}", file.len());
             let (url, requests) = served(&file);
             assert_eq!(read_through(&Source::File(url), codec).unwrap(), expected, "{name}");
             assert_eq!(requests.load(Ordering::Relaxed), 1, "{name}");

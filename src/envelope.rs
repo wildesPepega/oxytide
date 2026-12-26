@@ -1496,15 +1496,16 @@ mod tests {
 
     #[test]
     fn a_waveform_costs_one_request() {
+        // more than twice `stream::AHEAD`: in a smaller file it depends on what has arrived whether a jump needs a request
         let load_mp4 = |is_index_last| {
-            let (url, requests) = audio::test_server(Arc::new(audio::test_mp4(3000, 1000, true, is_index_last)), true);
+            let (url, requests) = audio::test_server(Arc::new(audio::test_mp4(3000, 3200, true, is_index_last)), true);
             let (_, values) = done(load(Source::File(url), 139.0));
             assert_eq!(values.len(), 13_931);
             requests.load(std::sync::atomic::Ordering::Relaxed)
         };
         assert_eq!(load_mp4(false), 1);
-        // the first try, and the file twice
-        assert_eq!(load_mp4(true), 3);
+        // the first try, the second one, its jump to the index and the one back to the packets
+        assert_eq!(load_mp4(true), 4);
     }
 
     #[test]
