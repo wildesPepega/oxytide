@@ -333,7 +333,7 @@ impl Song {
         let mss = MediaSourceStream::new(reader, MediaSourceStreamOptions::default());
         let probed = symphonia::default::get_probe()
             .format(hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
-            .map_err(|e| anyhow!("unknown stream format: {e}"))?;
+            .context("unknown stream format")?;
         let format = probed.format;
         let track = format
             .default_track()
@@ -411,16 +411,23 @@ pub fn read_all(source: &Source, codec: Option<&str>, halt: &Halt, each: &mut dy
 fn read_within(source: &Source, codec: Option<&str>, halt: &Halt, bytes: u64, time: Duration, each: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
     let mut began = Instant::now();
     let until = began + time;
+    let left = Arc::new(AtomicU64::new(bytes));
     let waited = Arc::new(AtomicU64::new(0));
-    let (reader, hint, _) = locate(source, codec, 0.0, |plan| {
-        let inner = halt.hold(StreamReader::start_aside(plan));
-        let asked = Instant::now();
-        inner.ready().context("opening the stream")?;
-        let waited = waited.clone();
-        waited.store(nanoseconds(asked), Ordering::Relaxed);
-        Ok(Box::new(Bounded { inner, left: bytes, until, waited }))
-    })?;
-    let mut song = Song::open(reader, &hint)?;
+    let open = |may_seek| {
+        let (reader, hint, _) = locate(source, codec, 0.0, |plan| {
+            let inner = halt.hold(StreamReader::start_aside(plan));
+            let asked = Instant::now();
+            inner.ready().context("opening the stream")?;
+            waited.fetch_add(nanoseconds(asked), Ordering::Relaxed);
+            Ok(Box::new(Bounded { inner, may_seek, left: left.clone(), until, waited: waited.clone() }))
+        })?;
+        Song::open(reader, &hint)
+    };
+    // symphonia goes through a whole MP4 file that can seek before it begins, and so would fetch it twice
+    let mut song = match open(false) {
+        Err(e) if matches!(source, Source::File(_)) && lacks_index(&e) => open(true)?,
+        opened => opened?,
+    };
     loop {
         if halt.is_stopped() {
             return Err(anyhow!("stopped"));
@@ -444,6 +451,11 @@ fn read_within(source: &Source, codec: Option<&str>, halt: &Halt, bytes: u64, ti
     }
 }
 
+/// An MP4 file whose packets came before what says where they are.
+fn lacks_index(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(SymError::Unsupported("isomp4: missing moov atom")))
+}
+
 fn nanoseconds(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -451,8 +463,9 @@ fn nanoseconds(since: Instant) -> u64 {
 /// A stream for `read_all`.
 struct Bounded {
     inner: StreamReader,
-    /// Bytes it may still take.
-    left: u64,
+    may_seek: bool,
+    /// Bytes that `read_all` may still take.
+    left: Arc<AtomicU64>,
     until: Instant,
     /// Nanoseconds spent in the reader since `read_all` looked last.
     waited: Arc<AtomicU64>,
@@ -461,12 +474,13 @@ struct Bounded {
 impl std::io::Read for Bounded {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let began = Instant::now();
-        if self.left == 0 || began >= self.until {
+        let left = self.left.load(Ordering::Relaxed);
+        if left == 0 || began >= self.until {
             return Err(std::io::Error::other("the stream is too long"));
         }
-        let most = usize::try_from(self.left).unwrap_or(usize::MAX).min(out.len());
+        let most = usize::try_from(left).unwrap_or(usize::MAX).min(out.len());
         let n = self.inner.read(&mut out[..most])?;
-        self.left -= n as u64;
+        self.left.fetch_sub(n as u64, Ordering::Relaxed);
         self.waited.fetch_add(nanoseconds(began), Ordering::Relaxed);
         Ok(n)
     }
@@ -480,7 +494,7 @@ impl std::io::Seek for Bounded {
 
 impl MediaSource for Bounded {
     fn is_seekable(&self) -> bool {
-        self.inner.is_seekable()
+        self.may_seek && self.inner.is_seekable()
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -767,6 +781,11 @@ pub mod tests {
     /// An MP4 file with `packets` packets of silence, 9 bytes each at its end, as HE-AAC comes: the container
     /// names 44.1 kHz, and the core has half of that (1024 frames a packet).
     pub fn he_aac(packets: u32) -> Vec<u8> {
+        mp4(packets, SILENCE.len(), true, false)
+    }
+
+    /// As above with packets of so many bytes, also as AAC-LC, and with its index behind the packets.
+    pub fn mp4(packets: u32, size: usize, is_he: bool, is_index_last: bool) -> Vec<u8> {
         fn atom(name: &[u8], body: &[&[u8]]) -> Vec<u8> {
             let body = body.concat();
             [&(body.len() as u32 + 8).to_be_bytes(), name, &body].concat()
@@ -775,9 +794,11 @@ pub mod tests {
         fn table(name: &[u8], words: &[u32]) -> Vec<u8> {
             atom(name, &[&[0; 4], &words.iter().flat_map(|word| word.to_be_bytes()).collect::<Vec<_>>()])
         }
-        let duration = packets * 2048;
-        // the last two bytes before 0x06 say AAC-LC, 22,050 Hz, stereo
-        let descriptor = [0x03, 25, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, 0x13, 0x90, 0x06, 1, 2];
+        let frames = if is_he { 2048 } else { 1024 };
+        let duration = packets * frames;
+        // AAC-LC in stereo, 22,050 or 44,100 Hz
+        let [core, stereo] = if is_he { [0x13, 0x90] } else { [0x12, 0x10] };
+        let descriptor = [0x03, 25, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, core, stereo, 0x06, 1, 2];
         let sound = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &[0; 8], &[0, 2, 0, 16, 0, 0, 0, 0], &(44_100_u32 << 16).to_be_bytes()].concat();
         let mp4a = atom(b"mp4a", &[&sound, &atom(b"esds", &[&[0; 4], &descriptor])]);
         let kind = atom(b"ftyp", &[b"M4A \0\0\0\0M4A mp42"]);
@@ -786,9 +807,9 @@ pub mod tests {
                 b"stbl",
                 &[
                     &atom(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &mp4a]),
-                    &table(b"stts", &[1, packets, 2048]),
+                    &table(b"stts", &[1, packets, frames]),
                     &table(b"stsc", &[1, 1, packets, 1]),
-                    &table(b"stsz", &[SILENCE.len() as u32, packets]),
+                    &table(b"stsz", &[size as u32, packets]),
                     &table(b"stco", &[1, place]),
                 ],
             );
@@ -800,8 +821,137 @@ pub mod tests {
             (movie[2], movie[3], movie[4], movie[5], movie[23]) = (44_100, duration, 0x1_0000, 0x100_0000, 2);
             atom(b"moov", &[&table(b"mvhd", &movie), &atom(b"trak", &[&table(b"tkhd", &track), &media])])
         };
+        let mut packet = SILENCE.to_vec();
+        packet.resize(size, 0);
+        let sound = atom(b"mdat", &[&packet.repeat(packets as usize)]);
+        if is_index_last {
+            let place = kind.len() + 8;
+            return [kind, sound, index(place as u32)].concat();
+        }
         let place = kind.len() + index(0).len() + 8;
-        [kind, index(place as u32), atom(b"mdat", &[&SILENCE.repeat(packets as usize)])].concat()
+        [kind, index(place as u32), sound].concat()
+    }
+
+    /// A FLAC file with `blocks` blocks of 4096 frames in stereo at 44.1 kHz, 16 bits and not compressed.
+    fn flac(blocks: u8) -> Vec<u8> {
+        fn crc(bytes: &[u8], polynomial: u16, bits: u32) -> u16 {
+            let top = 1 << (bits - 1);
+            bytes.iter().fold(0, |sum, &byte| {
+                (0..8).fold(sum ^ (u16::from(byte) << (bits - 8)), |sum, _| if sum & top == 0 { sum << 1 } else { (sum << 1) ^ polynomial })
+            }) & (u16::MAX >> (16 - bits))
+        }
+        let frames = u32::from(blocks) * 4096;
+        let mut out = b"fLaC\x80\0\0\x22\x10\0\x10\0\0\0\0\0\0\0".to_vec();
+        // 20 bits of rate, 3 of channels less one, 5 of bits less one, 36 of frames
+        out.extend_from_slice(&((44_100_u64 << 44) | (1 << 41) | (15 << 36) | u64::from(frames)).to_be_bytes());
+        out.extend_from_slice(&[0; 16]);
+        for block in 0..blocks {
+            assert!(block < 128, "a number of one byte");
+            let mut frame = vec![0xff, 0xf8, 0xc9, 0x18, block];
+            frame.push(crc(&frame, 0x07, 8) as u8);
+            for _ in 0..2 {
+                frame.push(0x02);
+                frame.extend((0..4096_u16).flat_map(|i| ((i % 100) * 100).to_be_bytes()));
+            }
+            frame.extend_from_slice(&crc(&frame, 0x8005, 16).to_be_bytes());
+            out.extend(frame);
+        }
+        out
+    }
+
+    fn served(data: &[u8]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        super::super::stream::tests::serve(Arc::new(data.to_vec()), true)
+    }
+
+    /// The frames of all packets, and how many of those there are.
+    fn read_through(source: &Source, codec: &str) -> Result<(usize, usize)> {
+        let (mut frames, mut packets) = (0, 0);
+        read_all(source, Some(codec), &Halt::default(), &mut |piece| {
+            frames += piece.stereo.len() / 2;
+            packets += usize::from(!piece.stereo.is_empty());
+            true
+        })?;
+        Ok((frames, packets))
+    }
+
+    #[test]
+    fn a_whole_stream_is_fetched_only_once() {
+        // more than `BEHIND` each, so that nobody can go back to the start without another request
+        let files = [
+            ("HE-AAC", "MP4A.40.5", mp4(3000, 1000, true, false), (3000 * 1024, 3000)),
+            ("AAC-LC", "MP4A.40.2", mp4(3000, 1000, false, false), (3000 * 1024, 3000)),
+            ("FLAC", "FLAC", flac(120), (120 * 4096, 120)),
+        ];
+        for (name, codec, file, expected) in files {
+            assert!(file.len() > 3 * super::super::stream::BEHIND / 2, "{name}: {}", file.len());
+            let (url, requests) = served(&file);
+            assert_eq!(read_through(&Source::File(url), codec).unwrap(), expected, "{name}");
+            assert_eq!(requests.load(Ordering::Relaxed), 1, "{name}");
+        }
+
+        let file = mp4(3000, 1000, false, false);
+        let sound = file.len() - 3_000_000;
+        let parts = [&file[..sound], &file[sound..sound + 1_500_000], &file[sound + 1_500_000..]].map(served);
+        let [init, media @ ..] = parts.each_ref().map(|(url, _)| url.clone());
+        let segments = Source::Segments { init, media: media.into(), starts: vec![0.0, 34.8] };
+        assert_eq!(read_through(&segments, "MP4A.40.2").unwrap(), (3000 * 1024, 3000));
+        assert_eq!(parts.each_ref().map(|(_, requests)| requests.load(Ordering::Relaxed)), [1; 3]);
+
+        let (url, requests) = served(&[7; 5000]);
+        assert!(read_through(&Source::File(url), "MP4A.40.5").is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), 1, "what is no music");
+    }
+
+    #[test]
+    fn a_file_with_its_index_at_the_end_is_read_too() {
+        let (url, _) = served(&mp4(3000, 1000, true, true));
+        assert_eq!(read_through(&Source::File(url), "MP4A.40.5").unwrap(), (3000 * 1024, 3000));
+    }
+
+    #[test]
+    fn both_tries_share_the_bytes() {
+        let source = Source::File(served(&mp4(3000, 1000, true, true)).0);
+        let left = Arc::new(AtomicU64::new(MOST_BYTES));
+        let (reader, hint, _) = locate(&source, None, 0.0, |plan| {
+            let inner = StreamReader::start_aside(plan);
+            inner.ready()?;
+            Ok(Box::new(Bounded { inner, may_seek: true, left: left.clone(), until: Instant::now() + PATIENCE, waited: Arc::default() }))
+        })
+        .unwrap();
+        let mut song = Song::open(reader, &hint).unwrap();
+        while !matches!(song.next().unwrap(), Next::End) {}
+        let of_the_second = MOST_BYTES - left.load(Ordering::Relaxed);
+
+        let read = |bytes| read_within(&source, None, &Halt::default(), bytes, PATIENCE, &mut |_| true);
+        assert!(read(of_the_second + 1).is_err());
+        assert!(read(of_the_second + 100_000).is_ok());
+    }
+
+    #[test]
+    fn both_tries_share_the_time() {
+        use std::io::{Read as _, Write as _};
+        let (file, listener) = (mp4(200, 1000, true, true), std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let source = Source::File(format!("http://127.0.0.1:{}/t", listener.local_addr().unwrap().port()));
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let _ = s.read(&mut [0; 4096]);
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len()).as_bytes());
+                let _ = s.write_all(&file);
+            }
+        });
+        let read = |time, worked: &mut Duration| {
+            read_within(&source, None, &Halt::default(), MOST_BYTES, time, &mut |piece| {
+                *worked += piece.worked;
+                true
+            })
+        };
+        let mut worked = Duration::ZERO;
+        assert!(read(Duration::from_secs(1), &mut worked).is_err());
+        let began = Instant::now();
+        read(PATIENCE, &mut worked).unwrap();
+        // neither wait for the server is work
+        assert!(began.elapsed() - worked >= Duration::from_millis(1100), "{worked:?} of {:?}", began.elapsed());
     }
 
     #[test]

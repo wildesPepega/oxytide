@@ -41,7 +41,7 @@ pub fn warm(source: &Source) {
     }
 }
 #[cfg(test)]
-pub use decode::tests::{he_aac as test_he_aac, pieces as test_pieces, wav as test_wav};
+pub use decode::tests::{he_aac as test_he_aac, mp4 as test_mp4, pieces as test_pieces, wav as test_wav};
 #[cfg(test)]
 pub use stream::tests::{break_off as test_broken_server, hush as test_silent_server, serve as test_server, NOBODY as TEST_NOBODY};
 use decode::Feed;

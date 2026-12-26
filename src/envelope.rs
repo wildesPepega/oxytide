@@ -1325,6 +1325,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_ends_the_second_try() {
+        let file = audio::test_mp4(3000, 1000, true, true);
+        // the packets have begun, and their index does not come
+        let (url, asked, gone) = audio::test_silent_server(Some((file.len(), file[..200_000].to_vec())));
+        let mut loader = Loader::default();
+        loader.load(7, Source::File(url), None, 139.0);
+        asked.recv_timeout(Duration::from_secs(20)).unwrap();
+        asked.recv_timeout(Duration::from_secs(20)).expect("a second try");
+        assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()), "the first one is over");
+        let halt = loader.run.as_ref().unwrap().halt.clone();
+        loader.stop();
+        assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()));
+        assert_ends_soon(&halt);
+    }
+
+    #[test]
+    fn a_waveform_costs_one_request() {
+        let load_mp4 = |is_index_last| {
+            let (url, requests) = audio::test_server(Arc::new(audio::test_mp4(3000, 1000, true, is_index_last)), true);
+            let (_, values) = done(load(Source::File(url), 139.0));
+            assert_eq!(values.len(), 13_931);
+            requests.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(load_mp4(false), 1);
+        // the first try, and the file twice
+        assert_eq!(load_mp4(true), 3);
+    }
+
+    #[test]
     fn a_result_nobody_has_taken_goes_with_the_stop() {
         let mut loader = Loader::default();
         loader.load(7, served(audio::test_wav(44_100, 1.0)), None, 1.0);
