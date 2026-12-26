@@ -879,7 +879,7 @@ settings
 
     #[test]
     fn flood_has_its_own_detail_view() {
-        for width in [1440.0, 480.0] {
+        for width in [1440.0, 700.0, 480.0] {
             let drawing = flood().detail.drawing(width);
             for element in [Element::Relief, Element::Timeline, Element::Levels, Element::Close, Element::Controls] {
                 assert!(has(drawing, &|piece| piece.element == element), "{element:?} at {width}");
@@ -890,7 +890,7 @@ settings
 
     #[test]
     fn everything_in_floods_detail_view_has_room() {
-        for (w, h) in [(480.0, 300.0), (639.0, 300.0), (640.0, 300.0), (700.0, 500.0), (960.0, 600.0), (1440.0, 900.0), (1920.0, 1080.0), (3840.0, 2160.0)] {
+        for (w, h) in [(480.0, 300.0), (639.0, 300.0), (640.0, 300.0), (640.0, 400.0), (700.0, 500.0), (899.0, 600.0), (900.0, 600.0), (960.0, 600.0), (1440.0, 900.0), (1920.0, 1080.0), (3840.0, 2160.0)] {
             let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
             for (name, rect) in place(&flood().detail, w, h, 0.0, false) {
                 assert!(rect.width() >= 1.0 && rect.height() >= 1.0, "{w} × {h}: {name} is {rect:?}");

@@ -1481,7 +1481,7 @@ pub mod tests {
 
     #[test]
     fn the_titles_of_the_queue_stay_above_the_buttons() {
-        for window in [vec2(480.0, 300.0), vec2(640.0, 300.0), vec2(640.0, 400.0), vec2(700.0, 500.0), vec2(1440.0, 900.0)] {
+        for window in [vec2(480.0, 300.0), vec2(640.0, 300.0), vec2(640.0, 400.0), vec2(700.0, 500.0), vec2(899.0, 600.0), vec2(900.0, 600.0), vec2(1440.0, 900.0)] {
             let mut test = flood(window);
             test.app.now_open = true;
             test.step = 1.0 / 60.0;

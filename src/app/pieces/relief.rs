@@ -302,7 +302,7 @@ pub mod tests {
 
     #[test]
     fn no_cover_lies_behind_floods_title_row() {
-        for window in [vec2(480.0, 300.0), vec2(640.0, 400.0), vec2(720.0, 300.0), vec2(700.0, 500.0), WINDOW] {
+        for window in [vec2(480.0, 300.0), vec2(640.0, 400.0), vec2(720.0, 300.0), vec2(700.0, 500.0), vec2(899.0, 600.0), vec2(900.0, 600.0), WINDOW] {
             let mut test = flood(window);
             for id in 1..=4 {
                 load(&mut test, id, 750);

@@ -530,14 +530,17 @@ pub mod tests {
     #[test]
     fn nothing_in_floods_title_row_is_cut() {
         // The second is an interface size of 200 % in the smallest window.
-        for window in [vec2(480.0, 300.0), vec2(639.0, 420.0), vec2(640.0, 300.0), vec2(700.0, 500.0), vec2(960.0, 600.0), vec2(1440.0, 300.0), WINDOW, vec2(1920.0, 1080.0), vec2(3840.0, 2160.0)] {
+        for window in [vec2(480.0, 300.0), vec2(639.0, 420.0), vec2(640.0, 300.0), vec2(640.0, 400.0), vec2(700.0, 500.0), vec2(899.0, 600.0), vec2(900.0, 600.0), vec2(960.0, 600.0), vec2(1440.0, 300.0), WINDOW, vec2(1920.0, 1080.0), vec2(3840.0, 2160.0)] {
             for title in ["Song 2", "A very long title that no window in the world has enough room for, not even this one"] {
                 let mut test = flood(window);
                 test.app.current.as_mut().unwrap().title = title.into();
                 let drawn = open(test).frame(vec![]);
                 let mut texts = vec![title, "Queue", "Song", icons::ARROWS_IN_SIMPLE, icons::PLAY];
                 if window.x >= 640.0 {
-                    texts.extend(["Artist 2", "Text", "Credits"]);
+                    texts.push("Artist 2");
+                }
+                if window.x >= 900.0 {
+                    texts.extend(["Text", "Credits"]);
                 }
                 for text in texts {
                     let (rect, clip) = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
@@ -552,22 +555,33 @@ pub mod tests {
     }
 
     #[test]
-    fn floods_title_is_whole_where_it_can_be() {
-        for (window, title, sizes) in [
-            (WINDOW, "Midnight Drive", 30.0..=36.0),
-            (vec2(700.0, 500.0), "Midnight Drive", 16.0..=32.0),
-            (vec2(480.0, 300.0), "Midnight", 24.0..=24.0),
-            (vec2(1440.0, 900.0), "The Loneliest Lighthouse Keeper in the Northern Sea", 24.0..=32.0),
+    fn floods_title_is_never_smaller_than_the_artist() {
+        const SHORT: &str = "Midnight Skyline";
+        const LONG: &str = "A Very Long Title That No Window in the World Has Enough Room For (Extended 20th Anniversary Remaster)";
+        // The size of the title, and whether there is room for the artist and for all of the short title.
+        for (window, wanted, has_artist, is_whole) in [
+            (vec2(480.0, 300.0), 24.0, false, false),
+            (vec2(639.0, 400.0), 24.0, false, true),
+            (vec2(640.0, 400.0), 24.0, true, true),
+            (vec2(700.0, 500.0), 24.0, true, true),
+            (vec2(899.0, 600.0), 24.0, true, true),
+            (vec2(900.0, 600.0), 34.0, true, true),
+            (WINDOW, 34.0, true, true),
         ] {
-            let mut test = flood(window);
-            test.app.current.as_mut().unwrap().title = title.into();
-            let drawn = open(test).frame(vec![]);
-            let galley = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
-                Shape::Text(shape) if shape.galley.text() == title => Some(shape.galley.clone()),
-                _ => None,
-            }).unwrap_or_else(|| panic!("{window:?}: no title"));
-            let size = galley.job.sections[0].format.font_id.size;
-            assert!(!galley.elided && sizes.contains(&size), "{window:?}, {title}: {size}, cut: {}", galley.elided);
+            for title in [SHORT, LONG] {
+                let mut test = flood(window);
+                test.app.current.as_mut().unwrap().title = title.into();
+                let drawn = open(test).frame(vec![]);
+                let line = |text: &str| drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Text(shape) if shape.galley.text() == text => Some((shape.galley.job.sections[0].format.font_id.size, shape.galley.elided)),
+                    _ => None,
+                });
+                let (size, is_cut) = line(title).unwrap_or_else(|| panic!("{window:?}: no title"));
+                let artist = line("Artist 2").map(|(size, _)| size);
+                assert_eq!((size, artist.is_some()), (wanted, has_artist), "{window:?}, {title}");
+                assert!(artist.is_none_or(|artist| artist < size), "{window:?}, {title}: {size} above {artist:?}");
+                assert!(title != SHORT || is_cut != is_whole, "{window:?}: the short title, cut: {is_cut}");
+            }
         }
     }
 

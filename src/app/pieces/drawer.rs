@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn nothing_is_lost_in_flood() {
-        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(480.0, 300.0)] {
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(640.0, 400.0), vec2(480.0, 300.0)] {
             assert_eq!(missed(|| flood(window)), [""; 0], "{window:?}");
             let mut test = flood(window);
             open_detail(&mut test);
@@ -641,10 +641,10 @@ mod tests {
 
     #[test]
     fn the_words_of_a_song_have_one_name_in_a_view() {
-        for (window, is_flood, name, other) in [(WINDOW, true, "Text", "Lyrics"), (vec2(480.0, 300.0), true, "Text", "Lyrics"), (WINDOW, false, "Lyrics", "Text")] {
+        for (window, is_flood, name, other) in [(WINDOW, true, "Text", "Lyrics"), (vec2(899.0, 600.0), true, "Text", "Lyrics"), (vec2(640.0, 400.0), true, "Text", "Lyrics"), (vec2(480.0, 300.0), true, "Text", "Lyrics"), (WINDOW, false, "Lyrics", "Text")] {
             let mut test = if is_flood { flood(window) } else { smallest() };
             open_detail(&mut test);
-            if window.x < 640.0 || !is_flood {
+            if window.x < 900.0 || !is_flood {
                 let count = settled(&mut test).texts(other).len();
                 let menu = choose(&mut test, MORE);
                 assert!(menu.containing(name).len() == 1 && menu.texts(other).len() == count, "{window:?}, {is_flood}: the menu");
@@ -654,7 +654,7 @@ mod tests {
             let drawn = settled(&mut test);
             let left = panel(&drawn).left();
             let in_drawer = |text: &str| drawn.texts(text).iter().filter(|text| text.left() > left && text.top() < 60.0).count();
-            assert!(in_drawer(name) >= 1 && in_drawer(other) == 0 || window.x < 640.0 && in_drawer(name) >= 1, "{window:?}, {is_flood}: the drawer");
+            assert!(in_drawer(name) >= 1 && in_drawer(other) == 0 || window.x < 900.0 && in_drawer(name) >= 1, "{window:?}, {is_flood}: the drawer");
         }
     }
 

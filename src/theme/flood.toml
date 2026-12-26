@@ -128,16 +128,23 @@ foot     foot     foot     foot
 """
 
 [detail.names]
-rows = ["44", "auto"]
+rows = ["auto", "auto"]
 layout = """
 title
 artist
 """
 
+[detail.names-small]
+rows = ["auto", "auto"]
+valign = "center"
+layout = """
+title-small
+artist
+"""
+
 [detail.title]
 font = "display"
-size = "fit"
-valign = "end"
+size = 34
 color = "light"
 
 [detail.title-small]
@@ -167,6 +174,16 @@ valign = "center"
 style = "plain"
 valign = "center"
 buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue"]
+
+[[detail.narrow]]
+below = 900
+columns = ["1fr", "auto", "auto"]
+layout = """
+names-small levels   close
+relief      relief   relief
+timeline    timeline timeline
+foot        foot     foot
+"""
 
 [[detail.narrow]]
 below = 640
