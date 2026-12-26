@@ -176,9 +176,8 @@ impl Halt {
         self.0.stop.load(Ordering::Relaxed)
     }
 
-    /// Start downloading, unless it was stopped before.
-    fn start(&self, plan: Plan) -> StreamReader {
-        let reader = StreamReader::start(plan);
+    /// Stops `reader` too, now if it was stopped before.
+    fn hold(&self, reader: StreamReader) -> StreamReader {
         if let Ok(mut s) = self.0.stopper.lock() {
             *s = Some(reader.stopper());
         }
@@ -402,7 +401,7 @@ fn read_within(source: &Source, codec: Option<&str>, halt: &Halt, bytes: u64, ti
     let until = began + time;
     let waited = Arc::new(AtomicU64::new(0));
     let (reader, hint, _) = locate(source, codec, 0.0, |plan| {
-        let inner = halt.start(plan);
+        let inner = halt.hold(StreamReader::start_aside(plan));
         let asked = Instant::now();
         inner.ready().context("opening the stream")?;
         let waited = waited.clone();
@@ -502,7 +501,7 @@ impl Job {
     }
 
     fn open(&self, plan: Plan, status: &Status) -> Result<StreamReader> {
-        let reader = self.halt.start(plan);
+        let reader = self.halt.hold(StreamReader::start(plan));
         if self.stopped() {
             reader.stopper().stop();
         }
@@ -967,6 +966,37 @@ pub mod tests {
     }
 
     #[test]
+    fn skipping_on_a_dead_connection_leads_to_a_new_one() {
+        use super::super::stream::tests::{hush, replaced};
+        const CASE: &str = "OXYTIDE_TEST_SKIPPING";
+        const CASES: [&str; 4] = ["file", "file that began", "segments", "segments that began"];
+        let Ok(case) = std::env::var(CASE) else {
+            // other tests replace the client too, so each case has a process of its own
+            let run = |case| {
+                let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+                test.args(["--exact", "audio::decode::tests::skipping_on_a_dead_connection_leads_to_a_new_one"]).env(CASE, case);
+                test.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+            };
+            for (case, run) in CASES.map(|case| (case, run(case))) {
+                let output = run.wait_with_output().unwrap();
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && said.contains("1 passed"), "{case}: {said}");
+            }
+            return;
+        };
+        let (url, ..) = hush(case.ends_with("began").then(|| (1_000_000, vec![0; 1000])));
+        let source = if case.starts_with("file") { Source::File(url) } else { Source::Segments { init: url, media: vec![], starts: vec![] } };
+        let began = Instant::now();
+        while replaced() == 0 {
+            assert!(began.elapsed() < Duration::from_secs(20), "still the first client");
+            let (producer, _consumer) = rtrb::RingBuffer::new(1000);
+            let skipped = Feed::start(source.clone(), None, 0.0, 10.0, Arc::new(AtomicU32::new(44_100)), producer);
+            std::thread::sleep(Duration::from_millis(500));
+            drop(skipped);
+        }
+    }
+
+    #[test]
     fn waiting_for_the_server_is_no_work() {
         let data = wav(44_100, 1.0);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -989,7 +1019,8 @@ pub mod tests {
         })
         .unwrap();
         assert!(worked > Duration::ZERO);
-        assert!(began.elapsed() - worked >= Duration::from_millis(900), "{worked:?} of {:?}", began.elapsed());
+        // more than either pause alone; the first bytes may be decoded during the second one
+        assert!(began.elapsed() - worked >= Duration::from_millis(600), "{worked:?} of {:?}", began.elapsed());
     }
 
     #[test]

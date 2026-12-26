@@ -69,7 +69,9 @@ struct Shared {
     /// Signalled when the reader moved on or wants something else.
     moved: Notify,
     cancel: AtomicBool,
-    /// Signalled with `cancel`, for a download that waits for the server.
+    /// Whether `cancel` also ends a download that waits for the server.
+    hangs_up: bool,
+    /// Signalled with `cancel`, for `hangs_up`.
     cancelled: Notify,
 }
 
@@ -177,12 +179,25 @@ pub struct StreamReader {
 
 impl StreamReader {
     /// Start downloading; `ready` waits for the first answer.
+    ///
+    /// Stopped while the server says nothing, the download waits on until `Http::hear` gives up: whoever
+    /// skips sooner than that would otherwise never get away from a dead connection.
     pub fn start(plan: Plan) -> Self {
+        Self::begin(plan, false)
+    }
+
+    /// Like `start`, for a stream that does not play: stopped, it closes its connection at once.
+    pub fn start_aside(plan: Plan) -> Self {
+        Self::begin(plan, true)
+    }
+
+    fn begin(plan: Plan, hangs_up: bool) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             arrived: Condvar::new(),
             moved: Notify::new(),
             cancel: AtomicBool::new(false),
+            hangs_up,
             cancelled: Notify::new(),
         });
         let seekable = matches!(plan, Plan::File(_));
@@ -396,7 +411,7 @@ async fn download(plan: Plan, shared: Arc<Shared>) {
     };
     let result = tokio::select! {
         result = fetch => result,
-        () = shared.cancelled.notified() => Err("stopped".into()),
+        () = shared.cancelled.notified(), if shared.hangs_up => Err("stopped".into()),
     };
     let mut state = shared.lock();
     match result {
@@ -755,6 +770,11 @@ pub mod tests {
         (url, asked, gone)
     }
 
+    /// How often the client that all downloads of this process share has been replaced.
+    pub fn replaced() -> u64 {
+        Http::get().unwrap().nth
+    }
+
     fn until(what: &str, holds: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while !holds() {
@@ -856,11 +876,11 @@ pub mod tests {
     }
 
     #[test]
-    fn a_stopped_download_hangs_up_on_a_silent_server() {
+    fn a_stopped_download_aside_hangs_up_on_a_silent_server() {
         for is_file in [true, false] {
             for answer in [None, Some((MIB, data(1000).to_vec()))] {
                 let (url, asked, gone) = hush(answer);
-                let reader = StreamReader::start(if is_file { Plan::File(url) } else { Plan::Sequence(vec![url]) });
+                let reader = StreamReader::start_aside(if is_file { Plan::File(url) } else { Plan::Sequence(vec![url]) });
                 asked.recv_timeout(Duration::from_secs(20)).unwrap();
                 reader.stopper().stop();
                 // left alone, the download would be patient for five seconds

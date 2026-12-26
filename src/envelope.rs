@@ -899,9 +899,10 @@ mod tests {
         }
         let source = served(audio::test_wav(44_100, 20.0));
         let (began, before) = (Instant::now(), used());
-        assert!(whole_song(&source, None, 20.0, &Halt::default()).is_ok());
+        while used() - before < Duration::from_millis(50) {
+            assert!(whole_song(&source, None, 20.0, &Halt::default()).is_ok());
+        }
         let (used, wall) = (used() - before, began.elapsed());
-        assert!(used > Duration::from_millis(20), "{used:?} are too little to tell");
         assert!(used.as_secs_f64() <= 0.4 * wall.as_secs_f64(), "{used:?} of {wall:?}");
     }
 
