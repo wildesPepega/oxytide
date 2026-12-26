@@ -22,6 +22,7 @@ mod stage;
 mod text_nav;
 mod timeline;
 mod wall;
+mod waveforms;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
