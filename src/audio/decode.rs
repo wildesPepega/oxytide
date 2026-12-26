@@ -103,6 +103,8 @@ pub struct Status {
     finished: AtomicBool,
     /// Frames in the ring after the decoder's last write.
     filled: AtomicU64,
+    /// Frames put into the ring so far.
+    written: AtomicU64,
     /// The loudness the engine has not taken yet, and the second it begins at. One decoder's pieces follow
     /// each other, so there is never more than one here.
     measured: Mutex<Option<(f64, Vec<u8>)>>,
@@ -124,6 +126,11 @@ impl Status {
     /// ring is full, so a paused deck that is ready shows a full ring).
     pub fn filled(&self) -> u64 {
         self.filled.load(Ordering::Relaxed)
+    }
+
+    /// Frames put into the ring so far; once the decoder has failed there will be no more.
+    pub fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 
     fn hand_over(&self, meter: &mut Meter) {
@@ -583,6 +590,7 @@ impl Job {
             out.push(&stereo[from..], &mut self.ring, &self.halt.0.stop)?;
             let waiting = self.ring.buffer().capacity() - self.ring.slots();
             status.filled.store((waiting / 2) as u64, Ordering::Relaxed);
+            status.written.store(out.out_frames, Ordering::Relaxed);
             measure(&mut meter, packet_rate, start.max(0.0), &stereo[from..]);
             if let Some(meter) = meter.as_mut().filter(|m| m.finished() >= PER_SECOND) {
                 status.hand_over(meter);
@@ -621,6 +629,7 @@ impl Output {
     fn push(&mut self, stereo: &[f32], ring: &mut rtrb::Producer<f32>, stop: &AtomicBool) -> Result<()> {
         self.in_frames += (stereo.len() / 2) as u64;
         if self.resampler.is_none() {
+            self.out_frames += (stereo.len() / 2) as u64;
             return write(ring, stereo, stop);
         }
         self.pending.extend_from_slice(stereo);

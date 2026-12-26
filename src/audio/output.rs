@@ -416,7 +416,8 @@ impl Mixer {
 
 /// The open output: dropping it closes the stream.
 pub struct Output {
-    _stream: cpal::Stream,
+    /// `None` only in tests, see [`Listener`].
+    _stream: Option<cpal::Stream>,
     pub rate: u32,
     /// How the device takes its samples.
     pub format: cpal::SampleFormat,
@@ -473,7 +474,19 @@ impl Output {
         }?;
         stream.play().context("starting the output stream")?;
         log::info!("audio output opened: {config:?}, {format}");
-        Ok(Self { _stream: stream, rate, format, cmds: cmd_tx, events: ev_rx, volume, gate, broken, clock })
+        Ok(Self { _stream: Some(stream), rate, format, cmds: cmd_tx, events: ev_rx, volume, gate, broken, clock })
+    }
+
+    #[cfg(test)]
+    pub fn to_a_listener(rate: u32) -> (Self, Listener) {
+        let (cmds, cmd_rx) = rtrb::RingBuffer::new(64);
+        let (ev_tx, events) = rtrb::RingBuffer::new(64);
+        let (volume, gate) = (Arc::new(AtomicU32::new(1.0f32.to_bits())), Arc::new(AtomicBool::new(true)));
+        let clock = Arc::new(OutClock::default());
+        let eq = EqShared::new(crate::eq::EqSettings::default());
+        let mixer = Mixer::new(cmd_rx, ev_tx, volume.clone(), gate.clone(), EqChain::new(eq, rate), clock.clone());
+        let output = Self { _stream: None, rate, format: cpal::SampleFormat::F32, cmds, events, volume, gate, broken: Arc::default(), clock };
+        (output, Listener(mixer))
     }
 
     pub fn send(&mut self, cmd: MixCmd) {
@@ -481,6 +494,21 @@ impl Output {
         if self.cmds.push(cmd).is_err() {
             log::warn!("audio output is not taking commands");
         }
+    }
+}
+
+/// Stands in for a device.
+#[cfg(test)]
+pub struct Listener(Mixer);
+
+#[cfg(test)]
+impl Listener {
+    /// The next `frames` frames; how many of them were not silent.
+    pub fn hear(&mut self, frames: usize) -> usize {
+        self.0.commands();
+        let heard = (0..frames).filter(|_| self.0.frame() != [0.0; 2]).count();
+        self.0.publish();
+        heard
     }
 }
 

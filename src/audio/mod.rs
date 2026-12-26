@@ -172,7 +172,8 @@ pub enum AudioEv {
     Fed { is_fed: bool, ran_short: bool },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
-    Ended,
+    /// The song is over. `broke_off`: before its end, and an `Error` has said why.
+    Ended { broke_off: bool },
     OutputFailed,
     Error(String),
 }
@@ -694,7 +695,7 @@ impl Engine {
                             next => {
                                 self.next = next;
                                 self.cur = None;
-                                ev.send(AudioEv::Ended);
+                                ev.send(AudioEv::Ended { broke_off: false });
                             }
                         }
                     }
@@ -712,8 +713,11 @@ impl Engine {
         self.settle(ev);
         let Some(cur) = &mut self.cur else { return };
 
-        if let Some(e) = cur.feed.status.failed() {
-            let announced = cur.announce.is_none();
+        let announced = cur.announce.is_none();
+        let failed = cur.feed.status.failed();
+        // what has arrived of a song that has begun is still to be heard
+        let has_rest = announced && (self.paused || cur.played.load(Ordering::Relaxed) < cur.feed.status.written());
+        if let Some(e) = failed.clone().filter(|_| !has_rest) {
             // the next song, taken over by the engine itself (see `MixEv::Ended`)
             let followed = matches!(cur.announce, Some((true, ..)));
             self.cur = None;
@@ -722,7 +726,7 @@ impl Engine {
             ev.send(AudioEv::Error(format!("Playback failed: {e}")));
             if announced || followed {
                 // it broke off in the middle, or the song before has ended: the app goes on
-                ev.send(AudioEv::Ended);
+                ev.send(AudioEv::Ended { broke_off: announced });
             }
             return;
         }
@@ -791,7 +795,7 @@ impl Engine {
                     self.last_buffered = Instant::now();
                     #[allow(clippy::cast_precision_loss, reason = "a ring holds a few hundred thousand frames")]
                     let secs = cur.feed.status.filled() as f64 / f64::from(deck_rate);
-                    let now = (cur.id, secs, cur.feed.status.finished());
+                    let now = (cur.id, secs, cur.feed.status.finished() || failed.is_some());
                     // a full (or stalled) buffer says nothing: a long pause stays quiet
                     if buffer_news(self.told_buffer, now) {
                         self.told_buffer = Some(now);
@@ -1122,7 +1126,7 @@ mod envelope_tests {
     fn loudness_does_not_wake_a_hidden_window() {
         assert!(AudioEv::Envelope { track_id: 7, from: 0.0, values: vec![9; 100] }.is_quiet());
         assert!(AudioEv::Progress { position: 1.0, duration: 2.0 }.is_quiet());
-        assert!(!AudioEv::Paused(true).is_quiet() && !AudioEv::Ended.is_quiet());
+        assert!(!AudioEv::Paused(true).is_quiet() && !AudioEv::Ended { broke_off: false }.is_quiet());
     }
 
     #[test]
@@ -1285,6 +1289,260 @@ mod envelope_tests {
         engine.load(Request { source: Source::Local(saved), ..request(9, "") }, true, 0.0);
         engine.tell_fed(&tx);
         assert!(engine.fed);
+    }
+}
+
+/// The engine and its mixer, with a song whose server goes away in the middle.
+#[cfg(test)]
+mod broken_stream_tests {
+    use super::output::Listener;
+    use super::*;
+
+    const RATE: u32 = 44_100;
+    /// More than a ring holds.
+    const ARRIVES: f64 = 3.0;
+
+    struct Player {
+        engine: Engine,
+        listener: Listener,
+        tx: Events,
+        events: Receiver<AudioEv>,
+    }
+
+    fn request(track_id: u64, url: &str) -> Request {
+        let track = serde_json::from_value(serde_json::json!({ "id": track_id, "duration": 10 })).unwrap();
+        Request { source: Source::File(url.into()), codec: None, track, quality: String::new(), loudness: None }
+    }
+
+    fn breaks_off() -> String {
+        let wav = test_wav(RATE, 10.0);
+        test_broken_server(wav.len(), wav[..(ARRIVES * f64::from(RATE)) as usize * 4].to_vec())
+    }
+
+    fn good(seconds: f64) -> String {
+        test_server(Arc::new(test_wav(RATE, seconds)), true).0
+    }
+
+    fn nobody() -> String {
+        format!("http://{}/t", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap())
+    }
+
+    impl Player {
+        fn new() -> Self {
+            let transition = Transition { mode: transition::TransitionMode::Off, seconds: 0.0 };
+            let mut engine = Engine::new(1.0, String::new(), EqShared::new(crate::eq::EqSettings::default()), transition, Normalize::Off);
+            #[cfg(target_os = "linux")]
+            {
+                engine.rates.clock = Some((Some(server::Clock { default: RATE, allowed: Vec::new() }), Instant::now()));
+            }
+            let (output, listener) = Output::to_a_listener(RATE);
+            engine.output = Some(output);
+            let (tx, events) = mpsc::channel();
+            Self { engine, listener, tx: Events(tx), events }
+        }
+
+        /// Plays the song that breaks off for a second.
+        fn a_second_in() -> Self {
+            let mut player = Self::new();
+            player.engine.load(request(7, &breaks_off()), true, 0.0);
+            assert_eq!(player.until_told(), ["started 7"]);
+            let mut heard = 0;
+            player.until("a second was heard", |player| {
+                heard += player.listener.hear(441);
+                heard >= RATE as usize
+            });
+            player
+        }
+
+        /// The download has given up, and what had arrived waits in the ring.
+        fn given_up() -> Self {
+            let mut player = Self::a_second_in();
+            player.until_it_gives_up();
+            player
+        }
+
+        fn until_it_gives_up(&mut self) {
+            let status = self.engine.cur.as_ref().unwrap().feed.status.clone();
+            self.until("it gives up", |_| status.failed().is_some());
+        }
+
+        fn told(&mut self) -> Vec<String> {
+            self.engine.tick(&self.tx);
+            let name = |ev| match ev {
+                AudioEv::Started { track, .. } => Some(format!("started {}", track.id)),
+                AudioEv::Ended { broke_off: true } => Some("broke off".into()),
+                AudioEv::Ended { broke_off: false } => Some("ended".into()),
+                AudioEv::Error(_) => Some("error".into()),
+                AudioEv::PreloadFailed { track_id } => Some(format!("no {track_id}")),
+                _ => None,
+            };
+            self.events.try_iter().filter_map(name).collect()
+        }
+
+        #[track_caller]
+        fn until(&mut self, what: &str, mut holds: impl FnMut(&mut Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !holds(self) {
+                assert!(Instant::now() < deadline, "{what}");
+                assert_eq!(self.told(), [""; 0], "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[track_caller]
+        fn until_told(&mut self) -> Vec<String> {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let told = self.told();
+                if !told.is_empty() {
+                    return told;
+                }
+                assert!(Instant::now() < deadline, "nothing was told");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Listens until something is told; that and the seconds of music until then.
+        #[track_caller]
+        fn hear_on(&mut self) -> (Vec<String>, f64) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut heard = 0;
+            loop {
+                heard += self.listener.hear(441);
+                let told = self.told();
+                if !told.is_empty() {
+                    // the limiter looks ahead, so the last frames come a little later
+                    heard += self.listener.hear(441);
+                    return (told, heard as f64 / f64::from(RATE));
+                }
+                assert!(Instant::now() < deadline, "nothing was told after {heard} frames");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Neither a sound nor news for as long as it could take.
+        #[track_caller]
+        fn stays_quiet(&mut self) {
+            for _ in 0..200 {
+                assert_eq!(self.told(), [""; 0]);
+                assert_eq!(self.listener.hear(441), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn what_has_arrived_is_heard_before_a_song_is_given_up() {
+        let mut player = Player::given_up();
+        assert!(player.engine.cur.is_some());
+        let (told, heard) = player.hear_on();
+        assert_eq!(told, ["error", "broke off"]);
+        assert!((heard - (ARRIVES - 1.0)).abs() < 0.05, "{heard} s after the first");
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn the_next_song_does_not_begin_by_itself_when_one_breaks_off() {
+        let mut player = Player::a_second_in();
+        player.engine.preload(request(8, &good(5.0)));
+        player.until("the mixer has it", |player| player.engine.next.as_ref().is_some_and(|next| next.held.is_none()));
+        player.until_it_gives_up();
+        assert_eq!(player.hear_on().0, ["error", "broke off"]);
+        assert!(player.engine.next.is_none());
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn a_seek_or_another_song_takes_the_place_of_the_rest() {
+        let mut player = Player::given_up();
+        player.listener.hear(441);
+        player.engine.cur.as_mut().unwrap().req.source = Source::File(good(3.0));
+        handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
+        let (told, heard) = player.hear_on();
+        assert_eq!(told, ["ended"]);
+        assert!((heard - 2.0).abs() < 0.05, "{heard}");
+        player.stays_quiet();
+
+        let mut player = Player::given_up();
+        player.listener.hear(441);
+        player.engine.load(request(8, &good(2.0)), true, 0.0);
+        assert_eq!(player.hear_on().0, ["started 8"]);
+        assert_eq!(player.hear_on().0, ["ended"]);
+
+        // the server is still not there
+        let mut player = Player::given_up();
+        handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
+        assert_eq!(player.hear_on().0, ["error", "broke off"]);
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn a_paused_song_that_breaks_off_waits_for_play() {
+        let mut player = Player::a_second_in();
+        handle(AudioCmd::Pause, &mut player.engine, &player.tx);
+        // the ramp of the pause
+        player.listener.hear(1000);
+        player.until_it_gives_up();
+        player.stays_quiet();
+        handle(AudioCmd::Toggle, &mut player.engine, &player.tx);
+        let (told, heard) = player.hear_on();
+        assert_eq!(told, ["error", "broke off"]);
+        assert!((heard - (ARRIVES - 1.0)).abs() < 0.05, "{heard} s after the pause");
+
+        // with nothing left to hear
+        let mut player = Player::a_second_in();
+        handle(AudioCmd::Pause, &mut player.engine, &player.tx);
+        player.listener.hear(1000);
+        player.engine.cur.as_mut().unwrap().req.source = Source::File(nobody());
+        handle(AudioCmd::Seek(1.0), &mut player.engine, &player.tx);
+        player.until_it_gives_up();
+        player.stays_quiet();
+        handle(AudioCmd::Toggle, &mut player.engine, &player.tx);
+        assert_eq!(player.hear_on().0, ["error", "broke off"]);
+        player.stays_quiet();
+    }
+
+    #[test]
+    fn a_song_that_never_began_is_given_up_at_once() {
+        for play in [true, false] {
+            let mut player = Player::new();
+            player.engine.load(request(7, &nobody()), play, 0.0);
+            assert_eq!(player.until_told(), ["error"], "play: {play}");
+        }
+        let mut player = Player::a_second_in();
+        handle(AudioCmd::Pause, &mut player.engine, &player.tx);
+        player.engine.preload(request(8, &nobody()));
+        assert_eq!(player.until_told(), ["no 8"]);
+        assert!(player.engine.cur.is_some());
+    }
+
+    #[test]
+    fn a_song_was_not_broken_off_by_the_one_that_follows() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &good(1.0)), true, 0.0);
+        player.engine.preload(request(8, &nobody()));
+        assert_eq!(player.until_told(), ["started 7"]);
+        assert_eq!(player.hear_on().0, ["error", "ended"]);
+        player.stays_quiet();
+    }
+
+    /// A jam starts a song once enough of it, or all there is, waits in the buffer.
+    #[test]
+    fn nothing_more_comes_from_a_stream_that_broke_off() {
+        let mut player = Player::new();
+        let wav = test_wav(RATE, 10.0);
+        let url = test_broken_server(wav.len(), wav[..RATE as usize].to_vec());
+        player.engine.load(request(7, &url), false, 0.0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let secs = loop {
+            player.engine.tick(&player.tx);
+            let complete = player.events.try_iter().find_map(|ev| if let AudioEv::Buffered { secs, complete: true, .. } = ev { Some(secs) } else { None });
+            if let Some(secs) = complete {
+                break secs;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(secs > 0.1 && secs < 0.3, "{secs}");
     }
 }
 
