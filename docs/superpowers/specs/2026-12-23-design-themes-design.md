@@ -287,14 +287,17 @@ Settled while planning step 5:
 - Playback has priority, and this is what that means: the loader starts only
   while every stream that plays or is fetched ahead for the next song has 3 MiB
   waiting beyond the decoder, or all of its file. When one falls below 2 MiB,
-  the loader stops and closes its connection. It tries that song again when
-  playback is ahead again, three times at most.
+  the loader stops and closes its connection. It goes on when playback is ahead
+  again. After three such stops the song is left alone. A seek or a new song
+  also makes the loader wait, but does not count, because a stream that has only
+  begun says nothing about the connection.
 - The loader asks TIDAL for the lowest quality only. If that fails, it does not
   fall back to a better one, and it does not try that song again in this run.
-  It is one stream request per song, like the one the app sends when the pointer
-  rests on a song. If TIDAL refuses a request (429 or 403), nothing is asked for
-  during the next 15 minutes, and after a second refusal nothing for the rest of
-  the run.
+  Only a lost connection is different: the song is tried again after a minute,
+  up to three times. It is one stream request per song, like the one the app
+  sends when the pointer rests on a song. If TIDAL refuses a request (429 or
+  403), nothing is asked for during the next 15 minutes, and after a second
+  refusal nothing for the rest of the run, also after signing out.
 - The loader uses a quarter of one processor core. Songs longer than 20 minutes
   and songs without a length are not loaded.
 - On the queue level, saved songs in view are read from disk as well.

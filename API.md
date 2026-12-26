@@ -532,6 +532,16 @@ The timeline has three zoom levels:
 
 With *Motion* set to *Calm* in the settings, the front is straight, the blocks of the relief stay low and do not sway, and the waveform does not jump with the beat. The cover still turns with the mouse, the timeline still runs, and the view still opens from the front.
 
+The timeline shows the waveform of the whole song, also of songs you have never heard. For that, Oxytide loads the current song and the next one a second time in the lowest quality, about 3 MB each, measures how loud they are and throws the audio away. This happens in any view with a `timeline`, but only while you can see it:
+
+- It starts two seconds after a song, so skipping through songs loads nothing. It also waits until the music itself is loaded well ahead, and stops as soon as the music needs the connection.
+- Until the waveform is there, the part you have not heard is a thin line, or on *Queue* a plain block. It stays that way for songs longer than 20 minutes, and if TIDAL refuses the request.
+- Downloaded songs are read from disk. Offline, only those have a waveform ahead of the music.
+- Each song is drawn by its own loudness, so a quiet song uses the height as well as a loud one.
+- Oxytide keeps the waveforms of up to 200 songs until you quit.
+
+*Settings → Appearance → Waveform of the whole song* switches the loading off. The waveform then builds up while the song plays.
+
 What depends on your computer:
 
 - Without OpenGL 3.3 or OpenGL ES 3.0, Flood looks like Glass, in this view too.
@@ -545,7 +555,7 @@ What depends on your computer:
 It does not:
 
 - show lyrics word by word. TIDAL gives a time for each line only, so the whole sung line starts just right of the playhead.
-- know the waveform of a song before you have heard it. It builds up while the song plays, and the rest is a thin line, or on *Queue* a plain block. Oxytide keeps the waveforms of up to 200 songs until you quit.
+- load the waveforms of songs further back in the queue than the next one. On *Queue* they are plain blocks, unless you have heard or downloaded them.
 - move the row on *Queue*. Only the cover of the current song takes a click.
 - play animated covers.
 
