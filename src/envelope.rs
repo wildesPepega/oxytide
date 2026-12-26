@@ -570,12 +570,15 @@ impl Store {
         self.trim(song);
     }
 
-    pub fn set_whole(&mut self, song: u64, envelope: Envelope) {
+    /// Keeps what is known beyond the end of `envelope`.
+    pub fn set_whole(&mut self, song: u64, mut envelope: Envelope) {
+        if let Some((old, _)) = self.songs.remove(&song) {
+            self.bytes -= old.values.len();
+            envelope.values.extend(old.values.iter().skip(envelope.values.len()));
+        }
         self.uses += 1;
         self.bytes += envelope.values.len();
-        if let Some((old, _)) = self.songs.insert(song, (envelope, self.uses)) {
-            self.bytes -= old.values.len();
-        }
+        self.songs.insert(song, (envelope, self.uses));
         self.trim(song);
     }
 
@@ -778,6 +781,16 @@ mod tests {
         store.put(7, 0.5, &[255; 60]);
         assert!(store.has_whole(7));
         assert_eq!((store.get(7).expect("the song").values.len(), store.bytes), (110, 110));
+
+        // the end was heard before the load was done
+        let mut store = Store::default();
+        store.put(7, 0.0, &[255; 110]);
+        store.set_whole(7, whole(vec![128; 100]));
+        assert!(store.has_whole(7));
+        assert_eq!(store.get(7).expect("the song").values, [[128; 100].as_slice(), &[255; 10]].concat());
+        assert_eq!(store.bytes, 110);
+        store.put(7, 0.9, &[9; 15]);
+        assert_eq!(store.get(7).expect("the song").values, [[128; 100].as_slice(), &[9; 5], &[255; 5]].concat());
     }
 
     #[test]

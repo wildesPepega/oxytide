@@ -1521,6 +1521,29 @@ mod broken_stream_tests {
         player.stays_quiet();
     }
 
+    #[test]
+    fn a_song_that_breaks_off_in_a_crossfade_is_gone_after_it() {
+        let mut player = Player::new();
+        player.engine.transition = Transition { mode: transition::TransitionMode::Crossfade, seconds: 2.0 };
+        let wav = test_wav(RATE, 10.0);
+        // half a second of it is left when the fade begins
+        let url = test_broken_server(wav.len(), wav[..RATE as usize * 4 / 2 * 17].to_vec());
+        player.engine.load(request(7, &url), true, 0.0);
+        player.engine.preload(request(8, &good(5.0)));
+        assert_eq!(player.until_told(), ["started 7"]);
+        player.until("the mixer has the next one", |player| player.engine.next.as_ref().is_some_and(|next| next.held.is_none()));
+        assert_eq!(player.hear_on().0, ["started 8"]);
+        assert_eq!(player.engine.fading.len(), 1);
+        for _ in 0..210 {
+            player.listener.hear(441);
+            assert_eq!(player.told(), [""; 0]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(player.engine.fading.is_empty());
+        assert_eq!(player.hear_on().0, ["ended"]);
+        assert!(!player.engine.active());
+    }
+
     /// A jam starts a song once enough of it, or all there is, waits in the buffer.
     #[test]
     fn nothing_more_comes_from_a_stream_that_broke_off() {

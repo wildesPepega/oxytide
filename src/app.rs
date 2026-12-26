@@ -1631,6 +1631,7 @@ impl App {
         }
         if self.queue.is_empty() {
             // Not chosen to be heard at once: a list that waits to be played still comes.
+            self.stream_failures = 0;
             let start = self.start_among(tracks.len());
             return self.start_tracks(tracks, start, source);
         }
@@ -3084,6 +3085,7 @@ impl App {
         self.queue.clear();
         self.current = None;
         self.playing = false;
+        self.stream_failures = 0;
         self.waveforms.forget();
         self.audio.send(AudioCmd::Stop);
         self.discord.send(DiscordCmd::Clear);
@@ -7112,9 +7114,21 @@ mod tests {
     }
 
     #[test]
+    fn a_new_queue_and_a_new_user_have_all_tries() {
+        let mut evening = Evening::new(RepeatMode::All, 3);
+        assert_eq!(evening.broken(), 4);
+        evening.test.app.queue.clear();
+        evening.test.app.queue_all((1..=3).map(test_app::song).collect(), None);
+        assert_eq!(evening.broken(), 4);
+        evening.test.app.logout();
+        assert_eq!(evening.test.app.stream_failures, 0);
+    }
+
+    #[test]
     fn a_break_does_not_get_in_the_way_of_another_song() {
         let mut evening = Evening::new(RepeatMode::Off, 5);
         evening.starts(1, false);
+        evening.say(vec![AudioEv::Error("Playback failed: gone".into())]);
         evening.test.app.queue_jump(3);
         evening.asked.try_iter().for_each(drop);
         evening.say(vec![AudioEv::Ended { broke_off: true }]);

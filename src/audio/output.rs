@@ -389,11 +389,14 @@ impl Mixer {
             }
         }
         if let Some(old) = &mut self.fading {
-            if old.ring.slots() >= 2 && !old.faded_out() {
+            if !old.faded_out() {
+                // also without anything to play: a deck whose stream broke off never says that it is finished
                 let g = old.gain() * old.level;
-                mix[0] += old.ring.pop().unwrap_or(0.0) * g;
-                mix[1] += old.ring.pop().unwrap_or(0.0) * g;
-                old.played.fetch_add(1, Ordering::Relaxed);
+                if old.ring.slots() >= 2 {
+                    mix[0] += old.ring.pop().unwrap_or(0.0) * g;
+                    mix[1] += old.ring.pop().unwrap_or(0.0) * g;
+                    old.played.fetch_add(1, Ordering::Relaxed);
+                }
             }
             if old.faded_out() || old.drained() {
                 if let Some(old) = self.fading.take() {
