@@ -281,8 +281,9 @@ Settled while planning step 5:
 - A quiet beginning says little about the rest of a song. Until the whole
   waveform is there, the reference is therefore at least 0.25 at first, and this
   lower bound sinks to 0.02 over the first minute of known values.
-- When the reference moves or the whole waveform arrives, the bars glide to their
-  new heights in about a second.
+- When the whole waveform arrives, or the reference moves far at once, the bars
+  glide to their new heights in about a second. Smaller moves of the reference
+  ask for no frames of their own and use the ones that are drawn anyway.
 - Playback has priority, and this is what that means: the loader starts only
   while every stream that plays or is fetched ahead for the next song has 3 MiB
   waiting beyond the decoder, or all of its file. When one falls below 2 MiB,

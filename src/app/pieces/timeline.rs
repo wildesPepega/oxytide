@@ -189,9 +189,6 @@ impl App {
             return;
         };
         let last = last.filter(|_| !self.stage.opens);
-        if last.is_none() {
-            self.stage.waves.clear();
-        }
         self.step_timeline(ctx, piece, area, has_relief, last);
         self.stage.moves |= self.stage.live > 0.0 && self.motion_amount() > 0.0;
         if !has_relief {
@@ -411,6 +408,8 @@ impl App {
         let behind_lyrics = lerp(1.0..=0.5, smoothstep(0.55, 0.8, nearness));
         let (ctx, mut glides) = (painter.ctx(), false);
         let (dt, pass) = (ui::glide_time(ctx), ctx.cumulative_pass_nr());
+        // a frame of the slow pace counts whole here, a long rest does not
+        let passed = ctx.input(|input| input.unstable_dt).min(0.2);
         for (place, span) in scene.axis.spans.iter().enumerate() {
             let reach = scene.reach(&self.stage.view, span);
             if reach.max < area.left() || reach.min > area.right() {
@@ -431,7 +430,7 @@ impl App {
             let (wave, drawn_in) = self.stage.waves.entry(span.id).or_insert_with(|| (Wave::new(envelope), pass));
             // the queue can have a song twice
             if std::mem::replace(drawn_in, pass) != pass {
-                glides |= wave.step(envelope, dt);
+                glides |= wave.step(envelope, dt, passed);
             }
             let is_over = wave.is_settled() && envelope.is_some_and(Envelope::has_before);
             let bars = bars(span, envelope.map(|envelope| (envelope, *wave)), view, &scene.now, scene.zooms, -width, area.width(), is_current);
@@ -492,11 +491,21 @@ impl App {
                 draw_text(painter, galley, at, ink.gamma_multiply(far));
             }
         }
-        self.stage.waves.retain(|_, (_, drawn_in)| *drawn_in == pass);
         if glides {
             self.stage.moves = true;
             ui::repaint_in(ctx, Duration::ZERO);
         }
+    }
+
+    /// Ends the glides of the songs that were not drawn in this pass: all of them, if the window is gone.
+    pub(in crate::app) fn tidy_waves(&mut self, pass: Option<u64>) {
+        self.stage.waves.retain(|song, (_, drawn_in)| {
+            let is_drawn = pass == Some(*drawn_in);
+            if !is_drawn {
+                self.envelopes.forget_before(*song);
+            }
+            is_drawn
+        });
     }
 
     fn draw_playhead(&self, painter: &Painter, scene: &Scene, bounds: &Bounds, inks: &Inks) {
@@ -1391,6 +1400,95 @@ pub mod tests {
         assert!(tallest(&last) > 1.4 * half && tallest(&first) < half, "{} to {}", tallest(&first), tallest(&last));
         assert!(!test.app.envelopes.get(2).unwrap().has_before());
         assert_eq!(heights(&test.frame(vec![])), last);
+    }
+
+    /// A minute on the song level with Calm, each frame when it was asked for, and a second of a quiet song heard in
+    /// each second: how many frames, and the greatest change of the highest bar in one of them.
+    fn calm_minute(is_known: bool) -> (usize, f32) {
+        let mut test = on(Some(Level::Song), ALONE);
+        (test.app.cfg.motion, test.app.playing) = (Motion::Calm, true);
+        if is_known {
+            test.app.envelopes.set_whole(2, Envelope::whole(vec![value(0.02); 20_000]).unwrap());
+        } else {
+            test.app.envelopes.put(2, 20.0, &[value(0.02); 100]);
+        }
+        frames(&mut test, 400);
+        let y = at(&test, 0.0).y;
+        let (mut heard, mut count, mut last, mut most) = (21, 0, None, 0.0_f32);
+        let mut time = 0.0;
+        while time < 60.0 {
+            if time > f64::from(heard - 20) {
+                test.app.envelopes.put(2, f64::from(heard), &[value(0.02); 100]);
+                heard += 1;
+            }
+            test.app.position_at = Instant::now();
+            let drawn = test.frame(vec![]);
+            let bars = strips(&drawn).into_iter().map(|(rect, _)| rect).filter(|rect| rect.height() < 240.0 && rect.width() < 4.0 && (rect.center().y - y).abs() < 0.6);
+            let highest = bars.map(|bar| bar.height()).fold(0.0, f32::max);
+            most = most.max(last.replace(highest).map_or(0.0, |last: f32| (last - highest).abs()));
+            count += 1;
+            test.step = drawn.repaint.as_secs_f64().max(1.0 / 60.0);
+            time += test.step;
+        }
+        (count, most)
+    }
+
+    #[test]
+    fn a_song_that_is_only_heard_asks_for_no_more_frames_with_calm() {
+        let ((known, _), (heard, step)) = (calm_minute(true), calm_minute(false));
+        assert!((200..500).contains(&known) && heard <= known, "{heard} instead of {known}");
+        assert!((0.1..4.0).contains(&step), "{step}");
+    }
+
+    /// What was heard of the second song becomes the whole of it, and the glide has begun.
+    fn gliding(test: &mut TestApp) {
+        test.app.envelopes.put(2, 0.0, &[value(0.05); 2000]);
+        frames(test, 5);
+        test.app.envelopes.set_whole(2, Envelope::whole(vec![value(0.7); 20_000]).unwrap());
+        frames(test, 5);
+        assert!(has_before(test));
+    }
+
+    fn has_before(test: &mut TestApp) -> bool {
+        test.app.envelopes.get(2).expect("the song").has_before()
+    }
+
+    #[test]
+    fn a_glide_ends_with_the_view() {
+        let mut test = on(Some(Level::Song), VIEW);
+        gliding(&mut test);
+        test.app.now_open = false;
+        frames(&mut test, 3);
+        assert!(!has_before(&mut test) && test.app.stage.waves.is_empty(), "closed");
+
+        let mut test = on(Some(Level::Song), VIEW);
+        gliding(&mut test);
+        test.app.detach();
+        assert!(!has_before(&mut test), "the window is gone");
+
+        // the song is current no more, and far from what the level shows
+        let mut test = on(Some(Level::Lyrics), VIEW);
+        gliding(&mut test);
+        (test.app.queue_index, test.app.current, test.app.position) = (3, Some(song(4)), 100.0);
+        let left = (0..60).position(|_| {
+            test.frame(vec![]);
+            !test.app.stage.waves.contains_key(&2)
+        });
+        assert!(left.is_some_and(|frame| frame < 40) && !has_before(&mut test), "out of view: {left:?}");
+    }
+
+    #[test]
+    fn a_song_that_is_twice_in_the_queue_glides_once() {
+        let [once, twice] = [3, 2].map(|next| {
+            let mut test = on(Some(Level::Queue), VIEW);
+            test.app.queue[2] = song(next);
+            gliding(&mut test);
+            let glide: Vec<Wave> = (0..200).map(|_| { test.frame(vec![]); test.app.stage.waves[&2].0 }).collect();
+            assert!(!has_before(&mut test));
+            glide
+        });
+        assert!(once[0] != once[199]);
+        assert_eq!(once, twice);
     }
 
     #[test]

@@ -64,6 +64,9 @@ impl App {
     fn take_waveform(&mut self) {
         if let Some((song, envelope)) = self.waveforms.take(self.offline) {
             self.envelopes.set_whole(song, envelope);
+            if !self.stage.waves.contains_key(&song) {
+                self.envelopes.forget_before(song);
+            }
         }
     }
 
@@ -468,6 +471,26 @@ mod tests {
             assert_eq!(known(&test), [2, 3]);
             assert!(asked(&mut test).is_empty());
         }
+    }
+
+    #[test]
+    fn a_waveform_for_a_song_out_of_view_does_not_glide() {
+        let (mut test, _) = listening();
+        // so long that the next one is far away
+        test.app.queue[1].duration = 600;
+        (test.app.current, test.app.duration) = (Some(test.app.queue[1].clone()), 600.0);
+        test.app.stage.view.wish(Wish::Level(Level::Song));
+        know(&mut test, 2);
+        test.app.downloads.save(&short(3), &wav());
+        test.app.envelopes.put(3, 0.0, &[9; 100]);
+        for _ in 0..400 {
+            test.frame(vec![]);
+        }
+        assert!(!test.app.stage.waves.contains_key(&3));
+        pass(&mut test, 2.1);
+        until_idle(&mut test);
+        assert!(test.app.envelopes.has_whole(3) && !test.app.stage.waves.contains_key(&3));
+        assert!(!test.app.envelopes.get(3).unwrap().has_before());
     }
 
     #[test]

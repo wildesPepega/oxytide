@@ -26,6 +26,13 @@ const UNSEEN: f64 = 0.25;
 const ROW_HOLD: f64 = 4.0;
 /// How fast bars get to a new height, as [`share_of_way`] takes it.
 const RISE: f32 = 4.0;
+/// The same for changes that use the frames that come anyway: with 160 ms between them, none is seen as a step.
+const DRIFT: f32 = 1.0;
+/// Bars that are off by more than this share of their height glide. While the least reference sinks they stay
+/// behind by up to 0.07.
+const JUMPS: f32 = 0.15;
+/// Half a point of the highest bar.
+const THERE: f32 = 5e-3;
 /// The covers take the mouse above this [`View::far`]. A drag moves the row by its points divided by `far`,
 /// so never by more than twice its way.
 pub const TOUCHABLE_FAR: f32 = 0.5;
@@ -485,26 +492,30 @@ pub struct Bar {
 }
 
 /// The waveform of one song as it is drawn, on its way to what is known of it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wave {
     /// One over the RMS at full height, unless nothing is known.
     gain: Option<f32>,
     /// How much of the way from what was known before the whole song came to the whole.
     risen: f32,
     is_whole: bool,
+    /// On its way over a distance that would be seen as a jump.
+    glides: bool,
 }
 
 impl Wave {
     pub fn new(envelope: Option<&Envelope>) -> Self {
-        Self { gain: envelope.map(Self::goal), risen: 1.0, is_whole: envelope.is_some_and(Envelope::is_whole) }
+        Self { gain: envelope.map(Self::goal), risen: 1.0, is_whole: envelope.is_some_and(Envelope::is_whole), glides: false }
     }
 
     fn goal(envelope: &Envelope) -> f32 {
         1.0 / envelope.reference()
     }
 
-    /// Whether anything still glides.
-    pub fn step(&mut self, envelope: Option<&Envelope>, dt: f32) -> bool {
+    /// Whether it needs the next frame at once. Small changes only use the frames that come anyway.
+    ///
+    /// `dt` is the time of a glide, `passed` all the time since the last frame.
+    pub fn step(&mut self, envelope: Option<&Envelope>, dt: f32, passed: f32) -> bool {
         let Some(envelope) = envelope else {
             *self = Self::new(None);
             return false;
@@ -513,12 +524,20 @@ impl Wave {
             self.risen = 0.0;
         }
         self.is_whole = envelope.is_whole();
-        let (share, goal) = (share_of_way(RISE, dt.max(0.0)), Self::goal(envelope));
+        let goal = Self::goal(envelope);
         // a share of the goal, so that the end of the way is as near for a quiet song as for a loud one
         let mut gain = self.gain.map_or(1.0, |gain| gain / goal);
-        let moves = glide(&mut gain, 1.0, share) | glide(&mut self.risen, 1.0, share);
+        self.glides |= self.risen < 1.0 || (gain - 1.0).abs() > JUMPS;
+        let share = if self.glides { share_of_way(RISE, dt.max(0.0)) } else { share_of_way(DRIFT, passed.max(0.0)) };
+        for value in [&mut gain, &mut self.risen] {
+            *value += (1.0 - *value) * share;
+            if (1.0 - *value).abs() < THERE {
+                *value = 1.0;
+            }
+        }
         self.gain = Some(gain * goal);
-        moves
+        self.glides &= gain != 1.0 || self.risen != 1.0;
+        self.glides
     }
 
     pub fn is_settled(&self) -> bool {
@@ -582,6 +601,7 @@ mod tests {
     use crate::envelope::{value, Store};
 
     const WIDTH: f32 = 1440.0;
+    const FRAME: f32 = 1.0 / 60.0;
     /// Without a padding.
     const MARGINS: [f32; 2] = [46.08; 2];
 
@@ -1571,7 +1591,7 @@ mod tests {
         let mut last = [0.05 / 0.166, 0.0, 0.0];
         for frame in 0.. {
             assert!(frame < 180, "it never comes to rest");
-            let moves = wave.step(Some(envelope), 1.0 / 60.0);
+            let moves = wave.step(Some(envelope), FRAME, FRAME);
             let now = shares(&wave, envelope);
             assert!(now.iter().zip(last).all(|(now, last)| (now - last).abs() < 0.08), "frame {frame}: {last:?} to {now:?}");
             last = now;
@@ -1581,16 +1601,16 @@ mod tests {
         }
         assert!(wave.is_settled());
         assert!(last.iter().zip([0.06 / 0.7, 1.0, 1.0]).all(|(is, wanted)| (is - wanted).abs() < 0.01), "{last:?}");
-        assert!(!wave.step(Some(envelope), 1.0 / 60.0) && shares(&wave, envelope) == last);
+        assert!(!wave.step(Some(envelope), FRAME, FRAME) && shares(&wave, envelope) == last);
         // one that was never drawn otherwise has nowhere to come from
         assert_eq!(shares(&Wave::new(Some(envelope)), envelope), last);
 
         // nothing was known at all
         let mut wave = Wave::new(None);
-        assert!(!wave.step(None, 1.0 / 60.0));
+        assert!(!wave.step(None, FRAME, FRAME));
         store.forget_before(7);
         let envelope = store.get(7).unwrap();
-        assert!(wave.step(Some(envelope), 1.0 / 60.0) && shares(&wave, envelope).iter().all(|share| *share < 0.08));
+        assert!(wave.step(Some(envelope), FRAME, FRAME) && shares(&wave, envelope).iter().all(|share| *share < 0.08));
     }
 
     #[test]
@@ -1600,7 +1620,7 @@ mod tests {
         let after_half_a_second = |rate: u8| {
             let mut wave = wave;
             for _ in 0..rate / 2 {
-                assert!(wave.step(Some(envelope), 1.0 / f32::from(rate)));
+                assert!(wave.step(Some(envelope), 1.0 / f32::from(rate), 1.0 / f32::from(rate)));
             }
             shares(&wave, envelope)
         };
@@ -1616,13 +1636,29 @@ mod tests {
         let mut wave = Wave::new(Some(&envelope));
         let before = wave.share(&envelope, 5.0, 5.1).unwrap();
         envelope.put(10.0, &[value(0.8); 1000]);
-        assert!(wave.step(Some(&envelope), 1.0 / 60.0));
+        assert!(wave.step(Some(&envelope), FRAME, FRAME));
         let next = wave.share(&envelope, 5.0, 5.1).unwrap();
         assert!(next < before && before - next < 0.05, "{before} to {next}");
-        assert!((0..180).any(|_| !wave.step(Some(&envelope), 1.0 / 60.0)));
+        assert!((0..120).any(|_| !wave.step(Some(&envelope), FRAME, FRAME)), "it ends soon");
         assert!(close(wave.share(&envelope, 5.0, 5.1).unwrap(), 0.125));
         // a share of the height is never more than all of it
         assert!(wave.share(&envelope, 15.0, 15.1).unwrap() <= 1.0);
+    }
+
+    #[test]
+    fn a_small_change_asks_for_no_frame_and_makes_no_step() {
+        let mut envelope = Envelope::default();
+        envelope.put(0.0, &[value(0.3); 1000]);
+        let mut wave = Wave::new(Some(&envelope));
+        let mut last = wave.share(&envelope, 5.0, 5.1).unwrap();
+        envelope.put(10.0, &[value(0.34); 1000]);
+        for _ in 0..40 {
+            assert!(!wave.step(Some(&envelope), FRAME, 0.16));
+            let now = wave.share(&envelope, 5.0, 5.1).unwrap();
+            assert!((last - now).abs() < 0.025, "{last} to {now}");
+            last = now;
+        }
+        assert!((last - 0.3 / 0.34).abs() < 0.01, "{last}");
     }
 
     #[test]

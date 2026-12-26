@@ -160,6 +160,7 @@ impl App {
 
     /// Once a frame, whatever has been drawn: the detail view may have been closed.
     pub(in crate::app) fn tidy_stage(&mut self, ctx: &egui::Context) {
+        self.tidy_waves(Some(ctx.cumulative_pass_nr()));
         if !std::mem::take(&mut self.stage.is_painted) {
             self.stage.painter.free(&ctx.layer_painter(LayerId::background()));
         }

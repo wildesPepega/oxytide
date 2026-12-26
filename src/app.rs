@@ -2903,6 +2903,7 @@ impl App {
         self.cover_preview = None;
         self.cover3d = crate::cover3d::Cover3d::default();
         self.flooded = pieces::Flooded::default();
+        self.tidy_waves(None);
         let ladder = std::mem::take(&mut self.stage.ladder).in_new_window();
         self.stage = pieces::Stage::default();
         self.stage.ladder = ladder;
