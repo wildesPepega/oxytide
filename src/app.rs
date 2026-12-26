@@ -2829,6 +2829,13 @@ impl App {
         self.egui_ctx = Some(cc.egui_ctx.clone());
         crate::wake::set_window(Some(cc.egui_ctx.clone()));
         self.system.set_window(cc);
+        if let Some(gl) = &cc.gl {
+            // SAFETY: eframe has made the context current for this call
+            let renderer = unsafe { eframe::glow::HasContext::get_parameter_string(&**gl, eframe::glow::RENDERER) };
+            if crate::relief::is_software(&renderer) {
+                self.stage.ladder.stay_plain(&renderer);
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             self.surface = crate::activation::Surface::of(cc, cc);

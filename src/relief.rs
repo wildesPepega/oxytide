@@ -96,6 +96,23 @@ const PROOF: f64 = 10.0;
 pub const RETRY: f64 = 300.0;
 pub const LONGEST_RETRY: f64 = 3600.0;
 
+/// Parts of what OpenGL calls a renderer without a graphics card, in lower case. Windows' own "GDI Generic" is
+/// missing: it has OpenGL 1.1, with which egui does not start.
+const SOFTWARE: [&str; 7] = [
+    "llvmpipe",
+    "softpipe",
+    "swrast",
+    "software rasterizer",
+    "swiftshader",
+    "apple software renderer",
+    "microsoft basic render driver",
+];
+
+pub fn is_software(renderer: &str) -> bool {
+    let renderer = renderer.to_lowercase();
+    SOFTWARE.iter().any(|name| renderer.contains(name))
+}
+
 /// Which rung this graphics card can draw in time.
 #[derive(Default)]
 pub struct Ladder {
@@ -103,6 +120,8 @@ pub struct Ladder {
     /// Errors allow nothing better.
     best: Rung,
     is_flat: bool,
+    /// There is no graphics card behind this window.
+    is_software: bool,
     /// The last gaps, a 1 for a late one, and how many there are.
     late: u128,
     gaps: u32,
@@ -172,9 +191,18 @@ impl Ladder {
         }
     }
 
+    /// A software renderer could draw finer blocks in time, but takes several cores for them.
+    pub fn stay_plain(&mut self, renderer: &str) {
+        log::info!("the relief starts at Plain: {renderer} is a software renderer");
+        *self = Self { rung: Rung::Plain, best: Rung::Plain, is_software: true, ..Self::default() };
+    }
+
     /// For the next window, whose clock starts at 0. It has an OpenGL context of its own, so what went wrong in
     /// this one says nothing about it.
     pub fn in_new_window(mut self) -> Self {
+        if self.is_software {
+            return Self::default();
+        }
         if self.best != Rung::Fine && self.rung == self.best {
             let last = if self.is_flat { "a flat cover".to_owned() } else { format!("{:?}", self.rung) };
             log::info!("the relief goes from {last} to Fine: the window is a new one");
@@ -800,6 +828,68 @@ mod tests {
         assert_eq!(ladder.rung(), Some(Rung::Fine));
         let now = fall(&mut ladder, LATE, 1.0);
         retry(&mut ladder, 4.0 * RETRY, now);
+    }
+
+    #[test]
+    fn a_software_renderer_is_known_by_its_name() {
+        let software = [
+            "llvmpipe (LLVM 19.1.7, 256 bits)",
+            "zink Vulkan 1.4 (llvmpipe (LLVM 19.1.7, 256 bits) (MESA_LLVMPIPE))",
+            "softpipe",
+            "Software Rasterizer",
+            "SWRAST",
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+            "Google SwiftShader",
+            "Apple Software Renderer",
+            "D3D12 (Microsoft Basic Render Driver)",
+        ];
+        for renderer in software {
+            assert!(is_software(renderer), "{renderer}");
+        }
+        let cards = [
+            "NVIDIA GeForce RTX 4090/PCIe/SSE2",
+            "AMD Radeon Graphics (radeonsi, raphael_mendocino, LLVM 19.1.7, DRM 3.61)",
+            "Mesa Intel(R) UHD Graphics 620 (KBL GT2)",
+            "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0)",
+            "D3D12 (Intel(R) Iris(R) Xe Graphics)",
+            "Apple M2",
+            "",
+        ];
+        for renderer in cards {
+            assert!(!is_software(renderer), "{renderer}");
+        }
+    }
+
+    #[test]
+    fn a_software_renderer_never_tries_finer_blocks() {
+        let plain = || {
+            let mut ladder = Ladder::default();
+            ladder.stay_plain("llvmpipe");
+            ladder
+        };
+        let mut ladder = plain();
+        let mut now = 0.0;
+        for gap in [GOOD, LATE] {
+            now = frames(&mut ladder, 1000, gap, now) + LONGEST_RETRY;
+            ladder.opened(now);
+            assert_eq!(ladder.rung(), Some(Rung::Plain));
+        }
+        ladder.failed();
+        assert_eq!(ladder.rung(), None, "an error leaves the flat cover");
+        ladder.opened(now + LONGEST_RETRY);
+        assert_eq!(ladder.rung(), None);
+
+        // the renderer of the next window is judged anew
+        let mut next = plain().in_new_window();
+        assert_eq!(next.rung(), Some(Rung::Fine));
+        next.stay_plain("llvmpipe");
+        assert_eq!(next.rung(), Some(Rung::Plain));
+        let mut weak = Ladder::default();
+        fall(&mut weak, LATE, 0.0);
+        let mut weak = weak.in_new_window();
+        weak.stay_plain("llvmpipe");
+        weak.opened(LONGEST_RETRY);
+        assert_eq!(weak.rung(), Some(Rung::Plain));
     }
 
     #[test]
