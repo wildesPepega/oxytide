@@ -730,11 +730,12 @@ pub mod tests {
         let find = |test: &mut TestApp, text| *test.frame(vec![]).texts(text).iter().max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
         for (name, album) in [("Song 2", true), ("Artist 2", false)] {
             let mut test = open(glass());
-            let name = find(&mut test, name).center();
-            assert!(name.y < 780.0);
-            assert!(!test.press(name, PointerButton::Secondary).contains("Add to queue"));
+            let at = find(&mut test, name).center();
+            assert!(at.y < 780.0);
+            assert_eq!(test.press(at, PointerButton::Secondary).contains("Add to queue"), album, "{name}");
             assert!(test.app.now_open);
-            test.click(name);
+            let mut test = open(glass());
+            test.click(at);
             assert!(!test.app.now_open);
             assert_eq!((test.app.open_playlist.is_some(), test.app.view == Page::Artist), (album, !album));
         }

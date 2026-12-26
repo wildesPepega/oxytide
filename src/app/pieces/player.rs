@@ -93,7 +93,9 @@ impl App {
     pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece) {
         let title = self.title_text(ui, piece);
         let track = self.current.as_ref().filter(|_| self.pointed.is_none());
-        self.wants.extend(title_link(ui, title, track).map(Want::Album));
+        let (link, album) = title_link(ui, title, track);
+        self.wants.extend(album.map(Want::Album));
+        self.song_menu(&link);
     }
 
     fn artist_text(&self, ui: &egui::Ui, piece: &Piece, name: &str) -> WidgetText {

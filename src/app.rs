@@ -429,6 +429,8 @@ pub struct App {
     drawer: Option<pieces::Drawer>,
     /// What the drawer shows, also while it slides out.
     drawer_content: Option<pieces::Drawer>,
+    /// The song that the menu of the title was opened for.
+    menu_song: Option<Track>,
     wall: pieces::Wall,
     pointed: Option<pieces::Pointed>,
     /// The cursor belongs in the search field as soon as a view is drawn.
@@ -739,6 +741,7 @@ impl App {
             queue_open: false,
             drawer: None,
             drawer_content: None,
+            menu_song: None,
             wall: pieces::Wall::default(),
             search_wanted: false,
             sidebar_t: 0.0,
@@ -5919,19 +5922,19 @@ fn underline(ui: &egui::Ui, rect: egui::Rect) {
     ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(1.0_f32, look().text));
 }
 
-/// A song's title as a link to its album; returns the album when it was clicked.
-fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>) -> Option<Album> {
+/// A song's title as a link to its album; also returns the album when it was clicked.
+fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>) -> (egui::Response, Option<Album>) {
     let label = egui::Label::new(title).truncate();
     let Some(album) = track.and_then(album_of) else {
-        ui.add(label);
-        return None;
+        return (ui.add(label), None);
     };
     let resp = ui.add(label.sense(egui::Sense::click()));
     pointer_on_hover(&resp);
     if resp.hovered() {
         underline(ui, resp.rect);
     }
-    resp.clicked().then_some(album)
+    let clicked = resp.clicked();
+    (resp, clicked.then_some(album))
 }
 
 fn text_width(ui: &egui::Ui, text: impl Into<egui::WidgetText>) -> f32 {
@@ -6917,7 +6920,7 @@ mod tests {
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0))), events, ..Default::default() };
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track)));
+                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track)).1);
                     });
                 });
             }

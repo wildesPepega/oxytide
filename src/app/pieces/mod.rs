@@ -123,8 +123,8 @@ struct Around<'a> {
     hidden: &'a [&'a str],
     /// The cells below a wall that flows in, and its area. What they paint beyond it would lie beside the wall.
     below: Option<(&'a [&'a str], Rect)>,
-    /// The group with the song's menu.
-    menu: Option<&'a str>,
+    /// The cells with the song's menu.
+    menus: &'a [&'a str],
     /// What a click does that nothing takes, and whether the pointer is where it would.
     click: Option<Click>,
     hovered: bool,
@@ -229,7 +229,8 @@ impl App {
         // The page is drawn first, and the first scroll area under the pointer takes the wheel.
         let is_over_wall = |wall: &Covered| self.wall.has_pointer && ui.rect_contains_pointer(wall.area);
         let wheel = wall.as_ref().filter(|wall| is_over_wall(wall)).map(|_| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
-        self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menu: song_group(drawing), click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
+        let menus: Vec<&str> = titles(drawing).into_iter().map(|(title, group)| group.unwrap_or(title)).collect();
+        self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menus: &menus, click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
         if let Some(wheel) = wheel {
             ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
         }
@@ -599,7 +600,7 @@ impl App {
 
     /// Comes before what lies in the area, so that the buttons and links there win.
     fn click_area<'a>(&mut self, ui: &Ui, name: &str, style: &Style, rect: Rect, around: Around<'a>) -> Around<'a> {
-        let menu = around.menu == Some(name);
+        let menu = around.menus.contains(&name);
         if self.current.is_none() || !(menu || style.click.is_some() || style.drag.is_some()) {
             return around;
         }
@@ -623,14 +624,27 @@ impl App {
         if resp.clicked() {
             self.wants.extend(want);
         }
-        if let Some(track) = self.current.as_ref().filter(|_| menu) {
-            let mut action = None;
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
-            let liked = self.liked_ids.contains(&track.id);
-            resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
-            self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
+        if menu {
+            self.song_menu(&resp);
         }
         Around { click, hovered, drag, ..around }
+    }
+
+    /// The menu of the current song. It stays on that song when the next one starts.
+    pub(super) fn song_menu(&mut self, resp: &egui::Response) {
+        // egui would make a place for clicks out of one that is none.
+        if !resp.sense.senses_click() && !resp.context_menu_opened() {
+            return;
+        }
+        if resp.secondary_clicked() {
+            self.menu_song = self.current.clone();
+        }
+        let Some(track) = &self.menu_song else { return };
+        let mut action = None;
+        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
+        let liked = self.liked_ids.contains(&track.id);
+        resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
+        self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
     }
 
     pub(super) fn carry_out_wants(&mut self) {
@@ -793,23 +807,29 @@ fn free_beside(rect: Rect, placed: &[Placed]) -> Rangef {
     Rangef::new(left, right)
 }
 
-/// The smallest group around the title that has the song's cover too, or else just the smallest.
-fn song_group(drawing: &Drawing) -> Option<&str> {
-    fn collect<'a>(drawing: &'a Drawing, around: &mut Vec<(&'a str, &'a Drawing)>) -> bool {
-        drawing.cells.iter().any(|cell| match &cell.what {
-            What::Piece(_) => cell.name == "title",
-            What::Group(inner, _) => {
-                around.push((&cell.name, inner));
-                let found = collect(inner, around);
-                if !found {
+/// The names of all titles, each with the smallest group around it that has the song's cover too, or else just
+/// the smallest.
+fn titles(drawing: &Drawing) -> Vec<(&str, Option<&str>)> {
+    fn collect<'a>(drawing: &'a Drawing, around: &mut Vec<(&'a str, &'a Drawing)>, titles: &mut Vec<(&'a str, Option<&'a str>)>) {
+        for cell in &drawing.cells {
+            match &cell.what {
+                What::Piece(piece) if piece.element == Element::Title => titles.push((&cell.name, song_group(around))),
+                What::Piece(_) => {}
+                What::Group(inner, _) => {
+                    around.push((&cell.name, inner));
+                    collect(inner, around, titles);
                     around.pop();
                 }
-                found
             }
-        })
+        }
     }
-    let mut around = Vec::new();
-    collect(drawing, &mut around);
+    let mut titles = Vec::new();
+    collect(drawing, &mut Vec::new(), &mut titles);
+    titles
+}
+
+/// Of the groups `around` a title, the largest first.
+fn song_group<'a>(around: &[(&'a str, &Drawing)]) -> Option<&'a str> {
     let holds = |drawing: &Drawing, element| has(drawing, &|piece| piece.element == element);
     let with_cover = around.iter().rev().find(|(_, group)| holds(group, Element::Cover) && !holds(group, Element::Content));
     with_cover.or(around.last()).map(|(name, _)| *name)
