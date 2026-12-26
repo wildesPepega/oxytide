@@ -44,11 +44,18 @@ pub struct Glide<T> {
     goal: T,
     t0: f64,
     secs: f32,
+    /// It jumps to the next goal it is asked for.
+    is_settled: bool,
 }
 
 impl<T: Copy + PartialEq> Glide<T> {
     pub fn new(value: T) -> Self {
-        Self { from: value, goal: value, t0: 0.0, secs: 1.0 }
+        Self { from: value, goal: value, t0: 0.0, secs: 1.0, is_settled: false }
+    }
+
+    /// The window is gone, and the clock of the next one starts at 0.
+    pub fn settle(&mut self) {
+        *self = Self { is_settled: true, ..Self::new(self.goal) };
     }
 
     fn progress(&self, now: f64) -> f32 {
@@ -59,6 +66,9 @@ impl<T: Copy + PartialEq> Glide<T> {
     /// The value at `now`. A new `goal` starts a glide of `secs`, `head_start` seconds
     /// of which have already passed (the song changed a moment ago).
     pub fn at(&mut self, now: f64, goal: T, secs: f32, head_start: f32, lerp: impl Fn(T, T, f32) -> T) -> T {
+        if std::mem::take(&mut self.is_settled) {
+            *self = Self::new(goal);
+        }
         if goal != self.goal {
             self.from = lerp(self.from, self.goal, self.progress(now));
             self.goal = goal;
@@ -1605,5 +1615,19 @@ mod theme_tests {
         let mut g = Glide::new(0.0_f32);
         g.at(5.0, 1.0, 4.0, 2.0, lerp);
         assert!((g.at(5.0, 1.0, 4.0, 2.0, lerp) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_settled_glide_is_at_its_goal_on_every_clock() {
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        for (goal, later) in [(1.0, 1.0), (3.0, 3.0)] {
+            let mut g = Glide::new(0.0_f32);
+            g.at(100.0, 1.0, 2.0, 0.0, lerp);
+            g.settle();
+            assert_eq!(g.at(0.0, goal, 2.0, 0.0, lerp), later);
+            // from then on it glides again
+            assert_eq!(g.at(1.0, 5.0, 2.0, 0.0, lerp), later);
+            assert_eq!(g.at(2.0, 5.0, 2.0, 0.0, lerp), (later + 5.0) / 2.0);
+        }
     }
 }

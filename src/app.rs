@@ -2876,6 +2876,11 @@ impl App {
         self.animated = crate::animcover::Covers::default();
         self.lyrics_view.clear();
         self.drawer_lyrics.clear();
+        self.theme_glide.settle();
+        self.bg_glide.settle();
+        self.ends_glide.settle();
+        self.duo_glide = None;
+        (self.pointed, self.wall.aimed) = Default::default();
         self.remember_position();
         self.maybe_save();
         crate::fsx::trim_heap();

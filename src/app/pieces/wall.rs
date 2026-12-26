@@ -2083,6 +2083,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_is_named_in_a_window_opened_again() {
+        let mut test = opened(counted(flood(WINDOW)));
+        let at = cover_of(&mut test, "Many").center();
+        test.step = 0.01;
+        test.frame(vec![Event::PointerMoved(at)]);
+        assert!(test.app.wall.aimed.0.is_some() && test.app.pointed.is_none());
+        // the window comes back below the pointer
+        test.reopen(|_| {});
+        test.frame(vec![Event::PointerMoved(at)]);
+        test.wait_for_fonts();
+        settled(&mut test);
+        assert_eq!(test.app.pointed.as_ref().map(|pointed| pointed.title.as_str()), Some("Many"));
+    }
+
+    #[test]
     fn what_a_tile_names_is_no_link() {
         for name in ["title", "artist"] {
             let mut test = opened(counted(flood(WINDOW)));

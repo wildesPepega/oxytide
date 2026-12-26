@@ -162,6 +162,16 @@ impl TestApp {
         Arc::make_mut(&mut self.app.open_playlist.as_mut().unwrap().tracks)
     }
 
+    /// Into the tray and back, with a new window whose clock starts anew.
+    pub fn reopen(&mut self, meanwhile: impl FnOnce(&mut Self)) {
+        self.app.closing_to_tray = true;
+        self.app.detach();
+        meanwhile(self);
+        self.ctx = egui::Context::default();
+        (self.time, self.told_side) = (0.0, 0);
+        self.app.attach(&eframe::CreationContext::_new_kittest(self.ctx.clone()));
+    }
+
     /// Picks a design as if it came from the themes folder.
     pub fn pick(&mut self, design: Design) {
         self.app.themes.found = vec![("test".into(), Found::Design(Arc::new(design)))];

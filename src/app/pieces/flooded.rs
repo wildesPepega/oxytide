@@ -576,6 +576,30 @@ mod tests {
     }
 
     #[test]
+    fn a_window_opened_again_has_the_colours_of_its_song() {
+        for (theme, start) in [("Glass", glass as fn() -> TestApp), ("Flood", || flood(WINDOW))] {
+            for in_the_tray in [false, true] {
+                let mut test = in_blue(start());
+                frames(&mut test, 100);
+                if !in_the_tray {
+                    play(&mut test, 3);
+                    frames(&mut test, 2);
+                }
+                paint(&mut test, 3, RED);
+                frames(&mut test, 2);
+                test.step = 0.001;
+                test.reopen(|test| if in_the_tray { play(test, 3) });
+                test.wait_for_fonts();
+                let colors = |test: &TestApp| (test.app.bg_colors, test.app.cover_ends, file_look());
+                let seen = colors(&test);
+                test.step = 0.1;
+                frames(&mut test, 200);
+                assert!(seen == colors(&test), "{theme}, the song changed in the tray: {in_the_tray}");
+            }
+        }
+    }
+
+    #[test]
     fn a_new_window_tries_the_shaders_again() {
         let mut test = flood(WINDOW);
         test.app.flooded.painter.set_state(State::Failed);
