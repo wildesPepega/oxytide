@@ -13,7 +13,7 @@ use crate::relief::Ladder;
 #[cfg(test)]
 use crate::relief::Cover;
 use crate::relief_gl::Painter;
-use crate::timeline::{self, Axis, Now, Span, Zooms};
+use crate::timeline::{self, Axis, Now, Span, Wave, Zooms};
 
 /// Belongs to one window.
 #[derive(Default)]
@@ -32,6 +32,8 @@ pub struct Stage {
     pub view: timeline::View,
     /// What `view` was asked last, unless there is no timeline.
     pub scene: Option<Scene>,
+    /// The songs on the timeline, each with the pass in which it was last drawn.
+    pub waves: HashMap<u64, (Wave, u64)>,
     pub grab: Option<Grab>,
     pub ribbon: Ribbon,
     /// Whether the song has timed lyrics, and the zoom of its words. While they are awaited: those of the song before.

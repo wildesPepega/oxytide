@@ -999,6 +999,7 @@ mod tests {
         assert_eq!(asked(&mut test), [2]);
         answer(&mut test, 2, &served().0);
         until_idle(&mut test);
+        (0..200).for_each(|_| drop(test.frame(vec![])));
         let (high, flat) = ahead(&mut test);
         assert!(high > 20 && flat == 0, "{high} {flat}");
     }

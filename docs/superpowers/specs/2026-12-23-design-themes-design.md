@@ -274,6 +274,15 @@ Settled while planning step 5:
 
 - The waveform that builds up while a song plays comes from the decoder of the
   playing song. It costs no traffic and is kept in every theme.
+- A song is drawn by its own loudness. Its reference is the RMS that 99 % of the
+  known values stay below. Bars at the reference have their full height, and half
+  the RMS gives half the height. The reference is at least 0.02, so silence and
+  noise stay low.
+- A quiet beginning says little about the rest of a song. Until the whole
+  waveform is there, the reference is therefore at least 0.25 at first, and this
+  lower bound sinks to 0.02 over the first minute of known values.
+- When the reference moves or the whole waveform arrives, the bars glide to their
+  new heights in about a second.
 - Playback has priority, and this is what that means: the loader starts only
   while every stream that plays or is fetched ahead for the next song has 3 MiB
   waiting beyond the decoder, or all of its file. When one falls below 2 MiB,

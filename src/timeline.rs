@@ -24,6 +24,8 @@ const CORRECTION: f64 = 0.05;
 /// Points that are not seen.
 const UNSEEN: f64 = 0.25;
 const ROW_HOLD: f64 = 4.0;
+/// How fast bars get to a new height, as [`share_of_way`] takes it.
+const RISE: f32 = 4.0;
 /// The covers take the mouse above this [`View::far`]. A drag moves the row by its points divided by `far`,
 /// so never by more than twice its way.
 pub const TOUCHABLE_FAR: f32 = 0.5;
@@ -482,10 +484,64 @@ pub struct Bar {
     pub is_known: bool,
 }
 
+/// The waveform of one song as it is drawn, on its way to what is known of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Wave {
+    /// One over the RMS at full height, unless nothing is known.
+    gain: Option<f32>,
+    /// How much of the way from what was known before the whole song came to the whole.
+    risen: f32,
+    is_whole: bool,
+}
+
+impl Wave {
+    pub fn new(envelope: Option<&Envelope>) -> Self {
+        Self { gain: envelope.map(Self::goal), risen: 1.0, is_whole: envelope.is_some_and(Envelope::is_whole) }
+    }
+
+    fn goal(envelope: &Envelope) -> f32 {
+        1.0 / envelope.reference()
+    }
+
+    /// Whether anything still glides.
+    pub fn step(&mut self, envelope: Option<&Envelope>, dt: f32) -> bool {
+        let Some(envelope) = envelope else {
+            *self = Self::new(None);
+            return false;
+        };
+        if envelope.is_whole() && !self.is_whole {
+            self.risen = 0.0;
+        }
+        self.is_whole = envelope.is_whole();
+        let (share, goal) = (share_of_way(RISE, dt.max(0.0)), Self::goal(envelope));
+        // a share of the goal, so that the end of the way is as near for a quiet song as for a loud one
+        let mut gain = self.gain.map_or(1.0, |gain| gain / goal);
+        let moves = glide(&mut gain, 1.0, share) | glide(&mut self.risen, 1.0, share);
+        self.gain = Some(gain * goal);
+        moves
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.risen == 1.0
+    }
+
+    /// The share of the height, 0 to 1.
+    fn share(&self, envelope: &Envelope, from: f64, to: f64) -> Option<f32> {
+        let gain = self.gain?;
+        let share = |level: f32| (level * gain).min(1.0);
+        let whole = share(envelope.level(from, to)?);
+        if self.is_settled() {
+            return Some(whole);
+        }
+        let before = envelope.level_before(from, to).map_or(0.0, share);
+        Some(before + (whole - before) * self.risen)
+    }
+}
+
 /// The bars between two `x`, for one song.
 pub fn bars<'a>(
     span: &'a Span,
-    envelope: Option<&'a Envelope>,
+    wave: Option<(&'a Envelope, Wave)>,
     view: &View,
     now: &Now,
     zooms: Zooms,
@@ -504,18 +560,18 @@ pub fn bars<'a>(
     let last = ((f64::from(to).min(end) - width - start) / step).floor();
     // false for NaN too, which the casts below would turn into 0
     let has_room = from < to && first <= last;
-    let envelope = envelope.filter(|_| span.has_length);
+    let wave = wave.filter(|_| span.has_length);
     let places = if has_room { first as u64..last as u64 + 1 } else { 0..0 };
     places.map(move |bar| {
         let at = bar as f64 * step;
         let into = at / per_second;
-        let level = envelope.and_then(|envelope| envelope.level(into, into + step / per_second));
+        let share = wave.and_then(|(envelope, wave)| wave.share(envelope, into, into + step / per_second));
         Bar {
             x: (start + at) as f32,
-            share: level.unwrap_or(0.0),
+            share: share.unwrap_or(0.0),
             is_played: span.start + into < shown,
             is_current,
-            is_known: level.is_some(),
+            is_known: share.is_some(),
         }
     })
 }
@@ -523,6 +579,7 @@ pub fn bars<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::{value, Store};
 
     const WIDTH: f32 = 1440.0;
     /// Without a padding.
@@ -1435,7 +1492,8 @@ mod tests {
         for level in [Level::Song, Level::Lyrics] {
             let (view, _) = settled(Wish::Level(level), &Now { has_lyrics: true, ..now }, &axis);
             let (from, to) = (100.0, 1300.0);
-            let bars: Vec<Bar> = bars(&axis.spans[0], Some(&envelope), &view, &now, zooms, from, to, true).collect();
+            let wave = Wave::new(Some(&envelope));
+            let bars: Vec<Bar> = bars(&axis.spans[0], Some((&envelope, wave)), &view, &now, zooms, from, to, true).collect();
             let step = if level == Level::Lyrics { 5.0 } else { 3.0 };
             assert!(!bars.is_empty() && bars.len() as f32 <= (to - from) / 3.0 + 2.0);
             assert!(bars.windows(2).all(|pair| close(pair[1].x - pair[0].x, step)), "{level:?}");
@@ -1452,7 +1510,7 @@ mod tests {
                 if time > 10.01 {
                     assert!(!bar.is_known && bar.share == 0.0, "{bar:?} at {time}");
                 } else if end < 9.99 {
-                    assert!(bar.is_known && close(bar.share, 0.5), "{bar:?} at {time}");
+                    assert!(bar.is_known && close(bar.share, 1.0), "{bar:?} at {time}");
                 }
             }
         }
@@ -1487,8 +1545,84 @@ mod tests {
         let mut envelope = Envelope::default();
         envelope.put(0.0, &[128; 1000]);
         let (view, zooms) = settled(Wish::Level(Level::Song), &now, &axis);
-        let bars: Vec<Bar> = bars(&axis.spans[0], Some(&envelope), &view, &now, zooms, 0.0, WIDTH, true).collect();
+        let wave = Wave::new(Some(&envelope));
+        let bars: Vec<Bar> = bars(&axis.spans[0], Some((&envelope, wave)), &view, &now, zooms, 0.0, WIDTH, true).collect();
         assert!(!bars.is_empty() && bars.iter().all(|b| !b.is_known));
+    }
+
+    /// A song of 100 seconds of which ten quiet ones were heard, and then all of it is there.
+    fn arriving() -> (Store, Wave) {
+        let mut store = Store::default();
+        store.put(7, 0.0, &[value(0.05); 1000]);
+        let wave = Wave::new(store.get(7));
+        let values = (0..10_000).map(|n| value(if n < 1000 { 0.06 } else { 0.7 })).collect();
+        store.set_whole(7, Envelope::whole(values).unwrap());
+        (store, wave)
+    }
+
+    fn shares(wave: &Wave, envelope: &Envelope) -> [f32; 3] {
+        [5.0, 50.0, 90.0].map(|at| wave.share(envelope, at, at + 0.1).unwrap_or(0.0))
+    }
+
+    #[test]
+    fn a_waveform_that_arrives_grows_and_comes_to_rest() {
+        let (mut store, mut wave) = arriving();
+        let envelope = store.get(7).unwrap();
+        let mut last = [0.05 / 0.166, 0.0, 0.0];
+        for frame in 0.. {
+            assert!(frame < 180, "it never comes to rest");
+            let moves = wave.step(Some(envelope), 1.0 / 60.0);
+            let now = shares(&wave, envelope);
+            assert!(now.iter().zip(last).all(|(now, last)| (now - last).abs() < 0.08), "frame {frame}: {last:?} to {now:?}");
+            last = now;
+            if !moves {
+                break;
+            }
+        }
+        assert!(wave.is_settled());
+        assert!(last.iter().zip([0.06 / 0.7, 1.0, 1.0]).all(|(is, wanted)| (is - wanted).abs() < 0.01), "{last:?}");
+        assert!(!wave.step(Some(envelope), 1.0 / 60.0) && shares(&wave, envelope) == last);
+        // one that was never drawn otherwise has nowhere to come from
+        assert_eq!(shares(&Wave::new(Some(envelope)), envelope), last);
+
+        // nothing was known at all
+        let mut wave = Wave::new(None);
+        assert!(!wave.step(None, 1.0 / 60.0));
+        store.forget_before(7);
+        let envelope = store.get(7).unwrap();
+        assert!(wave.step(Some(envelope), 1.0 / 60.0) && shares(&wave, envelope).iter().all(|share| *share < 0.08));
+    }
+
+    #[test]
+    fn a_waveform_grows_at_the_same_speed_at_any_frame_rate() {
+        let (mut store, wave) = arriving();
+        let envelope = store.get(7).unwrap();
+        let after_half_a_second = |rate: u8| {
+            let mut wave = wave;
+            for _ in 0..rate / 2 {
+                assert!(wave.step(Some(envelope), 1.0 / f32::from(rate)));
+            }
+            shares(&wave, envelope)
+        };
+        let (slow, fast) = (after_half_a_second(30), after_half_a_second(60));
+        assert!(slow.iter().zip(fast).all(|(slow, fast)| (slow - fast).abs() < 1e-3), "{slow:?} {fast:?}");
+        assert!((0.8..0.95).contains(&slow[1]), "{slow:?}");
+    }
+
+    #[test]
+    fn a_new_reference_moves_the_bars_slowly() {
+        let mut envelope = Envelope::default();
+        envelope.put(0.0, &[value(0.1); 1000]);
+        let mut wave = Wave::new(Some(&envelope));
+        let before = wave.share(&envelope, 5.0, 5.1).unwrap();
+        envelope.put(10.0, &[value(0.8); 1000]);
+        assert!(wave.step(Some(&envelope), 1.0 / 60.0));
+        let next = wave.share(&envelope, 5.0, 5.1).unwrap();
+        assert!(next < before && before - next < 0.05, "{before} to {next}");
+        assert!((0..180).any(|_| !wave.step(Some(&envelope), 1.0 / 60.0)));
+        assert!(close(wave.share(&envelope, 5.0, 5.1).unwrap(), 0.125));
+        // a share of the height is never more than all of it
+        assert!(wave.share(&envelope, 15.0, 15.1).unwrap() <= 1.0);
     }
 
     #[test]

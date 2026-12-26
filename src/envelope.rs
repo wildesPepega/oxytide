@@ -12,8 +12,15 @@ use crate::model::StreamInfo;
 use crate::net::PREPARED_FOR;
 
 pub const PER_SECOND: usize = 100;
-/// The RMS that is drawn at full height.
-pub const FULL: f32 = 0.5;
+/// The reference of a song is at least this RMS, so that silence and noise stay low.
+pub const LEAST: f32 = 0.02;
+/// The least reference of a song of which nothing is known yet: a quiet beginning says little about the rest.
+/// It sinks to `LEAST` while `ENOUGH` values come in.
+pub const USUAL: f32 = 0.25;
+const ENOUGH: usize = 60 * PER_SECOND;
+/// One in so many known values is louder than the reference. With 20 the loudest ten seconds of a song would
+/// be a block, if they are in one place.
+const LOUDER: usize = 100;
 pub const SONGS: usize = 200;
 pub const BYTES: usize = 8 * 1024 * 1024;
 
@@ -51,13 +58,12 @@ const LONGEST_REST: Duration = Duration::from_secs(5);
 /// 0 where the loudness is not known, else 1..=255.
 pub fn value(rms: f32) -> u8 {
     // the root lifts quiet passages; NaN gets through both steps and the cast makes it 0
-    1 + (254.0 * (rms / FULL).clamp(0.0, 1.0).sqrt()).round() as u8
+    1 + (254.0 * rms.clamp(0.0, 1.0).sqrt()).round() as u8
 }
 
-/// From a stored value to the share of the height, 0 to 1.
-#[cfg(test)]
-pub fn share(value: u8) -> f32 {
-    f32::from(value.saturating_sub(1)) / 254.0
+/// The RMS of a stored value.
+pub fn rms(value: u8) -> f32 {
+    (f64::from(value.saturating_sub(1)) / 254.0).powi(2) as f32
 }
 
 pub struct Meter {
@@ -124,11 +130,21 @@ impl Meter {
     }
 }
 
-#[derive(Default)]
 pub struct Envelope {
     values: Vec<u8>,
     /// So many of them come from a load of the whole song. It may lack the last ones.
     loaded: usize,
+    /// How often each value occurs, so that the reference needs no pass over all of them.
+    counts: Box<[u32; 256]>,
+    reference: f32,
+    /// What was known before the whole song came, until the drawn waveform has got from there to `values`.
+    before: Vec<u8>,
+}
+
+impl Default for Envelope {
+    fn default() -> Self {
+        Self { values: Vec::new(), loaded: 0, counts: Box::new([0; 256]), reference: USUAL, before: Vec::new() }
+    }
 }
 
 impl Envelope {
@@ -144,39 +160,100 @@ impl Envelope {
         let at = at.max(self.loaded);
         let end = at + values.len();
         if end > self.values.len() {
+            self.counts[0] += (end - self.values.len()) as u32;
             self.values.resize(end, 0);
         }
-        self.values[at..end].copy_from_slice(values);
+        for (known, &new) in self.values[at..end].iter_mut().zip(values) {
+            self.counts[usize::from(*known)] -= 1;
+            self.counts[usize::from(new)] += 1;
+            *known = new;
+        }
+        self.weigh();
         true
+    }
+
+    fn weigh(&mut self) {
+        let known = self.values.len() - self.counts[0] as usize;
+        let mut louder = known / LOUDER;
+        let is_reference = |value: &u8| {
+            let left = louder.checked_sub(self.counts[usize::from(*value)] as usize);
+            louder = left.unwrap_or(louder);
+            left.is_none()
+        };
+        let found = (1..=u8::MAX).rev().find(is_reference).unwrap_or(0);
+        let certainty = if self.is_whole() { 1.0 } else { (known as f32 / ENOUGH as f32).min(1.0) };
+        self.reference = rms(found).max(USUAL * (LEAST / USUAL).powf(certainty));
+    }
+
+    /// The RMS that is drawn at full height.
+    pub fn reference(&self) -> f32 {
+        self.reference
+    }
+
+    /// Takes the place of `old` and keeps what that one knows beyond its own end.
+    fn replace(&mut self, old: Self) {
+        for &value in old.values.iter().skip(self.values.len()) {
+            self.counts[usize::from(value)] += 1;
+            self.values.push(value);
+        }
+        self.weigh();
+        if !old.is_whole() {
+            self.before = old.values;
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.values.len() + self.before.len()
+    }
+
+    pub fn has_before(&self) -> bool {
+        !self.before.is_empty()
     }
 
     /// `None` without any values, or with more than a day of them.
     pub fn whole(mut values: Vec<u8>) -> Option<Self> {
         values.shrink_to_fit();
-        (1..=DAY).contains(&values.len()).then_some(Self { loaded: values.len(), values })
+        if !(1..=DAY).contains(&values.len()) {
+            return None;
+        }
+        let mut envelope = Self { loaded: values.len(), values, ..Self::default() };
+        for &value in &envelope.values {
+            envelope.counts[usize::from(value)] += 1;
+        }
+        envelope.weigh();
+        Some(envelope)
     }
 
     pub fn is_whole(&self) -> bool {
         self.loaded > 0
     }
 
-    /// The mean share of the known values between two seconds, or `None` if none is known.
+    /// The RMS of the mean known value between two seconds, or `None` if none is known.
     pub fn level(&self, from: f64, to: f64) -> Option<f32> {
+        Self::level_of(&self.values, from, to)
+    }
+
+    /// As [`Self::level`], before the whole song came.
+    pub fn level_before(&self, from: f64, to: f64) -> Option<f32> {
+        Self::level_of(&self.before, from, to)
+    }
+
+    fn level_of(values: &[u8], from: f64, to: f64) -> Option<f32> {
         if from.is_nan() || to <= from {
             return None;
         }
         // casts saturate: below zero and NaN become 0
         let first = (from * PER_SECOND as f64).floor() as usize;
-        let end = ((to * PER_SECOND as f64).ceil() as usize).min(self.values.len());
+        let end = ((to * PER_SECOND as f64).ceil() as usize).min(values.len());
         let (mut sum, mut known) = (0_u64, 0_u64);
         // blocks small enough for `u32` sums, which the compiler turns into vector code
-        for block in self.values.get(first..end)?.chunks(1 << 16) {
+        for block in values.get(first..end)?.chunks(1 << 16) {
             let (s, n) = block.iter().fold((0_u32, 0_u32), |(s, n), &v| (s + u32::from(v), n + u32::from(v != 0)));
             sum += u64::from(s);
             known += u64::from(n);
         }
-        // `share` of the mean stored value; the unknown ones add nothing to either number
-        (known > 0).then(|| ((sum - known) as f64 / known as f64 / 254.0) as f32)
+        // `rms` of the mean stored value; the unknown ones add nothing to either number
+        (known > 0).then(|| ((sum - known) as f64 / known as f64 / 254.0).powi(2) as f32)
     }
 }
 
@@ -573,13 +650,20 @@ impl Store {
     /// Keeps what is known beyond the end of `envelope`.
     pub fn set_whole(&mut self, song: u64, mut envelope: Envelope) {
         if let Some((old, _)) = self.songs.remove(&song) {
-            self.bytes -= old.values.len();
-            envelope.values.extend(old.values.iter().skip(envelope.values.len()));
+            self.bytes -= old.bytes();
+            envelope.replace(old);
         }
         self.uses += 1;
-        self.bytes += envelope.values.len();
+        self.bytes += envelope.bytes();
         self.songs.insert(song, (envelope, self.uses));
         self.trim(song);
+    }
+
+    /// Nothing needs [`Envelope::level_before`] of this song any more.
+    pub fn forget_before(&mut self, song: u64) {
+        if let Some((envelope, _)) = self.songs.get_mut(&song) {
+            self.bytes -= std::mem::take(&mut envelope.before).len();
+        }
     }
 
     fn trim(&mut self, written: u64) {
@@ -587,7 +671,7 @@ impl Store {
             let others = self.songs.iter().filter(|(&song, _)| song != written && Some(song) != self.playing);
             let Some(oldest) = others.min_by_key(|(_, (_, used))| *used).map(|(&song, _)| song) else { break };
             if let Some((envelope, _)) = self.songs.remove(&oldest) {
-                self.bytes -= envelope.values.len();
+                self.bytes -= envelope.bytes();
             }
         }
     }
@@ -622,14 +706,136 @@ mod tests {
     #[test]
     fn silence_is_known_and_low() {
         assert_eq!(value(0.0), 1);
-        assert_eq!(value(0.125), 128);
-        assert_eq!(value(0.5), 255);
+        assert_eq!(value(0.25), 128);
+        assert_eq!(value(1.0), 255);
         assert_eq!(value(2.0), 255);
         assert_eq!(value(f32::NAN), 1);
-        assert_eq!(share(0), 0.0);
-        assert_eq!(share(1), 0.0);
-        assert_eq!(share(128), 0.5);
-        assert_eq!(share(255), 1.0);
+        assert_eq!([0, 1, 128, 255].map(rms), [0.0, 0.0, 0.25, 1.0]);
+    }
+
+    #[test]
+    fn a_value_keeps_every_loudness() {
+        let steps = [0.0, 0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 0.45, 0.5, 0.55, 0.6, 0.7, 0.8, 0.9, 1.0];
+        assert!(steps.windows(2).all(|pair| value(pair[0]) < value(pair[1])), "{:?}", steps.map(value));
+        assert!(steps.iter().all(|&step| (rms(value(step)) - step).abs() < 0.004));
+    }
+
+    /// This many seconds between two loudnesses, up and down, ten seconds each way.
+    fn swinging(seconds: usize, low: f32, high: f32) -> Vec<u8> {
+        let share = |n: usize| 1.0 - ((n % 2000) as f32 / 1000.0 - 1.0).abs();
+        (0..seconds * PER_SECOND).map(|n| value(low + (high - low) * share(n))).collect()
+    }
+
+    /// How high a song is drawn in this second.
+    fn drawn(envelope: &Envelope, at: f64) -> f32 {
+        envelope.level(at, at + 0.05).expect("a known second") / envelope.reference()
+    }
+
+    #[test]
+    fn a_song_is_drawn_by_its_own_loudness() {
+        for (low, high) in [(0.45, 0.8), (0.1, 0.35), (0.02, 0.08)] {
+            let envelope = whole(swinging(200, low, high));
+            let (quiet, loud) = (drawn(&envelope, 0.0), drawn(&envelope, 9.95));
+            assert!((0.97..1.1).contains(&loud), "{low} to {high}: {loud}");
+            assert!((quiet - low / high).abs() < 0.05, "{low} to {high}: {quiet}");
+        }
+        // 0, 6 and 20 dB below the reference
+        let mut values = vec![value(0.6); 1000];
+        values.extend([value(0.3); 100]);
+        values.extend([value(0.06); 100]);
+        let envelope = whole(values);
+        for (at, wanted) in [(1.0, 1.0), (10.5, 0.5), (11.5, 0.1)] {
+            assert!((drawn(&envelope, at) - wanted).abs() < 0.01, "{wanted}: {}", drawn(&envelope, at));
+        }
+    }
+
+    #[test]
+    fn silence_and_noise_stay_low() {
+        for level in [0.0, 0.000_316] {
+            let envelope = whole(vec![value(level); 20_000]);
+            assert_eq!(envelope.reference(), LEAST);
+            assert!(drawn(&envelope, 50.0) < 0.03, "{}", drawn(&envelope, 50.0));
+        }
+    }
+
+    #[test]
+    fn a_bang_does_not_flatten_a_song() {
+        let calm = swinging(200, 0.05, 0.2);
+        let mut banged = calm.clone();
+        banged[5000..5100].fill(255);
+        let (calm, banged) = (whole(calm), whole(banged));
+        assert!((banged.reference() / calm.reference() - 1.0).abs() < 0.03, "{} {}", banged.reference(), calm.reference());
+    }
+
+    #[test]
+    fn the_loudest_passage_keeps_its_shape() {
+        let mut values = vec![value(0.2); 20_000];
+        for (n, loud) in values[8000..9000].iter_mut().enumerate() {
+            *loud = value(0.4 + 0.4 * n as f32 / 1000.0);
+        }
+        let envelope = whole(values);
+        let (soft, middle, loud) = (drawn(&envelope, 80.0), drawn(&envelope, 84.0), drawn(&envelope, 87.5));
+        assert!(soft < 0.6 && middle < 0.8 && loud <= 1.02, "{soft} {middle} {loud}");
+    }
+
+    #[test]
+    fn the_reference_of_pieces_is_that_of_the_whole() {
+        let values = swinging(200, 0.05, 0.6);
+        let wanted = whole(values.clone()).reference();
+        let mut envelope = Envelope::default();
+        // some were wrong at first, and some come twice
+        envelope.put(3.0, &[255; 5000]);
+        for from in (0..values.len()).step_by(70).chain([500, 7000]) {
+            let piece = &values[from..(from + 100).min(values.len())];
+            assert!(envelope.put(from as f64 / PER_SECOND as f64, piece));
+        }
+        assert_eq!(envelope.values, values);
+        assert_eq!(envelope.reference(), wanted);
+
+        let mut store = Store::default();
+        store.put(7, 0.0, &values);
+        store.set_whole(7, whole(values[..19_000].to_vec()));
+        assert_eq!(store.get(7).expect("the song").reference(), wanted);
+    }
+
+    #[test]
+    fn a_quiet_beginning_does_not_fill_the_height() {
+        let mut envelope = Envelope::default();
+        let mut last = USUAL;
+        for second in 0..60 {
+            envelope.put(f64::from(second), &[value(0.02); PER_SECOND]);
+            assert!(envelope.reference() < last && envelope.reference() >= LEAST, "{second}: {}", envelope.reference());
+            last = envelope.reference();
+            if second < 10 {
+                assert!(drawn(&envelope, 0.0) < 0.16, "{second}: {}", drawn(&envelope, 0.0));
+            }
+        }
+        assert!((drawn(&envelope, 0.0) - 1.0).abs() < 0.02);
+
+        let mut envelope = Envelope::default();
+        envelope.put(0.0, &[value(0.7); PER_SECOND]);
+        assert!((drawn(&envelope, 0.0) - 1.0).abs() < 1e-3, "a loud one is what it is at once");
+    }
+
+    #[test]
+    fn what_was_known_before_is_kept_until_nobody_needs_it() {
+        let mut store = Store::default();
+        store.put(7, 0.0, &[128; 50]);
+        store.set_whole(7, whole(vec![255; 100]));
+        let envelope = store.get(7).expect("the song");
+        assert!(envelope.has_before());
+        assert_eq!([envelope.level(0.0, 0.5), envelope.level_before(0.0, 0.5), envelope.level_before(0.5, 1.0)], [Some(1.0), Some(0.25), None]);
+        assert_eq!(store.bytes, 150);
+        store.forget_before(7);
+        assert!(!store.get(7).expect("the song").has_before());
+        store.forget_before(7);
+        store.forget_before(8);
+        assert_eq!(store.bytes, 100);
+
+        store.put(9, 0.0, &[128; 50]);
+        store.set_whole(9, whole(vec![255; 100]));
+        store.set_whole(500, whole(vec![9; BYTES]));
+        assert_eq!((store.songs.len(), store.bytes), (1, BYTES), "it counts no longer when the song is gone");
     }
 
     #[test]
@@ -678,9 +884,9 @@ mod tests {
         // the 101st value gets its first 110 frames at the old rate and 221 at the new one
         meter.push(&vec![0.0; (22_050 + 110) * 2]);
         meter.set_rate(44_100);
-        meter.push(&vec![0.5; (44_100 + 220) * 2]);
+        meter.push(&vec![1.0; (44_100 + 220) * 2]);
         assert_eq!(meter.finished(), 200);
-        meter.push(&[0.5; 2]);
+        meter.push(&[1.0; 2]);
         assert_eq!(meter.finished(), 201);
         let (from, values) = meter.take().expect("values");
         assert_eq!((from, values.len()), (3.0, 201));
@@ -726,8 +932,8 @@ mod tests {
         envelope.put(0.0, &[128; 200]);
         assert_eq!(envelope.level(2.0, 10.0), None);
         assert_eq!(envelope.level(4.0, 5.0), None);
-        assert_eq!(envelope.level(1.0, 11.0), Some(0.75));
-        assert_eq!(envelope.level(-5.0, 1.0), Some(0.5));
+        assert_eq!(envelope.level(1.0, 11.0), Some(0.5625));
+        assert_eq!(envelope.level(-5.0, 1.0), Some(0.25));
         assert_eq!(envelope.level(11.0, 1e9), Some(1.0));
         // narrower than one value
         assert_eq!(envelope.level(10.001, 10.002), Some(1.0));
@@ -755,6 +961,7 @@ mod tests {
         assert!(store.has_whole(7) && !store.has_whole(8));
         store.put(7, 0.0, &[255; 100]);
         assert_eq!(store.get(7).expect("the song").values, [128; 100]);
+        store.forget_before(7);
         assert_eq!(store.bytes, 100);
     }
 
@@ -788,6 +995,7 @@ mod tests {
         store.set_whole(7, whole(vec![128; 100]));
         assert!(store.has_whole(7));
         assert_eq!(store.get(7).expect("the song").values, [[128; 100].as_slice(), &[255; 10]].concat());
+        store.forget_before(7);
         assert_eq!(store.bytes, 110);
         store.put(7, 0.9, &[9; 15]);
         assert_eq!(store.get(7).expect("the song").values, [[128; 100].as_slice(), &[9; 5], &[255; 5]].concat());
@@ -880,7 +1088,7 @@ mod tests {
     #[test]
     fn the_collector_goes_by_the_rate_of_the_packets() {
         let envelope = collected(22_050, 10.0).finish(10.0).expect("a whole song");
-        assert_eq!(envelope.values, [255; 1000]);
+        assert_eq!(envelope.values, [value(0.5); 1000]);
         assert!(envelope.is_whole());
 
         // the same packets at the rate the container names are five seconds
@@ -1229,7 +1437,7 @@ mod tests {
 
         // the last second of a day still fits
         envelope.put(86_399.0, &[200; 100]);
-        assert_eq!(envelope.level(86_399.0, 86_400.0), Some(share(200)));
+        assert_eq!(envelope.level(86_399.0, 86_400.0), Some(rms(200)));
 
         let mut meter = Meter::new(48_000, f64::NAN);
         meter.push(&sine(48_000, 0.1, 0.5));

@@ -906,7 +906,7 @@ pub mod tests {
             }
         };
         let mut meter = None;
-        packets(&mut meter, 22_050, 220_500, 0.5);
+        packets(&mut meter, 22_050, 220_500, 1.0);
         let (from, values) = meter.as_mut().and_then(Meter::take).expect("values");
         assert_eq!((from, values.len()), (0.0, 1000));
         assert!(values.iter().all(|&v| v == 255));
@@ -914,7 +914,7 @@ pub mod tests {
         // the change comes 5.004 s into the song, inside a value
         let mut meter = None;
         packets(&mut meter, 22_050, 110_338, 0.0);
-        packets(&mut meter, 44_100, 220_324, 0.5);
+        packets(&mut meter, 44_100, 220_324, 1.0);
         let (from, values) = meter.as_mut().and_then(Meter::take).expect("values");
         assert_eq!((from, values.len()), (0.0, 1000));
         assert_eq!(values.iter().position(|&v| v > 1), Some(500));

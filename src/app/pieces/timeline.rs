@@ -17,13 +17,14 @@ use super::stage::{Goal, Grab, Scene};
 use super::Want;
 use crate::app::sight::pace;
 use crate::app::App;
+use crate::envelope::Envelope;
 use crate::lyrics::{active_line, ribbon_at, smoothstep};
 use crate::model::format_duration;
 use crate::theme::layout::{inside, Drawing, Placed, What};
 use crate::theme::parts::{Element, GroupStyle, Options, Piece, PLAYHEAD};
 use crate::theme::read::has;
 use crate::theme::{file_look, look};
-use crate::timeline::{bars, margins, same_entry, zooms, Axis, Level, Now, View, Wish};
+use crate::timeline::{bars, margins, same_entry, zooms, Axis, Level, Now, View, Wave, Wish};
 use crate::ui;
 
 /// How far above and below its area it draws.
@@ -188,6 +189,9 @@ impl App {
             return;
         };
         let last = last.filter(|_| !self.stage.opens);
+        if last.is_none() {
+            self.stage.waves.clear();
+        }
         self.step_timeline(ctx, piece, area, has_relief, last);
         self.stage.moves |= self.stage.live > 0.0 && self.motion_amount() > 0.0;
         if !has_relief {
@@ -405,6 +409,8 @@ impl App {
         let Bounds { area, middle, half, pixel, playhead, far, nearness } = *bounds;
         let kick = self.stage.live * self.pulse.kick(0.0) * self.motion_amount() * 0.25;
         let behind_lyrics = lerp(1.0..=0.5, smoothstep(0.55, 0.8, nearness));
+        let (ctx, mut glides) = (painter.ctx(), false);
+        let (dt, pass) = (ui::glide_time(ctx), ctx.cumulative_pass_nr());
         for (place, span) in scene.axis.spans.iter().enumerate() {
             let reach = scene.reach(&self.stage.view, span);
             if reach.max < area.left() || reach.min > area.right() {
@@ -422,7 +428,13 @@ impl App {
             let view = &self.stage.view;
             let width = view.bar_width();
             let envelope = self.envelopes.get(span.id);
-            let bars = bars(span, envelope, view, &scene.now, scene.zooms, -width, area.width(), is_current);
+            let (wave, drawn_in) = self.stage.waves.entry(span.id).or_insert_with(|| (Wave::new(envelope), pass));
+            // the queue can have a song twice
+            if std::mem::replace(drawn_in, pass) != pass {
+                glides |= wave.step(envelope, dt);
+            }
+            let is_over = wave.is_settled() && envelope.is_some_and(Envelope::has_before);
+            let bars = bars(span, envelope.map(|envelope| (envelope, *wave)), view, &scene.now, scene.zooms, -width, area.width(), is_current);
             let mut mesh = Mesh::default();
             // with the band
             let strips = if envelope.is_some() { bars.size_hint().0 + 1 } else { 3 };
@@ -456,6 +468,9 @@ impl App {
             }
             draw_line(&mut mesh, line);
             painter.add(mesh);
+            if is_over {
+                self.envelopes.forget_before(span.id);
+            }
 
             let room = reach.span() - TITLE_GAP;
             if far > 0.02 && room > 0.0 {
@@ -476,6 +491,11 @@ impl App {
                 let ink = if is_current { inks.sung } else { inks.text };
                 draw_text(painter, galley, at, ink.gamma_multiply(far));
             }
+        }
+        self.stage.waves.retain(|_, (_, drawn_in)| *drawn_in == pass);
+        if glides {
+            self.stage.moves = true;
+            ui::repaint_in(ctx, Duration::ZERO);
         }
     }
 
@@ -637,6 +657,7 @@ pub mod tests {
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::audio::{Audio, AudioCmd, AudioEv};
     use crate::config::Motion;
+    use crate::envelope::value;
     use crate::jam::room::Op;
     use crate::model::{Lyrics, StreamInfo};
     use crate::net::Ev;
@@ -1330,6 +1351,46 @@ pub mod tests {
         let drawn = frames(&mut test, 400);
         let thin = strips(&drawn).into_iter().filter(|(rect, _)| (rect.height() - 1.5).abs() < 1e-3).count();
         assert_eq!(thin, 0, "only the bands are there");
+    }
+
+    #[test]
+    fn a_whole_waveform_grows_out_of_what_was_heard_and_comes_to_rest() {
+        let mut test = on(Some(Level::Song), VIEW);
+        test.app.envelopes.put(2, 0.0, &[value(0.05); 2000]);
+        frames(&mut test, 5);
+        let y = at(&test, 0.0).y;
+        // the line ahead is one strip, so a bar is found by its place and not by its number
+        let heights = |drawn: &Drawn| -> Vec<(i32, f32)> {
+            let bars = strips(drawn).into_iter().map(|(rect, _)| rect).filter(|rect| rect.height() < 240.0 && rect.width() < 4.0 && (rect.center().y - y).abs() < 0.6);
+            bars.map(|bar| (bar.left().round() as i32, bar.height())).collect()
+        };
+        let height = |heights: &[(i32, f32)], x: i32| heights.iter().find(|(left, _)| *left == x).map_or(1.5, |(_, height)| *height);
+        let half = test.window.y * HALF.start();
+
+        let mut last = heights(&test.frame(vec![]));
+        let first = last.clone();
+        let values = (0..20_000).map(|n| value(if n % 2000 < 1000 { 0.05 } else { 0.7 })).collect();
+        test.app.envelopes.set_whole(2, Envelope::whole(values).unwrap());
+        let mut count = 0;
+        loop {
+            let drawn = test.frame(vec![]);
+            let now = heights(&drawn);
+            for (x, new) in &now {
+                let old = height(&last, *x);
+                assert!((new - old).abs() < 0.16 * half, "frame {count}: {old} to {new} at {x}");
+            }
+            last = now;
+            count += 1;
+            if drawn.repaint >= Duration::from_millis(400) {
+                break;
+            }
+            assert!(count < 240, "it never comes to rest");
+        }
+        assert!(count > 30, "{count}");
+        let tallest = |heights: &[(i32, f32)]| heights.iter().map(|(_, height)| *height).fold(0.0, f32::max);
+        assert!(tallest(&last) > 1.4 * half && tallest(&first) < half, "{} to {}", tallest(&first), tallest(&last));
+        assert!(!test.app.envelopes.get(2).unwrap().has_before());
+        assert_eq!(heights(&test.frame(vec![])), last);
     }
 
     #[test]

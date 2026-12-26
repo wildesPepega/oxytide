@@ -548,7 +548,7 @@ pub fn envelope(song: u64, seconds: f64) -> Option<Envelope> {
         let noise = Beat::noise((at * 9.0).floor() + beat.seed);
         (beat.energy(at) * (0.3 + 0.4 * noise) + 0.45 * beat.kick(at)).min(1.0)
     };
-    Envelope::whole((0..count).map(|n| envelope::value(share(n).powi(2) * envelope::FULL)).collect())
+    Envelope::whole((0..count).map(|n| envelope::value(share(n) * 0.5)).collect())
 }
 
 // ----------------------------------------------------------------- cover art
