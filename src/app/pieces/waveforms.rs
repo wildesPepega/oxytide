@@ -3,7 +3,7 @@
 use crate::app::sight::Sight;
 use crate::app::App;
 use crate::config::RepeatMode;
-use crate::envelope::{AHEAD, LONGEST};
+use crate::envelope::{Arrived, AHEAD, LONGEST};
 use crate::model::{StreamInfo, Track};
 use crate::nav::Nav;
 use crate::net::Cmd;
@@ -41,7 +41,7 @@ impl App {
         }
         let Some(Turn { song, seconds, stream }) = self.next_waveform() else { return };
         if let Some(info) = stream {
-            self.waveforms.load(song, info, seconds);
+            self.waveforms.load(song, info, seconds, false);
         } else if self.net.send(Cmd::ResolveEnvelope { track_id: song }) {
             self.waveforms.note_asked(song);
         } else {
@@ -59,7 +59,7 @@ impl App {
     }
 
     fn take_waveform(&mut self) {
-        if let Some((song, envelope)) = self.waveforms.take(self.offline) {
+        if let Some(Arrived { song, envelope, .. }) = self.waveforms.take(self.offline) {
             self.envelopes.set_whole(song, envelope);
             if !self.stage.waves.contains_key(&song) {
                 self.envelopes.forget_before(song);

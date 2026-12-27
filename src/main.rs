@@ -62,6 +62,7 @@ mod nav;
 #[cfg(target_os = "linux")]
 mod mpris;
 mod net;
+mod onsets;
 mod presence;
 mod pulse;
 mod relief;
