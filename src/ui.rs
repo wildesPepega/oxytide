@@ -625,7 +625,7 @@ pub fn repaint_in(ctx: &egui::Context, after: Duration) {
 }
 
 /// The seconds since the last frame, for what moves at a speed of its own and is drawn with [`repaint_in`]:
-/// egui's `stable_dt` is always 1/60 there. A pause counts as one such frame, so that nothing jumps after it.
+/// egui's `stable_dt` is always one picture of the screen there. A pause counts as one such frame, so that nothing jumps after it.
 pub fn frame_time(ctx: &egui::Context) -> f32 {
     ctx.input(|input| if input.unstable_dt <= 0.1 { input.unstable_dt } else { input.predicted_dt })
 }

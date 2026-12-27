@@ -785,9 +785,14 @@ impl App {
                 }
             }
             Action::StartAt { at, pos } => {
-                self.audio.send(AudioCmd::StartAt { at: shifted(at, offset, true), pos });
+                let at = shifted(at, offset, true);
+                self.heard.plan(Some(at));
+                self.audio.send(AudioCmd::StartAt { at, pos });
             }
-            Action::Pause => self.audio.send(AudioCmd::Pause),
+            Action::Pause => {
+                self.heard.plan(None);
+                self.audio.send(AudioCmd::Pause);
+            }
             Action::Seek { pos } => {
                 // the deck is built anew: what was in the buffer is gone
                 if let Some(state) = &mut self.jam {
@@ -953,6 +958,24 @@ pub(super) mod tests {
     fn song_breaks_off(test: &mut TestApp, said: &Sender<AudioEv>, track_id: u64) {
         said.send(AudioEv::BrokeOff { track_id, at: 30.0, message: "Playback failed: gone".into(), is_saved: false, is_lost: true }).unwrap();
         (0..3).for_each(|_| drop(test.frame(vec![])));
+    }
+
+    #[test]
+    fn the_time_stands_until_the_planned_start_is_heard() {
+        for (is_taken_back, shown) in [(false, 40.0), (true, 40.3)] {
+            let (mut test, _ops) = in_jam(3);
+            let now = Instant::now();
+            test.app.heard.put(40.0);
+            test.app.heard.step(now, true);
+            test.app.jam_act(Action::StartAt { at: now + Duration::from_secs(1), pos: 40.0 });
+            if is_taken_back {
+                test.app.jam_act(Action::Pause);
+            }
+            test.app.heard.date(40.0, now);
+            test.app.heard.report(40.0, now);
+            let found = test.app.heard.step(now + Duration::from_millis(300), true);
+            assert!((found - shown).abs() < 1e-6, "{found}, taken back: {is_taken_back}");
+        }
     }
 
     #[test]

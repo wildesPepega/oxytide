@@ -12,6 +12,8 @@ const JUMP: f64 = 0.5;
 const PATIENCE: f64 = 0.6;
 /// Seconds from a report to its sound, for an output that does not tell the time.
 const USUAL_DELAY: Duration = Duration::from_millis(60);
+/// A report that is heard later than this has a wrong date: AirPlay's 2 s are the longest delay of a real output.
+const LONGEST_DELAY: Duration = Duration::from_secs(3);
 
 /// The player reports five times a second, but counts whole output buffers, so that its place alone would
 /// jump by up to 50 ms. Each report is therefore dated with the time at which its place is heard.
@@ -25,6 +27,8 @@ pub struct Heard {
     date: Option<(f64, Instant)>,
     shown: f64,
     stepped: Option<Instant>,
+    /// The start that is planned, or was last: nothing is heard before it.
+    starts: Option<Instant>,
     /// Between two frames the shown time has run.
     is_running: bool,
 }
@@ -61,11 +65,17 @@ impl Heard {
     }
 
     pub fn put(&mut self, position: f64) {
-        *self = Self { position, from: position, shown: position, stepped: self.stepped, ..Self::default() };
+        *self = Self { position, from: position, shown: position, stepped: self.stepped, starts: self.starts, ..Self::default() };
+    }
+
+    /// The song stands where it is and will be heard at `at`, or nothing is planned any more.
+    pub fn plan(&mut self, at: Option<Instant>) {
+        self.starts = at;
     }
 
     pub fn report(&mut self, position: f64, now: Instant) {
         let date = self.date.take().filter(|(of, _)| *of == position).map(|(_, at)| at);
+        let date = date.map(|at| if at.saturating_duration_since(now) > LONGEST_DELAY { now + USUAL_DELAY } else { at });
         let last = self.report;
         if date.is_none() && (position - self.shown).abs() > JUMP {
             self.put(position);
@@ -74,7 +84,7 @@ impl Heard {
         // The player also reports without a date when it is sent to another place. Only an output that never tells
         // the time does so twice.
         let estimate = last.filter(|last| !last.is_dated && last.position != position).map(|_| now + USUAL_DELAY);
-        let at = date.or(estimate);
+        let at = date.or(estimate).map(|at| self.starts.map_or(at, |starts| at.max(starts)));
         let is_later = |last: &Report| last.at.is_none_or(|before| at.is_none_or(|at| at > before));
         let stands = last.is_some_and(|last| last.position == position && is_later(&last));
         self.is_running &= !stands;
@@ -89,7 +99,11 @@ impl Heard {
     pub fn step(&mut self, now: Instant, runs: bool) -> f64 {
         let passed = self.stepped.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
         self.stepped = self.stepped.max(Some(now));
-        let Some(heard) = self.report.filter(|_| runs).and_then(|report| report.heard(now)) else {
+        if !runs {
+            // it says nothing about the time after the pause
+            self.report = None;
+        }
+        let Some(heard) = self.report.and_then(|report| report.heard(now)) else {
             self.is_running = false;
             return self.shown;
         };
@@ -232,6 +246,41 @@ mod tests {
     }
 
     #[test]
+    fn a_planned_start_stands_until_it_is_heard() {
+        let mut player = Player { is_fed: false, ..Player::at(50.0) };
+        let starts = 24.0 * BUFFER + LATENCY;
+        player.heard.plan(Some(player.instant(starts)));
+        // the song is loaded only then
+        player.position = 100.0;
+        player.heard.put(100.0);
+        let mut frames = player.play(23.5 * BUFFER);
+        player.is_fed = true;
+        frames.extend(player.play(3.0));
+        let begins = frames.iter().position(|[now, _, _]| *now > starts).unwrap();
+        assert!(frames[..begins].iter().all(|[_, shown, _]| *shown == 100.0), "{:?}", frames[begins - 1]);
+        assert!(off(&frames[begins..]) < 5e-3, "{}", off(&frames[begins..]));
+        never_goes_back(&frames);
+    }
+
+    #[test]
+    fn a_latency_that_no_output_has_is_not_believed() {
+        let mut player = Player::at(100.0);
+        let mut frames = player.play(3.0);
+        for latency in [5.0, 20.0, LATENCY] {
+            player.latency = latency;
+            let more = player.play(3.0);
+            let last = more.last().unwrap()[1];
+            assert!((player.position - 0.15..player.position).contains(&last), "{latency}: {last} of {}", player.position);
+            frames.extend(more);
+        }
+        never_goes_back(&frames);
+
+        let mut player = Player { latency: 2.0, ..Player::at(100.0) };
+        player.play(4.0);
+        assert!(off(&player.play(3.0)) < 3e-3, "over the network it takes that long");
+    }
+
+    #[test]
     fn a_seek_is_there_at_once_and_stands_until_it_is_heard() {
         for latency in [LATENCY, LONG_LATENCY] {
             let mut player = Player { latency, ..Player::at(100.0) };
@@ -260,6 +309,8 @@ mod tests {
         let paused = player.play(3.0);
         assert_eq!(paused[0][1], paused.last().unwrap()[1]);
         player.runs = true;
+        // the window can draw before the player has said anything new
+        assert_eq!(player.heard.step(player.instant(player.now + player.gap), true), paused[0][1]);
         let resumed = player.play(3.0);
         never_goes_back(&[&paused[..], &resumed[..]].concat());
         assert!(largest(slips(&resumed)) < 5e-3, "{}", largest(slips(&resumed)));

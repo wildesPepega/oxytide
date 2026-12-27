@@ -539,10 +539,14 @@ impl App {
         match &ribbon.places {
             Places::Lines(starts) => {
                 let lines = &self.lyrics_view.lines;
-                let origin = playhead + BEFORE_LINE - ribbon_at(lines, starts, time, ribbon.font);
+                let (from, to, part) = ribbon_at(lines, starts, time, ribbon.font);
                 let active = active_line(lines, time);
+                let pixels = painter.pixels_per_point();
                 for (i, (text, (start, width))) in ribbon.texts.iter().zip(starts.iter().zip(&ribbon.widths)).enumerate() {
-                    if !shown(origin + start, width * ribbon.font) {
+                    // a line rests on whole pixels, so that it is sharp, and glides from there to there
+                    let [here, there] = [from, to].map(|run| (playhead + BEFORE_LINE - run + start).round_to_pixels(pixels));
+                    let x = egui::lerp(here..=there, part);
+                    if !shown(x, width * ribbon.font) {
                         continue;
                     }
                     let color = match active {
@@ -550,8 +554,14 @@ impl App {
                         Some(active) if i < active => inks.text.gamma_multiply(0.28 * opacity),
                         _ => inks.text.gamma_multiply(0.5 * opacity),
                     };
-                    let at = pos2(origin + start, middle + 0.34 * ribbon.font).round_to_pixels(painter.pixels_per_point());
-                    draw_text(painter, lay_out(painter, text, font.clone()), at, color);
+                    let galley = lay_out(painter, text, font.clone());
+                    let y = (middle + 0.34 * ribbon.font).round_to_pixels(pixels);
+                    if x == here || x == there {
+                        draw_text(painter, galley, pos2(x, y), color);
+                    } else {
+                        let above = baseline(&galley).unwrap_or(0.0);
+                        draw_scaled(painter, &galley, pos2(x, (y - above).round_to_pixels(pixels) + above), Vec2::splat(1.0), color);
+                    }
                 }
             }
             Places::Words { places, zoom } => {
@@ -1341,6 +1351,36 @@ pub mod tests {
         let inks = inks(&frames(&mut test, 100), "two");
         assert_eq!(inks.len(), 2, "the part that was sung and the rest");
         assert_ne!(inks[0].1, inks[1].1);
+    }
+
+    #[test]
+    fn a_line_glides_between_the_pixels_and_stands_on_them() {
+        let mut test = on(Some(Level::Lyrics), VIEW);
+        test.app.playing = false;
+        answer(&mut test, 2, timed(&[(100.0, "Delta"), (104.0, "Omega")]));
+        test.app.position = 102.0;
+        frames(&mut test, 300);
+        // where the text lies, and whether egui puts it on whole pixels
+        let mut omega = |position: f64, count: usize| {
+            test.app.position = position;
+            let drawn = frames(&mut test, count);
+            let shape = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(shape) if shape.galley.text() == "Omega" => Some(shape.clone()),
+                _ => None,
+            });
+            let shape = shape.expect("the line is not there");
+            let is_whole = shape.pos != Pos2::ZERO;
+            (shape.pos.round_to_pixels(1.0) + shape.galley.mesh_bounds.min.to_vec2(), is_whole)
+        };
+        let (to, from) = (omega(104.5, 300), omega(104.0 - 0.45, 300));
+        assert!(from.1 && to.1, "it stands and is sharp");
+        assert!(from.0.x - to.0.x > 50.0, "{from:?} {to:?}");
+        let glide: Vec<Pos2> = (1..108).map(|frame| omega(104.0 - 0.45 + f64::from(frame) / 240.0, 1).0).collect();
+        let all = [&[from.0][..], &glide[..], &[to.0][..]].concat();
+        assert!(all.windows(2).all(|pair| pair[1].x < pair[0].x), "a frame shows no movement: {all:?}");
+        let [first, last] = [all[0].x - all[1].x, all[107].x - all[108].x];
+        assert!(first < 0.2 && last < 0.2, "it snaps by {first} and {last}");
+        assert!(all.iter().all(|at| (at.y - to.0.y).abs() < 1e-3), "it moves up or down");
     }
 
     #[test]

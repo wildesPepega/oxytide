@@ -393,7 +393,6 @@ pub struct App {
     playing: bool,
     finished: bool,
     position: f64,
-    /// When `position` was last set: the engine reports every 200 ms, the lyrics want smooth time.
     heard: heard::Heard,
     duration: f64,
     now_quality: String,
@@ -2631,7 +2630,7 @@ impl App {
             self.request_cover(&url);
         }
         // at most one cover in a frame, and that of the song that plays goes first
-        if self.has_duo() && !self.ensure_wallpaper() && self.frame_at.elapsed() < SYNC_DECODE_TIME {
+        if self.has_duo() && !self.ensure_wallpaper() && self.frame_at.elapsed() < self.decode_time() {
             self.learn_next_colors(|url| {
                 // the demo keeps no covers on the disk
                 #[cfg(debug_assertions)]
@@ -2717,7 +2716,7 @@ impl App {
         }
         // Covers already on disk are decoded right away (a few per frame) so
         // they are there on the first frame instead of popping in later.
-        if self.sync_budget > 0 && self.frame_at.elapsed() < SYNC_DECODE_TIME && !self.requested.contains(url) {
+        if self.sync_budget > 0 && self.frame_at.elapsed() < self.decode_time() && !self.requested.contains(url) {
             if let Some(bytes) = crate::net::cached_cover(url) {
                 if let Some(rgba) = crate::net::decode_cover(&bytes) {
                     self.sync_budget -= 1;
@@ -5484,9 +5483,6 @@ const HOVER_PREPARE: Duration = Duration::from_millis(150);
 /// A prepared stream address is kept a minute; prepare a song again after that.
 const PREPARED_AGAIN: Duration = Duration::from_secs(50);
 const HOVERED_TRACK: &str = "oxytide-hovered-track";
-/// Covers on disk are decoded in the frame (no pop-in) only while the frame has not taken this long;
-/// the rest come from the network worker's threads.
-const SYNC_DECODE_TIME: Duration = Duration::from_millis(6);
 /// How many seconds a view with a flood takes for colours that were not known when their song started.
 const LATE_COLORS: f32 = 0.3;
 /// Blurred backdrops kept: the current one, the one fading out and a few for going back.

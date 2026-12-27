@@ -249,7 +249,10 @@ buffers of 43 to 46 ms and reports five times a second, so its place alone jumps
 up to that much. Each report is dated with the moment its place is heard, and the
 shown time runs on from there (`src/app/heard.rs`). A small difference is worked off
 by running up to a fifth faster or slower, never backwards. After a seek, a pause or
-a gap in the sound the time stands until the ear has caught up. Lyrics, waveform,
+a gap in the sound the time stands until the ear has caught up, and before a start
+that a jam has planned until that moment. A date more than 3 s ahead is not
+believed (AirPlay's 2 s are the longest real delay); 60 ms are taken instead, as for
+an output that gives no time. Lyrics, waveform,
 playhead and the front of the flood share this time, so the lyrics need no fixed
 delay of 60 ms any more. The setting for the lyrics' offset adds to it.
 
@@ -692,6 +695,12 @@ does not use them. "Match the interface to the cover" stays and turns
   `request_repaint_after`. A helper adds it back, and all timed redraws go through
   that helper. The app tells egui the measured time between two pictures of the
   screen, so the first step of a glide fits the screen too.
+- Covers from the disk are decoded inside a frame for half the time between two
+  pictures, at least 2 ms and at most 6. A cover of a row takes 0.1 ms, one of a
+  tile (320) 0.4, one of 750 pixels 2.5 and one of 1280 pixels 7.3. The largest is
+  longer than a picture at 240 Hz, so it still costs one or two.
+- Lyrics without word times rest on whole pixels, where they are sharp, and glide
+  between them.
 - The relief steps down by the time between frames (22 ms), so a fast screen does
   not trigger it.
 - Paused, once everything has settled: no animation. The app still wakes up twice

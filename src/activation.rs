@@ -325,7 +325,7 @@ pub fn startup_token() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -364,18 +364,25 @@ mod tests {
     wayland_client::delegate_noop!(State: ignore WlSurface);
 
     /// A window whose compositor is the test. The watch comes first, so that it is dropped before the window.
-    struct Fake {
+    pub struct Fake {
         watch: FrameWatch,
         woken: Receiver<()>,
         registry: u32,
         surface: WlSurface,
         conn: Connection,
-        compositor: UnixStream,
+        pub compositor: UnixStream,
+    }
+
+    fn handles(conn: &Connection, surface: &WlSurface) -> Surface {
+        Surface {
+            display: NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
+            surface: NonNull::new(surface.id().as_ptr().cast()).unwrap(),
+        }
     }
 
     impl Fake {
         /// `None` where libwayland is not installed, as on some machines that only build.
-        fn new() -> Option<Self> {
+        pub fn new() -> Option<Self> {
             let (compositor, app) = UnixStream::pair().unwrap();
             let Ok(backend) = Backend::connect(app) else {
                 eprintln!("not checked: there is no libwayland");
@@ -385,14 +392,25 @@ mod tests {
             let handle = conn.new_event_queue::<State>().handle();
             let registry = conn.display().get_registry(&handle, ());
             let surface = registry.bind::<WlCompositor, _, _>(1, 1, &handle, ()).create_surface(&handle, ());
-            let handles = Surface {
-                display: NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
-                surface: NonNull::new(surface.id().as_ptr().cast()).unwrap(),
-            };
             let (send, woken) = channel();
             // SAFETY: the fields are dropped in their order, so the surface and its connection outlive the watch.
-            let watch = unsafe { FrameWatch::new(handles, move || send.send(()).unwrap()) }.unwrap();
+            let watch = unsafe { FrameWatch::new(handles(&conn, &surface), move || send.send(()).unwrap()) }.unwrap();
             Some(Self { watch, woken, registry: registry.id().protocol_id(), surface, conn, compositor })
+        }
+
+        /// Another watch, for an app.
+        ///
+        /// # Safety
+        ///
+        /// It must be dropped before this value.
+        pub unsafe fn watch(&self) -> FrameWatch {
+            // SAFETY: as the caller promises
+            unsafe { FrameWatch::new(handles(&self.conn, &self.surface), || ()) }.unwrap()
+        }
+
+        /// The object of the first request for a frame; the next ones follow it.
+        pub fn callback(&self) -> u32 {
+            self.surface.id().protocol_id() + 1
         }
 
         /// Asks at `start` and is hidden two seconds later.
@@ -408,10 +426,8 @@ mod tests {
             self.compositor.write_all(&words.iter().flat_map(|word| word.to_ne_bytes()).collect::<Vec<u8>>()).unwrap();
         }
 
-        /// The answer to the first request for a frame: its object comes right after the surface.
         fn answer(&mut self) {
-            let callback = self.surface.id().protocol_id() + 1;
-            self.send(callback, 0, &[0]);
+            self.send(self.callback(), 0, &[0]);
         }
     }
 
@@ -463,7 +479,7 @@ mod tests {
         fake.watch.before_present(Instant::now());
         // events that are not for the watch end no wait
         fake.send(fake.registry, 0, &[7, 1, 0, 1]);
-        let callback = fake.surface.id().protocol_id() + 1;
+        let callback = fake.callback();
         let mut compositor = fake.compositor.try_clone().unwrap();
         let answer = std::thread::spawn(move || {
             std::thread::sleep(MOMENT);

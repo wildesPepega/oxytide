@@ -53,8 +53,11 @@ const SIXTY_SOON: Duration = Duration::from_millis(13);
 const EARLY: Duration = Duration::from_millis(2);
 /// The shortest time on Wayland while the compositor does not say when it wants the next picture.
 const UNTIMED: Duration = Duration::from_micros(6_900);
-/// The same where vsync holds the frames back, for a driver on which it is switched off.
+/// The same where the screen holds the frames back: a driver may have vsync switched off, and a compositor may ask
+/// for the next picture at once.
 const UNCHECKED: Duration = Duration::from_millis(2);
+/// How long covers from the disk are decoded in a frame. At least 2 ms, which is four covers of tiles, or twenty of rows.
+const DECODE_TIME: std::ops::RangeInclusive<Duration> = Duration::from_millis(2)..=Duration::from_millis(6);
 /// How long a frame waits for the compositor. A screen with 24 Hz asks within that time. For a window that nobody
 /// sees no answer comes, and this wait is the only one: see `FrameWatch::wait`.
 #[cfg(target_os = "linux")]
@@ -121,32 +124,38 @@ impl App {
     /// the mouse. `is_timed`: the compositor says when it wants the next picture.
     pub(super) fn shortest_gap(&self, on_wayland: bool, is_timed: bool) -> Duration {
         match (self.sight, self.cfg.motion) {
-            (Sight::Full, Motion::Full) if is_timed => Duration::ZERO,
-            (Sight::Full, Motion::Full) => if on_wayland { UNTIMED } else { UNCHECKED },
+            (Sight::Full, Motion::Full) => if on_wayland && !is_timed { UNTIMED } else { UNCHECKED },
             _ if on_wayland => SIXTY,
             // vsync makes it the next picture of the screen
             _ => SIXTY - EARLY,
         }
     }
 
+    /// Covers on the disk are decoded in the frame (no pop-in) only while the frame has not taken this long;
+    /// the rest come from the network worker's threads.
+    pub(super) fn decode_time(&self) -> Duration {
+        (self.screen_gap.gap / 2).clamp(*DECODE_TIME.start(), *DECODE_TIME.end())
+    }
+
     /// Before each frame: holds it until the screen can show another one, and tells egui the time after that.
     pub(super) fn await_screen(&mut self, input: &mut egui::RawInput, on_wayland: bool) {
         let start = Instant::now();
         #[cfg(target_os = "linux")]
-        let answer = self.frame_watch.as_mut().and_then(|watch| watch.wait(ANSWER));
+        let answer = self.frame_watch.as_mut().map(|watch| watch.wait(ANSWER));
         #[cfg(not(target_os = "linux"))]
-        let answer: Option<bool> = None;
+        let answer: Option<Option<bool>> = None;
+        let (is_watched, answer) = (answer.is_some(), answer.flatten());
         let has_waited = answer == Some(true);
         let gap = self.shortest_gap(on_wayland, answer.is_some());
         let passed = self.frame_at.elapsed();
-        let sleeps = passed + if has_waited { EARLY } else { Duration::ZERO } < gap;
+        let sleeps = passed < if has_waited { gap.saturating_sub(EARLY).max(UNCHECKED) } else { gap };
         if sleeps {
             std::thread::sleep(gap.saturating_sub(passed));
         }
         let last = std::mem::replace(&mut self.frame_at, Instant::now());
         let gap = self.frame_at - last;
         self.screen_gap.note(gap, has_waited || !on_wayland && gap < SIXTY * 2);
-        if has_waited || sleeps {
+        if is_watched || sleeps {
             input.time = input.time.map(|time| time + (self.frame_at - start).as_secs_f64());
         }
         input.predicted_dt = self.screen_gap.gap.as_secs_f32();
@@ -263,7 +272,7 @@ mod tests {
             test.frame(vec![]);
             [(true, true), (true, false), (false, false)].map(|(on_wayland, is_timed)| test.app.shortest_gap(on_wayland, is_timed))
         };
-        assert_eq!(gaps(Motion::Full, true), [Duration::ZERO, UNTIMED, UNCHECKED]);
+        assert_eq!(gaps(Motion::Full, true), [UNCHECKED, UNTIMED, UNCHECKED]);
         for (motion, has_focus) in [(Motion::Calm, true), (Motion::Full, false), (Motion::Calm, false)] {
             assert_eq!(gaps(motion, has_focus), [SIXTY, SIXTY, SIXTY - EARLY], "{motion:?}, focus: {has_focus}");
         }
@@ -278,6 +287,58 @@ mod tests {
         test.app.await_screen(&mut input, true);
         assert!((5.016..5.1).contains(&input.time.unwrap()), "{:?}", input.time);
         assert!(test.app.frame_at.elapsed() < Duration::from_millis(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_frame_begins_when_the_compositor_asks_for_it() {
+        use std::io::Write;
+
+        let Some(fake) = crate::activation::tests::Fake::new() else { return };
+        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
+        test.frame(vec![]);
+        let (mut callback, compositor) = (fake.callback(), fake.compositor.try_clone().unwrap());
+        // SAFETY: `fake` holds the window and is dropped at the end, after the app has given back the watch.
+        test.app.frame_watch = Some(unsafe { fake.watch() });
+        // the time from the last frame to one whose answer comes after so many milliseconds
+        let mut held = |test: &mut TestApp, answer: Option<u64>| {
+            let last = Instant::now();
+            test.app.frame_at = last;
+            test.app.frame_watch.as_mut().unwrap().before_present(test.app.frame_at);
+            let (mut to, id) = (compositor.try_clone().unwrap(), callback);
+            let answer = answer.map(|after| {
+                callback += 1;
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(after));
+                    to.write_all(&[id, 12 << 16, 0].map(u32::to_ne_bytes).concat()).unwrap();
+                })
+            });
+            let mut input = egui::RawInput { time: Some(5.0), ..Default::default() };
+            let start = Instant::now();
+            test.app.await_screen(&mut input, true);
+            let (told, waited) = (input.time.unwrap() - 5.0, (test.app.frame_at - start).as_secs_f64());
+            assert!((told - waited).abs() < 0.01, "egui is told {told} s of {waited}");
+            answer.map(std::thread::JoinHandle::join);
+            test.app.frame_at - last
+        };
+        for (after, least) in [(0, UNCHECKED), (10, Duration::from_millis(10))] {
+            let held = held(&mut test, Some(after));
+            assert!((least..ANSWER).contains(&held), "{held:?} for {after} ms");
+        }
+        assert!(held(&mut test, None) >= ANSWER, "nobody answers");
+        let unseen = held(&mut test, None);
+        assert!((UNTIMED..ANSWER).contains(&unseen), "{unseen:?} in a window that nobody sees");
+        test.app.frame_watch = None;
+    }
+
+    #[test]
+    fn covers_are_decoded_for_half_a_picture_at_most() {
+        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
+        for (hertz, wanted) in [(60, 6.0), (165, 3.03), (240, 2.083), (500, 2.0)] {
+            test.app.screen_gap.gap = Duration::from_secs(1) / hertz;
+            let time = test.app.decode_time().as_secs_f64() * 1e3;
+            assert!((time - wanted).abs() < 0.01, "{hertz}: {time} ms");
+        }
     }
 
     #[test]

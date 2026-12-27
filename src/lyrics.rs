@@ -53,18 +53,22 @@ pub const CHANGE: f64 = 0.45;
 /// How far away, in font sizes, the first line comes in from.
 const WAY_IN: f32 = 6.0;
 
-/// How far the ribbon of lines has run at `time`. `starts[i]` is where line `i` begins on it.
-pub fn ribbon_at(lines: &[Line], starts: &[f32], time: f64, font: f32) -> f32 {
+/// How far the ribbon of lines has run at `time`: from the first place to the second, and how much of that way.
+/// `starts[i]` is where line `i` begins on it.
+pub fn ribbon_at(lines: &[Line], starts: &[f32], time: f64, font: f32) -> (f32, f32, f32) {
     let place = |i: usize| starts.get(i).or(starts.last()).copied().unwrap_or(0.0);
     let sung = active_line(lines, time);
-    let Some(next) = lines.get(sung.map_or(0, |i| i + 1)) else { return sung.map_or(0.0, place) };
+    let Some(next) = lines.get(sung.map_or(0, |i| i + 1)) else {
+        let here = sung.map_or(0.0, place);
+        return (here, here, 0.0);
+    };
     // Of several lines at one time the last one is sung.
     let coming = place(active_line(lines, next.start).unwrap_or(0));
     let (here, since) = sung.map_or((coming - WAY_IN * font, f64::NEG_INFINITY), |i| (place(i), lines[i].start));
     let begins = (next.start - CHANGE).max(since);
     // `max` also takes a time that is not a number to the start
     let part = (((time - begins) / (next.start - begins)) as f32).max(0.0);
-    here + (coming - here) * smoothstep(0.0, 1.0, part)
+    (here, coming, smoothstep(0.0, 1.0, part))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -408,6 +412,11 @@ mod tests {
     }
 
     const FONT: f32 = 60.0;
+
+    fn ribbon_at(lines: &[Line], starts: &[f32], time: f64, font: f32) -> f32 {
+        let (from, to, part) = super::ribbon_at(lines, starts, time, font);
+        from + (to - from) * part
+    }
 
     fn lines_at(starts: &[f64]) -> Vec<Line> {
         build(&Lyrics { synced: starts.iter().map(|&at| (at, "la".to_string())).collect(), ..Lyrics::default() }, 300.0)

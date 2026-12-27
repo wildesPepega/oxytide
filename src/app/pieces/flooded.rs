@@ -119,7 +119,8 @@ impl App {
     }
 
     fn place_in_song(&mut self) -> f64 {
-        if self.scrubbing { self.scrub } else { self.heard_position() }
+        let heard = self.heard_position();
+        if self.scrubbing { self.scrub } else { heard }
     }
 
     /// The place that was sought, until the player has reported one from there.
@@ -1035,6 +1036,23 @@ mod tests {
             let tide = tide(&mut test);
             assert!(is_straight(&tide) && (tide.front - wanted).abs() < 1.0, "{} at {position} s", tide.front);
         }
+    }
+
+    #[test]
+    fn a_drag_that_is_given_up_does_not_run_on_from_an_old_report() {
+        let mut test = flood(WINDOW);
+        (test.app.playing, test.app.position) = (true, 110.0);
+        let now = Instant::now();
+        test.app.heard.put(110.0);
+        test.app.heard.date(110.0, now);
+        test.app.heard.report(110.0, now);
+        test.app.frame_at = now;
+        test.app.place_in_song();
+        (test.app.scrubbing, test.app.scrub) = (true, 150.0);
+        assert_eq!(test.app.place_in_song(), 150.0);
+        test.app.scrubbing = false;
+        test.app.frame_at = now + Duration::from_millis(400);
+        assert_eq!(test.app.place_in_song(), 110.0, "it stands until the next report");
     }
 
     #[test]
