@@ -310,6 +310,29 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_is_given_up_counts_too() {
+        let gap = Duration::from_millis(200);
+        let (address, seen) = serve_with(|number, stream| {
+            let _ = if number == 0 { stream.read(&mut [0]).map(drop) } else { stream.write_all(&reply(404, "", "{}")) };
+        });
+        let mut client = Client::with(&address, Pace { gap, ..PACE }).unwrap();
+        let (began, song) = (Instant::now(), single());
+        run(async {
+            let given_up = async {
+                while count(&seen) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::select! {
+                _ = client.get(&song) => panic!("it was answered"),
+                () = given_up => {}
+            }
+        });
+        assert!(matches!(get(&mut client, &song), Answer::Missing));
+        assert!(seen.lock().unwrap()[1].at >= began + gap);
+    }
+
+    #[test]
     fn it_asks_lrclib_with_these_limits() {
         let mut client = Client::new().unwrap();
         assert_eq!(client.address, "https://lrclib.net");

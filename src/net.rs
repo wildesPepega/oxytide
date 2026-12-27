@@ -130,6 +130,9 @@ pub enum Cmd {
         track_id: u64,
         ask: crate::lrclib::Ask,
     },
+    /// Give up the song LRCLIB is being asked about and the one that waits. Neither gets an answer.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the app does not ask yet"))]
+    WithdrawWordLyrics,
     /// Create a linkhop share link for a TIDAL URL and hand it back as `Ev::Copy`.
     Share {
         url: String,
@@ -383,8 +386,8 @@ async fn worker(
     let mut import_job = 0u64;
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
-    let (wanted, waiting) = watch::channel(None);
-    tokio::spawn(word_lyrics(lrclib, waiting, ev.clone()));
+    let (wanted, receiver) = watch::channel(Wanted::default());
+    tokio::spawn(word_lyrics(lrclib, receiver, ev.clone()));
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -457,8 +460,12 @@ async fn worker(
             // answered on their own task above
             | Cmd::Search(_) => {}
             Cmd::WordLyrics { track_id, ask } => {
-                wanted.send_replace(Some((track_id, ask)));
+                wanted.send_modify(|wanted| wanted.song = Some((track_id, ask)));
             }
+            Cmd::WithdrawWordLyrics => wanted.send_modify(|wanted| {
+                wanted.song = None;
+                wanted.withdrawals += 1;
+            }),
             Cmd::SetLiked { track_id, liked } => {
                 if let Err(e) = client.set_liked(track_id, liked).await {
                     send_error(&ev, &e);
@@ -609,11 +616,26 @@ async fn worker(
     }
 }
 
-async fn word_lyrics(mut client: crate::lrclib::Client, mut waiting: watch::Receiver<Option<(u64, crate::lrclib::Ask)>>, ev: Sender<Ev>) {
-    while waiting.changed().await.is_ok() {
-        let Some((track_id, ask)) = waiting.borrow_and_update().clone() else { continue };
-        let answer = client.get(&ask).await;
-        let _ = ev.send(Ev::WordLyrics { track_id, answer });
+/// What LRCLIB is to be asked next.
+#[derive(Clone, Default)]
+struct Wanted {
+    song: Option<(u64, crate::lrclib::Ask)>,
+    /// Counted, because a song that is asked for right after a withdrawal would hide it.
+    withdrawals: u64,
+}
+
+async fn word_lyrics(mut client: crate::lrclib::Client, mut wanted: watch::Receiver<Wanted>, ev: Sender<Ev>) {
+    while wanted.changed().await.is_ok() {
+        let Wanted { song: Some((track_id, ask)), withdrawals } = wanted.borrow_and_update().clone() else { continue };
+        // a receiver of its own: what this one has seen, `wanted` still finds changed
+        let mut withdrawal = wanted.clone();
+        tokio::select! {
+            biased;
+            _ = withdrawal.wait_for(|now| now.withdrawals != withdrawals) => {}
+            answer = client.get(&ask) => {
+                let _ = ev.send(Ev::WordLyrics { track_id, answer });
+            }
+        }
     }
 }
 
@@ -1508,50 +1530,142 @@ mod waveform_tests {
 mod word_lyrics_tests {
     use super::{worker, Cmd, Ev, Prepared};
     use crate::lrclib::{Answer, Ask, Client};
-    use crate::tidal::test_server::{client, playback_info, serve};
-    use std::sync::{mpsc, Arc, RwLock};
+    use crate::tidal::test_server::{client, playback_info, serve, Seen};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
 
-    fn ask(track_id: u64) -> Cmd {
-        Cmd::WordLyrics { track_id, ask: Ask { title: format!("song{track_id}"), artist: "a".into(), album: None, seconds: 100 } }
+    const PATIENCE: Duration = Duration::from_secs(3);
+
+    /// The worker with a TIDAL that answers at once and an LRCLIB that knows no song and says so once it `may_answer`.
+    struct Test {
+        may_answer: Arc<AtomicBool>,
+        asked: Seen,
+        commands: tokio::sync::mpsc::Sender<Cmd>,
+        events: mpsc::Receiver<Ev>,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl Test {
+        fn new() -> Self {
+            let may_answer = Arc::new(AtomicBool::new(false));
+            let is_open = may_answer.clone();
+            let (lrclib, asked) = serve(move |_| {
+                let began = Instant::now();
+                while !is_open.load(Ordering::Relaxed) && began.elapsed() < 2 * PATIENCE {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                (404, "{}".into())
+            });
+            let (tidal, _) = serve(|_| (200, playback_info("https://a.example/a.flac", "NONE")));
+            let (sender, events) = mpsc::channel();
+            let (commands, queue) = tokio::sync::mpsc::channel(64);
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.spawn(worker(client(&tidal), Client::at(&lrclib), queue, commands.clone(), sender, Prepared::default()));
+            Self { may_answer, asked, commands, events, _rt: rt }
+        }
+
+        #[track_caller]
+        fn send(&self, cmd: Cmd) {
+            assert!(self.commands.try_send(cmd).is_ok());
+        }
+
+        fn ask_with(&self, track_id: u64, album: Option<&str>) {
+            let ask = Ask { title: format!("song{track_id}"), artist: "a".into(), album: album.map(str::to_string), seconds: 100 };
+            self.send(Cmd::WordLyrics { track_id, ask });
+        }
+
+        fn ask(&self, track_id: u64) {
+            self.ask_with(track_id, None);
+        }
+
+        #[track_caller]
+        fn wait_for_requests(&self, count: usize) {
+            let began = Instant::now();
+            while self.asked.lock().unwrap().len() < count {
+                assert!(began.elapsed() < PATIENCE, "LRCLIB was not asked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// TIDAL's answer comes while LRCLIB still owes its own, and all commands before have been taken.
+        #[track_caller]
+        fn assert_tidal_answers(&self) {
+            self.send(Cmd::ResolveTrack { track_id: 100, preload: false });
+            assert!(matches!(self.events.recv_timeout(PATIENCE), Ok(Ev::Stream { track_id: 100, .. })));
+        }
+
+        #[track_caller]
+        fn assert_next_answer_is_for(&self, song: u64) {
+            match self.events.recv_timeout(PATIENCE) {
+                Ok(Ev::WordLyrics { track_id, answer: Answer::Missing }) => assert_eq!(track_id, song),
+                _ => panic!("no answer for {song}"),
+            }
+        }
+
+        #[track_caller]
+        fn assert_asked(&self, songs: &[&str]) {
+            let titles: Vec<String> = self.asked.lock().unwrap().iter().map(|line| line.split(['=', '&']).nth(1).unwrap().to_string()).collect();
+            assert_eq!(titles, songs);
+        }
     }
 
     #[test]
     fn of_the_songs_that_wait_for_lrclib_only_the_newest_is_asked_and_tidal_does_not_wait() {
-        let gate = Arc::new(RwLock::new(()));
-        let closed = gate.write().unwrap();
-        let waiting = gate.clone();
-        let (lrclib, asked) = serve(move |_| {
-            drop(waiting.read());
-            (404, "{}".into())
-        });
-        let (tidal, _) = serve(|_| (200, playback_info("https://a.example/a.flac", "NONE")));
-        let (sender, events) = mpsc::channel();
-        let (commands, queue) = tokio::sync::mpsc::channel(64);
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client(&tidal), Client::at(&lrclib), queue, commands.clone(), sender, Prepared::default()));
-        let send = |cmd| assert!(commands.try_send(cmd).is_ok());
-        let next = || events.recv_timeout(Duration::from_secs(3)).expect("an event");
+        let test = Test::new();
+        test.ask(1);
+        test.wait_for_requests(1);
+        test.ask(2);
+        test.ask(3);
+        test.assert_tidal_answers();
+        test.may_answer.store(true, Ordering::Relaxed);
+        test.assert_next_answer_is_for(1);
+        test.assert_next_answer_is_for(3);
+        test.ask(4);
+        test.assert_next_answer_is_for(4);
+        test.assert_asked(&["song1", "song3", "song4"]);
+    }
 
-        send(ask(1));
-        let began = Instant::now();
-        while asked.lock().unwrap().is_empty() {
-            assert!(began.elapsed() < Duration::from_secs(3), "LRCLIB was not asked");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        send(ask(2));
-        send(ask(3));
-        send(Cmd::ResolveTrack { track_id: 100, preload: false });
-        assert!(matches!(next(), Ev::Stream { track_id: 100, .. }));
+    #[test]
+    fn a_withdrawn_song_is_not_asked_a_second_time_and_the_next_one_is_answered() {
+        let test = Test::new();
+        test.ask_with(1, Some("b"));
+        test.wait_for_requests(1);
+        test.send(Cmd::WithdrawWordLyrics);
+        test.assert_tidal_answers();
+        test.may_answer.store(true, Ordering::Relaxed);
+        test.ask(2);
+        test.assert_next_answer_is_for(2);
+        test.assert_asked(&["song1", "song2"]);
+    }
 
-        drop(closed);
-        assert!(matches!(next(), Ev::WordLyrics { track_id: 1, answer: Answer::Missing }));
-        assert!(matches!(next(), Ev::WordLyrics { track_id: 3, answer: Answer::Missing }));
-        send(ask(4));
-        assert!(matches!(next(), Ev::WordLyrics { track_id: 4, answer: Answer::Missing }));
-        let titles: Vec<String> = asked.lock().unwrap().iter().map(|line| line.split(['=', '&']).nth(1).unwrap().to_string()).collect();
-        assert_eq!(titles, ["song1", "song3", "song4"]);
-        rt.shutdown_background();
+    #[test]
+    fn a_song_that_waits_is_withdrawn_with_the_one_that_runs() {
+        let test = Test::new();
+        test.ask(1);
+        test.wait_for_requests(1);
+        test.ask(2);
+        test.send(Cmd::WithdrawWordLyrics);
+        test.assert_tidal_answers();
+        test.may_answer.store(true, Ordering::Relaxed);
+        test.ask(3);
+        test.assert_next_answer_is_for(3);
+        test.assert_asked(&["song1", "song3"]);
+    }
+
+    #[test]
+    fn a_song_asked_for_right_after_a_withdrawal_is_answered_once() {
+        let test = Test::new();
+        test.ask(1);
+        test.wait_for_requests(1);
+        test.send(Cmd::WithdrawWordLyrics);
+        test.ask(1);
+        test.wait_for_requests(2);
+        test.may_answer.store(true, Ordering::Relaxed);
+        test.assert_next_answer_is_for(1);
+        test.ask(2);
+        test.assert_next_answer_is_for(2);
+        test.assert_asked(&["song1", "song1", "song2"]);
     }
 }
 

@@ -116,10 +116,11 @@ lyrics and the song has played for two seconds. Such a view is one that calls
 `load_track_info` in the frame: a detail view with a timeline on any level (the
 words have to be there when the user goes on to the Lyrics level), a lyrics
 column, the single sung line and the Text drawer. Once it is closed, nothing is
-sent, not even for the song it was open for. So a request needs a view with a
-timeline, a loaded waveform and the setting, or a song without lyrics. Skipping through
-songs sends nothing, because a waveform is only loaded after two seconds. The
-next song is not asked about before it plays. Rejected: asking at every song
+sent, not even for the song it was open for. A song that still waits for its
+request is taken back when the view closes or the setting goes off. So a
+request needs a view with a timeline, a loaded waveform and the setting, or a
+song without lyrics. Skipping through songs sends nothing, because a waveform is
+only loaded after two seconds. The next song is not asked about before it plays. Rejected: asking at every song
 start, which would send every song the user hears; asking for the next song
 ahead, which would send songs that may never play. Cost if wrong: one condition;
 after a jump the words come a moment later than they could.
