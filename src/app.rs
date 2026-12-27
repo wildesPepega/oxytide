@@ -343,6 +343,8 @@ pub struct App {
     is_elsewhere: bool,
     /// When the user last took the right to stream.
     claimed_at: Option<Instant>,
+    /// The number of the last request for a song to play, and who wanted it.
+    asked: (u64, By),
     /// TIDAL refused a download because of another device: the next one is not tried before this.
     downloads_rest: Option<Instant>,
     /// The songs that the engine last got from disk and not from TIDAL.
@@ -706,6 +708,7 @@ impl App {
             offline_probe: Instant::now(),
             is_elsewhere: false,
             claimed_at: None,
+            asked: (0, By::Itself),
             downloads_rest: None,
             from_disk: HashSet::new(),
             library_downloads: false,
@@ -949,7 +952,7 @@ impl App {
     fn handle_net_events(&mut self) {
         while let Some(ev) = self.net.try_recv() {
             // an answer with content: the connection is there
-            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(_) | Ev::PlaylistTracks { .. } | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_)) && self.offline {
+            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(_) | Ev::PlaylistTracks { .. } | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_) | Ev::NoRight { .. } | Ev::PlaysElsewhere { .. }) && self.offline {
                 self.offline = false;
                 self.net.send(Cmd::Online(true));
                 self.toast("Back online".into());
@@ -1492,6 +1495,7 @@ impl App {
 
     /// The engine has no song: play loads the current one again, at `at`.
     fn wait_for_play(&mut self, at: f64) {
+        self.net.send(Cmd::DropClaim);
         self.resume = self.current.as_ref().map(|track| (track.id, at));
         self.position = at;
         self.position_at = Instant::now();
@@ -1921,9 +1925,16 @@ impl App {
         self.loading = Some(track.id);
         // the old song must not play on while the new one loads
         self.audio.send(AudioCmd::Halt);
+        let by_hand = by == By::Hand;
         if let Some(info) = self.downloads.local(track.id) {
             self.stream_ready(track.id, info, false);
+            if by_hand {
+                self.claim_if_streamed();
+            }
             return;
+        }
+        if by_hand && self.offline {
+            self.offline_probe = Instant::now();
         }
         if self.offline && self.in_jam() {
             // the room goes on without it here
@@ -1945,15 +1956,15 @@ impl App {
             }
             return;
         }
-        let by_hand = by == By::Hand;
         if by_hand {
-            self.note_claim();
+            self.claim();
         }
         self.from_disk.remove(&track.id);
+        self.asked = (self.asked.0 + 1, by);
         self.net.send(Cmd::ResolveTrack {
             track_id: track.id,
             preload: false,
-            by_hand,
+            request: self.asked.0,
         });
     }
 
@@ -2124,7 +2135,7 @@ impl App {
         self.net.send(Cmd::ResolveTrack {
             track_id: id,
             preload: true,
-            by_hand: false,
+            request: 0,
         });
     }
 
@@ -2162,6 +2173,7 @@ impl App {
 
     /// The song is over and nothing follows: stop (pressing play starts it again).
     fn stop_at_end(&mut self) {
+        self.net.send(Cmd::DropClaim);
         self.playing = false;
         self.finished = true;
         self.cfg.last_position = 0.0;
@@ -2217,8 +2229,10 @@ impl App {
         if self.finished {
             return self.start_current(By::Hand);
         }
-        if !self.playing {
-            self.claim();
+        if self.playing {
+            self.net.send(Cmd::DropClaim);
+        } else {
+            self.claim_if_streamed();
         }
         if self.loading.is_some() {
             // nothing plays yet: only decide whether the song starts once it has loaded
@@ -7326,8 +7340,7 @@ mod tests {
             evening.commands();
             evening.loads();
             evening.test.app.toast = None;
-            // long after the last click
-            evening.test.app.claimed_at = Instant::now().checked_sub(Duration::from_secs(60));
+            evening.long_after_the_last_click();
             evening
         }
 
@@ -7337,10 +7350,26 @@ mod tests {
 
         /// The songs asked for, with whether this claims the right to stream, and the claims without a song.
         fn claims(&mut self) -> (Vec<(u64, bool)>, usize) {
-            let commands = self.commands();
-            let claims = commands.iter().filter(|cmd| matches!(cmd, Cmd::Claim)).count();
-            let songs = commands.iter().filter_map(|cmd| if let Cmd::ResolveTrack { track_id, by_hand, .. } = cmd { Some((*track_id, *by_hand)) } else { None });
-            (songs.collect(), claims)
+            self.test.claims()
+        }
+
+        fn long_after_the_last_click(&mut self) {
+            self.test.app.claimed_at = Instant::now().checked_sub(Duration::from_secs(60));
+        }
+
+        /// The last request for this song, as a refusal names it. The other commands are gone afterwards.
+        #[track_caller]
+        fn asked_for(&mut self, id: u64) -> crate::net::Purpose {
+            let request = self.commands().iter().rev().find_map(|cmd| match cmd {
+                Cmd::ResolveTrack { track_id, request, preload: false } if *track_id == id => Some(*request),
+                _ => None,
+            });
+            crate::net::Purpose::Song { request: request.expect("a request for the song") }
+        }
+
+        /// The song that was asked for last is refused.
+        fn song_is_denied(&mut self, track_id: u64) {
+            self.is_denied(track_id, crate::net::Purpose::Song { request: self.test.app.asked.0 });
         }
 
         fn is_taken_over(&mut self, device: Option<&str>) {
@@ -7357,9 +7386,6 @@ mod tests {
             self.asked.try_iter().filter(|cmd| matches!(cmd, AudioCmd::Pause)).count() == 1
         }
     }
-
-    const BY_ITSELF: crate::net::Purpose = crate::net::Purpose::Song { by_hand: false };
-    const BY_HAND: crate::net::Purpose = crate::net::Purpose::Song { by_hand: true };
 
     #[test]
     fn only_the_user_claims_the_right_to_stream() {
@@ -7465,6 +7491,7 @@ mod tests {
     fn a_song_that_loads_waits_for_play_once_another_device_plays() {
         let mut evening = Evening::under_way();
         evening.test.app.advance(false);
+        evening.long_after_the_last_click();
         evening.is_taken_over(Some("phone"));
         assert_eq!(evening.message(), Some("Playing on phone now"));
         evening.test.app.toast = None;
@@ -7474,14 +7501,173 @@ mod tests {
 
         let mut evening = Evening::under_way();
         evening.test.app.advance(false);
+        evening.long_after_the_last_click();
         evening.is_taken_over(Some("phone"));
         evening.test.app.toast = None;
-        evening.is_denied(3, BY_HAND);
+        evening.song_is_denied(3);
         assert_eq!((evening.message(), evening.now()), (None, (3, false, true, 0.0)));
     }
 
+    fn is_claimed(commands: &[Cmd]) -> bool {
+        commands.iter().any(|cmd| matches!(cmd, Cmd::Claim))
+    }
+
     #[test]
-    fn a_saved_song_needs_no_right() {
+    fn saved_songs_claim_the_right_for_the_streamed_ones_behind_them() {
+        // the songs that are saved, repeat, whether the radio goes on, the song that is started, and whether that claims
+        type Case = (&'static str, &'static [u64], RepeatMode, bool, usize, bool);
+        let cases: [Case; 9] = [
+            ("nothing is streamed", &[1, 2, 3, 4], RepeatMode::Off, false, 0, false),
+            ("the last one is", &[1, 2, 3], RepeatMode::Off, false, 0, true),
+            ("the one before is", &[2, 3, 4], RepeatMode::Off, false, 1, false),
+            ("the one before comes again", &[2, 3, 4], RepeatMode::All, false, 1, true),
+            ("one song again and again", &[1], RepeatMode::One, true, 0, false),
+            ("one streamed song again and again", &[2], RepeatMode::One, true, 0, true),
+            ("the radio follows", &[1, 2, 3, 4], RepeatMode::Off, true, 0, true),
+            ("no radio behind a list that repeats", &[1, 2, 3, 4], RepeatMode::All, true, 0, false),
+            ("the song itself is", &[2, 3, 4], RepeatMode::Off, false, 0, true),
+        ];
+        for (what, saved, repeat, radio, start, wanted) in cases {
+            let mut evening = Evening::new(repeat, 4);
+            evening.test.app.cfg.autoplay_radio = radio;
+            for id in saved {
+                evening.test.app.downloads.save(&test_app::song(*id), &[0; 100]);
+            }
+            evening.commands();
+            evening.test.app.queue_jump(start);
+            assert_eq!(is_claimed(&evening.commands()), wanted, "{what}: started");
+            if evening.test.app.loading.is_some() && !saved.contains(&(start as u64 + 1)) {
+                evening.is_answered(start as u64 + 1);
+            }
+            evening.begins();
+            evening.say(vec![AudioEv::Paused(true)]);
+            evening.commands();
+            evening.test.app.toggle_play();
+            assert_eq!(is_claimed(&evening.commands()), wanted, "{what}: resumed");
+        }
+        // a song that is started on its own
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.test.app.cfg.autoplay_radio = false;
+        evening.test.app.downloads.save(&test_app::song(9), &[0; 100]);
+        evening.commands();
+        evening.test.app.play_single(test_app::song(9));
+        assert!(is_claimed(&evening.commands()), "its radio follows");
+        // the streamed song itself comes without a claim
+        let mut evening = Evening::new(RepeatMode::Off, 2);
+        evening.test.app.downloads.save(&test_app::song(1), &[0; 100]);
+        evening.test.app.queue_jump(0);
+        evening.begins();
+        evening.commands();
+        evening.say(vec![AudioEv::Ended]);
+        assert_eq!(evening.claims(), (vec![(2, false)], 0));
+    }
+
+    #[test]
+    fn the_songs_ahead_follow_the_shuffled_order() {
+        for (order, wanted) in [(vec![0, 1, 2], true), (vec![1, 0, 2], true), (vec![2, 1, 0], false)] {
+            let mut evening = Evening::new(RepeatMode::Off, 3);
+            evening.test.app.cfg.autoplay_radio = false;
+            for id in [1, 2] {
+                evening.test.app.downloads.save(&test_app::song(id), &[0; 100]);
+            }
+            evening.test.app.cfg.shuffle = true;
+            evening.test.app.shuffle_order.clone_from(&order);
+            evening.test.app.shuffle_pos = 1;
+            evening.commands();
+            evening.test.app.queue_jump(order[1]);
+            assert_eq!(is_claimed(&evening.commands()), wanted, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn play_does_not_wait_until_the_app_knows_of_the_connection() {
+        let offline = || {
+            let mut evening = Evening::under_way();
+            evening.test.events.send(Ev::Offline).unwrap();
+            evening.test.frame(vec![]);
+            evening.commands();
+            evening
+        };
+        let mut evening = offline();
+        evening.say(vec![AudioEv::Paused(true)]);
+        evening.test.app.toggle_play();
+        assert_eq!(evening.claims(), (vec![], 1), "a song that is there");
+
+        // a song that is not there finds out about the connection at once
+        let mut evening = offline();
+        evening.test.app.user = Some(User { name: String::new(), country: String::new() });
+        evening.test.app.queue_jump(3);
+        evening.test.frame(vec![]);
+        assert!(evening.commands().iter().any(|cmd| matches!(cmd, Cmd::LoadHome)));
+
+        // a refusal is an answer
+        let mut evening = offline();
+        evening.is_denied(4, crate::net::Purpose::Waveform);
+        assert!(!evening.test.app.offline);
+        assert!(evening.commands().iter().any(|cmd| matches!(cmd, Cmd::Online(true))));
+    }
+
+    #[test]
+    fn a_refusal_from_before_a_click_does_not_stop_the_song() {
+        let mut evening = Evening::under_way();
+        evening.say(vec![AudioEv::Ended]);
+        let first = evening.asked_for(3);
+        evening.test.app.queue_jump(2);
+        let second = evening.asked_for(3);
+        evening.is_denied(3, first);
+        assert_eq!((evening.message(), evening.now()), (None, (3, true, false, 0.0)));
+        evening.is_denied(3, second);
+        assert_eq!(evening.now(), (3, false, true, 0.0));
+    }
+
+    #[test]
+    fn a_notice_from_before_a_click_does_not_count() {
+        let mut evening = Evening::under_way();
+        evening.test.app.advance(false);
+        evening.is_taken_over(Some("phone"));
+        assert_eq!((evening.message(), evening.now()), (None, (3, true, false, 0.0)));
+        assert!(!evening.test.app.is_elsewhere);
+    }
+
+    #[test]
+    fn music_that_stops_needs_no_claim_any_more() {
+        type Stop = (&'static str, bool, fn(&mut Evening));
+        let stops: [Stop; 7] = [
+            ("pause", true, |evening| evening.test.app.toggle_play()),
+            ("pause while a song loads", true, |evening| {
+                evening.test.app.advance(false);
+                evening.test.app.toggle_play();
+            }),
+            ("a refusal", true, |evening| {
+                evening.test.app.advance(false);
+                let purpose = evening.asked_for(3);
+                evening.is_denied(3, purpose);
+            }),
+            ("no connection", true, |evening| {
+                evening.test.app.stream_failures = 3;
+                evening.test.app.advance(true);
+                evening.is_refused(true);
+            }),
+            ("the end of the queue", true, |evening| {
+                evening.test.app.queue_index = 3;
+                evening.say(vec![AudioEv::Ended]);
+            }),
+            ("the next song", false, |evening| evening.test.app.advance(false)),
+            ("play", false, |evening| {
+                evening.say(vec![AudioEv::Paused(true)]);
+                evening.test.app.toggle_play();
+            }),
+        ];
+        for (what, wanted, stop) in stops {
+            let mut evening = Evening::under_way();
+            stop(&mut evening);
+            let commands = evening.commands();
+            assert_eq!(matches!(commands.iter().rfind(|cmd| matches!(cmd, Cmd::Claim | Cmd::DropClaim)), Some(Cmd::DropClaim)), wanted, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_saved_song_plays_on_while_another_device_plays() {
         let mut evening = Evening::under_way();
         evening.test.app.downloads.save(&test_app::song(3), &[0; 100]);
         evening.test.app.advance(false);
@@ -7489,19 +7675,17 @@ mod tests {
         evening.plays_to(100.0);
         // the next one is not saved
         evening.plays_to(170.0);
-        assert_eq!(evening.claims(), (vec![(4, false)], 0));
+        assert_eq!(evening.claims(), (vec![(4, false)], 1));
+        evening.long_after_the_last_click();
         evening.asked.try_iter().for_each(drop);
         evening.is_taken_over(Some("phone"));
         assert!(!evening.is_paused());
         assert_eq!((evening.message(), evening.now()), (None, (3, true, false, 170.0)));
         assert!(evening.test.app.preload.is_none(), "the engine would go on to it");
 
-        evening.say(vec![AudioEv::Paused(true)]);
-        evening.test.app.toggle_play();
-        evening.say(vec![AudioEv::Paused(false)]);
         assert_eq!(evening.claims(), (vec![], 0));
         evening.say(vec![AudioEv::Ended]);
-        evening.is_denied(4, BY_ITSELF);
+        evening.song_is_denied(4);
         assert_eq!((evening.message(), evening.now()), (Some("Playing on another device now"), (4, false, true, 0.0)));
     }
 
@@ -7518,7 +7702,7 @@ mod tests {
             end(&mut evening);
             evening.claims();
             let by_hand = what == "next";
-            evening.is_denied(id, if by_hand { BY_HAND } else { BY_ITSELF });
+            evening.song_is_denied(id);
             let message = evening.message().unwrap();
             assert!(message.starts_with(if by_hand { "TIDAL still plays on another device" } else { "Playing on another device now" }), "{what}: {message}");
             for _ in 0..3 {
@@ -7533,7 +7717,7 @@ mod tests {
         }
         // the answer for a song that was skipped
         let mut evening = Evening::under_way();
-        evening.is_denied(1, BY_HAND);
+        evening.song_is_denied(1);
         assert_eq!((evening.message(), evening.now()), (None, (2, true, false, 100.0)));
     }
 
@@ -7543,7 +7727,8 @@ mod tests {
         for (purpose, is_fresh) in [(Purpose::Preload, false), (Purpose::Prepare, false), (Purpose::Waveform, false), (Purpose::Download, false), (Purpose::Preload, true)] {
             let mut evening = Evening::under_way();
             if is_fresh {
-                evening.test.app.note_claim();
+                evening.test.app.claim();
+                evening.commands();
             }
             evening.test.app.preload = None;
             evening.is_denied(3, purpose);

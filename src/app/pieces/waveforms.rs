@@ -213,7 +213,7 @@ mod tests {
         let (mut test, _said) = settled();
         assert_eq!(asked(&mut test), [2]);
         // right after a claim: the refusal can be from before it
-        test.app.note_claim();
+        test.app.claim();
         test.events.send(Ev::NoRight { track_id: 2, purpose: crate::net::Purpose::Waveform }).unwrap();
         test.frame(vec![]);
         assert!(asked(&mut test).is_empty());
@@ -225,7 +225,7 @@ mod tests {
         test.frame(vec![]);
         pass(&mut test, 3600.0);
         assert!(asked(&mut test).is_empty());
-        test.app.note_claim();
+        test.app.claim();
         test.frame(vec![]);
         assert_eq!(asked(&mut test), [2]);
     }

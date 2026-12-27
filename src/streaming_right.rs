@@ -2,13 +2,11 @@
 //! websocket, that its user has started something. The others are told there that they have lost the right.
 //!
 //! Only [`StreamingRight::claim`] claims it. A connection that comes back, or one opened for a song that follows
-//! by itself, only listens.
+//! by itself, only listens, unless it is the first that can carry what the user has just claimed.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -23,7 +21,7 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use crate::net::Ev;
-use crate::tidal::TidalClient;
+use crate::tidal::{local_ms, TidalClient};
 
 /// Of the waits between two tries: tests do not take that long.
 const SECOND: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
@@ -32,8 +30,13 @@ const LONGEST_WAIT: u32 = 300;
 const TRIES: u32 = 10;
 /// A connection that has held for so long starts the waits over.
 const HELD: Duration = Duration::from_secs(60);
+/// How long after the user's action its claim may still go out or go out again, say once a computer that has slept
+/// finds its network.
+const CLAIM_LIVES_MS: i64 = if cfg!(test) { 4_000 } else { 20_000 };
+/// A dead connection takes a claim without an error: the answer to a ping shows that it has arrived.
+const PONG_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 3000 });
 /// After a failure, claims do not try again at once either.
-const CLAIM_REST: Duration = SECOND.saturating_mul(5);
+const CLAIM_REST: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 1000 });
 const OPENING: Duration = Duration::from_secs(15);
 const SENDING: Duration = Duration::from_secs(5);
 /// How long a song waits for its claim to go out.
@@ -48,38 +51,38 @@ type Socket = WebSocketStream<reqwest::Upgraded>;
 
 enum Order {
     Claim,
+    DropClaim,
     Listen,
-    /// Answers once the claim is out, with whether it is.
     IsSent(oneshot::Sender<bool>),
-    /// Claims for the same action of the user, over a new connection.
-    Again(Claim, oneshot::Sender<bool>),
+    Again(oneshot::Sender<bool>),
     Online(bool),
     End,
 }
 
 /// An action of the user. It is worth nothing any more once another device has taken the right.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Claim(u64);
+struct Claim {
+    /// By this computer's clock, which goes on while the computer sleeps.
+    at_ms: i64,
+    is_out: bool,
+    may_repeat: bool,
+}
 
 #[derive(Clone)]
 pub struct StreamingRight {
     orders: mpsc::UnboundedSender<Order>,
-    losses: Arc<AtomicU64>,
 }
 
 impl StreamingRight {
     pub fn spawn(client: TidalClient, ev: Sender<Ev>) -> Self {
         let (orders, queue) = mpsc::unbounded_channel();
-        let losses = Arc::<AtomicU64>::default();
         let keeper = Keeper {
             client,
             ev,
-            losses: losses.clone(),
             link: Link::Closed,
             is_wanted: false,
             is_online: true,
-            is_claiming: false,
-            is_claimed: false,
+            claim: None,
+            pong_by: None,
             waiting: Vec::new(),
             failures: 0,
             failed_at: None,
@@ -88,20 +91,23 @@ impl StreamingRight {
             has_heard_else: false,
         };
         tokio::spawn(keeper.run(queue));
-        Self { orders, losses }
+        Self { orders }
     }
 
     /// Nobody hears it.
     #[cfg(test)]
     pub fn none() -> Self {
-        Self { orders: mpsc::unbounded_channel().0, losses: Arc::default() }
+        Self { orders: mpsc::unbounded_channel().0 }
     }
 
     /// The user has started music here.
-    pub fn claim(&self) -> Claim {
-        let claim = Claim(self.losses.load(Ordering::Relaxed));
+    pub fn claim(&self) {
         self.order(Order::Claim);
-        claim
+    }
+
+    /// The music that it was for has stopped.
+    pub fn drop_claim(&self) {
+        self.order(Order::DropClaim);
     }
 
     /// Music plays: hear when another device takes the right.
@@ -114,16 +120,17 @@ impl StreamingRight {
     }
 
     pub fn end(&self) {
-        self.losses.fetch_add(1, Ordering::Relaxed);
         self.order(Order::End);
     }
 
+    /// Waits until a claim of the last seconds is out, and says whether there is one.
     pub async fn is_sent(&self) -> bool {
         self.ask(Order::IsSent).await
     }
 
-    pub async fn again(&self, claim: Claim) -> bool {
-        self.ask(|answer| Order::Again(claim, answer)).await
+    /// Sends that claim over a new connection.
+    pub async fn again(&self) -> bool {
+        self.ask(Order::Again).await
     }
 
     fn order(&self, order: Order) {
@@ -168,15 +175,13 @@ impl Link {
 struct Keeper {
     client: TidalClient,
     ev: Sender<Ev>,
-    losses: Arc<AtomicU64>,
     link: Link,
     /// Something was played since the sign-in.
     is_wanted: bool,
     is_online: bool,
-    /// The claim goes out as soon as there is a connection.
-    is_claiming: bool,
-    /// The last claim has gone out.
-    is_claimed: bool,
+    claim: Option<Claim>,
+    /// The connection has carried a claim and has to show by then that it is alive.
+    pong_by: Option<Instant>,
     waiting: Vec<oneshot::Sender<bool>>,
     failures: u32,
     failed_at: Option<Instant>,
@@ -188,74 +193,101 @@ struct Keeper {
 impl Keeper {
     async fn run(mut self, mut orders: mpsc::UnboundedReceiver<Order>) {
         loop {
+            let pong_by = self.pong_by;
             tokio::select! {
                 order = orders.recv() => match order {
                     Some(order) => self.obey(order).await,
                     None => return,
                 },
                 news = self.link.news() => self.hear(news).await,
+                () = async { tokio::time::sleep_until(pong_by.unwrap_or_else(Instant::now)).await }, if pong_by.is_some() => {
+                    log::info!("no answer to a ping: the connection about devices seems to be dead");
+                    self.lose_link(false);
+                }
             }
         }
     }
 
     async fn obey(&mut self, order: Order) {
         match order {
-            Order::Claim => self.claim().await,
+            Order::Claim => {
+                self.is_wanted = true;
+                self.claim = Some(Claim { at_ms: local_ms(), is_out: false, may_repeat: true });
+                self.put_out_claim().await;
+            }
+            Order::DropClaim => self.drop_claim(),
             Order::Listen => {
                 self.is_wanted = true;
-                if matches!(self.link, Link::Closed) {
+                if self.is_online && matches!(self.link, Link::Closed) {
                     self.open();
                 }
             }
-            Order::IsSent(answer) if self.is_claiming => self.waiting.push(answer),
             Order::IsSent(answer) => {
-                let _ = answer.send(self.is_claimed);
+                let is_opening = matches!(self.link, Link::Opens(_));
+                match self.live_claim() {
+                    Some(claim) if !claim.is_out && is_opening => self.waiting.push(answer),
+                    claim => {
+                        let _ = answer.send(claim.is_some_and(|claim| claim.is_out));
+                    }
+                }
             }
-            Order::Again(claim, answer) => {
-                if claim != Claim(self.losses.load(Ordering::Relaxed)) {
+            Order::Again(answer) => {
+                let Some(claim) = self.live_claim() else {
                     let _ = answer.send(false);
                     return;
-                }
+                };
+                claim.is_out = false;
                 log::info!("the claim to stream has not helped: claiming again over a new connection");
                 self.waiting.push(answer);
-                if !matches!(self.link, Link::Opens(_)) {
-                    self.link = Link::Closed;
+                if matches!(self.link, Link::Open { .. }) {
+                    (self.link, self.pong_by) = (Link::Closed, None);
                 }
-                self.claim().await;
+                self.put_out_claim().await;
             }
             Order::Online(is_online) => {
                 let is_news = std::mem::replace(&mut self.is_online, is_online) != is_online;
-                if !is_online {
-                    self.link = Link::Closed;
-                    self.give_up_claim();
-                } else if is_news && self.is_wanted && matches!(self.link, Link::Closed) {
+                // the app can be wrong for a while about a network that has just come back
+                if !is_online && !self.has_claim_to_deliver() {
+                    self.close();
+                } else if is_online && is_news && self.is_wanted && matches!(self.link, Link::Closed) {
                     self.failures = 0;
                     self.open();
                 }
             }
             Order::End => {
-                self.link = Link::Closed;
-                self.give_up_claim();
+                self.drop_claim();
+                self.close();
                 (self.is_wanted, self.failures, self.failed_at, self.claimed_at, self.has_complained) = (false, 0, None, None, false);
             }
         }
     }
 
-    async fn claim(&mut self) {
-        (self.is_wanted, self.is_claiming, self.is_claimed) = (true, true, false);
+    fn live_claim(&mut self) -> Option<&mut Claim> {
+        self.claim.take_if(|claim| (local_ms() - claim.at_ms).abs() >= CLAIM_LIVES_MS);
+        self.claim.as_mut()
+    }
+
+    fn has_claim_to_deliver(&mut self) -> bool {
+        let is_in_doubt = self.pong_by.is_some();
+        self.live_claim().is_some_and(|claim| is_in_doubt || !claim.is_out)
+    }
+
+    async fn put_out_claim(&mut self) {
         match self.link {
             Link::Open { .. } => self.send_claim().await,
             Link::Opens(_) => {}
-            Link::Closed | Link::Rests(_) if self.failed_at.is_some_and(|at| at.elapsed() < CLAIM_REST) => self.give_up_claim(),
+            // it goes out if the next try succeeds soon enough
+            Link::Closed | Link::Rests(_) if self.failed_at.is_some_and(|at| at.elapsed() < CLAIM_REST) => self.tell_waiting(false),
             Link::Closed | Link::Rests(_) => self.open(),
         }
     }
 
+    fn close(&mut self) {
+        (self.link, self.pong_by) = (Link::Closed, None);
+        self.tell_waiting(false);
+    }
+
     fn open(&mut self) {
-        if !self.is_online {
-            self.link = Link::Closed;
-            return self.give_up_claim();
-        }
         let client = self.client.clone();
         self.link = Link::Opens(Box::pin(async move { tokio::time::timeout(OPENING, connect(client)).await.context("no answer in time")? }));
     }
@@ -265,31 +297,34 @@ impl Keeper {
             News::Rested => self.open(),
             News::Opened(Ok(socket)) => {
                 log::info!("connected to TIDAL to hear which device plays");
-                self.has_complained = false;
+                (self.is_online, self.has_complained, self.failed_at) = (true, false, None);
                 self.link = Link::Open { socket, since: Instant::now() };
-                if self.is_claiming {
-                    self.send_claim().await;
-                }
+                self.send_claim().await;
             }
             News::Opened(Err(error)) => {
                 let level = if std::mem::replace(&mut self.has_complained, true) { log::Level::Debug } else { log::Level::Warn };
                 log::log!(level, "TIDAL does not say which device plays, music goes on without: {}", crate::http::describe(&error));
                 self.failed_at = Some(Instant::now());
-                self.give_up_claim();
                 self.rest(false);
             }
             News::Said(Some(Ok(Message::Text(text)))) => self.told(&text),
             News::Said(Some(Ok(Message::Close(frame)))) => {
                 log::info!("TIDAL closes the connection about devices ({})", frame.map_or(0, |frame| u16::from(frame.code)));
-                self.rest(false);
+                self.lose_link(false);
+            }
+            News::Said(Some(Ok(Message::Pong(_)))) => {
+                self.pong_by = None;
+                if !self.is_online {
+                    self.close();
+                }
             }
             // tungstenite answers a ping by itself with the next read
             News::Said(Some(Ok(_))) => {}
             News::Said(Some(Err(error))) => {
                 log::info!("the connection about devices broke off: {error}");
-                self.rest(false);
+                self.lose_link(false);
             }
-            News::Said(None) => self.rest(false),
+            News::Said(None) => self.lose_link(false),
         }
     }
 
@@ -306,13 +341,13 @@ impl Keeper {
                     return;
                 }
                 log::info!("another device has taken the right to stream{}", since_claim.map_or_default(|since| format!(", {} s after it was claimed here", since.as_secs())));
-                self.losses.fetch_add(1, Ordering::Relaxed);
+                self.drop_claim();
                 let device = message.pointer("/payload/clientDisplayName").and_then(Value::as_str).and_then(shown);
                 let _ = self.ev.send(Ev::PlaysElsewhere { device });
             }
             Some("RECONNECT") => {
                 log::info!("TIDAL asks for a new connection about devices");
-                self.rest(true);
+                self.lose_link(true);
             }
             kind => {
                 // it can be one that comes again and again
@@ -322,12 +357,24 @@ impl Keeper {
         }
     }
 
-    /// The connection is gone, or did not come about.
-    fn rest(&mut self, is_asked: bool) {
+    /// An open connection is gone, and with it perhaps the claim that it has carried last.
+    fn lose_link(&mut self, is_asked: bool) {
         if matches!(self.link, Link::Open { since, .. } if since.elapsed() >= HELD) {
             self.failures = 0;
         }
-        if !self.is_online || self.failures >= TRIES {
+        let is_lost = self.has_claim_to_deliver();
+        self.pong_by = None;
+        if let Some(claim) = self.claim.as_mut().filter(|claim| is_lost && claim.may_repeat) {
+            (claim.is_out, claim.may_repeat) = (false, false);
+            log::info!("the claim to stream may not have arrived: it goes out once more over a new connection");
+            return self.open();
+        }
+        self.rest(is_asked);
+    }
+
+    fn rest(&mut self, is_asked: bool) {
+        self.tell_waiting(false);
+        if !(self.is_online || self.has_claim_to_deliver()) || self.failures >= TRIES {
             self.link = Link::Closed;
             return;
         }
@@ -336,31 +383,32 @@ impl Keeper {
         self.link = Link::Rests(Instant::now() + wait);
     }
 
+    /// Sends the claim that has yet to go out, if there is one.
     async fn send_claim(&mut self) {
+        let Some(at_ms) = self.live_claim().filter(|claim| !claim.is_out).map(|claim| claim.at_ms) else { return };
         let Link::Open { socket, .. } = &mut self.link else { return };
         // by TIDAL's clock: with this computer's, a wrong one would lose against every other device
-        let action = serde_json::json!({ "type": "USER_ACTION", "payload": { "startedAt": self.client.server_ms() } });
-        match tokio::time::timeout(SENDING, socket.send(Message::text(action.to_string()))).await {
-            Ok(Ok(())) => {
-                log::info!("claimed the right to stream (TIDAL's clock is {} s ahead)", self.client.clock_ahead() / 1000);
-                self.claimed_at = Some(Instant::now());
-                (self.is_claiming, self.is_claimed) = (false, true);
-                self.tell_waiting(true);
-            }
-            _ if self.failures < 2 => {
-                self.failures += 1;
-                self.open();
-            }
-            _ => {
-                self.failed_at = Some(Instant::now());
-                self.give_up_claim();
-                self.rest(false);
-            }
+        let clock_ahead = self.client.clock_ahead();
+        let action = serde_json::json!({ "type": "USER_ACTION", "payload": { "startedAt": at_ms + clock_ahead } });
+        let sending = async {
+            socket.feed(Message::text(action.to_string())).await?;
+            socket.send(Message::Ping(Vec::new().into())).await
+        };
+        if !matches!(tokio::time::timeout(SENDING, sending).await, Ok(Ok(()))) {
+            return self.lose_link(false);
         }
+        log::info!("claimed the right to stream (TIDAL's clock is {} s ahead)", clock_ahead / 1000);
+        let now = Instant::now();
+        self.claimed_at = Some(now);
+        if let Some(claim) = &mut self.claim {
+            claim.is_out = true;
+            self.pong_by = claim.may_repeat.then_some(now + PONG_WITHIN);
+        }
+        self.tell_waiting(true);
     }
 
-    fn give_up_claim(&mut self) {
-        self.is_claiming = false;
+    fn drop_claim(&mut self) {
+        self.claim = None;
         self.tell_waiting(false);
     }
 
@@ -450,10 +498,15 @@ pub mod second_device {
         pub is_elsewhere: bool,
         /// The websockets that are open.
         pub open: usize,
+        /// So many of the first websockets hear nothing, as if the way there had been cut.
+        pub deaf: usize,
+        pub pings: usize,
         pub pongs: usize,
         pub next: Vec<Do>,
         /// Status and body for rt/connect, else an address on tidal.com.
         pub connect: Option<(u16, String)>,
+        /// The answer to rt/connect waits as long.
+        pub holds: bool,
         pub date: Option<&'static str>,
     }
 
@@ -490,6 +543,13 @@ pub mod second_device {
             self.say(json!({ "type": "PRIVILEGED_SESSION_NOTIFICATION", "payload": device }).to_string());
         }
 
+        /// The first websocket hears nothing any more.
+        pub fn goes_deaf(&self) {
+            self.get(|state| state.deaf = 1);
+            // it may be about to read
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
         pub fn asked(&self, path: &str) -> usize {
             self.get(|state| state.requests.iter().filter(|line| line.contains(path)).count())
         }
@@ -509,6 +569,9 @@ pub mod second_device {
                 request.push(byte[0]);
             }
             let request = String::from_utf8_lossy(&request).into_owned();
+            // closing with an unread body resets the connection, which can swallow the answer
+            let length = request.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+            let _ = stream.read_exact(&mut vec![0; length.unwrap_or(0)]);
             let line = request.lines().next().unwrap_or_default().to_string();
             if line.starts_with("GET /hang-up?") {
                 return;
@@ -521,6 +584,8 @@ pub mod second_device {
                     state.connect.clone().unwrap_or_else(|| (200, json!({ "url": format!("wss://rt.tidal.com/socket?ticket={TICKET}") }).to_string()))
                 } else if line.starts_with("GET /socket?") {
                     (101, String::new())
+                } else if line.contains("/token ") {
+                    (200, json!({ "access_token": format!("new {}", state.requests.len()), "refresh_token": "renewal", "expires_in": 1, "token_type": "Bearer" }).to_string())
                 } else if line.contains("/playbackinfopostpaywall") && state.is_elsewhere {
                     (401, REFUSED.into())
                 } else if line.contains("/playbackinfopostpaywall") {
@@ -530,18 +595,24 @@ pub mod second_device {
                 };
                 (status, body, state.date.map(|date| format!("Date: {date}\r\n")).unwrap_or_default())
             });
+            while line.contains("/rt/connect") && self.get(|state| state.holds) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             if status == 101 {
                 assert!(request.to_ascii_lowercase().contains("\r\nsec-websocket-version: 13\r\n"), "{request}");
                 write!(stream, "HTTP/1.1 101 X\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").unwrap();
-                self.get(|state| state.open += 1);
-                self.talk(stream);
+                let number = self.get(|state| {
+                    state.open += 1;
+                    state.requests.iter().filter(|line| line.starts_with("GET /socket?")).count()
+                });
+                self.talk(stream, number);
                 self.get(|state| state.open -= 1);
                 return;
             }
             let _ = write!(stream, "HTTP/1.1 {status} X\r\n{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
 
-        fn talk(&self, stream: TcpStream) {
+        fn talk(&self, stream: TcpStream, number: usize) {
             stream.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
             let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
             loop {
@@ -549,6 +620,10 @@ pub mod second_device {
                     let Do::Say(message) = next else { return };
                     // the other side may hang up in the middle of a huge message
                     let _ = socket.send(message);
+                }
+                if self.get(|state| number <= state.deaf) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
                 }
                 match socket.read() {
                     Ok(Message::Text(text)) => {
@@ -559,6 +634,7 @@ pub mod second_device {
                             state.is_elsewhere &= state.claims.len() < state.claims_needed;
                         });
                     }
+                    Ok(Message::Ping(_)) => self.get(|state| state.pings += 1),
                     Ok(Message::Pong(_)) => self.get(|state| state.pongs += 1),
                     Err(Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                     Ok(_) => {}
@@ -582,6 +658,7 @@ mod tests {
     struct Here {
         rt: tokio::runtime::Runtime,
         tidal: Tidal,
+        client: TidalClient,
         right: StreamingRight,
         events: Receiver<Ev>,
     }
@@ -591,8 +668,9 @@ mod tests {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let tidal = Tidal::new(state);
             let (ev, events) = channel();
-            let right = rt.block_on(async { StreamingRight::spawn(client(&tidal.address), ev) });
-            Self { rt, tidal, right, events }
+            let client = client(&tidal.address);
+            let right = rt.block_on(async { StreamingRight::spawn(client.clone(), ev) });
+            Self { rt, tidal, client, right, events }
         }
 
         fn listening() -> Self {
@@ -682,7 +760,9 @@ mod tests {
         ];
         let here = Here::new(State::default());
         here.right.claim();
-        here.tidal.until("the claim", |state| state.claims.len() == 1);
+        here.tidal.until("the claim", |state| (state.claims.len(), state.pings) == (1, 1));
+        // the answer to the ping
+        here.settle();
         for (n, (case, end)) in ends.into_iter().enumerate() {
             here.tidal.get(|state| state.next.push(end()));
             here.tidal.until(case, |state| state.requests.iter().filter(|line| line.starts_with("GET /socket?")).count() == n + 2 && state.open == 1);
@@ -732,7 +812,6 @@ mod tests {
         here.right.set_online(false);
         here.tidal.until("no connection offline", |state| state.open == 0);
         here.right.listen();
-        here.right.claim();
         assert!(!here.rt.block_on(here.right.is_sent()));
         assert_eq!(here.tidal.asked("GET /socket?"), 1);
         here.right.set_online(true);
@@ -748,18 +827,133 @@ mod tests {
     #[test]
     fn a_claim_that_has_been_overtaken_is_not_repeated() {
         let here = Here::listening();
-        let old = here.right.claim();
+        here.right.claim();
         assert!(here.rt.block_on(here.right.is_sent()));
         std::thread::sleep(CROSSED);
         here.tidal.plays_on(&json!({}));
         here.taken_by();
-        assert!(!here.rt.block_on(here.right.again(old)));
+        assert!(!here.rt.block_on(here.right.again()));
         here.settle();
         assert_eq!(here.claims(), 1);
-        let new = here.right.claim();
-        assert!(here.rt.block_on(here.right.again(new)));
+        here.right.claim();
+        assert!(here.rt.block_on(here.right.again()));
         here.tidal.until("both claims", |state| state.claims.len() == 3);
         assert_eq!(here.tidal.asked("GET /socket?"), 2);
+    }
+
+    #[test]
+    fn a_claim_that_a_dead_connection_swallows_goes_out_once_more() {
+        for (case, is_hung_up) in [("no answer", false), ("a break", true)] {
+            let here = Here::listening();
+            here.tidal.goes_deaf();
+            here.right.claim();
+            assert!(here.rt.block_on(here.right.is_sent()), "{case}: a song does not wait for the answer");
+            if is_hung_up {
+                here.tidal.get(|state| state.next.push(Do::HangUp));
+            }
+            here.tidal.until(case, |state| state.claims.len() == 1);
+            here.settle();
+            assert_eq!((here.claims(), here.tidal.asked("GET /socket?")), (1, 2), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_claim_goes_out_twice_at_most() {
+        let here = Here::listening();
+        here.tidal.goes_deaf();
+        here.tidal.get(|state| state.deaf = 9);
+        here.right.claim();
+        here.tidal.until("a second connection", |state| state.requests.iter().filter(|line| line.starts_with("GET /socket?")).count() == 2);
+        std::thread::sleep(PONG_WITHIN + Duration::from_millis(300));
+        assert_eq!(here.tidal.asked("GET /socket?"), 2);
+    }
+
+    #[test]
+    fn a_claim_waits_for_a_network_that_comes_back() {
+        let here = Here::listening();
+        // as after a night asleep
+        here.tidal.goes_deaf();
+        here.tidal.get(|state| state.connect = Some((500, String::new())));
+        here.right.claim();
+        here.tidal.until("some tries", |state| state.requests.iter().filter(|line| line.starts_with("POST ")).count() >= 4);
+        here.tidal.get(|state| state.connect = None);
+        here.tidal.until("the claim", |state| state.claims.len() == 1);
+    }
+
+    #[test]
+    fn a_claim_of_long_ago_does_not_go_out() {
+        let here = Here::new(State { connect: Some((500, String::new())), ..State::default() });
+        here.right.claim();
+        std::thread::sleep(Duration::from_millis(CLAIM_LIVES_MS as u64 + 100));
+        here.tidal.get(|state| state.connect = None);
+        here.right.listen();
+        here.tidal.until("a connection", |state| state.open == 1);
+        here.settle();
+        assert_eq!(here.claims(), 0);
+        assert!(!here.rt.block_on(here.right.again()));
+    }
+
+    #[test]
+    fn a_claim_that_goes_out_late_tells_when_the_user_acted() {
+        let here = Here::new(State { holds: true, ..State::default() });
+        here.right.claim();
+        std::thread::sleep(Duration::from_millis(1000));
+        let now = local_ms();
+        here.tidal.get(|state| state.holds = false);
+        here.tidal.until("the claim", |state| state.claims.len() == 1);
+        let ago = now - here.tidal.get(|state| state.claims[0]);
+        assert!((800..3000).contains(&ago), "{ago} ms");
+    }
+
+    #[test]
+    fn a_claim_for_music_that_has_stopped_does_not_go_out() {
+        let here = Here::new(State { holds: true, ..State::default() });
+        here.right.claim();
+        here.tidal.until("a try", |state| state.requests.len() == 1);
+        here.right.drop_claim();
+        here.tidal.get(|state| state.holds = false);
+        here.tidal.until("a connection", |state| state.open == 1);
+        here.settle();
+        assert_eq!(here.claims(), 0);
+    }
+
+    #[test]
+    fn a_claim_tries_the_network_though_there_seems_to_be_none() {
+        let here = Here::new(State::default());
+        here.right.set_online(false);
+        here.right.listen();
+        here.settle();
+        assert_eq!(here.tidal.asked(""), 0);
+        here.right.claim();
+        assert!(here.rt.block_on(here.right.is_sent()));
+        here.tidal.until("the claim", |state| state.claims.len() == 1);
+    }
+
+    #[test]
+    fn a_connection_that_came_late_can_be_replaced_at_once() {
+        let here = Here::new(State { connect: Some((500, String::new())), ..State::default() });
+        here.right.listen();
+        here.tidal.until("a failure", |state| state.requests.len() >= 2);
+        here.tidal.get(|state| state.connect = None);
+        here.tidal.until("a connection", |state| state.open == 1);
+        here.right.claim();
+        assert!(here.rt.block_on(here.right.is_sent()));
+        assert!(here.rt.block_on(here.right.again()));
+        here.tidal.until("both claims", |state| state.claims.len() == 2);
+    }
+
+    #[test]
+    fn a_refusal_that_a_new_token_does_not_cure_costs_one_token() {
+        let here = Here::new(State { connect: Some((401, String::new())), ..State::default() });
+        here.right.listen();
+        here.tidal.until("the last try", |state| state.requests.iter().filter(|line| line.contains("/rt/connect")).count() == TRIES as usize + 2);
+        here.settle();
+        assert_eq!(here.tidal.asked("/token"), 1);
+        // the next sign-in can be another one
+        let mut client = here.client.clone();
+        client.set_tokens(&crate::tidal::Tokens { access_token: "other".into(), refresh_token: "other".into(), ..Default::default() });
+        here.right.listen();
+        here.tidal.until("another token", |state| state.requests.iter().filter(|line| line.contains("/token")).count() == 2);
     }
 
     #[test]

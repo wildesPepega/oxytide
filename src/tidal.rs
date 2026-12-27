@@ -24,7 +24,7 @@ const NO_STREAMING_PRIVILEGES: u64 = 4006;
 pub const CLIENT_ID: &str = "fX2JxdmntZWK0ixT";
 pub const CLIENT_SECRET: &str = "1Nn9AfDAjxrgJFJbKNWLeAyKGVGmINuXPPLHVXAvxAg=";
 
-fn local_ms() -> i64 {
+pub fn local_ms() -> i64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     i64::try_from(since.as_millis()).unwrap_or(0)
 }
@@ -150,6 +150,8 @@ pub fn plays_elsewhere(error: &anyhow::Error) -> bool {
 struct Auth {
     access: String,
     refresh: String,
+    /// rt/connect refused a token that was new: it gets no more of them until the next sign-in.
+    is_right_refused: bool,
 }
 
 /// Called with the new tokens after every successful refresh (so they can be saved).
@@ -232,6 +234,7 @@ impl TidalClient {
         if let Ok(mut auth) = self.auth.write() {
             auth.access.clone_from(&tokens.access_token);
             auth.refresh.clone_from(&tokens.refresh_token);
+            auth.is_right_refused = false;
         }
         if tokens.user_id.is_some() {
             self.user_id = tokens.user_id;
@@ -392,11 +395,7 @@ impl TidalClient {
         }
     }
 
-    /// Milliseconds since 1970 by TIDAL's clock, to about a second.
-    pub fn server_ms(&self) -> i64 {
-        local_ms() + self.clock_ahead()
-    }
-
+    /// How far TIDAL's clock is ahead of this computer's (ms), to about a second.
     pub fn clock_ahead(&self) -> i64 {
         self.clock_ahead.load(Ordering::Relaxed)
     }
@@ -423,7 +422,12 @@ impl TidalClient {
                 .await?;
             self.note_time(&resp);
             let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed && self.has_refresh_token() {
+            let is_refused = self.auth.read().is_ok_and(|auth| auth.is_right_refused);
+            if status == reqwest::StatusCode::UNAUTHORIZED && refreshed {
+                if let Ok(mut auth) = self.auth.write() {
+                    auth.is_right_refused = true;
+                }
+            } else if status == reqwest::StatusCode::UNAUTHORIZED && !is_refused && self.has_refresh_token() {
                 refreshed = true;
                 self.renew(&token).await?;
                 continue;

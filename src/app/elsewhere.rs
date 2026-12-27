@@ -5,10 +5,13 @@ use std::time::{Duration, Instant};
 
 use super::App;
 use crate::audio::AudioCmd;
+use crate::config::RepeatMode;
 use crate::net::{Cmd, Purpose};
 
 /// Whatever is refused so soon after a claim says nothing: the claim may still be on its way.
 const CLAIM_SETTLES: Duration = Duration::from_secs(10);
+/// A notice that is read so soon after a claim was sent before it.
+const CROSSED: Duration = Duration::from_secs(1);
 /// Downloads try again now and then: nobody tells when the other device is done.
 const DOWNLOADS_REST: Duration = Duration::from_secs(300);
 const NOT_HANDED_OVER: &str = "TIDAL still plays on another device, so it can't play here. Pause it there, then press Play again.";
@@ -30,16 +33,32 @@ impl App {
         self.current.as_ref().is_some_and(|song| !self.from_disk.contains(&song.id))
     }
 
-    pub(super) fn note_claim(&mut self) {
-        self.is_elsewhere = false;
-        self.claimed_at = Some(Instant::now());
+    /// Whether the music gets to a song that comes from TIDAL, if nobody touches it.
+    fn is_stream_ahead(&self) -> bool {
+        let repeat = self.repeat_mode();
+        if self.offline || repeat == RepeatMode::One {
+            return false;
+        }
+        // asked for with a song that was started on its own
+        let has_radio = self.radio_for.is_some() && self.radio_for == self.queue.get(self.queue_index).map(|song| song.id);
+        let (goes_on, ahead) = match repeat {
+            RepeatMode::All => (false, (0..self.queue.len()).collect()),
+            _ => (self.cfg.autoplay_radio, self.upcoming()),
+        };
+        has_radio || goes_on || ahead.into_iter().any(|index| self.queue.get(index).is_some_and(|song| !self.downloads.playable(song.id)))
     }
 
-    /// The user goes on with the current song, which needs no new stream.
+    /// The user has started music here.
     pub(super) fn claim(&mut self) {
-        if !self.offline && self.is_streaming() {
-            self.note_claim();
-            self.net.send(Cmd::Claim);
+        self.is_elsewhere = false;
+        self.claimed_at = Some(Instant::now());
+        self.net.send(Cmd::Claim);
+    }
+
+    /// The user has started a song that is there already, on disk or in the engine.
+    pub(super) fn claim_if_streamed(&mut self) {
+        if self.is_streaming() || self.is_stream_ahead() {
+            self.claim();
         }
     }
 
@@ -55,6 +74,9 @@ impl App {
     }
 
     pub(super) fn taken_over(&mut self, device: Option<&str>) {
+        if self.claimed_at.is_some_and(|at| at.elapsed() < CROSSED) {
+            return;
+        }
         self.is_elsewhere = true;
         self.claimed_at = None;
         // the engine would go on to it by itself
@@ -79,9 +101,10 @@ impl App {
     }
 
     pub(super) fn no_right(&mut self, track_id: u64, purpose: Purpose) {
-        if let Purpose::Song { by_hand } = purpose {
-            if self.loading == Some(track_id) {
-                self.song_denied(by_hand);
+        if let Purpose::Song { request } = purpose {
+            let (latest, by) = self.asked;
+            if self.loading == Some(track_id) && request == latest {
+                self.song_denied(by == By::Hand);
             }
             return;
         }
