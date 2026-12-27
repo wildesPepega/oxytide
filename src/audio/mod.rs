@@ -41,7 +41,7 @@ pub fn warm(source: &Source) {
     }
 }
 #[cfg(test)]
-pub use decode::tests::{he_aac as test_he_aac, mp4 as test_mp4, pieces as test_pieces, wav as test_wav};
+pub use decode::tests::{burst as test_burst, burst_in_fragments as test_burst_in_fragments, flac_of as test_flac, he_aac as test_he_aac, mp4 as test_mp4, pieces as test_pieces, wav as test_wav};
 #[cfg(test)]
 pub use stream::tests::{break_off as test_broken_server, hush as test_silent_server, serve as test_server, NOBODY as TEST_NOBODY};
 use decode::Feed;
@@ -293,7 +293,8 @@ impl Deck {
 
     fn position(&self, rate: u32) -> f64 {
         let start = self.feed.status.ready().map_or(self.begin, |r| r.start);
-        start + self.played.load(Ordering::Relaxed) as f64 / f64::from(rate)
+        let position = start + self.played.load(Ordering::Relaxed) as f64 / f64::from(rate);
+        position.max(0.0)
     }
 
     fn duration(&self) -> f64 {
@@ -761,7 +762,7 @@ impl Engine {
                 auto,
                 fade,
                 playing,
-                start: if auto { 0.0 } else { ready.start },
+                start: if auto { 0.0 } else { ready.start.max(0.0) },
                 codec: cur.req.codec.clone(),
                 rate: ready.rate,
                 channels: ready.channels,
@@ -1487,6 +1488,31 @@ mod broken_stream_tests {
         player.engine.cur.as_mut().unwrap().req.source = Source::File(url);
         handle(AudioCmd::Seek(8.0), &mut player.engine, &player.tx);
         assert_eq!(player.hear_on().0, ["broke off at 8.0"]);
+    }
+
+    #[test]
+    fn what_the_encoder_put_first_passes_at_the_start_of_the_song() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &test_server(Arc::new(test_burst(false, Some(44_100))), true).0), true, 0.0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let start = loop {
+            player.engine.tick(&player.tx);
+            if let Some(start) = player.events.try_iter().find_map(|ev| if let AudioEv::Started { start, .. } = ev { Some(start) } else { None }) {
+                break start;
+            }
+            assert!(Instant::now() < deadline, "it never began");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let position = |player: &Player| player.engine.cur.as_ref().unwrap().position(RATE);
+        assert_eq!([start, position(&player)], [0.0; 2]);
+        for (until, expected) in [(0.5, 0.0), (1.5, 0.5)] {
+            player.until("more was played", |player| {
+                player.listener.hear(441);
+                player.engine.cur.as_ref().unwrap().played.load(Ordering::Relaxed) as f64 >= until * f64::from(RATE)
+            });
+            let position = position(&player);
+            assert!((position - expected).abs() < 0.05, "at {position} after {until} s");
+        }
     }
 
     #[test]
