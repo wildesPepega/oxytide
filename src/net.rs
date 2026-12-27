@@ -289,6 +289,9 @@ const PARALLEL_IMAGES: usize = 6;
 
 pub struct Net {
     tx: CmdSender<Cmd>,
+    /// What is asked of LRCLIB does not go through `tx`: there it would wait behind TIDAL's edits.
+    /// `None` where only the queue is read.
+    word_lyrics: Option<watch::Sender<Wanted>>,
     rx: Receiver<Ev>,
     prepared: Prepared,
     _rt: Runtime,
@@ -297,7 +300,6 @@ pub struct Net {
 impl Net {
     #[allow(clippy::needless_pass_by_value, reason = "the worker is handed its sign-in")]
     pub fn spawn(country_code: String, tokens: Tokens) -> anyhow::Result<Self> {
-        let (cmd_tx, cmd_rx) = tmpsc::channel::<Cmd>(QUEUED_COMMANDS);
         let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -318,20 +320,22 @@ impl Net {
             prune_cover_cache();
             crate::cache::prune();
         });
-        let prepared = Prepared::default();
         #[cfg(debug_assertions)]
         if crate::demo::enabled() {
-            rt.spawn(crate::demo::worker(cmd_rx, ev_tx));
-            return Ok(Self { tx: cmd_tx, rx: ev_rx, prepared, _rt: rt });
+            let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
+            rt.spawn(crate::demo::worker(commands, ev_tx));
+            return Ok(Self { tx, word_lyrics: None, rx: ev_rx, prepared: Prepared::default(), _rt: rt });
         }
-        rt.spawn(worker(client, crate::lrclib::Client::new()?, cmd_rx, cmd_tx.clone(), ev_tx, prepared.clone()));
+        Ok(Self::with_clients(rt, client, crate::lrclib::Client::new()?, ev_tx, ev_rx))
+    }
 
-        Ok(Self {
-            tx: cmd_tx,
-            rx: ev_rx,
-            prepared,
-            _rt: rt,
-        })
+    fn with_clients(rt: Runtime, tidal: TidalClient, lrclib: crate::lrclib::Client, ev: Sender<Ev>, rx: Receiver<Ev>) -> Self {
+        let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
+        let prepared = Prepared::default();
+        let (wanted, receiver) = watch::channel(Wanted::default());
+        rt.spawn(word_lyrics(lrclib, receiver, ev.clone()));
+        rt.spawn(worker(tidal, commands, tx.clone(), ev, prepared.clone()));
+        Self { tx, word_lyrics: Some(wanted), rx, prepared, _rt: rt }
     }
 
     /// The next request for the stream of this song gets a new address.
@@ -355,11 +359,25 @@ impl Net {
         let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
         let (events, rx) = mpsc::channel();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        (Self { tx, rx, prepared: Prepared::default(), _rt: rt }, commands, events)
+        (Self { tx, word_lyrics: None, rx, prepared: Prepared::default(), _rt: rt }, commands, events)
     }
 
     /// Answers whether the request was taken. If not, no event will ever come of it.
     pub fn send(&self, cmd: Cmd) -> bool {
+        let cmd = match (&self.word_lyrics, cmd) {
+            (Some(wanted), Cmd::WordLyrics { track_id, ask }) => {
+                wanted.send_modify(|wanted| wanted.song = Some((track_id, ask)));
+                return true;
+            }
+            (Some(wanted), Cmd::WithdrawWordLyrics) => {
+                wanted.send_modify(|wanted| {
+                    wanted.song = None;
+                    wanted.withdrawals += 1;
+                });
+                return true;
+            }
+            (_, cmd) => cmd,
+        };
         let sent = self.tx.try_send(cmd);
         if let Err(e) = &sent {
             log::warn!("network worker busy, request dropped: {}", match e {
@@ -377,7 +395,6 @@ impl Net {
 
 async fn worker(
     mut client: TidalClient,
-    lrclib: crate::lrclib::Client,
     mut rx: CmdReceiver<Cmd>,
     tx: CmdSender<Cmd>,
     ev: Sender<Ev>,
@@ -386,8 +403,6 @@ async fn worker(
     let mut import_job = 0u64;
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
-    let (wanted, receiver) = watch::channel(Wanted::default());
-    tokio::spawn(word_lyrics(lrclib, receiver, ev.clone()));
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -459,13 +474,7 @@ async fn worker(
             | Cmd::Image(_)
             // answered on their own task above
             | Cmd::Search(_) => {}
-            Cmd::WordLyrics { track_id, ask } => {
-                wanted.send_modify(|wanted| wanted.song = Some((track_id, ask)));
-            }
-            Cmd::WithdrawWordLyrics => wanted.send_modify(|wanted| {
-                wanted.song = None;
-                wanted.withdrawals += 1;
-            }),
+            Cmd::WordLyrics { .. } | Cmd::WithdrawWordLyrics => log::error!("a command for LRCLIB came to TIDAL's worker"),
             Cmd::SetLiked { track_id, liked } => {
                 if let Err(e) = client.set_liked(track_id, liked).await {
                     send_error(&ev, &e);
@@ -1509,7 +1518,7 @@ mod waveform_tests {
         let (sender, events) = mpsc::channel();
         let (commands, queue) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client(&address), crate::lrclib::Client::at(&address), queue, commands.clone(), sender, Prepared::default()));
+        rt.spawn(worker(client(&address), queue, commands.clone(), sender, Prepared::default()));
         for track_id in 0..super::PARALLEL_READS as u64 {
             assert!(commands.try_send(Cmd::ResolveEnvelope { track_id }).is_ok());
         }
@@ -1528,7 +1537,7 @@ mod waveform_tests {
 
 #[cfg(test)]
 mod word_lyrics_tests {
-    use super::{worker, Cmd, Ev, Prepared};
+    use super::{Cmd, Ev, Net};
     use crate::lrclib::{Answer, Ask, Client};
     use crate::tidal::test_server::{client, playback_info, serve, Seen};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1537,17 +1546,20 @@ mod word_lyrics_tests {
 
     const PATIENCE: Duration = Duration::from_secs(3);
 
-    /// The worker with a TIDAL that answers at once and an LRCLIB that knows no song and says so once it `may_answer`.
+    /// A TIDAL that has streams but never answers a like, and an LRCLIB that says `status` once it `may_answer`.
     struct Test {
+        net: Net,
         may_answer: Arc<AtomicBool>,
         asked: Seen,
-        commands: tokio::sync::mpsc::Sender<Cmd>,
-        events: mpsc::Receiver<Ev>,
-        _rt: tokio::runtime::Runtime,
+        asked_tidal: Seen,
     }
 
     impl Test {
         fn new() -> Self {
+            Self::with_status(404)
+        }
+
+        fn with_status(status: u16) -> Self {
             let may_answer = Arc::new(AtomicBool::new(false));
             let is_open = may_answer.clone();
             let (lrclib, asked) = serve(move |_| {
@@ -1555,19 +1567,24 @@ mod word_lyrics_tests {
                 while !is_open.load(Ordering::Relaxed) && began.elapsed() < 2 * PATIENCE {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                (404, "{}".into())
+                (status, "{}".into())
             });
-            let (tidal, _) = serve(|_| (200, playback_info("https://a.example/a.flac", "NONE")));
+            let (tidal, asked_tidal) = serve(|line| {
+                if line.contains("/favorites/") {
+                    std::thread::sleep(3 * PATIENCE);
+                }
+                (200, playback_info("https://a.example/a.flac", "NONE"))
+            });
             let (sender, events) = mpsc::channel();
-            let (commands, queue) = tokio::sync::mpsc::channel(64);
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            rt.spawn(worker(client(&tidal), Client::at(&lrclib), queue, commands.clone(), sender, Prepared::default()));
-            Self { may_answer, asked, commands, events, _rt: rt }
+            let mut tidal = client(&tidal);
+            tidal.user_id = Some(1);
+            Self { net: Net::with_clients(rt, tidal, Client::at(&lrclib), sender, events), may_answer, asked, asked_tidal }
         }
 
         #[track_caller]
         fn send(&self, cmd: Cmd) {
-            assert!(self.commands.try_send(cmd).is_ok());
+            assert!(self.net.send(cmd), "it was not taken");
         }
 
         fn ask_with(&self, track_id: u64, album: Option<&str>) {
@@ -1580,24 +1597,35 @@ mod word_lyrics_tests {
         }
 
         #[track_caller]
-        fn wait_for_requests(&self, count: usize) {
+        fn wait_until(is_there: impl Fn() -> bool, what: &str) {
             let began = Instant::now();
-            while self.asked.lock().unwrap().len() < count {
-                assert!(began.elapsed() < PATIENCE, "LRCLIB was not asked");
+            while !is_there() {
+                assert!(began.elapsed() < PATIENCE, "{what}");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
 
-        /// TIDAL's answer comes while LRCLIB still owes its own, and all commands before have been taken.
+        #[track_caller]
+        fn wait_for_requests(&self, count: usize) {
+            Self::wait_until(|| self.asked.lock().unwrap().len() >= count, "LRCLIB was not asked");
+        }
+
+        #[track_caller]
+        fn keep_tidal_busy(&self) {
+            self.send(Cmd::SetLiked { track_id: 9, liked: true });
+            Self::wait_until(|| self.asked_tidal.lock().unwrap().iter().any(|line| line.contains("/favorites/")), "TIDAL was not asked");
+        }
+
+        /// TIDAL's answer comes while LRCLIB still owes its own.
         #[track_caller]
         fn assert_tidal_answers(&self) {
             self.send(Cmd::ResolveTrack { track_id: 100, preload: false });
-            assert!(matches!(self.events.recv_timeout(PATIENCE), Ok(Ev::Stream { track_id: 100, .. })));
+            assert!(matches!(self.net.rx.recv_timeout(PATIENCE), Ok(Ev::Stream { track_id: 100, .. })));
         }
 
         #[track_caller]
         fn assert_next_answer_is_for(&self, song: u64) {
-            match self.events.recv_timeout(PATIENCE) {
+            match self.net.rx.recv_timeout(PATIENCE) {
                 Ok(Ev::WordLyrics { track_id, answer: Answer::Missing }) => assert_eq!(track_id, song),
                 _ => panic!("no answer for {song}"),
             }
@@ -1666,6 +1694,52 @@ mod word_lyrics_tests {
         test.ask(2);
         test.assert_next_answer_is_for(2);
         test.assert_asked(&["song1", "song1", "song2"]);
+    }
+
+    /// One song is under way, and one waits.
+    #[track_caller]
+    fn assert_withdraws(test: &Test) {
+        test.send(Cmd::WithdrawWordLyrics);
+        test.may_answer.store(true, Ordering::Relaxed);
+        test.ask(3);
+        test.assert_next_answer_is_for(3);
+        test.assert_asked(&["song1", "song3"]);
+    }
+
+    fn with_two_songs_and_a_busy_tidal() -> Test {
+        let test = Test::new();
+        test.ask_with(1, Some("b"));
+        test.wait_for_requests(1);
+        test.ask(2);
+        test.assert_tidal_answers();
+        test.keep_tidal_busy();
+        test
+    }
+
+    #[test]
+    fn a_withdrawal_does_not_wait_for_tidal() {
+        assert_withdraws(&with_two_songs_and_a_busy_tidal());
+    }
+
+    #[test]
+    fn a_withdrawal_needs_no_place_in_the_queue() {
+        let test = with_two_songs_and_a_busy_tidal();
+        let taken = (0..=super::QUEUED_COMMANDS).take_while(|_| test.net.send(Cmd::SetQuality("LOW".into()))).count();
+        assert_eq!(taken, super::QUEUED_COMMANDS);
+        assert_withdraws(&test);
+    }
+
+    #[test]
+    fn a_wait_stays_after_a_withdrawal() {
+        let test = Test::with_status(429);
+        test.may_answer.store(true, Ordering::Relaxed);
+        for song in [1, 2] {
+            test.ask(song);
+            let answer = test.net.rx.recv_timeout(PATIENCE);
+            assert!(matches!(answer, Ok(Ev::WordLyrics { track_id, answer: Answer::Wait(_) }) if track_id == song));
+            test.send(Cmd::WithdrawWordLyrics);
+        }
+        test.assert_asked(&["song1"]);
     }
 }
 
