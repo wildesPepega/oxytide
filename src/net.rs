@@ -365,7 +365,7 @@ impl Net {
         let cmd = match (&self.word_lyrics, cmd) {
             (Some(wanted), Cmd::WordLyrics { track_id, ask }) => {
                 wanted.send_modify(|wanted| wanted.song = Some((track_id, ask)));
-                return true;
+                return !wanted.is_closed();
             }
             (Some(wanted), Cmd::WithdrawWordLyrics) => {
                 wanted.send_modify(|wanted| {
@@ -1368,7 +1368,7 @@ mod failure_tests {
 
 #[cfg(test)]
 mod lyrics_tests {
-    use super::{read_only, Cmd, Ev, Prepared};
+    use super::{read_only, Cmd, Ev, Net, Prepared, Wanted};
     use crate::tidal::test_server::{client, serve};
 
     #[test]
@@ -1381,6 +1381,17 @@ mod lyrics_tests {
             let told = events.try_iter().find_map(|ev| if let Ev::Lyrics { lyrics, .. } = ev { Some(lyrics.is_some()) } else { None });
             assert_eq!(told, Some(is_answer), "{status}");
         }
+    }
+
+    #[test]
+    fn a_request_to_a_dead_lrclib_task_is_not_taken() {
+        let (mut net, ..) = Net::silent();
+        let (wanted, task) = tokio::sync::watch::channel(Wanted::default());
+        net.word_lyrics = Some(wanted);
+        let ask = || Cmd::WordLyrics { track_id: 7, ask: crate::lrclib::Ask { title: "a".into(), artist: "b".into(), album: None, seconds: 1 } };
+        assert!(net.send(ask()));
+        drop(task);
+        assert!(!net.send(ask()));
     }
 }
 
