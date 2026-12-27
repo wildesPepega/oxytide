@@ -647,6 +647,38 @@ pub mod tests {
         assert_eq!(test.app.waveforms.loads(), None);
     }
 
+    /// A load whose file is there as a whole, and which still has it to compute.
+    fn computing() -> (TestApp, Sender<AudioEv>) {
+        let (mut test, said) = settled();
+        assert_eq!(asked(&mut test), [2]);
+        // it fits into the window of a download, and is a thousand seconds of sound
+        answer(&mut test, 2, &test_server(Arc::new(test_wav(1000, 1000.0)), true).0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !test.app.waveforms.has_arrived() {
+            assert!(Instant::now() < deadline, "it did not arrive");
+            std::thread::yield_now();
+        }
+        (test, said)
+    }
+
+    #[test]
+    fn a_load_whose_file_has_arrived_goes_on() {
+        for ran_short in [false, true] {
+            let (mut test, said) = computing();
+            supply(&mut test, &said, false, ran_short);
+            assert_eq!(test.app.waveforms.loads(), Some(2), "ran short: {ran_short}");
+            until_idle(&mut test);
+            assert_eq!(known(&test), [2]);
+        }
+
+        // what nobody can see is stopped all the same
+        let (mut test, said) = computing();
+        supply(&mut test, &said, false, false);
+        test.app.now_open = false;
+        test.app.load_waveforms();
+        assert_eq!((test.app.waveforms.loads(), known(&test)), (None, vec![]));
+    }
+
     #[test]
     fn the_loader_stops_before_the_tick_is_over() {
         let (mut test, said) = settled();

@@ -289,7 +289,8 @@ Settled while planning step 5:
   while every stream that plays or is fetched ahead for the next song has 3 MiB
   waiting beyond the decoder, or all of its file. When one falls below 2 MiB,
   the loader stops and closes its connection. It goes on when playback is ahead
-  again. After three such stops the song is left alone. A seek or a new song
+  again. A download whose file has arrived as a whole takes nothing from the
+  connection, so it is not stopped and finishes. After three such stops the song is left alone. A seek or a new song
   also makes the loader wait, but does not count, because a stream that has only
   begun says nothing about the connection.
 - The loader asks TIDAL for the lowest quality only. If that fails, it does not

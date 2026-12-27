@@ -1,7 +1,9 @@
 //! The loudness of songs over time, `PER_SECOND` values a second, for the waveform.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -345,6 +347,8 @@ pub struct Loader {
 struct Run {
     song: u64,
     halt: Halt,
+    /// A packet has come. Before that, a file whose index is at its end is read there, and the reader goes back.
+    reads: Arc<AtomicBool>,
     /// Of this thread alone, so nothing of a stopped one can get through. Instead of an envelope: whether the
     /// connection was lost.
     result: Receiver<Result<Whole, bool>>,
@@ -356,10 +360,12 @@ impl Loader {
         self.stop();
         let halt = Halt::default();
         let halted = halt.clone();
+        let reads = Arc::new(AtomicBool::new(false));
+        let has_read = reads.clone();
         let (sender, result) = mpsc::channel();
         let spawned = std::thread::Builder::new().name("oxytide-envelope".into()).spawn(move || {
             let began = Instant::now();
-            let loaded = whole_song(&source, codec.as_deref(), seconds, with_onsets, &halted);
+            let loaded = whole_song(&source, codec.as_deref(), seconds, with_onsets, &halted, &has_read);
             if halted.is_stopped() {
                 return;
             }
@@ -374,7 +380,7 @@ impl Loader {
         if let Err(e) = spawned {
             log::error!("no envelope thread: {e}");
         }
-        self.run = Some(Run { song, halt, result });
+        self.run = Some(Run { song, halt, reads, result });
     }
 
     /// Does not wait for the thread, which ends by itself.
@@ -386,6 +392,11 @@ impl Loader {
 
     pub fn song(&self) -> Option<u64> {
         self.run.as_ref().map(|run| run.song)
+    }
+
+    /// Whether what it loads has arrived completely, so that it needs the connection no more.
+    pub fn has_arrived(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.reads.load(Ordering::Relaxed) && run.halt.has_end())
     }
 
     /// What has become of the song, once.
@@ -410,7 +421,7 @@ impl Drop for Loader {
     }
 }
 
-fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, with_onsets: bool, halt: &Halt) -> Result<Whole> {
+fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, with_onsets: bool, halt: &Halt, reads: &AtomicBool) -> Result<Whole> {
     if !(seconds > 0.0 && seconds <= LONGEST) {
         bail!("a song of {seconds} s is not loaded");
     }
@@ -419,6 +430,7 @@ fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, with_onsets: b
     let mut worked = Duration::ZERO;
     let mut due = PER_SECOND;
     audio::read_all(source, codec, seconds, halt, &mut |piece| {
+        reads.store(true, Ordering::Relaxed);
         let began = Instant::now();
         collector.push(piece.rate, piece.stereo);
         if let Some(onsets) = &mut onsets {
@@ -527,6 +539,11 @@ impl Waveforms {
 
     pub fn loads(&self) -> Option<u64> {
         self.loader.song()
+    }
+
+    #[cfg(test)]
+    pub fn has_arrived(&self) -> bool {
+        self.loader.has_arrived()
     }
 
     pub fn is_asked(&self) -> bool {
@@ -655,8 +672,12 @@ impl Waveforms {
         self.loader.stop();
     }
 
-    /// Playback needs the connection. If it `ran_short`, that counts against the song.
+    /// Playback needs the connection. If it `ran_short`, that counts against the song. A load that has its file
+    /// takes nothing from it any more and goes on.
     pub fn give_way(&mut self, ran_short: bool) {
+        if self.loader.has_arrived() {
+            return;
+        }
         let song = self.loads().or(self.asked.as_ref().filter(|asked| !asked.is_void).map(|asked| asked.song));
         self.stop();
         if let Some(song) = song.filter(|_| ran_short) {
@@ -1543,7 +1564,7 @@ mod tests {
     #[test]
     fn a_thread_that_dies_is_a_failure() {
         let (sender, result) = mpsc::channel();
-        let mut loader = Loader { run: Some(Run { song: 7, halt: Halt::default(), result }) };
+        let mut loader = Loader { run: Some(Run { song: 7, halt: Halt::default(), reads: Arc::default(), result }) };
         assert!(loader.take().is_none());
         drop(sender);
         assert!(matches!(loader.take(), Some(Loaded::Failed { song: 7, is_lost: false })));
@@ -1643,6 +1664,25 @@ mod tests {
     }
 
     #[test]
+    fn what_has_arrived_is_not_fetched_again() {
+        // its index is at its end, so the first try reads all of it for nothing
+        let (url, requests) = audio::test_server(Arc::new(audio::test_mp4(3000, 3200, true, true)), true);
+        let requests = move || requests.load(std::sync::atomic::Ordering::Relaxed);
+        let mut loader = Loader::default();
+        loader.load(7, Source::File(url), None, 139.0, false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut when_arrived = None;
+        while loader.take().is_none() {
+            assert!(Instant::now() < deadline, "nothing came");
+            if loader.has_arrived() {
+                when_arrived.get_or_insert_with(&requests);
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(when_arrived, Some(requests()));
+    }
+
+    #[test]
     fn a_waveform_costs_one_request() {
         // more than twice `stream::AHEAD`: in a smaller file it depends on what has arrived whether a jump needs a request
         let load_mp4 = |is_index_last| {
@@ -1726,7 +1766,7 @@ mod tests {
         for with_onsets in [false, true] {
             let (began, before) = (Instant::now(), used());
             while used() - before < Duration::from_millis(50) {
-                assert!(whole_song(&source, None, 20.0, with_onsets, &Halt::default()).is_ok());
+                assert!(whole_song(&source, None, 20.0, with_onsets, &Halt::default(), &AtomicBool::default()).is_ok());
             }
             let (used, wall) = (used() - before, began.elapsed());
             assert!(used.as_secs_f64() <= 0.4 * wall.as_secs_f64(), "{used:?} of {wall:?} with onsets: {with_onsets}");
