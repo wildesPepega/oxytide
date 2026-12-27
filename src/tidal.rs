@@ -811,7 +811,9 @@ impl TidalClient {
         loop {
             let (items, total) = self.liked_page(user_id, pages.sent as u32, LIKED_PAGE).await?;
             stamp.get_or_insert_with(|| liked_stamp(&items, total));
+            let before = tracks.len();
             tracks.extend(items.iter().filter_map(parse_playlist_item));
+            pages.unread |= tracks.len() - before < items.len();
             if pages.take(items.len(), Some(total), LIKED_PAGE)? {
                 break;
             }
@@ -893,7 +895,9 @@ impl TidalClient {
                 .cloned()
                 .ok_or_else(|| anyhow!("no list in the answer"))?;
             let total = value.get("totalNumberOfItems").and_then(Value::as_u64);
+            let before = tracks.len();
             tracks.extend(items.iter().filter_map(parse_playlist_item));
+            pages.unread |= tracks.len() - before < items.len();
             if pages.take(items.len(), total, page)? {
                 break;
             }
@@ -923,8 +927,9 @@ impl TidalClient {
             let fetched = items.len();
             for entry in items {
                 let entry = if wrapped { entry } else { serde_json::json!({ "item": entry }) };
-                if let Some(track) = parse_playlist_item(&entry) {
-                    tracks.push(track);
+                match parse_playlist_item(&entry) {
+                    Some(track) => tracks.push(track),
+                    None => pages.unread = true,
                 }
             }
             if pages.take(fetched, total, 100)? || tracks.len() >= max {
@@ -1457,7 +1462,7 @@ fn liked_stamp(items: &[Value], total: u64) -> LikedStamp {
 /// The songs of a list as TIDAL sent them.
 pub struct Listing {
     pub tracks: Vec<Track>,
-    /// TIDAL sent as many entries as it says the list has: what is not among them is gone.
+    /// TIDAL sent as many entries as it says the list has, and each could be read.
     pub whole: bool,
 }
 
@@ -1470,6 +1475,8 @@ struct Pages {
     moved: bool,
     /// Entries of the last page.
     last: Option<usize>,
+    /// An entry said that there is a song, not which.
+    unread: bool,
 }
 
 impl Pages {
@@ -1487,7 +1494,7 @@ impl Pages {
     }
 
     fn is_whole(&self) -> bool {
-        !self.moved && self.total == Some(self.sent)
+        !self.moved && !self.unread && self.total == Some(self.sent)
     }
 }
 
@@ -1631,7 +1638,7 @@ pub mod test_server {
                     let line = request.lines().next().unwrap_or_default().to_string();
                     requests.lock().unwrap().push(line.clone());
                     let (status, body) = answer(&line);
-                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nETag: \"1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 });
             }
         });

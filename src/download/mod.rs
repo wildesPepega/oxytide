@@ -79,6 +79,8 @@ pub struct Downloads {
     key: Option<Key>,
     state: store::State,
     metas: HashMap<u64, Meta>,
+    /// Per kept list, the songs that the last whole answer lacked.
+    doubted: HashMap<String, HashSet<u64>>,
     collections: Vec<Collection>,
     /// Every wanted song, by id.
     wanted: HashMap<u64, Track>,
@@ -110,6 +112,7 @@ impl Downloads {
             state: store::State::default(),
             metas: HashMap::new(),
             collections: Vec::new(),
+            doubted: HashMap::new(),
             wanted: HashMap::new(),
             queue: VecDeque::new(),
             resolving: HashSet::new(),
@@ -248,14 +251,20 @@ impl Downloads {
         self.plan();
     }
 
-    /// The list of a kept collection was loaded again: follow its changes. Unless the answer is whole,
-    /// nothing is taken out.
+    /// The list of a kept collection was loaded again: follow its changes. A song is taken out when two
+    /// whole answers in a row lack it; an answer that is not whole takes none and says nothing of that.
     pub fn sync(&mut self, kind: &str, id: &str, tracks: &[Track], is_whole: bool) {
         let Some(c) = self.collections.iter_mut().find(|c| c.kind == kind && c.id == id) else { return };
+        let listed: HashSet<u64> = tracks.iter().map(|t| t.id).collect();
+        let missing = c.tracks.iter().filter(|t| !listed.contains(&t.id)).cloned();
         let mut tracks = tracks.to_vec();
-        if !is_whole {
-            let listed: HashSet<u64> = tracks.iter().map(|t| t.id).collect();
-            tracks.extend(c.tracks.iter().filter(|t| !listed.contains(&t.id)).cloned());
+        if is_whole {
+            let doubted = self.doubted.entry(store::key(kind, id)).or_default();
+            let kept: Vec<Track> = missing.filter(|t| !doubted.contains(&t.id)).collect();
+            *doubted = kept.iter().map(|t| t.id).collect();
+            tracks.extend(kept);
+        } else {
+            tracks.extend(missing);
         }
         if c.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)) {
             return;
@@ -265,9 +274,18 @@ impl Downloads {
         self.plan();
     }
 
+    /// A removal made here: the `occurrence`-th entry of the song leaves the kept list at once.
+    pub fn take_out(&mut self, kind: &str, id: &str, track_id: u64, occurrence: usize) {
+        let Some(c) = self.collections.iter_mut().find(|c| c.kind == kind && c.id == id) else { return };
+        drop_entry(&mut c.tracks, track_id, occurrence);
+        self.store.save_collection(c);
+        self.plan();
+    }
+
     /// Stop keeping a collection; its songs go unless another one keeps them.
     pub fn forget(&mut self, kind: &str, id: &str) {
         self.collections.retain(|c| !(c.kind == kind && c.id == id));
+        self.doubted.remove(&store::key(kind, id));
         self.store.remove_collection(&store::key(kind, id));
         self.plan();
     }
@@ -555,6 +573,13 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
         copy_tree(&entry.path(), &to.join(entry.file_name()))?;
     }
     Ok(())
+}
+
+/// Takes the `occurrence`-th entry of a song out of a list.
+pub fn drop_entry(tracks: &mut Vec<Track>, track_id: u64, occurrence: usize) {
+    if let Some((at, _)) = tracks.iter().enumerate().filter(|(_, track)| track.id == track_id).nth(occurrence) {
+        tracks.remove(at);
+    }
 }
 
 fn gb(v: f32) -> u64 {

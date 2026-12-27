@@ -24,7 +24,8 @@ pub(super) const PLAYLISTS: &str = "playlists";
 /// was only cached before a change that has been seen since is not taken.
 pub(super) fn known_tracks(cached: Option<Vec<Track>>, kept: Option<Vec<Track>>, is_stale: bool) -> Option<Vec<Track>> {
     let known = match kept {
-        Some(kept) => cached.or(Some(kept)),
+        // (an empty cache is not to hide what is on the disk)
+        Some(kept) => cached.filter(|cached| !cached.is_empty()).or(Some(kept)),
         None => cached.filter(|_| !is_stale),
     };
     known.filter(|tracks| !tracks.is_empty())
@@ -37,7 +38,7 @@ fn state(playlist: &Playlist) -> State {
     (playlist.last_updated.clone(), playlist.number_of_tracks, playlist.number_of_videos)
 }
 
-fn length(playlist: &Playlist) -> u32 {
+pub(super) fn length(playlist: &Playlist) -> u32 {
     playlist.number_of_tracks.unwrap_or(0) + playlist.number_of_videos.unwrap_or(0)
 }
 
@@ -114,8 +115,9 @@ pub(super) struct Refresh {
     held_until: Option<Instant>,
     /// Numbers that one load has brought nothing new for.
     once: Vec<LikedStamp>,
-    /// Kept lists that came empty once.
-    empty: HashSet<String>,
+    /// Playlists whose songs lag behind their count: what they were for, and when they are loaded once
+    /// more.
+    again: HashMap<String, (State, Option<Instant>)>,
     pub seen: Option<Seen>,
     /// How far the page has to scroll to keep its rows where they are.
     shift: f32,
@@ -139,7 +141,7 @@ impl Refresh {
             brake: Brake::default(),
             held_until: None,
             once: Vec::new(),
-            empty: HashSet::new(),
+            again: HashMap::new(),
             seen: None,
             shift: 0.0,
         }
@@ -189,8 +191,9 @@ impl Refresh {
         }
     }
 
-    pub fn check_failed(&mut self, what: &str, is_refused: bool) {
-        self.under_way.remove(what);
+    /// True if a change made here is still to be looked for: the request that has failed was older.
+    pub fn check_failed(&mut self, what: &str, is_refused: bool) -> bool {
+        let number = self.under_way.remove(what).map(|(number, _)| number);
         match what {
             LIKED_UUID => self.liked.failed(),
             PLAYLISTS => self.playlists.failed(),
@@ -203,11 +206,11 @@ impl Refresh {
             self.liked.refused();
             self.playlists.refused();
         }
+        !is_refused && number.is_some_and(|number| self.changed.get(what).is_some_and(|&last| last > number))
     }
 
     pub fn liked_unchanged(&mut self) {
         self.liked.answered();
-        self.empty.remove(LIKED_UUID);
     }
 
     /// The numbers are new and the list is not. The list may only be behind them, so there is one
@@ -243,15 +246,6 @@ impl Refresh {
         self.stamp = None;
     }
 
-    /// Songs are kept of this list and it has come empty: the first such answer is not believed.
-    pub fn is_first_empty(&mut self, uuid: &str) -> bool {
-        let is_first = !self.empty.remove(uuid);
-        if is_first {
-            self.empty.insert(uuid.to_string());
-        }
-        is_first
-    }
-
     /// So that the next check finds nothing new. If the write fails, the list is loaded again anyway.
     pub fn unliked(&mut self, id: u64) {
         let Some(stamp) = &mut self.stamp else { return };
@@ -263,18 +257,30 @@ impl Refresh {
         }
     }
 
-    /// `is_same`: the songs are those that were there before.
-    pub fn songs_loaded(&mut self, uuid: &str, is_same: bool) {
-        self.empty.remove(uuid);
+    /// `is_same`: the songs are those that were there before. `is_short`: they are not as many as the
+    /// list of playlists says.
+    pub fn songs_loaded(&mut self, uuid: &str, is_same: bool, is_short: bool) {
         if uuid == LIKED_UUID {
             return;
         }
         self.playlists.failures = 0;
-        if let Some((from, to)) = self.news.remove(uuid) {
-            if is_same {
-                self.idle_states.entry(uuid.to_string()).or_default().extend([from, to]);
-            } else {
-                self.idle_states.remove(uuid);
+        let Some((from, to)) = self.news.remove(uuid) else { return };
+        if is_short && self.again.get(uuid).is_none_or(|(state, _)| *state != to) {
+            self.again.insert(uuid.to_string(), (to.clone(), Some(self.playlists.asked + APART)));
+            self.news.insert(uuid.to_string(), (from, to));
+        } else if is_same {
+            self.idle_states.entry(uuid.to_string()).or_default().extend([from, to]);
+        } else {
+            self.idle_states.remove(uuid);
+        }
+    }
+
+    /// The second load of a playlist that was short is due.
+    fn wake_short_lists(&mut self) {
+        for (uuid, (_, due)) in &mut self.again {
+            if due.is_some_and(|due| self.playlists.asked >= due) {
+                *due = None;
+                self.stale.insert(uuid.clone());
             }
         }
     }
@@ -284,9 +290,6 @@ impl Refresh {
         // The first list after a removal here is the one that says it.
         let removed = std::mem::take(&mut self.removed);
         for playlist in now {
-            if length(playlist) > 0 {
-                self.empty.remove(&playlist.uuid);
-            }
             let Some(old) = before.get(playlist.uuid.as_str()) else { continue };
             let (from, to) = (state(old), state(playlist));
             let is_news = match removed.get(&playlist.uuid) {
@@ -338,7 +341,30 @@ impl Refresh {
     }
 }
 
+/// Keeps a list to show and play it without asking.
+pub(super) fn cache_list(uuid: &str, tracks: &Vec<Track>) {
+    // (the demo's songs are not the account's)
+    #[cfg(debug_assertions)]
+    if crate::demo::enabled() {
+        return;
+    }
+    crate::cache::write(&format!("tracks-{uuid}"), tracks);
+}
+
 impl App {
+    /// A removal made here that TIDAL has taken: saved songs and the cache follow at once.
+    pub(super) fn removed_here(&mut self, uuid: &str, track_id: u64, occurrence: usize) {
+        // liked again meanwhile
+        if uuid == LIKED_UUID && self.liked_ids.contains(&track_id) {
+            return;
+        }
+        self.downloads.take_out(super::collection_kind(uuid), uuid, track_id, occurrence);
+        if let Some(mut tracks) = crate::cache::read::<Vec<Track>>(&format!("tracks-{uuid}")) {
+            crate::download::drop_entry(&mut tracks, track_id, occurrence);
+            cache_list(uuid, &tracks);
+        }
+    }
+
     /// Looks whether the liked songs or the playlists have changed, if it is time to.
     pub(super) fn check_for_changes(&mut self, now: Instant) {
         let is_seen = self.egui_ctx.is_some() && !self.window_hidden && self.sight != Sight::Hidden;
@@ -458,6 +484,7 @@ impl App {
 
     /// After a new list of playlists: the open one is loaded again if it has changed.
     pub(super) fn reload_open_playlist(&mut self) {
+        self.refresh.wake_short_lists();
         let open = self.open_playlist.as_ref().map(|open| &open.uuid);
         let is_stale = |uuid: &&String| self.refresh.is_stale(uuid) && self.playlists.iter().any(|p| p.uuid == **uuid);
         match open.filter(is_stale).cloned() {
@@ -479,7 +506,7 @@ impl App {
 mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use eframe::egui::{self, Event, Modifiers, MouseWheelUnit, PointerButton};
@@ -1001,9 +1028,11 @@ mod tests {
         test.app.keep_collection(LIKED_UUID, "Liked Songs", None, songs);
         test.app.set_liked(1001, false);
         there.liked.retain(|&id| id != 1001);
-        check(&mut test, &there, start + MINUTE);
+        test.events.send(Ev::Removed { uuid: LIKED_UUID.into(), track_id: 1001, occurrence: 0 }).unwrap();
+        test.app.handle_net_events();
         let kept: Vec<u64> = test.app.downloads.collection("liked", LIKED_UUID).unwrap().tracks.iter().map(|t| t.id).collect();
         assert_eq!(kept, [1002, 1000]);
+        assert_eq!(check(&mut test, &there, start + MINUTE), ["check liked", "check lists"]);
     }
 
     #[test]
@@ -1282,34 +1311,6 @@ mod tests {
         assert_eq!(on_disk(&test, &[900, 1]), [900, 1]);
     }
 
-    #[test]
-    fn one_empty_answer_takes_no_saved_file_and_a_second_one_does() {
-        for uuid in [LIKED_UUID, "Morning", "album:5"] {
-            let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
-            keep(&mut test, uuid, &[1, 2]);
-            let sent = Arc::new(AtomicUsize::new(0));
-            let total = Arc::new(AtomicUsize::new(0));
-            let (address, _) = server(sent.clone(), total.clone());
-            let wire = Wire::new(&address);
-            test.app.request_collection(uuid);
-            relay(&mut test, &wire);
-            assert_eq!(on_disk(&test, &[1, 2]), [1, 2], "{uuid}: after one");
-            // one with songs in between starts over
-            sent.store(2, Relaxed);
-            total.store(2, Relaxed);
-            test.app.request_collection(uuid);
-            relay(&mut test, &wire);
-            sent.store(0, Relaxed);
-            total.store(0, Relaxed);
-            test.app.request_collection(uuid);
-            relay(&mut test, &wire);
-            assert_eq!(on_disk(&test, &[1, 2]), [1, 2], "{uuid}: after one again");
-            test.app.request_collection(uuid);
-            relay(&mut test, &wire);
-            assert_eq!(on_disk(&test, &[1, 2]), Vec::<u64>::new(), "{uuid}: after the second");
-        }
-    }
-
     /// An hour of a liked list of 3 songs where `limit=1` says another total than the list does;
     /// `of_one` gives it for each such request. How often the whole list was asked for.
     fn loads_in_an_hour(of_one: impl Fn(usize) -> usize + Send + Sync + 'static) -> usize {
@@ -1384,31 +1385,6 @@ mod tests {
             relay(&mut test, &wire);
         }
         assert!(test.app.liked_ids.contains(&9));
-    }
-
-    #[test]
-    fn numbers_that_agree_again_end_the_doubt_about_an_empty_list() {
-        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
-        keep(&mut test, LIKED_UUID, &[1, 2]);
-        let empty = || Ev::PlaylistTracks { uuid: LIKED_UUID.into(), tracks: Vec::new(), stamp: None, whole: true, asked: u64::MAX };
-        test.events.send(empty()).unwrap();
-        test.events.send(Ev::LikedUnchanged(u64::MAX)).unwrap();
-        test.events.send(empty()).unwrap();
-        test.app.handle_net_events();
-        assert_eq!(on_disk(&test, &[1, 2]), [1, 2]);
-    }
-
-    #[test]
-    fn a_count_above_nothing_ends_the_doubt_about_an_empty_playlist() {
-        let there = There::new(3);
-        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
-        keep(&mut test, "Morning", &[1, 2]);
-        let empty = || Ev::PlaylistTracks { uuid: "Morning".into(), tracks: Vec::new(), stamp: None, whole: true, asked: u64::MAX };
-        test.events.send(empty()).unwrap();
-        test.events.send(Ev::Playlists(there.lists.clone(), u64::MAX)).unwrap();
-        test.events.send(empty()).unwrap();
-        test.app.handle_net_events();
-        assert_eq!(on_disk(&test, &[1, 2]), [1, 2]);
     }
 
     #[test]
@@ -1547,5 +1523,413 @@ mod tests {
         test.events.send(older).unwrap();
         test.app.handle_net_events();
         assert_eq!(open_ids(&test), [500, 501, 502]);
+    }
+
+    /// TIDAL with these songs in every list that is asked for; `null` entries where `unread` says so.
+    struct Served {
+        songs: Arc<Mutex<Vec<u64>>>,
+        unread: Arc<Mutex<Vec<u64>>>,
+        /// Said on top of what is sent.
+        extra: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
+        wire: Wire,
+    }
+
+    impl Served {
+        fn new(songs: &[u64]) -> Self {
+            let songs = Arc::new(Mutex::new(songs.to_vec()));
+            let unread: Arc<Mutex<Vec<u64>>> = Arc::default();
+            let extra: Arc<AtomicUsize> = Arc::default();
+            let writes: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(200));
+            let (there, hidden, more, status) = (songs.clone(), unread.clone(), extra.clone(), writes.clone());
+            let (address, _) = serve(move |line| {
+                if line.starts_with("POST") || line.starts_with("DELETE") {
+                    let status = status.load(Relaxed) as u16;
+                    let last = line.split(['?', ' ']).nth(1).and_then(|path| path.rsplit('/').next()).and_then(|last| last.parse::<u64>().ok());
+                    if let (200, true, Some(last)) = (status, line.starts_with("DELETE"), last) {
+                        let mut songs = there.lock().unwrap();
+                        // a liked song is named by its id, an entry of a playlist by its place
+                        if line.contains("favorites") {
+                            songs.retain(|&id| id != last);
+                        } else if (last as usize) < songs.len() {
+                            songs.remove(last as usize);
+                        }
+                    }
+                    return (status, "{}".into());
+                }
+                if !line.contains("/items?") && !line.contains("favorites") {
+                    // (the playlist itself, or the list of playlists)
+                    return (200, r#"{"items":[],"totalNumberOfItems":0,"numberOfTracks":3}"#.into());
+                }
+                let number = |name: &str| line.split(['?', '&', ' ']).find_map(|part| part.strip_prefix(name)?.strip_prefix('=')?.parse::<usize>().ok()).unwrap();
+                let songs = there.lock().unwrap().clone();
+                let hidden = hidden.lock().unwrap().clone();
+                let items: Vec<_> = songs
+                    .iter()
+                    .skip(number("offset"))
+                    .take(number("limit"))
+                    .map(|id| if hidden.contains(id) { serde_json::json!({ "item": null }) } else { serde_json::json!({ "item": { "id": id, "title": "t", "duration": 1 } }) })
+                    .collect();
+                (200, serde_json::json!({ "items": items, "totalNumberOfItems": songs.len() + more.load(Relaxed) }).to_string())
+            });
+            let wire = Wire::new(&address);
+            Self { songs, unread, extra, writes, wire }
+        }
+
+        fn set(&self, songs: &[u64]) {
+            *self.songs.lock().unwrap() = songs.to_vec();
+        }
+
+        /// One load of the list, as opening it makes.
+        fn load(&self, test: &mut TestApp, uuid: &str) {
+            test.app.request_collection(uuid);
+            relay(test, &self.wire);
+        }
+    }
+
+    fn app() -> TestApp {
+        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
+        test.app.user = Some(super::super::User { name: "Ann".into(), country: "DE".into() });
+        test
+    }
+
+    #[test]
+    fn a_song_unliked_here_goes_from_the_disk_at_once_whatever_the_total_says() {
+        let there = Served::new(&[1, 2, 3]);
+        there.extra.store(1, Relaxed);
+        let mut test = app();
+        keep(&mut test, LIKED_UUID, &[1, 2, 3]);
+        keep(&mut test, "Morning", &[3]);
+        there.load(&mut test, LIKED_UUID);
+        there.set(&[1]);
+        test.app.set_liked(2, false);
+        test.app.set_liked(3, false);
+        relay(&mut test, &there.wire);
+        // 3 is still in a kept playlist
+        assert_eq!(on_disk(&test, &[1, 2, 3]), [1, 3]);
+    }
+
+    #[test]
+    fn a_removal_that_tidal_refuses_takes_no_file() {
+        let there = Served::new(&[1, 2]);
+        there.writes.store(500, Relaxed);
+        let mut test = app();
+        keep(&mut test, LIKED_UUID, &[1, 2]);
+        keep(&mut test, "Morning", &[3, 4]);
+        there.load(&mut test, LIKED_UUID);
+        test.app.set_liked(2, false);
+        relay(&mut test, &there.wire);
+        test.app.delete_playlist("Morning".into());
+        relay(&mut test, &there.wire);
+        assert_eq!(on_disk(&test, &[1, 2, 3, 4]), [1, 2, 3, 4]);
+        assert!(test.app.downloads.collection("playlist", "Morning").is_some());
+    }
+
+    #[test]
+    fn nothing_goes_before_tidal_has_confirmed_and_nothing_without_a_connection() {
+        let there = Served::new(&[1, 2]);
+        let mut test = app();
+        keep(&mut test, LIKED_UUID, &[1]);
+        keep(&mut test, "Morning", &[2, 3]);
+        keep(&mut test, "Evening", &[4]);
+        test.app.open_playlist_from(&list("Morning", "monday", 2));
+        relay(&mut test, &there.wire);
+        keep(&mut test, "Morning", &[2, 3]);
+        test.app.set_liked(1, false);
+        test.app.remove_from_open_playlist(&song(2), 1);
+        test.app.delete_playlist("Evening".into());
+        test.app.handle_net_events();
+        assert_eq!(on_disk(&test, &[1, 2, 3, 4]), [1, 2, 3, 4], "on the click");
+        // nobody listens there
+        relay(&mut test, &Wire::new("http://127.0.0.1:1"));
+        assert_eq!(on_disk(&test, &[1, 2, 3, 4]), [1, 2, 3, 4], "without a connection");
+    }
+
+    #[test]
+    fn a_song_liked_again_before_the_removal_is_confirmed_stays() {
+        let mut test = app();
+        keep(&mut test, LIKED_UUID, &[1, 2]);
+        test.app.set_liked(2, false);
+        test.app.set_liked(2, true);
+        test.events.send(Ev::Removed { uuid: LIKED_UUID.into(), track_id: 2, occurrence: 0 }).unwrap();
+        test.app.handle_net_events();
+        assert_eq!(on_disk(&test, &[1, 2]), [1, 2]);
+    }
+
+    #[test]
+    fn the_entry_that_was_removed_leaves_the_kept_list() {
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2, 1]);
+        test.events.send(Ev::Removed { uuid: "Morning".into(), track_id: 1, occurrence: 1 }).unwrap();
+        test.app.handle_net_events();
+        let kept: Vec<u64> = test.app.downloads.collection("playlist", "Morning").unwrap().tracks.iter().map(|t| t.id).collect();
+        assert_eq!(kept, [1, 2]);
+    }
+
+    #[test]
+    fn a_song_removed_from_a_playlist_goes_at_once_also_when_the_page_is_left() {
+        let there = Served::new(&[1, 2, 1]);
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2, 1]);
+        test.app.open_playlist_from(&list("Morning", "monday", 3));
+        relay(&mut test, &there.wire);
+        there.extra.store(1, Relaxed);
+        // one of the two entries of song 1: its file stays
+        test.app.remove_from_open_playlist(&song(1), 2);
+        relay(&mut test, &there.wire);
+        assert_eq!(on_disk(&test, &[1, 2]), [1, 2]);
+        test.app.open_playlist_from(&list("Morning", "monday", 3));
+        relay(&mut test, &there.wire);
+        let index = open_ids(&test).iter().position(|&id| id == 2).unwrap();
+        test.app.remove_from_open_playlist(&song(2), index);
+        test.app.go_home();
+        relay(&mut test, &there.wire);
+        assert_eq!(on_disk(&test, &[1, 2]), [1]);
+    }
+
+    #[test]
+    fn a_playlist_deleted_here_takes_its_files() {
+        let there = Served::new(&[1, 2]);
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2]);
+        keep(&mut test, "album:5", &[2]);
+        test.app.delete_playlist("Morning".into());
+        relay(&mut test, &there.wire);
+        assert_eq!(on_disk(&test, &[1, 2]), [2]);
+        assert!(test.app.downloads.collection("playlist", "Morning").is_none());
+    }
+
+    #[test]
+    fn a_song_goes_when_two_whole_answers_lack_it() {
+        for uuid in [LIKED_UUID, "Morning", "album:5"] {
+            for after in [vec![1, 3], vec![]] {
+                let there = Served::new(&[1, 2, 3]);
+                let mut test = app();
+                keep(&mut test, uuid, &[1, 2, 3]);
+                test.app.open_playlist_from(&list(uuid, "", 3));
+                relay(&mut test, &there.wire);
+                there.set(&after);
+                there.load(&mut test, uuid);
+                assert_eq!(on_disk(&test, &[1, 2, 3]), [1, 2, 3], "{uuid}: after one");
+                assert_eq!(open_ids(&test), after, "{uuid}");
+                there.load(&mut test, uuid);
+                assert_eq!(on_disk(&test, &[1, 2, 3]), after, "{uuid}: after the second");
+            }
+        }
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_takes_no_file() {
+        for uuid in [LIKED_UUID, "Morning"] {
+            let there = Served::new(&[1, 2, 3]);
+            there.unread.lock().unwrap().push(2);
+            let mut test = app();
+            keep(&mut test, uuid, &[1, 2, 3]);
+            there.load(&mut test, uuid);
+            there.load(&mut test, uuid);
+            there.load(&mut test, uuid);
+            assert_eq!(on_disk(&test, &[1, 2, 3]), [1, 2, 3], "{uuid}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_whole_neither_clears_the_doubt_nor_confirms_it() {
+        let there = Served::new(&[1]);
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2]);
+        there.load(&mut test, "Morning");
+        // not whole, without song 2: confirms nothing
+        there.extra.store(1, Relaxed);
+        there.load(&mut test, "Morning");
+        assert_eq!(on_disk(&test, &[1, 2]), [1, 2]);
+        // not whole, with it: clears nothing
+        there.set(&[1, 2]);
+        there.load(&mut test, "Morning");
+        there.extra.store(0, Relaxed);
+        there.set(&[1]);
+        there.load(&mut test, "Morning");
+        assert_eq!(on_disk(&test, &[1, 2]), [1]);
+    }
+
+    #[test]
+    fn a_whole_answer_with_the_song_ends_the_doubt_and_so_do_a_restart_and_a_new_download() {
+        let there = Served::new(&[1]);
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2]);
+        there.load(&mut test, "Morning");
+        there.set(&[1, 2]);
+        there.load(&mut test, "Morning");
+        there.set(&[1]);
+        there.load(&mut test, "Morning");
+        assert_eq!(on_disk(&test, &[1, 2]), [1, 2], "the song was there in between");
+        test.app.downloads.sign_out(false);
+        test.app.downloads.sign_in(1);
+        there.load(&mut test, "Morning");
+        assert_eq!(on_disk(&test, &[1, 2]), [1, 2], "after a restart it takes two again");
+        test.app.forget_collection("Morning");
+        keep(&mut test, "Morning", &[1, 2]);
+        there.load(&mut test, "Morning");
+        assert_eq!(on_disk(&test, &[1, 2]), [1, 2], "a new download");
+        there.load(&mut test, "Morning");
+        assert_eq!(on_disk(&test, &[1, 2]), [1]);
+    }
+
+    fn queued(test: &TestApp) -> Vec<u64> {
+        test.app.queue.iter().map(|t| t.id).collect()
+    }
+
+    fn play(test: &mut TestApp, uuid: &str) {
+        test.app.queue.clear();
+        test.app.current = None;
+        test.app.with_tracks_of(list(uuid, "monday", 2), PlAction::Queue);
+    }
+
+    #[test]
+    fn a_kept_list_plays_after_one_empty_answer_without_a_connection() {
+        let _cache = crate::cache::test_dir();
+        let there = Served::new(&[1, 2]);
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2]);
+        there.load(&mut test, "Morning");
+        there.set(&[]);
+        there.load(&mut test, "Morning");
+        test.app.offline = true;
+        play(&mut test, "Morning");
+        assert_eq!(queued(&test), [1, 2]);
+        test.app.open_playlist = None;
+        test.app.open_playlist_from(&list("Morning", "monday", 2));
+        assert_eq!(open_ids(&test), [1, 2]);
+    }
+
+    #[test]
+    fn play_after_one_empty_answer_takes_nothing() {
+        let _cache = crate::cache::test_dir();
+        let there = Served::new(&[1, 2]);
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2]);
+        there.load(&mut test, "Morning");
+        there.set(&[]);
+        there.load(&mut test, "Morning");
+        play(&mut test, "Morning");
+        relay(&mut test, &there.wire);
+        assert_eq!(queued(&test), [1, 2]);
+        assert_eq!(on_disk(&test, &[1, 2]), [1, 2]);
+    }
+
+    #[test]
+    fn an_empty_answer_and_a_restart_leave_nothing_waiting() {
+        let _cache = crate::cache::test_dir();
+        let there = Served::new(&[1, 2]);
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2]);
+        there.load(&mut test, "Morning");
+        there.set(&[]);
+        there.load(&mut test, "Morning");
+        test.app.downloads.sign_out(false);
+        test.app.downloads.sign_in(1);
+        play(&mut test, "Morning");
+        there.load(&mut test, "Morning");
+        assert!(test.app.pending.is_empty());
+        assert_eq!(on_disk(&test, &[1, 2]), [1, 2]);
+        play(&mut test, "Morning");
+        assert_eq!(queued(&test), [1, 2]);
+    }
+
+    #[test]
+    fn a_second_empty_answer_empties_the_cache_too() {
+        let _cache = crate::cache::test_dir();
+        let there = Served::new(&[1, 2]);
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2]);
+        there.load(&mut test, "Morning");
+        let cached = || crate::cache::read::<Vec<crate::model::Track>>("tracks-Morning").map(|tracks| tracks.len());
+        assert_eq!(cached(), Some(2));
+        there.set(&[]);
+        there.load(&mut test, "Morning");
+        assert_eq!(cached(), Some(2), "an answer in doubt is not cached");
+        there.load(&mut test, "Morning");
+        assert_eq!(cached(), Some(0));
+        assert_eq!(on_disk(&test, &[1, 2]), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn an_empty_cache_does_not_hide_what_is_kept() {
+        let _cache = crate::cache::test_dir();
+        let mut test = app();
+        keep(&mut test, "Morning", &[1, 2]);
+        crate::cache::write("tracks-Morning", &Vec::<crate::model::Track>::new());
+        play(&mut test, "Morning");
+        assert_eq!(queued(&test), [1, 2]);
+        test.app.open_playlist_from(&list("Morning", "monday", 2));
+        assert_eq!(open_ids(&test), [1, 2]);
+    }
+
+    #[test]
+    fn a_song_unliked_here_is_not_played_from_the_liked_songs() {
+        let _cache = crate::cache::test_dir();
+        let there = Served::new(&[1, 2, 3]);
+        let mut test = app();
+        there.load(&mut test, LIKED_UUID);
+        test.app.set_liked(2, false);
+        there.set(&[1, 3]);
+        relay(&mut test, &there.wire);
+        play(&mut test, LIKED_UUID);
+        assert_eq!(queued(&test), [1, 3]);
+    }
+
+    #[test]
+    fn an_answer_that_is_dropped_is_not_cached() {
+        let _cache = crate::cache::test_dir();
+        let mut there = There::new(3);
+        let (mut test, _) = started(&there);
+        test.app.request_collection("Morning");
+        let old = there.songs_answer("Morning", test.app.net.sent());
+        there.songs.get_mut("Morning").unwrap().push(502);
+        test.app.send_change(Cmd::AddToPlaylist { uuid: "Morning".into(), title: "Morning".into(), track_id: 502 });
+        asked(&mut test);
+        test.events.send(old).unwrap();
+        test.app.handle_net_events();
+        assert!(crate::cache::read::<Vec<crate::model::Track>>("tracks-Morning").is_none());
+    }
+
+    #[test]
+    fn a_playlist_whose_songs_lag_behind_its_count_is_loaded_once_more() {
+        for catches_up in [true, false] {
+            let mut there = There::new(3);
+            let (mut test, start) = started(&there);
+            open(&mut test, &there, "Morning");
+            there.lists[0].last_updated = Some("tuesday".into());
+            there.lists[0].number_of_tracks = Some(3);
+            let mut reloads = Vec::new();
+            for minute in 1..=30 {
+                if catches_up && minute == 3 {
+                    there.songs.get_mut("Morning").unwrap().push(502);
+                }
+                if check(&mut test, &there, start + minute * MINUTE).contains(&"reload Morning".to_string()) {
+                    reloads.push(minute);
+                }
+            }
+            assert_eq!(reloads, [1, 6], "catches up: {catches_up}");
+            assert_eq!(open_ids(&test).len(), if catches_up { 3 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn a_look_noted_behind_one_that_fails_is_made_at_once() {
+        let there = There::new(3);
+        let (mut test, start) = started(&there);
+        open(&mut test, &there, LIKED_UUID);
+        test.app.check_for_changes(start + MINUTE);
+        asked(&mut test);
+        test.app.set_liked(1001, false);
+        assert_eq!(asked(&mut test), Vec::<String>::new());
+        let fail = |test: &mut TestApp| {
+            test.events.send(Ev::CheckFailed { what: LIKED_UUID.into(), is_refused: false }).unwrap();
+            test.app.handle_net_events();
+        };
+        fail(&mut test);
+        assert_eq!(asked(&mut test), ["check liked"]);
+        fail(&mut test);
+        assert_eq!(asked(&mut test), Vec::<String>::new());
     }
 }

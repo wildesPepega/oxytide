@@ -188,6 +188,10 @@ pub enum Ev {
     LikedNothingNew { stamp: LikedStamp, asked: u64 },
     /// What TIDAL has of the hearts is not known: a change failed, and reading them back did too.
     LikedUnknown,
+    /// TIDAL has taken a removal made here: of the `occurrence`-th entry of the song in the list.
+    Removed { uuid: String, track_id: u64, occurrence: usize },
+    /// TIDAL has deleted the playlist.
+    Deleted { uuid: String },
     /// A `CheckLiked`, `CheckPlaylists` or `RefreshPlaylist` had no answer; `what` is `liked`, `playlists`
     /// or the playlist.
     CheckFailed {
@@ -532,7 +536,11 @@ async fn worker(
             // answered on their own task above
             | Cmd::Search(_) => {}
             Cmd::SetLiked { track_id, liked } => {
-                if let Err(e) = client.set_liked(track_id, liked).await {
+                let result = client.set_liked(track_id, liked).await;
+                if result.is_ok() && !liked {
+                    send_removal(&ev, Ev::Removed { uuid: "liked".into(), track_id, occurrence: 0 }, number, &signed_out);
+                }
+                if let Err(e) = result {
                     send_error(&ev, &e);
                     // resync the liked list so the hearts show the real state
                     if let Some(id) = client.user_id {
@@ -567,6 +575,7 @@ async fn worker(
             Cmd::RemoveFromPlaylist { uuid, title, track_id, occurrence } => {
                 match client.remove_from_playlist(&uuid, track_id, occurrence).await {
                     Ok(true) => {
+                        send_removal(&ev, Ev::Removed { uuid: uuid.clone(), track_id, occurrence }, number, &signed_out);
                         let _ = ev.send(Ev::Info(format!("Removed from “{title}”")));
                     }
                     Ok(false) => {
@@ -602,6 +611,9 @@ async fn worker(
             }
             Cmd::DeletePlaylist { uuid } => {
                 let result = client.delete_playlist(&uuid).await;
+                if result.is_ok() {
+                    send_removal(&ev, Ev::Deleted { uuid }, number, &signed_out);
+                }
                 finish_playlist_edit(&mut client, &ev, result, "Playlist deleted", number, &signed_out).await;
             }
             Cmd::CreatePlaylist { title } => {
@@ -1293,8 +1305,14 @@ fn send_tracks(ev: &Sender<Ev>, uuid: String, list: Listing, stamp: Option<Liked
         return;
     }
     let Listing { tracks, whole } = list;
-    crate::cache::write(&format!("tracks-{uuid}"), &tracks);
     let _ = ev.send(Ev::PlaylistTracks { uuid, tracks, stamp, whole, asked });
+}
+
+/// What may take a saved song belongs to the sign-in that asked for it, as the lists do.
+fn send_removal(ev: &Sender<Ev>, event: Ev, number: u64, signed_out: &AtomicU64) {
+    if number >= signed_out.load(Ordering::Relaxed) {
+        let _ = ev.send(event);
+    }
 }
 
 fn send_playlists(ev: &Sender<Ev>, list: Vec<Playlist>, asked: u64, signed_out: &AtomicU64) {
@@ -1729,18 +1747,36 @@ pub(crate) mod change_tests {
         /// Sends those of the commands that load or check a list or change the account (the others
         /// would reach for the real covers), and gives the answer to each list asked for.
         pub fn run(&self, commands: Vec<Cmd>) -> Vec<Ev> {
+            let is_wanted = |event: &Ev| is_answer(event) || matches!(event, Ev::Removed { .. } | Ev::Deleted { .. });
             let mut answers = Vec::new();
+            let mut is_changing = false;
             for command in commands.into_iter().filter(Cmd::is_numbered) {
                 let is_list = matches!(command, Cmd::LoadFavorites | Cmd::LoadPlaylist { .. } | Cmd::RefreshPlaylist { .. } | Cmd::CheckLiked { .. } | Cmd::CheckPlaylists);
+                is_changing |= command.is_change();
                 assert!(self.queue.try_send(command).is_ok());
                 if !is_list {
                     continue;
                 }
                 loop {
                     let event = self.events.recv_timeout(Duration::from_secs(10)).expect("an answer");
-                    if is_answer(&event) {
+                    let is_last = is_answer(&event);
+                    if is_wanted(&event) {
                         answers.push(event);
+                    }
+                    if is_last {
                         break;
+                    }
+                }
+            }
+            if is_changing {
+                // a list asked for behind the changes: whatever they say comes before its answer
+                const BEHIND: &str = "behind";
+                assert!(self.queue.try_send(Cmd::LoadPlaylist { uuid: BEHIND.into() }).is_ok());
+                loop {
+                    match self.events.recv_timeout(Duration::from_secs(10)).expect("an answer") {
+                        Ev::PlaylistTracks { uuid, .. } | Ev::TracksFailed { uuid, .. } if uuid == BEHIND => break,
+                        event if is_wanted(&event) => answers.push(event),
+                        _ => {}
                     }
                 }
             }
@@ -1866,18 +1902,24 @@ pub(crate) mod change_tests {
     }
 
     #[test]
-    fn songs_that_cannot_be_shown_still_count() {
-        for command in every_list() {
-            let (address, _) = serve(|line| {
-                let items: Vec<_> = (0..150)
-                    .skip(number(line, "offset").unwrap())
-                    .take(number(line, "limit").unwrap())
-                    .map(|id| if id == 3 { serde_json::json!({ "item": null }) } else { serde_json::json!({ "item": { "id": id + 1, "title": "t", "duration": 1 } }) })
-                    .collect();
-                (200, serde_json::json!({ "items": items, "totalNumberOfItems": 150 }).to_string())
-            });
-            let told = answers(&address, vec![command], is_answer);
-            assert!(matches!(&told[..], [Ev::PlaylistTracks { tracks, whole: true, .. }] if tracks.len() == 149));
+    fn an_entry_that_cannot_be_read_counts_and_leaves_the_list_not_whole() {
+        for unread in [serde_json::json!({ "item": null }), serde_json::json!({ "item": { "title": "no id" } })] {
+            for command in every_list() {
+                let unread = unread.clone();
+                let (address, _) = serve(move |line| {
+                    let items: Vec<_> = (0..150)
+                        .skip(number(line, "offset").unwrap())
+                        .take(number(line, "limit").unwrap())
+                        .map(|id| match id {
+                            3 => unread.clone(),
+                            _ => serde_json::json!({ "item": { "id": id + 1, "title": "t", "duration": 1 } }),
+                        })
+                        .collect();
+                    (200, serde_json::json!({ "items": items, "totalNumberOfItems": 150 }).to_string())
+                });
+                let told = answers(&address, vec![command], is_answer);
+                assert!(matches!(&told[..], [Ev::PlaylistTracks { tracks, whole: false, .. }] if tracks.len() == 149));
+            }
         }
     }
 

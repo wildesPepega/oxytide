@@ -1009,7 +1009,7 @@ impl App {
                     self.request_collection(LIKED_UUID);
                 }
                 // after a sign-out, lists that were still under way belong to nobody
-                Ev::Playlists(..) | Ev::PlaylistTracks { .. } if self.user.is_none() => {}
+                Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Deleted { .. } if self.user.is_none() => {}
                 Ev::Playlists(_, asked) if self.is_outdated(refresh::PLAYLISTS, asked) => {
                     self.refresh.arrived(refresh::PLAYLISTS, asked);
                     self.ask_again_for_playlists();
@@ -1033,7 +1033,17 @@ impl App {
                     }
                 }
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
-                Ev::CheckFailed { what, is_refused } => self.refresh.check_failed(&what, is_refused),
+                Ev::Removed { uuid, track_id, occurrence } => self.removed_here(&uuid, track_id, occurrence),
+                Ev::Deleted { uuid } => self.downloads.forget(collection_kind(&uuid), &uuid),
+                Ev::CheckFailed { what, is_refused } => {
+                    if self.refresh.check_failed(&what, is_refused) {
+                        if what == refresh::PLAYLISTS {
+                            self.ask_again_for_playlists();
+                        } else {
+                            self.ask_again_for_songs(&what);
+                        }
+                    }
+                }
                 Ev::Playlists(playlists, asked) => {
                     if !self.refresh.arrived(refresh::PLAYLISTS, asked) {
                         continue;
@@ -1056,18 +1066,15 @@ impl App {
                         continue;
                     }
                     let kind = collection_kind(&uuid);
-                    let is_kept = self.downloads.collection(kind, &uuid).is_some_and(|c| !c.tracks.is_empty());
-                    if whole && tracks.is_empty() && is_kept && self.refresh.is_first_empty(&uuid) {
-                        // the list stays as it is until a second answer says the same
-                        self.refresh.load_failed(&uuid);
-                        if let Some(open) = self.open_playlist.as_mut().filter(|open| open.uuid == uuid) {
-                            open.loading = false;
-                        }
-                        continue;
-                    }
                     self.downloads.sync(kind, &uuid, &tracks, whole);
+                    // an empty list while songs are still kept of it is in doubt, and the cache stays
+                    if !tracks.is_empty() || self.downloads.collection(kind, &uuid).is_none_or(|c| c.tracks.is_empty()) {
+                        refresh::cache_list(&uuid, &tracks);
+                    }
                     let shown = self.open_playlist.as_ref().filter(|open| open.uuid == uuid);
-                    self.refresh.songs_loaded(&uuid, shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id))));
+                    let is_same = shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)));
+                    let is_short = self.playlists.iter().find(|p| p.uuid == uuid).is_some_and(|p| refresh::length(p) as usize != tracks.len());
+                    self.refresh.songs_loaded(&uuid, is_same, is_short);
                     let tracks = Arc::new(tracks);
                     if uuid == LIKED_UUID {
                         self.liked_count = Some(tracks.len());
@@ -1642,8 +1649,7 @@ impl App {
         {
             // refresh the open liked list after the server applied the change
             self.look_at_liked();
-        } else if !liked && self.downloads.collection(collection_kind(LIKED_UUID), LIKED_UUID).is_none() {
-            // (kept songs follow only a list that is loaded)
+        } else if !liked {
             self.refresh.unliked(track_id);
         }
     }
@@ -4290,8 +4296,11 @@ impl App {
 
     fn open_playlist_from(&mut self, pl: &Playlist) {
         self.show_page();
+        let kept = self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone());
+        // (an empty cache is not to hide what is on the disk)
         let cached = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
-            .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()));
+            .filter(|cached| !cached.is_empty() || kept.is_none())
+            .or(kept);
         let same = self.view == View::Playlists
             && self.open_playlist.as_ref().is_some_and(|o| o.uuid == pl.uuid);
         if !same {
