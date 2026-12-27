@@ -869,7 +869,7 @@ impl App {
                 }
                 if self.finished {
                     self.forget_pending_music();
-                    self.start_current();
+                    self.start_current(super::elsewhere::By::Hand);
                 } else if view.stopped || !self.playing {
                     self.toggle_play();
                 } else {

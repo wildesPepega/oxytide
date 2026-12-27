@@ -165,8 +165,13 @@ impl Room {
         self.queue.iter().find(|e| e.id == id)
     }
 
+    /// Also while it waits for everybody to be ready.
+    pub fn is_playing(&self) -> bool {
+        matches!(self.play, Play::Playing { .. } | Play::Preparing { play: true, .. })
+    }
+
     /// Members that are connected and said hello.
-    fn present(&self) -> impl Iterator<Item = &Member> {
+    pub fn present(&self) -> impl Iterator<Item = &Member> {
         self.members.iter().filter(|m| m.server_no.is_some())
     }
 

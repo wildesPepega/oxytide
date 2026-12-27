@@ -1,0 +1,81 @@
+version: "1.0"
+metadata:
+  title: Seven Kettles
+  artist: Nobody
+  instrumental: false
+lines:
+  - text: "Seven wooden kettles sing below the attic stairs, and every one of them -
+      so they say: is tuned to rain"
+    words:
+      - text: "Seven wooden kettles sing below "
+        start_ms: 1000
+      - text: "the attic stairs, and every "
+        start_ms: 1250
+      - text: "one of them - so "
+        start_ms: 1500
+      - text: "they say: is tuned to "
+        start_ms: 1750
+      - text: rain
+        start_ms: 2000
+    start_ms: 1000
+    end_ms: 8000
+  - text: ""
+    words: []
+    start_ms: 8000
+    end_ms: 9000
+  - text: Seven wooden kettles sing below the attic stairs and nobody has ever
+      learned - not one - to pour the tea
+    words:
+      - text: "Seven wooden kettles sing below "
+        start_ms: 9000
+      - text: "the attic stairs and nobody "
+        start_ms: 9250
+      - text: "has ever learned - not "
+        start_ms: 9500
+      - text: "one - to pour the "
+        start_ms: 9750
+      - text: tea
+        start_ms: 10000
+    start_ms: 9000
+    end_ms: 16000
+  - text: '"Paint the harbour yellow," said the cat, "and paint it twice: once for
+      luck, and once for Tuesday night"'
+    words:
+      - text: '"Paint the harbour yellow," said '
+        start_ms: 22000
+      - text: 'the cat, "and paint it '
+        start_ms: 22250
+      - text: "twice: once for luck, and "
+        start_ms: 22500
+      - text: once for Tuesday night"
+        start_ms: 22750
+    start_ms: 22000
+    end_ms: 28000
+  - text: "Möhren und 雨の日 #1"
+    words:
+      - text: "Möhren "
+        start_ms: 28000
+      - text: "und "
+        start_ms: 28250
+      - text: 雨の
+        start_ms: 28500
+      - text: "日 "
+        start_ms: 28750
+      - text: "#"
+        start_ms: 29000
+      - text: "1"
+        start_ms: 29250
+    start_ms: 28000
+    end_ms: 30000
+plain: >
+  Seven wooden kettles sing below the attic stairs, and every one of them - so
+  they say: is tuned to rain
+
+
+  Seven wooden kettles sing below the attic stairs and nobody has ever learned -
+  not one - to pour the tea
+
+  "Paint the harbour yellow," said the cat, "and paint it twice: once for luck,
+  and once for Tuesday night"
+
+  Möhren und 雨の日 #1

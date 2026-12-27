@@ -314,6 +314,11 @@ impl Stopper {
         self.0.arrived.notify_all();
     }
 
+    /// See `Supply::ahead`.
+    pub fn has_end(&self) -> bool {
+        Supply(self.0.clone()).ahead().1
+    }
+
     /// Whether the download gave up for lack of a connection.
     pub fn is_lost(&self) -> bool {
         self.0.is_lost.load(Ordering::Relaxed)

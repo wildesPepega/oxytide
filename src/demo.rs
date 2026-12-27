@@ -2,6 +2,7 @@
 //! music (invented artists, albums, playlists, lyrics and generated cover art)
 //! so the app can be photographed for the README without anyone's account.
 
+use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 
@@ -10,6 +11,7 @@ use tokio::sync::mpsc::Receiver as CmdReceiver;
 
 use crate::config::Settings;
 use crate::envelope::{self, Envelope, PER_SECOND};
+use crate::lrclib::{self, Answer};
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, Lyrics, Playlist, PlaylistCreator, SearchResults, Track};
 use crate::net::{Cmd, Ev};
 use crate::pulse::Pulse;
@@ -348,6 +350,12 @@ pub(crate) fn lyrics_with(has_word_times: bool) -> Lyrics {
     Lyrics { plain, synced, word_times }
 }
 
+/// `OXYTIDE_DEMO_LRCLIB=<file>`: what LRCLIB answers for every song.
+fn word_lyrics(file: Option<&Path>) -> Answer {
+    let record = file.and_then(|file| lrclib::read(&std::fs::read(file).ok()?));
+    record.map_or(Answer::Missing, |record| Answer::Found(Box::new(record)))
+}
+
 fn credits() -> Vec<CreditGroup> {
     let group = |role: &str, people: &[&str]| CreditGroup { role: role.into(), people: people.iter().map(|p| ((*p).to_string(), None)).collect() };
     vec![
@@ -426,8 +434,12 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 let _ = ev.send(Ev::AlbumMeta { id, meta });
             }
             Cmd::LoadTrackInfo { track_id } => {
-                let _ = ev.send(Ev::Lyrics { track_id, lyrics: lyrics() });
+                let _ = ev.send(Ev::Lyrics { track_id, lyrics: Some(lyrics()) });
                 let _ = ev.send(Ev::Credits { track_id, groups: credits() });
+            }
+            Cmd::WordLyrics { track_id, .. } => {
+                let file = std::env::var_os("OXYTIDE_DEMO_LRCLIB");
+                let _ = ev.send(Ev::WordLyrics { track_id, answer: word_lyrics(file.as_deref().map(Path::new)) });
             }
             Cmd::Image(url) => {
                 let size = url
@@ -452,7 +464,7 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
             }
             // a local test stream (`OXYTIDE_DEMO_STREAM=http://127.0.0.1:…/file.flac`), to try
             // playback without an account; several (separated by spaces) take turns
-            Cmd::ResolveTrack { track_id, preload } => {
+            Cmd::ResolveTrack { track_id, preload, .. } => {
                 static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 let urls = std::env::var("OXYTIDE_DEMO_STREAM").unwrap_or_default();
                 let urls: Vec<&str> = urls.split_whitespace().collect();
@@ -647,6 +659,21 @@ mod tests {
         assert_eq!(waveform_stream(Some("w"), Some("a b")), Some("w"));
         assert_eq!(waveform_stream(None, Some("a b")), Some("a"));
         assert_eq!(waveform_stream(None, None), None);
+    }
+
+    #[test]
+    fn a_file_can_stand_in_for_lrclib() {
+        let file = std::env::temp_dir().join(format!("oxytide-demo-lrclib-{}", std::process::id()));
+        std::fs::write(&file, lrclib::tests::EXAMPLE).unwrap();
+        let answer = word_lyrics(Some(&file));
+        std::fs::write(&file, "{}").unwrap();
+        let empty = word_lyrics(Some(&file));
+        std::fs::remove_file(&file).unwrap();
+        let Answer::Found(record) = answer else { panic!("not found") };
+        assert_eq!(record.words.expect("words").starts.len(), 3);
+        for answer in [empty, word_lyrics(Some(&file)), word_lyrics(None)] {
+            assert!(matches!(answer, Answer::Missing));
+        }
     }
 
     #[test]

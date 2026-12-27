@@ -8,7 +8,7 @@ use eframe::egui::{self, Galley, RichText, Vec2};
 
 use super::header::top_tile;
 use super::player::picture_size;
-use super::{corner, Drawer, Want};
+use super::{corner, Drawer, Reader, Want};
 use crate::app::{paint_cover_r, App, NowTab, COVER_NOW};
 use crate::lyrics::active_line;
 use crate::model::{Artist, Track};
@@ -101,9 +101,12 @@ impl App {
 
     /// The same with a scroll position of its own: a column with other lyrics can lie beside the drawer.
     pub(super) fn drawer_info(&mut self, ui: &mut egui::Ui, tab: NowTab) {
+        let needed_below = self.lyrics_needed;
         std::mem::swap(&mut self.lyrics_view, &mut self.drawer_lyrics);
         self.track_info(ui, tab);
         std::mem::swap(&mut self.lyrics_view, &mut self.drawer_lyrics);
+        let needed_here = self.lyrics_needed.filter(|_| tab == NowTab::Lyrics).map(|(song, _)| (song, Reader::Drawer));
+        self.lyrics_needed = needed_below.or(needed_here);
     }
 
     fn track_info(&mut self, ui: &mut egui::Ui, tab: NowTab) {
@@ -124,10 +127,11 @@ impl App {
     /// Asks for the lyrics and credits of a song that has not been shown yet.
     pub(super) fn load_track_info(&mut self) {
         let id = self.current.as_ref().map(|t| t.id);
+        self.lyrics_needed = id.map(|id| (id, if self.draws_detail() { Reader::Detail } else { Reader::Main }));
         if self.info_for != id {
             self.info_for = id;
-            self.lyrics = None;
-            self.lyrics_rev += 1;
+            self.tidal_lyrics = None;
+            self.show_lyrics(None);
             self.credits = None;
             self.lyrics_view.clear();
             self.drawer_lyrics.clear();
@@ -239,22 +243,22 @@ impl App {
         self.playing && !self.finished && self.loading.is_none() && !self.scrubbing
     }
 
-    /// The engine's count, run on smoothly.
+    /// The place in the song that is heard now, the same in the whole frame.
     pub(super) fn heard_position(&mut self) -> f64 {
         if let Some(place) = self.sought_place() {
+            self.heard.put(place);
             return place;
         }
-        let ahead = if self.runs() { self.position_at.elapsed().as_secs_f64().min(0.6) } else { 0.0 };
-        self.position + ahead
+        self.heard.follow(self.position);
+        self.heard.step(self.frame_at, self.runs())
     }
 
-    /// The song's time as the ear has it, a hair behind.
     fn lyric_time(&mut self) -> f64 {
         self.heard_position() + self.lyric_shift()
     }
 
     pub(super) fn lyric_shift(&self) -> f64 {
-        f64::from(self.cfg.lyric_offset_ms) / 1000.0 - 0.06
+        f64::from(self.cfg.lyric_offset_ms) / 1000.0
     }
 
     /// Songwriters, performers and crew; returns a clicked person who has an artist page.
@@ -504,6 +508,18 @@ pub mod tests {
         let asked = drawn.repaint.as_secs_f32();
         assert!((asked - 0.016).abs() < 0.001, "{asked}");
         assert!(["Lyrics", "Credits"].iter().all(|tab| drawn.contains(tab)) && !drawn.contains("Text"));
+    }
+
+    #[test]
+    fn the_lyrics_of_glass_are_drawn_at_full_speed_only_while_they_move() {
+        let mut test = open(glass());
+        (test.app.playing, test.app.position) = (true, 12.0);
+        test.app.track_changed -= Duration::from_secs(10);
+        let settled = (0..200).map(|_| test.frame(vec![])).last().unwrap();
+        assert!(settled.contains("Alpha"), "there are no lyrics");
+        assert!(settled.repaint > Duration::from_millis(15), "{:?}", settled.repaint);
+        test.app.position = 120.0;
+        assert_eq!((0..3).map(|_| test.frame(vec![]).repaint).last(), Some(Duration::ZERO), "they glide");
     }
 
     #[test]
@@ -857,7 +873,6 @@ pub mod tests {
     /// How much room the line takes at a time, and which one it is.
     fn line_at(test: &mut TestApp, position: f64) -> (f32, Option<&'static str>) {
         test.app.position = position;
-        test.app.position_at = std::time::Instant::now();
         let drawn = test.frame(vec![]);
         let line = ["Alpha", "Beta", "Gamma"].into_iter().find(|line| drawn.contains(line));
         (test.app.rects.settings.unwrap().top(), line)
@@ -867,7 +882,7 @@ pub mod tests {
     fn lyrics_that_come_again_replace_the_first_ones() {
         let send = |test: &mut TestApp, lines: &[(f64, &str)]| {
             let synced = lines.iter().map(|&(at, line)| (at, line.into())).collect();
-            test.events.send(Ev::Lyrics { track_id: 2, lyrics: Lyrics { synced, ..Lyrics::default() } }).unwrap();
+            test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(Lyrics { synced, ..Lyrics::default() }) }).unwrap();
         };
         let mut test = sung();
         test.app.lyrics = None;
@@ -1015,26 +1030,21 @@ pub mod tests {
         }
         let mut repaint = |position: f64, playing: bool| {
             test.app.position = position;
-            let start = std::time::Instant::now();
-            test.app.position_at = start;
             test.app.playing = playing;
-            let delay = test.frame(vec![]).repaint.as_secs_f32();
-            (delay, delay + start.elapsed().as_secs_f32())
+            test.frame(vec![]).repaint.as_secs_f32()
         };
-        // The song goes on while the frame is drawn.
-        let is_about = |wanted: f32, (delay, with_frame): (f32, f32)| delay < wanted + 0.001 && with_frame > wanted - 0.001;
-        let between = repaint(100.0, true).0;
+        let is_about = |wanted: f32, delay: f32| (delay - wanted).abs() < 0.001;
+        let between = repaint(100.0, true);
         assert!(between > 0.1, "{between}");
-        // The time of the lyrics is 60 ms behind that of the song.
-        assert!(is_about(0.05, repaint(150.01, true)));
-        assert!(repaint(150.07, true).0 > 0.1, "the next one has started");
-        assert!(is_about(0.06, repaint(20.0, true)), "before the first line");
-        assert!(repaint(150.01, false).0 > 0.1, "paused");
+        assert!(is_about(0.05, repaint(149.95, true)));
+        assert!(repaint(150.01, true) > 0.1, "the next one has started");
+        assert!(is_about(0.06, repaint(19.94, true)), "before the first line");
+        assert!(repaint(149.95, false) > 0.1, "paused");
     }
 
     fn answer(test: &mut TestApp, synced: &[(f64, &str)], plain: &str) {
         let lyrics = Lyrics { word_times: Vec::new(), plain: plain.into(), synced: synced.iter().map(|(at, line)| (*at, (*line).into())).collect() };
-        test.events.send(Ev::Lyrics { track_id: 2, lyrics }).unwrap();
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(lyrics) }).unwrap();
         test.frame(vec![]);
         test.frame(vec![]);
     }

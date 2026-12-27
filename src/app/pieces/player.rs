@@ -627,7 +627,7 @@ mod tests {
         let mut test = seeking();
         let (audio, asked, _events) = Audio::watched();
         test.app.audio = audio;
-        test.app.start_current();
+        test.app.start_current(crate::app::elsewhere::By::Hand);
         assert_eq!(after_drag(&mut test, EMPTY, TENTH), 20.0);
         test.events.send(Ev::Stream { track_id: 2, info: StreamInfo::default(), preload: false }).unwrap();
         test.frame(vec![]);

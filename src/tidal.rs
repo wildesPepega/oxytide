@@ -1,8 +1,8 @@
 //! TIDAL API client.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -17,10 +17,17 @@ const API_V2_URL: &str = "https://api.tidal.com/v2";
 const CLIENT_VERSION: &str = "2026.9.15";
 
 const PLAYBACKINFO_SUB_STATUS_RANGE: std::ops::RangeInclusive<u64> = 4000..=4999;
+/// "Session does not have streaming privileges"
+const NO_STREAMING_PRIVILEGES: u64 = 4006;
 
 /// Device-code client credentials (decoded from SONE's embedded config).
 pub const CLIENT_ID: &str = "fX2JxdmntZWK0ixT";
 pub const CLIENT_SECRET: &str = "1Nn9AfDAjxrgJFJbKNWLeAyKGVGmINuXPPLHVXAvxAg=";
+
+pub fn local_ms() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(0)
+}
 
 /// Centre-crop to a square, at most 1280 px, as JPEG.
 fn square_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -118,6 +125,15 @@ pub fn is_session_expired(error: &anyhow::Error) -> bool {
 #[error("refused by TIDAL")]
 pub struct Refused(pub u16);
 
+/// TIDAL answered a read with 404. The status, because a message holds the address and with it the id.
+#[derive(Debug, thiserror::Error)]
+#[error("not found at TIDAL")]
+struct Missing;
+
+fn is_missing(error: &anyhow::Error) -> bool {
+    error.chain().any(<dyn std::error::Error + 'static>::is::<Missing>)
+}
+
 fn failed(status: reqwest::StatusCode, message: String) -> anyhow::Error {
     match status.as_u16() {
         refused @ (403 | 429) => anyhow::Error::new(Refused(refused)).context(message),
@@ -129,11 +145,22 @@ pub fn refusal(error: &anyhow::Error) -> Option<u16> {
     error.chain().find_map(|e| e.downcast_ref::<Refused>()).map(|refused| refused.0)
 }
 
+/// Another device of the account plays now (see `streaming_right`), whatever song was asked for.
+#[derive(Debug, thiserror::Error)]
+#[error("TIDAL is playing on another device")]
+pub struct PlaysElsewhere;
+
+pub fn plays_elsewhere(error: &anyhow::Error) -> bool {
+    error.chain().any(<dyn std::error::Error + 'static>::is::<PlaysElsewhere>)
+}
+
 /// The tokens, shared by every copy of the client (a refresh by one is seen by all).
 #[derive(Default)]
 struct Auth {
     access: String,
     refresh: String,
+    /// rt/connect refused a token that was new: it gets no more of them until the next sign-in.
+    is_right_refused: bool,
 }
 
 /// Called with the new tokens after every successful refresh (so they can be saved).
@@ -152,6 +179,8 @@ pub struct TidalClient {
     /// Index into `QUALITIES` of the best quality to ask for.
     max_quality: Arc<AtomicUsize>,
     on_tokens: Option<TokenSink>,
+    /// How far TIDAL's clock is ahead of this computer's (ms).
+    clock_ahead: Arc<AtomicI64>,
     /// Stands in for every host of TIDAL.
     #[cfg(test)]
     server: Option<String>,
@@ -168,6 +197,7 @@ impl TidalClient {
             country_code,
             max_quality: Arc::new(AtomicUsize::new(0)),
             on_tokens: None,
+            clock_ahead: Arc::default(),
             #[cfg(test)]
             server: None,
         })
@@ -175,12 +205,12 @@ impl TidalClient {
 
     #[cfg(not(test))]
     #[allow(clippy::unused_self, reason = "tests have a server of their own")]
-    fn address<'a>(&self, url: &'a str) -> &'a str {
+    pub fn address<'a>(&self, url: &'a str) -> &'a str {
         url
     }
 
     #[cfg(test)]
-    fn address(&self, url: &str) -> String {
+    pub fn address(&self, url: &str) -> String {
         let Some(server) = &self.server else { return url.to_string() };
         let path = url.splitn(4, '/').nth(3).unwrap_or_default();
         format!("{server}/{path}")
@@ -213,6 +243,7 @@ impl TidalClient {
         if let Ok(mut auth) = self.auth.write() {
             auth.access.clone_from(&tokens.access_token);
             auth.refresh.clone_from(&tokens.refresh_token);
+            auth.is_right_refused = false;
         }
         if tokens.user_id.is_some() {
             self.user_id = tokens.user_id;
@@ -360,6 +391,67 @@ impl TidalClient {
         Ok(merged)
     }
 
+    // ---- The right to stream -------------------------------------------
+
+    fn note_time(&self, resp: &reqwest::Response) {
+        // an answer out of a cache has the date of long ago
+        if resp.headers().contains_key("age") {
+            return;
+        }
+        if let Some(seconds) = crate::http::date(resp) {
+            // in the middle of that second
+            self.clock_ahead.store(seconds * 1000 + 500 - local_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// How far TIDAL's clock is ahead of this computer's (ms), to about a second.
+    pub fn clock_ahead(&self) -> i64 {
+        self.clock_ahead.load(Ordering::Relaxed)
+    }
+
+    /// Where TIDAL says which device may stream. The address lets in whoever has it: it is not for the log.
+    pub async fn right_address(&mut self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Connect {
+            url: String,
+        }
+        let mut refreshed = false;
+        loop {
+            let token = self.access();
+            if token.is_empty() {
+                return Err(anyhow!("not signed in"));
+            }
+            let resp = self
+                .http
+                .post(self.address(&format!("{API_URL}/rt/connect")))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body("")
+                .send()
+                .await?;
+            self.note_time(&resp);
+            let status = resp.status();
+            let is_refused = self.auth.read().is_ok_and(|auth| auth.is_right_refused);
+            if status == reqwest::StatusCode::UNAUTHORIZED && refreshed {
+                if let Ok(mut auth) = self.auth.write() {
+                    auth.is_right_refused = true;
+                }
+            } else if status == reqwest::StatusCode::UNAUTHORIZED && !is_refused && self.has_refresh_token() {
+                refreshed = true;
+                self.renew(&token).await?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(anyhow!("rt/connect answers HTTP {status}"));
+            }
+            if let Ok(mut auth) = self.auth.write() {
+                auth.is_right_refused = false;
+            }
+            let answer: Connect = crate::http::json(resp, crate::http::MAX_ADDRESS).await.map_err(|_| anyhow!("rt/connect names no address"))?;
+            return Ok(answer.url);
+        }
+    }
+
     // ---- Authenticated reads -------------------------------------------
 
     /// GET JSON with one automatic token refresh on 401.
@@ -377,10 +469,14 @@ impl TidalClient {
             let began = std::time::Instant::now();
             let resp = req.send().await?;
             let status = resp.status();
+            self.note_time(&resp);
             // the address without its query (ids only; the token travels in a header)
             log::debug!("GET {url} -> {} in {:?}", status.as_u16(), began.elapsed());
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
+                if sub_status(&body) == Some(NO_STREAMING_PRIVILEGES) {
+                    return Err(PlaysElsewhere.into());
+                }
                 if is_playbackinfo_sub_status(&body) {
                     return Err(anyhow!("HTTP {status} for {url}: {}", truncate(&body, 200)));
                 }
@@ -395,7 +491,12 @@ impl TidalClient {
             if !status.is_success() {
                 let message = format!("HTTP {status} for {url}: {}", truncate(&body, 200));
                 let is_about_the_song = status == reqwest::StatusCode::FORBIDDEN && is_playbackinfo_sub_status(&body);
-                return Err(if is_about_the_song { anyhow!(message) } else { failed(status, message) });
+                return Err(match status {
+                    _ if is_about_the_song => anyhow!(message),
+                    // not in `failed`, which also serves the token refresh
+                    reqwest::StatusCode::NOT_FOUND => anyhow::Error::new(Missing).context(message),
+                    _ => failed(status, message),
+                });
             }
             return serde_json::from_str(&body).context("invalid JSON response");
         }
@@ -1010,7 +1111,7 @@ impl TidalClient {
             .await
         {
             Ok(v) => v,
-            Err(e) if e.to_string().contains("404") => return Ok(Lyrics::default()),
+            Err(e) if is_missing(&e) => return Ok(Lyrics::default()),
             Err(e) => return Err(e),
         };
         let plain = value.get("lyrics").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1029,7 +1130,7 @@ impl TidalClient {
             .await
         {
             Ok(v) => v,
-            Err(e) if e.to_string().contains("404") => return Ok(Vec::new()),
+            Err(e) if is_missing(&e) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         Ok(value
@@ -1302,7 +1403,7 @@ impl TidalClient {
             match self.stream_info_at(track_id, quality).await {
                 Ok(info) => return Ok(info),
                 Err(e) => {
-                    if is_session_expired(&e) {
+                    if is_session_expired(&e) || plays_elsewhere(&e) {
                         return Err(e);
                     }
                     log::debug!("stream in {quality} unavailable: {e:#}");
@@ -1369,7 +1470,7 @@ impl TidalClient {
 }
 
 /// Parse LRC-style lines (`[mm:ss.xx] text`).
-fn parse_synced_lyrics(text: &str) -> Vec<(f64, String)> {
+pub(crate) fn parse_synced_lyrics(text: &str) -> Vec<(f64, String)> {
     text.lines()
         .filter_map(|line| {
             let rest = line.trim().strip_prefix('[')?;
@@ -1751,6 +1852,31 @@ mod waveform_tests {
             assert!(!is_session_expired(&error) && !crate::net::is_offline(&error));
             assert_eq!(seen.lock().unwrap().len(), 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod lyrics_tests {
+    use super::test_server::{client, serve};
+    use super::*;
+
+    #[test]
+    fn only_a_404_means_that_a_song_has_no_lyrics() {
+        for (status, is_none) in [(404, true), (500, false)] {
+            let (address, _) = serve(move |_| (status, "{}".into()));
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            // the id is in the address and so in every message of a failure
+            let lyrics = runtime.block_on(client(&address).lyrics(140404));
+            assert_eq!(lyrics.ok(), is_none.then(Lyrics::default), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_404_of_the_token_refresh_is_not_one_of_the_lyrics() {
+        let (address, seen) = serve(|line| (if line.starts_with("POST ") { 404 } else { 401 }, "{}".into()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(runtime.block_on(client(&address).lyrics(7)).ok(), None);
+        assert_eq!(seen.lock().unwrap().len(), 2, "the read and the refresh");
     }
 }
 

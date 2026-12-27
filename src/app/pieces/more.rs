@@ -414,7 +414,7 @@ impl App {
             ui.add_enabled(false, Entry::new(label));
             return;
         };
-        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, nth: None, rows: self.rows };
+        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         let mut action = None;
         ui.menu_button(label, |ui| track_menu(ui, track, liked, &ctx, &mut action));

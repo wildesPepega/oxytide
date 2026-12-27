@@ -1,6 +1,8 @@
 //! The egui application: login, library, search, player, equaliser and settings.
 
+mod elsewhere;
 mod eq_view;
+mod heard;
 mod jam;
 mod jam_view;
 mod pieces;
@@ -45,6 +47,7 @@ use crate::timeline::Axis;
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 #[cfg(test)]
 pub use pieces::covers_of_a_glide;
+use elsewhere::By;
 use pieces::{beside, HEADER_HEIGHT};
 use sight::Sight;
 
@@ -339,6 +342,16 @@ pub struct App {
     offline: bool,
     /// When to try the connection again while offline.
     offline_probe: Instant,
+    /// Another device of the account plays: TIDAL is asked for nothing ahead until the user plays here.
+    is_elsewhere: bool,
+    /// When the user last took the right to stream.
+    claimed_at: Option<Instant>,
+    /// The number of the last request for a song to play, and who wanted it.
+    asked: (u64, By),
+    /// TIDAL refused a download because of another device: the next one is not tried before this.
+    downloads_rest: Option<Instant>,
+    /// The songs that the engine last got from disk and not from TIDAL.
+    from_disk: HashSet<u64>,
     /// The library shows only what is downloaded.
     library_downloads: bool,
     /// "Delete all downloads" was clicked once: the next click deletes them.
@@ -394,8 +407,7 @@ pub struct App {
     playing: bool,
     finished: bool,
     position: f64,
-    /// When `position` was last set: the engine reports every 200 ms, the lyrics want smooth time.
-    position_at: Instant,
+    heard: heard::Heard,
     duration: f64,
     now_quality: String,
     /// Track whose stream is being resolved and loaded (rapid skips drop older ones).
@@ -494,6 +506,7 @@ pub struct App {
     sight: Sight,
     /// When the last frame began.
     frame_at: Instant,
+    screen_gap: sight::ScreenGap,
     /// When the window was hidden last.
     hidden_at: Instant,
     /// Quit for real, even with "close to tray".
@@ -505,6 +518,16 @@ pub struct App {
     now_open: bool,
     now_tab: NowTab,
     info_for: Option<u64>,
+    /// The song whose lyrics were needed since the last tick, and by what.
+    lyrics_needed: Option<(u64, pieces::Reader)>,
+    /// What TIDAL has answered for `info_for`.
+    tidal_lyrics: Option<Lyrics>,
+    /// The request failed, and `tidal_lyrics` are empty for that reason.
+    has_tidal_failed: bool,
+    words: crate::words::Book,
+    /// The song that `lyrics` belong to, and whose they are. `None` as long as there are none.
+    shown: Option<(u64, crate::words::Shown)>,
+    /// What every view shows. Changed by [`App::show_lyrics`].
     lyrics: Option<Lyrics>,
     /// Raised with every change of `lyrics`: a song can get a second answer.
     lyrics_rev: u64,
@@ -697,6 +720,11 @@ impl App {
             downloads,
             offline: false,
             offline_probe: Instant::now(),
+            is_elsewhere: false,
+            claimed_at: None,
+            asked: (0, By::Itself),
+            downloads_rest: None,
+            from_disk: HashSet::new(),
             library_downloads: false,
             confirm_clear_downloads: false,
             download_pick: None,
@@ -734,7 +762,7 @@ impl App {
             playing: false,
             finished: false,
             position: 0.0,
-            position_at: Instant::now(),
+            heard: heard::Heard::default(),
             duration: 0.0,
             now_quality: String::new(),
             loading: None,
@@ -781,6 +809,11 @@ impl App {
             now_open: false,
             now_tab: NowTab::Lyrics,
             info_for: None,
+            lyrics_needed: None,
+            tidal_lyrics: None,
+            has_tidal_failed: false,
+            words: crate::words::Book::default(),
+            shown: None,
             lyrics: None,
             lyrics_rev: 0,
             credits: None,
@@ -817,6 +850,7 @@ impl App {
             minimized: sight::Minimized::default(),
             sight: Sight::Full,
             frame_at: Instant::now(),
+            screen_gap: sight::ScreenGap::default(),
             hidden_at: Instant::now(),
             quitting: false,
             sys_sent: None,
@@ -938,8 +972,9 @@ impl App {
     fn handle_net_events(&mut self) {
         while let Some(ev) = self.net.try_recv() {
             // an answer with content: the connection is there
-            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_)) && self.offline {
+            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::NoRight { .. } | Ev::PlaysElsewhere { .. } | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_)) && self.offline {
                 self.offline = false;
+                self.net.send(Cmd::Online(true));
                 self.refresh.back_online();
                 self.toast("Back online".into());
             }
@@ -948,8 +983,11 @@ impl App {
                     if !self.offline {
                         self.offline = true;
                         self.offline_probe = Instant::now() + Duration::from_secs(20);
+                        self.net.send(Cmd::Online(false));
                     }
                 }
+                Ev::PlaysElsewhere { device } => self.taken_over(device.as_deref()),
+                Ev::NoRight { track_id, purpose } => self.no_right(track_id, purpose),
                 Ev::DownloadStream { track_id, info } => self.downloads.resolved(track_id, info),
                 Ev::Rewind(rewind) => {
                     if self.rewind.as_ref().is_none_or(|r| r.year != rewind.year) {
@@ -1176,8 +1214,12 @@ impl App {
                 }
                 Ev::Lyrics { track_id, lyrics } => {
                     if self.info_for == Some(track_id) {
-                        self.lyrics = Some(lyrics);
-                        self.lyrics_rev += 1;
+                        self.tidal_lyrics_arrived(lyrics);
+                    }
+                }
+                Ev::WordLyrics { track_id, answer } => {
+                    if self.cfg.word_lyrics && self.user.is_some() {
+                        self.words.answered(track_id, answer);
                     }
                 }
                 Ev::Credits { track_id, groups } => {
@@ -1322,8 +1364,7 @@ impl App {
                     }
                     self.current = Some(*track);
                     self.duration = duration;
-                    self.position = 0.0;
-                    self.position_at = Instant::now();
+                    self.place_at(0.0);
                     self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
@@ -1343,8 +1384,7 @@ impl App {
                     }
                     let start = sought.unwrap_or(start);
                     if start > 0.0 {
-                        self.position = start;
-                        self.position_at = Instant::now();
+                        self.place_at(start);
                         if self.jam.is_none() {
                             self.cfg.last_position = start;
                         }
@@ -1374,8 +1414,9 @@ impl App {
                         }
                     }
                     if !self.scrubbing && self.loading.is_none() {
+                        self.heard.follow(self.position);
+                        self.heard.report(position, Instant::now());
                         self.position = position;
-                        self.position_at = Instant::now();
                         // the engine only reports while it plays: the button must say so too (in a
                         // jam it shows the room's state)
                         if !self.playing && !self.finished && self.jam.is_none() {
@@ -1398,7 +1439,10 @@ impl App {
                 AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
                 AudioEv::Fed { is_fed, ran_short } => self.supply_changed(is_fed, ran_short),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
-                AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
+                AudioEv::Timing { position, audible_at } => {
+                    self.heard.date(position, audible_at);
+                    self.jam_timing(position, audible_at);
+                }
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
                 // in a jam the room says when a song is over
                 AudioEv::Ended if self.in_jam() => self.jam_ended(false),
@@ -1434,9 +1478,11 @@ impl App {
 
     /// The audio of a song is found (on the network or on disk): hand it to the engine.
     fn stream_ready(&mut self, track_id: u64, info: crate::model::StreamInfo, preload: bool) {
+        let is_from_disk = matches!(info.source, crate::manifest::Source::Local(_));
         if preload {
             if let Some((idx, _, id)) = self.preload {
                 if id == track_id {
+                    self.note_source(track_id, is_from_disk);
                     if let Some(track) = self.queue.get(idx).cloned() {
                         self.audio.send(AudioCmd::Preload {
                             loudness: crate::audio::Loudness::from_stream(&info),
@@ -1455,6 +1501,10 @@ impl App {
             return;
         }
         let Some(track) = self.current.clone().filter(|t| t.id == track_id) else { return };
+        // without `autoplay`, the right may have gone since the song was asked for
+        if self.autoplay || self.in_jam() {
+            self.note_source(track_id, is_from_disk);
+        }
         self.audio.send(AudioCmd::Load {
             loudness: crate::audio::Loudness::from_stream(&info),
             source: info.source,
@@ -1478,6 +1528,9 @@ impl App {
                 self.offline_probe = Instant::now() + Duration::from_secs(30);
                 self.net.send(Cmd::LoadHome);
             }
+            return;
+        }
+        if self.downloads_rest.is_some_and(|until| Instant::now() < until) {
             return;
         }
         while let Some(track_id) = self.downloads.next_to_resolve() {
@@ -1525,9 +1578,9 @@ impl App {
 
     /// The engine has no song: play loads the current one again, at `at`.
     fn wait_for_play(&mut self, at: f64) {
+        self.net.send(Cmd::DropClaim);
         self.resume = self.current.as_ref().map(|track| (track.id, at));
-        self.position = at;
-        self.position_at = Instant::now();
+        self.place_at(at);
         if self.jam.is_none() {
             self.cfg.last_position = at;
             self.dirty = true;
@@ -1578,7 +1631,7 @@ impl App {
             log::info!("{message}: loading {id} again, from {at:.1} s");
             self.broken = Some((id, at));
             self.resume = Some((id, at));
-            self.start_current();
+            self.start_current(By::Itself);
         } else if is_lost {
             self.broken = Some((id, at));
             self.wait_for_connection(at);
@@ -1620,7 +1673,7 @@ impl App {
         if self.cfg.shuffle {
             self.rebuild_shuffle(self.queue_index);
         }
-        self.start_current();
+        self.start_current(By::Hand);
     }
 
     /// Start a whole playlist/album from its beginning, or, with shuffle on,
@@ -1685,6 +1738,7 @@ impl App {
                 self.toast("Downloading".into());
             }
             TrackAction::RemoveFromPlaylist(index) => self.remove_from_open_playlist(&track, index),
+            TrackAction::WordLyrics { track_id, is_on } => self.set_word_lyrics(track_id, is_on),
             TrackAction::Download(false) => {
                 if self.downloads.forget_track(track.id) {
                     self.toast("It stays downloaded: a downloaded album or playlist holds it".into());
@@ -1873,7 +1927,7 @@ impl App {
             }
         }
         self.queue_index = idx;
-        self.start_current();
+        self.start_current(By::Hand);
     }
 
     fn rebuild_shuffle(&mut self, start: usize) {
@@ -1914,14 +1968,14 @@ impl App {
         self.net.send(Cmd::Radio { track_id: id });
     }
 
-    fn start_current(&mut self) {
-        self.load_current(true);
+    fn start_current(&mut self, by: By) {
+        self.load_current(true, by);
     }
 
     /// Loads the current song of the queue; `play`: it starts once ready (else it waits paused).
-    fn load_current(&mut self, play: bool) {
+    fn load_current(&mut self, play: bool, by: By) {
         if self.draws_view {
-            return self.wants.push(pieces::Want::Load(play));
+            return self.wants.push(pieces::Want::Load(play, by));
         }
         if self.queue.is_empty() {
             return;
@@ -1944,8 +1998,7 @@ impl App {
         }
         self.current = Some(track.clone());
         // a song that is picked up again shows its old position while it loads, not 0:00
-        self.position = self.start_seek.unwrap_or(0.0);
-        self.position_at = Instant::now();
+        self.place_at(self.start_seek.unwrap_or(0.0));
         self.forget_seek();
         self.duration = f64::from(track.duration);
         if self.jam.is_none() {
@@ -1957,9 +2010,16 @@ impl App {
         self.loading = Some(track.id);
         // the old song must not play on while the new one loads
         self.audio.send(AudioCmd::Halt);
+        let by_hand = by == By::Hand;
         if let Some(info) = self.downloads.local(track.id) {
             self.stream_ready(track.id, info, false);
+            if by_hand {
+                self.claim_if_streamed();
+            }
             return;
+        }
+        if by_hand && self.offline {
+            self.offline_probe = Instant::now();
         }
         if self.offline && self.in_jam() {
             // the room goes on without it here
@@ -1974,16 +2034,23 @@ impl App {
             let from = self.queue_index;
             if let Some(i) = (1..n).map(|k| (from + k) % n).find(|&i| self.downloads.playable(self.queue[i].id)) {
                 self.queue_index = i;
-                self.start_current();
+                self.start_current(by);
             } else {
                 self.wait_for_play(self.position);
                 self.toast("You're offline, and no song in the queue is downloaded".into());
             }
             return;
         }
+        if by_hand {
+            self.claim();
+        }
+        self.from_disk.remove(&track.id);
+        self.asked = (self.asked.0 + 1, by);
         self.net.send(Cmd::ResolveTrack {
             track_id: track.id,
             preload: false,
+            request: self.asked.0,
+            by_hand,
         });
     }
 
@@ -2147,13 +2214,15 @@ impl App {
             self.stream_ready(id, info, true);
             return;
         }
-        if self.offline {
+        if self.offline || self.is_elsewhere {
             return;
         }
         self.preload = want;
         self.net.send(Cmd::ResolveTrack {
             track_id: id,
             preload: true,
+            request: 0,
+            by_hand: false,
         });
     }
 
@@ -2169,7 +2238,7 @@ impl App {
             return;
         }
         if auto && self.cfg.repeat == RepeatMode::One {
-            self.start_current();
+            self.start_current(By::Itself);
             return;
         }
         match self.nav().next() {
@@ -2181,7 +2250,7 @@ impl App {
                     self.shuffle_pos = pos;
                 }
                 self.queue_index = i;
-                self.start_current();
+                self.start_current(if auto { By::Itself } else { By::Hand });
             }
             // the user pressing "next" on the last track: keep playing it
             None if !auto && !self.finished => self.toast("That was the last track in the queue".into()),
@@ -2191,6 +2260,7 @@ impl App {
 
     /// The song is over and nothing follows: stop (pressing play starts it again).
     fn stop_at_end(&mut self) {
+        self.net.send(Cmd::DropClaim);
         self.playing = false;
         self.finished = true;
         self.cfg.last_position = 0.0;
@@ -2221,13 +2291,13 @@ impl App {
                     self.shuffle_pos = pos;
                 }
                 self.queue_index = i;
-                self.start_current();
+                self.start_current(By::Hand);
             }
             // already at the beginning of the queue: play this track again from its start
             None if self.finished || self.loading.is_some() => {
                 self.forget_pending_music();
                 self.resume = None;
-                self.start_current();
+                self.start_current(By::Hand);
             }
             None => self.seek(0.0),
         }
@@ -2244,14 +2314,25 @@ impl App {
             self.forget_pending_music();
         }
         if self.finished {
-            self.start_current();
-        } else if self.loading.is_some() {
+            return self.start_current(By::Hand);
+        }
+        if self.playing {
+            self.net.send(Cmd::DropClaim);
+        } else {
+            self.claim_if_streamed();
+        }
+        if self.loading.is_some() {
             // nothing plays yet: only decide whether the song starts once it has loaded
             self.autoplay = !self.autoplay;
             self.playing = self.autoplay;
         } else {
             self.audio.send(AudioCmd::Toggle);
         }
+    }
+
+    fn place_at(&mut self, position: f64) {
+        self.position = position;
+        self.heard.put(position);
     }
 
     fn seek(&mut self, pos: f64) {
@@ -2265,8 +2346,7 @@ impl App {
         for (_, at) in self.resume.iter_mut().chain(&mut self.broken) {
             *at = pos;
         }
-        self.position = pos;
-        self.position_at = Instant::now();
+        self.place_at(pos);
         self.cfg.last_position = pos;
         self.dirty = true;
         self.sys_dirty = true;
@@ -2336,6 +2416,9 @@ impl App {
         }
         if pressed(Modifiers::NONE, Key::M) {
             self.toggle_mute();
+        }
+        if pressed(Modifiers::NONE, Key::W) {
+            self.toggle_word_lyrics();
         }
         if !shows_view {
             return;
@@ -2640,7 +2723,7 @@ impl App {
         }
         self.prepared.retain(|(_, at)| at.elapsed() < PREPARED_AGAIN);
         let playing_it = self.current.as_ref().is_some_and(|t| t.id == id) && self.loading.is_none() && !self.finished;
-        if self.offline || playing_it || self.downloads.is_saved(id) || self.prepared.iter().any(|(p, _)| *p == id) {
+        if self.offline || self.is_elsewhere || playing_it || self.downloads.is_saved(id) || self.prepared.iter().any(|(p, _)| *p == id) {
             return;
         }
         if self.prepared.len() >= 16 {
@@ -2687,7 +2770,7 @@ impl App {
             self.request_cover(&url);
         }
         // at most one cover in a frame, and that of the song that plays goes first
-        if self.has_duo() && !self.ensure_wallpaper() && self.frame_at.elapsed() < SYNC_DECODE_TIME {
+        if self.has_duo() && !self.ensure_wallpaper() && self.frame_at.elapsed() < self.decode_time() {
             self.learn_next_colors(|url| {
                 // the demo keeps no covers on the disk
                 #[cfg(debug_assertions)]
@@ -2773,7 +2856,7 @@ impl App {
         }
         // Covers already on disk are decoded right away (a few per frame) so
         // they are there on the first frame instead of popping in later.
-        if self.sync_budget > 0 && self.frame_at.elapsed() < SYNC_DECODE_TIME && !self.requested.contains(url) {
+        if self.sync_budget > 0 && self.frame_at.elapsed() < self.decode_time() && !self.requested.contains(url) {
             if let Some(bytes) = crate::net::cached_cover(url) {
                 if let Some(rgba) = crate::net::decode_cover(&bytes) {
                     self.sync_budget -= 1;
@@ -3231,6 +3314,7 @@ impl App {
             self.quit();
         }
         self.load_waveforms();
+        self.choose_lyrics();
         self.maybe_save();
     }
 
@@ -3297,6 +3381,7 @@ impl App {
         self.playing = false;
         (self.resume, self.start_seek, self.broken, self.interrupted) = (None, None, None, None);
         self.stream_failures = 0;
+        (self.is_elsewhere, self.claimed_at, self.downloads_rest) = (false, None, None);
         self.waveforms.forget();
         self.audio.send(AudioCmd::Stop);
         self.discord.send(DiscordCmd::Clear);
@@ -3711,7 +3796,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, nth: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, rows: self.rows };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -4419,7 +4504,7 @@ impl App {
             let is_current = current_id == Some(track.id);
             let nth = nths.entry(track.id).or_default();
             *nth += 1;
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: own.then_some(i), nth: Some(*nth), rows: self.rows };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), nth: Some(*nth), rows: self.rows };
             let resp = track_row(ui, &self.textures, pos + 1, track, is_current, &mut want, &ctx, &mut menu_action);
             match pos {
                 0 => head = resp.rect.top(),
@@ -4896,7 +4981,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, nth: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, rows: self.rows };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -5242,6 +5327,7 @@ impl eframe::App for Window<'_> {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.await_screen(input, on_wayland());
         self.fonts.limit_texture(input);
         #[cfg(debug_assertions)]
         shot_clicks(input);
@@ -5289,12 +5375,10 @@ impl App {
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
-        std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
         self.front = None;
         self.stage.begin_frame(self.sight);
-        self.frame_at = Instant::now();
         self.find_sight(ctx);
-        ui::set_least_gap(ctx, Duration::ZERO);
+        ui::set_least_gap(ctx, self.glide_gap(self.now_open));
         self.textures.next_frame();
         self.blur_tex.next_frame();
         #[cfg(debug_assertions)]
@@ -5434,12 +5518,12 @@ impl App {
         let view = self.shown_view(&design);
         let has_flood = self.user.is_some() && self.has_flood(view.background);
         if has_flood {
-            ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
+            ui::set_least_gap(ctx, self.pace(false, true));
         }
         let has_stage = self.draws_detail() && pieces::has_stage(view, ctx.screen_rect().width());
         self.stage.is_open = has_stage;
         if has_stage || self.stage.opening.moves() {
-            ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
+            ui::set_least_gap(ctx, self.pace(true, true));
         }
         let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
@@ -5554,8 +5638,8 @@ impl App {
             500
         };
         let interval = Duration::from_millis(interval);
-        let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
-        let of_stage = has_stage.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
+        let of_flood = self.flooded.moves.take().map(|moves| self.pace(false, moves || moving));
+        let of_stage = has_stage.then(|| self.pace(true, self.stage.moves || moving));
         ui::repaint_in(ctx, [of_flood, of_stage, of_timeline].into_iter().flatten().fold(interval, Duration::min));
         if self.is_opening(ctx) {
             ui::repaint_in(ctx, Duration::ZERO);
@@ -5574,9 +5658,6 @@ const HOVER_PREPARE: Duration = Duration::from_millis(150);
 /// A prepared stream address is kept a minute; prepare a song again after that.
 const PREPARED_AGAIN: Duration = Duration::from_secs(50);
 const HOVERED_TRACK: &str = "oxytide-hovered-track";
-/// Covers on disk are decoded in the frame (no pop-in) only while the frame has not taken this long;
-/// the rest come from the network worker's threads.
-const SYNC_DECODE_TIME: Duration = Duration::from_millis(6);
 /// How many seconds a view with a flood takes for colours that were not known when their song started.
 const LATE_COLORS: f32 = 0.3;
 /// Blurred backdrops kept: the current one, the one fading out and a few for going back.
@@ -5729,6 +5810,7 @@ enum TrackAction {
     Download(bool),
     /// Take it out of the open playlist, at this place in it.
     RemoveFromPlaylist(usize),
+    WordLyrics { track_id: u64, is_on: bool },
 }
 
 struct TrackCtx<'a> {
@@ -5738,6 +5820,9 @@ struct TrackCtx<'a> {
     bars: [f32; VIZ_BARS],
     downloads: &'a crate::download::Downloads,
     offline: bool,
+    /// The songs for which LRCLIB's lyrics are switched off, and the one that shows them.
+    lrclib_off: &'a [u64],
+    lrclib_shown: Option<u64>,
     /// The row's place in the open playlist, when it is one of the user's own (it can be taken out).
     remove_at: Option<usize>,
     /// In a list whose songs can move: which of the rows with this song it is.
@@ -5923,6 +6008,13 @@ fn track_menu(
         let (icon, label) = if kept { (icons::TRASH, "Remove download") } else { (icons::DOWNLOAD_SIMPLE, "Download") };
         if ui.button(item(icon, label)).clicked() {
             *action = Some((track.clone(), TrackAction::Download(!kept)));
+            ui.close_menu();
+        }
+    }
+    if let Some(is_on) = pieces::word_lyrics_switch(track.id, ctx.lrclib_off, ctx.lrclib_shown) {
+        let (icon, label) = if is_on { (icons::SUBTITLES, "Use LRCLIB lyrics for this song") } else { (icons::SUBTITLES_SLASH, "Hide LRCLIB lyrics for this song") };
+        if ui.button(item(icon, label)).clicked() {
+            *action = Some((track.clone(), TrackAction::WordLyrics { track_id: track.id, is_on }));
             ui.close_menu();
         }
     }
@@ -7164,8 +7256,7 @@ mod debug_shot {
                     self.queue_index = (self.queue_index + self.shot.skip_by).min(self.queue.len() - 1);
                     let track = self.queue[self.queue_index].clone();
                     self.duration = f64::from(track.duration);
-                    self.position = 0.0;
-                    self.position_at = Instant::now();
+                    self.place_at(0.0);
                     self.current = Some(track);
                     self.cover_flood_secs = 3.0;
                     self.track_changed = Instant::now();
@@ -7336,7 +7427,7 @@ mod tests {
         /// The songs whose stream was asked for, for now and not ahead.
         fn requests(&mut self) -> Vec<u64> {
             std::iter::from_fn(|| self.test.commands.try_recv().ok())
-                .filter_map(|cmd| if let Cmd::ResolveTrack { track_id, preload: false } = cmd { Some(track_id) } else { None })
+                .filter_map(|cmd| if let Cmd::ResolveTrack { track_id, preload: false, .. } = cmd { Some(track_id) } else { None })
                 .collect()
         }
 
@@ -7372,6 +7463,474 @@ mod tests {
             let app = &self.test.app;
             (app.current.as_ref().unwrap().id, app.playing, app.finished, app.position)
         }
+    }
+
+    impl Evening {
+        /// The second of four songs plays.
+        fn under_way() -> Self {
+            let mut evening = Self::new(RepeatMode::Off, 4);
+            evening.test.app.queue_jump(1);
+            evening.is_answered(2);
+            evening.begins();
+            evening.plays_to(100.0);
+            evening.commands();
+            evening.loads();
+            evening.test.app.toast = None;
+            evening.long_after_the_last_click();
+            evening
+        }
+
+        fn commands(&mut self) -> Vec<Cmd> {
+            std::iter::from_fn(|| self.test.commands.try_recv().ok()).collect()
+        }
+
+        /// The songs asked for, with whether this claims the right to stream, and the claims without a song.
+        fn claims(&mut self) -> (Vec<(u64, bool)>, usize) {
+            self.test.claims()
+        }
+
+        fn long_after_the_last_click(&mut self) {
+            self.test.app.claimed_at = Instant::now().checked_sub(Duration::from_secs(60));
+        }
+
+        /// The last request for this song, as a refusal names it. The other commands are gone afterwards.
+        #[track_caller]
+        fn asked_for(&mut self, id: u64) -> crate::net::Purpose {
+            let request = self.commands().iter().rev().find_map(|cmd| match cmd {
+                Cmd::ResolveTrack { track_id, request, preload: false, .. } if *track_id == id => Some(*request),
+                _ => None,
+            });
+            crate::net::Purpose::Song { request: request.expect("a request for the song") }
+        }
+
+        /// The song that was asked for last is refused.
+        fn song_is_denied(&mut self, track_id: u64) {
+            self.is_denied(track_id, crate::net::Purpose::Song { request: self.test.app.asked.0 });
+        }
+
+        fn is_taken_over(&mut self, device: Option<&str>) {
+            self.test.events.send(Ev::PlaysElsewhere { device: device.map(Into::into) }).unwrap();
+            self.test.frame(vec![]);
+        }
+
+        fn is_denied(&mut self, track_id: u64, purpose: crate::net::Purpose) {
+            self.test.events.send(Ev::NoRight { track_id, purpose }).unwrap();
+            self.test.frame(vec![]);
+        }
+
+        fn is_paused(&self) -> bool {
+            self.asked.try_iter().filter(|cmd| matches!(cmd, AudioCmd::Pause)).count() == 1
+        }
+    }
+
+    #[test]
+    fn only_the_user_claims_the_right_to_stream() {
+        type Step = (&'static str, (Vec<(u64, bool)>, usize), fn(&mut Evening));
+        let steps: [Step; 20] = [
+            ("a song", (vec![(9, true)], 0), |evening| evening.test.app.apply_track_action(test_app::song(9), TrackAction::Play)),
+            ("a list", (vec![(9, true)], 0), |evening| evening.test.app.play_tracks(vec![test_app::song(8), test_app::song(9)], 1, None)),
+            ("a link", (vec![(9, true)], 0), |evening| {
+                evening.test.events.send(Ev::Open(Opened::Track(Box::new(test_app::song(9))), false)).unwrap();
+                evening.test.frame(vec![]);
+            }),
+            ("a song of the queue", (vec![(4, true)], 0), |evening| evening.test.app.queue_jump(3)),
+            ("next", (vec![(3, true)], 0), |evening| evening.test.app.advance(false)),
+            ("previous", (vec![(1, true)], 0), |evening| {
+                evening.test.app.position = 1.0;
+                evening.test.app.previous();
+            }),
+            ("resume", (vec![], 1), |evening| {
+                evening.say(vec![AudioEv::Paused(true)]);
+                evening.test.app.toggle_play();
+            }),
+            ("a song that waited for play", (vec![(2, true)], 0), |evening| {
+                evening.say(vec![AudioEv::OutputFailed]);
+                evening.test.app.toggle_play();
+            }),
+            ("play while the song loads", (vec![(3, true)], 1), |evening| {
+                evening.test.app.advance(false);
+                evening.test.app.toggle_play();
+                evening.test.app.toggle_play();
+            }),
+            ("next while offline", (vec![], 0), |evening| {
+                evening.test.app.offline = true;
+                evening.test.app.advance(false);
+            }),
+            ("pause", (vec![], 0), |evening| evening.test.app.toggle_play()),
+            ("back to the start", (vec![], 0), |evening| evening.test.app.previous()),
+            ("a seek", (vec![], 0), |evening| evening.test.app.seek(20.0)),
+            ("the end of a song", (vec![(3, false)], 0), |evening| evening.say(vec![AudioEv::Ended])),
+            ("the end of a song that repeats", (vec![(2, false)], 0), |evening| {
+                evening.test.app.cfg.repeat = RepeatMode::One;
+                evening.say(vec![AudioEv::Ended]);
+            }),
+            ("the next one is fetched ahead and follows", (vec![(3, false)], 0), |evening| {
+                evening.plays_to(170.0);
+                evening.starts(3, true);
+            }),
+            ("a break", (vec![(2, false)], 0), |evening| evening.breaks_off(100.0)),
+            ("songs that cannot be had", (vec![(3, false), (4, false)], 0), |evening| {
+                evening.say(vec![AudioEv::Ended]);
+                evening.is_refused(false);
+            }),
+            ("another device", (vec![], 0), |evening| evening.is_taken_over(None)),
+            ("the connection is back", (vec![], 0), |evening| {
+                evening.test.events.send(Ev::Offline).unwrap();
+                evening.test.frame(vec![]);
+                evening.test.events.send(Ev::Home(vec![])).unwrap();
+                evening.test.frame(vec![]);
+            }),
+        ];
+        for (what, wanted, step) in steps {
+            let mut evening = Evening::under_way();
+            // not fetched ahead unless the step gets there
+            evening.test.app.preload = None;
+            evening.test.app.preload_retry = (what != "the next one is fetched ahead and follows").then(|| Instant::now() + Duration::from_secs(60));
+            step(&mut evening);
+            assert_eq!(evening.claims(), wanted, "{what}");
+        }
+    }
+
+    #[test]
+    fn another_device_pauses_the_music_until_the_user_wants_it_back() {
+        for (device, message) in [(Some("Paul's phone"), "Playing on Paul's phone now"), (None, "Playing on another device now")] {
+            let mut evening = Evening::under_way();
+            evening.is_taken_over(device);
+            assert!(evening.is_paused());
+            assert_eq!(evening.message(), Some(message));
+            evening.say(vec![AudioEv::Paused(true)]);
+            assert_eq!(evening.now(), (2, false, false, 100.0));
+
+            // nothing is fetched ahead meanwhile
+            evening.test.app.preload_retry = None;
+            evening.test.app.position = 170.0;
+            evening.test.frame(vec![]);
+            assert_eq!(evening.claims(), (vec![], 0));
+
+            evening.test.app.toggle_play();
+            assert!(evening.asked.try_iter().any(|cmd| matches!(cmd, AudioCmd::Toggle)));
+            evening.say(vec![AudioEv::Paused(false)]);
+            assert_eq!(evening.claims(), (vec![(3, false)], 1));
+        }
+    }
+
+    #[test]
+    fn another_device_is_no_news_to_music_that_does_not_play() {
+        let mut evening = Evening::under_way();
+        evening.say(vec![AudioEv::Paused(true)]);
+        evening.is_taken_over(Some("phone"));
+        assert!(!evening.is_paused());
+        assert_eq!((evening.message(), evening.now()), (None, (2, false, false, 100.0)));
+    }
+
+    #[test]
+    fn a_song_that_loads_waits_for_play_once_another_device_plays() {
+        let mut evening = Evening::under_way();
+        evening.test.app.advance(false);
+        evening.long_after_the_last_click();
+        evening.is_taken_over(Some("phone"));
+        assert_eq!(evening.message(), Some("Playing on phone now"));
+        evening.test.app.toast = None;
+        evening.is_answered(3);
+        assert_eq!(evening.loads(), [(3, 0.0, false)]);
+        assert!(evening.test.app.is_elsewhere);
+
+        let mut evening = Evening::under_way();
+        evening.test.app.advance(false);
+        evening.long_after_the_last_click();
+        evening.is_taken_over(Some("phone"));
+        evening.test.app.toast = None;
+        evening.song_is_denied(3);
+        assert_eq!((evening.message(), evening.now()), (None, (3, false, true, 0.0)));
+    }
+
+    fn is_claimed(commands: &[Cmd]) -> bool {
+        commands.iter().any(|cmd| matches!(cmd, Cmd::Claim))
+    }
+
+    #[test]
+    fn saved_songs_claim_the_right_for_the_streamed_ones_behind_them() {
+        // the songs that are saved, repeat, whether the radio goes on, the song that is started, and whether that claims
+        type Case = (&'static str, &'static [u64], RepeatMode, bool, usize, bool);
+        let cases: [Case; 9] = [
+            ("nothing is streamed", &[1, 2, 3, 4], RepeatMode::Off, false, 0, false),
+            ("the last one is", &[1, 2, 3], RepeatMode::Off, false, 0, true),
+            ("the one before is", &[2, 3, 4], RepeatMode::Off, false, 1, false),
+            ("the one before comes again", &[2, 3, 4], RepeatMode::All, false, 1, true),
+            ("one song again and again", &[1], RepeatMode::One, true, 0, false),
+            ("one streamed song again and again", &[2], RepeatMode::One, true, 0, true),
+            ("the radio follows by itself", &[1, 2, 3, 4], RepeatMode::Off, true, 0, false),
+            ("no radio behind a list that repeats", &[1, 2, 3, 4], RepeatMode::All, true, 0, false),
+            ("the song itself is", &[2, 3, 4], RepeatMode::Off, false, 0, true),
+        ];
+        for (what, saved, repeat, radio, start, wanted) in cases {
+            let mut evening = Evening::new(repeat, 4);
+            evening.test.app.cfg.autoplay_radio = radio;
+            for id in saved {
+                evening.test.app.downloads.save(&test_app::song(*id), &[0; 100]);
+            }
+            evening.commands();
+            evening.test.app.queue_jump(start);
+            assert_eq!(is_claimed(&evening.commands()), wanted, "{what}: started");
+            if evening.test.app.loading.is_some() && !saved.contains(&(start as u64 + 1)) {
+                evening.is_answered(start as u64 + 1);
+            }
+            evening.begins();
+            evening.say(vec![AudioEv::Paused(true)]);
+            evening.commands();
+            evening.test.app.toggle_play();
+            assert_eq!(is_claimed(&evening.commands()), wanted, "{what}: resumed");
+        }
+        // without a connection only the saved ones play
+        let mut evening = Evening::new(RepeatMode::Off, 4);
+        evening.test.app.downloads.save(&test_app::song(1), &[0; 100]);
+        evening.test.app.offline = true;
+        evening.commands();
+        evening.test.app.queue_jump(0);
+        assert!(!is_claimed(&evening.commands()));
+        // the radio of a saved song stops if another device plays by then
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.test.app.downloads.save(&test_app::song(9), &[0; 100]);
+        evening.commands();
+        evening.test.app.play_single(test_app::song(9));
+        evening.begins();
+        evening.test.events.send(Ev::Radio { track_id: 9, tracks: vec![test_app::song(8)] }).unwrap();
+        evening.test.frame(vec![]);
+        assert_eq!(evening.claims(), (vec![], 0));
+        evening.say(vec![AudioEv::Ended]);
+        assert_eq!(evening.claims(), (vec![(8, false)], 0));
+        evening.song_is_denied(8);
+        assert_eq!((evening.message(), evening.now()), (Some("Playing on another device now"), (8, false, true, 0.0)));
+        // music that takes nothing from others has no use for the claim of the song before
+        let mut evening = Evening::new(RepeatMode::Off, 4);
+        evening.test.app.downloads.save(&test_app::song(4), &[0; 100]);
+        assert!(is_claimed(&evening.commands()));
+        evening.test.app.queue_jump(3);
+        let commands = evening.commands();
+        assert!(!is_claimed(&commands) && commands.iter().any(|cmd| matches!(cmd, Cmd::DropClaim)));
+        // the streamed song itself comes without a claim
+        let mut evening = Evening::new(RepeatMode::Off, 2);
+        evening.test.app.downloads.save(&test_app::song(1), &[0; 100]);
+        evening.test.app.queue_jump(0);
+        evening.begins();
+        evening.commands();
+        evening.say(vec![AudioEv::Ended]);
+        assert_eq!(evening.claims(), (vec![(2, false)], 0));
+    }
+
+    #[test]
+    fn the_songs_ahead_follow_the_shuffled_order() {
+        for (order, wanted) in [(vec![0, 1, 2], true), (vec![1, 0, 2], true), (vec![2, 1, 0], false)] {
+            let mut evening = Evening::new(RepeatMode::Off, 3);
+            evening.test.app.cfg.autoplay_radio = false;
+            for id in [1, 2] {
+                evening.test.app.downloads.save(&test_app::song(id), &[0; 100]);
+            }
+            evening.test.app.cfg.shuffle = true;
+            evening.test.app.shuffle_order.clone_from(&order);
+            evening.test.app.shuffle_pos = 1;
+            evening.commands();
+            evening.test.app.queue_jump(order[1]);
+            assert_eq!(is_claimed(&evening.commands()), wanted, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn play_does_not_wait_until_the_app_knows_of_the_connection() {
+        let offline = || {
+            let mut evening = Evening::under_way();
+            evening.test.events.send(Ev::Offline).unwrap();
+            evening.test.frame(vec![]);
+            evening.commands();
+            evening
+        };
+        let mut evening = offline();
+        evening.say(vec![AudioEv::Paused(true)]);
+        evening.test.app.toggle_play();
+        assert_eq!(evening.claims(), (vec![], 1), "a song that is there");
+
+        // a song that is not there finds out about the connection at once
+        let mut evening = offline();
+        evening.test.app.user = Some(User { name: String::new(), country: String::new() });
+        evening.test.app.queue_jump(3);
+        evening.test.frame(vec![]);
+        assert!(evening.commands().iter().any(|cmd| matches!(cmd, Cmd::LoadHome)));
+
+        // a refusal is an answer
+        let mut evening = offline();
+        evening.is_denied(4, crate::net::Purpose::Waveform);
+        assert!(!evening.test.app.offline);
+        assert!(evening.commands().iter().any(|cmd| matches!(cmd, Cmd::Online(true))));
+    }
+
+    #[test]
+    fn a_refusal_from_before_a_click_does_not_stop_the_song() {
+        let mut evening = Evening::under_way();
+        evening.say(vec![AudioEv::Ended]);
+        let first = evening.asked_for(3);
+        evening.test.app.queue_jump(2);
+        let second = evening.asked_for(3);
+        evening.is_denied(3, first);
+        assert_eq!((evening.message(), evening.now()), (None, (3, true, false, 0.0)));
+        evening.is_denied(3, second);
+        assert_eq!(evening.now(), (3, false, true, 0.0));
+    }
+
+    #[test]
+    fn a_notice_from_before_a_click_does_not_count() {
+        let mut evening = Evening::under_way();
+        evening.test.app.advance(false);
+        evening.is_taken_over(Some("phone"));
+        assert_eq!((evening.message(), evening.now()), (None, (3, true, false, 0.0)));
+        assert!(!evening.test.app.is_elsewhere);
+    }
+
+    #[test]
+    fn music_that_stops_needs_no_claim_any_more() {
+        type Stop = (&'static str, bool, fn(&mut Evening));
+        let stops: [Stop; 7] = [
+            ("pause", true, |evening| evening.test.app.toggle_play()),
+            ("pause while a song loads", true, |evening| {
+                evening.test.app.advance(false);
+                evening.test.app.toggle_play();
+            }),
+            ("a refusal", true, |evening| {
+                evening.test.app.advance(false);
+                let purpose = evening.asked_for(3);
+                evening.is_denied(3, purpose);
+            }),
+            ("no connection", true, |evening| {
+                evening.test.app.stream_failures = 3;
+                evening.test.app.advance(true);
+                evening.is_refused(true);
+            }),
+            ("the end of the queue", true, |evening| {
+                evening.test.app.queue_index = 3;
+                evening.say(vec![AudioEv::Ended]);
+            }),
+            ("the next song", false, |evening| evening.test.app.advance(false)),
+            ("play", false, |evening| {
+                evening.say(vec![AudioEv::Paused(true)]);
+                evening.test.app.toggle_play();
+            }),
+        ];
+        for (what, wanted, stop) in stops {
+            let mut evening = Evening::under_way();
+            stop(&mut evening);
+            let commands = evening.commands();
+            assert_eq!(matches!(commands.iter().rfind(|cmd| matches!(cmd, Cmd::Claim | Cmd::DropClaim)), Some(Cmd::DropClaim)), wanted, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_saved_song_plays_on_while_another_device_plays() {
+        let mut evening = Evening::under_way();
+        evening.test.app.downloads.save(&test_app::song(3), &[0; 100]);
+        evening.test.app.advance(false);
+        evening.begins();
+        evening.plays_to(100.0);
+        // the next one is not saved
+        evening.plays_to(170.0);
+        assert_eq!(evening.claims(), (vec![(4, false)], 1));
+        evening.long_after_the_last_click();
+        evening.asked.try_iter().for_each(drop);
+        evening.is_taken_over(Some("phone"));
+        assert!(!evening.is_paused());
+        assert_eq!((evening.message(), evening.now()), (None, (3, true, false, 170.0)));
+        assert!(evening.test.app.preload.is_none(), "the engine would go on to it");
+
+        assert_eq!(evening.claims(), (vec![], 0));
+        evening.say(vec![AudioEv::Ended]);
+        evening.song_is_denied(4);
+        assert_eq!((evening.message(), evening.now()), (Some("Playing on another device now"), (4, false, true, 0.0)));
+    }
+
+    #[test]
+    fn a_song_that_is_not_given_because_of_another_device_is_not_skipped() {
+        type End = (&'static str, u64, f64, fn(&mut Evening));
+        let ends: [End; 3] = [
+            ("the end of a song", 3, 0.0, |evening| evening.say(vec![AudioEv::Ended])),
+            ("a break", 2, 100.0, |evening| evening.breaks_off(100.0)),
+            ("next", 3, 0.0, |evening| evening.test.app.advance(false)),
+        ];
+        for (what, id, at, end) in ends {
+            let mut evening = Evening::under_way();
+            end(&mut evening);
+            evening.claims();
+            let by_hand = what == "next";
+            evening.song_is_denied(id);
+            let message = evening.message().unwrap();
+            assert!(message.starts_with(if by_hand { "TIDAL still plays on another device" } else { "Playing on another device now" }), "{what}: {message}");
+            for _ in 0..3 {
+                evening.test.frame(vec![]);
+            }
+            assert_eq!((evening.now(), evening.claims()), ((id, false, true, at), (vec![], 0)), "{what}");
+            assert_eq!(evening.test.app.stream_failures, 0, "{what}");
+            evening.test.app.toggle_play();
+            assert_eq!(evening.claims(), (vec![(id, true)], 0), "{what}");
+            evening.is_answered(id);
+            assert_eq!(evening.loads(), [(id, at, true)], "{what}");
+        }
+        // the answer for a song that was skipped
+        let mut evening = Evening::under_way();
+        evening.song_is_denied(1);
+        assert_eq!((evening.message(), evening.now()), (None, (2, true, false, 100.0)));
+    }
+
+    #[test]
+    fn nothing_is_fetched_ahead_while_another_device_plays() {
+        use crate::net::Purpose;
+        for (purpose, is_fresh) in [(Purpose::Preload, false), (Purpose::Prepare, false), (Purpose::Waveform, false), (Purpose::Download, false), (Purpose::Preload, true)] {
+            let mut evening = Evening::under_way();
+            if is_fresh {
+                evening.test.app.claim();
+                evening.commands();
+            }
+            evening.test.app.preload = None;
+            evening.is_denied(3, purpose);
+            evening.test.app.preload_retry = None;
+            evening.test.frame(vec![]);
+            // right after a claim, a refusal can be from before it
+            assert_eq!(evening.claims(), (if is_fresh { vec![(3, false)] } else { vec![] }, 0), "{purpose:?}");
+            assert_eq!(evening.now(), (2, true, false, 100.0), "{purpose:?}: the song plays on");
+        }
+        let mut evening = Evening::under_way();
+        assert!(evening.test.app.preload.is_some());
+        evening.is_denied(3, Purpose::Preload);
+        assert!(evening.test.app.preload.is_none() && evening.test.app.preload_retry.is_some());
+    }
+
+    #[test]
+    fn downloads_wait_for_the_other_device() {
+        use crate::net::Purpose;
+        let mut evening = Evening::under_way();
+        evening.test.app.user = Some(User { name: String::new(), country: String::new() });
+        evening.test.app.downloads.sign_in(1);
+        evening.test.app.downloads.verified();
+        let tracks = vec![test_app::song(8), test_app::song(9)];
+        evening.test.app.downloads.keep(crate::download::store::Collection { kind: "tracks".into(), id: "single".into(), title: String::new(), cover: None, tracks });
+        let lookups = |evening: &mut Evening| {
+            evening.test.app.handle_downloads();
+            let asked = evening.commands();
+            asked.iter().filter_map(|cmd| if let Cmd::ResolveDownload { track_id, .. } = cmd { Some(*track_id) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(lookups(&mut evening), [8, 9]);
+        for id in [9, 8] {
+            evening.is_denied(id, Purpose::Download);
+        }
+        assert_eq!(evening.message(), Some("Downloads wait: TIDAL is playing on another device"));
+        assert!(lookups(&mut evening).is_empty());
+        assert!([8, 9].iter().all(|id| evening.test.app.downloads.status(*id) == Some(crate::download::Status::Queued)));
+        // the first one after the rest finds out, without another message
+        evening.test.app.toast = None;
+        evening.test.app.downloads_rest = Instant::now().checked_sub(Duration::from_secs(1));
+        assert_eq!(lookups(&mut evening), [8, 9]);
+        evening.is_denied(8, Purpose::Download);
+        assert_eq!(evening.message(), None);
+        // a stream for this device ends the rest
+        evening.test.app.advance(false);
+        evening.is_answered(3);
+        assert_eq!(lookups(&mut evening), [8]);
     }
 
     #[test]
@@ -7926,7 +8485,7 @@ mod tests {
             }),
             ("nothing can be loaded", 0.0, |evening| {
                 evening.test.app.offline = true;
-                evening.test.app.start_current();
+                evening.test.app.start_current(By::Hand);
             }),
             ("the output is gone", 40.0, |evening| {
                 evening.begins();
@@ -8290,7 +8849,7 @@ mod tests {
             .collect();
         let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
         let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
-        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, remove_at: None, nth: None, rows: Rows::Text };
+        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, nth: None, rows: Rows::Text };
         let ctx = egui::Context::default();
         ui::setup_fonts(&ctx);
         let draw = |offset: f32| {

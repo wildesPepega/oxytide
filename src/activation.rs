@@ -134,6 +134,8 @@ struct Answers {
     pending: Pending,
     /// The connection has failed: no answer means nothing any more.
     is_broken: bool,
+    /// The last [`FrameWatch::wait`] was in vain. Until there is an answer, nothing waits again.
+    is_late: bool,
 }
 
 impl Answers {
@@ -145,6 +147,7 @@ impl Answers {
             log::warn!("the compositor no longer says whether the window can be seen: {e}");
             self.is_broken = true;
         }
+        self.is_late &= self.pending.0.is_some();
     }
 
     fn is_missing(&self) -> bool {
@@ -175,7 +178,7 @@ impl FrameWatch {
         // SAFETY: the caller promises that the surface is alive.
         let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.surface.as_ptr().cast()) }.map_err(|e| e.to_string())?;
         let surface = WlSurface::from_id(&conn, id).map_err(|e| e.to_string())?;
-        let answers = Answers { queue: conn.new_event_queue(), conn, pending: Pending::default(), is_broken: false };
+        let answers = Answers { queue: conn.new_event_queue(), conn, pending: Pending::default(), is_broken: false, is_late: false };
         Ok(Self { surface, answers: Arc::new(Mutex::new(answers)), wake: Arc::new(Mutex::new(wake)), waiting: None })
     }
 
@@ -185,6 +188,38 @@ impl FrameWatch {
         if !answers.is_broken && answers.pending.0.is_none() {
             self.surface.frame(&answers.queue.handle(), ());
             answers.pending.asked(now);
+        }
+    }
+
+    /// Waits until the compositor wants the next picture, but not for longer than `most`. Says whether that took a
+    /// wait, or nothing if it is not known when the compositor wants one.
+    pub fn wait(&mut self, most: Duration) -> Option<bool> {
+        let start = Instant::now();
+        let mut has_waited = false;
+        loop {
+            let guard = {
+                let mut answers = lock(&self.answers);
+                answers.take_in();
+                if answers.is_broken {
+                    return None;
+                }
+                if !answers.is_missing() {
+                    return Some(has_waited);
+                }
+                let left = if answers.is_late { Duration::ZERO } else { most.saturating_sub(start.elapsed()) };
+                answers.conn.prepare_read().map(|guard| (guard, left))
+            };
+            let Some((guard, left)) = guard else { continue };
+            let is_there = can_read(&[guard.connection_fd()], Some(left)).unwrap_or_else(|e| {
+                log::warn!("could not wait for the compositor: {e}");
+                [false]
+            });
+            if is_there == [false] {
+                lock(&self.answers).is_late = true;
+                return None;
+            }
+            has_waited |= !left.is_zero();
+            let _ = guard.read();
         }
     }
 
@@ -248,11 +283,11 @@ fn wait_for_answer(answers: &Mutex<Answers>, stopped: &PipeReader) -> bool {
         };
         // Without a guard, another reader of the connection has just brought events for this one.
         let Some(guard) = guard else { continue };
-        match can_read(guard.connection_fd(), stopped.as_fd()) {
-            Ok(true) => {
+        match can_read(&[guard.connection_fd(), stopped.as_fd()], None) {
+            Ok([_, false]) => {
                 let _ = guard.read();
             }
-            Ok(false) => return false,
+            Ok([_, true]) => return false,
             Err(e) => {
                 log::warn!("could not wait for the compositor: {e}");
                 return false;
@@ -261,17 +296,22 @@ fn wait_for_answer(answers: &Mutex<Answers>, stopped: &PipeReader) -> bool {
     }
 }
 
-/// Waits until there is something to read (`true`), or until the other end of `stopped` is closed.
-fn can_read(connection: BorrowedFd<'_>, stopped: BorrowedFd<'_>) -> std::io::Result<bool> {
-    let mut fds = [connection, stopped].map(|fd| libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-    // SAFETY: the pointer and the length are those of `fds`, and both descriptors are borrowed, so open.
-    while unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
+/// Waits until one of them can be read or is closed at the other end, and says which. None is after `most`.
+fn can_read<const N: usize>(from: &[BorrowedFd<'_>; N], most: Option<Duration>) -> std::io::Result<[bool; N]> {
+    let until = most.map(|most| Instant::now() + most);
+    let mut fds = from.map(|fd| libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+    loop {
+        // rounded up, or the last millisecond would be a busy loop
+        let left = until.map_or(-1, |until| until.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32);
+        // SAFETY: the pointer and the length are those of `fds`, and the descriptors are borrowed, so open.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, left) } >= 0 {
+            return Ok(fds.map(|fd| fd.revents != 0));
+        }
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::Interrupted {
             return Err(e);
         }
     }
-    Ok(fds[1].revents == 0)
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -285,7 +325,7 @@ pub fn startup_token() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -324,18 +364,25 @@ mod tests {
     wayland_client::delegate_noop!(State: ignore WlSurface);
 
     /// A window whose compositor is the test. The watch comes first, so that it is dropped before the window.
-    struct Fake {
+    pub struct Fake {
         watch: FrameWatch,
         woken: Receiver<()>,
         registry: u32,
         surface: WlSurface,
         conn: Connection,
-        compositor: UnixStream,
+        pub compositor: UnixStream,
+    }
+
+    fn handles(conn: &Connection, surface: &WlSurface) -> Surface {
+        Surface {
+            display: NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
+            surface: NonNull::new(surface.id().as_ptr().cast()).unwrap(),
+        }
     }
 
     impl Fake {
         /// `None` where libwayland is not installed, as on some machines that only build.
-        fn new() -> Option<Self> {
+        pub fn new() -> Option<Self> {
             let (compositor, app) = UnixStream::pair().unwrap();
             let Ok(backend) = Backend::connect(app) else {
                 eprintln!("not checked: there is no libwayland");
@@ -345,14 +392,25 @@ mod tests {
             let handle = conn.new_event_queue::<State>().handle();
             let registry = conn.display().get_registry(&handle, ());
             let surface = registry.bind::<WlCompositor, _, _>(1, 1, &handle, ()).create_surface(&handle, ());
-            let handles = Surface {
-                display: NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
-                surface: NonNull::new(surface.id().as_ptr().cast()).unwrap(),
-            };
             let (send, woken) = channel();
             // SAFETY: the fields are dropped in their order, so the surface and its connection outlive the watch.
-            let watch = unsafe { FrameWatch::new(handles, move || send.send(()).unwrap()) }.unwrap();
+            let watch = unsafe { FrameWatch::new(handles(&conn, &surface), move || send.send(()).unwrap()) }.unwrap();
             Some(Self { watch, woken, registry: registry.id().protocol_id(), surface, conn, compositor })
+        }
+
+        /// Another watch, for an app.
+        ///
+        /// # Safety
+        ///
+        /// It must be dropped before this value.
+        pub unsafe fn watch(&self) -> FrameWatch {
+            // SAFETY: as the caller promises
+            unsafe { FrameWatch::new(handles(&self.conn, &self.surface), || ()) }.unwrap()
+        }
+
+        /// The object of the first request for a frame; the next ones follow it.
+        pub fn callback(&self) -> u32 {
+            self.surface.id().protocol_id() + 1
         }
 
         /// Asks at `start` and is hidden two seconds later.
@@ -368,10 +426,8 @@ mod tests {
             self.compositor.write_all(&words.iter().flat_map(|word| word.to_ne_bytes()).collect::<Vec<u8>>()).unwrap();
         }
 
-        /// The answer to the first request for a frame: its object comes right after the surface.
         fn answer(&mut self) {
-            let callback = self.surface.id().protocol_id() + 1;
-            self.send(callback, 0, &[0]);
+            self.send(self.callback(), 0, &[0]);
         }
     }
 
@@ -408,6 +464,59 @@ mod tests {
         assert!(!fake.watch.is_hidden(start + 3 * SECOND));
         fake.compositor.shutdown(std::net::Shutdown::Both).unwrap();
         app.join().unwrap();
+    }
+
+    /// What a wait of so long says, and how long it took.
+    fn waits(fake: &mut Fake, most: Duration) -> (Option<bool>, Duration) {
+        let start = Instant::now();
+        (fake.watch.wait(most), start.elapsed())
+    }
+
+    #[test]
+    fn a_frame_waits_until_the_compositor_wants_it() {
+        let Some(mut fake) = Fake::new() else { return };
+        assert_eq!(fake.watch.wait(SECOND), Some(false), "nothing was asked");
+        fake.watch.before_present(Instant::now());
+        // events that are not for the watch end no wait
+        fake.send(fake.registry, 0, &[7, 1, 0, 1]);
+        let callback = fake.callback();
+        let mut compositor = fake.compositor.try_clone().unwrap();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(MOMENT);
+            compositor.write_all(&[callback, 12 << 16, 0].map(u32::to_ne_bytes).concat()).unwrap();
+        });
+        let (said, took) = waits(&mut fake, 10 * SECOND);
+        answer.join().unwrap();
+        assert_eq!(said, Some(true));
+        assert!((MOMENT.mul_f32(0.9)..5 * SECOND).contains(&took), "{took:?}");
+        assert_eq!(fake.watch.wait(SECOND), Some(false), "the answer is there already");
+    }
+
+    #[test]
+    fn a_window_that_nobody_sees_holds_one_frame_back_and_no_more() {
+        let Some(mut fake) = Fake::new() else { return };
+        fake.watch.before_present(Instant::now());
+        let (said, took) = waits(&mut fake, MOMENT);
+        assert_eq!(said, None);
+        assert!((MOMENT..SECOND).contains(&took), "{took:?}");
+        for _ in 0..3 {
+            fake.watch.before_present(Instant::now());
+            let (said, took) = waits(&mut fake, 10 * SECOND);
+            assert!(said.is_none() && took < SECOND, "{said:?} after {took:?}");
+        }
+        fake.answer();
+        assert_eq!(fake.watch.wait(SECOND), Some(false), "it is seen again");
+        fake.watch.before_present(Instant::now());
+        assert!(waits(&mut fake, MOMENT).1 >= MOMENT, "and waits again");
+    }
+
+    #[test]
+    fn a_frame_does_not_wait_for_a_compositor_that_is_gone() {
+        let Some(mut fake) = Fake::new() else { return };
+        fake.watch.before_present(Instant::now());
+        fake.compositor.shutdown(std::net::Shutdown::Both).unwrap();
+        let (said, took) = waits(&mut fake, 10 * SECOND);
+        assert!(said.is_none() && took < SECOND, "{said:?} after {took:?}");
     }
 
     #[test]
