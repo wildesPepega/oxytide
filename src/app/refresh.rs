@@ -341,16 +341,6 @@ impl Refresh {
     }
 }
 
-/// Keeps a list to show and play it without asking.
-pub(super) fn cache_list(uuid: &str, tracks: &Vec<Track>) {
-    // (the demo's songs are not the account's)
-    #[cfg(debug_assertions)]
-    if crate::demo::enabled() {
-        return;
-    }
-    crate::cache::write(&format!("tracks-{uuid}"), tracks);
-}
-
 impl App {
     /// A removal made here that TIDAL has taken: saved songs and the cache follow at once.
     pub(super) fn removed_here(&mut self, uuid: &str, track_id: u64, occurrence: usize) {
@@ -359,10 +349,7 @@ impl App {
             return;
         }
         self.downloads.take_out(super::collection_kind(uuid), uuid, track_id, occurrence);
-        if let Some(mut tracks) = crate::cache::read::<Vec<Track>>(&format!("tracks-{uuid}")) {
-            crate::download::drop_entry(&mut tracks, track_id, occurrence);
-            cache_list(uuid, &tracks);
-        }
+        self.net.send(Cmd::UncacheSong { uuid: uuid.to_string(), track_id, occurrence });
     }
 
     /// Looks whether the liked songs or the playlists have changed, if it is time to.
@@ -1889,7 +1876,28 @@ mod tests {
         asked(&mut test);
         test.events.send(old).unwrap();
         test.app.handle_net_events();
+        assert!(std::iter::from_fn(|| test.commands.try_recv().ok()).all(|cmd| !matches!(cmd, Cmd::CacheList { .. })));
+    }
+
+    #[test]
+    fn the_interface_writes_and_reads_no_list_for_the_cache() {
+        let _cache = crate::cache::test_dir();
+        let there = There::new(3);
+        let mut test = app();
+        test.app.request_collection("Morning");
+        asked(&mut test);
+        test.events.send(there.songs_answer("Morning", test.app.net.sent())).unwrap();
+        test.events.send(Ev::Removed { uuid: "Morning".into(), track_id: 500, occurrence: 0 }).unwrap();
+        test.app.handle_net_events();
         assert!(crate::cache::read::<Vec<crate::model::Track>>("tracks-Morning").is_none());
+        let left: Vec<String> = std::iter::from_fn(|| test.commands.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                Cmd::CacheList { uuid, tracks } => Some(format!("keep {uuid} {}", tracks.len())),
+                Cmd::UncacheSong { uuid, track_id, .. } => Some(format!("take {track_id} from {uuid}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(left, ["keep Morning 2", "take 500 from Morning"]);
     }
 
     #[test]

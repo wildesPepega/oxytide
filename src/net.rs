@@ -37,6 +37,10 @@ pub enum Cmd {
         title: String,
         track_id: u64,
     },
+    /// Keep a list, to show and play it next time without asking.
+    CacheList { uuid: String, tracks: Arc<Vec<Track>> },
+    /// A removal made here: the kept list loses the entry.
+    UncacheSong { uuid: String, track_id: u64, occurrence: usize },
     /// Take a song out of an own playlist: the `occurrence`-th time it is in there (from 0).
     RemoveFromPlaylist {
         uuid: String,
@@ -326,7 +330,8 @@ impl Cmd {
     /// App and worker count these alike, so that an answer says what had been sent when it was
     /// asked for.
     fn is_numbered(&self) -> bool {
-        self.is_change() || self.is_list() || matches!(self, Self::Logout)
+        // (what is kept in the cache is numbered to be held against the last sign-out)
+        self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSong { .. } | Self::Logout)
     }
 
     /// Changes something in the account: answers asked for before it may no longer hold.
@@ -509,6 +514,23 @@ async fn worker(
             Cmd::Logout => {
                 signed_out.fetch_max(number, Ordering::Relaxed);
                 client.clear_tokens();
+                // the app has cleared it already; a write that was under way then has ended by now
+                crate::cache::clear();
+            }
+            // here, one after the other: a list is written in the order the app took it in
+            Cmd::CacheList { uuid, tracks } => {
+                if number >= signed_out.load(Ordering::Relaxed) {
+                    crate::cache::write(&format!("tracks-{uuid}"), &*tracks);
+                }
+            }
+            Cmd::UncacheSong { uuid, track_id, occurrence } => {
+                let name = format!("tracks-{uuid}");
+                if number >= signed_out.load(Ordering::Relaxed) {
+                    if let Some(mut tracks) = crate::cache::read::<Vec<Track>>(&name) {
+                        crate::download::drop_entry(&mut tracks, track_id, occurrence);
+                        crate::cache::write(&name, &tracks);
+                    }
+                }
             }
             Cmd::SetQuality(quality) => {
                 client.set_max_quality(&quality);
@@ -1678,6 +1700,7 @@ pub(crate) mod change_tests {
     use super::{worker, Cmd, Ev, Prepared};
     use crate::model::{Brake, LikedStamp};
     use crate::tidal::test_server::{client, serve, Seen};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
 
@@ -1731,6 +1754,8 @@ pub(crate) mod change_tests {
         queue: tokio::sync::mpsc::Sender<Cmd>,
         events: mpsc::Receiver<Ev>,
         _rt: tokio::runtime::Runtime,
+        /// As `Net` has it: the number of the last sign-out, set when that is sent.
+        pub signed_out: Arc<AtomicU64>,
     }
 
     impl Wire {
@@ -1739,9 +1764,11 @@ pub(crate) mod change_tests {
             client.user_id = Some(1);
             let (sender, events) = mpsc::channel();
             let (queue, receiver) = tokio::sync::mpsc::channel(64);
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default()));
-            Self { queue, events, _rt: rt }
+            let cache = crate::cache::dir();
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).on_thread_start(move || crate::cache::use_dir(cache.clone())).enable_all().build().unwrap();
+            let signed_out = Arc::<AtomicU64>::default();
+            rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), signed_out.clone()));
+            Self { queue, events, _rt: rt, signed_out }
         }
 
         /// Sends those of the commands that load or check a list or change the account (the others
@@ -1752,7 +1779,7 @@ pub(crate) mod change_tests {
             let mut is_changing = false;
             for command in commands.into_iter().filter(Cmd::is_numbered) {
                 let is_list = matches!(command, Cmd::LoadFavorites | Cmd::LoadPlaylist { .. } | Cmd::RefreshPlaylist { .. } | Cmd::CheckLiked { .. } | Cmd::CheckPlaylists);
-                is_changing |= command.is_change();
+                is_changing |= command.is_numbered() && !is_list;
                 assert!(self.queue.try_send(command).is_ok());
                 if !is_list {
                     continue;
@@ -1782,6 +1809,47 @@ pub(crate) mod change_tests {
             }
             answers
         }
+    }
+
+    fn cache_list(uuid: &str, ids: &[u64]) -> Cmd {
+        Cmd::CacheList { uuid: uuid.into(), tracks: songs(ids) }
+    }
+
+    fn cached(uuid: &str) -> Option<Vec<u64>> {
+        crate::cache::read::<Vec<crate::model::Track>>(&format!("tracks-{uuid}")).map(|tracks| tracks.iter().map(|t| t.id).collect())
+    }
+
+    #[test]
+    fn writes_of_a_list_keep_their_order() {
+        let _cache = crate::cache::test_dir();
+        let wire = Wire::new("http://127.0.0.1:1");
+        // a long list takes longer to write than the short one behind it
+        let long: Vec<u64> = (1..=20_000).collect();
+        wire.run(vec![cache_list("a", &long), cache_list("a", &[1, 2, 3]), Cmd::UncacheSong { uuid: "a".into(), track_id: 2, occurrence: 0 }]);
+        assert_eq!(cached("a"), Some(vec![1, 3]));
+    }
+
+    #[test]
+    fn nothing_is_cached_for_a_sign_in_that_is_over() {
+        let _cache = crate::cache::test_dir();
+        let wire = Wire::new("http://127.0.0.1:1");
+        wire.run(vec![cache_list("before", &[1])]);
+        assert_eq!(cached("before"), Some(vec![1]));
+        // as `Net::send` does with a sign-out, before the worker gets to what was queued ahead of it
+        // (commands 1 and 2 are those above with the harness's own behind them; the write below is 3)
+        wire.signed_out.store(4, Ordering::Relaxed);
+        wire.run(vec![cache_list("a", &[1])]);
+        assert_eq!(cached("a"), None);
+    }
+
+    #[test]
+    fn a_sign_out_clears_what_was_written_while_it_was_made() {
+        let _cache = crate::cache::test_dir();
+        let wire = Wire::new("http://127.0.0.1:1");
+        // a write that had passed the check before the sign-out, and ended after the app's own clearing
+        crate::cache::write("tracks-a", &*songs(&[1]));
+        wire.run(vec![Cmd::Logout]);
+        assert_eq!(cached("a"), None);
     }
 
     pub fn is_answer(event: &Ev) -> bool {

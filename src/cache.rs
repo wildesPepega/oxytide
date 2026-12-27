@@ -22,6 +22,12 @@ thread_local! {
 #[cfg(test)]
 pub struct TestDir(PathBuf);
 
+/// For a thread that works for a test.
+#[cfg(test)]
+pub fn use_dir(dir: Option<PathBuf>) {
+    TEST_DIR.set(dir);
+}
+
 #[cfg(test)]
 pub fn test_dir() -> TestDir {
     static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -1067,15 +1067,15 @@ impl App {
                     }
                     let kind = collection_kind(&uuid);
                     self.downloads.sync(kind, &uuid, &tracks, whole);
-                    // an empty list while songs are still kept of it is in doubt, and the cache stays
-                    if !tracks.is_empty() || self.downloads.collection(kind, &uuid).is_none_or(|c| c.tracks.is_empty()) {
-                        refresh::cache_list(&uuid, &tracks);
-                    }
                     let shown = self.open_playlist.as_ref().filter(|open| open.uuid == uuid);
                     let is_same = shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)));
                     let is_short = self.playlists.iter().find(|p| p.uuid == uuid).is_some_and(|p| refresh::length(p) as usize != tracks.len());
                     self.refresh.songs_loaded(&uuid, is_same, is_short);
                     let tracks = Arc::new(tracks);
+                    // an empty list while songs are still kept of it is in doubt, and the cache stays
+                    if !tracks.is_empty() || self.downloads.collection(kind, &uuid).is_none_or(|c| c.tracks.is_empty()) {
+                        self.net.send(Cmd::CacheList { uuid: uuid.clone(), tracks: tracks.clone() });
+                    }
                     if uuid == LIKED_UUID {
                         self.liked_count = Some(tracks.len());
                         self.liked_ids = tracks.iter().map(|t| t.id).collect();

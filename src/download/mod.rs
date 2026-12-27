@@ -256,20 +256,20 @@ impl Downloads {
     pub fn sync(&mut self, kind: &str, id: &str, tracks: &[Track], is_whole: bool) {
         let Some(c) = self.collections.iter_mut().find(|c| c.kind == kind && c.id == id) else { return };
         let listed: HashSet<u64> = tracks.iter().map(|t| t.id).collect();
-        let missing = c.tracks.iter().filter(|t| !listed.contains(&t.id)).cloned();
-        let mut tracks = tracks.to_vec();
-        if is_whole {
+        let missing = c.tracks.iter().filter(|t| !listed.contains(&t.id));
+        let stay: Vec<&Track> = if is_whole {
             let doubted = self.doubted.entry(store::key(kind, id)).or_default();
-            let kept: Vec<Track> = missing.filter(|t| !doubted.contains(&t.id)).collect();
-            *doubted = kept.iter().map(|t| t.id).collect();
-            tracks.extend(kept);
+            let stay: Vec<&Track> = missing.filter(|t| !doubted.contains(&t.id)).collect();
+            *doubted = stay.iter().map(|t| t.id).collect();
+            stay
         } else {
-            tracks.extend(missing);
-        }
-        if c.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)) {
+            missing.collect()
+        };
+        let next = || tracks.iter().chain(stay.iter().copied());
+        if c.tracks.iter().map(|t| t.id).eq(next().map(|t| t.id)) {
             return;
         }
-        c.tracks = tracks;
+        c.tracks = next().cloned().collect();
         self.store.save_collection(c);
         self.plan();
     }
