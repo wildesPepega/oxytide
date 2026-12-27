@@ -24,20 +24,26 @@ fn https_only() -> bool {
     !cfg!(debug_assertions)
 }
 
+fn builder(timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent(USER_AGENT).connect_timeout(Duration::from_secs(10)).timeout(timeout).https_only(https_only())
+}
+
 pub fn client(timeout: Duration) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
+    builder(timeout)
         // the next click should not wait for a new connection to TIDAL
         .pool_idle_timeout(Duration::from_secs(600))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
-        .https_only(https_only())
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .build()
         .context("building HTTP client")
+}
+
+/// For what may reach one host only, and once: a redirect is an answer like any other, and reqwest does not repeat
+/// a request that an HTTP/2 server refused. Nothing is unpacked, so a limit on the body counts what was sent.
+pub fn single_host(timeout: Duration) -> reqwest::ClientBuilder {
+    builder(timeout).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).no_gzip()
 }
 
 pub fn blocking(timeout: Duration) -> Result<reqwest::blocking::Client> {

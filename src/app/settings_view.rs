@@ -615,6 +615,15 @@ impl App {
         }
 
         section(ui, "Lyrics", |ui| {
+            let mut is_on = self.cfg.word_lyrics;
+            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\". Where TIDAL has no lyrics, LRCLIB's are shown.";
+            if switch_row(ui, &mut is_on, "Lyrics from LRCLIB, word by word", help) {
+                self.switch_lrclib(is_on);
+            }
+            if self.cfg.word_lyrics && !self.cfg.whole_waveform {
+                note(ui, "“Waveform of the whole song” is off, so words are not shown one by one.");
+            }
+            divider(ui);
             if self.design.has_lyrics_column() {
                 let mut v = self.cfg.lyric_depth;
                 if switch_row(ui, &mut v, "Depth blur", "Lines far from the sung one go softly out of focus.") {
@@ -1208,6 +1217,7 @@ fn shortcuts_page(ui: &mut Ui) {
                 (format!("{r} / {l}"), "Seek 10 seconds forward / back"),
                 (format!("{u} / {d}"), "Volume up / down"),
                 ("M".to_string(), "Mute"),
+                ("W".to_string(), "LRCLIB lyrics for this song on / off"),
             ],
         ),
         (

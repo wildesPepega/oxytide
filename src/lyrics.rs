@@ -185,7 +185,9 @@ pub struct View {
 
 impl View {
     pub fn set(&mut self, track: u64, rev: u64, lyrics: &crate::model::Lyrics, duration: f64) {
-        self.track = Some(track);
+        if self.track.replace(track) != Some(track) {
+            self.started = false;
+        }
         self.rev = rev;
         self.sung = None;
         self.lines = build(lyrics, duration);
@@ -193,7 +195,6 @@ impl View {
         self.letters = words.flat_map(|word| word.chars()).chain([' ']).collect::<BTreeSet<char>>().into_iter().collect();
         self.layout.clear();
         self.layout_width = 0.0;
-        self.started = false;
     }
 
     pub fn clear(&mut self) {

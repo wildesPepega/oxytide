@@ -50,6 +50,7 @@ mod kwin;
 mod link;
 mod markdown;
 mod login;
+mod lrclib;
 mod lyrics;
 mod manifest;
 mod lru;
@@ -60,6 +61,7 @@ mod nav;
 #[cfg(target_os = "linux")]
 mod mpris;
 mod net;
+mod onsets;
 mod presence;
 mod pulse;
 mod relief;
@@ -75,6 +77,7 @@ mod ui;
 mod update;
 mod wake;
 mod winamp;
+mod words;
 #[cfg(target_os = "linux")]
 mod xembed;
 

@@ -197,6 +197,11 @@ impl Halt {
         self.0.stopper.lock().is_ok_and(|stopper| stopper.as_ref().is_some_and(Stopper::is_lost))
     }
 
+    /// Whether the end of the stream has arrived; of a file on disk, never.
+    pub fn has_end(&self) -> bool {
+        self.0.stopper.lock().is_ok_and(|stopper| stopper.as_ref().is_some_and(Stopper::has_end))
+    }
+
     /// Stops `reader` too, now if it was stopped before.
     fn hold(&self, reader: StreamReader) -> StreamReader {
         if let Ok(mut s) = self.0.stopper.lock() {
