@@ -456,9 +456,13 @@ impl App {
         if pressed && self.can_seek() && starts() {
             self.seek_drag = pointer.map(|pos| SeekDrag { area: area.id, grabbed: pos.x, from: None });
         }
+        // A long touch opens the menu.
+        if grab == Grab::Here && area.secondary_clicked() {
+            self.seek_drag = None;
+        }
         let Some(drag) = self.seek_drag.as_mut().filter(|drag| drag.area == area.id) else { return };
         let moved = pointer.map_or(0.0, |pos| pos.x - drag.grabbed);
-        let starts = drag.from.is_none() && area.dragged_by(egui::PointerButton::Primary) && moved.abs() > slack;
+        let starts = drag.from.is_none() && area.dragged_by(egui::PointerButton::Primary) && (grab == Grab::Here || moved.abs() > slack);
         let screen = ui.ctx().screen_rect();
         if starts {
             drag.from = Some(match grab {
@@ -469,6 +473,12 @@ impl App {
         if let Some(from) = drag.from {
             let share = f64::from(moved / screen.width());
             self.scrub = (from + share * self.duration).clamp(0.0, self.duration);
+        }
+        // Without a frame in between, egui sees neither a click nor a drag in a long press.
+        if grab == Grab::Here && let_go && drag.from.is_none() && !area.clicked() {
+            self.scrub = time_at(drag.grabbed + moved, screen, self.duration);
+            self.seek_drag = None;
+            return self.seek_to_scrub();
         }
         if starts {
             self.start_scrub();

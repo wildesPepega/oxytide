@@ -1,11 +1,15 @@
 //! The song as a line across the window: how far it is, and where a click would go.
 
-use eframe::egui::{pos2, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui};
+use eframe::egui::{self, pos2, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui};
 
+use super::place_of;
 use super::player::{time_at, Grab};
 use crate::app::App;
 use crate::model::format_duration;
+use crate::theme::layout::{Cell, Placed, What};
 use crate::theme::look;
+use crate::theme::parts::{Options, SeekStyle};
+use crate::ui;
 
 pub(super) const ROOM: f32 = 24.0;
 const LINE_BELOW_TOP: f32 = 7.0;
@@ -31,6 +35,29 @@ pub struct Line {
     pub mark: Option<(f32, f32, String)>,
 }
 
+/// A line, and what it is painted with once everything beside it is.
+pub struct LateLine {
+    line: Line,
+    painter: egui::Painter,
+    color: Color32,
+}
+
+/// Whether a seek line in `cell` lies at the height of another one of these `cells`.
+pub(super) fn crosses_a_neighbour(cell: &Cell, cells: &[Cell], placed: &[Placed]) -> bool {
+    fn any_line(cell: &Cell, test: &dyn Fn(&Cell) -> bool) -> bool {
+        match &cell.what {
+            What::Group(inner, _) => inner.cells.iter().any(|cell| any_line(cell, test)),
+            What::Piece(piece) => piece.options == Options::Seek { style: SeekStyle::Line } && test(cell),
+        }
+    }
+    any_line(cell, &|line| {
+        let Some(band) = place_of(placed, line) else { return false };
+        let mut others = cells.iter().filter(|other| other.name != cell.name).filter_map(|other| place_of(placed, other));
+        // neighbouring rows share an edge
+        others.any(|other| other.y_range().shrink(0.1).intersects(band.y_range()))
+    })
+}
+
 impl App {
     /// `cell` is the whole area. It says how high the line lies, not how long it is.
     pub(super) fn piece_seek_line(&mut self, ui: &mut Ui, name: &str, cell: Rect) {
@@ -43,19 +70,30 @@ impl App {
                 self.seek_to_scrub();
             }
             self.drag_seek(ui, &resp, Grab::Here);
-            if resp.hovered() || self.scrubbing {
+            self.song_menu(&resp);
+            if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
         }
-        let is_over = |area: Rect| ui.ctx().rect_contains_pointer(ui.layer_id(), area);
+        let is_over = |area: Rect| !ui::is_covered(ui) && ui.ctx().rect_contains_pointer(ui.layer_id(), area);
         let is_near = self.scrubbing || is_over(band) || self.seek_area.is_some_and(is_over);
         let line = self.line(ui, band, is_near);
-        if let Some(line) = &line {
-            paint(ui, band, line);
-        }
         #[cfg(test)]
         {
-            self.seek_line = line;
+            self.seek_line = line.clone();
+        }
+        self.seek_lines.extend(line.map(|line| LateLine { line, painter: ui.painter().clone(), color: look().text }));
+    }
+
+    /// After all cells: their backgrounds would hide a line that still takes the clicks there, and what they do
+    /// with the cursor would count in a drag.
+    pub(super) fn finish_seek_lines(&mut self, ui: &Ui) {
+        let lines = std::mem::take(&mut self.seek_lines);
+        if self.scrubbing && !lines.is_empty() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        for line in &lines {
+            line.paint();
         }
     }
 
@@ -81,18 +119,21 @@ impl App {
     }
 }
 
-fn paint(ui: &Ui, band: Rect, line: &Line) {
-    let (painter, color) = (ui.painter(), look().text);
-    painter.hline(band.x_range(), line.y, (THIN, color.gamma_multiply(REST)));
-    if let Some(played_to) = line.played_to {
-        painter.hline(band.left()..=played_to, line.y, (PLAYED, color));
-    }
-    if let Some((x, left, time)) = &line.mark {
-        painter.vline(*x, line.y - TICK / 2.0..=line.y + TICK / 2.0, (THIN, color));
-        painter.text(pos2(*left, band.top() + ROOM), Align2::LEFT_BOTTOM, time, FontId::proportional(TIME), color);
-    }
-    if let Some((center, radius)) = line.handle {
-        painter.circle_filled(center, radius, color);
+impl LateLine {
+    fn paint(&self) {
+        let Self { line, painter, color } = self;
+        let band = painter.clip_rect();
+        painter.hline(band.x_range(), line.y, (THIN, color.gamma_multiply(REST)));
+        if let Some(played_to) = line.played_to {
+            painter.hline(band.left()..=played_to, line.y, (PLAYED, *color));
+        }
+        if let Some((x, left, time)) = &line.mark {
+            painter.vline(*x, line.y - TICK / 2.0..=line.y + TICK / 2.0, (THIN, *color));
+            painter.text(pos2(*left, band.top() + ROOM), Align2::LEFT_BOTTOM, time, FontId::proportional(TIME), *color);
+        }
+        if let Some((center, radius)) = line.handle {
+            painter.circle_filled(center, radius, *color);
+        }
     }
 }
 
@@ -101,12 +142,12 @@ mod tests {
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
 
-    use eframe::egui::{vec2, Event};
+    use eframe::egui::{vec2, Event, Key, Modifiers, PointerButton, Shape, TouchDeviceId, TouchId, TouchPhase};
 
-    use super::super::player::tests::{let_go, move_to, press, seeks, watched_flood, TENTH};
+    use super::super::player::tests::{button, let_go, move_to, press, seeks, watched_flood, TENTH};
     use super::super::tests::{flood, place, themed, WINDOW};
     use super::*;
-    use crate::app::test_app::{Drawn, TestApp};
+    use crate::app::test_app::{song, Drawn, TestApp};
     use crate::audio::AudioCmd;
     use crate::config::Motion;
     use crate::pulse::BANDS;
@@ -360,6 +401,120 @@ mod tests {
         assert!(line(&test).handle.is_some());
         point(&mut test, pos2(700.0, 300.0));
         assert!(line(&test).handle.is_none());
+    }
+
+    /// What has the keyboard after one press of Tab.
+    fn first_focus(test: &mut TestApp) -> Rect {
+        let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        test.frame(vec![tab]);
+        frames(test, 2);
+        test.ctx.memory(|memory| memory.focused()).and_then(|id| test.ctx.read_response(id)).expect("a focus").rect
+    }
+
+    #[test]
+    fn tab_goes_to_the_list_on_the_left_first() {
+        let (mut test, _asked) = calm();
+        let focused = first_focus(&mut test);
+        assert!(place(&test, "nav").contains(focused.center()), "{focused:?}");
+    }
+
+    #[test]
+    fn a_line_in_the_next_row_does_not_change_where_tab_goes() {
+        let mut test = themed(
+            "columns = [\"1fr\"]\nrow_gap = 0\nrows = [\"60\", \"24\", \"1fr\", \"60\"]\nlayout = \"\"\"\ncontrols\ninner\ncontent\nsettings\n\"\"\"\n\
+             [main.inner]\nclick = \"play\"\nlayout = \"seek\"\n[main.seek]\nstyle = \"line\"",
+        );
+        assert_eq!(place(&test, "controls").bottom(), place(&test, "seek").top());
+        let focused = first_focus(&mut test);
+        assert!(place(&test, "controls").contains(focused.center()), "{focused:?}");
+    }
+
+    /// Beside the line stands a card over the whole height.
+    fn beside_a_card() -> TestApp {
+        themed(
+            "columns = [\"200\", \"1fr\"]\nrows = [\"1fr\", \"60\", \"60\", \"24\"]\nlayout = \"\"\"\nside content\nside settings\nside controls\nside seek\n\"\"\"\n\
+             [main.side]\nbackground = \"panel\"\nlayout = \"title\"\n[main.title]\nvalign = \"start\"\n[main.seek]\nstyle = \"line\"",
+        )
+    }
+
+    #[test]
+    fn a_line_that_takes_clicks_beside_itself_can_be_seen_there() {
+        let mut test = beside_a_card();
+        let (card, y) = (place(&test, "side"), y(&test));
+        let drawn = test.frame(vec![]);
+        let last = |wanted: &dyn Fn(&Shape) -> bool| drawn.shapes.iter().rposition(|clipped| wanted(&clipped.shape) && clipped.clip_rect.contains(pos2(100.0, y)));
+        let ground = last(&|shape| matches!(shape, Shape::Rect(rect) if rect.rect == card)).expect("a card");
+        let line = last(&|shape| matches!(shape, Shape::LineSegment { points, .. } if points[0] == pos2(0.0, y))).expect("a line");
+        assert!(line > ground, "the card hides the line");
+        test.click(pos2(144.0, y));
+        assert_eq!(test.app.position.round(), 20.0);
+    }
+
+    #[test]
+    fn the_pointer_is_an_arrow_in_a_drag_that_starts_beside_the_line() {
+        for (style, cursor) in [("line", CursorIcon::ResizeHorizontal), ("bar", CursorIcon::PointingHand)] {
+            let mut test = themed(&format!(
+                "columns = [\"1fr\", \"400\"]\nrows = [\"1fr\", \"60\", \"60\", \"40\"]\nlayout = \"\"\"\ncontent content\nsettings settings\ncontrols controls\nseek time\n\"\"\"\n\
+                 [main.time]\ndrag = \"seek\"\nclick = \"detail\"\n[main.seek]\nstyle = \"{style}\""
+            ));
+            let from = place(&test, "time").center();
+            assert_eq!(point(&mut test, from).cursor, CursorIcon::PointingHand);
+            press(&mut test, from);
+            move_to(&mut test, from - vec2(TENTH, 0.0));
+            assert!(test.app.scrubbing);
+            assert_eq!(test.frame(vec![]).cursor, cursor, "{style}");
+        }
+    }
+
+    #[test]
+    fn a_press_on_the_line_jumps_however_long_it_is_held() {
+        // drawn all the time, and drawn only when the button is let go
+        for (step, held) in [(0.1, 20), (3.0, 0)] {
+            let (mut test, asked) = calm();
+            let at = pos2(720.0, y(&test));
+            press(&mut test, at);
+            for _ in 0..held {
+                test.frame(vec![]);
+            }
+            assert_eq!(seeks(&asked), [0.0; 0]);
+            test.step = step;
+            let_go(&mut test, at);
+            assert_eq!((seeks(&asked), test.app.now_open, test.app.scrubbing), (vec![100.0], false, false), "{held}");
+        }
+    }
+
+    #[test]
+    fn a_press_that_is_held_into_the_next_song_does_not_jump() {
+        let (mut test, asked) = calm();
+        let at = pos2(720.0, y(&test));
+        press(&mut test, at);
+        frames(&mut test, 20);
+        test.app.current = Some(song(3));
+        frames(&mut test, 2);
+        let_go(&mut test, at);
+        assert_eq!(seeks(&asked), [0.0; 0]);
+    }
+
+    #[test]
+    fn a_right_click_on_the_line_opens_the_menu_of_the_song() {
+        let (mut test, asked) = calm();
+        let y = y(&test);
+        test.press(pos2(720.0, y), PointerButton::Secondary);
+        assert!(test.frame(vec![]).contains("Add to queue"));
+        assert_eq!((seeks(&asked), test.app.now_open), (vec![], false));
+    }
+
+    #[test]
+    fn a_long_touch_on_the_line_opens_the_menu_and_jumps_nowhere() {
+        let (mut test, asked) = calm();
+        let pos = pos2(720.0, y(&test));
+        let touch = |phase| Event::Touch { device_id: TouchDeviceId(0), id: TouchId(0), phase, pos, force: None };
+        test.frame(vec![touch(TouchPhase::Start), Event::PointerMoved(pos), button(pos, PointerButton::Primary, true)]);
+        let drawn = frames(&mut test, 15);
+        assert!(drawn.contains("Add to queue"));
+        test.frame(vec![touch(TouchPhase::End), button(pos, PointerButton::Primary, false), Event::PointerGone]);
+        frames(&mut test, 2);
+        assert_eq!((seeks(&asked), test.app.scrubbing), (vec![], false));
     }
 
     #[test]

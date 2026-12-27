@@ -58,6 +58,7 @@ pub use relief::{has_stage, has_still_cover};
 pub use relief::tests::covers_of_a_glide;
 #[cfg(test)]
 pub use seek_line::Line as SeekLine;
+pub use seek_line::LateLine;
 pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
@@ -270,6 +271,7 @@ impl App {
         let mut wheel = takes_wheel.then(|| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
         let menus: Vec<&str> = titles(drawing).into_iter().map(|(title, group)| group.unwrap_or(title)).collect();
         self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menus: &menus, click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
+        self.finish_seek_lines(ui);
         if let Some(wheel) = wheel.take_if(|_| !is_covered) {
             ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
         }
@@ -446,8 +448,9 @@ impl App {
         let downwards = Layout::top_down(egui::Align::Min);
         // The relief reaches over the rest of its view, so it is drawn first and lies below.
         let has_relief = |cell: &&Cell| cell_has(cell, &|piece| piece.element == Element::Relief);
-        // A seek line takes clicks across the whole window, so what stands beside it comes later and wins.
-        let has_line = |cell: &&Cell| !has_relief(cell) && cell_has(cell, &|piece| piece.options == Options::Seek { style: SeekStyle::Line });
+        // A seek line takes clicks across the whole window, so what stands beside it comes later and wins. Without
+        // anything there the order stays, because Tab follows it.
+        let has_line = |cell: &&Cell| !has_relief(cell) && seek_line::crosses_a_neighbour(cell, &drawing.cells, around.placed);
         let others = drawing.cells.iter().filter(|cell| !has_relief(cell) && !has_line(cell));
         for cell in drawing.cells.iter().filter(has_relief).chain(drawing.cells.iter().filter(has_line)).chain(others) {
             let Some(rect) = place_of(around.placed, cell) else { continue };

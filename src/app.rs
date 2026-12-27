@@ -443,6 +443,8 @@ pub struct App {
     song_links_now: Vec<egui::Rect>,
     /// The area of this frame that says `drag = "seek"` itself.
     seek_area: Option<egui::Rect>,
+    /// Those of this frame, until everything beside them is drawn.
+    seek_lines: Vec<pieces::LateLine>,
     /// What the seek line of this frame shows.
     #[cfg(test)]
     seek_line: Option<pieces::SeekLine>,
@@ -791,6 +793,7 @@ impl App {
             song_links: Vec::new(),
             song_links_now: Vec::new(),
             seek_area: None,
+            seek_lines: Vec::new(),
             #[cfg(test)]
             seek_line: None,
             large_text: pieces::LargeText::default(),
