@@ -1,7 +1,9 @@
 //! The loudness of songs over time, `PER_SECOND` values a second, for the waveform.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -10,6 +12,7 @@ use crate::audio::{self, Halt};
 use crate::manifest::Source;
 use crate::model::StreamInfo;
 use crate::net::PREPARED_FOR;
+use crate::onsets;
 
 pub const PER_SECOND: usize = 100;
 /// The reference of a song is at least this RMS, so that silence and noise stay low.
@@ -315,9 +318,24 @@ impl Collector {
 }
 
 pub enum Loaded {
-    Done { song: u64, envelope: Envelope },
+    Done { song: u64, envelope: Envelope, onsets: Option<onsets::Curve> },
     /// `is_lost`: the connection broke off, which says nothing about the song.
     Failed { song: u64, is_lost: bool },
+}
+
+/// A song whose waveform has been loaded.
+pub struct Arrived {
+    pub song: u64,
+    pub envelope: Envelope,
+    pub onsets: Option<onsets::Curve>,
+    /// They were asked for. They can be missing all the same.
+    pub with_onsets: bool,
+}
+
+/// What the loader's thread hands over.
+struct Whole {
+    envelope: Envelope,
+    onsets: Option<onsets::Curve>,
 }
 
 /// Loads the loudness of one song at a time, on a thread of its own.
@@ -329,21 +347,25 @@ pub struct Loader {
 struct Run {
     song: u64,
     halt: Halt,
+    /// A packet has come. Before that, a file whose index is at its end is read there, and the reader goes back.
+    reads: Arc<AtomicBool>,
     /// Of this thread alone, so nothing of a stopped one can get through. Instead of an envelope: whether the
     /// connection was lost.
-    result: Receiver<Result<Envelope, bool>>,
+    result: Receiver<Result<Whole, bool>>,
 }
 
 impl Loader {
     /// Stops what it was loading. `seconds` is the length the song should have.
-    pub fn load(&mut self, song: u64, source: Source, codec: Option<String>, seconds: f64) {
+    pub fn load(&mut self, song: u64, source: Source, codec: Option<String>, seconds: f64, with_onsets: bool) {
         self.stop();
         let halt = Halt::default();
         let halted = halt.clone();
+        let reads = Arc::new(AtomicBool::new(false));
+        let has_read = reads.clone();
         let (sender, result) = mpsc::channel();
         let spawned = std::thread::Builder::new().name("oxytide-envelope".into()).spawn(move || {
             let began = Instant::now();
-            let loaded = whole_song(&source, codec.as_deref(), seconds, &halted);
+            let loaded = whole_song(&source, codec.as_deref(), seconds, with_onsets, &halted, &has_read);
             if halted.is_stopped() {
                 return;
             }
@@ -358,7 +380,7 @@ impl Loader {
         if let Err(e) = spawned {
             log::error!("no envelope thread: {e}");
         }
-        self.run = Some(Run { song, halt, result });
+        self.run = Some(Run { song, halt, reads, result });
     }
 
     /// Does not wait for the thread, which ends by itself.
@@ -372,12 +394,17 @@ impl Loader {
         self.run.as_ref().map(|run| run.song)
     }
 
+    /// Whether what it loads has arrived completely, so that it needs the connection no more.
+    pub fn has_arrived(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.reads.load(Ordering::Relaxed) && run.halt.has_end())
+    }
+
     /// What has become of the song, once.
     pub fn take(&mut self) -> Option<Loaded> {
         let run = self.run.as_ref()?;
         let song = run.song;
         let loaded = match run.result.try_recv() {
-            Ok(Ok(envelope)) => Loaded::Done { song, envelope },
+            Ok(Ok(Whole { envelope, onsets })) => Loaded::Done { song, envelope, onsets },
             Ok(Err(is_lost)) => Loaded::Failed { song, is_lost },
             // the thread never began, or it panicked
             Err(TryRecvError::Disconnected) => Loaded::Failed { song, is_lost: false },
@@ -394,16 +421,21 @@ impl Drop for Loader {
     }
 }
 
-fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, halt: &Halt) -> Result<Envelope> {
+fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, with_onsets: bool, halt: &Halt, reads: &AtomicBool) -> Result<Whole> {
     if !(seconds > 0.0 && seconds <= LONGEST) {
         bail!("a song of {seconds} s is not loaded");
     }
     let mut collector = Collector::default();
+    let mut onsets = with_onsets.then(onsets::Collector::new);
     let mut worked = Duration::ZERO;
     let mut due = PER_SECOND;
     audio::read_all(source, codec, seconds, halt, &mut |piece| {
+        reads.store(true, Ordering::Relaxed);
         let began = Instant::now();
         collector.push(piece.rate, piece.stereo);
+        if let Some(onsets) = &mut onsets {
+            onsets.push(piece.rate, piece.stereo);
+        }
         worked += piece.worked + began.elapsed();
         if collector.finished() >= due || worked >= SPELL {
             rest(rest_after(worked), halt);
@@ -413,7 +445,8 @@ fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, halt: &Halt) -
         !collector.is_over()
     })?;
     let came = collector.finished() as f64 / PER_SECOND as f64;
-    collector.finish(seconds).ok_or_else(|| anyhow!("{came} s came instead of {seconds} s"))
+    let envelope = collector.finish(seconds).ok_or_else(|| anyhow!("{came} s came instead of {seconds} s"))?;
+    Ok(Whole { envelope, onsets: onsets.and_then(onsets::Collector::finish) })
 }
 
 /// With this rest, `worked` was `WORK_SHARE` of the time.
@@ -438,6 +471,8 @@ pub struct Waveforms {
     loader: Loader,
     /// What `loader` reads comes from disk.
     is_local: bool,
+    /// `loader` was asked for onsets.
+    with_onsets: bool,
     /// The one request that is under way, also when nobody wants its answer any more.
     asked: Option<Asked>,
     /// An answer of which the app has not yet said whether it still wants it.
@@ -469,6 +504,8 @@ struct Past {
     is_refused: bool,
     /// How often it was stopped because playback ran short.
     stops: u8,
+    /// Its waveform came once more, for the sake of its onsets, or it has none.
+    was_loaded_again: bool,
     /// How often the connection was lost over it.
     losses: u8,
     /// Not to be tried before this.
@@ -504,6 +541,11 @@ impl Waveforms {
         self.loader.song()
     }
 
+    #[cfg(test)]
+    pub fn has_arrived(&self) -> bool {
+        self.loader.has_arrived()
+    }
+
     pub fn is_asked(&self) -> bool {
         self.asked.is_some()
     }
@@ -520,6 +562,19 @@ impl Waveforms {
     /// Whether this song may be tried (again) now.
     pub fn may_try(&self, song: u64) -> bool {
         self.past.get(&song).is_none_or(|past| !past.has_failed && past.stops < GIVE_WAY && self.has_passed(past.again))
+    }
+
+    pub fn was_loaded_again(&self, song: u64) -> bool {
+        self.past.get(&song).is_some_and(|past| past.was_loaded_again)
+    }
+
+    pub fn note_loaded_again(&mut self, song: u64) {
+        self.past.entry(song).or_default().was_loaded_again = true;
+    }
+
+    /// Every song may be loaded once more again.
+    pub fn forget_loaded_again(&mut self) {
+        self.past.values_mut().for_each(|past| past.was_loaded_again = false);
     }
 
     pub fn may_ask(&self) -> bool {
@@ -596,20 +651,21 @@ impl Waveforms {
         known.map(|(_, info, _)| info.clone())
     }
 
-    pub fn load(&mut self, song: u64, info: StreamInfo, seconds: f64) {
+    pub fn load(&mut self, song: u64, info: StreamInfo, seconds: f64, with_onsets: bool) {
         self.is_local = matches!(info.source, Source::Local(_));
-        self.loader.load(song, info.source, info.codec, seconds);
+        self.with_onsets = with_onsets;
+        self.loader.load(song, info.source, info.codec, seconds, with_onsets);
     }
 
     /// What was loaded since the last call.
-    pub fn take(&mut self, is_offline: bool) -> Option<(u64, Envelope)> {
+    pub fn take(&mut self, is_offline: bool) -> Option<Arrived> {
         match self.loader.take()? {
-            Loaded::Done { song, envelope } => {
+            Loaded::Done { song, envelope, onsets } => {
                 self.address = None;
                 if !self.is_local {
                     self.refusals = 0;
                 }
-                Some((song, envelope))
+                Some(Arrived { song, envelope, onsets, with_onsets: self.with_onsets })
             }
             Loaded::Failed { song, is_lost } => {
                 self.address = None;
@@ -623,8 +679,12 @@ impl Waveforms {
         self.loader.stop();
     }
 
-    /// Playback needs the connection. If it `ran_short`, that counts against the song.
+    /// Playback needs the connection. If it `ran_short`, that counts against the song. A load that has its file
+    /// takes nothing from it any more and goes on.
     pub fn give_way(&mut self, ran_short: bool) {
+        if self.loader.has_arrived() {
+            return;
+        }
         let song = self.loads().or(self.asked.as_ref().filter(|asked| !asked.is_void).map(|asked| asked.song));
         self.stop();
         if let Some(song) = song.filter(|_| ran_short) {
@@ -1278,16 +1338,67 @@ mod tests {
     }
 
     fn load(source: Source, seconds: f64) -> Loaded {
+        load_asking(source, seconds, false)
+    }
+
+    fn load_asking(source: Source, seconds: f64, with_onsets: bool) -> Loaded {
         let mut loader = Loader::default();
-        loader.load(7, source, None, seconds);
+        loader.load(7, source, None, seconds, with_onsets);
         assert_eq!(loader.song(), Some(7));
         wait_for(&mut loader)
     }
 
     fn done(loaded: Loaded) -> (u64, Vec<u8>) {
-        let Loaded::Done { song, envelope } = loaded else { panic!("it failed") };
+        let Loaded::Done { song, envelope, .. } = loaded else { panic!("it failed") };
         assert!(envelope.is_whole());
         (song, envelope.values)
+    }
+
+    /// The curve of what `read_all` hands on.
+    fn onsets_of(source: &Source) -> onsets::Curve {
+        let mut collector = onsets::Collector::new();
+        audio::read_all(source, None, 0.0, &Halt::default(), &mut |piece| {
+            collector.push(piece.rate, piece.stereo);
+            true
+        })
+        .expect("a song");
+        collector.finish().expect("a curve")
+    }
+
+    #[test]
+    fn a_song_comes_with_its_onsets_when_they_are_asked_for() {
+        for rate in [22_050, 44_100] {
+            let source = served(audio::test_wav(rate, 3.0));
+            let Loaded::Done { onsets, .. } = load_asking(source.clone(), 3.0, true) else { panic!("it failed") };
+            let onsets = onsets.expect("a curve");
+            // one value per 10 ms, and half a frame beyond the end
+            assert_eq!(onsets.values().len(), 302, "at {rate} Hz");
+            assert!(onsets.values() == onsets_of(&source).values(), "at {rate} Hz");
+            assert!(matches!(load(source, 3.0), Loaded::Done { onsets: None, .. }), "at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn a_song_that_is_given_up_fails_also_when_its_onsets_are_asked_for() {
+        let loaded = load_asking(served(audio::test_wav(44_100, 3.0)), 10.0, true);
+        assert!(matches!(loaded, Loaded::Failed { song: 7, is_lost: false }));
+    }
+
+    #[test]
+    fn the_app_gets_the_onsets_it_asks_for() {
+        for with_onsets in [true, false] {
+            let mut waveforms = Waveforms::default();
+            waveforms.load(5, StreamInfo { source: served(audio::test_wav(8000, 1.0)), ..StreamInfo::default() }, 1.0, with_onsets);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let arrived = loop {
+                if let Some(arrived) = waveforms.take(false) {
+                    break arrived;
+                }
+                assert!(Instant::now() < deadline && waveforms.loads().is_some());
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!((arrived.song, arrived.onsets.is_some()), (5, with_onsets));
+        }
     }
 
     /// The loader's thread is gone, although nobody waited for it.
@@ -1460,7 +1571,7 @@ mod tests {
     #[test]
     fn a_thread_that_dies_is_a_failure() {
         let (sender, result) = mpsc::channel();
-        let mut loader = Loader { run: Some(Run { song: 7, halt: Halt::default(), result }) };
+        let mut loader = Loader { run: Some(Run { song: 7, halt: Halt::default(), reads: Arc::default(), result }) };
         assert!(loader.take().is_none());
         drop(sender);
         assert!(matches!(loader.take(), Some(Loaded::Failed { song: 7, is_lost: false })));
@@ -1478,7 +1589,7 @@ mod tests {
     fn a_stop_ends_it_soon() {
         for (url, asked, _gone) in silent_servers() {
             let mut loader = Loader::default();
-            loader.load(7, Source::File(url), None, 10.0);
+            loader.load(7, Source::File(url), None, 10.0, false);
             asked.recv_timeout(Duration::from_secs(20)).unwrap();
             let halt = loader.run.as_ref().unwrap().halt.clone();
             let began = Instant::now();
@@ -1495,7 +1606,7 @@ mod tests {
         for is_dropped in [false, true] {
             for (url, asked, gone) in silent_servers() {
                 let mut loader = Loader::default();
-                loader.load(7, Source::File(url), None, 10.0);
+                loader.load(7, Source::File(url), None, 10.0, false);
                 asked.recv_timeout(Duration::from_secs(20)).unwrap();
                 assert!(gone.try_recv().is_err());
                 if is_dropped {
@@ -1516,7 +1627,7 @@ mod tests {
             waveforms.not_answered(song, true, false);
         };
         let load = |waveforms: &mut Waveforms, is_local| {
-            waveforms.load(5, StreamInfo { source: served(audio::test_wav(8000, 1.0)), ..StreamInfo::default() }, 1.0);
+            waveforms.load(5, StreamInfo { source: served(audio::test_wav(8000, 1.0)), ..StreamInfo::default() }, 1.0, false);
             waveforms.is_local = is_local;
             let deadline = Instant::now() + Duration::from_secs(60);
             while waveforms.take(false).is_none() {
@@ -1549,7 +1660,7 @@ mod tests {
         // the packets have begun, and their index does not come
         let (url, asked, gone) = audio::test_silent_server(Some((file.len(), file[..200_000].to_vec())));
         let mut loader = Loader::default();
-        loader.load(7, Source::File(url), None, 139.0);
+        loader.load(7, Source::File(url), None, 139.0, false);
         asked.recv_timeout(Duration::from_secs(20)).unwrap();
         asked.recv_timeout(Duration::from_secs(20)).expect("a second try");
         assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()), "the first one is over");
@@ -1557,6 +1668,39 @@ mod tests {
         loader.stop();
         assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()));
         assert_ends_soon(&halt);
+    }
+
+    #[test]
+    fn what_still_downloads_has_not_arrived() {
+        let file = audio::test_wav(30, 300.0);
+        let (url, ..) = audio::test_silent_server(Some((file.len(), file[..file.len() / 2].to_vec())));
+        let mut loader = Loader::default();
+        loader.load(7, Source::File(url), None, 30.0, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !loader.run.as_ref().unwrap().reads.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "no packet came");
+            std::thread::yield_now();
+        }
+        assert!(!loader.has_arrived());
+    }
+
+    #[test]
+    fn what_has_arrived_is_not_fetched_again() {
+        // its index is at its end, so the first try reads all of it for nothing
+        let (url, requests) = audio::test_server(Arc::new(audio::test_mp4(3000, 3200, true, true)), true);
+        let requests = move || requests.load(std::sync::atomic::Ordering::Relaxed);
+        let mut loader = Loader::default();
+        loader.load(7, Source::File(url), None, 139.0, false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut when_arrived = None;
+        while loader.take().is_none() {
+            assert!(Instant::now() < deadline, "nothing came");
+            if loader.has_arrived() {
+                when_arrived.get_or_insert_with(&requests);
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(when_arrived, Some(requests()));
     }
 
     #[test]
@@ -1576,14 +1720,14 @@ mod tests {
     #[test]
     fn a_result_nobody_has_taken_goes_with_the_stop() {
         let mut loader = Loader::default();
-        loader.load(7, served(audio::test_wav(44_100, 1.0)), None, 1.0);
+        loader.load(7, served(audio::test_wav(44_100, 1.0)), None, 1.0, false);
         assert_ends_soon(&loader.run.as_ref().unwrap().halt);
         loader.stop();
         assert!(loader.take().is_none());
 
-        loader.load(7, served(audio::test_wav(44_100, 1.0)), None, 1.0);
+        loader.load(7, served(audio::test_wav(44_100, 1.0)), None, 1.0, false);
         assert_ends_soon(&loader.run.as_ref().unwrap().halt);
-        loader.load(8, served(audio::test_wav(44_100, 2.0)), None, 2.0);
+        loader.load(8, served(audio::test_wav(44_100, 2.0)), None, 2.0, false);
         assert_eq!(done(wait_for(&mut loader)).0, 8);
         assert!(loader.take().is_none());
     }
@@ -1592,11 +1736,11 @@ mod tests {
     fn a_new_song_replaces_the_one_loading() {
         for (url, asked, gone) in silent_servers() {
             let mut loader = Loader::default();
-            loader.load(7, Source::File(url), None, 10.0);
+            loader.load(7, Source::File(url), None, 10.0, false);
             asked.recv_timeout(Duration::from_secs(20)).unwrap();
             let halt = loader.run.as_ref().unwrap().halt.clone();
             let began = Instant::now();
-            loader.load(8, served(audio::test_wav(44_100, 2.0)), None, 2.0);
+            loader.load(8, served(audio::test_wav(44_100, 2.0)), None, 2.0, false);
             assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
             assert_eq!(loader.song(), Some(8));
             let (song, values) = done(wait_for(&mut loader));
@@ -1640,12 +1784,14 @@ mod tests {
             Duration::from_nanos(stat.split(' ').next().unwrap().parse().unwrap())
         }
         let source = served(audio::test_wav(44_100, 20.0));
-        let (began, before) = (Instant::now(), used());
-        while used() - before < Duration::from_millis(50) {
-            assert!(whole_song(&source, None, 20.0, &Halt::default()).is_ok());
+        for with_onsets in [false, true] {
+            let (began, before) = (Instant::now(), used());
+            while used() - before < Duration::from_millis(50) {
+                assert!(whole_song(&source, None, 20.0, with_onsets, &Halt::default(), &AtomicBool::default()).is_ok());
+            }
+            let (used, wall) = (used() - before, began.elapsed());
+            assert!(used.as_secs_f64() <= 0.4 * wall.as_secs_f64(), "{used:?} of {wall:?} with onsets: {with_onsets}");
         }
-        let (used, wall) = (used() - before, began.elapsed());
-        assert!(used.as_secs_f64() <= 0.4 * wall.as_secs_f64(), "{used:?} of {wall:?}");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 mod elsewhere;
 mod eq_view;
+mod heard;
 mod jam;
 mod jam_view;
 mod pieces;
@@ -404,8 +405,7 @@ pub struct App {
     playing: bool,
     finished: bool,
     position: f64,
-    /// When `position` was last set: the engine reports every 200 ms, the lyrics want smooth time.
-    position_at: Instant,
+    heard: heard::Heard,
     duration: f64,
     now_quality: String,
     /// Track whose stream is being resolved and loaded (rapid skips drop older ones).
@@ -504,6 +504,7 @@ pub struct App {
     sight: Sight,
     /// When the last frame began.
     frame_at: Instant,
+    screen_gap: sight::ScreenGap,
     /// When the window was hidden last.
     hidden_at: Instant,
     /// Quit for real, even with "close to tray".
@@ -515,6 +516,16 @@ pub struct App {
     now_open: bool,
     now_tab: NowTab,
     info_for: Option<u64>,
+    /// The song whose lyrics were needed since the last tick, and by what.
+    lyrics_needed: Option<(u64, pieces::Reader)>,
+    /// What TIDAL has answered for `info_for`.
+    tidal_lyrics: Option<Lyrics>,
+    /// The request failed, and `tidal_lyrics` are empty for that reason.
+    has_tidal_failed: bool,
+    words: crate::words::Book,
+    /// The song that `lyrics` belong to, and whose they are. `None` as long as there are none.
+    shown: Option<(u64, crate::words::Shown)>,
+    /// What every view shows. Changed by [`App::show_lyrics`].
     lyrics: Option<Lyrics>,
     /// Raised with every change of `lyrics`: a song can get a second answer.
     lyrics_rev: u64,
@@ -748,7 +759,7 @@ impl App {
             playing: false,
             finished: false,
             position: 0.0,
-            position_at: Instant::now(),
+            heard: heard::Heard::default(),
             duration: 0.0,
             now_quality: String::new(),
             loading: None,
@@ -795,6 +806,11 @@ impl App {
             now_open: false,
             now_tab: NowTab::Lyrics,
             info_for: None,
+            lyrics_needed: None,
+            tidal_lyrics: None,
+            has_tidal_failed: false,
+            words: crate::words::Book::default(),
+            shown: None,
             lyrics: None,
             lyrics_rev: 0,
             credits: None,
@@ -831,6 +847,7 @@ impl App {
             minimized: sight::Minimized::default(),
             sight: Sight::Full,
             frame_at: Instant::now(),
+            screen_gap: sight::ScreenGap::default(),
             hidden_at: Instant::now(),
             quitting: false,
             sys_sent: None,
@@ -1137,8 +1154,12 @@ impl App {
                 }
                 Ev::Lyrics { track_id, lyrics } => {
                     if self.info_for == Some(track_id) {
-                        self.lyrics = Some(lyrics);
-                        self.lyrics_rev += 1;
+                        self.tidal_lyrics_arrived(lyrics);
+                    }
+                }
+                Ev::WordLyrics { track_id, answer } => {
+                    if self.cfg.word_lyrics && self.user.is_some() {
+                        self.words.answered(track_id, answer);
                     }
                 }
                 Ev::Credits { track_id, groups } => {
@@ -1283,8 +1304,7 @@ impl App {
                     }
                     self.current = Some(*track);
                     self.duration = duration;
-                    self.position = 0.0;
-                    self.position_at = Instant::now();
+                    self.place_at(0.0);
                     self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
@@ -1304,8 +1324,7 @@ impl App {
                     }
                     let start = sought.unwrap_or(start);
                     if start > 0.0 {
-                        self.position = start;
-                        self.position_at = Instant::now();
+                        self.place_at(start);
                         if self.jam.is_none() {
                             self.cfg.last_position = start;
                         }
@@ -1335,8 +1354,9 @@ impl App {
                         }
                     }
                     if !self.scrubbing && self.loading.is_none() {
+                        self.heard.follow(self.position);
+                        self.heard.report(position, Instant::now());
                         self.position = position;
-                        self.position_at = Instant::now();
                         // the engine only reports while it plays: the button must say so too (in a
                         // jam it shows the room's state)
                         if !self.playing && !self.finished && self.jam.is_none() {
@@ -1359,7 +1379,10 @@ impl App {
                 AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
                 AudioEv::Fed { is_fed, ran_short } => self.supply_changed(is_fed, ran_short),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
-                AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
+                AudioEv::Timing { position, audible_at } => {
+                    self.heard.date(position, audible_at);
+                    self.jam_timing(position, audible_at);
+                }
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
                 // in a jam the room says when a song is over
                 AudioEv::Ended if self.in_jam() => self.jam_ended(false),
@@ -1497,8 +1520,7 @@ impl App {
     fn wait_for_play(&mut self, at: f64) {
         self.net.send(Cmd::DropClaim);
         self.resume = self.current.as_ref().map(|track| (track.id, at));
-        self.position = at;
-        self.position_at = Instant::now();
+        self.place_at(at);
         if self.jam.is_none() {
             self.cfg.last_position = at;
             self.dirty = true;
@@ -1654,6 +1676,7 @@ impl App {
                 self.toast("Downloading".into());
             }
             TrackAction::RemoveFromPlaylist(index) => self.remove_from_open_playlist(&track, index),
+            TrackAction::WordLyrics { track_id, is_on } => self.set_word_lyrics(track_id, is_on),
             TrackAction::Download(false) => {
                 if self.downloads.forget_track(track.id) {
                     self.toast("It stays downloaded: a downloaded album or playlist holds it".into());
@@ -1912,8 +1935,7 @@ impl App {
         }
         self.current = Some(track.clone());
         // a song that is picked up again shows its old position while it loads, not 0:00
-        self.position = self.start_seek.unwrap_or(0.0);
-        self.position_at = Instant::now();
+        self.place_at(self.start_seek.unwrap_or(0.0));
         self.forget_seek();
         self.duration = f64::from(track.duration);
         if self.jam.is_none() {
@@ -2245,6 +2267,11 @@ impl App {
         }
     }
 
+    fn place_at(&mut self, position: f64) {
+        self.position = position;
+        self.heard.put(position);
+    }
+
     fn seek(&mut self, pos: f64) {
         self.note_seek(pos);
         if self.in_jam() {
@@ -2256,8 +2283,7 @@ impl App {
         for (_, at) in self.resume.iter_mut().chain(&mut self.broken) {
             *at = pos;
         }
-        self.position = pos;
-        self.position_at = Instant::now();
+        self.place_at(pos);
         self.cfg.last_position = pos;
         self.dirty = true;
         self.sys_dirty = true;
@@ -2327,6 +2353,9 @@ impl App {
         }
         if pressed(Modifiers::NONE, Key::M) {
             self.toggle_mute();
+        }
+        if pressed(Modifiers::NONE, Key::W) {
+            self.toggle_word_lyrics();
         }
         if !shows_view {
             return;
@@ -2678,7 +2707,7 @@ impl App {
             self.request_cover(&url);
         }
         // at most one cover in a frame, and that of the song that plays goes first
-        if self.has_duo() && !self.ensure_wallpaper() && self.frame_at.elapsed() < SYNC_DECODE_TIME {
+        if self.has_duo() && !self.ensure_wallpaper() && self.frame_at.elapsed() < self.decode_time() {
             self.learn_next_colors(|url| {
                 // the demo keeps no covers on the disk
                 #[cfg(debug_assertions)]
@@ -2764,7 +2793,7 @@ impl App {
         }
         // Covers already on disk are decoded right away (a few per frame) so
         // they are there on the first frame instead of popping in later.
-        if self.sync_budget > 0 && self.frame_at.elapsed() < SYNC_DECODE_TIME && !self.requested.contains(url) {
+        if self.sync_budget > 0 && self.frame_at.elapsed() < self.decode_time() && !self.requested.contains(url) {
             if let Some(bytes) = crate::net::cached_cover(url) {
                 if let Some(rgba) = crate::net::decode_cover(&bytes) {
                     self.sync_budget -= 1;
@@ -3221,6 +3250,7 @@ impl App {
             self.quit();
         }
         self.load_waveforms();
+        self.choose_lyrics();
         self.maybe_save();
     }
 
@@ -3700,7 +3730,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, rows: self.rows };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -4393,7 +4423,7 @@ impl App {
         for (pos, &i) in rows.iter().enumerate() {
             let Some(track) = open.tracks.get(i) else { continue };
             let is_current = current_id == Some(track.id);
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: own.then_some(i), rows: self.rows };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), rows: self.rows };
             let resp = track_row(ui, &self.textures, pos + 1, track, is_current, &mut want, &ctx, &mut menu_action);
             if resp.clicked() {
                 play = Some(pos);
@@ -4855,7 +4885,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, rows: self.rows };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -5201,6 +5231,7 @@ impl eframe::App for Window<'_> {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.await_screen(input, on_wayland());
         self.fonts.limit_texture(input);
         #[cfg(debug_assertions)]
         shot_clicks(input);
@@ -5248,12 +5279,10 @@ impl App {
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
-        std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
         self.front = None;
         self.stage.begin_frame(self.sight);
-        self.frame_at = Instant::now();
         self.find_sight(ctx);
-        ui::set_least_gap(ctx, Duration::ZERO);
+        ui::set_least_gap(ctx, self.glide_gap(self.now_open));
         self.textures.next_frame();
         self.blur_tex.next_frame();
         #[cfg(debug_assertions)]
@@ -5393,12 +5422,12 @@ impl App {
         let view = self.shown_view(&design);
         let has_flood = self.user.is_some() && self.has_flood(view.background);
         if has_flood {
-            ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
+            ui::set_least_gap(ctx, self.pace(false, true));
         }
         let has_stage = self.draws_detail() && pieces::has_stage(view, ctx.screen_rect().width());
         self.stage.is_open = has_stage;
         if has_stage || self.stage.opening.moves() {
-            ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
+            ui::set_least_gap(ctx, self.pace(true, true));
         }
         let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
@@ -5513,8 +5542,8 @@ impl App {
             500
         };
         let interval = Duration::from_millis(interval);
-        let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
-        let of_stage = has_stage.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
+        let of_flood = self.flooded.moves.take().map(|moves| self.pace(false, moves || moving));
+        let of_stage = has_stage.then(|| self.pace(true, self.stage.moves || moving));
         ui::repaint_in(ctx, [of_flood, of_stage, of_timeline].into_iter().flatten().fold(interval, Duration::min));
         if self.is_opening(ctx) {
             ui::repaint_in(ctx, Duration::ZERO);
@@ -5533,9 +5562,6 @@ const HOVER_PREPARE: Duration = Duration::from_millis(150);
 /// A prepared stream address is kept a minute; prepare a song again after that.
 const PREPARED_AGAIN: Duration = Duration::from_secs(50);
 const HOVERED_TRACK: &str = "oxytide-hovered-track";
-/// Covers on disk are decoded in the frame (no pop-in) only while the frame has not taken this long;
-/// the rest come from the network worker's threads.
-const SYNC_DECODE_TIME: Duration = Duration::from_millis(6);
 /// How many seconds a view with a flood takes for colours that were not known when their song started.
 const LATE_COLORS: f32 = 0.3;
 /// Blurred backdrops kept: the current one, the one fading out and a few for going back.
@@ -5688,6 +5714,7 @@ enum TrackAction {
     Download(bool),
     /// Take it out of the open playlist, at this place in it.
     RemoveFromPlaylist(usize),
+    WordLyrics { track_id: u64, is_on: bool },
 }
 
 struct TrackCtx<'a> {
@@ -5697,6 +5724,9 @@ struct TrackCtx<'a> {
     bars: [f32; VIZ_BARS],
     downloads: &'a crate::download::Downloads,
     offline: bool,
+    /// The songs for which LRCLIB's lyrics are switched off, and the one that shows them.
+    lrclib_off: &'a [u64],
+    lrclib_shown: Option<u64>,
     /// The row's place in the open playlist, when it is one of the user's own (it can be taken out).
     remove_at: Option<usize>,
     rows: Rows,
@@ -5880,6 +5910,13 @@ fn track_menu(
         let (icon, label) = if kept { (icons::TRASH, "Remove download") } else { (icons::DOWNLOAD_SIMPLE, "Download") };
         if ui.button(item(icon, label)).clicked() {
             *action = Some((track.clone(), TrackAction::Download(!kept)));
+            ui.close_menu();
+        }
+    }
+    if let Some(is_on) = pieces::word_lyrics_switch(track.id, ctx.lrclib_off, ctx.lrclib_shown) {
+        let (icon, label) = if is_on { (icons::SUBTITLES, "Use LRCLIB lyrics for this song") } else { (icons::SUBTITLES_SLASH, "Hide LRCLIB lyrics for this song") };
+        if ui.button(item(icon, label)).clicked() {
+            *action = Some((track.clone(), TrackAction::WordLyrics { track_id: track.id, is_on }));
             ui.close_menu();
         }
     }
@@ -7121,8 +7158,7 @@ mod debug_shot {
                     self.queue_index = (self.queue_index + self.shot.skip_by).min(self.queue.len() - 1);
                     let track = self.queue[self.queue_index].clone();
                     self.duration = f64::from(track.duration);
-                    self.position = 0.0;
-                    self.position_at = Instant::now();
+                    self.place_at(0.0);
                     self.current = Some(track);
                     self.cover_flood_secs = 3.0;
                     self.track_changed = Instant::now();
@@ -8715,7 +8751,7 @@ mod tests {
             .collect();
         let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
         let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
-        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, remove_at: None, rows: Rows::Text };
+        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, rows: Rows::Text };
         let ctx = egui::Context::default();
         ui::setup_fonts(&ctx);
         let draw = |offset: f32| {

@@ -917,7 +917,7 @@ mod tests {
         for _ in 0..2 {
             press_f(&mut test);
             let drawn = test.frame(vec![]);
-            assert!((0.016..0.04).contains(&drawn.repaint.as_secs_f32()), "sixty times a second: {:?}", drawn.repaint);
+            assert_eq!(drawn.repaint, std::time::Duration::ZERO, "as often as the screen shows it");
             to_the_end(&mut test);
             test.app.flooded.painter.set_state(State::Works);
             let drawn = frames(&mut test, 240);

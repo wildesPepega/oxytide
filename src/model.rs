@@ -276,7 +276,7 @@ pub struct ImportTrack {
 }
 
 /// Song lyrics; `synced` holds (seconds, line) pairs when timestamps exist.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Lyrics {
     pub plain: String,
     pub synced: Vec<(f64, String)>,

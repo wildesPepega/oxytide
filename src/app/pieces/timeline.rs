@@ -15,7 +15,6 @@ use eframe::egui::{
 use super::ribbon::{self, Places};
 use super::stage::{Goal, Grab, Scene};
 use super::Want;
-use crate::app::sight::pace;
 use crate::app::App;
 use crate::envelope::Envelope;
 use crate::lyrics::{active_line, ribbon_at, smoothstep};
@@ -58,8 +57,8 @@ const NOTCH: f32 = 100.0;
 /// The end of a song is no place to start it from.
 const BEFORE_END: f64 = 0.5;
 
-/// The seconds between two frames while nothing moves but the song.
-const FRAME_GAPS: RangeInclusive<f32> = 1.0 / 60.0..=0.25;
+/// The most seconds between two frames while nothing moves but the song.
+const FRAME_GAP: f32 = 0.25;
 
 fn labels() -> [&'static str; 3] {
     LEVELS.map(|(label, _)| label)
@@ -240,7 +239,7 @@ impl App {
             playhead,
             comes_from: self.stage.opening.playhead().map(|(front, share)| (front - area.left(), share)),
         };
-        self.stage.moves |= self.stage.view.step(ui::glide_time(ctx), &now, &axis, zooms);
+        self.stage.moves |= self.stage.view.step(ui::glide_time(ctx), &now, &axis, zooms) || self.stage.fade.is_under_way();
         self.stage.scene = Some(Scene { axis, now, zooms, area, has_relief });
     }
 
@@ -321,8 +320,7 @@ impl App {
         let scene = self.stage.scene.as_ref().filter(|_| self.runs())?;
         let shows_lyrics = scene.now.has_lyrics && self.stage.view.nearness(scene.zooms) > LYRICS_SEEN.0;
         let per_pixel = if shows_lyrics { 0.0 } else { 1.0 / (self.stage.view.points_per_second() * ctx.pixels_per_point()) };
-        let gap = per_pixel.max(*FRAME_GAPS.start()).min(*FRAME_GAPS.end());
-        Some(Duration::from_secs_f32(gap).max(pace(self.sight, true, true)))
+        Some(Duration::from_secs_f32(per_pixel.min(FRAME_GAP)).max(self.pace(true, true)))
     }
 
     pub(super) fn piece_levels(&mut self, ui: &mut egui::Ui) {
@@ -358,6 +356,9 @@ impl App {
             if scene.has_relief && lyrics > 0.0 {
                 let band = Rect::from_x_y_ranges(scene.area.x_range(), Rangef::new(bounds.middle - bounds.half, bounds.middle + bounds.half));
                 ui.painter().rect_filled(band, 0.0, inks.shade.gamma_multiply(lyrics));
+            }
+            if lyrics > 0.0 && self.stage.ribbon.has_lyrics() {
+                self.stage.fade.note_drawn();
             }
             self.draw_songs(ui.painter(), &scene, &bounds, &inks);
             self.draw_lyrics(ui.painter(), &scene, &bounds, &inks);
@@ -529,7 +530,7 @@ impl App {
 
     fn draw_lyrics(&self, painter: &Painter, scene: &Scene, bounds: &Bounds, inks: &Inks) {
         let Bounds { area, middle, playhead, nearness, .. } = *bounds;
-        let opacity = smoothstep(LYRICS_SEEN.0, LYRICS_SEEN.1, nearness);
+        let opacity = smoothstep(LYRICS_SEEN.0, LYRICS_SEEN.1, nearness) * self.stage.fade.opacity();
         if opacity <= 0.0 {
             return;
         }
@@ -541,10 +542,14 @@ impl App {
         match &ribbon.places {
             Places::Lines(starts) => {
                 let lines = &self.lyrics_view.lines;
-                let origin = playhead + BEFORE_LINE - ribbon_at(lines, starts, time, ribbon.font);
+                let (from, to, part) = ribbon_at(lines, starts, time, ribbon.font);
                 let active = active_line(lines, time);
+                let pixels = painter.pixels_per_point();
                 for (i, (text, (start, width))) in ribbon.texts.iter().zip(starts.iter().zip(&ribbon.widths)).enumerate() {
-                    if !shown(origin + start, width * ribbon.font) {
+                    // a line rests on whole pixels, so that it is sharp, and glides from there to there
+                    let [here, there] = [from, to].map(|run| (playhead + BEFORE_LINE - run + start).round_to_pixels(pixels));
+                    let x = egui::lerp(here..=there, part);
+                    if !shown(x, width * ribbon.font) {
                         continue;
                     }
                     let color = match active {
@@ -552,8 +557,14 @@ impl App {
                         Some(active) if i < active => inks.text.gamma_multiply(0.28 * opacity),
                         _ => inks.text.gamma_multiply(0.5 * opacity),
                     };
-                    let at = pos2(origin + start, middle + 0.34 * ribbon.font).round_to_pixels(painter.pixels_per_point());
-                    draw_text(painter, lay_out(painter, text, font.clone()), at, color);
+                    let galley = lay_out(painter, text, font.clone());
+                    let y = (middle + 0.34 * ribbon.font).round_to_pixels(pixels);
+                    if x == here || x == there {
+                        draw_text(painter, galley, pos2(x, y), color);
+                    } else {
+                        let above = baseline(&galley).unwrap_or(0.0);
+                        draw_scaled(painter, &galley, pos2(x, (y - above).round_to_pixels(pixels) + above), Vec2::splat(1.0), color);
+                    }
                 }
             }
             Places::Words { places, zoom } => {
@@ -654,7 +665,7 @@ fn wheel(event: &Event, page: f32) -> f32 {
 #[cfg(test)]
 pub mod tests {
     use std::sync::mpsc::{Receiver, Sender};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use eframe::egui::{pos2, vec2, Color32, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, Vec2};
 
@@ -674,6 +685,7 @@ pub mod tests {
     use crate::theme::read::read;
     use crate::timeline::{Level, Wish};
     use crate::ui::icons;
+    use crate::words::tests::{curve, starts as word_starts, with_words};
 
     pub const VIEW: &str = "padding = 0\ncolumns = [\"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\", \"60\"]\nrow_gap = 0\nlayout = \"\"\"\nlevels\nrelief\ntimeline\ntabs\n\"\"\"\n[detail.tabs]\nstyle = \"drawer\"\n";
     const ALONE: &str = "padding = 0\ncolumns = [\"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\"]\nrow_gap = 0\nlayout = \"\"\"\nlevels\ntitle\ntimeline\n\"\"\"\n";
@@ -757,7 +769,7 @@ pub mod tests {
     }
 
     fn answer(test: &mut TestApp, track_id: u64, lyrics: Lyrics) {
-        test.events.send(Ev::Lyrics { track_id, lyrics }).unwrap();
+        test.events.send(Ev::Lyrics { track_id, lyrics: Some(lyrics) }).unwrap();
         test.frame(vec![]);
     }
 
@@ -897,7 +909,7 @@ pub mod tests {
     fn a_gapless_change_moves_on_without_a_jump() {
         let mut test = on(Some(Level::Song), VIEW);
         let (_asked, events) = listen(&mut test);
-        (test.app.position, test.app.position_at, test.app.playing) = (200.0, Instant::now(), true);
+        (test.app.position, test.app.playing) = (200.0, true);
         frames(&mut test, 200);
         let before = (playhead(&test), at(&test, 200.0).x);
         test.app.preload = Some((2, None, 3));
@@ -1011,7 +1023,7 @@ pub mod tests {
     fn a_late_report_does_not_take_the_playhead_back() {
         let mut test = on(Some(Level::Song), VIEW);
         let (_asked, events) = listen(&mut test);
-        (test.app.playing, test.app.position_at) = (true, Instant::now());
+        test.app.playing = true;
         let place = at(&test, 130.0);
         test.click(place);
         // the player reports the very place that it was sent to first
@@ -1027,6 +1039,21 @@ pub mod tests {
                 last = time;
             }
         }
+    }
+
+    #[test]
+    fn the_playhead_is_where_the_ear_is() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (_asked, events) = listen(&mut test);
+        test.app.playing = true;
+        let audible_at = std::time::Instant::now() + Duration::from_secs(2);
+        events.send(AudioEv::Timing { position: 110.0, audible_at }).unwrap();
+        events.send(AudioEv::Progress { position: 110.0, duration: 200.0 }).unwrap();
+        test.frame(vec![]);
+        let time = scene(&test).now.time;
+        let heard = 110.0 - (audible_at - test.app.frame_at).as_secs_f64();
+        assert!((time - heard).abs() < 1e-3, "{time}, {heard} is heard");
+        assert_eq!(test.app.position, 110.0);
     }
 
     fn starts(asked: &Receiver<AudioCmd>) -> Vec<f64> {
@@ -1280,7 +1307,7 @@ pub mod tests {
     fn the_lyrics_level_is_greyed_out_without_timed_lyrics() {
         let mut test = on(None, VIEW);
         answer(&mut test, 2, Lyrics { plain: "Only words".into(), ..Lyrics::default() });
-        let drawn = frames(&mut test, 3);
+        let drawn = frames(&mut test, 30);
         let places = drawn.texts("Lyrics");
         assert_eq!((places.len(), drawn.texts("Text").len()), (1, 1), "the tab has another name");
         test.click(places[0].center());
@@ -1319,15 +1346,45 @@ pub mod tests {
         let mut test = on(None, VIEW);
         let words = Lyrics { word_times: vec![vec![(90.0, 90.5), (100.0, 100.6), (102.0, 103.0)]], plain: String::new(), synced: vec![(90.0, "one two three".into())] };
         answer(&mut test, 2, words);
-        test.app.position = 100.06;
+        test.app.position = 100.0;
         let drawn = frames(&mut test, 300);
         let left = drawn.texts("two")[0].left() - playhead(&test);
         assert!((-1.0..6.0).contains(&left), "{left}");
         assert!(drawn.texts("three")[0].left() > playhead(&test) + 200.0);
-        test.app.position = 100.36;
+        test.app.position = 100.3;
         let inks = inks(&frames(&mut test, 100), "two");
         assert_eq!(inks.len(), 2, "the part that was sung and the rest");
         assert_ne!(inks[0].1, inks[1].1);
+    }
+
+    #[test]
+    fn a_line_glides_between_the_pixels_and_stands_on_them() {
+        let mut test = on(Some(Level::Lyrics), VIEW);
+        test.app.playing = false;
+        answer(&mut test, 2, timed(&[(100.0, "Delta"), (104.0, "Omega")]));
+        test.app.position = 102.0;
+        frames(&mut test, 300);
+        // where the text lies, and whether egui puts it on whole pixels
+        let mut omega = |position: f64, count: usize| {
+            test.app.position = position;
+            let drawn = frames(&mut test, count);
+            let shape = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(shape) if shape.galley.text() == "Omega" => Some(shape.clone()),
+                _ => None,
+            });
+            let shape = shape.expect("the line is not there");
+            let is_whole = shape.pos != Pos2::ZERO;
+            (shape.pos.round_to_pixels(1.0) + shape.galley.mesh_bounds.min.to_vec2(), is_whole)
+        };
+        let (to, from) = (omega(104.5, 300), omega(104.0 - 0.45, 300));
+        assert!(from.1 && to.1, "it stands and is sharp");
+        assert!(from.0.x - to.0.x > 50.0, "{from:?} {to:?}");
+        let glide: Vec<Pos2> = (1..108).map(|frame| omega(104.0 - 0.45 + f64::from(frame) / 240.0, 1).0).collect();
+        let all = [&[from.0][..], &glide[..], &[to.0][..]].concat();
+        assert!(all.windows(2).all(|pair| pair[1].x < pair[0].x), "a frame shows no movement: {all:?}");
+        let [first, last] = [all[0].x - all[1].x, all[107].x - all[108].x];
+        assert!(first < 0.2 && last < 0.2, "it snaps by {first} and {last}");
+        assert!(all.iter().all(|at| (at.y - to.0.y).abs() < 1e-3), "it moves up or down");
     }
 
     #[test]
@@ -1337,8 +1394,8 @@ pub mod tests {
             (test.app.cfg.lyric_offset_ms, test.app.position) = (offset, position);
             inks(&frames(&mut test, 100), "Beta")[0].1 == look().accent
         };
-        assert_eq!([is_sung(0, 99.05), is_sung(0, 99.07)], [false, true]);
-        assert_eq!([is_sung(500, 98.55), is_sung(500, 98.57)], [false, true]);
+        assert_eq!([is_sung(0, 98.99), is_sung(0, 99.01)], [false, true]);
+        assert_eq!([is_sung(500, 98.49), is_sung(500, 98.51)], [false, true]);
     }
 
     #[test]
@@ -1422,7 +1479,6 @@ pub mod tests {
                 test.app.envelopes.put(2, f64::from(heard), &[value(0.02); 100]);
                 heard += 1;
             }
-            test.app.position_at = Instant::now();
             let drawn = test.frame(vec![]);
             let bars = strips(&drawn).into_iter().map(|(rect, _)| rect).filter(|rect| rect.height() < 240.0 && rect.width() < 4.0 && (rect.center().y - y).abs() < 0.6);
             let highest = bars.map(|bar| bar.height()).fold(0.0, f32::max);
@@ -1732,7 +1788,7 @@ pub mod tests {
         let mut repaint = |level| {
             test.app.stage.view.wish(Wish::Level(level));
             frames(&mut test, 400);
-            (0..5).map(|_| { test.app.position_at = Instant::now(); test.frame(vec![]).repaint }).max().unwrap().as_secs_f32()
+            (0..5).map(|_| test.frame(vec![]).repaint).max().unwrap().as_secs_f32()
         };
         let [queue, song, lyrics] = [Level::Queue, Level::Song, Level::Lyrics].map(&mut repaint);
         assert!((queue - 0.25).abs() < 0.002, "{queue}");
@@ -1769,5 +1825,173 @@ pub mod tests {
                 assert!(test.app.position.is_finite());
             }
         }
+    }
+
+    /// TIDAL's lines for the words of [`with_words`], from the fifth on, so that the column has other places for them.
+    fn of_tidal(mark: &str) -> Lyrics {
+        let synced = word_starts().into_iter().enumerate().skip(4).map(|(i, start)| (start, format!("Line{i}{mark}"))).collect();
+        Lyrics { word_times: Vec::new(), plain: String::new(), synced }
+    }
+
+    /// Paused 10 s into the song with TIDAL's lines, everything at rest on this level.
+    fn showing_tidal(level: Level) -> TestApp {
+        let mut test = on(Some(level), VIEW);
+        (test.app.cfg.word_lyrics, test.app.position) = (true, 10.0);
+        answer(&mut test, 2, of_tidal(""));
+        frames(&mut test, 400);
+        test
+    }
+
+    fn lrclib_has_words(test: &mut TestApp) {
+        test.app.words.answered(2, with_words(true));
+        test.app.words.put_curve(2, curve());
+    }
+
+    fn tidal_answers_again(test: &mut TestApp) {
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(of_tidal("b")) }).unwrap();
+    }
+
+    /// The strongest lyrics that were painted: 1 for the sung ones at rest, 0 without any.
+    fn text_opacity(drawn: &Drawn) -> f32 {
+        let texts = drawn.shapes.iter().filter_map(|clipped| if let Shape::Text(shape) = &clipped.shape { Some(shape) } else { None });
+        let lyrics = texts.filter(|shape| shape.galley.text().starts_with("Line") || shape.galley.text().starts_with("Word"));
+        f32::from(lyrics.filter_map(|shape| shape.override_text_color).map(|color| color.a()).max().unwrap_or(0)) / 255.0
+    }
+
+    fn zoom(test: &TestApp) -> f32 {
+        test.app.stage.view.points_per_second().ln()
+    }
+
+    #[test]
+    fn the_text_goes_out_before_it_is_exchanged_and_comes_in_after() {
+        type Trigger = (&'static str, fn(&mut TestApp));
+        let triggers: [Trigger; 2] = [("LRCLIB's words", lrclib_has_words), ("a second answer from TIDAL", tidal_answers_again)];
+        for (what, trigger) in triggers {
+            for motion in [Motion::Full, Motion::Calm] {
+                let mut test = showing_tidal(Level::Lyrics);
+                test.app.cfg.motion = motion;
+                let rest = frames(&mut test, 100);
+                assert!(text_opacity(&rest) == 1.0 && rest.repaint > Duration::from_millis(100), "{what}");
+                let (rev, first_zoom) = (test.app.lyrics_rev, zoom(&test));
+                trigger(&mut test);
+                let seen: Vec<(f32, bool, f32, Duration)> = (0..40)
+                    .map(|_| {
+                        let drawn = test.frame(vec![]);
+                        (text_opacity(&drawn), test.app.lyrics_rev != rev, zoom(&test), drawn.repaint)
+                    })
+                    .collect();
+                let exchanged = seen.iter().position(|(_, is_new, ..)| *is_new).expect("never exchanged");
+                assert_eq!(seen[exchanged].0, 0.0, "{what}: exchanged while it can be seen, {seen:?}");
+                let steps = seen.windows(2).map(|pair| (pair[1].0 - pair[0].0).abs());
+                assert!(steps.chain([1.0 - seen[0].0]).all(|step| step <= 0.12), "{what}: {seen:?}");
+                let is_back = |frame: &(f32, bool, f32, Duration)| frame.0 == 1.0;
+                let back = exchanged + seen[exchanged..].iter().position(is_back).expect("it does not come back");
+                assert!(back < 30 && seen[back..].iter().all(is_back), "{what}: {seen:?}");
+                assert!(seen[1..back].iter().all(|frame| frame.3 < Duration::from_millis(20)), "{what}: {seen:?}");
+                let after = frames(&mut test, 400);
+                assert_eq!((after.repaint, test.app.stage.moves), (rest.repaint, false), "{what}");
+                let way = (zoom(&test) - first_zoom).abs();
+                assert!(what != "LRCLIB's words" || way > 0.1 && !test.app.lyrics.as_ref().unwrap().word_times.is_empty(), "{way}");
+                let zooms: Vec<f32> = [first_zoom].into_iter().chain(seen.iter().map(|frame| frame.2)).collect();
+                assert!(zooms.windows(2).all(|pair| (pair[1] - pair[0]).abs() <= 0.05 * way + 1e-4), "{what}: {zooms:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_column_keeps_its_place_over_an_exchange() {
+        let mut test = showing_tidal(Level::Lyrics);
+        test.app.open_drawer(crate::app::pieces::Drawer::Text);
+        frames(&mut test, 400);
+        let mut places = vec![test.app.drawer_lyrics.scroll()];
+        lrclib_has_words(&mut test);
+        for _ in 0..200 {
+            test.frame(vec![]);
+            places.push(test.app.drawer_lyrics.scroll());
+        }
+        assert!(places.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 42.0), "{places:?}");
+        assert!((places[200] - places[0]).abs() > 100.0, "the sung line is elsewhere: {places:?}");
+    }
+
+    #[test]
+    fn without_lyrics_on_the_timeline_they_are_exchanged_at_once() {
+        let other_level = || showing_tidal(Level::Song);
+        let closed_view = || {
+            let mut test = showing_tidal(Level::Lyrics);
+            test.app.now_open = false;
+            frames(&mut test, 100);
+            test
+        };
+        let no_timeline = || {
+            let mut test = crate::app::pieces::tests::glass();
+            test.app.now_open = true;
+            test.frame(vec![]);
+            answer(&mut test, 2, of_tidal(""));
+            frames(&mut test, 100);
+            test
+        };
+        let designs: [(&str, &dyn Fn() -> TestApp); 3] = [("the song level", &other_level), ("a closed view", &closed_view), ("Glass", &no_timeline)];
+        for (what, design) in designs {
+            let mut test = design();
+            let rev = test.app.lyrics_rev;
+            tidal_answers_again(&mut test);
+            test.frame(vec![]);
+            assert_eq!(test.app.lyrics_rev, rev + 1, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_view_that_closes_during_the_fade_gets_the_new_lyrics_at_once() {
+        let mut test = showing_tidal(Level::Lyrics);
+        let rev = test.app.lyrics_rev;
+        lrclib_has_words(&mut test);
+        frames(&mut test, 4);
+        assert_eq!(test.app.lyrics_rev, rev);
+        test.app.now_open = false;
+        frames(&mut test, 3);
+        assert_eq!(test.app.lyrics_rev, rev + 1);
+    }
+
+    #[test]
+    fn the_old_lyrics_come_back_without_an_exchange_if_they_are_wanted_again() {
+        let mut test = showing_tidal(Level::Lyrics);
+        let rev = test.app.lyrics_rev;
+        lrclib_has_words(&mut test);
+        let mut seen = vec![1.0];
+        seen.extend((0..7).map(|_| text_opacity(&test.frame(vec![]))));
+        assert!((0.3..0.7).contains(&seen[7]), "{seen:?}");
+        test.app.set_word_lyrics(2, false);
+        seen.extend((0..30).map(|_| text_opacity(&test.frame(vec![]))));
+        assert!(seen.windows(2).all(|pair| (pair[1] - pair[0]).abs() <= 0.12), "{seen:?}");
+        assert_eq!((seen.last(), test.app.lyrics_rev), (Some(&1.0), rev), "{seen:?}");
+    }
+
+    #[test]
+    fn a_song_change_ends_the_fade() {
+        let [seen, undisturbed] = [true, false].map(|is_fading| {
+            let mut test = showing_tidal(Level::Lyrics);
+            if is_fading {
+                lrclib_has_words(&mut test);
+            }
+            frames(&mut test, 7);
+            play(&mut test, 3);
+            let mut seen = vec![text_opacity(&test.frame(vec![]))];
+            test.events.send(Ev::Lyrics { track_id: 3, lyrics: Some(of_tidal("")) }).unwrap();
+            seen.extend((0..60).map(|_| text_opacity(&test.frame(vec![]))));
+            seen
+        });
+        assert!(undisturbed.contains(&1.0), "{undisturbed:?}");
+        assert_eq!(seen, undisturbed);
+    }
+
+    #[test]
+    fn the_same_lines_again_change_nothing() {
+        let mut test = showing_tidal(Level::Lyrics);
+        let rev = test.app.lyrics_rev;
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(of_tidal("")) }).unwrap();
+        for _ in 0..30 {
+            assert_eq!(text_opacity(&test.frame(vec![])), 1.0);
+        }
+        assert_eq!(test.app.lyrics_rev, rev);
     }
 }
