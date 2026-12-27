@@ -21,7 +21,7 @@ Rules for builders: `.superpowers/sdd/2026-12-27-word-lyrics/rules.md` (binding,
 
 ## Tasks, models and what the test version shows
 
-One pull request. The user gets a test version after task 6, with the two lists of the spec's section
+One pull request. The user gets a test version after task 5, with the two lists of the spec's section
 "Shows and does not show".
 
 | Task | What | Model, effort |
@@ -34,6 +34,12 @@ One pull request. The user gets a test version after task 6, with the two lists 
 | 6 | Documentation, pictures, CPU against today, the two lists | sonnet, high |
 
 Tasks 1 and 2 do not need each other. 3 needs 1, 4 needs 1 to 3, 5 needs 4.
+
+**Order of work.** Two worktrees: 1 and then 3 in the first, 2 at the same time in the second; the
+commit of 2 is taken over with `git cherry-pick` before 4. The documentation, the scripts and the
+runs of the commit before the branch in task 6 need nothing from 4 and 5 and are done while those
+are built. The user gets the test version as soon as task 5 is reviewed, not after task 6: they try
+it while the rest of task 6 runs.
 
 ## Global Constraints
 
@@ -57,7 +63,8 @@ Tasks 1 and 2 do not need each other. 3 needs 1, 4 needs 1 to 3, 5 needs 4.
   `cargo clippy --workspace --all-targets --locked -- -D warnings`, each with its real exit code.
   After task 6 also `nix flake check -L`.
 - TDD: the failing output and the passing output of each test are written into the task's report.
-  A mutation runs in a throwaway `git worktree add --detach`, never in the working tree.
+  Mutations run through the shared runner (`rules.md`, last section), never in the working tree: the
+  ones a task names and at most five more, all together at the end of the task.
 - A task is green by itself. Code that only a later task calls gets
   `#[cfg_attr(not(test), expect(dead_code, reason = "…"))]`, and the task that uses it removes that.
 - What comes from the net is hostile: no panic, no hang and bounded memory for any bytes.
@@ -535,8 +542,9 @@ streams, and a run under `strace -f -e trace=connect` shows no address but 127.0
   fade, then words that stand on the bursts of the made-up song. With `early.json`: lines stay.
   With the setting off: lines, and no curve in the log. The switch for the song by menu and by W.
   Pictures of each, looked at, in the report.
-- [ ] **Step 2: CPU against the commit before the branch** (`origin/main`), same build settings,
-  quiet machine, each run twice:
+- [ ] **Step 2: CPU against the commit before the branch** (`origin/main`), same build settings, each
+  run twice, 45 minutes in all. The instructions are counted while others build; only the loader's
+  times and the wake-ups need a quiet machine and come last, in one block of at most 15 minutes:
   - the loader's processor time and the time until a song of 275 s is ready, with the setting off
     (must equal today within the spread of two runs) and on. Marks: ready within 15 s at 700 KB/s,
     and the loader at or below a quarter of a core while it works;
