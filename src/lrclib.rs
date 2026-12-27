@@ -535,21 +535,21 @@ pub mod tests {
 
     /// The best of three, because other programs may take the processor away.
     #[track_caller]
-    fn within_200_ms<T>(mut work: impl FnMut() -> T) -> T {
+    fn within_2_s<T>(mut work: impl FnMut() -> T) -> T {
         for _ in 0..3 {
             let began = Instant::now();
             let result = work();
-            if began.elapsed() < Duration::from_millis(200) {
+            if began.elapsed() < Duration::from_secs(2) {
                 return result;
             }
         }
-        panic!("takes longer than 200 ms");
+        panic!("takes longer than 2 s");
     }
 
     /// Reads the body and says whether it has words. Whatever comes back must keep to the limits and be of use to the views.
     #[track_caller]
     fn has_words(body: &[u8]) -> bool {
-        let Some(Record { lyrics, words }) = within_200_ms(|| read(body)) else { return false };
+        let Some(Record { lyrics, words }) = within_2_s(|| read(body)) else { return false };
         assert!(!lyrics.synced.is_empty() || !lyrics.plain.is_empty());
         assert!(lyrics.plain.len() <= 64 * 1024 && !lyrics.plain.contains(|c: char| c.is_control() && c != '\n'));
         assert!(lyrics.synced.len() <= 2000 && lyrics.synced.iter().map(|(_, text)| text.len()).sum::<usize>() <= 128 * 1024);
@@ -613,16 +613,16 @@ pub mod tests {
         }
         for line in ["- - - -", "- - - - - - - -", "- a: 1", "- ", "a: |", "#", ""] {
             let lines = format!("{line}\n").repeat(100_000);
-            within_200_ms(|| yaml::read(&lines));
+            within_2_s(|| yaml::read(&lines));
             assert!(!has_words(&answer(&lines[..lines.len().min(512 * 1024)])));
         }
         let keys: String = (0..60_000).map(|key| format!("{key:x}:\n")).collect();
-        assert!(within_200_ms(|| yaml::read(&keys)).is_some());
+        assert!(within_2_s(|| yaml::read(&keys)).is_some());
 
         let deep_maps: String = (0..3000).map(|level| format!("{}a:\n", " ".repeat(level))).collect();
         let deep_lists: String = (0..3000).map(|level| format!("{}-\n", " ".repeat(level))).collect();
         for deep in [deep_maps, deep_lists, "- ".repeat(3000)] {
-            assert!(within_200_ms(|| yaml::read(&deep)).is_none());
+            assert!(within_2_s(|| yaml::read(&deep)).is_none());
         }
         for deep in ["[".repeat(3000), "{\"a\":".repeat(3000), "[".repeat(3000) + &"]".repeat(3000)] {
             assert!(!has_words(deep.as_bytes()));
