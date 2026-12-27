@@ -631,7 +631,7 @@ pub fn frame_time(ctx: &egui::Context) -> f32 {
 }
 
 /// The seconds since the last frame, for what glides to a goal, asks [`repaint_in`] for the next frame at once
-/// and rests in between. After a rest it is one frame of 1/60 s; egui's `stable_dt` is the whole rest if another
+/// and rests in between. After a rest it is one frame of the screen; egui's `stable_dt` is the whole rest if another
 /// thread woke the window. At most 0.2, because a window without focus may get a frame every 150 ms.
 pub fn glide_time(ctx: &egui::Context) -> f32 {
     let MovedAt(times) = ctx.data(|data| data.get_temp(moved_at_id())).unwrap_or_default();

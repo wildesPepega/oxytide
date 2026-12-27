@@ -667,16 +667,33 @@ does not use them. "Match the interface to the cover" stays and turns
 - New setting *Settings → Appearance → Motion*: **Full** (default) or **Calm**.
   With Calm the flood's front is straight, the relief does not react to the music
   and only turns with the mouse, and the timeline still runs.
-- Full: up to 60 frames per second in the detail view and 30 in the main view.
-  Mouse movement draws at most 60. egui draws on every movement, and in the probe
-  that went up to 144. In a view with the flood the app therefore waits until
-  1/60 second has passed since the last frame, which also limits scrolling and
-  typing there.
-- Calm draws as often as Full, because the straight front still moves on with the
-  song.
-- egui takes 1/60 second off every interval passed to `request_repaint_after`. A
-  helper adds it back, and all timed redraws go through that helper.
-- Window visible but without focus: 30 and 15 frames.
+- Full, in the focused window: whatever moves is drawn as often as its screen
+  refreshes, in every design and view. There is no upper limit. Until 2026-12-27 it
+  was 60 frames a second in the detail view and 30 in the main view, which looked
+  jerky on fast screens. What moves less than a pixel per frame is drawn when it
+  has moved one, and Glass's lyrics column only while it scrolls.
+- Calm: at most 60 in the detail view and 30 for the flood in the main view. The
+  straight front still moves on with the song.
+- Window visible but without focus: at most 60 in the detail view and 30 in the
+  main view, in Calm 30 and 15 for the flood and the relief.
+- On Wayland the compositor sets the pace. A frame begins when the compositor has
+  asked for the next picture (`FrameWatch::wait` in `src/activation.rs`). One
+  picture at most is under way, so a machine that is too slow leaves out frames
+  and queues none, and a window on another screen follows that one's rate.
+- That wait ends after 50 ms, because a window nobody sees gets no answer. Nothing
+  waits again until there is one, so a hidden window holds up the app only once.
+  Until it counts as hidden, 6.9 ms pass between two frames.
+- Elsewhere vsync sets the pace.
+- Rejected: a setting for the frame rate, because nobody should need it; vsync
+  through EGL on Wayland, because it blocks while the window is hidden; and a timer
+  at the monitor's rate, because it drifts against the screen and shows some
+  pictures twice.
+- egui takes its predicted frame time off every interval passed to
+  `request_repaint_after`. A helper adds it back, and all timed redraws go through
+  that helper. The app tells egui the measured time between two pictures of the
+  screen, so the first step of a glide fits the screen too.
+- The relief steps down by the time between frames (22 ms), so a fast screen does
+  not trigger it.
 - Paused, once everything has settled: no animation. The app still wakes up twice
   a second, as today, because `tick()` handles network and audio events there.
 - Window not visible: no animation and no loading of waveforms, only those slow
@@ -932,6 +949,46 @@ fixes.
 Not tried: an integrated graphics card, old OpenGL versions on a graphics card
 (the NVIDIA driver hands out its newest one), and the tray icon itself. The
 window was hidden to the tray and shown again through the app's own calls.
+
+### Even time and the screen's frame rate
+
+Measured on 2026-12-27 on the same machine, in a headless sway at 1440 × 900 with
+500 songs open, real playback into a sound server without a device, and the same
+kind of build as above. Another build was running, with a load of 4 to 38 on 32
+threads, so the per cent of a core are rough. The instructions are not affected.
+Each pair is before → after.
+
+Evenness on the Lyrics level over 18 s:
+
+| Screen | Frames a second | Jumps over 3 ms | Frames backwards | Lyrics against the sound, 1st to 99th percentile |
+|---|---|---|---|---|
+| 60 Hz | 59 → 60 | 88 → 0 | 14 → 0 | −10 to +30 ms → 0 ms |
+| 165 Hz | 59 → 150 | 83 → 0 | 15 → 0 | −9 to +28 ms → −0.2 to +0.3 ms |
+| 240 Hz | 59 → 223 | 87 → 0 | 13 → 0 | −16 to +28 ms → −0.4 to +0.4 ms |
+
+| View, playing | Thousand instructions per frame | Frames a second at 60, 165 and 240 Hz | % of one core at 60, 165 and 240 Hz |
+|---|---|---|---|
+| Lyrics | 1547 → 1536 | 60, 60, 60 → 54, 146, 198 | 3.5, 5.3, 3.6 → 5.7, 7.2, 14.5 |
+| Song | 1698 → 1688 | 60, 59, 60 → 59, 152, 222 | 7.2, 5.6, 5.8 → 6.2, 13.5, 15.1 |
+| Queue | 2990 → 2980 | 60, 60, 60 → 60, 159, 238 | 5.5, 4.2, 4.4 → 4.7, 8.9, 13.1 |
+| Flood's main view | 2237 → 2221 | 30, 30, 30 → 61, 119, 232 | 2.7, 3.3, 3.4 → 4.4, 13.7, 10.3 |
+| Glass's full-screen player | 2423 → 2456 | 144, 144, 144 → 60, 75, 85 | 6.7, 6.5, 6.7 → 3.7, 4.4, 4.6 |
+
+| State, at 240 Hz | Frames a second | % of one core |
+|---|---|---|
+| Lyrics, paused | 2 → 2 | 0.1 → 0.1 |
+| Lyrics, hidden | 2 → 2 | 0.2 → 0.2 |
+| Lyrics, without focus | 30 → 60 | 2.0 → 3.9 |
+| Flood's main view, without focus | 15 → 30 | 1.2 → 2.3 |
+| Lyrics, Calm | 59 → 60 | 4.3 → 5.7 |
+
+Glass drew at up to 144 whether its lyrics column moved or not. It now does so only
+while something moves.
+
+The full 165 and 240 were not reached. The times between frames (16.6, 6.5 and
+4.3 ms) suggest that the headless compositor counts 16, 6 or 4 ms from the last
+picture instead of following a clock, and the other build took its share. How
+evenly the frames arrive on a real screen was not measured.
 
 ## Order of work
 

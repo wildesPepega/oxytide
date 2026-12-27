@@ -877,7 +877,7 @@ mod tests {
             }),
         ];
         for (name, set) in scenes {
-            for (sight, gap) in [(Some(true), 33), (Some(false), 150)] {
+            for (sight, gap) in [(Some(true), 0), (Some(false), 150)] {
                 let mut test = in_blue(flood(WINDOW));
                 test.open_songs(0);
                 test.app.cfg.sidebar_expanded = true;
@@ -902,13 +902,18 @@ mod tests {
         assert!(repaint < Duration::from_millis(20), "in the detail view after it: {repaint:?}");
     }
 
+    /// The least seconds between two frames on a screen with 240 Hz.
+    fn gap(test: &TestApp) -> f64 {
+        test.app.shortest_gap(true, true).as_secs_f64().max(1.0 / 240.0)
+    }
+
     /// Draws for a second as egui does: at each of so many movements of the mouse, and when the app has asked for it.
     fn frames_in_a_second(test: &mut TestApp, movements: u32) -> u32 {
         let mut due = test.frame(vec![]).repaint.as_secs_f64();
         let (mut now, mut moved, mut drawn) = (0.0, 0, 0);
         loop {
             let movement = |moved: u32| f64::from(moved) / f64::from(movements);
-            let next = if moved < movements { due.min(movement(moved)) } else { due }.max(now + test.app.shortest_gap(true).as_secs_f64());
+            let next = if moved < movements { due.min(movement(moved)) } else { due }.max(now + gap(test));
             if next > 1.0 {
                 return drawn;
             }
@@ -925,7 +930,7 @@ mod tests {
 
     /// Draws when it was asked for, and says when the next frame is.
     fn frame_after(test: &mut TestApp, due: Duration) -> Duration {
-        test.step = due.max(test.app.shortest_gap(true)).as_secs_f64();
+        test.step = due.as_secs_f64().max(gap(test));
         test.frame(vec![]).repaint
     }
 
@@ -1035,7 +1040,7 @@ mod tests {
     #[test]
     fn a_settled_flood_asks_for_two_frames_a_second() {
         let mut test = in_blue(flood(WINDOW));
-        assert!((29..=31).contains(&frames_in_a_second(&mut test, 0)), "while music plays");
+        assert!(frames_in_a_second(&mut test, 0) > 230, "while music plays");
         test.app.playing = false;
         frames_in_a_second(&mut test, 0);
         frames_in_a_second(&mut test, 0);
@@ -1052,33 +1057,33 @@ mod tests {
         play(&mut test, 3);
         assert_eq!(frames_in_a_second(&mut test, 0), 2, "while the last flood runs out");
         test.app.window_hidden = false;
-        assert!((29..=31).contains(&frames_in_a_second(&mut test, 0)));
+        assert!(frames_in_a_second(&mut test, 0) > 230);
     }
 
     #[test]
-    fn moving_the_mouse_draws_at_most_sixty_times() {
+    fn in_calm_moving_the_mouse_draws_at_most_sixty_times() {
         let mut test = in_blue(flood(WINDOW));
+        test.app.cfg.motion = Motion::Calm;
         let drawn = frames_in_a_second(&mut test, 144);
         assert!((55..=61).contains(&drawn), "{drawn}");
         test.app.playing = false;
         frames_in_a_second(&mut test, 144);
         let drawn = frames_in_a_second(&mut test, 1000);
         assert!((55..=61).contains(&drawn), "{drawn} while nothing plays");
-        assert!(frames_in_a_second(&mut glass(), 144) > 130, "Glass is drawn as before");
-        test.app.cfg.winamp.enabled = true;
-        test.frame(vec![]);
-        assert_eq!(test.app.shortest_gap(false), Duration::ZERO, "the WinAMP look has no flood");
+        for mut test in [glass(), in_blue(flood(WINDOW))] {
+            assert!(frames_in_a_second(&mut test, 1000) > 230);
+        }
     }
 
     #[test]
     fn the_app_waits_between_two_frames_with_a_flood() {
         let mut test = flood(WINDOW);
-        test.is_live = true;
+        (test.is_live, test.app.cfg.motion) = (true, Motion::Calm);
         test.frame(vec![]);
         let start = test.app.frame_at;
         frames(&mut test, 6);
         let passed = test.app.frame_at - start;
-        assert!(passed >= 6 * Duration::from_micros(16_600), "{passed:?}");
+        assert!(passed >= 6 * Duration::from_micros(14_600), "{passed:?}");
     }
 
     #[test]

@@ -548,6 +548,7 @@ What depends on your computer:
 - On a graphics card that is too slow for it, the relief gets half as many blocks in each direction, and then also loses its smooth edges. Oxytide tries the finer one again when you open the view some minutes later. Closing the window to the tray does not reset this.
 - Frames count as late only while the view is moving in a focused window, and a gap of more than a second is not counted. A hidden or unfocused window never makes the relief coarser. With paused music or *Calm* the view is mostly at rest, and then nothing is counted.
 - A software renderer, which draws without a graphics card, gets the coarsest relief from the start and keeps it.
+- In the focused window, Oxytide draws what moves as often as your screen refreshes. *Calm* and a window without focus draw at most 60 frames a second.
 - A display that shows fewer than about 45 frames a second can end with the coarsest relief too, because Oxytide takes its frames for late ones.
 - If drawing the relief fails, it steps down in the same way, and in the end the flat cover stands there.
 - If Oxytide cannot make the picture that the opening needs, the view fades in and closes at once.

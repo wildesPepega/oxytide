@@ -15,7 +15,6 @@ use eframe::egui::{
 use super::ribbon::{self, Places};
 use super::stage::{Goal, Grab, Scene};
 use super::Want;
-use crate::app::sight::pace;
 use crate::app::App;
 use crate::envelope::Envelope;
 use crate::lyrics::{active_line, ribbon_at, smoothstep};
@@ -58,8 +57,8 @@ const NOTCH: f32 = 100.0;
 /// The end of a song is no place to start it from.
 const BEFORE_END: f64 = 0.5;
 
-/// The seconds between two frames while nothing moves but the song.
-const FRAME_GAPS: RangeInclusive<f32> = 1.0 / 60.0..=0.25;
+/// The most seconds between two frames while nothing moves but the song.
+const FRAME_GAP: f32 = 0.25;
 
 fn labels() -> [&'static str; 3] {
     LEVELS.map(|(label, _)| label)
@@ -321,8 +320,7 @@ impl App {
         let scene = self.stage.scene.as_ref().filter(|_| self.runs())?;
         let shows_lyrics = scene.now.has_lyrics && self.stage.view.nearness(scene.zooms) > LYRICS_SEEN.0;
         let per_pixel = if shows_lyrics { 0.0 } else { 1.0 / (self.stage.view.points_per_second() * ctx.pixels_per_point()) };
-        let gap = per_pixel.max(*FRAME_GAPS.start()).min(*FRAME_GAPS.end());
-        Some(Duration::from_secs_f32(gap).max(pace(self.sight, true, true)))
+        Some(Duration::from_secs_f32(per_pixel.min(FRAME_GAP)).max(self.pace(true, true)))
     }
 
     pub(super) fn piece_levels(&mut self, ui: &mut egui::Ui) {

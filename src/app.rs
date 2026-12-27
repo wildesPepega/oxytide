@@ -493,6 +493,7 @@ pub struct App {
     sight: Sight,
     /// When the last frame began.
     frame_at: Instant,
+    screen_gap: sight::ScreenGap,
     /// When the window was hidden last.
     hidden_at: Instant,
     /// Quit for real, even with "close to tray".
@@ -815,6 +816,7 @@ impl App {
             minimized: sight::Minimized::default(),
             sight: Sight::Full,
             frame_at: Instant::now(),
+            screen_gap: sight::ScreenGap::default(),
             hidden_at: Instant::now(),
             quitting: false,
             sys_sent: None,
@@ -5151,6 +5153,7 @@ impl eframe::App for Window<'_> {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.await_screen(input, on_wayland());
         self.fonts.limit_texture(input);
         #[cfg(debug_assertions)]
         shot_clicks(input);
@@ -5198,12 +5201,10 @@ impl App {
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
-        std::thread::sleep(self.shortest_gap(on_wayland()).saturating_sub(self.frame_at.elapsed()));
         self.front = None;
         self.stage.begin_frame(self.sight);
-        self.frame_at = Instant::now();
         self.find_sight(ctx);
-        ui::set_least_gap(ctx, Duration::ZERO);
+        ui::set_least_gap(ctx, self.glide_gap(self.now_open));
         self.textures.next_frame();
         self.blur_tex.next_frame();
         #[cfg(debug_assertions)]
@@ -5343,12 +5344,12 @@ impl App {
         let view = self.shown_view(&design);
         let has_flood = self.user.is_some() && self.has_flood(view.background);
         if has_flood {
-            ui::set_least_gap(ctx, sight::pace(self.sight, false, true));
+            ui::set_least_gap(ctx, self.pace(false, true));
         }
         let has_stage = self.draws_detail() && pieces::has_stage(view, ctx.screen_rect().width());
         self.stage.is_open = has_stage;
         if has_stage || self.stage.opening.moves() {
-            ui::set_least_gap(ctx, sight::pace(self.sight, true, true));
+            ui::set_least_gap(ctx, self.pace(true, true));
         }
         let is_new_song = std::mem::replace(&mut self.drawn_song, song) != song;
         let new_look = if let Some((goal, roles)) = duo {
@@ -5463,8 +5464,8 @@ impl App {
             500
         };
         let interval = Duration::from_millis(interval);
-        let of_flood = self.flooded.moves.take().map(|moves| sight::pace(self.sight, false, moves || moving));
-        let of_stage = has_stage.then(|| sight::pace(self.sight, true, self.stage.moves || moving));
+        let of_flood = self.flooded.moves.take().map(|moves| self.pace(false, moves || moving));
+        let of_stage = has_stage.then(|| self.pace(true, self.stage.moves || moving));
         ui::repaint_in(ctx, [of_flood, of_stage, of_timeline].into_iter().flatten().fold(interval, Duration::min));
         if self.is_opening(ctx) {
             ui::repaint_in(ctx, Duration::ZERO);

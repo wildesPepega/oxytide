@@ -507,6 +507,18 @@ pub mod tests {
     }
 
     #[test]
+    fn the_lyrics_of_glass_are_drawn_at_full_speed_only_while_they_move() {
+        let mut test = open(glass());
+        (test.app.playing, test.app.position) = (true, 12.0);
+        test.app.track_changed -= Duration::from_secs(10);
+        let settled = (0..200).map(|_| test.frame(vec![])).last().unwrap();
+        assert!(settled.contains("Alpha"), "there are no lyrics");
+        assert!(settled.repaint > Duration::from_millis(15), "{:?}", settled.repaint);
+        test.app.position = 120.0;
+        assert_eq!((0..3).map(|_| test.frame(vec![]).repaint).last(), Some(Duration::ZERO), "they glide");
+    }
+
+    #[test]
     fn a_theme_change_keeps_the_view_open() {
         let mut test = open(flood(WINDOW));
         assert!(test.app.stage.scene.is_some());

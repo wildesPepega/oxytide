@@ -1,10 +1,11 @@
 //! How much of the window can be seen, and how often it is drawn for that.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use super::{ui, App};
+use crate::config::Motion;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sight {
@@ -29,23 +30,58 @@ impl Sight {
     }
 }
 
-/// The time from one frame of a view to the next, while something in it `moves` or not.
-pub fn pace(sight: Sight, is_detail: bool, moves: bool) -> Duration {
-    match sight {
+/// The time from one frame of a view to the next, while something in it `moves` or not. Zero is as soon as the
+/// screen takes another one.
+fn pace(sight: Sight, motion: Motion, is_detail: bool, moves: bool) -> Duration {
+    let of = |detail, main| if is_detail { detail } else { Duration::from_millis(main) };
+    match (sight, motion) {
         _ if !moves => ui::IDLE_REPAINT,
-        Sight::Hidden => ui::IDLE_REPAINT,
-        Sight::Unknown => Duration::from_millis(150),
-        Sight::Full => Duration::from_millis(if is_detail { 16 } else { 33 }),
-        Sight::Unfocused => Duration::from_millis(if is_detail { 33 } else { 66 }),
+        (Sight::Hidden, _) => ui::IDLE_REPAINT,
+        (Sight::Unknown, _) => Duration::from_millis(150),
+        (Sight::Full, Motion::Full) => Duration::ZERO,
+        (Sight::Full, Motion::Calm) | (Sight::Unfocused, Motion::Full) => of(SIXTY_SOON, 33),
+        (Sight::Unfocused, Motion::Calm) => of(Duration::from_millis(33), 66),
     }
 }
 
-/// The shortest time between two frames on Wayland, where the app draws without vsync (see `main`): no
-/// faster than a screen can show.
-const SCREEN_GAP: Duration = Duration::from_micros(6_900);
-/// The shortest time with a flood or a relief, on every system: egui draws at every movement of the mouse,
-/// and each frame has its price.
-const EFFECT_GAP: Duration = Duration::from_micros(16_667);
+/// The shortest time between two frames in Calm and without the focus.
+const SIXTY: Duration = Duration::from_micros(16_667);
+/// What is to be drawn sixty times a second is asked for this soon, so that [`App::await_screen`] can hold it
+/// until a screen with 60 Hz is ready. A timer of 1/60 s misses that moment every now and then.
+const SIXTY_SOON: Duration = Duration::from_millis(13);
+/// The screen may be this much ahead of [`SIXTY`].
+const EARLY: Duration = Duration::from_millis(2);
+/// The shortest time on Wayland while the compositor does not say when it wants the next picture.
+const UNTIMED: Duration = Duration::from_micros(6_900);
+/// The same where vsync holds the frames back, for a driver on which it is switched off.
+const UNCHECKED: Duration = Duration::from_millis(2);
+/// How long a frame waits for the compositor. A screen with 24 Hz asks within that time. For a window that nobody
+/// sees no answer comes, and this wait is the only one: see `FrameWatch::wait`.
+#[cfg(target_os = "linux")]
+const ANSWER: Duration = Duration::from_millis(50);
+
+/// The time from one picture of the screen to the next, as the last frames had it.
+pub(super) struct ScreenGap {
+    gap: Duration,
+    /// The last frame began with a picture of the screen, not with an event.
+    was_timed: bool,
+}
+
+impl Default for ScreenGap {
+    fn default() -> Self {
+        Self { gap: SIXTY, was_timed: false }
+    }
+}
+
+impl ScreenGap {
+    /// A frame, and the time since the last one. Some pictures of the screen are missed, so the shortest time
+    /// counts, until the window is on a slower screen.
+    fn note(&mut self, gap: Duration, is_timed: bool) {
+        if std::mem::replace(&mut self.was_timed, is_timed) && is_timed {
+            self.gap = gap.min(self.gap.mul_f32(1.02)).clamp(Duration::from_millis(1), SIXTY);
+        }
+    }
+}
 
 /// Whether the window is minimized. On macOS egui goes on saying so when the user has restored it.
 #[derive(Default)]
@@ -68,10 +104,52 @@ impl App {
         self.sight
     }
 
-    /// The time that passes between two frames at least, whatever asks for them.
-    pub(super) fn shortest_gap(&self, on_wayland: bool) -> Duration {
-        let of_screen = if on_wayland { SCREEN_GAP } else { Duration::ZERO };
-        if self.front.is_some() || self.stage.is_open { EFFECT_GAP } else { of_screen }
+    pub(super) fn pace(&self, is_detail: bool, moves: bool) -> Duration {
+        pace(self.sight, self.cfg.motion, is_detail, moves)
+    }
+
+    /// The least time from one frame to the next for what glides in a view without a flood or a relief.
+    pub(super) fn glide_gap(&self, is_detail: bool) -> Duration {
+        match (self.sight, self.cfg.motion) {
+            (Sight::Full, Motion::Calm) => SIXTY_SOON,
+            (Sight::Full | Sight::Unfocused, _) => pace(self.sight, Motion::Full, is_detail, true),
+            (Sight::Unknown | Sight::Hidden, _) => Duration::ZERO,
+        }
+    }
+
+    /// The time that passes between two frames at least, whatever asks for them: egui draws at every movement of
+    /// the mouse. `is_timed`: the compositor says when it wants the next picture.
+    pub(super) fn shortest_gap(&self, on_wayland: bool, is_timed: bool) -> Duration {
+        match (self.sight, self.cfg.motion) {
+            (Sight::Full, Motion::Full) if is_timed => Duration::ZERO,
+            (Sight::Full, Motion::Full) => if on_wayland { UNTIMED } else { UNCHECKED },
+            _ if on_wayland => SIXTY,
+            // vsync makes it the next picture of the screen
+            _ => SIXTY - EARLY,
+        }
+    }
+
+    /// Before each frame: holds it until the screen can show another one, and tells egui the time after that.
+    pub(super) fn await_screen(&mut self, input: &mut egui::RawInput, on_wayland: bool) {
+        let start = Instant::now();
+        #[cfg(target_os = "linux")]
+        let answer = self.frame_watch.as_mut().and_then(|watch| watch.wait(ANSWER));
+        #[cfg(not(target_os = "linux"))]
+        let answer: Option<bool> = None;
+        let has_waited = answer == Some(true);
+        let gap = self.shortest_gap(on_wayland, answer.is_some());
+        let passed = self.frame_at.elapsed();
+        let sleeps = passed + if has_waited { EARLY } else { Duration::ZERO } < gap;
+        if sleeps {
+            std::thread::sleep(gap.saturating_sub(passed));
+        }
+        let last = std::mem::replace(&mut self.frame_at, Instant::now());
+        let gap = self.frame_at - last;
+        self.screen_gap.note(gap, has_waited || !on_wayland && gap < SIXTY * 2);
+        if has_waited || sleeps {
+            input.time = input.time.map(|time| time + (self.frame_at - start).as_secs_f64());
+        }
+        input.predicted_dt = self.screen_gap.gap.as_secs_f32();
     }
 
     /// Once at the start of each frame.
@@ -117,11 +195,11 @@ mod tests {
 
     #[test]
     fn a_view_is_drawn_as_often_as_it_can_be_seen() {
-        let ms = |sight, is_detail, moves| pace(sight, is_detail, moves).as_millis();
-        assert_eq!((ms(Sight::Full, false, true), ms(Sight::Full, true, true)), (33, 16));
-        assert_eq!((ms(Sight::Unfocused, false, true), ms(Sight::Unfocused, true, true)), (66, 33));
-        assert_eq!(ms(Sight::Unknown, true, true), 150);
-        assert_eq!((ms(Sight::Hidden, true, true), ms(Sight::Full, true, false)), (500, 500));
+        let views = |sight, motion| [false, true].map(|is_detail| pace(sight, motion, is_detail, true).as_millis());
+        assert_eq!([Motion::Full, Motion::Calm].map(|motion| views(Sight::Full, motion)), [[0, 0], [33, 13]]);
+        assert_eq!([Motion::Full, Motion::Calm].map(|motion| views(Sight::Unfocused, motion)), [[33, 13], [66, 33]]);
+        assert_eq!((views(Sight::Unknown, Motion::Full), views(Sight::Hidden, Motion::Full)), ([150; 2], [500; 2]));
+        assert_eq!(pace(Sight::Full, Motion::Full, true, false).as_millis(), 500, "at rest");
     }
 
     #[test]
@@ -178,22 +256,47 @@ mod tests {
     }
 
     #[test]
-    fn the_mouse_over_a_relief_draws_at_most_sixty_times() {
+    fn only_the_screen_holds_a_frame_back_unless_sixty_are_enough() {
         let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
-        test.frame(vec![]);
-        let of_glass = [true, false].map(|on_wayland| test.app.shortest_gap(on_wayland));
-        assert_eq!(of_glass, [SCREEN_GAP, Duration::ZERO]);
-        open_relief(&mut test.app);
-        test.frame(vec![]);
-        assert_eq!([true, false].map(|on_wayland| test.app.shortest_gap(on_wayland)), [Duration::from_micros(16_667); 2]);
-        test.app.now_open = false;
-        test.frame(vec![]);
-        assert_eq!([true, false].map(|on_wayland| test.app.shortest_gap(on_wayland)), of_glass);
-        test.app.now_open = true;
-        test.frame(vec![]);
-        test.app.cfg.winamp.enabled = true;
-        test.frame(vec![]);
-        assert_eq!(test.app.shortest_gap(false), Duration::ZERO, "the WinAMP look has no relief");
+        let mut gaps = |motion, has_focus| {
+            (test.app.cfg.motion, test.viewport.focused, test.app.is_covered) = (motion, Some(has_focus), Some(false));
+            test.frame(vec![]);
+            [(true, true), (true, false), (false, false)].map(|(on_wayland, is_timed)| test.app.shortest_gap(on_wayland, is_timed))
+        };
+        assert_eq!(gaps(Motion::Full, true), [Duration::ZERO, UNTIMED, UNCHECKED]);
+        for (motion, has_focus) in [(Motion::Calm, true), (Motion::Full, false), (Motion::Calm, false)] {
+            assert_eq!(gaps(motion, has_focus), [SIXTY, SIXTY, SIXTY - EARLY], "{motion:?}, focus: {has_focus}");
+        }
+    }
+
+    #[test]
+    fn a_frame_that_waits_tells_egui_the_time_after_that() {
+        let mut test = TestApp::new(egui::vec2(1080.0, 720.0));
+        test.app.cfg.motion = Motion::Calm;
+        let mut input = egui::RawInput { time: Some(5.0), ..Default::default() };
+        test.app.frame_at = Instant::now();
+        test.app.await_screen(&mut input, true);
+        assert!((5.016..5.1).contains(&input.time.unwrap()), "{:?}", input.time);
+        assert!(test.app.frame_at.elapsed() < Duration::from_millis(5));
+    }
+
+    #[test]
+    fn the_time_of_a_picture_follows_the_window_to_another_screen() {
+        let mut screen = ScreenGap::default();
+        let mut on = |hertz: u32| {
+            for frame in 0..200 {
+                // every tenth picture is missed
+                screen.note(Duration::from_secs(1) / hertz * if frame % 10 == 0 { 2 } else { 1 }, true);
+            }
+            // the mouse moves in between
+            screen.note(Duration::from_millis(1), false);
+            screen.note(Duration::from_millis(1), true);
+            screen.gap.as_secs_f32() * hertz as f32
+        };
+        for hertz in [60, 240, 165, 60] {
+            let pictures = on(hertz);
+            assert!((pictures - 1.0).abs() < 0.03, "{hertz}: {pictures}");
+        }
     }
 
     /// Flood's detail view on this level, at rest except for what the song moves.
@@ -218,7 +321,7 @@ mod tests {
         test
     }
 
-    /// The longest wait of the last few of many frames.
+    /// The longest wait of the last few of many frames, as egui is told.
     fn asked(test: &mut TestApp) -> Duration {
         for _ in 0..500 {
             test.frame(vec![]);
@@ -231,14 +334,14 @@ mod tests {
     }
 
     #[test]
-    fn the_detail_view_draws_60_frames_with_focus_and_30_without() {
+    fn the_detail_view_draws_all_frames_with_focus_and_60_without() {
         for level in [Level::Queue, Level::Song, Level::Lyrics] {
             let mut test = open_flood(level);
             let seen = asked(&mut test);
-            assert!(is_about(seen, 1.0 / 60.0), "{level:?}: {seen:?}");
+            assert!(is_about(seen, 0.0), "{level:?}: {seen:?}");
             test.viewport.focused = Some(false);
             // What the compositor says about the window, if it says anything.
-            for (is_covered, sight, seconds) in [(Some(false), Sight::Unfocused, 1.0 / 30.0), (None, Sight::Unknown, 0.15)] {
+            for (is_covered, sight, seconds) in [(Some(false), Sight::Unfocused, 0.013), (None, Sight::Unknown, 0.15)] {
                 test.app.is_covered = is_covered;
                 let seen = asked(&mut test);
                 assert_eq!(test.app.sight(), sight);
@@ -267,7 +370,7 @@ mod tests {
         let song = of(Level::Song);
         assert!((1.0 / 50.0..=0.252).contains(&song), "{song}");
         let lyrics = of(Level::Lyrics);
-        assert!((lyrics - 1.0 / 60.0).abs() < 0.002, "{lyrics}");
+        assert!((lyrics - 0.013).abs() < 0.002, "{lyrics}");
     }
 
     #[test]

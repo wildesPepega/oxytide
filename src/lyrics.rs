@@ -147,6 +147,8 @@ const LINE_GAP: f32 = 26.0;
 const TEXT_INSET: f32 = 36.0;
 /// The glow around the sung line: rings of faint copies (distance in points, opacity).
 const GLOW: [(f32, f32); 2] = [(1.3, 0.016), (3.6, 0.007)];
+/// The column begins to move this many seconds before the next line is sung.
+const LEAD: f64 = 0.25;
 /// Seconds after the last manual scroll before the column follows the song again.
 const MANUAL_HOLD: f64 = 2.8;
 
@@ -236,6 +238,16 @@ impl View {
         self.layout_width = width;
     }
 
+    /// How long the column looks the same while the song plays on.
+    fn next_change(&self, time: f64) -> Duration {
+        let is_break = active_line(&self.lines, time).is_some_and(|i| self.lines[i].words.is_empty());
+        if is_break {
+            return Duration::ZERO;
+        }
+        let next = self.lines.iter().flat_map(|line| [line.start - LEAD, line.start]).filter(|at| *at > time).fold(f64::INFINITY, f64::min);
+        Duration::try_from_secs_f64(next - time).unwrap_or(ui::IDLE_REPAINT)
+    }
+
     /// Draw the column into the space that is left; returns the time of a clicked line.
     pub fn show(&mut self, ui: &mut egui::Ui, time: f64, playing: bool) -> Option<f64> {
         let rect = ui.available_rect_before_wrap();
@@ -253,7 +265,7 @@ impl View {
         let painter = ui.painter_at(rect);
 
         // where the column wants to be: the sung line a bit above the middle
-        let active = active_line(&self.lines, time + 0.25);
+        let active = active_line(&self.lines, time + LEAD);
         let sung_now = active_line(&self.lines, time);
         let focus_y = rect.height() * 0.40;
         let target = match active {
@@ -357,7 +369,9 @@ impl View {
                 painter.text(pos, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(look().text, edge));
             }
         }
-        if playing || active.is_some() && now < self.follow_after {
+        if playing {
+            ui::repaint_in(&ctx, self.next_change(time));
+        } else if active.is_some() && now < self.follow_after {
             ui::repaint_in(&ctx, Duration::ZERO);
         }
         seek
@@ -397,6 +411,17 @@ mod tests {
 
     fn lines_at(starts: &[f64]) -> Vec<Line> {
         build(&Lyrics { synced: starts.iter().map(|&at| (at, "la".to_string())).collect(), ..Lyrics::default() }, 300.0)
+    }
+
+    #[test]
+    fn the_column_is_drawn_again_when_it_changes() {
+        let mut view = View { lines: lines_at(&[10.0, 20.0]), ..View::default() };
+        let next = |time| view.next_change(time).as_secs_f64();
+        for (time, wanted) in [(0.0, 9.75), (9.75, 0.25), (12.0, 7.75), (19.8, 0.2), (25.0, 0.5)] {
+            assert!((next(time) - wanted).abs() < 1e-6, "{} s from {time}", next(time));
+        }
+        view.lines[1].words.clear();
+        assert_eq!(view.next_change(25.0), Duration::ZERO, "the dots of a break light up");
     }
 
     fn places(count: usize, dice: &mut Dice) -> Vec<f32> {
