@@ -1,6 +1,7 @@
 //! The egui application: login, library, search, player, equaliser and settings.
 
 mod eq_view;
+mod heard;
 mod jam;
 mod jam_view;
 mod pieces;
@@ -393,7 +394,7 @@ pub struct App {
     finished: bool,
     position: f64,
     /// When `position` was last set: the engine reports every 200 ms, the lyrics want smooth time.
-    position_at: Instant,
+    heard: heard::Heard,
     duration: f64,
     now_quality: String,
     /// Track whose stream is being resolved and loaded (rapid skips drop older ones).
@@ -731,7 +732,7 @@ impl App {
             playing: false,
             finished: false,
             position: 0.0,
-            position_at: Instant::now(),
+            heard: heard::Heard::default(),
             duration: 0.0,
             now_quality: String::new(),
             loading: None,
@@ -1262,8 +1263,7 @@ impl App {
                     }
                     self.current = Some(*track);
                     self.duration = duration;
-                    self.position = 0.0;
-                    self.position_at = Instant::now();
+                    self.place_at(0.0);
                     self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
@@ -1283,8 +1283,7 @@ impl App {
                     }
                     let start = sought.unwrap_or(start);
                     if start > 0.0 {
-                        self.position = start;
-                        self.position_at = Instant::now();
+                        self.place_at(start);
                         if self.jam.is_none() {
                             self.cfg.last_position = start;
                         }
@@ -1314,8 +1313,9 @@ impl App {
                         }
                     }
                     if !self.scrubbing && self.loading.is_none() {
+                        self.heard.follow(self.position);
+                        self.heard.report(position, Instant::now());
                         self.position = position;
-                        self.position_at = Instant::now();
                         // the engine only reports while it plays: the button must say so too (in a
                         // jam it shows the room's state)
                         if !self.playing && !self.finished && self.jam.is_none() {
@@ -1338,7 +1338,10 @@ impl App {
                 AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
                 AudioEv::Fed { is_fed, ran_short } => self.supply_changed(is_fed, ran_short),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
-                AudioEv::Timing { position, audible_at } => self.jam_timing(position, audible_at),
+                AudioEv::Timing { position, audible_at } => {
+                    self.heard.date(position, audible_at);
+                    self.jam_timing(position, audible_at);
+                }
                 AudioEv::Buffered { track_id, secs, complete } => self.jam_buffered(track_id, secs, complete),
                 // in a jam the room says when a song is over
                 AudioEv::Ended if self.in_jam() => self.jam_ended(false),
@@ -1466,8 +1469,7 @@ impl App {
     /// The engine has no song: play loads the current one again, at `at`.
     fn wait_for_play(&mut self, at: f64) {
         self.resume = self.current.as_ref().map(|track| (track.id, at));
-        self.position = at;
-        self.position_at = Instant::now();
+        self.place_at(at);
         if self.jam.is_none() {
             self.cfg.last_position = at;
             self.dirty = true;
@@ -1881,8 +1883,7 @@ impl App {
         }
         self.current = Some(track.clone());
         // a song that is picked up again shows its old position while it loads, not 0:00
-        self.position = self.start_seek.unwrap_or(0.0);
-        self.position_at = Instant::now();
+        self.place_at(self.start_seek.unwrap_or(0.0));
         self.forget_seek();
         self.duration = f64::from(track.duration);
         if self.jam.is_none() {
@@ -2191,6 +2192,11 @@ impl App {
         }
     }
 
+    fn place_at(&mut self, position: f64) {
+        self.position = position;
+        self.heard.put(position);
+    }
+
     fn seek(&mut self, pos: f64) {
         self.note_seek(pos);
         if self.in_jam() {
@@ -2202,8 +2208,7 @@ impl App {
         for (_, at) in self.resume.iter_mut().chain(&mut self.broken) {
             *at = pos;
         }
-        self.position = pos;
-        self.position_at = Instant::now();
+        self.place_at(pos);
         self.cfg.last_position = pos;
         self.dirty = true;
         self.sys_dirty = true;
@@ -7066,8 +7071,7 @@ mod debug_shot {
                     self.queue_index = (self.queue_index + self.shot.skip_by).min(self.queue.len() - 1);
                     let track = self.queue[self.queue_index].clone();
                     self.duration = f64::from(track.duration);
-                    self.position = 0.0;
-                    self.position_at = Instant::now();
+                    self.place_at(0.0);
                     self.current = Some(track);
                     self.cover_flood_secs = 3.0;
                     self.track_changed = Instant::now();

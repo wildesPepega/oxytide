@@ -119,10 +119,7 @@ impl App {
     }
 
     fn place_in_song(&mut self) -> f64 {
-        if self.scrubbing {
-            return self.scrub;
-        }
-        self.sought_place().unwrap_or(self.position)
+        if self.scrubbing { self.scrub } else { self.heard_position() }
     }
 
     /// The place that was sought, until the player has reported one from there.

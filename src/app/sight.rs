@@ -103,7 +103,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Instant;
 
     use eframe::egui::{ColorImage, TextureOptions};
 
@@ -224,7 +223,7 @@ mod tests {
         for _ in 0..500 {
             test.frame(vec![]);
         }
-        (0..5).map(|_| { test.app.position_at = Instant::now(); test.frame(vec![]).repaint }).max().unwrap()
+        (0..5).map(|_| test.frame(vec![]).repaint).max().unwrap()
     }
 
     fn is_about(asked: Duration, seconds: f32) -> bool {

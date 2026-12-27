@@ -150,8 +150,7 @@ impl SavedQueue {
         app.duration = s.current.as_ref().map_or(0.0, |t| f64::from(t.duration));
         app.resume = resume;
         app.current = s.current;
-        app.position = s.position;
-        app.position_at = Instant::now();
+        app.place_at(s.position);
     }
 }
 
@@ -427,8 +426,7 @@ impl App {
 
     pub(super) fn jam_seek(&mut self, pos: f64) {
         if self.jam_current().is_some() {
-            self.position = pos;
-            self.position_at = Instant::now();
+            self.place_at(pos);
             self.jam_seek_current(pos);
         }
     }
@@ -718,8 +716,7 @@ impl App {
         self.finished = false;
         if let Some(pos) = paused_at {
             if self.loading.is_none() {
-                self.position = pos;
-                self.position_at = Instant::now();
+                self.place_at(pos);
             }
         }
     }

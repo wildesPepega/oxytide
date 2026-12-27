@@ -654,7 +654,7 @@ fn wheel(event: &Event, page: f32) -> f32 {
 #[cfg(test)]
 pub mod tests {
     use std::sync::mpsc::{Receiver, Sender};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use eframe::egui::{pos2, vec2, Color32, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, Vec2};
 
@@ -897,7 +897,7 @@ pub mod tests {
     fn a_gapless_change_moves_on_without_a_jump() {
         let mut test = on(Some(Level::Song), VIEW);
         let (_asked, events) = listen(&mut test);
-        (test.app.position, test.app.position_at, test.app.playing) = (200.0, Instant::now(), true);
+        (test.app.position, test.app.playing) = (200.0, true);
         frames(&mut test, 200);
         let before = (playhead(&test), at(&test, 200.0).x);
         test.app.preload = Some((2, None, 3));
@@ -1011,7 +1011,7 @@ pub mod tests {
     fn a_late_report_does_not_take_the_playhead_back() {
         let mut test = on(Some(Level::Song), VIEW);
         let (_asked, events) = listen(&mut test);
-        (test.app.playing, test.app.position_at) = (true, Instant::now());
+        test.app.playing = true;
         let place = at(&test, 130.0);
         test.click(place);
         // the player reports the very place that it was sent to first
@@ -1027,6 +1027,21 @@ pub mod tests {
                 last = time;
             }
         }
+    }
+
+    #[test]
+    fn the_playhead_is_where_the_ear_is() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (_asked, events) = listen(&mut test);
+        test.app.playing = true;
+        let audible_at = std::time::Instant::now() + Duration::from_secs(2);
+        events.send(AudioEv::Timing { position: 110.0, audible_at }).unwrap();
+        events.send(AudioEv::Progress { position: 110.0, duration: 200.0 }).unwrap();
+        test.frame(vec![]);
+        let time = scene(&test).now.time;
+        let heard = 110.0 - (audible_at - test.app.frame_at).as_secs_f64();
+        assert!((time - heard).abs() < 1e-3, "{time}, {heard} is heard");
+        assert_eq!(test.app.position, 110.0);
     }
 
     fn starts(asked: &Receiver<AudioCmd>) -> Vec<f64> {
@@ -1319,12 +1334,12 @@ pub mod tests {
         let mut test = on(None, VIEW);
         let words = Lyrics { word_times: vec![vec![(90.0, 90.5), (100.0, 100.6), (102.0, 103.0)]], plain: String::new(), synced: vec![(90.0, "one two three".into())] };
         answer(&mut test, 2, words);
-        test.app.position = 100.06;
+        test.app.position = 100.0;
         let drawn = frames(&mut test, 300);
         let left = drawn.texts("two")[0].left() - playhead(&test);
         assert!((-1.0..6.0).contains(&left), "{left}");
         assert!(drawn.texts("three")[0].left() > playhead(&test) + 200.0);
-        test.app.position = 100.36;
+        test.app.position = 100.3;
         let inks = inks(&frames(&mut test, 100), "two");
         assert_eq!(inks.len(), 2, "the part that was sung and the rest");
         assert_ne!(inks[0].1, inks[1].1);
@@ -1337,8 +1352,8 @@ pub mod tests {
             (test.app.cfg.lyric_offset_ms, test.app.position) = (offset, position);
             inks(&frames(&mut test, 100), "Beta")[0].1 == look().accent
         };
-        assert_eq!([is_sung(0, 99.05), is_sung(0, 99.07)], [false, true]);
-        assert_eq!([is_sung(500, 98.55), is_sung(500, 98.57)], [false, true]);
+        assert_eq!([is_sung(0, 98.99), is_sung(0, 99.01)], [false, true]);
+        assert_eq!([is_sung(500, 98.49), is_sung(500, 98.51)], [false, true]);
     }
 
     #[test]
@@ -1422,7 +1437,6 @@ pub mod tests {
                 test.app.envelopes.put(2, f64::from(heard), &[value(0.02); 100]);
                 heard += 1;
             }
-            test.app.position_at = Instant::now();
             let drawn = test.frame(vec![]);
             let bars = strips(&drawn).into_iter().map(|(rect, _)| rect).filter(|rect| rect.height() < 240.0 && rect.width() < 4.0 && (rect.center().y - y).abs() < 0.6);
             let highest = bars.map(|bar| bar.height()).fold(0.0, f32::max);
@@ -1732,7 +1746,7 @@ pub mod tests {
         let mut repaint = |level| {
             test.app.stage.view.wish(Wish::Level(level));
             frames(&mut test, 400);
-            (0..5).map(|_| { test.app.position_at = Instant::now(); test.frame(vec![]).repaint }).max().unwrap().as_secs_f32()
+            (0..5).map(|_| test.frame(vec![]).repaint).max().unwrap().as_secs_f32()
         };
         let [queue, song, lyrics] = [Level::Queue, Level::Song, Level::Lyrics].map(&mut repaint);
         assert!((queue - 0.25).abs() < 0.002, "{queue}");

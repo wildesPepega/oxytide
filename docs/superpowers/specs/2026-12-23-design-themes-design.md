@@ -244,6 +244,15 @@ fills it in this project. Until one does, the word mode is covered by tests and
 by the demo mode only. Word times are never estimated from line times. A source
 for word times (LRCLIB) is a pull request of its own after step 6.
 
+**The time that is shown is the one that is heard.** The player counts whole output
+buffers of 43 to 46 ms and reports five times a second, so its place alone jumps by
+up to that much. Each report is dated with the moment its place is heard, and the
+shown time runs on from there (`src/app/heard.rs`). A small difference is worked off
+by running up to a fifth faster or slower, never backwards. After a seek, a pause or
+a gap in the sound the time stands until the ear has caught up. Lyrics, waveform,
+playhead and the front of the flood share this time, so the lyrics need no fixed
+delay of 60 ms any more. The setting for the lyrics' offset adds to it.
+
 Lyrics can arrive a second time while the song plays, from another source. The
 view then lays them out anew and shows the line for the present time.
 
