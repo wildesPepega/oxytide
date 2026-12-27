@@ -61,11 +61,11 @@ impl App {
         if needed.is_some_and(|(of, reader)| of == song && self.is_open(reader)) {
             self.ask_lrclib(song);
         }
-        if self.info_for == Some(song) {
-            let wanted = self.wanted_lyrics(song);
-            if wanted != self.shown {
-                self.show_lyrics(wanted);
-            }
+        let new = (self.info_for == Some(song)).then(|| self.wanted_lyrics(song)).filter(|wanted| *wanted != self.shown);
+        let clock = self.egui_ctx.as_ref().map_or(0.0, |ctx| ctx.input(|input| input.time));
+        let may_exchange = self.stage.fade.step(new.is_some(), clock);
+        if let Some(wanted) = new.filter(|_| may_exchange) {
+            self.show_lyrics(wanted);
         }
     }
 
@@ -142,6 +142,10 @@ impl App {
     }
 
     pub(in crate::app) fn tidal_lyrics_arrived(&mut self, lyrics: Lyrics) {
+        // the same once more would fade out and in for nothing
+        if self.tidal_lyrics.as_ref() == Some(&lyrics) {
+            return;
+        }
         self.tidal_lyrics = Some(lyrics);
         // a second answer takes the place of the first one
         self.shown.take_if(|(_, shown)| *shown == Shown::Tidal);
@@ -211,6 +215,18 @@ mod tests {
     fn lrclib_answers(test: &mut TestApp, track_id: u64, answer: Answer) {
         test.events.send(Ev::WordLyrics { track_id, answer }).unwrap();
         test.frame(vec![]);
+        fade_through(test);
+    }
+
+    /// Lyrics that are on the timeline go out before they are exchanged.
+    fn fade_through(test: &mut TestApp) {
+        for _ in 0..20 {
+            if !test.app.stage.fade.is_under_way() {
+                return;
+            }
+            test.frame(vec![]);
+        }
+        panic!("the fade does not end");
     }
 
     /// The first line that is shown.
@@ -391,6 +407,7 @@ mod tests {
             assert_eq!(line(&test), "Word", "round {round}");
             test.app.switch_lrclib(false);
             test.frame(vec![]);
+            fade_through(&mut test);
             assert_eq!(line(&test), "Of TIDAL", "round {round}");
             test.app.switch_lrclib(true);
         }
@@ -953,6 +970,7 @@ mod tests {
         let event = Event::Key { key: Key::W, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
         test.frame(vec![event]);
         test.frame(vec![]);
+        fade_through(test);
     }
 
     fn message(test: &TestApp) -> &str {
