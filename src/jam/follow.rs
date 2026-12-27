@@ -56,6 +56,8 @@ pub struct EngineState {
     pub finished_buffer: bool,
     /// It could not be loaded or played.
     pub failed: bool,
+    /// With `failed`: the song is all right, but another device of the account plays.
+    pub is_denied: bool,
     pub playing: bool,
     /// The position heard at that moment.
     pub timing: Option<(f64, Instant)>,
@@ -126,7 +128,10 @@ impl Follower {
                 if !self.reported {
                     if engine.failed {
                         self.reported = true;
-                        out.push(Action::Report(Op::Unavailable { prep: *prep }));
+                        // the room skips a song that nobody can play
+                        if !engine.is_denied || room.present().count() > 1 {
+                            out.push(Action::Report(Op::Unavailable { prep: *prep }));
+                        }
                         out.push(Action::Silence);
                     } else if has_track && (engine.buffered >= READY_SECS || engine.finished_buffer) {
                         self.reported = true;
@@ -311,6 +316,24 @@ mod tests {
 
     fn seeks(a: &[Action]) -> Vec<f64> {
         a.iter().filter_map(|a| if let Action::Seek { pos } = a { Some(*pos) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_song_that_another_device_keeps_away_is_reported_to_others_only() {
+        use crate::jam::room::Member;
+        for (is_denied, members, is_reported) in [(true, 1, false), (true, 2, true), (false, 1, true)] {
+            let mut r = room(2);
+            r.members = (0..members).map(|n| Member { sender: [n; 8], server_no: Some(n.into()), name: String::new(), public: [n; 32], latency_ms: 0, joined_seq: n.into(), left_seq: None }).collect();
+            preparing(&mut r, 1, 0.0);
+            let mut f = Follower::new();
+            f.step(&r, &clock(0), &engine(None), Instant::now());
+            let e = EngineState { failed: true, is_denied, ..EngineState::default() };
+            let a = f.step(&r, &clock(0), &e, Instant::now());
+            let reports = a.iter().filter(|a| matches!(a, Action::Report(Op::Unavailable { prep: 9 }))).count();
+            assert_eq!(reports, usize::from(is_reported), "{is_denied}, {members}");
+            assert!(matches!(a.last(), Some(Action::Silence)));
+            assert!(f.step(&r, &clock(0), &e, Instant::now()).is_empty(), "once");
+        }
     }
 
     #[test]

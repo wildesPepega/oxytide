@@ -33,6 +33,7 @@ use eframe::egui::{
     Vec2, WidgetText,
 };
 
+use super::elsewhere::By;
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
 use crate::flood::{Shore, Side};
 use crate::model::{Album, Artist, Track};
@@ -117,7 +118,7 @@ pub enum Want {
     Artist(Artist),
     Album(Album),
     /// Loads the current song of the queue, and plays it if this is true.
-    Load(bool),
+    Load(bool, By),
     /// Plays a song of the queue from this second. The index alone can be another song by now.
     From { index: usize, id: u64, at: f64 },
     LeaveJam,
@@ -711,7 +712,7 @@ impl App {
             Want::Track(chosen) => self.apply_track_action(chosen.0, chosen.1),
             Want::Artist(artist) => self.open_artist(artist.id, Some(artist)),
             Want::Album(album) => self.open_playlist_from(&album.as_playlist()),
-            Want::Load(play) => self.load_current(play),
+            Want::Load(play, by) => self.load_current(play, by),
             Want::From { index, id, at } => self.play_from(index, id, at),
             Want::LeaveJam => self.jam_leave(Some("You left the jam".into())),
         }

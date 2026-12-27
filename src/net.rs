@@ -13,6 +13,7 @@ use tokio::sync::{watch, Semaphore};
 
 use crate::link::{self, Kind, Link, Service};
 use crate::model::{Album, ImportTrack, ArtistPage, CreditGroup, Lyrics, Playlist, SearchResults, StreamInfo, Track};
+use crate::streaming_right::StreamingRight;
 use crate::tidal::{Poll, TidalClient, Tokens};
 
 pub enum Cmd {
@@ -71,7 +72,17 @@ pub enum Cmd {
         track_id: u64,
         /// For the next track (preloading), not for immediate playback.
         preload: bool,
+        /// Comes back with a refusal: a song can be asked for again before the first answer.
+        request: u64,
+        /// The user has started it, and it does not just follow or load again.
+        by_hand: bool,
     },
+    /// The user has started music here: this takes the right to stream (see `streaming_right`).
+    Claim,
+    /// What the user has started plays no longer: a claim that has not gone out yet is not to.
+    DropClaim,
+    /// Whether there is a connection, as far as the app can tell.
+    Online(bool),
     /// Look up the smallest stream of a song, to measure its loudness.
     ResolveEnvelope {
         track_id: u64,
@@ -153,7 +164,26 @@ pub enum Opened {
     Playlist(Box<Playlist>),
 }
 
+/// What a stream was asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Purpose {
+    Song { request: u64 },
+    Preload,
+    Prepare,
+    Waveform,
+    Download,
+}
+
 pub enum Ev {
+    /// Another device of the account has taken the right to stream.
+    PlaysElsewhere {
+        device: Option<String>,
+    },
+    /// TIDAL gives no stream because another device plays. This says nothing about the song.
+    NoRight {
+        track_id: u64,
+        purpose: Purpose,
+    },
     DeviceCode {
         user_code: String,
         uri: String,
@@ -401,6 +431,7 @@ async fn worker(
     let mut import_job = 0u64;
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
+    let right = StreamingRight::spawn(client.clone(), ev.clone());
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -420,8 +451,8 @@ async fn worker(
             }
             // takes no turn from the reads: a song to play may be waiting for one
             Cmd::ResolveEnvelope { .. } => {
-                let (client, ev, prepared) = (client.clone(), ev.clone(), prepared.clone());
-                tokio::spawn(async move { read_only(client, cmd, ev, &prepared).await });
+                let (client, ev, prepared, right) = (client.clone(), ev.clone(), prepared.clone(), right.clone());
+                tokio::spawn(async move { read_only(client, cmd, ev, &prepared, &right).await });
                 continue;
             }
             Cmd::ResolveTrack { .. }
@@ -438,10 +469,10 @@ async fn worker(
             | Cmd::LoadHome
             | Cmd::LoadFavorites
             | Cmd::Search(_) => {
-                let (client, ev, reads, prepared) = (client.clone(), ev.clone(), reads.clone(), prepared.clone());
+                let (client, ev, reads, prepared, right) = (client.clone(), ev.clone(), reads.clone(), prepared.clone(), right.clone());
                 tokio::spawn(async move {
                     let Ok(_turn) = reads.acquire_owned().await else { return };
-                    read_only(client, cmd, ev, &prepared).await;
+                    read_only(client, cmd, ev, &prepared, &right).await;
                 });
                 continue;
             }
@@ -449,7 +480,13 @@ async fn worker(
         };
         match cmd {
             Cmd::Login => login(&mut client, &ev).await,
-            Cmd::Logout => client.clear_tokens(),
+            Cmd::Logout => {
+                right.end();
+                client.clear_tokens();
+            }
+            Cmd::Claim => right.claim(),
+            Cmd::DropClaim => right.drop_claim(),
+            Cmd::Online(is_online) => right.set_online(is_online),
             Cmd::SetQuality(quality) => {
                 client.set_max_quality(&quality);
                 prepared.clear();
@@ -679,8 +716,39 @@ impl Prepared {
     }
 }
 
+/// How long a claim may take until TIDAL gives the stream: the wait before each further try.
+const CLAIM_TAKES: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1200)];
+
+/// The stream of a song to play now. If the user has just claimed the right, for this song or to go on with the one
+/// before, the claim and the first request go out side by side: a song waits for it only while another device plays.
+async fn stream_to_play(client: &mut TidalClient, track_id: u64, by_hand: bool, prepared: &Prepared, right: &StreamingRight) -> anyhow::Result<StreamInfo> {
+    right.listen();
+    if let Some(info) = prepared.get(track_id) {
+        return Ok(info);
+    }
+    let began = Instant::now();
+    let mut answer = client.stream_info(track_id).await;
+    for (n, wait) in CLAIM_TAKES.into_iter().enumerate() {
+        if !answer.as_ref().is_err_and(crate::tidal::plays_elsewhere) {
+            break;
+        }
+        let is_out = if n == 0 { right.is_sent().await } else { right.again(by_hand).await };
+        if !is_out {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        answer = client.stream_info(track_id).await;
+        log::info!("asked for the stream again after the claim: {} after {} ms", if answer.is_ok() { "TIDAL gives it" } else { "still refused" }, began.elapsed().as_millis());
+    }
+    answer.inspect(|info| prepared.put(track_id, info.clone()))
+}
+
 /// The commands that only read: each runs on its own copy of the client.
-async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: &Prepared) {
+async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: &Prepared, right: &StreamingRight) {
+    let no_right = |track_id, purpose| {
+        log::info!("no stream for {track_id} ({purpose:?}): TIDAL is playing on another device");
+        let _ = ev.send(Ev::NoRight { track_id, purpose });
+    };
     match cmd {
         Cmd::OpenLink { link, show } => open_link(&mut client, &ev, link, show).await,
         Cmd::LoadHome => load_home(&mut client, &ev).await,
@@ -701,6 +769,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
                         prepared.put(track_id, info.clone());
                         info
                     }
+                    Err(e) if crate::tidal::plays_elsewhere(&e) => return no_right(track_id, Purpose::Prepare),
                     Err(e) => {
                         log::debug!("could not prepare {track_id}: {}", crate::http::describe(&e));
                         return;
@@ -713,13 +782,15 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             Ok(tracks) => send_tracks(&ev, uuid, tracks),
             Err(e) => send_failure(&ev, &e, tracks_failed(uuid)),
         },
-        Cmd::ResolveTrack { track_id, preload } => match match prepared.get(track_id) {
-            Some(info) => Ok(info),
-            None => client.stream_info(track_id).await.inspect(|info| prepared.put(track_id, info.clone())),
+        Cmd::ResolveTrack { track_id, preload, request, by_hand } => match match prepared.get(track_id) {
+            Some(info) if preload => Ok(info),
+            None if preload => client.stream_info(track_id).await.inspect(|info| prepared.put(track_id, info.clone())),
+            _ => stream_to_play(&mut client, track_id, by_hand, prepared, right).await,
         } {
             Ok(info) => {
                 let _ = ev.send(Ev::Stream { track_id, info, preload });
             }
+            Err(e) if crate::tidal::plays_elsewhere(&e) => no_right(track_id, if preload { Purpose::Preload } else { Purpose::Song { request } }),
             Err(e) if crate::tidal::is_session_expired(&e) => {
                 let _ = ev.send(Ev::SessionExpired);
                 if !preload {
@@ -746,6 +817,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
         Cmd::ResolveEnvelope { track_id } => {
             let _ = ev.send(match client.envelope_info(track_id).await {
                 Ok(info) => Ev::EnvelopeStream { track_id, info },
+                Err(e) if crate::tidal::plays_elsewhere(&e) => return no_right(track_id, Purpose::Waveform),
                 Err(e) => {
                     log::debug!("no stream for the waveform of {track_id}: {}", crate::http::describe(&e));
                     Ev::EnvelopeFailed { track_id, is_refused: crate::tidal::refusal(&e).is_some(), is_lost: is_cut_off(&e) }
@@ -768,6 +840,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
         Cmd::ResolveDownload { track_id, quality } => {
             let info = match client.download_info(track_id, &quality).await {
                 Ok(info) => Ok(info),
+                Err(e) if crate::tidal::plays_elsewhere(&e) => return no_right(track_id, Purpose::Download),
                 Err(e) => {
                     log::warn!("download lookup failed: {}", crate::http::describe(&e));
                     if is_offline(&e) {
@@ -1369,6 +1442,7 @@ mod failure_tests {
 #[cfg(test)]
 mod lyrics_tests {
     use super::{read_only, Cmd, Ev, Net, Prepared, Wanted};
+    use crate::streaming_right::StreamingRight;
     use crate::tidal::test_server::{client, serve};
 
     #[test]
@@ -1377,7 +1451,7 @@ mod lyrics_tests {
             let (address, _) = serve(move |_| (status, "{}".into()));
             let (sender, events) = std::sync::mpsc::channel();
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            runtime.block_on(read_only(client(&address), Cmd::LoadTrackInfo { track_id: 7 }, sender, &Prepared::default()));
+            runtime.block_on(read_only(client(&address), Cmd::LoadTrackInfo { track_id: 7 }, sender, &Prepared::default(), &StreamingRight::none()));
             let told = events.try_iter().find_map(|ev| if let Ev::Lyrics { lyrics, .. } = ev { Some(lyrics.is_some()) } else { None });
             assert_eq!(told, Some(is_answer), "{status}");
         }
@@ -1397,9 +1471,11 @@ mod lyrics_tests {
 
 #[cfg(test)]
 mod waveform_tests {
-    use super::{read_only, worker, Cmd, Ev, Prepared};
+    use super::{read_only, worker, Cmd, Ev, Prepared, Purpose};
     use crate::manifest::Source;
     use crate::model::StreamInfo;
+    use crate::streaming_right::second_device::{Do, State, Tidal};
+    use crate::streaming_right::StreamingRight;
     use crate::tidal::test_server::{client, playback_info, serve};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1415,7 +1491,7 @@ mod waveform_tests {
         client.on_tokens(std::sync::Arc::new(move |new| {
             let _ = tokens.send(Ev::Tokens(new));
         }));
-        runtime().block_on(read_only(client, Cmd::ResolveEnvelope { track_id: 7 }, sender, prepared));
+        runtime().block_on(read_only(client, Cmd::ResolveEnvelope { track_id: 7 }, sender, prepared, &StreamingRight::none()));
         events.try_iter().collect()
     }
 
@@ -1423,8 +1499,8 @@ mod waveform_tests {
     fn a_failed_stream_says_whether_the_connection_was_lost() {
         let failure = |address: &str| {
             let (sender, events) = mpsc::channel();
-            let resolve = Cmd::ResolveTrack { track_id: 7, preload: false };
-            runtime().block_on(read_only(client(address), resolve, sender, &Prepared::default()));
+            let resolve = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
+            runtime().block_on(read_only(client(address), resolve, sender, &Prepared::default(), &StreamingRight::none()));
             match events.try_iter().last() {
                 Some(Ev::StreamFailed { track_id: 7, is_lost, .. }) => is_lost,
                 _ => panic!("no failure"),
@@ -1508,8 +1584,9 @@ mod waveform_tests {
         let (client, prepared) = (client(&address), Prepared::default());
         let (sender, events) = mpsc::channel();
         runtime().block_on(async {
-            read_only(client.clone(), Cmd::ResolveEnvelope { track_id: 7 }, sender.clone(), &prepared).await;
-            read_only(client.clone(), Cmd::ResolveTrack { track_id: 7, preload: false }, sender, &prepared).await;
+            let right = StreamingRight::none();
+            read_only(client.clone(), Cmd::ResolveEnvelope { track_id: 7 }, sender.clone(), &prepared, &right).await;
+            read_only(client.clone(), Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false }, sender, &prepared, &right).await;
         });
         let told: Vec<Ev> = events.try_iter().collect();
         assert!(matches!(&told[..], [Ev::EnvelopeFailed { is_refused: false, .. }, Ev::SessionExpired, Ev::StreamFailed { track_id: 7, .. }]));
@@ -1527,6 +1604,179 @@ mod waveform_tests {
         let told = answers(&address, &Prepared::default());
         assert!(matches!(&told[..], [Ev::Tokens(new), Ev::EnvelopeFailed { is_refused: false, .. }] if new.access_token == "new" && new.refresh_token == "next"));
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    /// What comes of a command, with the tries for a stream, their qualities, the claims and the connections.
+    fn with_a_second_device(claims_needed: usize, by_hand: bool, cmd: Cmd, prepared: &Prepared) -> (Vec<Ev>, [usize; 4]) {
+        let tidal = Tidal::new(State { claims_needed, is_elsewhere: true, ..State::default() });
+        let (sender, events) = mpsc::channel();
+        let is_song = matches!(cmd, Cmd::ResolveTrack { preload: false, .. });
+        let is_there = |state: &State| state.claims.len() >= usize::from(by_hand) && (!is_song || state.requests.iter().any(|line| line.starts_with("GET /socket?")));
+        runtime().block_on(async {
+            let right = StreamingRight::spawn(client(&tidal.address), sender.clone());
+            if by_hand {
+                right.claim();
+            }
+            read_only(client(&tidal.address), cmd, sender, prepared, &right).await;
+            // nobody has waited for these
+            for _ in 0..1000 {
+                if tidal.get(|state| is_there(state)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let mut tries = tidal.get(|state| state.requests.clone());
+        tries.retain(|line| line.contains("/playbackinfopostpaywall"));
+        let all = tries.len();
+        tries.sort();
+        tries.dedup();
+        (events.try_iter().collect(), [all, tries.len(), tidal.get(|state| state.claims.len()), tidal.asked("GET /socket?")])
+    }
+
+    #[test]
+    fn a_song_that_the_user_starts_is_taken_from_another_device() {
+        let song = || Cmd::ResolveTrack { track_id: 7, preload: false, request: 5, by_hand: true };
+        let (told, counts) = with_a_second_device(1, true, song(), &Prepared::default());
+        assert!(matches!(&told[..], [Ev::Stream { track_id: 7, preload: false, .. }]));
+        assert!(counts == [2, 1, 1, 1] || counts == [1, 1, 1, 1], "{counts:?}");
+        // the first claim does not help
+        let (told, counts) = with_a_second_device(2, true, song(), &Prepared::default());
+        assert!(matches!(&told[..], [Ev::Stream { track_id: 7, preload: false, .. }]));
+        assert_eq!(counts, [3, 1, 2, 2]);
+        // and none does
+        let (told, counts) = with_a_second_device(9, true, song(), &Prepared::default());
+        assert!(matches!(&told[..], [Ev::NoRight { track_id: 7, purpose: Purpose::Song { request: 5 } }]));
+        assert_eq!(counts, [3, 1, 2, 2]);
+    }
+
+    #[test]
+    fn nothing_but_the_user_claims_the_right() {
+        let track_id = 7;
+        for (cmd, wanted) in [
+            (Cmd::ResolveTrack { track_id, preload: false, request: 1, by_hand: false }, Purpose::Song { request: 1 }),
+            (Cmd::ResolveTrack { track_id, preload: true, request: 0, by_hand: false }, Purpose::Preload),
+            (Cmd::Prepare { track_id }, Purpose::Prepare),
+            (Cmd::ResolveEnvelope { track_id }, Purpose::Waveform),
+            (Cmd::ResolveDownload { track_id, quality: "HIGH".into() }, Purpose::Download),
+        ] {
+            let (told, counts) = with_a_second_device(1, false, cmd, &Prepared::default());
+            assert!(matches!(&told[..], [Ev::NoRight { track_id: 7, purpose }] if *purpose == wanted), "{wanted:?}");
+            // a song that plays listens for other devices
+            assert_eq!(counts, [1, 1, 0, usize::from(wanted == Purpose::Song { request: 1 })], "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn a_prepared_song_is_claimed_as_well() {
+        for by_hand in [true, false] {
+            let prepared = Prepared::default();
+            prepared.put(7, StreamInfo::default());
+            let (told, counts) = with_a_second_device(1, by_hand, Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false }, &prepared);
+            assert!(matches!(&told[..], [Ev::Stream { track_id: 7, .. }]));
+            assert_eq!(counts, [0, 0, usize::from(by_hand), 1]);
+        }
+    }
+
+    #[test]
+    fn a_song_waits_for_no_claim_while_no_other_device_plays() {
+        for is_dead in [false, true] {
+            let tidal = Tidal::new(State { holds: !is_dead, ..State::default() });
+            let (sender, events) = mpsc::channel();
+            let (commands, queue) = tokio::sync::mpsc::channel(64);
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default()));
+            if is_dead {
+                assert!(commands.try_send(Cmd::Claim).is_ok());
+                tidal.until("the first claim", |state| state.claims.len() == 1);
+                tidal.goes_deaf();
+            }
+            let (claims, began) = (usize::from(is_dead), std::time::Instant::now());
+            assert!(commands.try_send(Cmd::Claim).is_ok());
+            assert!(commands.try_send(Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false }).is_ok());
+            assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Stream { track_id: 7, .. })));
+            assert!(began.elapsed() < Duration::from_secs(3), "dead: {is_dead}");
+            assert_eq!(tidal.get(|state| state.claims.len()), claims, "dead: {is_dead}");
+            assert_eq!(tidal.asked("GET /socket?"), claims);
+            // and it goes out all the same
+            tidal.get(|state| state.holds = false);
+            tidal.until("the claim", |state| state.claims.len() == claims + 1);
+            rt.shutdown_background();
+        }
+    }
+
+    /// Music goes on over a connection that died in the meantime, breaks off at once and is loaded again.
+    #[test]
+    fn a_song_that_is_loaded_again_waits_for_the_claim_of_the_user() {
+        let tidal = Tidal::new(State { claims_needed: 1, is_elsewhere: true, ..State::default() });
+        let (sender, events) = mpsc::channel();
+        runtime().block_on(async {
+            let right = StreamingRight::spawn(client(&tidal.address), sender.clone());
+            right.listen();
+            while tidal.get(|state| state.open) == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            tidal.goes_deaf();
+            right.claim();
+            let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
+            read_only(client(&tidal.address), song, sender, &Prepared::default(), &right).await;
+        });
+        let told: Vec<Ev> = events.try_iter().collect();
+        assert!(matches!(&told[..], [Ev::Stream { track_id: 7, .. }]), "no stream");
+        assert_eq!(tidal.get(|state| state.claims.len()), 1);
+    }
+
+    /// The phone takes the right while the connection that would tell of it is down.
+    #[test]
+    fn only_the_user_repeats_a_claim_that_has_arrived() {
+        for (by_hand, claims) in [(false, 1), (true, 2)] {
+            let tidal = Tidal::new(State { claims_needed: 2, ..State::default() });
+            let (sender, events) = mpsc::channel();
+            runtime().block_on(async {
+                let right = StreamingRight::spawn(client(&tidal.address), sender.clone());
+                right.claim();
+                while tidal.get(|state| (state.claims.len(), state.pings)) != (1, 1) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                // the answer to the ping
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                tidal.get(|state| {
+                    state.is_elsewhere = true;
+                    state.next.push(Do::HangUp);
+                });
+                let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand };
+                read_only(client(&tidal.address), song, sender, &Prepared::default(), &right).await;
+            });
+            let told: Vec<Ev> = events.try_iter().collect();
+            assert_eq!((matches!(told[..], [Ev::Stream { .. }]), tidal.get(|state| state.claims.len())), (by_hand, claims), "by hand: {by_hand}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_goes_on_claims_and_the_sign_out_ends_it() {
+        let tidal = Tidal::new(State::default());
+        let (sender, _events) = mpsc::channel();
+        let (commands, queue) = tokio::sync::mpsc::channel(64);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default()));
+        assert!(commands.try_send(Cmd::Claim).is_ok());
+        tidal.until("the claim", |state| state.claims.len() == 1);
+        // an answer that is still to come from TIDAL shows that there is a connection after all
+        for _ in 0..500 {
+            assert!(commands.try_send(Cmd::Online(false)).is_ok());
+            std::thread::sleep(Duration::from_millis(20));
+            if tidal.get(|state| state.open) == 0 {
+                break;
+            }
+        }
+        assert_eq!(tidal.get(|state| state.open), 0, "no connection offline");
+        assert!(commands.try_send(Cmd::Online(true)).is_ok());
+        tidal.until("a connection online", |state| state.open == 1);
+        assert!(commands.try_send(Cmd::Logout).is_ok());
+        tidal.until("no connection without a sign-in", |state| state.open == 0);
+        assert_eq!(tidal.get(|state| state.claims.len()), 1);
+        rt.shutdown_background();
     }
 
     #[test]
@@ -1552,7 +1802,7 @@ mod waveform_tests {
             assert!(began.elapsed() < Duration::from_secs(10), "the waveforms were not asked for");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(commands.try_send(Cmd::ResolveTrack { track_id: 100, preload: false }).is_ok());
+        assert!(commands.try_send(Cmd::ResolveTrack { track_id: 100, preload: false, request: 1, by_hand: false }).is_ok());
         assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Stream { track_id: 100, .. })));
         drop(closed);
         assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::EnvelopeStream { .. })));
@@ -1644,7 +1894,7 @@ mod word_lyrics_tests {
         /// TIDAL's answer comes while LRCLIB still owes its own.
         #[track_caller]
         fn assert_tidal_answers(&self) {
-            self.send(Cmd::ResolveTrack { track_id: 100, preload: false });
+            self.send(Cmd::ResolveTrack { track_id: 100, preload: false, request: 1, by_hand: false });
             assert!(matches!(self.net.rx.recv_timeout(PATIENCE), Ok(Ev::Stream { track_id: 100, .. })));
         }
 

@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::elsewhere::By;
 use super::{clock_seed, App, JAM_UNAVAILABLE};
 use crate::audio::AudioCmd;
 use crate::config::RepeatMode;
@@ -19,12 +20,15 @@ use crate::jam::room::{After, EntryId, Op, Play, Room, Settings, MAX_QUEUE};
 use crate::jam::seal::SenderId;
 use crate::jam::{Jam, JamCmd, JamEv, Start, Where};
 use crate::model::Track;
+use crate::net::Cmd;
 use crate::transition::{Transition, TransitionMode};
 
 /// After the audio output failed, the jam waits this long before it loads the song again.
 const OUTPUT_RETRY: Duration = Duration::from_secs(3);
 /// After so many breaks in a row, a song is left alone until the room moves on.
 const BREAKS: u8 = 3;
+/// What the user starts comes back from the room within this time.
+const BY_HAND: Duration = Duration::from_secs(10);
 /// The output latency goes to the room at most this often, and only when it changed this much.
 const LATENCY_EVERY: Duration = Duration::from_secs(10);
 const LATENCY_STEP_MS: u32 = 10;
@@ -89,8 +93,18 @@ pub(super) struct JamState {
     out_rate: u32,
     /// The song that broke off last, and how often in a row.
     broken: Option<(u64, u8)>,
+    /// When the user last started something here that the room has yet to play.
+    by_hand_at: Option<Instant>,
+    /// The user wants to hear the song that another device kept from playing: it loads anew once the room plays.
+    takes_back: bool,
     #[cfg(debug_assertions)]
     drift_logged: Option<Instant>,
+}
+
+impl JamState {
+    fn plays_here(&self) -> bool {
+        self.room.is_playing() && !self.engine.is_denied
+    }
 }
 
 /// The room's queue as the window's queue: the songs in play order, and where the current one is.
@@ -258,6 +272,7 @@ impl App {
         };
         // (dropping the session leaves the room)
         let JamState { saved, .. } = *state;
+        self.net.send(Cmd::DropClaim);
         self.audio.send(AudioCmd::Halt);
         self.audio.send(AudioCmd::SetTransition(self.cfg.transition()));
         self.loading = None;
@@ -338,6 +353,7 @@ impl App {
         let entries = self.jam_entries(tracks);
         let Some(&(first, _)) = entries.get(index) else { return };
         let me = self.jam.as_ref().map_or([0; 8], |j| j.me);
+        self.jam_by_hand();
         self.jam_op(Op::Add { entries, after: After::Current, seed: clock_seed() });
         self.jam_op(Op::PlayEntry { entry: (me, first), pos: 0.0, play: true });
     }
@@ -370,6 +386,7 @@ impl App {
 
     pub(super) fn jam_jump(&mut self, idx: usize) {
         if let Some(entry) = self.jam_entry_at(idx) {
+            self.jam_by_hand();
             self.jam_op(Op::PlayEntry { entry, pos: 0.0, play: true });
         }
     }
@@ -379,6 +396,7 @@ impl App {
         let Some(entry) = self.jam_entry_at(idx) else { return };
         if self.jam_current().is_none_or(|(current, _)| current != entry) {
             self.forget_pending_music();
+            self.jam_by_hand();
             self.jam_op(Op::PlayEntry { entry, pos, play: true });
         } else if is_heard {
             self.seek(pos);
@@ -390,6 +408,7 @@ impl App {
     pub(super) fn jam_next(&mut self) {
         if let Some((expect, _)) = self.jam_current() {
             self.forget_pending_music();
+            self.jam_by_hand();
             self.jam_op(Op::Next { expect });
         }
     }
@@ -400,6 +419,7 @@ impl App {
             self.seek(0.0);
         } else {
             self.forget_pending_music();
+            self.jam_by_hand();
             self.jam_op(Op::Prev { expect });
         }
     }
@@ -410,15 +430,29 @@ impl App {
             // nothing chosen yet: the queue from its start
             if let Some(entry) = state.room.queue.first().map(|e| e.id) {
                 self.forget_pending_music();
+                self.jam_by_hand();
                 self.jam_op(Op::PlayEntry { entry, pos: 0.0, play: true });
             }
             return;
         };
-        let playing = matches!(state.room.play, Play::Playing { .. } | Play::Preparing { play: true, .. });
-        if playing {
+        let (playing, is_denied) = (state.room.is_playing(), state.engine.is_denied);
+        if is_denied {
+            self.jam_by_hand();
+            if let Some(state) = &mut self.jam {
+                state.takes_back = true;
+            }
+        }
+        if playing && is_denied {
+            self.forget_pending_music();
+            self.playing = true;
+        } else if playing {
+            self.net.send(Cmd::DropClaim);
             self.jam_op(Op::Pause { expect, pos });
         } else {
             self.forget_pending_music();
+            if !is_denied {
+                self.claim_if_streamed();
+            }
             let at = self.jam_at(Duration::ZERO);
             self.jam_op(Op::Resume { expect, pos, at });
         }
@@ -463,7 +497,7 @@ impl App {
         }
         log::debug!("jam autoplay: the queue ends with {id}, asking for similar songs");
         self.radio_for = Some(id);
-        self.net.send(crate::net::Cmd::Radio { track_id: id });
+        self.net.send(Cmd::Radio { track_id: id });
     }
 
     /// The radio's songs for the jam: the ones not in its queue yet, at its end.
@@ -471,8 +505,12 @@ impl App {
         let Some(state) = &self.jam else { return };
         let known: std::collections::HashSet<u64> = state.room.queue.iter().map(|e| e.track.id).collect();
         let fresh: Vec<Track> = tracks.into_iter().filter(|t| !known.contains(&t.id)).collect();
+        let by_hand_at = state.by_hand_at;
         if !fresh.is_empty() {
             self.jam_insert(fresh, false);
+        }
+        if let Some(state) = &mut self.jam {
+            state.by_hand_at = by_hand_at;
         }
     }
 
@@ -670,6 +708,9 @@ impl App {
             hold_until: None,
             out_rate: 0,
             broken: None,
+            // whoever joins wants to hear it
+            by_hand_at: Some(Instant::now()),
+            takes_back: false,
             #[cfg(debug_assertions)]
             drift_logged: None,
         };
@@ -703,7 +744,7 @@ impl App {
         state.reconnecting = false;
         state.synced = true;
         let (queue, index) = mirror(&state.room);
-        let playing = matches!(state.room.play, Play::Playing { .. } | Play::Preparing { play: true, .. });
+        let playing = state.plays_here();
         let paused_at = match &state.room.play {
             Play::Paused { pos, .. } | Play::Preparing { pos, .. } => Some(*pos),
             Play::Playing { .. } | Play::Idle => None,
@@ -729,6 +770,10 @@ impl App {
             return;
         }
         let now = Instant::now();
+        if state.takes_back && state.room.is_playing() {
+            state.takes_back = false;
+            state.hold_until.get_or_insert(now);
+        }
         if let Some(until) = state.hold_until {
             if now < until {
                 return;
@@ -772,7 +817,8 @@ impl App {
                     return;
                 }
                 self.resume = Some((track.id, pos));
-                self.load_current(false);
+                let by = if self.jam_was_by_hand() { By::Hand } else { By::Itself };
+                self.load_current(false, by);
             }
             Action::Preload { entry } => {
                 if let Some(state) = &mut self.jam {
@@ -826,13 +872,42 @@ impl App {
         }
         state.out_rate = out_rate;
         // the play button shows the room's state, not the engine's
-        self.playing = matches!(state.room.play, Play::Playing { .. } | Play::Preparing { play: true, .. });
+        self.playing = state.plays_here();
     }
 
     pub(super) fn jam_paused(&mut self, paused: bool) {
         if let Some(state) = &mut self.jam {
             state.engine.playing = !paused;
-            self.playing = matches!(state.room.play, Play::Playing { .. } | Play::Preparing { play: true, .. });
+            self.playing = state.plays_here();
+        }
+    }
+
+    /// The user has started something that the room will play.
+    fn jam_by_hand(&mut self) {
+        if let Some(state) = &mut self.jam {
+            state.by_hand_at = Some(Instant::now());
+        }
+    }
+
+    /// Whether the song that the room plays now is what the user has started here.
+    fn jam_was_by_hand(&mut self) -> bool {
+        let Some(state) = self.jam.as_mut().filter(|state| state.room.is_playing()) else { return false };
+        state.by_hand_at.take().is_some_and(|at| at.elapsed() < BY_HAND)
+    }
+
+    /// Another device of the account plays: the others in the room keep listening.
+    pub(super) fn jam_goes_silent(&mut self) {
+        let current = self.jam_current();
+        let Some(state) = &mut self.jam else { return };
+        state.engine = EngineState { failed: true, is_denied: true, out_latency: state.engine.out_latency, ..EngineState::default() };
+        let is_alone = state.room.present().count() <= 1;
+        let pause = current.filter(|_| is_alone && state.room.is_playing()).map(|(expect, pos)| Op::Pause { expect, pos });
+        self.net.send(Cmd::DropClaim);
+        self.audio.send(AudioCmd::Halt);
+        (self.loading, self.preload, self.playing) = (None, None, false);
+        self.discord.send(crate::discord::DiscordCmd::SetPlaying { playing: false, position: self.position });
+        if let Some(op) = pause {
+            self.jam_op(op);
         }
     }
 
@@ -905,9 +980,9 @@ pub(super) mod tests {
     use crate::app::PlAction;
     use crate::audio::{Audio, AudioEv};
     use crate::jam::clock::Clock;
-    use crate::jam::room::Entry;
+    use crate::jam::room::{Entry, Member};
     use crate::model::Playlist;
-    use crate::net::Ev;
+    use crate::net::{Ev, Purpose};
 
     fn evening() -> Playlist {
         Playlist { uuid: "Evening".into(), title: "Evening".into(), ..Default::default() }
@@ -990,6 +1065,118 @@ pub(super) mod tests {
         assert!(test.app.loading.is_none() && test.app.toast.is_none());
         breaks_off(&mut test, &said);
         assert_eq!(test.app.loading, Some(2));
+    }
+
+    /// The songs asked for with whether that claims the right to stream, and the claims without a song.
+    fn claims(test: &mut TestApp) -> (Vec<(u64, bool)>, usize) {
+        test.claims()
+    }
+
+    /// The second song plays, and so many others are in the room.
+    fn hears_with(others: u8) -> (TestApp, impl FnMut() -> Vec<Op>, Sender<AudioEv>) {
+        let (mut test, ops) = in_jam(4);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        let member = |n: u8| Member { sender: [n; 8], server_no: Some(n.into()), name: String::new(), public: [n; 32], latency_ms: 0, joined_seq: n.into(), left_seq: None };
+        let state = test.app.jam.as_mut().unwrap();
+        let mut room = Room::clone(&state.room);
+        room.members = (0..=others).map(member).collect();
+        state.room = Arc::new(room);
+        room_plays(&mut test, plays, 2);
+        assert_eq!(claims(&mut test), (vec![(2, true)], 0), "whoever joins wants to hear it");
+        begins(&mut test, &said);
+        test.app.toast = None;
+        test.app.claimed_at = Instant::now().checked_sub(Duration::from_secs(60));
+        (test, ops, said)
+    }
+
+    fn is_told(test: &mut TestApp, event: Ev) {
+        test.events.send(event).unwrap();
+        test.frame(vec![]);
+    }
+
+    #[test]
+    fn another_device_silences_this_member_and_not_the_room() {
+        let (mut test, mut ops, said) = hears_with(1);
+        ops();
+        is_told(&mut test, Ev::PlaysElsewhere { device: Some("phone".into()) });
+        assert_eq!(test.app.toast.take().map(|(text, _)| text).as_deref(), Some("Playing on phone now"));
+        assert!(!test.app.playing && ops().is_empty() && test.app.in_jam());
+
+        // each song of the room is asked for once, without a claim and without a word
+        for song in [3, 4] {
+            room_plays(&mut test, plays, song);
+            assert_eq!(claims(&mut test), (vec![(song.into(), false)], 0));
+            let request = test.app.asked.0;
+            is_told(&mut test, Ev::NoRight { track_id: song.into(), purpose: Purpose::Song { request } });
+            (0..3).for_each(|_| drop(test.frame(vec![])));
+            assert_eq!((claims(&mut test), test.app.playing), ((vec![], 0), false));
+            assert!(test.app.toast.is_none() && ops().is_empty());
+        }
+
+        test.app.toggle_play();
+        assert!(ops().is_empty(), "the room plays already");
+        test.frame(vec![]);
+        assert_eq!((claims(&mut test), test.app.playing), ((vec![(4, true)], 0), true));
+        begins(&mut test, &said);
+        room_plays(&mut test, plays, 3);
+        assert_eq!(claims(&mut test), (vec![(3, false)], 0), "the room went on by itself");
+    }
+
+    #[test]
+    fn a_room_with_nobody_else_waits_for_the_other_device() {
+        let (mut test, mut ops, _said) = hears_with(0);
+        ops();
+        is_told(&mut test, Ev::PlaysElsewhere { device: None });
+        assert!(matches!(&ops()[..], [Op::Pause { .. }]));
+        room_plays(&mut test, |entry, _| Play::Paused { entry, pos: 20.0 }, 2);
+        assert_eq!(claims(&mut test), (vec![], 0));
+
+        test.app.toggle_play();
+        assert!(matches!(&ops()[..], [Op::Resume { .. }]));
+        test.frame(vec![]);
+        assert_eq!(claims(&mut test), (vec![], 0), "the room has yet to say so");
+        room_plays(&mut test, plays, 2);
+        assert_eq!(claims(&mut test), (vec![(2, true)], 0));
+    }
+
+    #[test]
+    fn the_radio_that_fills_an_empty_room_claims_nothing() {
+        let (mut test, _ops, _said) = hears_with(1);
+        let state = test.app.jam.as_mut().unwrap();
+        let full = state.room.clone();
+        state.room = Arc::new(Room { queue: vec![], ..Room::clone(&full) });
+        test.app.jam_radio(vec![song(9)]);
+        test.app.jam.as_mut().unwrap().room = full;
+        room_plays(&mut test, plays, 3);
+        assert_eq!(claims(&mut test), (vec![(3, false)], 0));
+    }
+
+    #[test]
+    fn a_pause_in_a_jam_takes_the_claim_back() {
+        let (mut test, _ops, _said) = hears_with(1);
+        test.app.toggle_play();
+        assert!(std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::DropClaim)));
+    }
+
+    #[test]
+    fn what_the_user_does_in_a_jam_claims_the_right() {
+        type Step = (&'static str, fn(&mut TestApp));
+        let steps: [Step; 3] = [("next", |test| test.app.advance(false)), ("a song of the queue", |test| test.app.queue_jump(2)), ("a list", |test| test.app.play_tracks(vec![song(3)], 0, None))];
+        for (what, step) in steps {
+            let (mut test, _ops, _said) = hears_with(1);
+            step(&mut test);
+            room_plays(&mut test, plays, 3);
+            assert_eq!(claims(&mut test), (vec![(3, true)], 0), "{what}");
+            room_plays(&mut test, plays, 4);
+            assert_eq!(claims(&mut test), (vec![(4, false)], 0), "after {what}");
+        }
+        // the song is there already
+        let (mut test, _ops, _said) = hears_with(1);
+        room_plays(&mut test, |entry, _| Play::Paused { entry, pos: 20.0 }, 2);
+        claims(&mut test);
+        test.app.toggle_play();
+        assert_eq!(claims(&mut test), (vec![], 1));
     }
 
     #[test]

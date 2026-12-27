@@ -94,6 +94,25 @@ pub struct TestApp {
 }
 
 impl TestApp {
+    /// The songs asked for, with whether the user has claimed the right to stream with that, and the claims without
+    /// a song. All commands are gone afterwards.
+    pub fn claims(&mut self) -> (Vec<(u64, bool)>, usize) {
+        let (mut songs, mut claims, mut is_claimed) = (Vec::new(), 0, false);
+        while let Ok(cmd) = self.commands.try_recv() {
+            match cmd {
+                Cmd::ResolveTrack { track_id, preload, by_hand, .. } => {
+                    assert_eq!(by_hand, is_claimed && !preload, "{track_id}");
+                    songs.push((track_id, by_hand));
+                    claims -= usize::from(by_hand);
+                }
+                Cmd::Claim => claims += 1,
+                _ => {}
+            }
+            is_claimed = matches!(cmd, Cmd::Claim);
+        }
+        (songs, claims)
+    }
+
     /// Signed in, with two playlists, in the middle of the second of four songs.
     pub fn new(window: Vec2) -> Self {
         let cfg = Settings { check_updates: false, discord: false, media_keys: false, ..Settings::default() };

@@ -457,7 +457,7 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
             }
             // a local test stream (`OXYTIDE_DEMO_STREAM=http://127.0.0.1:…/file.flac`), to try
             // playback without an account; several (separated by spaces) take turns
-            Cmd::ResolveTrack { track_id, preload } => {
+            Cmd::ResolveTrack { track_id, preload, .. } => {
                 static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 let urls = std::env::var("OXYTIDE_DEMO_STREAM").unwrap_or_default();
                 let urls: Vec<&str> = urls.split_whitespace().collect();

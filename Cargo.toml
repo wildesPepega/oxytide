@@ -26,6 +26,9 @@ quick-xml = "0.41"
 dirs = "6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "blocking", "http2"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros", "signal", "net"] }
+# only the frames: reqwest connects, with its TLS and the system's proxy
+tokio-tungstenite = { version = "0.30", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 
 eframe = { version = "0.31", default-features = false, features = [
     "glow",

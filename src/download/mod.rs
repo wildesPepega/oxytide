@@ -400,6 +400,13 @@ impl Downloads {
         }
     }
 
+    /// The song could not be looked up now, for a reason that is not its own: it is the next one again.
+    pub fn put_back(&mut self, track_id: u64) {
+        if self.resolving.remove(&track_id) {
+            self.queue.push_front(track_id);
+        }
+    }
+
     fn fail(&mut self, track_id: u64, message: String) {
         let entry = self.failed.entry(track_id).or_insert((0, String::new()));
         entry.0 += 1;

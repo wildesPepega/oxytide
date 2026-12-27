@@ -68,6 +68,7 @@ mod relief;
 mod relief_gl;
 mod scrobble;
 mod overlay;
+mod streaming_right;
 mod system;
 mod theme;
 mod tidal;
