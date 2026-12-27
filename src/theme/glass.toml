@@ -79,7 +79,7 @@ size = 13
 [main.status]
 size = 10.5
 color = "accent"
-show = ["crossfade", "jam"]
+show = ["rate", "crossfade", "jam"]
 
 [main.transport]
 valign = "center"
@@ -216,7 +216,7 @@ size = 13
 [detail.status]
 size = 10.5
 color = "accent"
-show = ["crossfade", "jam"]
+show = ["rate", "crossfade", "jam"]
 
 [detail.transport]
 valign = "center"
