@@ -779,6 +779,13 @@ mod tests {
             close(&mut test);
             let menu = open(&mut test);
             assert!(menu.contains(USE) && !menu.contains(HIDE), "{what}");
+            close(&mut test);
+            test.app.cfg.word_lyrics = false;
+            let menu = open(&mut test);
+            assert!(menu.contains("Add to queue") && !menu.contains("LRCLIB"), "{what}: the setting is off");
+            close(&mut test);
+            test.app.cfg.word_lyrics = true;
+            open(&mut test);
             choose(&mut test, USE);
             assert!(test.app.cfg.word_lyrics_off.is_empty(), "{what}");
             assert!(test.app.lyrics.as_ref().is_some_and(|lyrics| !lyrics.synced.is_empty()), "{what}");

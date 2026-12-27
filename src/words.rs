@@ -19,7 +19,7 @@ const AFTER_FAILURE: Duration = Duration::from_secs(60);
 const FAILURES: u8 = 4;
 /// Between two requests for one song, also when the first was withdrawn.
 const BETWEEN: Duration = Duration::from_secs(10);
-/// A song without lyrics at TIDAL has to be the current one for this long.
+/// So long after it began to play a song without lyrics at TIDAL may be asked about.
 const SETTLED: Duration = Duration::from_secs(2);
 /// TIDAL's lines are held back for this long at the start of a song while LRCLIB is asked.
 const HELD_BACK: Duration = Duration::from_millis(1500);
@@ -84,6 +84,8 @@ pub struct Book {
     quiet_until: Option<Instant>,
     /// The current song, and since when it is.
     current: Option<(u64, Instant)>,
+    /// The last song that played, and since when. A pause does not end that.
+    played: Option<(u64, Instant)>,
     /// How much time has passed here: in a test, as much as it says.
     #[cfg(test)]
     pub clock: Duration,
@@ -99,6 +101,7 @@ impl Default for Book {
             asked: None,
             quiet_until: None,
             current: None,
+            played: None,
             #[cfg(test)]
             clock: Duration::ZERO,
         }
@@ -140,6 +143,13 @@ impl Book {
         }
         if let Some(asked) = self.asked.take_if(|asked| now.saturating_duration_since(asked.at) >= UNANSWERED) {
             self.fail(asked.song);
+        }
+    }
+
+    /// It can be heard now.
+    pub fn note_playing(&mut self, song: u64) {
+        if self.played.is_none_or(|(played, _)| played != song) {
+            self.played = Some((song, self.now()));
         }
     }
 
@@ -213,12 +223,13 @@ impl Book {
 
     /// Whether this song may be named to LRCLIB now, as far as what has happened in this run decides that.
     pub fn may_ask(&self, song: u64, tidal: Tidal) -> bool {
-        let Some((_, since)) = self.current.filter(|(current, _)| *current == song) else { return false };
+        let Some((_, since)) = self.played.filter(|(played, _)| *played == song) else { return false };
+        let is_current = self.current.is_some_and(|(current, _)| current == song);
         let may_try = self.past.get(&song).is_none_or(|past| {
             past.failures < FAILURES && self.is_over(past.asked, BETWEEN) && self.is_over(past.failed, AFTER_FAILURE) && self.is_over(past.missing, MISSING_FOR)
         });
         let has_reason = self.curves.contains_key(&song) || tidal == Tidal::Nothing && self.is_over(Some(since), SETTLED);
-        has_reason && may_try && !self.is_asked(song) && !self.is_quiet() && !self.answers.contains_key(&song)
+        is_current && has_reason && may_try && !self.is_asked(song) && !self.is_quiet() && !self.answers.contains_key(&song)
     }
 
     pub fn note_asked(&mut self, song: u64) {
@@ -245,7 +256,8 @@ impl Book {
             return Shown::Lrclib;
         }
         let has_begun = self.current.is_some_and(|(current, since)| current == song && !self.is_over(Some(since), HELD_BACK));
-        if tidal == Tidal::NotYet || self.is_asked(song) && has_begun && !self.is_quiet() { Shown::Wait } else { Shown::Tidal }
+        let waits_to_play = self.curves.contains_key(&song) && self.played.is_none_or(|(played, _)| played != song);
+        if tidal == Tidal::NotYet || (self.is_asked(song) || waits_to_play) && has_begun && !self.is_quiet() { Shown::Wait } else { Shown::Tidal }
     }
 
     /// Those of LRCLIB, if `shown` are its own.
@@ -298,10 +310,11 @@ pub mod tests {
         Answer::Found(Box::new(Record { lyrics, words: None }))
     }
 
-    /// The song became the current one just now.
+    /// The song became the current one just now, and plays.
     fn begun() -> Book {
         let mut book = Book::default();
         book.follow(Some(SONG));
+        book.note_playing(SONG);
         book
     }
 
@@ -399,7 +412,8 @@ pub mod tests {
     #[test]
     fn each_condition_alone_keeps_lrclib_from_being_asked() {
         type Change = (&'static str, fn(&mut Book));
-        let changes: [Change; 9] = [
+        let changes: [Change; 10] = [
+            ("it has not played", |book| book.played = None),
             ("another song", |book| book.follow(Some(8))),
             ("no song", |book| book.follow(None)),
             ("an answer", |book| book.answered(SONG, with_lines())),
@@ -424,6 +438,20 @@ pub mod tests {
         assert!(TIDAL.iter().all(|&tidal| !book.may_ask(SONG, tidal)));
         pass(&mut book, 0.1);
         assert_eq!(TIDAL.map(|tidal| book.may_ask(SONG, tidal)), [false, true, false, false]);
+    }
+
+    #[test]
+    fn the_two_seconds_begin_when_the_song_first_plays() {
+        let mut book = Book::default();
+        book.follow(Some(SONG));
+        pass(&mut book, 100.0);
+        assert!(!book.may_ask(SONG, Tidal::Nothing));
+        book.note_playing(SONG);
+        pass(&mut book, 1.9);
+        assert!(!book.may_ask(SONG, Tidal::Nothing));
+        book.note_playing(SONG);
+        pass(&mut book, 0.1);
+        assert!(book.may_ask(SONG, Tidal::Nothing));
     }
 
     /// Asks whenever that is allowed, in steps of 100 ms, and gives the times in seconds.
@@ -490,9 +518,11 @@ pub mod tests {
         let mut book = asked();
         book.follow(Some(8));
         assert_eq!(book.waits_for(), Some(SONG));
+        book.note_playing(8);
         book.put_curve(8, curve());
         assert!(book.may_ask(8, Tidal::Lines), "it has not been asked about");
         book.follow(Some(SONG));
+        book.note_playing(SONG);
         pass(&mut book, 9.0);
         assert!(!book.may_ask(SONG, Tidal::Lines));
         pass(&mut book, 1.0);

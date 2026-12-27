@@ -87,6 +87,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | → / ← | Seek 10 seconds forward / back |
 | ↑ / ↓ | Volume up / down |
 | M | Mute |
+| W | LRCLIB lyrics for this song on / off |
 | Ctrl + F or / | Search |
 | Ctrl + , | Settings |
 | F | Open or leave the full-screen player |

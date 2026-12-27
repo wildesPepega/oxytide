@@ -45,9 +45,14 @@ impl App {
         if self.cfg.word_lyrics {
             self.words.follow(current);
         }
+        // also with the setting off, which can be switched on in a pause
+        let plays = self.playing && !self.finished && self.loading.is_none() && !self.jam_has_failed();
+        if let Some(song) = current.filter(|_| plays) {
+            self.words.note_playing(song);
+        }
         if let Some(asked) = self.words.waits_for() {
             // `needed` is still the song before when the song has just changed
-            let may_go_on = needed.is_some() && self.may_name_to_lrclib(asked);
+            let may_go_on = needed.is_some_and(|(_, reader)| self.is_open(reader)) && self.may_name_to_lrclib(asked);
             if !may_go_on && self.net.send(Cmd::WithdrawWordLyrics) {
                 self.words.note_withdrawn();
             }
@@ -64,13 +69,15 @@ impl App {
         }
     }
 
-    /// It was drawn in the last frame, but a click in that frame may have closed it.
+    /// It was drawn in the last frame, but a click in that frame may have closed it, and a drawer is still drawn
+    /// while it slides out. The Text drawer can also lie over the `reader`.
     fn is_open(&self, reader: Reader) -> bool {
-        match reader {
+        let is_shown = match reader {
             Reader::Main => true,
             Reader::Detail => self.shows_detail(),
-            Reader::Drawer => self.drawer == Some(Drawer::Text),
-        }
+            Reader::Drawer => false,
+        };
+        is_shown || self.drawer == Some(Drawer::Text)
     }
 
     pub(super) fn uses_lrclib(&self, song: u64) -> bool {
@@ -86,9 +93,7 @@ impl App {
 
     fn ask_lrclib(&mut self, song: u64) {
         let tidal = Tidal::of(self.tidal_lyrics.as_ref().filter(|_| self.info_for == Some(song)));
-        // a song that never starts is not named just because it has no lyrics
-        let is_there = tidal != Tidal::Nothing || self.loading.is_none();
-        if !(is_there && self.may_name_to_lrclib(song) && self.words.may_ask(song, tidal)) {
+        if !(self.may_name_to_lrclib(song) && self.words.may_ask(song, tidal)) {
             return;
         }
         let Some(ask) = self.current.as_ref().and_then(ask_for) else { return };
@@ -131,7 +136,7 @@ impl App {
     /// What the song's menu offers, for the current song.
     pub(in crate::app) fn toggle_word_lyrics(&mut self) {
         let Some(song) = self.current.as_ref().map(|song| song.id) else { return };
-        let Some(is_on) = word_lyrics_switch(song, &self.cfg.word_lyrics_off, self.song_of_lrclib()) else { return };
+        let Some(is_on) = word_lyrics_switch(song, self.cfg.songs_without_lrclib(), self.song_of_lrclib()) else { return };
         self.set_word_lyrics(song, is_on);
         self.toast(format!("LRCLIB lyrics {} for this song", if is_on { "on" } else { "off" }));
     }
@@ -434,6 +439,27 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_loads_for_a_moment_goes_straight_to_the_words_too() {
+        for (loads_for, shown) in [(1.0, "none"), (1.6, "Of TIDAL")] {
+            let mut test = asked();
+            hear(&mut test, 3);
+            play(&mut test, 3);
+            (test.app.current, test.app.loading) = (Some(short(3)), Some(3));
+            test.frame(vec![]);
+            tidal_answers(&mut test, 3, of_tidal());
+            pass(&mut test, loads_for);
+            assert_eq!(line(&test), shown, "{loads_for} s");
+            assert!(told(&mut test).is_empty());
+            test.app.loading = None;
+            test.frame(vec![]);
+            assert_eq!(told(&mut test), [Some(3)], "{loads_for} s");
+            assert_eq!(line(&test), shown, "{loads_for} s");
+            lrclib_answers(&mut test, 3, with_words(true));
+            assert_eq!(line(&test), "Word0", "{loads_for} s");
+        }
+    }
+
+    #[test]
     fn tidals_lines_are_not_held_back_for_longer() {
         let mut test = next_song();
         tidal_answers(&mut test, 3, of_tidal());
@@ -482,7 +508,7 @@ mod tests {
     /// Glass with its lyrics column open, for a song without lyrics at TIDAL.
     fn without_lyrics() -> TestApp {
         let mut test = glass();
-        (test.app.now_open, test.app.cfg.word_lyrics) = (true, true);
+        (test.app.now_open, test.app.cfg.word_lyrics, test.app.playing) = (true, true, true);
         test.app.current = Some(short(2));
         test.frame(vec![]);
         tidal_answers(&mut test, 2, Lyrics::default());
@@ -528,15 +554,116 @@ mod tests {
         assert_eq!(told(&mut test), [Some(2)]);
     }
 
+    type Change = (&'static str, fn(&mut TestApp));
+
+    /// While one of these holds, the song does not play.
+    const SILENT: [Change; 3] = [
+        ("paused", |test| test.app.playing = false),
+        ("loading", |test| test.app.loading = Some(2)),
+        ("at its end", |test| test.app.finished = true),
+    ];
+
+    /// Nothing is known to have played yet, and the song does not play for one of the reasons of `SILENT`.
+    fn silent(mut test: TestApp, change: fn(&mut TestApp)) -> TestApp {
+        change(&mut test);
+        test.app.words = crate::words::Book::default();
+        test
+    }
+
+    fn start_playing(test: &mut TestApp) {
+        (test.app.playing, test.app.loading, test.app.finished) = (true, None, false);
+    }
+
     #[test]
-    fn a_song_that_still_loads_is_not_named_for_its_missing_lyrics() {
+    fn a_song_without_lyrics_is_named_after_two_seconds_of_playing() {
+        for (what, change) in SILENT {
+            let mut test = silent(without_lyrics(), change);
+            for _ in 0..30 {
+                pass(&mut test, 1.0);
+            }
+            assert!(told(&mut test).is_empty(), "{what}");
+            start_playing(&mut test);
+            test.frame(vec![]);
+            pass(&mut test, 1.9);
+            assert!(told(&mut test).is_empty(), "{what}");
+            pass(&mut test, 0.1);
+            assert_eq!(told(&mut test), [Some(2)], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_song_with_a_curve_is_named_once_it_plays() {
+        for (what, change) in SILENT {
+            let mut test = silent(ready(), change);
+            test.frame(vec![]);
+            hear(&mut test, 2);
+            for _ in 0..30 {
+                pass(&mut test, 1.0);
+            }
+            assert!(told(&mut test).is_empty(), "{what}");
+            start_playing(&mut test);
+            (0..5).for_each(|_| drop(test.frame(vec![])));
+            assert_eq!(told(&mut test), [Some(2)], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_pause_changes_nothing_once_the_song_has_played() {
+        for (mut test, has_curve) in [(without_lyrics(), false), (ready(), true)] {
+            test.app.cfg.word_lyrics = false;
+            test.app.now_open = false;
+            pass(&mut test, 1.0);
+            test.app.playing = false;
+            pass(&mut test, 5.0);
+            test.app.cfg.word_lyrics = true;
+            pass(&mut test, 1.0);
+            assert!(told(&mut test).is_empty(), "with a curve: {has_curve}");
+            test.app.now_open = true;
+            (0..3).for_each(|_| drop(test.frame(vec![])));
+            assert_eq!(told(&mut test), [Some(2)], "with a curve: {has_curve}");
+        }
+    }
+
+    #[test]
+    fn a_drawer_that_slides_out_is_closed() {
         let mut test = without_lyrics();
-        test.app.loading = Some(2);
-        pass(&mut test, 30.0);
-        assert!(told(&mut test).is_empty());
-        test.app.loading = None;
-        test.frame(vec![]);
+        (test.app.now_open, test.step) = (false, 1.0 / 60.0);
+        test.app.open_drawer(Drawer::Text);
+        (0..30).for_each(|_| drop(test.frame(vec![])));
+        pass(&mut test, 2.0);
         assert_eq!(told(&mut test), [Some(2)]);
+        test.app.drawer = None;
+        test.frame(vec![]);
+        assert_eq!(told(&mut test), [None]);
+    }
+
+    #[test]
+    fn the_request_goes_on_as_long_as_one_view_of_the_lyrics_is_open() {
+        let closed: [Change; 2] = [("the drawer", |test| test.app.drawer = None), ("the view below", |test| test.app.now_open = false)];
+        for (what, close) in closed {
+            let mut test = asked();
+            test.step = 1.0 / 60.0;
+            test.app.open_drawer(Drawer::Text);
+            (0..30).for_each(|_| drop(test.frame(vec![])));
+            close(&mut test);
+            (0..60).for_each(|_| drop(test.frame(vec![])));
+            assert!(told(&mut test).is_empty(), "{what} was closed");
+        }
+    }
+
+    /// Too few samples a second for a curve.
+    #[test]
+    fn a_song_whose_curve_cannot_be_made_is_not_loaded_again() {
+        let (mut test, _) = begun();
+        pass(&mut test, 2.0);
+        assert_eq!(streams(&mut test), 1);
+        answer(&mut test, 2, &test_server(Arc::new(crate::audio::test_wav(4000, 3.0)), true).0);
+        until_idle(&mut test);
+        assert!(test.app.envelopes.has_whole(2) && !test.app.words.has_curve(2));
+        for _ in 0..100 {
+            pass(&mut test, 1.0);
+        }
+        assert_eq!(streams(&mut test), 0);
     }
 
     #[test]
@@ -582,8 +709,6 @@ mod tests {
             assert!(told(&mut test).is_empty());
         }
     }
-
-    type Change = (&'static str, fn(&mut TestApp));
 
     /// Each of these alone keeps every song from LRCLIB.
     const ENDS: [Change; 9] = [
@@ -814,7 +939,7 @@ mod tests {
                     pair.iter().for_each(|test| test.events.send(Ev::Lyrics { track_id: 2, lyrics: of_tidal() }).unwrap());
                 }
                 if frame == 30 && what != "glass" {
-                    pair.iter_mut().for_each(|test| hear(test, 2));
+                    pair.iter_mut().for_each(|test| { hear(test, 2); test.app.words.note_playing(2); });
                 }
                 let [off, on] = pair.each_mut().map(|test| shapes(test.frame(vec![])));
                 assert!(off == on, "{what}, frame {frame}");
@@ -912,6 +1037,16 @@ mod tests {
         until_idle(&mut test);
         pass(&mut test, 100.0);
         assert!(told(&mut test).is_empty() && !test.app.words.has_curve(2));
+    }
+
+    #[test]
+    fn the_key_w_does_nothing_with_the_setting_off() {
+        let mut test = asked();
+        test.app.switch_lrclib(false);
+        test.app.cfg.word_lyrics_off = vec![2];
+        test.frame(vec![]);
+        press_w(&mut test);
+        assert_eq!((message(&test), test.app.cfg.word_lyrics_off.as_slice()), ("", &[2][..]));
     }
 
     #[test]

@@ -326,6 +326,8 @@ pub struct Arrived {
     pub song: u64,
     pub envelope: Envelope,
     pub onsets: Option<onsets::Curve>,
+    /// They were asked for. They can be missing all the same.
+    pub with_onsets: bool,
 }
 
 /// What the loader's thread hands over.
@@ -457,6 +459,8 @@ pub struct Waveforms {
     loader: Loader,
     /// What `loader` reads comes from disk.
     is_local: bool,
+    /// `loader` was asked for onsets.
+    with_onsets: bool,
     /// The one request that is under way, also when nobody wants its answer any more.
     asked: Option<Asked>,
     /// An answer of which the app has not yet said whether it still wants it.
@@ -488,7 +492,7 @@ struct Past {
     is_refused: bool,
     /// How often it was stopped because playback ran short.
     stops: u8,
-    /// Its waveform came once more, for the sake of its onsets.
+    /// Its waveform came once more, for the sake of its onsets, or it has none.
     was_loaded_again: bool,
     /// How often the connection was lost over it.
     losses: u8,
@@ -625,6 +629,7 @@ impl Waveforms {
 
     pub fn load(&mut self, song: u64, info: StreamInfo, seconds: f64, with_onsets: bool) {
         self.is_local = matches!(info.source, Source::Local(_));
+        self.with_onsets = with_onsets;
         self.loader.load(song, info.source, info.codec, seconds, with_onsets);
     }
 
@@ -636,7 +641,7 @@ impl Waveforms {
                 if !self.is_local {
                     self.refusals = 0;
                 }
-                Some(Arrived { song, envelope, onsets })
+                Some(Arrived { song, envelope, onsets, with_onsets: self.with_onsets })
             }
             Loaded::Failed { song, is_lost } => {
                 self.address = None;

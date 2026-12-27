@@ -355,6 +355,11 @@ impl Settings {
         self.word_lyrics && !self.word_lyrics_off.contains(&song)
     }
 
+    /// The songs that would show LRCLIB's lyrics if they were not switched off.
+    pub fn songs_without_lrclib(&self) -> &[u64] {
+        if self.word_lyrics { &self.word_lyrics_off } else { &[] }
+    }
+
     pub fn set_word_lyrics(&mut self, song: u64, is_on: bool) {
         self.word_lyrics_off.retain(|off| *off != song);
         if !is_on {

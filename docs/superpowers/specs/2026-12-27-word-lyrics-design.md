@@ -110,17 +110,20 @@ whose rate changes on the way gets no curve.
 Each with its reason, and what it costs if it is wrong.
 
 **1. LRCLIB is asked only for a song whose check can run, or that has no
-lyrics.** The app asks about the current song while a view that needs its lyrics
-is open, and either its curve is there, or TIDAL has answered that it has no
-lyrics and the song has played for two seconds. Such a view is one that calls
-`load_track_info` in the frame: a detail view with a timeline on any level (the
-words have to be there when the user goes on to the Lyrics level), a lyrics
-column, the single sung line and the Text drawer. Once it is closed, nothing is
-sent, not even for the song it was open for. A song that still waits for its
-request is taken back when the view closes or the setting goes off. So a
-request needs a view with a timeline, a loaded waveform and the setting, or a
-song without lyrics. Skipping through songs sends nothing, because a waveform is
-only loaded after two seconds. The next song is not asked about before it plays. Rejected: asking at every song
+lyrics.** The app asks about the current song only once it has played in this
+run, while a view that needs its lyrics is open, and either its curve is there,
+or TIDAL has answered that it has no lyrics and the song began to play at least
+two seconds ago. A pause after that changes nothing. A song that is there
+paused after the start is not asked about before its first play. Such a view is
+one that calls `load_track_info` in the frame: a detail view with a timeline on
+any level (the words have to be there when the user goes on to the Lyrics
+level), a lyrics column, the single sung line and the Text drawer. Once it is
+closed, nothing is sent, not even for the song it was open for. A song that
+still waits for its request is taken back when the view closes or the setting
+goes off. So a request needs a view with a timeline, a loaded waveform and the
+setting, or a song without lyrics. Skipping through songs sends nothing,
+because a waveform is only loaded after two seconds. The next song is not asked
+about before it plays. Rejected: asking at every song
 start, which would send every song the user hears; asking for the next song
 ahead, which would send songs that may never play. Cost if wrong: one condition;
 after a jump the words come a moment later than they could.
@@ -162,7 +165,8 @@ times, that text stays unless the words pass. Cost if wrong: one condition.
 
 **7. The change from lines to words.** Two things keep it calm.
 At a song change the app holds TIDAL's lines back for up to 1.5 s while
-LRCLIB's answer is under way, so the usual song goes straight to its words and
+LRCLIB's answer is under way, or while a song whose curve is there has not
+begun to play. So the usual song goes straight to its words and
 the timeline keeps the zoom of the song before instead of going out and in.
 When words are accepted later, the text on the timeline fades out in 0.18 s,
 the lyrics are exchanged and the new text fades in over 0.25 s. The zoom glides
@@ -175,8 +179,9 @@ wrong: two numbers.
 every accepted design can reach (the right click on a song, and the "…" menu
 where a design has no place for it), and the key W. It is offered for the
 current song while LRCLIB's lyrics are shown, and for any song that is switched
-off. The ids of the songs live in the settings file, at most 5000, the oldest
-dropped first. Cost if wrong: an entry in another place.
+off, but only while the setting is on. The ids of the songs live in the
+settings file, at most 5000, the oldest dropped first. Cost if wrong: an entry
+in another place.
 
 **9. Designs without a timeline** load no waveform, so they never ask about
 words and show TIDAL's lines. Only filling in reaches them. Their look does not
@@ -320,7 +325,8 @@ With the setting on and *Waveform of the whole song* off, a note below it says:
 
 The entry in the song's menu reads "Hide LRCLIB lyrics for this song" and, for
 a song that is switched off, "Use LRCLIB lyrics for this song". The key W shows
-"LRCLIB lyrics off for this song" or "LRCLIB lyrics on for this song".
+"LRCLIB lyrics off for this song" or "LRCLIB lyrics on for this song". While
+the setting is off, the menu has no such entry and W does nothing.
 
 ## Shows and does not show
 

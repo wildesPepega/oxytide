@@ -105,10 +105,8 @@ impl App {
         std::mem::swap(&mut self.lyrics_view, &mut self.drawer_lyrics);
         self.track_info(ui, tab);
         std::mem::swap(&mut self.lyrics_view, &mut self.drawer_lyrics);
-        self.lyrics_needed = match tab {
-            NowTab::Lyrics => self.lyrics_needed.map(|(song, _)| (song, Reader::Drawer)),
-            NowTab::Credits => needed_below,
-        };
+        let needed_here = self.lyrics_needed.filter(|_| tab == NowTab::Lyrics).map(|(song, _)| (song, Reader::Drawer));
+        self.lyrics_needed = needed_below.or(needed_here);
     }
 
     fn track_info(&mut self, ui: &mut egui::Ui, tab: NowTab) {
