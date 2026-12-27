@@ -166,6 +166,10 @@ impl Random {
             "status" => {
                 let mut notes = ["quality", "crossfade", "jam"];
                 self.shuffle(&mut notes);
+                // not one more to shuffle: that would draw other designs than before
+                if notes[1] == "quality" {
+                    notes[1] = "rate";
+                }
                 format!("{text}show = {:?}\n", &notes[..self.below(4)])
             }
             "lyrics" if self.one_in(2) => format!("{text}style = \"line\"\n"),

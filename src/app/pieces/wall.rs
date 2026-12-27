@@ -421,7 +421,7 @@ impl App {
     /// `reach` is how far the scroll bar can lie out to the right.
     fn wall_tiles(&mut self, ui: &mut Ui, room: Rect, reach: f32) {
         let only_downloads = self.library_downloads && self.downloads.signed_in();
-        let all = if only_downloads { self.downloaded_playlists(usize::MAX) } else { self.known_playlists(usize::MAX) };
+        let all = if only_downloads { self.downloaded_playlists(0..usize::MAX) } else { self.known_playlists(0..usize::MAX) };
         let (per_row, side) = tiles(room.width(), ui.ctx().screen_rect().height());
         let fonts = [FontId::proportional(NAME), FontId::new(NAME, ui::strong_family())];
         let name_height = ui.fonts(|all| fonts.map(|font| all.row_height(&font))).into_iter().fold(0.0, f32::max);
@@ -520,6 +520,10 @@ impl App {
 impl Wall {
     fn goal(&self) -> f32 {
         if self.is_open { 1.0 } else { 0.0 }
+    }
+
+    pub(super) fn is_at_rest(&self) -> bool {
+        self.t == self.goal()
     }
 }
 
@@ -1877,11 +1881,13 @@ mod tests {
     }
 
     #[test]
-    fn a_moving_wall_is_drawn_no_more_than_sixty_times_a_second() {
-        let mut test = flood(WINDOW);
-        let drawn = halfway(&mut test, 0.3);
-        let gap = drawn.repaint.as_secs_f32();
-        assert!((0.0166..0.04).contains(&gap), "{gap}");
+    fn a_moving_wall_is_drawn_as_often_as_the_screen_shows_it() {
+        for (motion, gaps) in [(Motion::Full, 0.0..0.001), (Motion::Calm, 0.0166..0.04)] {
+            let mut test = flood(WINDOW);
+            test.app.cfg.motion = motion;
+            let gap = halfway(&mut test, 0.3).repaint.as_secs_f32();
+            assert!(gaps.contains(&gap), "{motion:?}: {gap}");
+        }
     }
 
     #[test]
@@ -2225,7 +2231,7 @@ mod tests {
     }
 
     fn answer(test: &mut TestApp, name: &str, songs: impl IntoIterator<Item = u64>) {
-        test.events.send(Ev::PlaylistTracks { uuid: name.into(), tracks: songs.into_iter().map(song).collect() }).unwrap();
+        test.events.send(Ev::PlaylistTracks { uuid: name.into(), tracks: songs.into_iter().map(song).collect(), stamp: None, whole: true, asked: 0 }).unwrap();
         test.frame(vec![]);
     }
 

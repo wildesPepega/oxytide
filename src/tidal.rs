@@ -1,14 +1,14 @@
 //! TIDAL API client.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::{Album, Artist, CreditGroup, Lyrics, Playlist, PlaylistCreator, SearchResults, StreamInfo, Track};
+use crate::model::{Album, Artist, CreditGroup, LikedStamp, Lyrics, Playlist, PlaylistCreator, SearchResults, StreamInfo, Track};
 
 const AUTH_URL: &str = "https://auth.tidal.com/v1/oauth2";
 const API_URL: &str = "https://api.tidal.com/v1";
@@ -17,10 +17,17 @@ const API_V2_URL: &str = "https://api.tidal.com/v2";
 const CLIENT_VERSION: &str = "2026.9.15";
 
 const PLAYBACKINFO_SUB_STATUS_RANGE: std::ops::RangeInclusive<u64> = 4000..=4999;
+/// "Session does not have streaming privileges"
+const NO_STREAMING_PRIVILEGES: u64 = 4006;
 
 /// Device-code client credentials (decoded from SONE's embedded config).
 pub const CLIENT_ID: &str = "fX2JxdmntZWK0ixT";
 pub const CLIENT_SECRET: &str = "1Nn9AfDAjxrgJFJbKNWLeAyKGVGmINuXPPLHVXAvxAg=";
+
+pub fn local_ms() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(0)
+}
 
 /// Centre-crop to a square, at most 1280 px, as JPEG.
 fn square_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -118,6 +125,15 @@ pub fn is_session_expired(error: &anyhow::Error) -> bool {
 #[error("refused by TIDAL")]
 pub struct Refused(pub u16);
 
+/// TIDAL answered a read with 404. The status, because a message holds the address and with it the id.
+#[derive(Debug, thiserror::Error)]
+#[error("not found at TIDAL")]
+struct Missing;
+
+fn is_missing(error: &anyhow::Error) -> bool {
+    error.chain().any(<dyn std::error::Error + 'static>::is::<Missing>)
+}
+
 fn failed(status: reqwest::StatusCode, message: String) -> anyhow::Error {
     match status.as_u16() {
         refused @ (403 | 429) => anyhow::Error::new(Refused(refused)).context(message),
@@ -129,11 +145,22 @@ pub fn refusal(error: &anyhow::Error) -> Option<u16> {
     error.chain().find_map(|e| e.downcast_ref::<Refused>()).map(|refused| refused.0)
 }
 
+/// Another device of the account plays now (see `streaming_right`), whatever song was asked for.
+#[derive(Debug, thiserror::Error)]
+#[error("TIDAL is playing on another device")]
+pub struct PlaysElsewhere;
+
+pub fn plays_elsewhere(error: &anyhow::Error) -> bool {
+    error.chain().any(<dyn std::error::Error + 'static>::is::<PlaysElsewhere>)
+}
+
 /// The tokens, shared by every copy of the client (a refresh by one is seen by all).
 #[derive(Default)]
 struct Auth {
     access: String,
     refresh: String,
+    /// rt/connect refused a token that was new: it gets no more of them until the next sign-in.
+    is_right_refused: bool,
 }
 
 /// Called with the new tokens after every successful refresh (so they can be saved).
@@ -152,6 +179,8 @@ pub struct TidalClient {
     /// Index into `QUALITIES` of the best quality to ask for.
     max_quality: Arc<AtomicUsize>,
     on_tokens: Option<TokenSink>,
+    /// How far TIDAL's clock is ahead of this computer's (ms).
+    clock_ahead: Arc<AtomicI64>,
     /// Stands in for every host of TIDAL.
     #[cfg(test)]
     server: Option<String>,
@@ -168,6 +197,7 @@ impl TidalClient {
             country_code,
             max_quality: Arc::new(AtomicUsize::new(0)),
             on_tokens: None,
+            clock_ahead: Arc::default(),
             #[cfg(test)]
             server: None,
         })
@@ -175,12 +205,12 @@ impl TidalClient {
 
     #[cfg(not(test))]
     #[allow(clippy::unused_self, reason = "tests have a server of their own")]
-    fn address<'a>(&self, url: &'a str) -> &'a str {
+    pub fn address<'a>(&self, url: &'a str) -> &'a str {
         url
     }
 
     #[cfg(test)]
-    fn address(&self, url: &str) -> String {
+    pub fn address(&self, url: &str) -> String {
         let Some(server) = &self.server else { return url.to_string() };
         let path = url.splitn(4, '/').nth(3).unwrap_or_default();
         format!("{server}/{path}")
@@ -213,6 +243,7 @@ impl TidalClient {
         if let Ok(mut auth) = self.auth.write() {
             auth.access.clone_from(&tokens.access_token);
             auth.refresh.clone_from(&tokens.refresh_token);
+            auth.is_right_refused = false;
         }
         if tokens.user_id.is_some() {
             self.user_id = tokens.user_id;
@@ -360,6 +391,67 @@ impl TidalClient {
         Ok(merged)
     }
 
+    // ---- The right to stream -------------------------------------------
+
+    fn note_time(&self, resp: &reqwest::Response) {
+        // an answer out of a cache has the date of long ago
+        if resp.headers().contains_key("age") {
+            return;
+        }
+        if let Some(seconds) = crate::http::date(resp) {
+            // in the middle of that second
+            self.clock_ahead.store(seconds * 1000 + 500 - local_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// How far TIDAL's clock is ahead of this computer's (ms), to about a second.
+    pub fn clock_ahead(&self) -> i64 {
+        self.clock_ahead.load(Ordering::Relaxed)
+    }
+
+    /// Where TIDAL says which device may stream. The address lets in whoever has it: it is not for the log.
+    pub async fn right_address(&mut self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Connect {
+            url: String,
+        }
+        let mut refreshed = false;
+        loop {
+            let token = self.access();
+            if token.is_empty() {
+                return Err(anyhow!("not signed in"));
+            }
+            let resp = self
+                .http
+                .post(self.address(&format!("{API_URL}/rt/connect")))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body("")
+                .send()
+                .await?;
+            self.note_time(&resp);
+            let status = resp.status();
+            let is_refused = self.auth.read().is_ok_and(|auth| auth.is_right_refused);
+            if status == reqwest::StatusCode::UNAUTHORIZED && refreshed {
+                if let Ok(mut auth) = self.auth.write() {
+                    auth.is_right_refused = true;
+                }
+            } else if status == reqwest::StatusCode::UNAUTHORIZED && !is_refused && self.has_refresh_token() {
+                refreshed = true;
+                self.renew(&token).await?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(anyhow!("rt/connect answers HTTP {status}"));
+            }
+            if let Ok(mut auth) = self.auth.write() {
+                auth.is_right_refused = false;
+            }
+            let answer: Connect = crate::http::json(resp, crate::http::MAX_ADDRESS).await.map_err(|_| anyhow!("rt/connect names no address"))?;
+            return Ok(answer.url);
+        }
+    }
+
     // ---- Authenticated reads -------------------------------------------
 
     /// GET JSON with one automatic token refresh on 401.
@@ -377,10 +469,14 @@ impl TidalClient {
             let began = std::time::Instant::now();
             let resp = req.send().await?;
             let status = resp.status();
+            self.note_time(&resp);
             // the address without its query (ids only; the token travels in a header)
             log::debug!("GET {url} -> {} in {:?}", status.as_u16(), began.elapsed());
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
+                if sub_status(&body) == Some(NO_STREAMING_PRIVILEGES) {
+                    return Err(PlaysElsewhere.into());
+                }
                 if is_playbackinfo_sub_status(&body) {
                     return Err(anyhow!("HTTP {status} for {url}: {}", truncate(&body, 200)));
                 }
@@ -395,7 +491,12 @@ impl TidalClient {
             if !status.is_success() {
                 let message = format!("HTTP {status} for {url}: {}", truncate(&body, 200));
                 let is_about_the_song = status == reqwest::StatusCode::FORBIDDEN && is_playbackinfo_sub_status(&body);
-                return Err(if is_about_the_song { anyhow!(message) } else { failed(status, message) });
+                return Err(match status {
+                    _ if is_about_the_song => anyhow!(message),
+                    // not in `failed`, which also serves the token refresh
+                    reqwest::StatusCode::NOT_FOUND => anyhow::Error::new(Missing).context(message),
+                    _ => failed(status, message),
+                });
             }
             return serde_json::from_str(&body).context("invalid JSON response");
         }
@@ -780,42 +881,62 @@ impl TidalClient {
         Ok((name, picture))
     }
 
-    /// The user's liked tracks, newest first.
-    pub async fn favorite_tracks(&mut self, user_id: u64) -> Result<Vec<Track>> {
+    /// A page of the liked songs, newest first, and how many there are.
+    async fn liked_page(&mut self, user_id: u64, offset: u32, limit: u32) -> Result<(Vec<Value>, u64)> {
         let cc = self.country_code.clone();
+        let mut value = self
+            .get_value(
+                &format!("{API_URL}/users/{user_id}/favorites/tracks"),
+                &[
+                    ("countryCode", &cc),
+                    ("limit", &limit.to_string()),
+                    ("offset", &offset.to_string()),
+                    ("order", "DATE"),
+                    ("orderDirection", "DESC"),
+                ],
+            )
+            .await?;
+        // an answer without these is no list, and must not pass for an empty one
+        let total = value.get("totalNumberOfItems").and_then(Value::as_u64);
+        match (value.get_mut("items").and_then(Value::as_array_mut), total) {
+            (Some(items), Some(total)) => Ok((std::mem::take(items), total)),
+            _ => Err(anyhow!("no list in the answer")),
+        }
+    }
+
+    /// The user's liked tracks, newest first.
+    pub async fn favorite_tracks(&mut self, user_id: u64) -> Result<(Listing, LikedStamp)> {
         let mut tracks = Vec::new();
-        let mut offset = 0u32;
+        let mut pages = Pages::default();
+        let mut stamp = None;
         loop {
-            let offset_s = offset.to_string();
-            let value = self
-                .get_value(
-                    &format!("{API_URL}/users/{user_id}/favorites/tracks"),
-                    &[
-                        ("countryCode", &cc),
-                        ("limit", "100"),
-                        ("offset", &offset_s),
-                        ("order", "DATE"),
-                        ("orderDirection", "DESC"),
-                    ],
-                )
-                .await?;
-            let items = value
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let total = value
-                .get("totalNumberOfItems")
-                .and_then(Value::as_u64)
-                .unwrap_or(items.len() as u64);
-            let fetched = items.len() as u32;
-            tracks.extend(items.into_iter().filter_map(|v| parse_playlist_item(&v)));
-            if fetched == 0 || tracks.len() as u64 >= total {
+            let (items, total) = self.liked_page(user_id, pages.sent as u32, LIKED_PAGE).await?;
+            stamp.get_or_insert_with(|| liked_stamp(&items, total));
+            let before = tracks.len();
+            tracks.extend(items.iter().filter_map(parse_playlist_item));
+            pages.unread |= tracks.len() - before < items.len();
+            if pages.take(items.len(), Some(total), LIKED_PAGE)? {
                 break;
             }
-            offset += fetched;
         }
-        Ok(tracks)
+        Ok((Listing { tracks, whole: pages.is_whole() }, stamp.unwrap_or(LikedStamp { newest: None, total: 0 })))
+    }
+
+    pub async fn liked_stamp(&mut self, user_id: u64) -> Result<LikedStamp> {
+        let (items, total) = self.liked_page(user_id, 0, 1).await?;
+        Ok(liked_stamp(&items, total))
+    }
+
+    /// The liked songs from the first page alone, if all that has happened since `songs` was loaded
+    /// (when they were as `known`) is that songs were added on top, up to `now`; `None` if that is not
+    /// certain.
+    pub async fn liked_added_on_top(&mut self, user_id: u64, known: LikedStamp, now: LikedStamp, songs: &[Track]) -> Result<Option<Vec<Track>>> {
+        let (items, total) = self.liked_page(user_id, 0, LIKED_PAGE).await?;
+        if liked_stamp(&items, total).newest != now.newest {
+            return Ok(None);
+        }
+        let page: Vec<Track> = items.iter().filter_map(parse_playlist_item).collect();
+        Ok(added_on_top(known, songs, &page, items.len(), now.total))
     }
 
     pub async fn user_playlists(&mut self, user_id: u64) -> Result<Vec<Playlist>> {
@@ -830,7 +951,7 @@ impl TidalClient {
                     &[("countryCode", &cc), ("limit", "100"), ("offset", &offset)],
                 )
                 .await?;
-            let batch = value.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+            let batch = value.get("items").and_then(Value::as_array).cloned().ok_or_else(|| anyhow!("no list in the answer"))?;
             let fetched = batch.len();
             items.extend(batch);
             let total = value.get("totalNumberOfItems").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -851,13 +972,13 @@ impl TidalClient {
             .collect())
     }
 
-    pub async fn playlist_tracks(&mut self, uuid: &str) -> Result<Vec<Track>> {
+    pub async fn playlist_tracks(&mut self, uuid: &str) -> Result<Listing> {
         let cc = self.country_code.clone();
         let mut tracks = Vec::new();
-        let mut offset = 0u32;
+        let mut pages = Pages::default();
         let page = 100u32;
         loop {
-            let offset_s = offset.to_string();
+            let offset_s = pages.sent.to_string();
             let limit_s = page.to_string();
             let value = self
                 .get_value(
@@ -873,28 +994,25 @@ impl TidalClient {
                 .get("items")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default();
-            let total = value
-                .get("totalNumberOfItems")
-                .and_then(Value::as_u64)
-                .unwrap_or(items.len() as u64);
-            let fetched = items.len() as u32;
+                .ok_or_else(|| anyhow!("no list in the answer"))?;
+            let total = value.get("totalNumberOfItems").and_then(Value::as_u64);
+            let before = tracks.len();
             tracks.extend(items.iter().filter_map(parse_playlist_item));
-            if fetched == 0 || tracks.len() as u64 >= total {
+            pages.unread |= tracks.len() - before < items.len();
+            if pages.take(items.len(), total, page)? {
                 break;
             }
-            offset += fetched;
         }
-        Ok(tracks)
+        Ok(Listing { tracks, whole: pages.is_whole() })
     }
 
     /// Page through a track list endpoint. `wrapped` lists nest each track in `item`.
-    async fn paged_tracks(&mut self, url: &str, wrapped: bool, max: usize) -> Result<Vec<Track>> {
+    async fn paged_tracks(&mut self, url: &str, wrapped: bool, max: usize) -> Result<Listing> {
         let cc = self.country_code.clone();
         let mut tracks = Vec::new();
-        let mut offset = 0u32;
+        let mut pages = Pages::default();
         loop {
-            let offset_s = offset.to_string();
+            let offset_s = pages.sent.to_string();
             let value = self
                 .get_value(
                     url,
@@ -905,28 +1023,25 @@ impl TidalClient {
                 .get("items")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default();
-            let total = value
-                .get("totalNumberOfItems")
-                .and_then(Value::as_u64)
-                .unwrap_or(items.len() as u64);
-            let fetched = items.len() as u32;
+                .ok_or_else(|| anyhow!("no list in the answer"))?;
+            let total = value.get("totalNumberOfItems").and_then(Value::as_u64);
+            let fetched = items.len();
             for entry in items {
                 let entry = if wrapped { entry } else { serde_json::json!({ "item": entry }) };
-                if let Some(track) = parse_playlist_item(&entry) {
-                    tracks.push(track);
+                match parse_playlist_item(&entry) {
+                    Some(track) => tracks.push(track),
+                    None => pages.unread = true,
                 }
             }
-            if fetched == 0 || tracks.len() as u64 >= total || tracks.len() >= max {
+            if pages.take(fetched, total, 100)? || tracks.len() >= max {
                 break;
             }
-            offset += fetched;
         }
-        Ok(tracks)
+        Ok(Listing { tracks, whole: pages.is_whole() })
     }
 
     /// Tracks of any collection: playlists, `mix:<id>`, `album:<id>`, `artist:<id>`.
-    pub async fn collection_tracks(&mut self, uuid: &str) -> Result<Vec<Track>> {
+    pub async fn collection_tracks(&mut self, uuid: &str) -> Result<Listing> {
         if let Some(id) = uuid.strip_prefix("mix:") {
             self.paged_tracks(&format!("{API_URL}/mixes/{id}/items"), true, 500).await
         } else if let Some(id) = uuid.strip_prefix("album:") {
@@ -996,7 +1111,7 @@ impl TidalClient {
             .await
         {
             Ok(v) => v,
-            Err(e) if e.to_string().contains("404") => return Ok(Lyrics::default()),
+            Err(e) if is_missing(&e) => return Ok(Lyrics::default()),
             Err(e) => return Err(e),
         };
         let plain = value.get("lyrics").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1015,7 +1130,7 @@ impl TidalClient {
             .await
         {
             Ok(v) => v,
-            Err(e) if e.to_string().contains("404") => return Ok(Vec::new()),
+            Err(e) if is_missing(&e) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         Ok(value
@@ -1065,7 +1180,7 @@ impl TidalClient {
 
     /// Similar tracks chosen by TIDAL's algorithm (used for autoplay).
     pub async fn track_radio(&mut self, track_id: u64) -> Result<Vec<Track>> {
-        self.paged_tracks(&format!("{API_URL}/tracks/{track_id}/radio"), false, 100).await
+        Ok(self.paged_tracks(&format!("{API_URL}/tracks/{track_id}/radio"), false, 100).await?.tracks)
     }
 
     /// Personal mixes (Daily Discovery, New Arrivals, My Mix …) and editorial
@@ -1288,7 +1403,7 @@ impl TidalClient {
             match self.stream_info_at(track_id, quality).await {
                 Ok(info) => return Ok(info),
                 Err(e) => {
-                    if is_session_expired(&e) {
+                    if is_session_expired(&e) || plays_elsewhere(&e) {
                         return Err(e);
                     }
                     log::debug!("stream in {quality} unavailable: {e:#}");
@@ -1355,7 +1470,7 @@ impl TidalClient {
 }
 
 /// Parse LRC-style lines (`[mm:ss.xx] text`).
-fn parse_synced_lyrics(text: &str) -> Vec<(f64, String)> {
+pub(crate) fn parse_synced_lyrics(text: &str) -> Vec<(f64, String)> {
     text.lines()
         .filter_map(|line| {
             let rest = line.trim().strip_prefix('[')?;
@@ -1437,6 +1552,71 @@ fn parse_history_mix(item: &Value) -> Option<(String, Playlist)> {
         ..Default::default()
     };
     Some((date, playlist))
+}
+
+const LIKED_PAGE: u32 = 100;
+
+fn liked_stamp(items: &[Value], total: u64) -> LikedStamp {
+    LikedStamp { newest: items.first().and_then(|entry| entry.pointer("/item/id")).and_then(Value::as_u64), total }
+}
+
+/// The songs of a list as TIDAL sent them.
+pub struct Listing {
+    pub tracks: Vec<Track>,
+    /// TIDAL sent as many entries as it says the list has, and each could be read.
+    pub whole: bool,
+}
+
+/// Counts what TIDAL sends of a list page by page, entries that cannot be shown included.
+#[derive(Default)]
+struct Pages {
+    sent: u64,
+    total: Option<u64>,
+    /// The pages did not agree on the total: the list changed while it was read.
+    moved: bool,
+    /// Entries of the last page.
+    last: Option<usize>,
+    /// An entry said that there is a song, not which.
+    unread: bool,
+}
+
+impl Pages {
+    /// Takes in a page of at most `limit`; true if there is no further one to ask for.
+    fn take(&mut self, entries: usize, total: Option<u64>, limit: u32) -> Result<bool> {
+        self.moved |= self.total.is_some() && total != self.total;
+        self.total = total.or(self.total);
+        // (after a page that is not full, nothing more means that TIDAL counts songs it does not list)
+        if entries == 0 && self.total.is_some_and(|total| self.sent < total) && self.last.is_none_or(|last| last >= limit as usize) {
+            return Err(anyhow!("only a part of the list came"));
+        }
+        self.sent += entries as u64;
+        self.last = Some(entries);
+        Ok(entries == 0 || self.total.map_or(entries < limit as usize, |total| self.sent >= total))
+    }
+
+    fn is_whole(&self) -> bool {
+        !self.moved && !self.unread && self.total == Some(self.sent)
+    }
+}
+
+/// The list of now, from the one before and the first `page`: the `total` grew by some songs, and behind
+/// that many new ones the page goes on as the old list began. Had a song been taken out as well, the
+/// total would have grown by less than the number of new songs on top.
+fn added_on_top(known: LikedStamp, songs: &[Track], page: &[Track], items: usize, total: u64) -> Option<Vec<Track>> {
+    let added = usize::try_from(total.checked_sub(known.total)?).ok()?;
+    // two of the old songs show that nothing was put between the first ones
+    if added == 0 || added + 2 > LIKED_PAGE as usize || page.len() != items || known.newest != songs.first().map(|t| t.id) {
+        return None;
+    }
+    let (new, old) = page.split_at_checked(added)?;
+    if old.len() > songs.len() || old.len() < songs.len().min(2) || !old.iter().zip(songs).all(|(a, b)| a.id == b.id) {
+        return None;
+    }
+    let known_ids: std::collections::HashSet<u64> = songs.iter().map(|t| t.id).collect();
+    if new.iter().any(|t| known_ids.contains(&t.id)) {
+        return None;
+    }
+    Some(new.iter().chain(songs).cloned().collect())
 }
 
 fn parse_playlist(value: &Value) -> Option<Playlist> {
@@ -1559,7 +1739,7 @@ pub mod test_server {
                     let line = request.lines().next().unwrap_or_default().to_string();
                     requests.lock().unwrap().push(line.clone());
                     let (status, body) = answer(&line);
-                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nETag: \"1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 });
             }
         });
@@ -1676,6 +1856,31 @@ mod waveform_tests {
 }
 
 #[cfg(test)]
+mod lyrics_tests {
+    use super::test_server::{client, serve};
+    use super::*;
+
+    #[test]
+    fn only_a_404_means_that_a_song_has_no_lyrics() {
+        for (status, is_none) in [(404, true), (500, false)] {
+            let (address, _) = serve(move |_| (status, "{}".into()));
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            // the id is in the address and so in every message of a failure
+            let lyrics = runtime.block_on(client(&address).lyrics(140404));
+            assert_eq!(lyrics.ok(), is_none.then(Lyrics::default), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_404_of_the_token_refresh_is_not_one_of_the_lyrics() {
+        let (address, seen) = serve(|line| (if line.starts_with("POST ") { 404 } else { 401 }, "{}".into()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(runtime.block_on(client(&address).lyrics(7)).ok(), None);
+        assert_eq!(seen.lock().unwrap().len(), 2, "the read and the refresh");
+    }
+}
+
+#[cfg(test)]
 mod live_tests {
     use super::*;
 
@@ -1719,13 +1924,13 @@ mod live_tests {
                 println!("{t}: {} -> {:?}", l.len(), l.iter().take(3).map(|p| (&p.uuid, &p.title, p.cover_url())).collect::<Vec<_>>());
             }
             let mix = &sections[0].1[0];
-            let t = c.collection_tracks(&mix.uuid).await.unwrap();
+            let t = c.collection_tracks(&mix.uuid).await.unwrap().tracks;
             println!("mix {} tracks, first {:?}", t.len(), t.first().map(|t| (&t.title, t.artist_name())));
             let r = c.track_radio(t[0].id).await.unwrap();
             println!("radio {} first {:?}", r.len(), r.first().map(|t| &t.title));
-            let a = c.collection_tracks("album:573283").await.unwrap();
+            let a = c.collection_tracks("album:573283").await.unwrap().tracks;
             println!("album {}", a.len());
-            let ar = c.collection_tracks("artist:17275").await.unwrap();
+            let ar = c.collection_tracks("artist:17275").await.unwrap().tracks;
             println!("artist {}", ar.len());
             let s = c.search("eminem").await.unwrap();
             println!("search a={} ar={} pl={} t={} first album cover {:?} artists {}", s.albums.len(), s.artists.len(), s.playlists.len(), s.tracks.len(), s.albums.first().map(|a| (a.cover_url(160), a.artist_names())), s.artists.first().is_some_and(|a| a.picture_url(160).is_some()));
@@ -1797,21 +2002,21 @@ mod live {
         rt.block_on(async {
             let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
             c.set_tokens(&tokens);
-            let liked = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
+            let liked = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap().0.tracks;
             let ids: Vec<u64> = liked.iter().map(|t| t.id).take(3).collect();
             assert_eq!(ids.len(), 3, "needs three liked songs");
             let uuid = c.create_playlist("oxytide api test (deleted right away)").await.unwrap();
             let result = async {
                 c.add_tracks(&uuid, &ids).await?;
-                let before: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                let before: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
                 println!("in it: {before:?}");
                 let removed = c.remove_from_playlist(&uuid, ids[1], 0).await?;
-                let after: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                let after: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
                 println!("removed {removed}, left: {after:?}");
                 let again = c.remove_from_playlist(&uuid, ids[1], 0).await?;
                 // a song added later goes at the end
                 let added = c.add_to_playlist(&uuid, ids[1]).await?;
-                let last: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                let last: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
                 println!("added {added}, now: {last:?}");
                 anyhow::ensure!(before == ids && removed && after == [ids[0], ids[2]] && !again, "unexpected result");
                 anyhow::ensure!(added && last == [ids[0], ids[2], ids[1]], "not added at the end");
@@ -1844,7 +2049,7 @@ mod live {
         rt.block_on(async {
             let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
             c.set_tokens(&tokens);
-            let favs = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
+            let favs = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap().0.tracks;
             for track in favs.iter().take(25) {
                 let Ok(info) = c.stream_info_at(track.id, "HI_RES_LOSSLESS").await else { continue };
                 println!("{}: {:?} codec {:?} {:?} bit {:?} Hz", track.id, info.audio_quality, info.codec, info.bit_depth, info.sample_rate);

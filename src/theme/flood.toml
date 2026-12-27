@@ -80,7 +80,7 @@ size = 18
 valign = "center"
 
 [main.status]
-show = ["jam"]
+show = ["rate", "jam"]
 size = 13
 valign = "center"
 
@@ -167,6 +167,7 @@ column_gap = 16
 layout = "controls status"
 
 [detail.status]
+show = ["rate", "crossfade", "jam"]
 size = 13
 valign = "center"
 

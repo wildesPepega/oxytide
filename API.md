@@ -230,11 +230,11 @@ The options and their values:
 | `content` | `rows` | `"text"`: song rows as in Glass. `"covers"`: lower rows with smaller covers. | `"text"` |
 | `content` | `size` | The size of the page's name, from 1 to 64 points. With a `size`, the pages also adapt when their area is narrow. | 25 points |
 | `nav` | `style` | `"covers"`: the library with its covers. `"text"`: words, without covers or icons. | `"covers"` |
-| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library as a wall of covers over the page, with the `cover` and `lyrics` beside it if they fit under it whole; `"library"` is the names of its first five playlists. Only for `style = "text"`. | All of them in this order |
+| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library as a wall of covers over the page, with the `cover` and `lyrics` beside it if they fit under it whole; `"library"` is the names of its playlists, as many as there is room for; the rest scroll. Only for `style = "text"`. | All of them in this order |
 | `time` | `follow` | `"flood"`: the time moves with the front of [the flood](#the-flood), inside its area | It stays in its place |
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
-| `status` | `show` | A list of `"quality"`, `"crossfade"` and `"jam"`, in the order you want | `["crossfade", "jam"]` |
+| `status` | `show` | A list of `"quality"`, `"rate"`, `"crossfade"` and `"jam"`, in the order you want. `"rate"` is the sample rate of the song, and after an arrow the one Oxytide converts it to, if it does. | `["crossfade", "jam"]` |
 | `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
 | `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
@@ -536,7 +536,7 @@ With *Motion* set to *Calm* in the settings, the front is straight, the blocks o
 
 The timeline shows the waveform of the whole song, also of songs you have never heard. For that, Oxytide loads the current song and the next one a second time in the lowest quality, about 3 MB each, measures how loud they are and throws the audio away. This happens in any view with a `timeline`, but only while you can see it:
 
-- It starts two seconds after a song, so skipping through songs loads nothing. It also waits until the music itself is loaded well ahead, and stops as soon as the music needs the connection.
+- It starts two seconds after a song, so skipping through songs loads nothing. It also waits until the music itself is loaded well ahead, and stops as soon as the music needs the connection. A song whose file has already arrived is finished all the same.
 - Until the waveform is there, the part you have not heard is a thin line, or on *Queue* a plain block. It stays that way for songs longer than 20 minutes, and if TIDAL refuses the request.
 - Downloaded songs are read from disk. Offline, only those have a waveform ahead of the music.
 - Each song is drawn by its own loudness, so a quiet song uses the height as well as a loud one.
@@ -544,19 +544,32 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 
 *Settings → Appearance → Waveform of the whole song* switches the loading off. The waveform then builds up while the song plays.
 
+#### Lyrics word by word
+
+TIDAL gives a time for each line only, so on *Lyrics* the whole sung line starts just right of the playhead. *Settings → Appearance → Lyrics → Lyrics from LRCLIB, word by word*, off at first, asks [LRCLIB](https://lrclib.net) for a time for each word:
+
+- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Text* drawer. The next song is not asked about before it plays.
+- Word times are shown only if they fit the sound of the song, which Oxytide checks while it loads the waveform. That takes a view with a `timeline`, *Waveform of the whole song*, and a song of at most 20 minutes. Songs that do not pass keep TIDAL's lines. Some songs with good word times do not pass, and now and then one with wrong times does.
+- At an ordinary change to the next song the words are there from the start. After a jump to another song TIDAL's lines show first and fade over to the words once the waveform is loaded.
+- With the setting on a waveform takes a few seconds longer to load. If you switch it on while a song's waveform is already there, that song is loaded once more.
+- W, or *Hide LRCLIB lyrics for this song* in the song's menu, brings back TIDAL's lines for one song. Oxytide remembers that.
+- Where TIDAL has no lyrics, LRCLIB's lines or text are shown, in every design.
+- Nothing from LRCLIB is written to disk. Oxytide asks again after a restart.
+
 What depends on your computer:
 
 - Without OpenGL 3.3 or OpenGL ES 3.0, Flood looks like Glass, in this view too.
 - On a graphics card that is too slow for it, the relief gets half as many blocks in each direction, and then also loses its smooth edges. Oxytide tries the finer one again when you open the view some minutes later. Closing the window to the tray does not reset this.
 - Frames count as late only while the view is moving in a focused window, and a gap of more than a second is not counted. A hidden or unfocused window never makes the relief coarser. With paused music or *Calm* the view is mostly at rest, and then nothing is counted.
 - A software renderer, which draws without a graphics card, gets the coarsest relief from the start and keeps it.
+- In the focused window, Oxytide draws what moves as often as your screen refreshes. *Calm* and a window without focus draw at most 60 frames a second.
 - A display that shows fewer than about 45 frames a second can end with the coarsest relief too, because Oxytide takes its frames for late ones.
 - If drawing the relief fails, it steps down in the same way, and in the end the flat cover stands there.
 - If Oxytide cannot make the picture that the opening needs, the view fades in and closes at once.
 
 It does not:
 
-- show lyrics word by word. TIDAL gives a time for each line only, so the whole sung line starts just right of the playhead.
+- light up single words in the lyrics column or in the *Text* drawer. They show lines.
 - load the waveforms of songs further back in the queue than the next one. On *Queue* they are plain blocks, unless you have heard or downloaded them.
 - move the row on *Queue*. Only the cover of the current song takes a click.
 - play animated covers.

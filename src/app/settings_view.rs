@@ -525,7 +525,7 @@ impl App {
         section(ui, "Motion", |ui| {
             const MOTIONS: [(Motion, &str); 2] = [(Motion::Full, "Full"), (Motion::Calm, "Calm")];
             let chosen = MOTIONS.iter().position(|(motion, _)| *motion == self.cfg.motion);
-            let help = "Only for Flood and themes like it, where a coloured area fills the window as the song plays: with Full its edge moves with the music, with Calm it is a straight line.";
+            let help = "In Flood and themes like it, a coloured area fills the window as the song plays: with Full its edge moves with the music, with Calm it is a straight line. In every theme, Calm draws at most 60 pictures a second, which saves power on a fast screen.";
             let picked = row_below(ui, "Movement with the music", help, |ui| ui::segmented(ui, egui::Id::new("motion"), &MOTIONS.map(|(_, l)| l), chosen));
             if let Some(i) = picked.filter(|i| MOTIONS[*i].0 != self.cfg.motion) {
                 self.cfg.motion = MOTIONS[i].0;
@@ -615,6 +615,15 @@ impl App {
         }
 
         section(ui, "Lyrics", |ui| {
+            let mut is_on = self.cfg.word_lyrics;
+            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\". Where TIDAL has no lyrics, LRCLIB's are shown.";
+            if switch_row(ui, &mut is_on, "Lyrics from LRCLIB, word by word", help) {
+                self.switch_lrclib(is_on);
+            }
+            if self.cfg.word_lyrics && !self.cfg.whole_waveform {
+                note(ui, "“Waveform of the whole song” is off, so words are not shown one by one.");
+            }
+            divider(ui);
             if self.design.has_lyrics_column() {
                 let mut v = self.cfg.lyric_depth;
                 if switch_row(ui, &mut v, "Depth blur", "Lines far from the sung one go softly out of focus.") {
@@ -1218,6 +1227,7 @@ fn shortcuts_page(ui: &mut Ui) {
                 (format!("{r} / {l}"), "Seek 10 seconds forward / back"),
                 (format!("{u} / {d}"), "Volume up / down"),
                 ("M".to_string(), "Mute"),
+                ("W".to_string(), "LRCLIB lyrics for this song on / off"),
             ],
         ),
         (
@@ -1269,7 +1279,7 @@ fn usage_bar(ui: &mut Ui, share: f32) {
 }
 
 /// "44.1 kHz", "96 kHz".
-fn khz(rate: u32) -> String {
+pub(super) fn khz(rate: u32) -> String {
     if rate.is_multiple_of(1000) { format!("{} kHz", rate / 1000) } else { format!("{:.1} kHz", f64::from(rate) / 1000.0) }
 }
 

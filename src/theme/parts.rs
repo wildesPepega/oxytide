@@ -57,7 +57,7 @@ words!(Button {
     Queue = "queue",
 });
 
-words!(Note { Quality = "quality", Crossfade = "crossfade", Jam = "jam" });
+words!(Note { Quality = "quality", Rate = "rate", Crossfade = "crossfade", Jam = "jam" });
 
 words!(
     /// The songs of a page: today's list, or lower rows with smaller covers.

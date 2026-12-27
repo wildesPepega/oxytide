@@ -161,7 +161,7 @@ pub enum AudioEv {
         duration: f64,
     },
     Paused(bool),
-    /// With every `Progress` while playing: `position` is heard at `audible_at`.
+    /// Before every `Progress` while playing: its `position` is heard at `audible_at`.
     Timing { position: f64, audible_at: Instant },
     /// While the current track waits paused: how much of it is buffered (s), and whether all of it.
     Buffered { track_id: u64, secs: f64, complete: bool },
@@ -800,10 +800,10 @@ impl Engine {
                         }
                         None => (cur.position(rate), None),
                     };
-                    ev.send(AudioEv::Progress { position, duration: cur.duration() });
                     if let Some(audible_at) = snap.and_then(|s| heard_at(s, output::epoch(), rate)) {
                         ev.send(AudioEv::Timing { position, audible_at });
                     }
+                    ev.send(AudioEv::Progress { position, duration: cur.duration() });
                 }
             }
         }

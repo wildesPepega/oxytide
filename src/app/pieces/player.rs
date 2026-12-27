@@ -4,6 +4,7 @@ use eframe::egui::{self, Color32, Rect, RichText, Vec2, WidgetText};
 
 use super::more::{ButtonRow, LEAST_SLIDER};
 use super::{corner, family, points, text_size, Drawer, Want};
+use crate::app::settings_view::khz;
 use crate::app::{artist_links, paint_cover_r, title_link, App, COVER_NOW};
 use crate::config::RepeatMode;
 use crate::model::format_duration;
@@ -137,6 +138,10 @@ impl App {
     pub(super) fn status(&self, show: &[Note]) -> Option<(bool, String)> {
         let jam = self.jam_people().filter(|_| show.contains(&Note::Jam));
         let notes = show.iter().filter_map(|note| match note {
+            Note::Rate => self.now_signal.as_ref().filter(|_| self.current.is_some()).map(|signal| {
+                let song = khz(signal.rate);
+                if signal.out_rate == signal.rate { song } else { format!("{song} → {}", khz(signal.out_rate)) }
+            }),
             Note::Quality => {
                 let quality = quality_label(&self.now_quality);
                 (self.current.is_some() && !quality.is_empty()).then(|| quality.to_uppercase())
@@ -549,7 +554,7 @@ mod tests {
     use super::super::tests::{glass, only, place, themed, WINDOW};
     use super::Note;
     use crate::app::test_app::{song, TestApp};
-    use crate::app::App;
+    use crate::app::{App, Signal};
     use crate::audio::{Audio, AudioCmd};
     use crate::model::StreamInfo;
     use crate::net::{Cmd, Ev};
@@ -627,7 +632,7 @@ mod tests {
         let mut test = seeking();
         let (audio, asked, _events) = Audio::watched();
         test.app.audio = audio;
-        test.app.start_current();
+        test.app.start_current(crate::app::elsewhere::By::Hand);
         assert_eq!(after_drag(&mut test, EMPTY, TENTH), 20.0);
         test.events.send(Ev::Stream { track_id: 2, info: StreamInfo::default(), preload: false }).unwrap();
         test.frame(vec![]);
@@ -849,6 +854,28 @@ mod tests {
         assert_eq!(status(&[Note::Quality], |app| app.now_quality.clear()), None);
         let (jam, shown) = status(&[Note::Quality, Note::Crossfade, Note::Jam], App::join_silent_jam).unwrap();
         assert!(jam && shown.starts_with("HI-RES LOSSLESS  ·  ") && shown.contains("LISTENING") && !shown.contains("CROSSFADE"), "{shown}");
+    }
+
+    #[test]
+    fn the_status_shows_the_rate_of_the_song_and_the_one_it_is_converted_to() {
+        let status = |rate, decoded_rate, out_rate| {
+            let mut test = TestApp::new(WINDOW);
+            test.app.now_signal =
+                Some(Signal { codec: None, rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
+            test.app.status(&[Note::Rate]).map(|(_, text)| text)
+        };
+        assert_eq!(status(44_100, 44_100, 44_100).as_deref(), Some("44.1 kHz"));
+        assert_eq!(status(192_000, 192_000, 192_000).as_deref(), Some("192 kHz"));
+        assert_eq!(status(96_000, 96_000, 48_000).as_deref(), Some("96 kHz → 48 kHz"));
+        // HE-AAC, of which only the core is decoded, still leaves at the rate of the song
+        assert_eq!(status(44_100, 22_050, 44_100).as_deref(), Some("44.1 kHz"));
+
+        let mut test = TestApp::new(WINDOW);
+        assert_eq!(test.app.status(&[Note::Rate]), None);
+        test.app.now_signal =
+            Some(Signal { codec: None, rate: 44_100, channels: 2, bits: None, decoded_rate: 44_100, loudness: None, out_rate: 44_100, out_format: "f32".into() });
+        test.app.current = None;
+        assert_eq!(test.app.status(&[Note::Rate]), None);
     }
 
     /// The speaker after the wheel was turned by a notch over the slider beside it.

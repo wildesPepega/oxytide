@@ -36,6 +36,7 @@ pub struct Stage {
     pub waves: HashMap<u64, (Wave, u64)>,
     pub grab: Option<Grab>,
     pub ribbon: Ribbon,
+    pub fade: Fade,
     /// Whether the song has timed lyrics, and the zoom of its words. While they are awaited: those of the song before.
     pub lyrics: (bool, Option<f32>),
     /// The song whose lyrics have not arrived, and since when.
@@ -62,6 +63,50 @@ pub struct Stage {
     pub blank: Option<(Color32, TextureHandle)>,
     #[cfg(test)]
     pub drawn: Vec<(u64, Cover)>,
+}
+
+/// The seconds in which the text on the timeline goes out before it is exchanged, and in which the new one comes.
+const FADE_OUT: f32 = 0.18;
+const FADE_IN: f32 = 0.25;
+
+/// The text on the timeline, on its way out or in.
+#[derive(Default)]
+pub struct Fade {
+    /// From 0 to 1.
+    gone: f32,
+    /// When it moved last, while it is under way.
+    since: Option<f64>,
+    is_drawn: bool,
+    /// In the frame before.
+    was_drawn: bool,
+}
+
+impl Fade {
+    pub fn note_drawn(&mut self) {
+        self.is_drawn = true;
+    }
+
+    pub fn opacity(&self) -> f32 {
+        1.0 - self.gone
+    }
+
+    pub fn is_under_way(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// `is_outdated`: other lyrics are wanted than those that are shown. Returns whether they can be exchanged
+    /// now. Text that is not drawn has nowhere to go from.
+    pub fn step(&mut self, is_outdated: bool, clock: f64) -> bool {
+        if !self.was_drawn {
+            (self.gone, self.since) = (0.0, None);
+            return is_outdated;
+        }
+        let passed = self.since.map_or(0.0, |since| (clock - since) as f32);
+        let moved = if is_outdated { passed / FADE_OUT } else { -passed / FADE_IN };
+        self.gone = (self.gone + moved).clamp(0.0, 1.0);
+        self.since = (is_outdated || self.gone > 0.0).then_some(clock);
+        is_outdated && self.gone == 1.0
+    }
 }
 
 /// The timeline of one frame. `area` is where it lies; the `x` of [`timeline::View`] count from its left.
@@ -144,6 +189,7 @@ impl Stage {
     /// `last`: how much of the window could be seen in the frame before.
     pub fn begin_frame(&mut self, last: Sight) {
         self.asked = std::mem::take(&mut self.moves) && last == Sight::Full;
+        self.fade.was_drawn = std::mem::take(&mut self.fade.is_drawn);
         self.is_open = false;
     }
 

@@ -4,12 +4,45 @@ use std::path::PathBuf;
 
 use serde::{de::DeserializeOwned, Serialize};
 
-/// `None` in tests, which must neither read nor clear the cache of whoever runs them.
+/// `None` in tests, which must neither read nor clear the cache of whoever runs them, unless a test
+/// has set a folder of its own for its thread.
 pub fn dir() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
+    #[cfg(test)]
+    return TEST_DIR.with_borrow(Clone::clone);
+    #[cfg(not(test))]
     dirs::cache_dir().map(|d| d.join("oxytide").join("data"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The cache of this thread's test, until it is dropped.
+#[cfg(test)]
+pub struct TestDir(PathBuf);
+
+/// For a thread that works for a test.
+#[cfg(test)]
+pub fn use_dir(dir: Option<PathBuf>) {
+    TEST_DIR.set(dir);
+}
+
+#[cfg(test)]
+pub fn test_dir() -> TestDir {
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("oxytide-cache-{}-{n}", std::process::id()));
+    TEST_DIR.set(Some(path.clone()));
+    TestDir(path)
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        TEST_DIR.set(None);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn file(name: &str) -> Option<PathBuf> {

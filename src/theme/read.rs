@@ -1055,7 +1055,7 @@ settings
         assert_eq!(cover.options, Options::Cover { size: Size::Fixed(Length::Points(56.0)), effects: false });
         assert_eq!((cover.style.radius, cover.style.border), (Some(8.0), None));
         let status = piece(main, "status");
-        assert_eq!(status.options, Options::Status(vec![Note::Crossfade, Note::Jam]));
+        assert_eq!(status.options, Options::Status(vec![Note::Rate, Note::Crossfade, Note::Jam]));
         assert_eq!((status.style.size, status.style.color), (Some(TextSize::Points(10.5)), role(Role::Accent)));
         assert_eq!((status.style.align, status.style.valign), (Align::Start, Align::Center));
         assert_eq!(piece(main, "title").style.font, Some(Font::Strong));
@@ -2112,9 +2112,9 @@ settings
         assert_eq!(content("rows = \"text\""), Options::Content(Rows::Text));
         assert_eq!(content("rows = \"covers\""), Options::Content(Rows::Covers));
 
-        let all = ["jam", "quality", "crossfade"];
+        let all = ["jam", "quality", "rate", "crossfade"];
         let status = detail("status", &format!("show = {all:?}")).unwrap();
-        assert_eq!(piece(&status.detail.wide, "status").options, Options::Status(vec![Note::Jam, Note::Quality, Note::Crossfade]));
+        assert_eq!(piece(&status.detail.wide, "status").options, Options::Status(vec![Note::Jam, Note::Quality, Note::Rate, Note::Crossfade]));
     }
 
     #[test]

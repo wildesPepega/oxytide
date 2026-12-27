@@ -357,33 +357,34 @@ mod tests {
         Brief { id, title: title.into(), artist: "A".into(), artists: vec!["A".into()], duration: 100.0, ..Default::default() }
     }
 
+    // Ports below 32768: from there on Linux gives them to outgoing connections.
     #[test]
     fn serves_page_and_api_independently() {
         let mut o = Overlay::new();
         o.set_features(Features { page: true, api: true, any_origin: false });
-        o.apply(true, 47231, false);
+        o.apply(true, 27231, false);
         assert!(o.running(), "{:?}", o.error);
-        assert!(get(47231, "/").contains("<title>"));
-        assert!(get(47231, "/api/now").contains("\"active\":false"));
+        assert!(get(27231, "/").contains("<title>"));
+        assert!(get(27231, "/api/now").contains("\"active\":false"));
         o.set(Some(Song { now: brief(1, "T"), next: Some(brief(2, "N")) }), false, 12.0);
-        let json = get(47231, "/api/now");
+        let json = get(27231, "/api/now");
         assert!(json.contains("\"title\":\"T\"") && json.contains("\"position\":12.0"), "{json}");
         assert!(json.contains("\"next\":{") && json.contains("\"title\":\"N\"") && json.contains("\"progress\":0.12"), "{json}");
-        assert!(get(47231, "/api/cover").starts_with("HTTP/1.1 404"), "no cover without url");
-        assert!(get(47231, "/card.rgba").starts_with("HTTP/1.1 404"), "the recorder card is gone");
-        assert!(get(47231, "/nope").starts_with("HTTP/1.1 404"));
+        assert!(get(27231, "/api/cover").starts_with("HTTP/1.1 404"), "no cover without url");
+        assert!(get(27231, "/card.rgba").starts_with("HTTP/1.1 404"), "the recorder card is gone");
+        assert!(get(27231, "/nope").starts_with("HTTP/1.1 404"));
 
         o.set_features(Features { page: false, api: true, any_origin: false });
-        assert!(get(47231, "/").contains("switched off"));
-        assert!(get(47231, "/overlay.json").contains("switched off"));
-        assert!(get(47231, "/api/now").contains("\"title\":\"T\""));
+        assert!(get(27231, "/").contains("switched off"));
+        assert!(get(27231, "/overlay.json").contains("switched off"));
+        assert!(get(27231, "/api/now").contains("\"title\":\"T\""));
         o.set_features(Features { page: true, api: false, any_origin: false });
-        assert!(get(47231, "/api/now").contains("switched off"));
-        assert!(get(47231, "/overlay.json").contains("\"title\":\"T\""));
+        assert!(get(27231, "/api/now").contains("switched off"));
+        assert!(get(27231, "/overlay.json").contains("\"title\":\"T\""));
 
-        o.apply(false, 47231, false);
+        o.apply(false, 27231, false);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(TcpStream::connect(("127.0.0.1", 47231)).is_err());
+        assert!(TcpStream::connect(("127.0.0.1", 27231)).is_err());
     }
 
     #[test]
@@ -391,12 +392,12 @@ mod tests {
     fn serves_the_cover() {
         let mut o = Overlay::new();
         o.set_features(Features { page: false, api: true, any_origin: false });
-        o.apply(true, 47232, false);
+        o.apply(true, 27232, false);
         let mut b = brief(1, "T");
         b.cover = "https://resources.tidal.com/images/bdc3106f/c00d/4ff6/8df2/7139ec2ca491/320x320.jpg".into();
         o.set(Some(Song { now: b, next: None }), true, 0.0);
         for _ in 0..40 {
-            if get(47232, "/api/cover").starts_with("HTTP/1.1 200") {
+            if get(27232, "/api/cover").starts_with("HTTP/1.1 200") {
                 return;
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -417,11 +418,11 @@ mod tests {
         }
         let mut o = Overlay::new();
         o.set_features(Features { page: true, api: false, any_origin: false });
-        o.apply(true, 47233, false);
-        assert!(TcpStream::connect((lan.as_str(), 47233)).is_err(), "closed to the network by default");
-        o.apply(true, 47233, true);
-        assert!(TcpStream::connect((lan.as_str(), 47233)).is_ok(), "open on {lan}");
-        assert!(TcpStream::connect(("127.0.0.1", 47233)).is_ok());
+        o.apply(true, 27233, false);
+        assert!(TcpStream::connect((lan.as_str(), 27233)).is_err(), "closed to the network by default");
+        o.apply(true, 27233, true);
+        assert!(TcpStream::connect((lan.as_str(), 27233)).is_ok(), "open on {lan}");
+        assert!(TcpStream::connect(("127.0.0.1", 27233)).is_ok());
     }
 
     #[test]
@@ -438,25 +439,25 @@ mod tests {
     fn other_websites_may_not_read_the_api() {
         let mut o = Overlay::new();
         o.set_features(Features { page: true, api: true, any_origin: false });
-        o.apply(true, 47234, false);
+        o.apply(true, 27234, false);
         let ask = |host: &str, origin: Option<&str>| {
             let origin = origin.map_or_else(String::new, |o| format!("Origin: {o}\r\n"));
-            raw(47234, &format!("GET /api/now HTTP/1.1\r\nHost: {host}\r\n{origin}\r\n"))
+            raw(27234, &format!("GET /api/now HTTP/1.1\r\nHost: {host}\r\n{origin}\r\n"))
         };
         // OBS, curl: no origin, no CORS header needed
-        let plain = ask("127.0.0.1:47234", None);
+        let plain = ask("127.0.0.1:27234", None);
         assert!(plain.starts_with("HTTP/1.1 200") && !plain.contains("Access-Control-Allow-Origin"), "{plain}");
         // the overlay page itself and local files
-        assert!(ask("127.0.0.1:47234", Some("http://127.0.0.1:47234")).contains("Access-Control-Allow-Origin: http://127.0.0.1:47234"));
-        assert!(ask("127.0.0.1:47234", Some("null")).contains("Access-Control-Allow-Origin: null"));
+        assert!(ask("127.0.0.1:27234", Some("http://127.0.0.1:27234")).contains("Access-Control-Allow-Origin: http://127.0.0.1:27234"));
+        assert!(ask("127.0.0.1:27234", Some("null")).contains("Access-Control-Allow-Origin: null"));
         // another site, and DNS rebinding
-        assert!(ask("127.0.0.1:47234", Some("https://evil.example")).starts_with("HTTP/1.1 403"));
-        assert!(ask("evil.example:47234", Some("http://evil.example:47234")).starts_with("HTTP/1.1 421"));
-        assert!(raw(47234, "GET /api/now HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 421"), "no Host");
+        assert!(ask("127.0.0.1:27234", Some("https://evil.example")).starts_with("HTTP/1.1 403"));
+        assert!(ask("evil.example:27234", Some("http://evil.example:27234")).starts_with("HTTP/1.1 421"));
+        assert!(raw(27234, "GET /api/now HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 421"), "no Host");
         // switched on in the settings
         o.set_features(Features { page: true, api: true, any_origin: true });
-        assert!(ask("127.0.0.1:47234", Some("https://widgets.example")).contains("Access-Control-Allow-Origin: https://widgets.example"));
-        assert!(ask("evil.example:47234", None).starts_with("HTTP/1.1 421"), "rebinding stays refused");
-        o.apply(false, 47234, false);
+        assert!(ask("127.0.0.1:27234", Some("https://widgets.example")).contains("Access-Control-Allow-Origin: https://widgets.example"));
+        assert!(ask("evil.example:27234", None).starts_with("HTTP/1.1 421"), "rebinding stays refused");
+        o.apply(false, 27234, false);
     }
 }

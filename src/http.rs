@@ -11,6 +11,8 @@ const MAX_REDIRECTS: usize = 3;
 
 /// The biggest JSON answer of TIDAL's API (a page of 100 tracks is about 300 kB).
 pub const MAX_API: usize = 16 * 1024 * 1024;
+/// An answer that is only an address.
+pub const MAX_ADDRESS: usize = 64 * 1024;
 /// A web page read for a link or a Spotify playlist.
 pub const MAX_PAGE: usize = 8 * 1024 * 1024;
 /// A cover or an artist picture.
@@ -24,20 +26,26 @@ fn https_only() -> bool {
     !cfg!(debug_assertions)
 }
 
+fn builder(timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent(USER_AGENT).connect_timeout(Duration::from_secs(10)).timeout(timeout).https_only(https_only())
+}
+
 pub fn client(timeout: Duration) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
+    builder(timeout)
         // the next click should not wait for a new connection to TIDAL
         .pool_idle_timeout(Duration::from_secs(600))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
-        .https_only(https_only())
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .build()
         .context("building HTTP client")
+}
+
+/// For what may reach one host only, and once: a redirect is an answer like any other, and reqwest does not repeat
+/// a request that an HTTP/2 server refused. Nothing is unpacked, so a limit on the body counts what was sent.
+pub fn single_host(timeout: Duration) -> reqwest::ClientBuilder {
+    builder(timeout).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).no_gzip()
 }
 
 pub fn blocking(timeout: Duration) -> Result<reqwest::blocking::Client> {
@@ -49,6 +57,44 @@ pub fn blocking(timeout: Duration) -> Result<reqwest::blocking::Client> {
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .build()
         .context("building HTTP client")
+}
+
+/// For a connection that becomes a websocket.
+pub fn upgrading() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        // HTTP/2 has no `Upgrade`
+        .http1_only()
+        // the kernel finds out about a dead connection, without a wake-up here
+        .tcp_keepalive(Duration::from_secs(60))
+        .tcp_keepalive_interval(Duration::from_secs(20))
+        .tcp_keepalive_retries(3u32)
+        .https_only(https_only())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building HTTP client")
+}
+
+/// The `Date` of an answer, in seconds since 1970.
+pub fn date(resp: &reqwest::Response) -> Option<i64> {
+    parse_date(resp.headers().get(reqwest::header::DATE)?.to_str().ok()?)
+}
+
+/// "Sun, 06 Nov 1994 08:49:37 GMT", the one form that servers may send.
+fn parse_date(text: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let [_, day, month, year, time, "GMT"] = text.split(' ').collect::<Vec<_>>()[..] else { return None };
+    let month = MONTHS.iter().position(|name| *name == month)? as i64;
+    let (day, year) = (i64::from(day.parse::<u8>().ok()?), i64::from(year.parse::<u16>().ok()?));
+    let [hours, minutes, seconds] = time.split(':').map(|part| part.parse::<u8>().ok().map(i64::from)).collect::<Vec<_>>()[..] else { return None };
+    if !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    // counted from March, so that the leap day comes last
+    let (year, month) = if month < 2 { (year - 1, month + 10) } else { (year, month - 2) };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + hours? * 3600 + minutes? * 60 + seconds?)
 }
 
 /// The whole body of an answer, at most `max` bytes.
@@ -133,6 +179,24 @@ mod tests {
         assert_eq!(redact("https://sp-ad-fa.audio.tidal.com/mediatracks/GigIAxSECRETTOKEN/0.mp4"), "https://sp-ad-fa.audio.tidal.com/…");
         assert_eq!(redact("no address"), "no address");
         assert_eq!(redact("https://h?x"), "https://h/…");
+    }
+
+    #[test]
+    fn dates_of_answers_are_read() {
+        for (text, seconds) in [
+            ("Thu, 01 Jan 1970 00:00:00 GMT", Some(0)),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", Some(784_111_777)),
+            ("Thu, 29 Feb 2024 23:59:59 GMT", Some(1_709_251_199)),
+            ("Fri, 01 Mar 2024 00:00:00 GMT", Some(1_709_251_200)),
+            ("Sun, 27 Dec 2026 17:00:00 GMT", Some(1_798_390_800)),
+            ("Sun, 06 Nov 1994 08:49:37 CET", None),
+            ("Sun, 99 Nov 1994 08:49:37 GMT", None),
+            ("Sun, 06 Nov 9223372036854775807 08:49:37 GMT", None),
+            ("Sun, 06 Nov 1994 08:49 GMT", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_date(text), seconds, "{text}");
+        }
     }
 
     #[test]

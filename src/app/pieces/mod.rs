@@ -23,6 +23,7 @@ mod text_nav;
 mod timeline;
 mod wall;
 mod waveforms;
+mod words;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -32,6 +33,7 @@ use eframe::egui::{
     Vec2, WidgetText,
 };
 
+use super::elsewhere::By;
 use super::{track_menu, App, TrackAction, TrackCtx, View as Page};
 use crate::flood::{Shore, Side};
 use crate::model::{Album, Artist, Track};
@@ -56,6 +58,7 @@ pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
 pub use wall::{Pointed, Wall};
+pub use words::{word_lyrics_switch, Reader};
 use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
@@ -115,7 +118,7 @@ pub enum Want {
     Artist(Artist),
     Album(Album),
     /// Loads the current song of the queue, and plays it if this is true.
-    Load(bool),
+    Load(bool, By),
     /// Plays a song of the queue from this second. The index alone can be another song by now.
     From { index: usize, id: u64, at: f64 },
     LeaveJam,
@@ -665,7 +668,7 @@ impl App {
         }
         let Some(track) = &self.menu_song else { return };
         let mut action = None;
-        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
+        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
         self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
@@ -709,7 +712,7 @@ impl App {
             Want::Track(chosen) => self.apply_track_action(chosen.0, chosen.1),
             Want::Artist(artist) => self.open_artist(artist.id, Some(artist)),
             Want::Album(album) => self.open_playlist_from(&album.as_playlist()),
-            Want::Load(play) => self.load_current(play),
+            Want::Load(play, by) => self.load_current(play, by),
             Want::From { index, id, at } => self.play_from(index, id, at),
             Want::LeaveJam => self.jam_leave(Some("You left the jam".into())),
         }
@@ -721,19 +724,24 @@ impl App {
         let reach = |padding: f32| padding.clamp(0.0, SCROLL_BAR_REACH) as i8;
         let pad = egui::Margin { left: reach(page.left() - cell.left()), right: reach(cell.right() - page.right()), top: 0, bottom: 0 };
         let mut ui = ui.new_child(UiBuilder::new().max_rect(page + pad));
-        egui::ScrollArea::vertical()
+        let list = self.open_playlist.as_ref().filter(|_| self.view == Page::Playlists).map(|open| open.uuid.clone());
+        let mut area = egui::ScrollArea::vertical()
             .id_salt(("main_scroll", self.view as u8))
-            .auto_shrink([false, false])
-            .show(&mut ui, |ui| {
-                egui::Frame::new().inner_margin(pad).show(ui, |ui| match self.view {
-                    Page::Search => self.search_view(ui),
-                    Page::Playlists => self.playlists_view(ui),
-                    Page::Artist => self.artist_view(ui),
-                    Page::Import => self.import_view(ui),
-                    Page::Rewind => self.rewind_view(ui),
-                });
-                ui.add_space(8.0);
+            .auto_shrink([false, false]);
+        if let Some(offset) = self.refresh.take_scroll(list.as_deref()) {
+            area = area.vertical_scroll_offset(offset);
+        }
+        let shown = area.show(&mut ui, |ui| {
+            egui::Frame::new().inner_margin(pad).show(ui, |ui| match self.view {
+                Page::Search => self.search_view(ui),
+                Page::Playlists => self.playlists_view(ui),
+                Page::Artist => self.artist_view(ui),
+                Page::Import => self.import_view(ui),
+                Page::Rewind => self.rewind_view(ui),
             });
+            ui.add_space(8.0);
+        });
+        self.refresh.scrolled_to(list.as_deref(), shown.state.offset.y);
     }
 }
 
@@ -1900,8 +1908,16 @@ mod tests {
             let (mut test, _) = with_song_menu(rows);
             test.songs().insert(0, song(200));
             test.frame(vec![]);
-            assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: song 3 is in the place of song 4");
-            test.songs().remove(0);
+            let entry = test.frame(vec![]).containing("Add to queue")[0].center();
+            test.click(entry);
+            let queue: Vec<u64> = test.app.queue.iter().map(|track| track.id).collect();
+            assert_eq!(queue, [1, 2, 3, 4, 4], "{rows}: the menu is the one of song 4, wherever that is");
+
+            let (mut test, _) = with_song_menu(rows);
+            let gone = test.songs().remove(3);
+            test.frame(vec![]);
+            assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: song 5 is in the place of song 4");
+            test.songs().insert(3, gone);
             test.frame(vec![]);
             assert!(!test.frame(vec![]).contains("Add to queue"), "{rows}: it opened again by itself");
         }
