@@ -87,6 +87,8 @@ words!(
 
 words!(Follow { Flood = "flood" });
 
+words!(SeekStyle { Bar = "bar", Line = "line" });
+
 words!(LyricsStyle { Column = "column", Line = "line" });
 
 words!(
@@ -216,6 +218,9 @@ pub enum Options {
         /// It goes with the front of the flood.
         follows_flood: bool,
     },
+    Seek {
+        style: SeekStyle,
+    },
     Lyrics(LyricsStyle),
     Tabs(TabsStyle),
     Timeline {
@@ -232,7 +237,7 @@ impl Element {
             Element::Status => &["show"],
             Element::Controls => &["buttons", "style"],
             Element::Nav => &["style", "show"],
-            Element::Tabs | Element::Lyrics => &["style"],
+            Element::Tabs | Element::Lyrics | Element::Seek => &["style"],
             Element::Content => &["rows", "size"],
             Element::Time => &["follow"],
             Element::Timeline => &["playhead"],
@@ -388,6 +393,10 @@ impl<'a> Reader<'a> {
             }
             Element::Tabs => {
                 Ok(Options::Tabs(section.get("style").map_or(Ok(TabsStyle::Switch), |entry| self.word(entry))?))
+            }
+            Element::Seek => {
+                let style = section.get("style").map_or(Ok(SeekStyle::Bar), |entry| self.word(entry))?;
+                Ok(Options::Seek { style })
             }
             Element::Lyrics => {
                 Ok(Options::Lyrics(section.get("style").map_or(Ok(LyricsStyle::Column), |entry| self.word(entry))?))

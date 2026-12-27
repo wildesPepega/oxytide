@@ -19,6 +19,7 @@ mod queue;
 mod queue_level;
 mod relief;
 mod ribbon;
+mod seek_line;
 mod stage;
 mod text_nav;
 mod timeline;
@@ -40,7 +41,7 @@ use crate::flood::{Shore, Side};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::{edge_on, element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
-use crate::theme::parts::{Click, ControlsStyle, Drag, Element, Font, GroupStyle, LyricsStyle, NavStyle, Options, Piece, Rows, Style, TextSize};
+use crate::theme::parts::{Click, ControlsStyle, Drag, Element, Font, GroupStyle, LyricsStyle, NavStyle, Options, Piece, Rows, SeekStyle, Style, TextSize};
 use crate::theme::read::{cell_has, has, View};
 use crate::ui;
 
@@ -55,11 +56,14 @@ pub use queue::{close_button, title_before, CLOSE};
 pub use relief::{has_stage, has_still_cover};
 #[cfg(test)]
 pub use relief::tests::covers_of_a_glide;
+#[cfg(test)]
+pub use seek_line::Line as SeekLine;
 pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
 pub use wall::{Pointed, Wall};
 pub use words::{word_lyrics_switch, Reader};
+use player::Grab;
 use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
@@ -175,6 +179,11 @@ impl App {
         ui.set_opacity(self.stage.opening.opacity());
         self.forget_scrub_of_another_song();
         self.song_links = std::mem::take(&mut self.song_links_now);
+        self.seek_area = None;
+        #[cfg(test)]
+        {
+            self.seek_line = None;
+        }
         if has(drawing, &|piece| piece.options == Options::Lyrics(LyricsStyle::Line)) {
             self.time_lyrics(ui.ctx());
         }
@@ -223,6 +232,7 @@ impl App {
         }
         let tide = tide.filter(|_| !is_detail);
         self.front = tide.as_ref().map(|tide| tide.front);
+        self.flooded.edge = tide.as_ref().map(|tide| tide.edge);
         if self.fit_texts(ui.ctx(), &placed) {
             self.start_texture_anew(ui.ctx(), drawing);
         }
@@ -436,8 +446,10 @@ impl App {
         let downwards = Layout::top_down(egui::Align::Min);
         // The relief reaches over the rest of its view, so it is drawn first and lies below.
         let has_relief = |cell: &&Cell| cell_has(cell, &|piece| piece.element == Element::Relief);
-        let others = drawing.cells.iter().filter(|cell| !has_relief(cell));
-        for cell in drawing.cells.iter().filter(has_relief).chain(others) {
+        // A seek line takes clicks across the whole window, so what stands beside it comes later and wins.
+        let has_line = |cell: &&Cell| !has_relief(cell) && cell_has(cell, &|piece| piece.options == Options::Seek { style: SeekStyle::Line });
+        let others = drawing.cells.iter().filter(|cell| !has_relief(cell) && !has_line(cell));
+        for cell in drawing.cells.iter().filter(has_relief).chain(drawing.cells.iter().filter(has_line)).chain(others) {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
@@ -564,6 +576,7 @@ impl App {
             }
             (Element::Status, Options::Status(show)) => self.piece_status(ui, piece, show),
             (Element::Controls, Options::Controls { buttons, style }) => self.piece_controls(ui, name, buttons, *style),
+            (Element::Seek, Options::Seek { style: SeekStyle::Line }) => self.piece_seek_line(ui, name, cell),
             (Element::Seek, _) => self.piece_seek(ui),
             (Element::Queue, _) => self.piece_queue(ui),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Column)) => self.piece_lyrics(ui),
@@ -604,6 +617,7 @@ impl App {
                 self.status_text(ui, piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
             }
             (Element::Controls, Options::Controls { buttons, style }) => self.controls_size(ui, name, buttons, *style, inner.x),
+            (Element::Seek, Options::Seek { style: SeekStyle::Line }) => vec2(inner.x, seek_line::ROOM),
             (Element::Seek, _) => vec2(inner.x, 20.0),
             // One endless line would otherwise take the room from everything else.
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner, 2),
@@ -641,13 +655,16 @@ impl App {
         if self.current.is_none() || !(menu || style.click.is_some() || style.drag.is_some()) {
             return around;
         }
+        if style.drag == Some(Drag::Seek) {
+            self.seek_area = Some(rect);
+        }
         let click = style.click.or(around.click);
         let drag = style.drag.or(around.drag);
         // An area takes the drags of the one around it along, or it could not keep them from it.
         let sense = if drag.is_some() { Sense::click_and_drag() } else { Sense::click() };
         let resp = ui.interact(rect, Id::new(("click", name)), sense);
         if drag == Some(Drag::Seek) {
-            self.drag_seek(ui, &resp);
+            self.drag_seek(ui, &resp, Grab::Along);
         }
         let hovered = resp.hovered() || (style.click.is_none() && around.hovered);
         let want = match click {

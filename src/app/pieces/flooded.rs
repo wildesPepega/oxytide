@@ -7,7 +7,7 @@ use eframe::egui::{self, LayerId};
 use super::App;
 #[cfg(debug_assertions)]
 use crate::flood::Shore;
-use crate::flood::{mesh, Flood, Hole, Now, Side, Tide};
+use crate::flood::{edge_at, mesh, Edge, Flood, Hole, Now, Side, Tide};
 use crate::flood_gl::{Frame, Painter, State, SOFT};
 use crate::theme::color::Duo;
 use crate::theme::file_look;
@@ -25,6 +25,8 @@ pub struct Flooded {
     pub painter: Painter,
     /// Whether the flood in this frame moves, if there is one.
     pub moves: Option<bool>,
+    /// The front in this frame, if there is a flood.
+    pub(super) edge: Option<Edge>,
     flood: Flood,
     /// Which of egui's passes drew the flood last.
     pass: Option<u64>,
@@ -69,6 +71,11 @@ impl App {
     /// A song starts, which can be the same one again.
     pub(in crate::app) fn forget_seek(&mut self) {
         self.flooded.sought = None;
+    }
+
+    /// Where the front of this frame crosses the height `y`. `None` without a flood.
+    pub(super) fn front_at(&self, screen: egui::Rect, y: f32) -> Option<f32> {
+        self.flooded.edge.as_ref().map(|edge| edge_at(edge, screen, y))
     }
 
     fn song_id(&self) -> Option<u64> {

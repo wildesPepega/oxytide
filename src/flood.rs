@@ -193,7 +193,7 @@ impl Shore {
 }
 
 /// The place of an edge at the height `y` of the `screen`.
-fn edge_at(edge: &Edge, screen: Rect, y: f32) -> f32 {
+pub fn edge_at(edge: &Edge, screen: Rect, y: f32) -> f32 {
     let row = within_one((y - screen.top()) / screen.height()) * (EDGE_POINTS - 1) as f32;
     let above = (row as usize).min(EDGE_POINTS - 2);
     lerp(edge[above]..=edge[above + 1], row - above as f32)

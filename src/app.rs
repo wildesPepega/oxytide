@@ -441,6 +441,11 @@ pub struct App {
     /// Where `title`, `artist` and `status` were drawn: in the last frame, and so far in this one.
     song_links: Vec<egui::Rect>,
     song_links_now: Vec<egui::Rect>,
+    /// The area of this frame that says `drag = "seek"` itself.
+    seek_area: Option<egui::Rect>,
+    /// What the seek line of this frame shows.
+    #[cfg(test)]
+    seek_line: Option<pieces::SeekLine>,
     large_text: pieces::LargeText,
     /// How the page shows its songs.
     rows: Rows,
@@ -785,6 +790,9 @@ impl App {
             seek_drag: None,
             song_links: Vec::new(),
             song_links_now: Vec::new(),
+            seek_area: None,
+            #[cfg(test)]
+            seek_line: None,
             large_text: pieces::LargeText::default(),
             rows: Rows::Text,
             name_size: None,

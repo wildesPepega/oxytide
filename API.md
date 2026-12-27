@@ -210,7 +210,7 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 | `time` | both | `follow` | The position and the length, such as `1:12 / 3:40` |
 | `status` | both | `show` | Small notes about the song. It takes no room in an `auto` row while there is nothing to say. |
 | `controls` | both, required in main | `buttons`, `style` | The buttons for the player, 42 high |
-| `seek` | both | | The seek bar with its times, 20 high |
+| `seek` | both | `style` | The seek bar with its times, 20 high, or a thin line across the window, 24 high |
 | `lyrics` | both | `style` | The lyrics |
 | `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, plus its `padding`, and takes no room in an `auto` column while it is closed. |
 | `relief` | detail | | The cover as a field of blocks that move with the music. A click on it plays or pauses. On *Queue* it is a row of covers that plays and removes the songs of the queue. See [Relief and timeline](#relief-and-timeline). |
@@ -237,6 +237,7 @@ The options and their values:
 | `status` | `show` | A list of `"quality"`, `"rate"`, `"crossfade"` and `"jam"`, in the order you want. `"rate"` is the sample rate of the song, and after an arrow the one Oxytide converts it to, if it does. | `["crossfade", "jam"]` |
 | `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
+| `seek` | `style` | `"bar"`: the bar with its two times. `"line"`: a thin line across the whole window, see [The flood](#the-flood). | `"bar"` |
 | `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
 | `timeline` | `playhead` | Where the playhead stands on *Song* and *Lyrics*, while the waveform moves under it, as a share of the timeline's width from `"20%"` to `"50%"` | `"34%"` |
 | `tabs` | `style` | `"switch"`: changes what the `lyrics` beside it show. `"drawer"`: opens lyrics or credits in a drawer at the right edge. | `"switch"` |
@@ -451,6 +452,7 @@ style = "plain"
 - `amount` in `[motion]` is how far the front moves with the music. The front is always straight when *Motion* is set to *Calm* in the settings, whatever the theme says.
 - `follow = "flood"` lets the `time` move with the front inside its cell, so give it a wide one, such as a `"1fr"` column.
 - `drag = "seek"` suits a flood, because the front follows the mouse.
+- A `seek` with `style = "line"` shows the front as a place in the song. The line runs from one edge of the window to the other, whatever the padding: its area only says how high it lies, and the line is 7 points below the top of that. A click anywhere on it jumps there, and a drag takes the place under the pointer. While the pointer is over the line, or in the area around it with `drag = "seek"`, a handle marks the place in the song and a tick the time under the pointer. What stands beside the line at the same height keeps its clicks. The line also works without a flood.
 - `effects` on a `cover` in `[main]` does nothing here, and animated covers stand still.
 - Covers with round corners show a thin dark line at the corners inside the flood. With `radius = 0` there is none.
 - The flood needs OpenGL 3.3 or OpenGL ES 3.0. Without it, the built-in Flood looks like Glass, and a theme of your own has `dark` as a plain ground. The theme picker says so.

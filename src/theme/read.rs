@@ -790,7 +790,7 @@ mod tests {
     use super::super::layout::{arrange, Align, Cell, Length, Size, What};
     use super::super::old;
     use super::super::parts::{
-        Button, Click, ColorName, ControlsStyle, Drag, Element, Follow, Font, LyricsStyle, NavPart, NavStyle, Note, Options, Piece, Role, Rows, Style, TabsStyle, TextSize,
+        Button, Click, ColorName, ControlsStyle, Drag, Element, Follow, Font, LyricsStyle, NavPart, NavStyle, Note, Options, Piece, Role, Rows, SeekStyle, Style, TabsStyle, TextSize,
     };
     use super::*;
 
@@ -1504,6 +1504,25 @@ settings
         assert_eq!(piece(main, "content").style.size, None);
         assert!(matches!(piece(main, "controls").options, Options::Controls { style: ControlsStyle::Round, .. }));
         assert_eq!([design.motion, glass().motion, accepted("[motion]").motion, accepted("[motion]\namount = 0").motion], [1.0, 1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_seek_takes_a_style() {
+        let with = |line: &str| read(&format!("{}[main.seek]\n{line}", SMALL.replace("settings\n", "settings\nseek\n")));
+        let style = |line: &str| piece(&with(line).unwrap().main.wide, "seek").options.clone();
+        assert_eq!(style(""), Options::Seek { style: SeekStyle::Bar });
+        assert_eq!(style("style = \"bar\""), Options::Seek { style: SeekStyle::Bar });
+        assert_eq!(style("style = \"line\""), Options::Seek { style: SeekStyle::Line });
+        assert_eq!(with("style = \"lines\"").unwrap_err().to_string(), "line 12: \"lines\" is not a value of \"style\", use \"bar\" or \"line\"");
+    }
+
+    #[test]
+    fn flood_has_a_line_in_every_drawing() {
+        let main = &flood().main;
+        assert_eq!(main.narrow.len(), 2);
+        for drawing in main.narrow.iter().map(|(_, drawing)| drawing).chain([&main.wide]) {
+            assert!(has(drawing, &|piece| piece.options == Options::Seek { style: SeekStyle::Line }));
+        }
     }
 
     #[test]
@@ -2340,6 +2359,7 @@ settings
             (elements, &["controls", "buttons"], all::<Button>()),
             (elements, &["controls", "style"], all::<ControlsStyle>()),
             (elements, &["lyrics", "style"], all::<LyricsStyle>()),
+            (elements, &["seek", "style"], all::<SeekStyle>()),
             (elements, &["tabs", "style"], all::<TabsStyle>()),
         ] {
             look_for(heading, about, words, "\"");

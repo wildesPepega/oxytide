@@ -117,7 +117,8 @@ Arrangement:
   `clamp(100, 30vh, 30vw)`, so at most 30 vw, and the page keeps its room in a
   narrow, high window.
 - Bottom third: the song title across the window, as large as fits into 93.6 % of
-  the width and 25 vh of height. Below it the artist, the time and the controls.
+  the width and 22 vh of height. Below it a thin line across the whole window shows
+  how far the song is, and below that are the artist, the time and the controls.
   The time travels with the front inside the space between artist and controls.
   The column of the controls is `clamp(200, 52vw, 415)`, so it gets narrower in a
   small window.
@@ -136,7 +137,11 @@ begins. This takes 1.1 seconds with a crossfade too.
 
 A click on a free spot of the bottom third opens the detail view, and so does a
 click on the cover. Dragging sideways in the bottom third seeks: the full window
-width is the full song. Title and artist stay links.
+width is the full song. Title and artist stay links for a click, but a drag that
+starts on them seeks too. A click on the line jumps to that place. With the pointer
+in the bottom third, a handle shows where the front crosses the line, and a tick
+with a time shows where a click would go. The full rules are in
+`2026-12-27-flood-usability-design.md`.
 
 ### The wall of covers
 
@@ -405,15 +410,19 @@ foot foot    foot
 click = "detail"
 drag = "seek"
 columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
-rows = ["25vh", "48"]
+rows = ["22vh", "24", "48"]
 layout = """
 title  title  title title
+seek   seek   seek  seek
 artist status time  controls
 """
 
 [main.title]
 font = "display"
 size = "fit"
+
+[main.seek]
+style = "line"              # "bar" is the classic seek bar
 
 [main.status]
 show = ["jam"]
@@ -526,7 +535,7 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | `title`, `artist`, `time` | yes | yes | Text; `size` is a number or `"fit"` |
 | `status` | yes | yes | Quality, crossfade, jam; `show` picks the parts |
 | `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue. `style` is `round` (fields around the buttons, as in Glass) or `plain` (icons of 21 points in fields of 42, without circles) |
-| `seek` | yes | yes | The classic seek bar with times |
+| `seek` | yes | yes | `style` is `bar` (the classic seek bar with times) or `line` (a thin line across the window, 24 high with the time under the pointer) |
 | `lyrics` | yes | yes | `style` is `line` (the sung line in as many rows as fit, no room while nobody sings; an `auto` row asks for two at most) or `column` (today's view) |
 | `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
 | `relief`, `timeline`, `levels` | | yes | As described above. Each at most once in a drawing, and a drawing with a `timeline` needs `levels`. In a view with `levels` the first button of `tabs` reads "Text". |

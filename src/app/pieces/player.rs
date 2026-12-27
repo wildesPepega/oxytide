@@ -31,6 +31,15 @@ pub struct SeekDrag {
     from: Option<f64>,
 }
 
+/// Where a drag begins in the song.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Grab {
+    /// The song moves from where it is.
+    Along,
+    /// The song goes to the place under the pointer.
+    Here,
+}
+
 impl App {
     /// `opens`: the pointer is where a click opens the detail view.
     pub(super) fn piece_cover(&mut self, ui: &mut egui::Ui, piece: &Piece, effects: bool, opens: bool) {
@@ -411,7 +420,7 @@ impl App {
     }
 
     /// Where a drag would let the song go on, or else where it is.
-    fn shown_position(&self) -> f64 {
+    pub(super) fn shown_position(&self) -> f64 {
         if self.scrubbing { self.scrub } else { self.position }
     }
 
@@ -420,7 +429,7 @@ impl App {
         self.scrub_song = self.current.as_ref().map(|track| track.id);
     }
 
-    fn seek_to_scrub(&mut self) {
+    pub(super) fn seek_to_scrub(&mut self) {
         self.scrubbing = false;
         self.seek(self.scrub.clamp(0.0, self.duration.max(0.0)));
     }
@@ -440,7 +449,7 @@ impl App {
     }
 
     /// Dragging the whole width of the window goes through the whole song.
-    pub(super) fn drag_seek(&mut self, ui: &egui::Ui, area: &egui::Response) {
+    pub(super) fn drag_seek(&mut self, ui: &egui::Ui, area: &egui::Response, grab: Grab) {
         let (pressed, let_go, pointer) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
         let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
         let starts = || ui.ctx().viewport(|view| starts_seek(view.hits.click.as_ref(), view.hits.drag.as_ref(), area.id, &self.song_links));
@@ -450,11 +459,15 @@ impl App {
         let Some(drag) = self.seek_drag.as_mut().filter(|drag| drag.area == area.id) else { return };
         let moved = pointer.map_or(0.0, |pos| pos.x - drag.grabbed);
         let starts = drag.from.is_none() && area.dragged_by(egui::PointerButton::Primary) && moved.abs() > slack;
+        let screen = ui.ctx().screen_rect();
         if starts {
-            drag.from = Some(self.position);
+            drag.from = Some(match grab {
+                Grab::Along => self.position,
+                Grab::Here => time_at(drag.grabbed, screen, self.duration),
+            });
         }
         if let Some(from) = drag.from {
-            let share = f64::from(moved / ui.ctx().screen_rect().width());
+            let share = f64::from(moved / screen.width());
             self.scrub = (from + share * self.duration).clamp(0.0, self.duration);
         }
         if starts {
@@ -494,6 +507,11 @@ impl App {
         }
         time(ui, self.duration, egui::Align::Min);
     }
+}
+
+/// The place in the song of this `x`, where the width of the window is the whole song.
+pub(super) fn time_at(x: f32, screen: Rect, duration: f64) -> f64 {
+    f64::from(x - screen.left()) / f64::from(screen.width()) * duration
 }
 
 /// Whether a press starts a seek in `area`. `click` and `drag` are egui's hits of this frame.
@@ -557,7 +575,7 @@ pub fn gap(style: ControlsStyle, left: Button, right: Button) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::mpsc::Receiver;
 
     use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
@@ -581,7 +599,7 @@ mod tests {
     /// In the bar of [`dragged`], where nothing else is.
     const EMPTY: Pos2 = pos2(1100.0, 840.0);
     /// A tenth of the window, and so of the song: 20 seconds.
-    const TENTH: f32 = 144.0;
+    pub const TENTH: f32 = 144.0;
 
     fn dragged(keys: &str) -> TestApp {
         themed(&format!(
@@ -595,27 +613,27 @@ mod tests {
         dragged("drag = \"seek\"\nclick = \"detail\"")
     }
 
-    fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+    pub fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
         Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
     }
 
-    fn press(test: &mut TestApp, pos: Pos2) {
+    pub fn press(test: &mut TestApp, pos: Pos2) {
         test.frame(vec![Event::PointerMoved(pos)]);
         test.frame(vec![button(pos, PointerButton::Primary, true)]);
     }
 
-    fn move_to(test: &mut TestApp, pos: Pos2) {
+    pub fn move_to(test: &mut TestApp, pos: Pos2) {
         test.frame(vec![Event::PointerMoved(pos)]);
         test.frame(vec![]);
     }
 
-    fn let_go(test: &mut TestApp, pos: Pos2) {
+    pub fn let_go(test: &mut TestApp, pos: Pos2) {
         test.frame(vec![button(pos, PointerButton::Primary, false)]);
         test.frame(vec![]);
     }
 
     /// Drags from `from` to the right and says where the song is then.
-    fn after_drag(test: &mut TestApp, from: Pos2, by: f32) -> f64 {
+    pub fn after_drag(test: &mut TestApp, from: Pos2, by: f32) -> f64 {
         press(test, from);
         move_to(test, from + vec2(by / 2.0, 0.0));
         move_to(test, from + vec2(by, 0.0));
@@ -777,14 +795,14 @@ mod tests {
     }
 
     /// Flood, and what the player is asked.
-    fn watched_flood() -> (TestApp, Receiver<AudioCmd>) {
+    pub fn watched_flood() -> (TestApp, Receiver<AudioCmd>) {
         let mut test = flood(WINDOW);
         let (audio, asked, _events) = Audio::watched();
         test.app.audio = audio;
         (test, asked)
     }
 
-    fn seeks(asked: &Receiver<AudioCmd>) -> Vec<f64> {
+    pub fn seeks(asked: &Receiver<AudioCmd>) -> Vec<f64> {
         asked.try_iter().filter_map(|cmd| if let AudioCmd::Seek(to) = cmd { Some(to.round()) } else { None }).collect()
     }
 
@@ -870,9 +888,13 @@ mod tests {
     #[test]
     fn a_slip_on_a_button_seeks_nothing() {
         let (mut test, asked) = watched_flood();
+        // While a song loads, the app itself remembers whether it is to play.
+        (test.app.loading, test.app.autoplay) = (Some(2), true);
         let play = only(&test.frame(vec![]), icons::PAUSE).center();
         after_drag(&mut test, play, TENTH);
         assert_eq!((seeks(&asked), test.app.playing, test.app.now_open), (vec![], true, false));
+        test.click(play);
+        assert!(!test.app.playing, "it is the button that was slipped off");
     }
 
     #[test]
