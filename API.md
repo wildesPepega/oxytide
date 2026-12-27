@@ -532,6 +532,8 @@ The timeline has three zoom levels:
 
 With *Motion* set to *Calm* in the settings, the front is straight, the blocks of the relief stay low and do not sway, and the waveform does not jump with the beat. The cover still turns with the mouse, the timeline still runs, and the view still opens from the front.
 
+*Cover moves with the music* in the settings lays the cover of a `relief` flat for good, as in a pause. The covers beside it, the timeline and the lyrics go on as before. The switch is there only if the theme has a `relief`.
+
 The timeline shows the waveform of the whole song, also of songs you have never heard. For that, Oxytide loads the current song and the next one a second time in the lowest quality, about 3 MB each, measures how loud they are and throws the audio away. This happens in any view with a `timeline`, but only while you can see it:
 
 - It starts two seconds after a song, so skipping through songs loads nothing. It also waits until the music itself is loaded well ahead, and stops as soon as the music needs the connection. A song whose file has already arrived is finished all the same.

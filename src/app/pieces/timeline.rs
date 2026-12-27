@@ -191,7 +191,7 @@ impl App {
         self.step_timeline(ctx, piece, area, has_relief, last);
         self.stage.moves |= self.stage.live > 0.0 && self.motion_amount() > 0.0;
         if !has_relief {
-            let goal = Goal { is_live: self.playing && !self.finished, mouse: Vec2::ZERO, amount: self.motion_amount(), far: 0.0 };
+            let goal = Goal { is_live: self.playing && !self.finished, rises: true, mouse: Vec2::ZERO, amount: self.motion_amount(), far: 0.0 };
             self.stage.step_live(ui::glide_time(ctx), goal);
         }
         if self.stage.moves {

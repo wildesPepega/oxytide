@@ -158,6 +158,8 @@ pub struct Grab {
 #[derive(Clone, Copy)]
 pub struct Goal {
     pub is_live: bool,
+    /// Whether the cover rises at all.
+    pub rises: bool,
     pub mouse: Vec2,
     /// How much of the movement the user and the design want.
     pub amount: f32,
@@ -207,7 +209,7 @@ impl Stage {
     /// Everything is where it belongs.
     pub fn settle(&mut self, song: &Track, goal: Goal) {
         self.lie_flat(song, goal);
-        self.rise.insert(song.id, self.live);
+        self.rise.insert(song.id, if goal.rises { self.live } else { 0.0 });
         self.moves |= self.is_moved_by_music(goal);
     }
 
@@ -245,7 +247,7 @@ impl Stage {
         let mut moves = follow(&mut self.live, f32::from(goal.is_live), 3.2, dt, NEAR);
         self.rise.entry(song).or_default();
         for (id, rise) in &mut self.rise {
-            moves |= follow(rise, if *id == song { self.live } else { 0.0 }, 3.6, dt, NEAR);
+            moves |= follow(rise, if *id == song && goal.rises { self.live } else { 0.0 }, 3.6, dt, NEAR);
         }
         self.rise.retain(|id, rise| *id == song || *rise > 0.0);
         // the mouse turns nothing that lies flat, and in the row everything is tilted
@@ -263,7 +265,7 @@ impl Stage {
     }
 
     fn is_moved_by_music(&self, goal: Goal) -> bool {
-        self.live > NEAR && goal.amount > 0.0
+        self.live > NEAR && goal.amount > 0.0 && goal.rises
     }
 
     /// The places that can be seen, the current one last, so that it lies on top.
@@ -318,7 +320,7 @@ mod tests {
     use super::*;
     use crate::app::test_app::song;
 
-    const PLAYS: Goal = Goal { is_live: true, mouse: Vec2::ZERO, amount: 1.0, far: 0.0 };
+    const PLAYS: Goal = Goal { is_live: true, rises: true, mouse: Vec2::ZERO, amount: 1.0, far: 0.0 };
     const RESTS: Goal = Goal { is_live: false, ..PLAYS };
 
     fn stage(goal: Goal) -> Stage {
@@ -421,6 +423,23 @@ mod tests {
         assert!(stage.moves && stage.mouse.x > 0.0 && stage.mouse.x < 1.0);
         steps(&mut stage, 3.0, turned);
         assert_eq!((stage.mouse, stage.moves), (turned.mouse, false));
+    }
+
+    #[test]
+    fn a_cover_that_may_not_rise_sinks_and_stays_down() {
+        let flat = Goal { rises: false, ..PLAYS };
+        let mut stage = stage(PLAYS);
+        frame(&mut stage, flat);
+        assert!((0.8..1.0).contains(&stage.risen(0, 2)) && stage.moves, "it jumps: {}", stage.risen(0, 2));
+        steps(&mut stage, 3.0, flat);
+        assert_eq!((stage.risen(0, 2), stage.live, stage.moves), (0.0, 1.0, false));
+        stage.change(&song(3), true);
+        steps(&mut stage, 3.0, flat);
+        assert_eq!((stage.risen(0, 3), stage.moves), (0.0, false));
+        stage.settle(&song(2), flat);
+        assert_eq!(stage.risen(0, 2), 0.0);
+        steps(&mut stage, 3.0, PLAYS);
+        assert_eq!(stage.risen(0, 2), 1.0);
     }
 
     #[test]

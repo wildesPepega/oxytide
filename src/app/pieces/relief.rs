@@ -55,6 +55,7 @@ impl App {
         let mouse = pointer.map_or(Vec2::ZERO, |at| (at - screen.min) / screen.size() * 2.0 - Vec2::splat(1.0));
         let goal = Goal {
             is_live: self.playing && !self.finished,
+            rises: self.cfg.cover_relief,
             mouse: mouse.clamp(Vec2::splat(-1.0), Vec2::splat(1.0)),
             amount: self.motion_amount(),
             far: self.stage.far(),
@@ -476,6 +477,24 @@ pub mod tests {
         assert!(test.app.stage.moves && moved.repaint < Duration::from_millis(40), "{:?}", moved.repaint);
         assert_eq!(frames(&mut test, 180).repaint, still.repaint);
         assert!(cover(&test, 2).yaw > before.yaw && !test.app.stage.moves);
+    }
+
+    #[test]
+    fn with_the_setting_off_the_cover_lies_flat_and_costs_no_frames() {
+        let mut test = relief(RELIEF);
+        test.app.pulse.put(1.0, 1.0, [1.0; BANDS]);
+        test.app.cfg.cover_relief = false;
+        let drawn = frames(&mut test, 240);
+        let flat = cover(&test, 2);
+        assert_eq!((flat.rise, flat.pitch, flat.yaw), (0.0, 0.0, 0.0));
+        assert!(!test.app.stage.moves && drawn.repaint >= Duration::from_millis(149), "{:?}", drawn.repaint);
+        play(&mut test, 3);
+        frames(&mut test, 240);
+        assert_eq!(cover(&test, 3).rise, 0.0);
+        test.app.loading = Some(3);
+        test.app.autoplay = true;
+        test.click(ON_COVER);
+        assert!(!test.app.playing, "a click still pauses");
     }
 
     #[test]

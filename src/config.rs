@@ -55,6 +55,9 @@ pub struct Settings {
     /// The songs that show TIDAL's lyrics all the same, the oldest first. Changed by [`Settings::set_word_lyrics`].
     #[serde(deserialize_with = "or_default")]
     pub word_lyrics_off: Vec<u64>,
+    /// The cover of the full-screen player rises in blocks with the music.
+    #[serde(deserialize_with = "or_on")]
+    pub cover_relief: bool,
     /// A mirror image below the cover in the full-screen player.
     pub cover_reflection: bool,
     /// A rainbow foil sheen on the cover that follows the mouse.
@@ -256,6 +259,7 @@ impl Default for Settings {
             whole_waveform: true,
             word_lyrics: false,
             word_lyrics_off: Vec::new(),
+            cover_relief: true,
             cover_reflection: true,
             cover_holo: true,
             fluid_backdrop: false,

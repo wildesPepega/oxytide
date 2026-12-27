@@ -609,9 +609,9 @@ impl App {
             }
         });
 
-        let has_effects = self.design.has_cover_effects();
-        if cfg!(feature = "animated-covers") || has_effects {
-            section(ui, "Cover", |ui| self.cover_settings(ui, has_effects));
+        let (has_relief, has_effects) = (self.design.has_relief(), self.design.has_cover_effects());
+        if cfg!(feature = "animated-covers") || has_relief || has_effects {
+            section(ui, "Cover", |ui| self.cover_settings(ui, has_relief, has_effects));
         }
 
         section(ui, "Lyrics", |ui| {
@@ -655,7 +655,17 @@ impl App {
         });
     }
 
-    fn cover_settings(&mut self, ui: &mut Ui, has_effects: bool) {
+    fn cover_settings(&mut self, ui: &mut Ui, has_relief: bool, has_effects: bool) {
+        if has_relief {
+            let mut v = self.cfg.cover_relief;
+            if switch_row(ui, &mut v, "Cover moves with the music", "In the full-screen player the cover rises in blocks that follow the music. Turned off, it stays flat.") {
+                self.cfg.cover_relief = v;
+                self.touch();
+            }
+            if cfg!(feature = "animated-covers") || has_effects {
+                divider(ui);
+            }
+        }
         if cfg!(feature = "animated-covers") {
             let mut v = self.cfg.animated_covers;
             if switch_row(ui, &mut v, "Animated covers", "Some albums have a looping video. It plays in the full-screen player and moves the backdrop along.") {

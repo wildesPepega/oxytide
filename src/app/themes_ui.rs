@@ -636,6 +636,7 @@ mod tests {
     #[test]
     fn settings_that_do_nothing_are_hidden() {
         const COVER: [&str; 2] = ["Cover backdrop", "Fluid gradient"];
+        const RELIEF: &str = "Cover moves with the music";
         const EFFECTS: [&str; 3] = ["Reflection", "Holo foil", "Transition when the song changes"];
         let view = |section: &str, background: &str, more: &str| {
             format!("[{section}]\nbackground = \"{background}\"\nlayout = \"\"\"\ncontent\ncontrols\nsettings\n\"\"\"\n{more}").replace("content", if section == "main" { "content" } else { "cover" })
@@ -650,6 +651,7 @@ mod tests {
             ("effects", plain("[detail.cover]\neffects = true\n"), [false, true, false]),
             ("a sung line", plain("").replace("cover\n", "cover\nlyrics\n") + "[detail.lyrics]\nstyle = \"line\"\n", [false; 3]),
             ("a column in small windows", plain(narrow), [false, false, true]),
+            ("a relief", plain("").replace("cover\n", "relief\n"), [false; 3]),
         ];
         for (what, text, expected) in cases {
             let mut test = TestApp::new(vec2(1440.0, 4000.0));
@@ -664,6 +666,7 @@ mod tests {
                 shown > 0
             };
             assert_eq!([shows(&COVER), shows(&EFFECTS), shows(&["Depth blur"])], expected, "{what}");
+            assert_eq!(shows(&[RELIEF]), what == "a relief", "{what}");
             for stays in ["Match the interface to the cover", "Timing", "Interface size"] {
                 assert!(shows(&[stays]), "{what}: {stays}");
             }
@@ -672,7 +675,8 @@ mod tests {
 
     /// What the whole page says, by scrolling through it.
     fn appearance(test: &mut TestApp) -> std::collections::BTreeSet<String> {
-        const ALL: [&str; 9] = [
+        const ALL: [&str; 10] = [
+            "Cover moves with the music",
             "Cover backdrop", "Fluid gradient", "Reflection", "Holo foil", "Transition when the song changes", "Depth blur",
             "Match the interface to the cover", "Timing", "Interface size",
         ];
