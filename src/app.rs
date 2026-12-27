@@ -20,6 +20,7 @@ mod winamp_view;
 use std::collections::{HashMap, HashSet};
 
 use crate::lru::Lru;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -3812,11 +3813,11 @@ impl App {
     }
 
     fn all_playlists(&self) -> Vec<Playlist> {
-        self.first_playlists_of_all(usize::MAX)
+        self.playlists_of_all(0..usize::MAX)
     }
 
-    fn first_playlists_of_all(&self, most: usize) -> Vec<Playlist> {
-        let mut all = vec![Playlist {
+    fn playlists_of_all(&self, rows: Range<usize>) -> Vec<Playlist> {
+        let liked = Playlist {
             uuid: LIKED_UUID.to_string(),
             title: "Liked Songs".to_string(),
             number_of_tracks: self.liked_count.map(|n| n as u32),
@@ -3825,18 +3826,21 @@ impl App {
                 name: self.user.as_ref().map(|u| u.name.clone()),
             }),
             ..Default::default()
-        }];
-        all.extend(self.playlists.iter().take(most.saturating_sub(1)).cloned());
-        all
+        };
+        let first = (rows.start == 0 && rows.end > 0).then_some(liked);
+        let others = rows.start.saturating_sub(1)..rows.end.saturating_sub(1);
+        first.into_iter().chain(self.playlists.iter().skip(others.start).take(others.len()).cloned()).collect()
     }
 
-    /// The first `most` of the downloaded albums and playlists, as library entries.
-    fn downloaded_playlists(&self, most: usize) -> Vec<Playlist> {
-        self.downloads
-            .collections()
-            .iter()
-            .filter(|c| c.kind != "tracks")
-            .take(most)
+    fn downloaded_lists(&self) -> impl Iterator<Item = &crate::download::store::Collection> {
+        self.downloads.collections().iter().filter(|c| c.kind != "tracks")
+    }
+
+    /// These rows of the downloaded albums and playlists, as library entries.
+    fn downloaded_playlists(&self, rows: Range<usize>) -> Vec<Playlist> {
+        self.downloaded_lists()
+            .skip(rows.start)
+            .take(rows.len())
             .map(|c| Playlist {
                 uuid: c.id.clone(),
                 title: if c.kind == "liked" { "Liked Songs".into() } else { c.title.clone() },

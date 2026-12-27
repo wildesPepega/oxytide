@@ -421,7 +421,7 @@ impl App {
     /// `reach` is how far the scroll bar can lie out to the right.
     fn wall_tiles(&mut self, ui: &mut Ui, room: Rect, reach: f32) {
         let only_downloads = self.library_downloads && self.downloads.signed_in();
-        let all = if only_downloads { self.downloaded_playlists(usize::MAX) } else { self.known_playlists(usize::MAX) };
+        let all = if only_downloads { self.downloaded_playlists(0..usize::MAX) } else { self.known_playlists(0..usize::MAX) };
         let (per_row, side) = tiles(room.width(), ui.ctx().screen_rect().height());
         let fonts = [FontId::proportional(NAME), FontId::new(NAME, ui::strong_family())];
         let name_height = ui.fonts(|all| fonts.map(|font| all.row_height(&font))).into_iter().fold(0.0, f32::max);
@@ -520,6 +520,10 @@ impl App {
 impl Wall {
     fn goal(&self) -> f32 {
         if self.is_open { 1.0 } else { 0.0 }
+    }
+
+    pub(super) fn is_at_rest(&self) -> bool {
+        self.t == self.goal()
     }
 }
 

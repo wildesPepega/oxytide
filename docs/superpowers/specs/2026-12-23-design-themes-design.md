@@ -105,8 +105,9 @@ side and dark on the other. Covers keep their own colours.
 
 Arrangement:
 
-- Left, 190 points: Home, Search, Playlists, Settings, then the first five
-  playlists of the library as plain text. "Playlists" opens the wall of covers
+- Left, 190 points: Home, Search, Playlists, Settings, then the
+  playlists of the library as plain text. They fill the room below and scroll
+  by themselves if there are more. "Playlists" opens the wall of covers
   described below. "Settings" opens today's menu with Rewind, jam, settings,
   WinAMP look and sign-out.
 - Middle: the current page (playlist, search, artist, home, import, Rewind).
@@ -158,7 +159,7 @@ big cover and the sung line; `nav` and the bottom third stay where they are.
 - **Clicking** the play button plays the playlist, or pauses it if it is playing.
   Anywhere else on the tile the click opens the playlist and closes the wall.
 - **Right click** opens today's menu (Play, Open, Share, Edit details, Delete),
-  with Shuffle, Add to queue and Download added. The five playlists in `nav` have
+  with Shuffle, Add to queue and Download added. The playlists in `nav` have
   the same menu.
 
 The flood runs over the wall and swaps its colours like everywhere else. The
@@ -494,7 +495,7 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | Name | Main | Detail | What it is |
 |------|:----:|:------:|------------|
 | `content` | required | | The current page. `size` is the size of the page's name, from 1 to 64 points and 25 if left out |
-| `nav` | yes | | Home, Search, Playlists, Settings and the library. `show` picks the parts. `style` is `text` (five playlists, and "Playlists" opens the wall) or `covers` (the whole library with "New playlist" and the downloads filter, collapsible, as today) |
+| `nav` | yes | | Home, Search, Playlists, Settings and the library. `show` picks the parts. `style` is `text` (the names of the playlists, and "Playlists" opens the wall) or `covers` (the whole library with "New playlist" and the downloads filter, collapsible, as today) |
 | `home`, `search`, `settings` | yes | yes | The single buttons and the search field |
 | `cover` | yes | yes | The cover, in the detail view with today's transitions, reflection and foil |
 | `title`, `artist`, `time` | yes | yes | Text; `size` is a number or `"fit"` |

@@ -1,5 +1,6 @@
 //! The way around: home, and the playlists of the library.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
@@ -78,7 +79,7 @@ impl App {
         }
         ui.add_space(6.0);
 
-        let all = if self.library_downloads { self.downloaded_playlists(usize::MAX) } else { self.known_playlists(usize::MAX) };
+        let all = if self.library_downloads { self.downloaded_playlists(0..usize::MAX) } else { self.known_playlists(0..usize::MAX) };
         let open_uuid = self.open_playlist.as_ref().map(|o| o.uuid.clone());
         let on_playlists = self.view == View::Playlists;
         let mut want = Vec::new();
@@ -149,9 +150,17 @@ impl App {
         }
     }
 
-    /// The first `most` of the library, or without a connection of what is known of it.
-    pub(super) fn known_playlists(&self, most: usize) -> Vec<Playlist> {
-        if self.offline && self.playlists.is_empty() { self.downloaded_playlists(most) } else { self.first_playlists_of_all(most) }
+    /// These rows of the library, or without a connection of what is known of it.
+    pub(super) fn known_playlists(&self, rows: Range<usize>) -> Vec<Playlist> {
+        if self.knows_only_downloads() { self.downloaded_playlists(rows) } else { self.playlists_of_all(rows) }
+    }
+
+    pub(super) fn known_playlist_count(&self) -> usize {
+        if self.knows_only_downloads() { self.downloaded_lists().count() } else { self.playlists.len() + 1 }
+    }
+
+    fn knows_only_downloads(&self) -> bool {
+        self.offline && self.playlists.is_empty()
     }
 }
 
