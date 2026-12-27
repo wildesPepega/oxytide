@@ -217,6 +217,15 @@ pub struct Playlist {
     pub number_of_videos: Option<u32>,
     #[serde(default)]
     pub creator: Option<PlaylistCreator>,
+    #[serde(default)]
+    pub last_updated: Option<String>,
+}
+
+/// What tells cheaply whether the liked songs have changed: the newest one and how many there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LikedStamp {
+    pub newest: Option<u64>,
+    pub total: u64,
 }
 
 impl Playlist {

@@ -2225,7 +2225,7 @@ mod tests {
     }
 
     fn answer(test: &mut TestApp, name: &str, songs: impl IntoIterator<Item = u64>) {
-        test.events.send(Ev::PlaylistTracks { uuid: name.into(), tracks: songs.into_iter().map(song).collect() }).unwrap();
+        test.events.send(Ev::PlaylistTracks { uuid: name.into(), tracks: songs.into_iter().map(song).collect(), stamp: None, asked: 0 }).unwrap();
         test.frame(vec![]);
     }
 

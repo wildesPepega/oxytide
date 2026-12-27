@@ -8,7 +8,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::{Album, Artist, CreditGroup, Lyrics, Playlist, PlaylistCreator, SearchResults, StreamInfo, Track};
+use crate::model::{Album, Artist, CreditGroup, LikedStamp, Lyrics, Playlist, PlaylistCreator, SearchResults, StreamInfo, Track};
 
 const AUTH_URL: &str = "https://auth.tidal.com/v1/oauth2";
 const API_URL: &str = "https://api.tidal.com/v1";
@@ -780,42 +780,59 @@ impl TidalClient {
         Ok((name, picture))
     }
 
-    /// The user's liked tracks, newest first.
-    pub async fn favorite_tracks(&mut self, user_id: u64) -> Result<Vec<Track>> {
+    /// A page of the liked songs, newest first, and how many there are.
+    async fn liked_page(&mut self, user_id: u64, offset: u32, limit: u32) -> Result<(Vec<Value>, u64)> {
         let cc = self.country_code.clone();
+        let mut value = self
+            .get_value(
+                &format!("{API_URL}/users/{user_id}/favorites/tracks"),
+                &[
+                    ("countryCode", &cc),
+                    ("limit", &limit.to_string()),
+                    ("offset", &offset.to_string()),
+                    ("order", "DATE"),
+                    ("orderDirection", "DESC"),
+                ],
+            )
+            .await?;
+        // an answer without these is no list, and must not pass for an empty one
+        let total = value.get("totalNumberOfItems").and_then(Value::as_u64);
+        match (value.get_mut("items").and_then(Value::as_array_mut), total) {
+            (Some(items), Some(total)) => Ok((std::mem::take(items), total)),
+            _ => Err(anyhow!("no list in the answer")),
+        }
+    }
+
+    /// The user's liked tracks, newest first.
+    pub async fn favorite_tracks(&mut self, user_id: u64) -> Result<(Vec<Track>, LikedStamp)> {
         let mut tracks = Vec::new();
         let mut offset = 0u32;
+        let mut stamp = None;
         loop {
-            let offset_s = offset.to_string();
-            let value = self
-                .get_value(
-                    &format!("{API_URL}/users/{user_id}/favorites/tracks"),
-                    &[
-                        ("countryCode", &cc),
-                        ("limit", "100"),
-                        ("offset", &offset_s),
-                        ("order", "DATE"),
-                        ("orderDirection", "DESC"),
-                    ],
-                )
-                .await?;
-            let items = value
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let total = value
-                .get("totalNumberOfItems")
-                .and_then(Value::as_u64)
-                .unwrap_or(items.len() as u64);
+            let (items, total) = self.liked_page(user_id, offset, LIKED_PAGE).await?;
+            stamp.get_or_insert_with(|| liked_stamp(&items, total));
             let fetched = items.len() as u32;
-            tracks.extend(items.into_iter().filter_map(|v| parse_playlist_item(&v)));
+            tracks.extend(items.iter().filter_map(parse_playlist_item));
             if fetched == 0 || tracks.len() as u64 >= total {
                 break;
             }
             offset += fetched;
         }
-        Ok(tracks)
+        Ok((tracks, stamp.unwrap_or(LikedStamp { newest: None, total: 0 })))
+    }
+
+    pub async fn liked_stamp(&mut self, user_id: u64) -> Result<LikedStamp> {
+        let (items, total) = self.liked_page(user_id, 0, 1).await?;
+        Ok(liked_stamp(&items, total))
+    }
+
+    /// The liked songs from the first page alone, if all that has happened since `songs` was loaded
+    /// (when they were as `known`) is that songs were added on top; `None` if that is not certain.
+    pub async fn liked_added_on_top(&mut self, user_id: u64, known: LikedStamp, songs: &[Track]) -> Result<Option<(Vec<Track>, LikedStamp)>> {
+        let (items, total) = self.liked_page(user_id, 0, LIKED_PAGE).await?;
+        let stamp = liked_stamp(&items, total);
+        let page: Vec<Track> = items.iter().filter_map(parse_playlist_item).collect();
+        Ok(added_on_top(known, songs, &page, items.len(), total).map(|tracks| (tracks, stamp)))
     }
 
     pub async fn user_playlists(&mut self, user_id: u64) -> Result<Vec<Playlist>> {
@@ -830,7 +847,7 @@ impl TidalClient {
                     &[("countryCode", &cc), ("limit", "100"), ("offset", &offset)],
                 )
                 .await?;
-            let batch = value.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+            let batch = value.get("items").and_then(Value::as_array).cloned().ok_or_else(|| anyhow!("no list in the answer"))?;
             let fetched = batch.len();
             items.extend(batch);
             let total = value.get("totalNumberOfItems").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -873,7 +890,7 @@ impl TidalClient {
                 .get("items")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default();
+                .ok_or_else(|| anyhow!("no list in the answer"))?;
             let total = value
                 .get("totalNumberOfItems")
                 .and_then(Value::as_u64)
@@ -1439,6 +1456,32 @@ fn parse_history_mix(item: &Value) -> Option<(String, Playlist)> {
     Some((date, playlist))
 }
 
+const LIKED_PAGE: u32 = 100;
+
+fn liked_stamp(items: &[Value], total: u64) -> LikedStamp {
+    LikedStamp { newest: items.first().and_then(|entry| entry.pointer("/item/id")).and_then(Value::as_u64), total }
+}
+
+/// The list of now, from the one before and the first `page`: the `total` grew by some songs, and behind
+/// that many new ones the page goes on as the old list began. Had a song been taken out as well, the
+/// total would have grown by less than the number of new songs on top.
+fn added_on_top(known: LikedStamp, songs: &[Track], page: &[Track], items: usize, total: u64) -> Option<Vec<Track>> {
+    let added = usize::try_from(total.checked_sub(known.total)?).ok()?;
+    // two of the old songs show that nothing was put between the first ones
+    if added == 0 || added + 2 > LIKED_PAGE as usize || page.len() != items || known.newest != songs.first().map(|t| t.id) {
+        return None;
+    }
+    let (new, old) = page.split_at_checked(added)?;
+    if old.len() > songs.len() || old.len() < songs.len().min(2) || !old.iter().zip(songs).all(|(a, b)| a.id == b.id) {
+        return None;
+    }
+    let known_ids: std::collections::HashSet<u64> = songs.iter().map(|t| t.id).collect();
+    if new.iter().any(|t| known_ids.contains(&t.id)) {
+        return None;
+    }
+    Some(new.iter().chain(songs).cloned().collect())
+}
+
 fn parse_playlist(value: &Value) -> Option<Playlist> {
     let mut playlist: Playlist = serde_json::from_value(value.clone()).ok()?;
     if playlist.square_image.is_none() {
@@ -1797,7 +1840,7 @@ mod live {
         rt.block_on(async {
             let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
             c.set_tokens(&tokens);
-            let liked = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
+            let (liked, _) = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
             let ids: Vec<u64> = liked.iter().map(|t| t.id).take(3).collect();
             assert_eq!(ids.len(), 3, "needs three liked songs");
             let uuid = c.create_playlist("oxytide api test (deleted right away)").await.unwrap();
@@ -1844,7 +1887,7 @@ mod live {
         rt.block_on(async {
             let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
             c.set_tokens(&tokens);
-            let favs = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
+            let (favs, _) = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
             for track in favs.iter().take(25) {
                 let Ok(info) = c.stream_info_at(track.id, "HI_RES_LOSSLESS").await else { continue };
                 println!("{}: {:?} codec {:?} {:?} bit {:?} Hz", track.id, info.audio_quality, info.codec, info.bit_depth, info.sample_rate);
