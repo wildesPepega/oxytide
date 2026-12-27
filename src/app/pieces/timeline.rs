@@ -30,15 +30,16 @@ use crate::ui;
 pub const REACH: f32 = 24.0;
 const LEVELS: [(&str, Level); 3] = [("Queue", Level::Queue), ("Song", Level::Song), ("Lyrics", Level::Lyrics)];
 /// Of the window's height, on the lyrics level and on the queue level.
-const HALF: RangeInclusive<f32> = 0.135..=0.105;
+pub const HALF: RangeInclusive<f32> = 0.135..=0.105;
 const BAND: Color32 = Color32::from_black_alpha(0x38);
 /// How much of the page's ground lies between a text and a cover of the relief behind it. White on a white cover
 /// is still readable.
 const SHADE: f32 = 0.75;
 /// Between two songs.
 const GAP: f32 = 2.0;
-/// Of the time at the playhead.
-const TIME: f32 = 15.0;
+/// Of the time at the playhead, and how far beside it.
+pub const TIME: f32 = 15.0;
+pub const BESIDE_PLAYHEAD: f32 = 9.0;
 const TITLE: f32 = 14.0;
 /// Between a title and the next one.
 const TITLE_GAP: f32 = 10.0;
@@ -110,22 +111,22 @@ fn draw_scaled(painter: &Painter, galley: &Galley, at: Pos2, scale: Vec2, color:
     painter.add(TextShape::new(Pos2::ZERO, Arc::new(galley), color).with_override_text_color(color));
 }
 
-fn lay_out(painter: &Painter, text: &str, font: FontId) -> Arc<Galley> {
+pub fn lay_out(painter: &Painter, text: &str, font: FontId) -> Arc<Galley> {
     painter.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
 }
 
 /// What the timeline is drawn in, on its band.
-struct Inks {
+pub struct Inks {
     /// Of the current song and of the others.
     bars: [Color32; 2],
     sung: Color32,
-    text: Color32,
+    pub text: Color32,
     /// Between a cover and the text on it.
-    shade: Color32,
+    pub shade: Color32,
 }
 
 impl Inks {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let l = look();
         let (under, shade) = (l.background.blend(BAND), l.background.gamma_multiply(SHADE));
         match file_look().duo {
@@ -252,6 +253,7 @@ impl App {
 
     /// Nothing is sought. Returns whether there was a drag.
     pub(in crate::app) fn end_drag(&mut self) -> bool {
+        self.stage.press = None;
         let was_dragged = self.stage.grab.take().is_some_and(|grab| grab.place.is_some());
         if was_dragged {
             self.scrubbing = false;
@@ -303,7 +305,7 @@ impl App {
     pub(super) fn play_from(&mut self, index: usize, id: u64, at: f64) {
         let axis = self.axis();
         let is_heard = axis.spans.get(axis.current).is_some_and(|span| (span.index, span.id) == (index, id));
-        let is_there = self.queue.get(index).is_some_and(|song| song.id == id);
+        let is_there = self.has_song(index, id);
         if self.in_jam() {
             if is_there {
                 self.jam_play_from(index, at, is_heard);
@@ -364,7 +366,9 @@ impl App {
             self.draw_lyrics(ui.painter(), &scene, &bounds, &inks);
             self.draw_playhead(ui.painter(), &scene, &bounds, &inks);
         }
+        let area = scene.area;
         self.stage.scene = Some(scene);
+        self.queue_texts(ui, area);
     }
 
     fn take_mouse(&mut self, ui: &egui::Ui, scene: &Scene) {
@@ -518,8 +522,8 @@ impl App {
         painter.add(mesh);
         let Some((_, seconds)) = scene.axis.at(self.stage.view.shown(&scene.now)) else { return };
         let time = lay_out(painter, &format_duration(seconds), FontId::new(TIME, ui::strong_family()));
-        let right = playhead + 9.0;
-        let x = if right + time.size().x > area.right() { playhead - 9.0 - time.size().x } else { right };
+        let right = playhead + BESIDE_PLAYHEAD;
+        let x = if right + time.size().x > area.right() { playhead - BESIDE_PLAYHEAD - time.size().x } else { right };
         let at = pos2(x, middle - half - 4.0).round_to_pixels(painter.pixels_per_point());
         if let Some(baseline) = baseline(&time).filter(|_| scene.has_relief) {
             let letters = time.mesh_bounds.translate(at.to_vec2() - vec2(0.0, baseline));
@@ -642,7 +646,7 @@ fn moved((index, _, seconds): (usize, u64, f64), before: &Axis, after: &Axis) ->
     same_entry(before, index, after).map(|span| (span.index, span.id, seconds))
 }
 
-fn pressed_at(event: &Event) -> Option<Pos2> {
+pub fn pressed_at(event: &Event) -> Option<Pos2> {
     match event {
         Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => Some(*pos),
         _ => None,
@@ -1082,6 +1086,25 @@ pub mod tests {
         events.send(event).unwrap();
         test.frame(vec![]);
         assert!((scene(&test).now.time - 80.0).abs() < 1.0, "{}", scene(&test).now.time);
+    }
+
+    /// The player can have gone on to the preloaded song before it reads what was clicked.
+    #[test]
+    fn a_song_that_starts_by_itself_does_not_undo_the_click() {
+        let mut test = on(Some(Level::Queue), VIEW);
+        let (asked, events) = listen(&mut test);
+        let place = at(&test, 250.0);
+        test.click(place);
+        let kept = test.app.start_seek.unwrap();
+        assert!((kept - 50.0).abs() < 1.0, "{kept}");
+        let AudioEv::Started { track, quality, out_format, .. } = started(3) else { unreachable!() };
+        let event = AudioEv::Started { track, duration: 200.0, quality, auto: true, fade: 0.0, playing: true, start: 0.0, codec: None, rate: 44100, channels: 2, bits: None, decoded_rate: 44100, loudness: None, out_rate: 44100, out_format };
+        events.send(event).unwrap();
+        test.frame(vec![]);
+        assert_eq!((test.app.position, test.app.start_seek, test.app.loading), (kept, Some(kept), Some(3)));
+        test.events.send(Ev::Stream { track_id: 3, info: StreamInfo::default(), preload: false }).unwrap();
+        test.frame(vec![]);
+        assert_eq!(starts(&asked), [kept]);
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod own_colors;
 mod page_room;
 mod player;
 mod queue;
+mod queue_level;
 mod relief;
 mod ribbon;
 mod stage;
@@ -121,6 +122,9 @@ pub enum Want {
     Load(bool, By),
     /// Plays a song of the queue from this second. The index alone can be another song by now.
     From { index: usize, id: u64, at: f64 },
+    Jump { index: usize, id: u64 },
+    Remove { index: usize, id: u64 },
+    ClearQueue,
     LeaveJam,
 }
 
@@ -714,6 +718,10 @@ impl App {
             Want::Album(album) => self.open_playlist_from(&album.as_playlist()),
             Want::Load(play, by) => self.load_current(play, by),
             Want::From { index, id, at } => self.play_from(index, id, at),
+            Want::Jump { index, id } if self.has_song(index, id) => self.queue_jump(index),
+            Want::Remove { index, id } if self.has_song(index, id) => self.queue_remove(index),
+            Want::Jump { .. } | Want::Remove { .. } => {}
+            Want::ClearQueue => self.clear_queue(),
             Want::LeaveJam => self.jam_leave(Some("You left the jam".into())),
         }
     }

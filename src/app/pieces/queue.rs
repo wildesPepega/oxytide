@@ -90,13 +90,7 @@ impl App {
         match act {
             Some(Act::Jump(idx)) => self.queue_jump(idx),
             Some(Act::Remove(idx)) => self.queue_remove(idx),
-            Some(Act::Clear) => {
-                let mut idxs = self.upcoming();
-                idxs.sort_unstable_by(|a, b| b.cmp(a));
-                for idx in idxs {
-                    self.queue_remove(idx);
-                }
-            }
+            Some(Act::Clear) => self.clear_queue(),
             None => {}
         }
         close
