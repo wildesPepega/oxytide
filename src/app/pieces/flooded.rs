@@ -834,6 +834,7 @@ mod tests {
                     rate: 44100,
                     channels: 2,
                     bits: None,
+                    decoded_rate: 44100,
                     loudness: None,
                     out_rate: 44100,
                     out_format: String::new(),

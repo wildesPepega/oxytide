@@ -745,6 +745,7 @@ pub mod tests {
             rate: 44100,
             channels: 2,
             bits: None,
+            decoded_rate: 44100,
             loudness: None,
             out_rate: 44100,
             out_format: String::new(),
@@ -1050,7 +1051,7 @@ pub mod tests {
         let place = at(&test, 80.0);
         test.click(place);
         let AudioEv::Started { track, quality, out_format, .. } = started(3) else { unreachable!() };
-        let event = AudioEv::Started { track, duration: 200.0, quality, auto: false, fade: 0.0, playing: true, start: 150.0, codec: None, rate: 44100, channels: 2, bits: None, loudness: None, out_rate: 44100, out_format };
+        let event = AudioEv::Started { track, duration: 200.0, quality, auto: false, fade: 0.0, playing: true, start: 150.0, codec: None, rate: 44100, channels: 2, bits: None, decoded_rate: 44100, loudness: None, out_rate: 44100, out_format };
         events.send(event).unwrap();
         test.frame(vec![]);
         assert!((scene(&test).now.time - 80.0).abs() < 1.0, "{}", scene(&test).now.time);
