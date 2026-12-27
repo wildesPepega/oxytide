@@ -100,8 +100,8 @@ impl TestApp {
         let (mut songs, mut claims, mut is_claimed) = (Vec::new(), 0, false);
         while let Ok(cmd) = self.commands.try_recv() {
             match cmd {
-                Cmd::ResolveTrack { track_id, preload, .. } => {
-                    let by_hand = is_claimed && !preload;
+                Cmd::ResolveTrack { track_id, preload, by_hand, .. } => {
+                    assert_eq!(by_hand, is_claimed && !preload, "{track_id}");
                     songs.push((track_id, by_hand));
                     claims -= usize::from(by_hand);
                 }

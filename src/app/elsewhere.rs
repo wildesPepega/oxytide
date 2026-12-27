@@ -33,19 +33,16 @@ impl App {
         self.current.as_ref().is_some_and(|song| !self.from_disk.contains(&song.id))
     }
 
-    /// Whether the music gets to a song that comes from TIDAL, if nobody touches it.
+    /// Whether a song that comes from TIDAL is still to come in the queue. The radio behind it does not count: it goes
+    /// on by itself, and saved songs are not to take the music from another device for that.
     fn is_stream_ahead(&self) -> bool {
-        let repeat = self.repeat_mode();
-        if self.offline || repeat == RepeatMode::One {
-            return false;
-        }
-        // asked for with a song that was started on its own
-        let has_radio = self.radio_for.is_some() && self.radio_for == self.queue.get(self.queue_index).map(|song| song.id);
-        let (goes_on, ahead) = match repeat {
-            RepeatMode::All => (false, (0..self.queue.len()).collect()),
-            _ => (self.cfg.autoplay_radio, self.upcoming()),
+        let ahead = match self.repeat_mode() {
+            _ if self.offline => return false,
+            RepeatMode::One => return false,
+            RepeatMode::All => (0..self.queue.len()).collect(),
+            RepeatMode::Off => self.upcoming(),
         };
-        has_radio || goes_on || ahead.into_iter().any(|index| self.queue.get(index).is_some_and(|song| !self.downloads.playable(song.id)))
+        ahead.into_iter().any(|index| self.queue.get(index).is_some_and(|song| !self.downloads.playable(song.id)))
     }
 
     /// The user has started music here.
@@ -59,6 +56,8 @@ impl App {
     pub(super) fn claim_if_streamed(&mut self) {
         if self.is_streaming() || self.is_stream_ahead() {
             self.claim();
+        } else {
+            self.net.send(Cmd::DropClaim);
         }
     }
 

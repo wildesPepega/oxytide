@@ -54,7 +54,7 @@ enum Order {
     DropClaim,
     Listen,
     IsSent(oneshot::Sender<bool>),
-    Again(oneshot::Sender<bool>),
+    Again { by_hand: bool, answer: oneshot::Sender<bool> },
     Online(bool),
     End,
 }
@@ -64,6 +64,7 @@ struct Claim {
     /// By this computer's clock, which goes on while the computer sleeps.
     at_ms: i64,
     is_out: bool,
+    has_arrived: bool,
     may_repeat: bool,
 }
 
@@ -128,9 +129,9 @@ impl StreamingRight {
         self.ask(Order::IsSent).await
     }
 
-    /// Sends that claim over a new connection.
-    pub async fn again(&self) -> bool {
-        self.ask(Order::Again).await
+    /// Sends that claim over a new connection. For a song that the user has not started, only if it may not have arrived.
+    pub async fn again(&self, by_hand: bool) -> bool {
+        self.ask(|answer| Order::Again { by_hand, answer }).await
     }
 
     fn order(&self, order: Order) {
@@ -211,8 +212,8 @@ impl Keeper {
     async fn obey(&mut self, order: Order) {
         match order {
             Order::Claim => {
-                self.is_wanted = true;
-                self.claim = Some(Claim { at_ms: local_ms(), is_out: false, may_repeat: true });
+                (self.is_wanted, self.failures) = (true, 0);
+                self.claim = Some(Claim { at_ms: local_ms(), is_out: false, has_arrived: false, may_repeat: true });
                 self.put_out_claim().await;
             }
             Order::DropClaim => self.drop_claim(),
@@ -222,21 +223,24 @@ impl Keeper {
                     self.open();
                 }
             }
-            Order::IsSent(answer) => {
-                let is_opening = matches!(self.link, Link::Opens(_));
-                match self.live_claim() {
-                    Some(claim) if !claim.is_out && is_opening => self.waiting.push(answer),
-                    claim => {
-                        let _ = answer.send(claim.is_some_and(|claim| claim.is_out));
+            Order::IsSent(answer) => match self.live_claim() {
+                Some(claim) if !claim.is_out => {
+                    self.waiting.push(answer);
+                    // TIDAL has just refused the song that asks, so there is a network
+                    if matches!(self.link, Link::Closed | Link::Rests(_)) {
+                        self.open();
                     }
                 }
-            }
-            Order::Again(answer) => {
-                let Some(claim) = self.live_claim() else {
+                claim => {
+                    let _ = answer.send(claim.is_some());
+                }
+            },
+            Order::Again { by_hand, answer } => {
+                let Some(claim) = self.live_claim().filter(|claim| by_hand || !claim.has_arrived) else {
                     let _ = answer.send(false);
                     return;
                 };
-                claim.is_out = false;
+                (claim.is_out, claim.has_arrived) = (false, false);
                 log::info!("the claim to stream has not helped: claiming again over a new connection");
                 self.waiting.push(answer);
                 if matches!(self.link, Link::Open { .. }) {
@@ -276,9 +280,13 @@ impl Keeper {
         match self.link {
             Link::Open { .. } => self.send_claim().await,
             Link::Opens(_) => {}
-            // it goes out if the next try succeeds soon enough
-            Link::Closed | Link::Rests(_) if self.failed_at.is_some_and(|at| at.elapsed() < CLAIM_REST) => self.tell_waiting(false),
-            Link::Closed | Link::Rests(_) => self.open(),
+            Link::Closed | Link::Rests(_) => match self.failed_at.map(|at| at + CLAIM_REST).filter(|until| *until > Instant::now()) {
+                Some(until) => {
+                    self.link = Link::Rests(until);
+                    self.tell_waiting(false);
+                }
+                None => self.open(),
+            },
         }
     }
 
@@ -313,9 +321,9 @@ impl Keeper {
                 self.lose_link(false);
             }
             News::Said(Some(Ok(Message::Pong(_)))) => {
-                self.pong_by = None;
-                if !self.is_online {
-                    self.close();
+                (self.is_online, self.pong_by) = (true, None);
+                if let Some(claim) = &mut self.claim {
+                    claim.has_arrived = claim.is_out;
                 }
             }
             // tungstenite answers a ping by itself with the next read
@@ -832,11 +840,11 @@ mod tests {
         std::thread::sleep(CROSSED);
         here.tidal.plays_on(&json!({}));
         here.taken_by();
-        assert!(!here.rt.block_on(here.right.again()));
+        assert!(!here.rt.block_on(here.right.again(true)));
         here.settle();
         assert_eq!(here.claims(), 1);
         here.right.claim();
-        assert!(here.rt.block_on(here.right.again()));
+        assert!(here.rt.block_on(here.right.again(true)));
         here.tidal.until("both claims", |state| state.claims.len() == 3);
         assert_eq!(here.tidal.asked("GET /socket?"), 2);
     }
@@ -881,6 +889,79 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_asks_for_the_claim_ends_the_wait_for_the_next_try() {
+        let here = Here::new(State { connect: Some((500, String::new())), ..State::default() });
+        here.right.claim();
+        here.tidal.until("a long wait", |state| state.requests.len() == 9);
+        std::thread::sleep(Duration::from_millis(20));
+        here.tidal.get(|state| state.connect = None);
+        assert!(here.rt.block_on(here.right.is_sent()));
+        here.tidal.until("the claim", |state| state.claims.len() == 1);
+
+        // a busy computer can be slow now and then
+        let is_at_once = (0..10).any(|_| {
+            let here = Here::new(State { connect: Some((500, String::new())), ..State::default() });
+            here.right.listen();
+            here.tidal.until("the last try", |state| state.requests.len() == TRIES as usize + 1);
+            std::thread::sleep(Duration::from_millis(20));
+            here.tidal.get(|state| state.connect = None);
+            let began = Instant::now();
+            here.right.claim();
+            here.rt.block_on(here.right.is_sent()) && began.elapsed() < CLAIM_REST / 3
+        });
+        assert!(is_at_once);
+    }
+
+    #[test]
+    fn a_long_outage_does_not_hold_up_a_new_claim() {
+        for is_soon in [true, false] {
+            let here = Here::new(State { connect: Some((500, String::new())), ..State::default() });
+            here.right.listen();
+            let tries = TRIES as usize + 1;
+            here.tidal.until("the last try", |state| state.requests.len() == tries);
+            if is_soon {
+                // before a claim may try again
+                here.settle();
+                here.right.claim();
+            } else {
+                std::thread::sleep(CLAIM_REST + Duration::from_millis(100));
+                here.right.claim();
+                here.tidal.until("one more failure", |state| state.requests.len() > tries);
+            }
+            here.tidal.get(|state| state.connect = None);
+            here.tidal.until(if is_soon { "a claim soon after a failure" } else { "a claim whose first try fails" }, |state| state.claims.len() == 1);
+        }
+    }
+
+    #[test]
+    fn quick_clicks_do_not_make_a_try_each() {
+        let here = Here::new(State { connect: Some((500, String::new())), ..State::default() });
+        here.right.listen();
+        let tries = TRIES as usize + 1;
+        here.tidal.until("the last try", |state| state.requests.len() == tries);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            here.right.claim();
+        }
+        let more = here.tidal.asked("") - tries;
+        assert!(more <= 5, "{more}");
+    }
+
+    #[test]
+    fn a_connection_that_answers_stays_though_there_seems_to_be_no_network() {
+        let here = Here::listening();
+        here.tidal.goes_deaf();
+        here.right.claim();
+        assert!(here.rt.block_on(here.right.is_sent()));
+        here.right.set_online(false);
+        here.settle();
+        here.tidal.get(|state| state.deaf = 0);
+        std::thread::sleep(CROSSED + Duration::from_millis(100));
+        here.tidal.plays_on(&json!({ "clientDisplayName": "phone" }));
+        assert_eq!(here.taken_by().as_deref(), Some("phone"));
+    }
+
+    #[test]
     fn a_claim_of_long_ago_does_not_go_out() {
         let here = Here::new(State { connect: Some((500, String::new())), ..State::default() });
         here.right.claim();
@@ -890,7 +971,7 @@ mod tests {
         here.tidal.until("a connection", |state| state.open == 1);
         here.settle();
         assert_eq!(here.claims(), 0);
-        assert!(!here.rt.block_on(here.right.again()));
+        assert!(!here.rt.block_on(here.right.again(true)));
     }
 
     #[test]
@@ -938,7 +1019,7 @@ mod tests {
         here.tidal.until("a connection", |state| state.open == 1);
         here.right.claim();
         assert!(here.rt.block_on(here.right.is_sent()));
-        assert!(here.rt.block_on(here.right.again()));
+        assert!(here.rt.block_on(here.right.again(true)));
         here.tidal.until("both claims", |state| state.claims.len() == 2);
     }
 
@@ -954,6 +1035,16 @@ mod tests {
         client.set_tokens(&crate::tidal::Tokens { access_token: "other".into(), refresh_token: "other".into(), ..Default::default() });
         here.right.listen();
         here.tidal.until("another token", |state| state.requests.iter().filter(|line| line.contains("/token")).count() == 2);
+        // and once TIDAL has let it in, a token can run out as always
+        here.settle();
+        here.tidal.get(|state| state.connect = None);
+        here.right.listen();
+        here.tidal.until("a connection", |state| state.open == 1);
+        here.tidal.get(|state| (state.connect, state.next) = (Some((401, String::new())), vec![Do::HangUp]));
+        here.tidal.until("no connection", |state| state.open == 0);
+        here.settle();
+        here.right.listen();
+        here.tidal.until("a third token", |state| state.requests.iter().filter(|line| line.contains("/token")).count() == 3);
     }
 
     #[test]

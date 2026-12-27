@@ -435,6 +435,9 @@ impl TidalClient {
             if !status.is_success() {
                 return Err(anyhow!("rt/connect answers HTTP {status}"));
             }
+            if let Ok(mut auth) = self.auth.write() {
+                auth.is_right_refused = false;
+            }
             let answer: Connect = crate::http::json(resp, crate::http::MAX_ADDRESS).await.map_err(|_| anyhow!("rt/connect names no address"))?;
             return Ok(answer.url);
         }

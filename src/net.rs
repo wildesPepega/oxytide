@@ -74,6 +74,8 @@ pub enum Cmd {
         preload: bool,
         /// Comes back with a refusal: a song can be asked for again before the first answer.
         request: u64,
+        /// The user has started it, and it does not just follow or load again.
+        by_hand: bool,
     },
     /// The user has started music here: this takes the right to stream (see `streaming_right`).
     Claim,
@@ -664,7 +666,7 @@ const CLAIM_TAKES: [Duration; 2] = [Duration::from_millis(300), Duration::from_m
 
 /// The stream of a song to play now. If the user has just claimed the right, for this song or to go on with the one
 /// before, the claim and the first request go out side by side: a song waits for it only while another device plays.
-async fn stream_to_play(client: &mut TidalClient, track_id: u64, prepared: &Prepared, right: &StreamingRight) -> anyhow::Result<StreamInfo> {
+async fn stream_to_play(client: &mut TidalClient, track_id: u64, by_hand: bool, prepared: &Prepared, right: &StreamingRight) -> anyhow::Result<StreamInfo> {
     right.listen();
     if let Some(info) = prepared.get(track_id) {
         return Ok(info);
@@ -675,7 +677,7 @@ async fn stream_to_play(client: &mut TidalClient, track_id: u64, prepared: &Prep
         if !answer.as_ref().is_err_and(crate::tidal::plays_elsewhere) {
             break;
         }
-        let is_out = if n == 0 { right.is_sent().await } else { right.again().await };
+        let is_out = if n == 0 { right.is_sent().await } else { right.again(by_hand).await };
         if !is_out {
             break;
         }
@@ -725,10 +727,10 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             Ok(tracks) => send_tracks(&ev, uuid, tracks),
             Err(e) => send_failure(&ev, &e, tracks_failed(uuid)),
         },
-        Cmd::ResolveTrack { track_id, preload, request } => match match prepared.get(track_id) {
+        Cmd::ResolveTrack { track_id, preload, request, by_hand } => match match prepared.get(track_id) {
             Some(info) if preload => Ok(info),
             None if preload => client.stream_info(track_id).await.inspect(|info| prepared.put(track_id, info.clone())),
-            _ => stream_to_play(&mut client, track_id, prepared, right).await,
+            _ => stream_to_play(&mut client, track_id, by_hand, prepared, right).await,
         } {
             Ok(info) => {
                 let _ = ev.send(Ev::Stream { track_id, info, preload });
@@ -1389,7 +1391,7 @@ mod waveform_tests {
     use super::{read_only, worker, Cmd, Ev, Prepared, Purpose};
     use crate::manifest::Source;
     use crate::model::StreamInfo;
-    use crate::streaming_right::second_device::{State, Tidal};
+    use crate::streaming_right::second_device::{Do, State, Tidal};
     use crate::streaming_right::StreamingRight;
     use crate::tidal::test_server::{client, playback_info, serve};
     use std::sync::mpsc;
@@ -1414,7 +1416,7 @@ mod waveform_tests {
     fn a_failed_stream_says_whether_the_connection_was_lost() {
         let failure = |address: &str| {
             let (sender, events) = mpsc::channel();
-            let resolve = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1 };
+            let resolve = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
             runtime().block_on(read_only(client(address), resolve, sender, &Prepared::default(), &StreamingRight::none()));
             match events.try_iter().last() {
                 Some(Ev::StreamFailed { track_id: 7, is_lost, .. }) => is_lost,
@@ -1501,7 +1503,7 @@ mod waveform_tests {
         runtime().block_on(async {
             let right = StreamingRight::none();
             read_only(client.clone(), Cmd::ResolveEnvelope { track_id: 7 }, sender.clone(), &prepared, &right).await;
-            read_only(client.clone(), Cmd::ResolveTrack { track_id: 7, preload: false, request: 1 }, sender, &prepared, &right).await;
+            read_only(client.clone(), Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false }, sender, &prepared, &right).await;
         });
         let told: Vec<Ev> = events.try_iter().collect();
         assert!(matches!(&told[..], [Ev::EnvelopeFailed { is_refused: false, .. }, Ev::SessionExpired, Ev::StreamFailed { track_id: 7, .. }]));
@@ -1552,7 +1554,7 @@ mod waveform_tests {
 
     #[test]
     fn a_song_that_the_user_starts_is_taken_from_another_device() {
-        let song = || Cmd::ResolveTrack { track_id: 7, preload: false, request: 5 };
+        let song = || Cmd::ResolveTrack { track_id: 7, preload: false, request: 5, by_hand: true };
         let (told, counts) = with_a_second_device(1, true, song(), &Prepared::default());
         assert!(matches!(&told[..], [Ev::Stream { track_id: 7, preload: false, .. }]));
         assert!(counts == [2, 1, 1, 1] || counts == [1, 1, 1, 1], "{counts:?}");
@@ -1570,8 +1572,8 @@ mod waveform_tests {
     fn nothing_but_the_user_claims_the_right() {
         let track_id = 7;
         for (cmd, wanted) in [
-            (Cmd::ResolveTrack { track_id, preload: false, request: 1 }, Purpose::Song { request: 1 }),
-            (Cmd::ResolveTrack { track_id, preload: true, request: 0 }, Purpose::Preload),
+            (Cmd::ResolveTrack { track_id, preload: false, request: 1, by_hand: false }, Purpose::Song { request: 1 }),
+            (Cmd::ResolveTrack { track_id, preload: true, request: 0, by_hand: false }, Purpose::Preload),
             (Cmd::Prepare { track_id }, Purpose::Prepare),
             (Cmd::ResolveEnvelope { track_id }, Purpose::Waveform),
             (Cmd::ResolveDownload { track_id, quality: "HIGH".into() }, Purpose::Download),
@@ -1588,7 +1590,7 @@ mod waveform_tests {
         for by_hand in [true, false] {
             let prepared = Prepared::default();
             prepared.put(7, StreamInfo::default());
-            let (told, counts) = with_a_second_device(1, by_hand, Cmd::ResolveTrack { track_id: 7, preload: false, request: 1 }, &prepared);
+            let (told, counts) = with_a_second_device(1, by_hand, Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false }, &prepared);
             assert!(matches!(&told[..], [Ev::Stream { track_id: 7, .. }]));
             assert_eq!(counts, [0, 0, usize::from(by_hand), 1]);
         }
@@ -1609,7 +1611,7 @@ mod waveform_tests {
             }
             let (claims, began) = (usize::from(is_dead), std::time::Instant::now());
             assert!(commands.try_send(Cmd::Claim).is_ok());
-            assert!(commands.try_send(Cmd::ResolveTrack { track_id: 7, preload: false, request: 1 }).is_ok());
+            assert!(commands.try_send(Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false }).is_ok());
             assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Stream { track_id: 7, .. })));
             assert!(began.elapsed() < Duration::from_secs(3), "dead: {is_dead}");
             assert_eq!(tidal.get(|state| state.claims.len()), claims, "dead: {is_dead}");
@@ -1634,12 +1636,38 @@ mod waveform_tests {
             }
             tidal.goes_deaf();
             right.claim();
-            let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1 };
+            let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
             read_only(client(&tidal.address), song, sender, &Prepared::default(), &right).await;
         });
         let told: Vec<Ev> = events.try_iter().collect();
         assert!(matches!(&told[..], [Ev::Stream { track_id: 7, .. }]), "no stream");
         assert_eq!(tidal.get(|state| state.claims.len()), 1);
+    }
+
+    /// The phone takes the right while the connection that would tell of it is down.
+    #[test]
+    fn only_the_user_repeats_a_claim_that_has_arrived() {
+        for (by_hand, claims) in [(false, 1), (true, 2)] {
+            let tidal = Tidal::new(State { claims_needed: 2, ..State::default() });
+            let (sender, events) = mpsc::channel();
+            runtime().block_on(async {
+                let right = StreamingRight::spawn(client(&tidal.address), sender.clone());
+                right.claim();
+                while tidal.get(|state| (state.claims.len(), state.pings)) != (1, 1) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                // the answer to the ping
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                tidal.get(|state| {
+                    state.is_elsewhere = true;
+                    state.next.push(Do::HangUp);
+                });
+                let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand };
+                read_only(client(&tidal.address), song, sender, &Prepared::default(), &right).await;
+            });
+            let told: Vec<Ev> = events.try_iter().collect();
+            assert_eq!((matches!(told[..], [Ev::Stream { .. }]), tidal.get(|state| state.claims.len())), (by_hand, claims), "by hand: {by_hand}");
+        }
     }
 
     #[test]
@@ -1651,8 +1679,15 @@ mod waveform_tests {
         rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default()));
         assert!(commands.try_send(Cmd::Claim).is_ok());
         tidal.until("the claim", |state| state.claims.len() == 1);
-        assert!(commands.try_send(Cmd::Online(false)).is_ok());
-        tidal.until("no connection offline", |state| state.open == 0);
+        // an answer that is still to come from TIDAL shows that there is a connection after all
+        for _ in 0..500 {
+            assert!(commands.try_send(Cmd::Online(false)).is_ok());
+            std::thread::sleep(Duration::from_millis(20));
+            if tidal.get(|state| state.open) == 0 {
+                break;
+            }
+        }
+        assert_eq!(tidal.get(|state| state.open), 0, "no connection offline");
         assert!(commands.try_send(Cmd::Online(true)).is_ok());
         tidal.until("a connection online", |state| state.open == 1);
         assert!(commands.try_send(Cmd::Logout).is_ok());
@@ -1684,7 +1719,7 @@ mod waveform_tests {
             assert!(began.elapsed() < Duration::from_secs(10), "the waveforms were not asked for");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(commands.try_send(Cmd::ResolveTrack { track_id: 100, preload: false, request: 1 }).is_ok());
+        assert!(commands.try_send(Cmd::ResolveTrack { track_id: 100, preload: false, request: 1, by_hand: false }).is_ok());
         assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Stream { track_id: 100, .. })));
         drop(closed);
         assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::EnvelopeStream { .. })));

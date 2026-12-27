@@ -1965,6 +1965,7 @@ impl App {
             track_id: track.id,
             preload: false,
             request: self.asked.0,
+            by_hand,
         });
     }
 
@@ -2136,6 +2137,7 @@ impl App {
             track_id: id,
             preload: true,
             request: 0,
+            by_hand: false,
         });
     }
 
@@ -7361,7 +7363,7 @@ mod tests {
         #[track_caller]
         fn asked_for(&mut self, id: u64) -> crate::net::Purpose {
             let request = self.commands().iter().rev().find_map(|cmd| match cmd {
-                Cmd::ResolveTrack { track_id, request, preload: false } if *track_id == id => Some(*request),
+                Cmd::ResolveTrack { track_id, request, preload: false, .. } if *track_id == id => Some(*request),
                 _ => None,
             });
             crate::net::Purpose::Song { request: request.expect("a request for the song") }
@@ -7523,7 +7525,7 @@ mod tests {
             ("the one before comes again", &[2, 3, 4], RepeatMode::All, false, 1, true),
             ("one song again and again", &[1], RepeatMode::One, true, 0, false),
             ("one streamed song again and again", &[2], RepeatMode::One, true, 0, true),
-            ("the radio follows", &[1, 2, 3, 4], RepeatMode::Off, true, 0, true),
+            ("the radio follows by itself", &[1, 2, 3, 4], RepeatMode::Off, true, 0, false),
             ("no radio behind a list that repeats", &[1, 2, 3, 4], RepeatMode::All, true, 0, false),
             ("the song itself is", &[2, 3, 4], RepeatMode::Off, false, 0, true),
         ];
@@ -7545,13 +7547,33 @@ mod tests {
             evening.test.app.toggle_play();
             assert_eq!(is_claimed(&evening.commands()), wanted, "{what}: resumed");
         }
-        // a song that is started on its own
+        // without a connection only the saved ones play
+        let mut evening = Evening::new(RepeatMode::Off, 4);
+        evening.test.app.downloads.save(&test_app::song(1), &[0; 100]);
+        evening.test.app.offline = true;
+        evening.commands();
+        evening.test.app.queue_jump(0);
+        assert!(!is_claimed(&evening.commands()));
+        // the radio of a saved song stops if another device plays by then
         let mut evening = Evening::new(RepeatMode::Off, 1);
-        evening.test.app.cfg.autoplay_radio = false;
         evening.test.app.downloads.save(&test_app::song(9), &[0; 100]);
         evening.commands();
         evening.test.app.play_single(test_app::song(9));
-        assert!(is_claimed(&evening.commands()), "its radio follows");
+        evening.begins();
+        evening.test.events.send(Ev::Radio { track_id: 9, tracks: vec![test_app::song(8)] }).unwrap();
+        evening.test.frame(vec![]);
+        assert_eq!(evening.claims(), (vec![], 0));
+        evening.say(vec![AudioEv::Ended]);
+        assert_eq!(evening.claims(), (vec![(8, false)], 0));
+        evening.song_is_denied(8);
+        assert_eq!((evening.message(), evening.now()), (Some("Playing on another device now"), (8, false, true, 0.0)));
+        // music that takes nothing from others has no use for the claim of the song before
+        let mut evening = Evening::new(RepeatMode::Off, 4);
+        evening.test.app.downloads.save(&test_app::song(4), &[0; 100]);
+        assert!(is_claimed(&evening.commands()));
+        evening.test.app.queue_jump(3);
+        let commands = evening.commands();
+        assert!(!is_claimed(&commands) && commands.iter().any(|cmd| matches!(cmd, Cmd::DropClaim)));
         // the streamed song itself comes without a claim
         let mut evening = Evening::new(RepeatMode::Off, 2);
         evening.test.app.downloads.save(&test_app::song(1), &[0; 100]);
