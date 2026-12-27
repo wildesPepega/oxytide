@@ -110,10 +110,14 @@ whose rate changes on the way gets no curve.
 Each with its reason, and what it costs if it is wrong.
 
 **1. LRCLIB is asked only for a song whose check can run, or that has no
-lyrics.** The app asks about the current song when its lyrics are on screen and
-either its curve is there, or TIDAL has answered that it has no lyrics and the
-song has played for two seconds. So a request needs a view with a timeline, a
-loaded waveform and the setting, or a song without lyrics. Skipping through
+lyrics.** The app asks about the current song while a view that needs its lyrics
+is open, and either its curve is there, or TIDAL has answered that it has no
+lyrics and the song has played for two seconds. Such a view is one that calls
+`load_track_info` in the frame: a detail view with a timeline on any level (the
+words have to be there when the user goes on to the Lyrics level), a lyrics
+column, the single sung line and the Text drawer. Once it is closed, nothing is
+sent, not even for the song it was open for. So a request needs a view with a
+timeline, a loaded waveform and the setting, or a song without lyrics. Skipping through
 songs sends nothing, because a waveform is only loaded after two seconds. The
 next song is not asked about before it plays. Rejected: asking at every song
 start, which would send every song the user hears; asking for the next song
@@ -289,8 +293,8 @@ of decision 7.
 *Settings → Appearance → Lyrics*, first row, a switch that is off:
 
 > **Lyrics from LRCLIB, word by word**
-> Sends title, artist, album and length of songs you play while their lyrics
-> are on screen to lrclib.net, a free lyrics service that has nothing to do
+> Sends title, artist, album and length of songs you play while the full-screen
+> player or their lyrics are open to lrclib.net, a free lyrics service that has nothing to do
 > with TIDAL. Nothing about you or your account goes with them; like any
 > website it sees your IP address. Words are then shown one by one where LRCLIB
 > times them and they fit the sound of the song. That needs a design with a

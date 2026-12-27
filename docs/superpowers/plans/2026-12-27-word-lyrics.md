@@ -408,7 +408,8 @@ TrackAction::WordLyrics { track_id: u64, is_on: bool }
 - *Verdict:* as soon as a song has a curve and an answer, `onsets::accepts` runs once with the
   record's `words`. The verdict is kept for the run (at most 512 songs), the curve is dropped. An
   answer without `words` and `Missing` drop the curve too.
-- *`may_ask`:* the song is the current one and active, `info_for` names it, the window is seen
+- *`may_ask`:* the song is the current one and active, `load_track_info` was called for it in the last
+  drawn frame (`info_for` alone is not enough, it keeps the song after the view is closed), the window is seen
   (`!window_hidden`, `sight != Sight::Hidden`), not offline, title and artist are not empty, the
   length lies in 1 to 3600 s, there is no answer, no "not found" younger than 6 hours, fewer than
   four failures with the last at least 60 s ago, no wait, nothing asked in the last 90 s, and
@@ -449,7 +450,9 @@ TrackAction::WordLyrics { track_id: u64, is_on: bool }
   are the same pixels as on the commit before. With it on: no command before the waveform is
   loaded; one command after; `Found` with accepted words makes `self.lyrics` LRCLIB's with word
   times and `lyrics_rev` rises once; refused words leave TIDAL's. A song change where curve and
-  answer are there within 1.5 s never shows TIDAL's lines. A hidden window, offline, a song in
+  answer are there within 1.5 s never shows TIDAL's lines. The detail view closed before the curve
+  arrives, and before the 2 s of a song without lyrics are over: no command until it is open again.
+  A hidden window, offline, a song in
   `word_lyrics_off`, Glass with the setting on (no waveform, TIDAL has lyrics): no command. Glass
   and a song without lyrics at TIDAL: one command after 2 s, LRCLIB's lines shown. The next song is
   never asked about. Switching the setting on for a song whose waveform is there loads it once
