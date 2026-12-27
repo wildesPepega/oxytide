@@ -54,7 +54,7 @@ const LYRICS_SEEN: (f32, f32) = (0.55, 0.78);
 /// Between the playhead and the sung line.
 const BEFORE_LINE: f32 = 14.0;
 /// egui counts a notch of a mouse wheel as less.
-const NOTCH: f32 = 100.0;
+pub const NOTCH: f32 = 100.0;
 /// The end of a song is no place to start it from.
 const BEFORE_END: f64 = 0.5;
 
@@ -240,7 +240,11 @@ impl App {
             playhead,
             comes_from: self.stage.opening.playhead().map(|(front, share)| (front - area.left(), share)),
         };
+        self.hold_row(ctx, &axis);
         self.stage.moves |= self.stage.view.step(ui::glide_time(ctx), &now, &axis, zooms) || self.stage.fade.is_under_way();
+        if let Some(rest) = self.stage.view.row_rests(clock) {
+            ui::repaint_in(ctx, Duration::from_secs_f64(rest));
+        }
         self.stage.scene = Some(Scene { axis, now, zooms, area, has_relief });
     }
 
@@ -253,12 +257,12 @@ impl App {
 
     /// Nothing is sought. Returns whether there was a drag.
     pub(in crate::app) fn end_drag(&mut self) -> bool {
-        self.stage.press = None;
+        let was_moved = self.stage.press.take().is_some_and(|press| press.is_drag);
         let was_dragged = self.stage.grab.take().is_some_and(|grab| grab.place.is_some());
         if was_dragged {
             self.scrubbing = false;
         }
-        was_dragged
+        was_dragged || was_moved
     }
 
     /// The queue has changed while the mouse button is down.
@@ -393,6 +397,7 @@ impl App {
             let on = on.filter(is_playable);
             self.wants.extend(on.map(|(index, id, at)| Want::From { index, id, at }));
         }
+        self.turn_row(ui, &resp, scene);
         let is_covered = ui.ctx().pointer_latest_pos().is_some_and(|at| self.stage.opening.covers(at));
         if resp.contains_pointer() && !is_covered {
             let page = ui.ctx().screen_rect().height();

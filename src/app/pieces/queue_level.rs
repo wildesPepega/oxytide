@@ -1,22 +1,27 @@
 //! The covers of the queue level in the detail view: they play and remove the songs of the queue.
 
+use std::time::Duration;
+
 use eframe::egui::{
-    self, pos2, vec2, Align2, FontFamily, FontId, Id, PointerButton, Pos2, Rect, Response, Sense, TextureId, Vec2,
+    self, pos2, vec2, Align2, Event, FontFamily, FontId, Id, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Sense,
+    TextureId, Vec2,
 };
 
 use super::stage::Scene;
-use super::timeline::{lay_out, pressed_at, Inks, BESIDE_PLAYHEAD, HALF, REACH, TIME};
+use super::timeline::{lay_out, pressed_at, Inks, BESIDE_PLAYHEAD, HALF, NOTCH, REACH, TIME};
 use super::Want;
 use crate::app::{App, COVER_NOW};
 use crate::jam::room::EntryId;
 use crate::model::Track;
 use crate::relief::{self, Cover, Rung};
 use crate::theme::look;
-use crate::timeline::TOUCHABLE_FAR;
+use crate::timeline::{Axis, Span, TOUCHABLE_FAR};
 use crate::ui::{self, icons};
 
 /// Songs in the row that are narrower than this have no cover, in points.
 const SMALLEST: f32 = 2.0;
+/// That are asked for in a frame, besides the current one.
+const MOST_COVERS: usize = 12;
 /// The side of the button on a cover, and how much of what is seen of the cover it takes at most.
 const REMOVE: f32 = 22.0;
 const MOST_OF_COVER: f32 = 0.3;
@@ -48,8 +53,14 @@ pub struct Shown {
     remover: Option<Rect>,
 }
 
+/// The mouse button went down on the row, maybe between the covers.
 pub struct Press {
-    on: Target,
+    at: Pos2,
+    /// Where the pointer was when the row last followed it.
+    pointer: f32,
+    /// From then on it is no click, wherever the button is let go.
+    pub is_drag: bool,
+    on: Option<Target>,
     /// The queue at that time, unless it belongs to a jam.
     songs: Vec<u64>,
 }
@@ -61,10 +72,39 @@ fn target_at(row: &[Shown], at: Pos2) -> Option<Target> {
     remover.or_else(|| row.iter().rfind(|shown| shown.cover.contains(at)).map(|shown| shown.target))
 }
 
+/// Where the pointer is with this event. `None` when the button is let go, as that ends a drag.
+fn before_release(event: &Event) -> Option<Option<Pos2>> {
+    match event {
+        Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => None,
+        Event::PointerMoved(at) => Some(Some(*at)),
+        _ => Some(None),
+    }
+}
+
+/// The points that `event` scrolls to the right. With Shift every wheel turns sideways.
+fn sideways(event: &Event, width: f32) -> f32 {
+    let Event::MouseWheel { unit, delta, modifiers } = event else { return 0.0 };
+    let others = Modifiers { shift: false, ..*modifiers };
+    if others.any() || !modifiers.shift && delta.x.abs() <= delta.y.abs() {
+        return 0.0;
+    }
+    let turned = if modifiers.shift { delta.x + delta.y } else { delta.x };
+    match unit {
+        MouseWheelUnit::Point => turned,
+        MouseWheelUnit::Line => turned * NOTCH,
+        MouseWheelUnit::Page => turned * width,
+    }
+}
+
 impl App {
     /// The covers of the songs in view on the queue level, and what the mouse does on them. Without a `rung` they
     /// lie flat.
     pub(super) fn queue_covers(&mut self, ui: &egui::Ui, scene: &relief::Scene, rung: Option<Rung>) -> Vec<(Cover, TextureId)> {
+        // before the covers, which lie on it
+        let ground = Rect::from_x_y_ranges(ui.ctx().screen_rect().x_range(), scene.area);
+        let ground = ui.interact(ground, Id::new("queue row"), Sense::DRAG);
+        self.drag_row(ui, &ground);
+        self.ask_for_covers(ui);
         let (mut covers, mut songs, mut row) = (Vec::new(), Vec::new(), Vec::new());
         for away in self.stage.places() {
             let Some((index, id)) = self.stage.scene.as_ref().and_then(|scene| scene.span(away)).map(|span| (span.index, span.id)) else { continue };
@@ -74,8 +114,9 @@ impl App {
             let Some(on_axis) = self.stage.on_axis(away, id).filter(|(_, width)| *width >= SMALLEST) else { continue };
             let cover = relief::cover(scene, away as f32, self.stage.risen(away, id), Some(on_axis), rung.unwrap_or(Rung::Plain));
             let cover = if rung.is_some() { cover } else { cover.laid_flat() };
-            if let Some(url) = song.cover_url(COVER_NOW).filter(|_| self.loaded_cover(&song).is_none()) {
-                self.request_cover(&url);
+            // the current song and those beside it have a place here even if the row was moved away from them
+            if !cover.bounds().intersects(ui.ctx().screen_rect()) {
+                continue;
             }
             covers.extend(self.relief_picture(ui.ctx(), &song).map(|picture| (cover, picture)));
             let target = Target { index, id, entry: self.jam_entry_at(index), is_current, removes: false };
@@ -86,17 +127,84 @@ impl App {
         {
             self.stage.drawn = row.iter().map(|shown| (shown.target.id, shown.cover)).collect();
         }
-        self.touch_row(ui, row, &songs);
+        self.touch_row(ui, &ground, row, &songs);
         covers
     }
 
-    fn touch_row(&mut self, ui: &egui::Ui, mut row: Vec<Shown>, songs: &[Track]) {
+    /// `covers`: the whole row, also between the covers.
+    fn drag_row(&mut self, ui: &egui::Ui, covers: &Response) {
+        let Some(scene) = self.stage.scene.take() else { return };
+        self.turn_row(ui, covers, &scene);
+        self.follow_pointer(ui, &scene.axis);
+        self.stage.scene = Some(scene);
+    }
+
+    fn follow_pointer(&mut self, ui: &egui::Ui, axis: &Axis) {
+        let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
+        let Some(press) = &mut self.stage.press else { return };
+        let mut way = 0.0;
+        ui.input(|input| {
+            let latest = input.pointer.interact_pos().filter(|_| input.pointer.primary_down());
+            for at in input.events.iter().map_while(before_release).flatten().chain(latest) {
+                press.is_drag |= at.distance(press.at) > slack;
+                if press.is_drag {
+                    way += at.x - press.pointer;
+                    press.pointer = at.x;
+                }
+            }
+        });
+        if way != 0.0 {
+            self.stage.view.move_row(way, ui.input(|input| input.time), axis);
+        }
+    }
+
+    /// Moves the row by a wheel that turns sideways over `resp`.
+    pub(super) fn turn_row(&mut self, ui: &egui::Ui, resp: &Response, scene: &Scene) {
+        let is_covered = ui.ctx().pointer_latest_pos().is_some_and(|at| self.stage.opening.covers(at));
+        if !resp.contains_pointer() || is_covered {
+            return;
+        }
+        let width = scene.now.width;
+        let (way, clock) = ui.input(|input| (input.events.iter().map(|event| sideways(event, width)).sum::<f32>(), input.time));
+        if way != 0.0 {
+            self.stage.view.move_row(way, clock, &scene.axis);
+            ui::repaint_in(ui.ctx(), Duration::ZERO);
+        }
+    }
+
+    /// Before the view takes its step. A moved row stays while the mouse button is down on it or the pointer moves.
+    pub(super) fn hold_row(&mut self, ctx: &egui::Context, axis: &Axis) {
+        let (clock, moves) = ctx.input(|input| (input.time, input.pointer.delta() != Vec2::ZERO));
+        let is_on_view = |at| ctx.layer_id_at(at).is_none_or(|layer| layer == LayerId::background());
+        if moves && ctx.pointer_latest_pos().is_some_and(is_on_view) || self.stage.press.is_some() {
+            self.stage.view.move_row(0.0, clock, axis);
+        }
+    }
+
+    /// Covers for the songs in view first, then for those that a drag brings next.
+    fn ask_for_covers(&mut self, ui: &egui::Ui) {
+        let Some(scene) = &self.stage.scene else { return };
+        let window = ui.ctx().screen_rect().x_range();
+        let place = |span: &Span| scene.reach(&self.stage.view, span);
+        let spans = scene.axis.spans.iter().enumerate().filter(|(place, _)| *place != scene.axis.current);
+        let near = spans.filter(|(_, span)| place(span).max > window.min && place(span).min < window.max + window.span());
+        let (seen, ahead): (Vec<_>, Vec<_>) = near.partition(|(_, span)| place(span).min < window.max);
+        let room = MOST_COVERS.saturating_sub(seen.len());
+        let songs = seen.into_iter().chain(ahead.into_iter().take(room)).filter_map(|(_, span)| self.queue.get(span.index));
+        let missing = songs.filter(|song| self.loaded_cover(song).is_none()).filter_map(|song| song.cover_url(COVER_NOW));
+        let urls: Vec<_> = missing.filter(|url| !self.requested.contains(url)).take(MOST_COVERS).collect();
+        for url in urls {
+            self.request_cover(&url);
+        }
+    }
+
+    fn touch_row(&mut self, ui: &egui::Ui, ground: &Response, mut row: Vec<Shown>, songs: &[Track]) {
         let pointed = ui.input(|input| input.pointer.latest_pos()).and_then(|at| {
             let remover = target_at(&self.stage.row, at).filter(|target| target.removes);
             remover.or_else(|| target_at(&row, at))
         });
         // while the button is down, everything stays as it was pressed
-        let pointed = self.stage.press.as_ref().map(|press| press.on).or(pointed);
+        let pointed = self.stage.press.as_ref().map_or(pointed, |press| press.on.filter(|_| !press.is_drag));
         let pointed = pointed.and_then(|target| row.iter().position(|shown| shown.target == target.cover()));
         let mut places = Vec::new();
         // the last one lies on top
@@ -110,7 +218,7 @@ impl App {
             places.extend(remover.map(|resp| (resp, Target { removes: true, ..row[place].target })));
         }
         let last = std::mem::replace(&mut self.stage.row, row);
-        self.take_press(ui, &last, &places);
+        self.take_press(ui, ground, &last, &places);
     }
 
     /// Returns the button to remove the song, if it can be removed.
@@ -148,18 +256,20 @@ impl App {
 
     /// `last`: the covers of the frame before, which are those that were seen when the button went down. A click
     /// counts only if everything about its song still is as it was then.
-    fn take_press(&mut self, ui: &egui::Ui, last: &[Shown], places: &[(Response, Target)]) {
+    fn take_press(&mut self, ui: &egui::Ui, ground: &Response, last: &[Shown], places: &[(Response, Target)]) {
         if let Some(at) = ui.input(|input| input.events.iter().rev().find_map(pressed_at)) {
-            let is_on_row = places.iter().any(|(resp, _)| resp.is_pointer_button_down_on() || resp.clicked());
+            let mut row = places.iter().map(|(resp, _)| resp).chain([ground]);
+            // with another button down, egui stays with the place where that one was pressed
+            let is_on_row = ground.rect.contains(at) && row.any(|resp| resp.is_pointer_button_down_on() || resp.clicked());
             let songs = if self.in_jam() { Vec::new() } else { self.queue.iter().map(|song| song.id).collect() };
-            self.stage.press = target_at(last, at).filter(|_| is_on_row).map(|on| Press { on, songs });
+            self.stage.press = is_on_row.then(|| Press { at, pointer: at.x, is_drag: false, on: target_at(last, at), songs });
         }
         let Some((resp, target)) = places.iter().find(|(resp, _)| resp.clicked()) else { return };
         let target = if resp.clicked_by(PointerButton::Primary) {
-            let Some(Press { on, songs }) = self.stage.press.take() else { return };
+            let Some(Press { on, songs, is_drag: false, .. }) = self.stage.press.take() else { return };
             // songs may have been added at the end
             let is_same_queue = songs.len() <= self.queue.len() && songs.iter().zip(&self.queue).all(|(id, song)| *id == song.id);
-            Some(on).filter(|on| is_same_queue && places.iter().any(|(_, target)| target == on))
+            on.filter(|on| is_same_queue && places.iter().any(|(_, target)| target == on))
         } else {
             Some(*target)
         };
@@ -244,7 +354,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{pos2, Event, Modifiers, PointerButton, Pos2, Rect};
+    use eframe::egui::{pos2, vec2, Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Vec2};
 
     use super::super::detail::tests::{detailed, load};
     use super::super::timeline::tests::VIEW;
@@ -733,7 +843,7 @@ mod tests {
         let mut test = queue_of(&[1, 2, 3, 4]);
         let cover = on_cover(&test, 2);
         test.frame(button(cover, true));
-        test.frame(button(pos2(5.0, 5.0), false));
+        test.frame(button(pos2(cover.x, 5.0), false));
         frames(&mut test, 2);
         assert_eq!((queue(&test), plays(&test)), (vec![1, 2, 3, 4], (1, 2, true)));
         remover(&mut test, 3);
@@ -753,6 +863,303 @@ mod tests {
             }
         }
         panic!("the focus never came to the cover of another song");
+    }
+
+    /// Presses there and goes there, without letting go.
+    fn drag(test: &mut TestApp, from: Pos2, way: f32) -> Pos2 {
+        test.frame(button(from, true));
+        for part in [0.5, 1.0] {
+            test.frame(vec![Event::PointerMoved(from + vec2(part * way, 0.0))]);
+        }
+        from + vec2(way, 0.0)
+    }
+
+    fn drag_cover(test: &mut TestApp, place: usize, way: f32) -> Pos2 {
+        let from = on_cover(test, place);
+        drag(test, from, way)
+    }
+
+    fn many(count: u64) -> TestApp {
+        queue_of(&(1..=count).collect::<Vec<_>>())
+    }
+
+    /// The left edge of the cover of this song, if it is in view.
+    fn left_of(test: &TestApp, id: u64) -> Option<f32> {
+        bodies(test).iter().find(|(own, _)| *own == id).map(|(_, body)| body.left())
+    }
+
+    fn scroll(at: Pos2, delta: Vec2, modifiers: Modifiers) -> Vec<Event> {
+        vec![Event::PointerMoved(at), Event::MouseWheel { unit: MouseWheelUnit::Point, delta, modifiers }]
+    }
+
+    #[test]
+    fn dragging_the_covers_reaches_the_150th_song() {
+        let mut test = many(200);
+        for _ in 0..60 {
+            let end = drag(&mut test, pos2(1300.0, 400.0), -1200.0);
+            test.frame(button(end, false));
+        }
+        // the second song is the current one, and the last one of the row stands at its left end
+        let seen = bodies(&test);
+        assert!(seen.iter().all(|(id, _)| (150..=152).contains(id)) && seen.last().unwrap().0 == 152, "{seen:?}");
+        assert!(seen.last().unwrap().1.left() < 200.0, "{seen:?}");
+        assert_eq!((plays(&test), queue(&test).len()), ((1, 2, true), 200));
+        for _ in 0..60 {
+            let end = drag(&mut test, pos2(100.0, 400.0), 1200.0);
+            test.frame(button(end, false));
+        }
+        assert_eq!(bodies(&test)[0].0, 1);
+    }
+
+    #[test]
+    fn a_drag_moves_the_row_with_the_pointer_and_is_no_click() {
+        let mut test = many(20);
+        for (from, on_button) in [(on_cover(&test, 4), false), (remover(&mut test, 4), true), (pos2(700.0, 130.0), false)] {
+            let before = left_of(&test, 5).unwrap();
+            let end = drag(&mut test, from, -90.0);
+            assert!((left_of(&test, 5).unwrap() - before + 90.0).abs() < 12.0, "on a button: {on_button}");
+            // back to where it was pressed: still no click
+            test.frame(vec![Event::PointerMoved(from)]);
+            assert!((left_of(&test, 5).unwrap() - before).abs() < 1.0);
+            test.frame(button(from, false));
+            frames(&mut test, 2);
+            assert_eq!((queue(&test).len(), plays(&test)), (20, (1, 2, true)), "{end}");
+        }
+    }
+
+    #[test]
+    fn a_drag_does_not_begin_before_the_pointer_has_gone_a_way() {
+        let mut test = many(20);
+        let (from, before) = (on_cover(&test, 4), left_of(&test, 5));
+        test.frame(button(from, true));
+        test.frame(vec![Event::PointerMoved(from + vec2(4.0, 0.0))]);
+        assert!((left_of(&test, 5).unwrap() - before.unwrap()).abs() < 1.0);
+        test.frame(button(from + vec2(4.0, 0.0), false));
+        assert_eq!(plays(&test), (4, 5, true));
+    }
+
+    /// egui forgets how far the pointer went when another button goes down.
+    #[test]
+    fn a_way_there_and_back_is_a_drag_whatever_else_is_pressed() {
+        for in_one_frame in [false, true] {
+            let mut test = many(20);
+            let from = on_cover(&test, 4);
+            let other = |pressed| Event::PointerButton { pos: from, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            test.frame(button(from, true));
+            let events = vec![Event::PointerMoved(from + vec2(90.0, 0.0)), Event::PointerMoved(from), other(true)];
+            if in_one_frame {
+                test.frame(events);
+            } else {
+                events.into_iter().for_each(|event| drop(test.frame(vec![event])));
+            }
+            test.frame(button(from, false));
+            test.frame(vec![other(false)]);
+            assert_eq!(plays(&test), (1, 2, true), "in one frame: {in_one_frame}");
+        }
+    }
+
+    #[test]
+    fn escape_ends_a_drag_and_not_the_view() {
+        use eframe::egui::Key;
+        let mut test = many(20);
+        let from = on_cover(&test, 4);
+        let end = drag(&mut test, from, -90.0);
+        let held = left_of(&test, 5).unwrap();
+        test.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        test.frame(vec![Event::PointerMoved(end - vec2(90.0, 0.0))]);
+        assert!(test.app.now_open && (left_of(&test, 5).unwrap() - held).abs() < 1.0);
+        test.frame(button(end, false));
+        assert_eq!(plays(&test), (1, 2, true));
+    }
+
+    #[test]
+    fn a_press_beside_the_row_does_not_drag_it() {
+        let mut test = many(20);
+        let area = test.app.stage.scene.as_ref().unwrap().area;
+        let before = left_of(&test, 5).unwrap();
+        let other = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        // egui stays with the row, where the other button went down
+        test.frame(vec![Event::PointerMoved(pos2(700.0, 400.0))]);
+        test.frame(vec![other(pos2(700.0, 400.0), true)]);
+        drag(&mut test, pos2(700.0, area.bottom() + 20.0), -90.0);
+        assert!((left_of(&test, 5).unwrap() - before).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_drag_on_a_drawer_does_not_move_the_row_below() {
+        let mut test = many(20);
+        test.app.open_drawer(super::super::drawer::Drawer::Text);
+        assert!(frames(&mut test, 200).contains("Lyrics"));
+        let before = left_of(&test, 5).unwrap();
+        drag(&mut test, pos2(1300.0, 400.0), -200.0);
+        assert!((left_of(&test, 5).unwrap() - before).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_drag_on_the_waveform_seeks_and_does_not_move_the_row() {
+        let mut test = many(20);
+        test.app.loading = None;
+        let scene = test.app.stage.scene.as_ref().unwrap();
+        let from = pos2(scene.reach(&test.app.stage.view, &scene.axis.spans[1]).min + 30.0, scene.area.center().y);
+        let before = left_of(&test, 5).unwrap();
+        drag(&mut test, from, 60.0);
+        assert!(test.app.scrubbing);
+        assert!((left_of(&test, 5).unwrap() - before).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_row_glides_back_after_four_seconds() {
+        let mut test = many(20);
+        let before = left_of(&test, 5).unwrap();
+        let end = drag_cover(&mut test, 4, -300.0);
+        test.frame(button(end, false));
+        let held = left_of(&test, 5).unwrap();
+        frames(&mut test, 220);
+        assert!((left_of(&test, 5).unwrap() - held).abs() < 1.0);
+        for turn in 0..300 {
+            test.frame(vec![Event::PointerMoved(pos2(700.0 + (turn % 2) as f32, 400.0))]);
+        }
+        assert!((left_of(&test, 5).unwrap() - held).abs() < 1.0, "the pointer moves over it");
+        frames(&mut test, 230);
+        assert!((left_of(&test, 5).unwrap() - held).abs() < 1.0);
+        frames(&mut test, 20);
+        let there = left_of(&test, 5).unwrap();
+        assert!(there > held + 5.0 && there < before - 5.0, "it glides: {held}, {there}, {before}");
+        frames(&mut test, 300);
+        assert!((left_of(&test, 5).unwrap() - before).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_pointer_over_a_drawer_does_not_hold_the_row() {
+        let mut test = many(20);
+        let before = left_of(&test, 5).unwrap();
+        let end = drag_cover(&mut test, 4, -300.0);
+        test.frame(button(end, false));
+        test.app.open_drawer(super::super::drawer::Drawer::Text);
+        for turn in 0..600 {
+            test.frame(vec![Event::PointerMoved(pos2(1300.0 + (turn % 2) as f32, 400.0))]);
+        }
+        assert!((left_of(&test, 5).unwrap() - before).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_row_that_is_held_does_not_glide_back() {
+        let mut test = many(20);
+        drag_cover(&mut test, 4, -300.0);
+        let held = left_of(&test, 5).unwrap();
+        frames(&mut test, 400);
+        // the window was not drawn for a while
+        test.step = 6.0;
+        test.frame(vec![]);
+        assert!((left_of(&test, 5).unwrap() - held).abs() < 1.0);
+    }
+
+    /// Nothing else wakes the window at rest.
+    #[test]
+    fn the_window_wakes_when_the_row_has_to_glide_back() {
+        let mut test = many(20);
+        test.app.playing = false;
+        test.app.finished = true;
+        // the app draws twice a second anyway
+        let still = frames(&mut test, 400).repaint;
+        let end = drag_cover(&mut test, 4, -300.0);
+        test.frame(button(end, false));
+        test.frame(vec![Event::PointerGone]);
+        assert_eq!(frames(&mut test, 60).repaint, still, "it rests");
+        let wakes = frames(&mut test, 165).repaint.as_secs_f64();
+        assert!(wakes > 0.1 && wakes < 0.3, "{wakes}");
+        assert_eq!(frames(&mut test, 900).repaint, still);
+    }
+
+    #[test]
+    fn a_wheel_that_turns_sideways_moves_the_row() {
+        let shift = Modifiers::SHIFT;
+        let mut test = many(20);
+        let timeline = test.app.stage.scene.as_ref().unwrap().area.center();
+        for (at, delta, modifiers, way) in [
+            (pos2(700.0, 400.0), vec2(-90.0, 10.0), Modifiers::NONE, -90.0),
+            (timeline, vec2(-90.0, 0.0), Modifiers::NONE, -90.0),
+            (pos2(700.0, 400.0), vec2(0.0, 90.0), shift, 90.0),
+            (timeline, vec2(0.0, 90.0), shift, 90.0),
+            (pos2(700.0, 400.0), vec2(-10.0, -90.0), Modifiers::NONE, 0.0),
+            (pos2(700.0, 400.0), vec2(-90.0, 0.0), Modifiers::CTRL, 0.0),
+        ] {
+            let before = left_of(&test, 5).unwrap();
+            test.frame(scroll(at, delta, modifiers));
+            frames(&mut test, 3);
+            let moved = left_of(&test, 5).unwrap() - before;
+            assert!((moved - way).abs() < 12.0 && (way != 0.0 || moved.abs() < 1.0), "{delta} at {at}: {moved}");
+        }
+        assert_eq!(test.app.stage.view.level(test.app.stage.scene.as_ref().unwrap().zooms), Level::Queue);
+    }
+
+    #[test]
+    fn the_row_stays_when_radio_appends_songs_and_when_the_song_changes() {
+        use super::super::detail::tests::play;
+        let mut test = many(20);
+        let end = drag_cover(&mut test, 4, -300.0);
+        test.frame(button(end, false));
+        let held = left_of(&test, 6).unwrap();
+        test.app.queue.extend((30..40).map(song));
+        frames(&mut test, 5);
+        assert!((left_of(&test, 6).unwrap() - held).abs() < 1.0);
+        play(&mut test, 3);
+        frames(&mut test, 60);
+        assert!((left_of(&test, 6).unwrap() - held).abs() < 12.0, "{held}, {:?}", left_of(&test, 6));
+    }
+
+    #[test]
+    fn only_covers_in_view_are_asked_for() {
+        // the large ones are there for the change of songs
+        let asked = |test: &TestApp| test.app.requested.iter().filter(|url| url.contains("320x320")).count();
+        let mut test = many(200);
+        // so short that many more than twelve are in view after a drag
+        test.app.queue.iter_mut().skip(20).for_each(|song| song.duration = 40);
+        frames(&mut test, 200);
+        test.app.textures.clear();
+        test.app.requested.clear();
+        test.frame(vec![]);
+        let (seen, first) = (bodies(&test).len(), asked(&test));
+        assert!(first > seen + 1 && first <= 13, "{first} for {seen} in view");
+        frames(&mut test, 30);
+        assert_eq!(asked(&test), first, "nothing more at rest");
+
+        let mut before = first;
+        for _ in 0..4 {
+            let from = pos2(1300.0, 400.0);
+            let to = from - vec2(1200.0, 0.0);
+            for events in [button(from, true), vec![Event::PointerMoved(to)], button(to, false)] {
+                test.frame(events);
+                assert!(asked(&test) <= before + 13, "{} after {before}", asked(&test));
+                before = asked(&test);
+            }
+        }
+        frames(&mut test, 10);
+        let in_view = bodies(&test);
+        assert!(in_view.len() > 13, "{}", in_view.len());
+        for (id, _) in in_view {
+            let url = song(id).cover_url(crate::app::COVER_NOW).unwrap();
+            assert!(test.app.requested.contains(&url), "{id} is in view");
+        }
+    }
+
+    #[test]
+    fn a_queue_of_150_songs_costs_no_more_than_nine() {
+        let (mut nine, mut many) = (many(10), many(200));
+        let few = nine.frame(vec![]).shapes.len();
+        assert!(many.frame(vec![]).shapes.len() <= few + 2);
+        assert!(many.app.stage.drawn.len() <= nine.app.stage.drawn.len() + 1);
+    }
+
+    #[test]
+    fn covers_out_of_view_take_no_clicks() {
+        let mut test = many(200);
+        let widgets = |test: &TestApp| test.app.stage.row.len();
+        assert!(widgets(&test) < 12, "{}", widgets(&test));
+        assert!(bodies(&test).iter().all(|(_, body)| body.right() > 0.0 && body.left() < 1440.0));
+        let end = drag(&mut test, pos2(1300.0, 400.0), -1200.0);
+        test.frame(button(end, false));
+        assert!(widgets(&test) < 14 && left_of(&test, 2).is_none());
     }
 
     #[test]
