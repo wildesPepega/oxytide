@@ -239,10 +239,11 @@ the waveform. The rules, in this order:
 The sung part has the `light` colour, the rest is white. There are no lines or
 marks for held notes.
 
-The data type for lyrics gets an optional list of word times per line. No source
-fills it in this project. Until one does, the word mode is covered by tests and
-by the demo mode only. Word times are never estimated from line times. A source
-for word times (LRCLIB) is a pull request of its own after step 6.
+The data type for lyrics gets an optional list of word times per line. Word
+times are never estimated from line times. Their source is LRCLIB, in a pull
+request of its own that comes before the queue level and before step 6:
+`2026-12-27-word-lyrics-design.md`. Until it is merged, the word mode is covered
+by tests and by the demo mode only.
 
 Lyrics can arrive a second time while the song plays, from another source. The
 view then lays them out anew and shows the line for the present time.
@@ -938,8 +939,14 @@ default only in the last one.
    in `API.md`.
 4. Flood's main view with the wall of covers, selectable.
 5. The detail view with relief, timeline, queue level and waveforms, in three
-   pull requests: relief and timeline, then the queue level, then the loading of
-   whole-song waveforms. Plan: `docs/superpowers/plans/2026-12-25-design-detail.md`.
+   pull requests. Relief and timeline and the loading of whole-song waveforms
+   are merged; the queue level is still open. Plan:
+   `docs/superpowers/plans/2026-12-25-design-detail.md`.
+
+   Word-by-word lyrics from LRCLIB come next, before the queue level. They were
+   planned for after step 6 and moved forward because the timeline is where
+   they show. Design: `2026-12-27-word-lyrics-design.md`, plan:
+   `docs/superpowers/plans/2026-12-27-word-lyrics.md`.
 6. Flood as default, the rest of `API.md`, README with new pictures, more example
    themes.
 
