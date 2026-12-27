@@ -696,9 +696,10 @@ impl Job {
         let rate = song.rate;
         let length = song.track.codec_params.n_frames.filter(|&n| n > 0 && song.is_seekable).map(|n| n as f64 / f64::from(rate));
         let duration = length.map_or(known_duration, |length| (length - song.lead).max(0.0));
-        // in the time of the stream
+        // In the time of the stream. A start beyond the end stays there and fails: a jam would load the song again and
+        // again if it only ended.
         let last = length.map_or(f64::MAX, |length| length - 1.0 / f64::from(rate));
-        let target = (start_at + song.lead).min(last).max(offset);
+        let target = (start_at + song.lead).min(last).max(start_at).max(offset);
 
         // frames of the track (at its own rate) to drop before the first one heard
         let mut skip = ((target - offset) * f64::from(rate)).round() as u64;
@@ -1243,6 +1244,12 @@ pub mod tests {
         for start_at in [end - LEAD as f64 / 44_100.0, end - 0.01] {
             let source = Source::File(served(&burst(false, Some(LEAD as u32))).0);
             assert!(decode_some(source, None, start_at, 44_100, 1).is_ok(), "at {start_at}");
+        }
+        for (name, file, end) in [("AAC-LC", burst(false, Some(LEAD as u32)), end), ("HE-AAC", burst(true, None), 2.0 * end), ("FLAC", flac(20), 81_920.0 / 44_100.0)] {
+            for beyond in [0.1, 15.0] {
+                let source = Source::File(served(&file).0);
+                assert!(decode_some(source, None, end + beyond, 44_100, 1).is_err(), "{name}, {beyond} s beyond the end");
+            }
         }
     }
 
