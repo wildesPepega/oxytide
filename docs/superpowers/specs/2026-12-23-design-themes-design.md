@@ -475,6 +475,11 @@ playhead = "34%"
   `fr` (a share of what is left), or `clamp(280, 42%, 560)` with a smallest,
   a wanted and a largest size. A size can be at most 100,000 points, 100,000 `fr`,
   or 10,000 `vw`, `vh` or `%`. A file with a larger one is refused.
+- A group in `[main]` can have `rows_scrolled`, the heights of its rows while the
+  page is scrolled. A row that changes needs points, `vw`, `vh` or a `clamp` of
+  these in both lists, and never gets higher. The page and the play button need
+  their room in both. Elsewhere the key is a warning. The name stays free for areas.
+  All rules are in `2026-12-27-flood-usability-design.md`.
 - `auto` measures what lies in that column or row alone. An element that covers
   several is not measured. An empty group with a column of 180 therefore means
   "at least 180 wide".

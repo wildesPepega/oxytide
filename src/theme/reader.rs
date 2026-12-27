@@ -12,6 +12,8 @@ use super::layout::{parse_size, Align, Length, Size};
 use super::old;
 
 pub const GRID_KEYS: &[&str] = &["layout", "columns", "rows", "column_gap", "row_gap"];
+/// Not one of the `GRID_KEYS`: those cannot be names of areas, and a file may have an area of this name.
+pub const SCROLLED_KEY: &str = "rows_scrolled";
 /// For groups and elements alike.
 pub const STYLE_KEYS: &[&str] =
     &["background", "radius", "border", "border_color", "padding", "align", "valign", "click", "drag"];
@@ -228,9 +230,9 @@ impl<'a> Reader<'a> {
         if LATER_KEYS.contains(&key) {
             return Err(self.later(entry.key_at, key));
         }
-        let elsewhere = [GRID_KEYS, STYLE_KEYS, TEXT_KEYS, OPTION_KEYS].concat();
+        let elsewhere = [GRID_KEYS, &[SCROLLED_KEY], STYLE_KEYS, TEXT_KEYS, OPTION_KEYS].concat();
         let is_section = entry.table().is_some();
-        let can_be_named = is_section && key != "narrow" && !elsewhere.contains(&key);
+        let can_be_named = is_section && key != "narrow" && (key == SCROLLED_KEY || !elsewhere.contains(&key));
         let place = section.view().filter(|_| can_be_named).map(|view| format!(", write it as [{view}.{key}]"));
         let similar = || closest(key, known.iter().copied()).map(|word| format!(", did you mean \"{word}\"?"));
         let hint = place.or_else(similar);

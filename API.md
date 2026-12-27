@@ -138,6 +138,7 @@ Some elements share their state. Two `lyrics`, `tabs` or `close` always show the
 | `rows` | A list with the height of each row | `"1fr"` for each |
 | `column_gap` | The room between columns, as a length | `gap` from `[shape]` in `[main]` and `[detail]`, 0 in a group |
 | `row_gap` | The room between rows, as a length | The same |
+| `rows_scrolled` | Only for a group in `[main]`: the height of each row while the page is scrolled, see [Rows that make room](#rows-that-make-room) | The rows keep their height. |
 
 `[main]` and `[detail]` also take these:
 
@@ -169,6 +170,23 @@ A length is a number of points, `vw`, `vh` or `%`. Columns and rows can have all
 - `auto` columns get their room from left to right. With `columns = ["auto", "1fr", "auto"]`, a long title in the first column leaves almost nothing for the other two. Put the title into the `fr` column.
 
 `content`, `relief`, `timeline`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width, `nav` and `queue` in height. Give their column or row `fr` or a fixed size. The same goes for a group with one of them in it, or with a text that has `size = "fit"`.
+
+### Rows that make room
+
+A group in `[main]` can have lower rows while the page is scrolled, so that a list has more room:
+
+```toml
+[main.foot]
+rows          = ["22vh", "24", "48"]
+rows_scrolled = ["6vh",  "24", "48"]
+```
+
+- `rows_scrolled` has as many entries as `rows`, and `rows` has to be in the same section.
+- A row that changes needs a size in points, `vw` or `vh` in both lists, or a `clamp` of such sizes. The entry of a row that stays as it is can be anything, but it has to be the same in both lists.
+- A row never gets higher. Where the scrolled size is the larger one, the row keeps its own.
+- The page and the play button need [enough room](#problems-and-limits) in the scrolled rows too.
+- Put the group below the page. Then only the lower edge of the page moves, and the list stays where it is. A group above the page would push the list up and down. Oxytide does not check this.
+- `rows_scrolled` is not a reserved word, so a group can have that name.
 
 ### Small windows
 
@@ -617,14 +635,15 @@ A file with a mistake is listed below the theme picker with the line and the rea
 - A group four deep, a ninth narrow drawing, or two narrow drawings with the same `below`
 - `size = "fit"` in an `auto` column or row, or a third pair of font and size above 100 points
 - A `[main]` without `content`, without `controls` that have `play`, or without a way to the settings, which is `settings` or a `nav` that shows `"settings"`. This goes for each narrow drawing as well.
-- One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window
+- One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window. This goes for the rows of `rows_scrolled` as well.
+- `rows_scrolled` without `rows`, with another number of entries, or with a changed row that has `fr`, `auto` or `%` in one of the lists
 - More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points or `fr`, or 10,000 `vw`, `vh` or `%`
 - `background = "flood"` in `[detail]`, or without `recipe = "duo"`
 
 **Only a warning:**
 
 - Keys that Oxytide does not know, so a theme for a newer version can work in an older one
-- Keys that do nothing where they are, such as `radius` without a `background`
+- Keys that do nothing where they are, such as `radius` without a `background`, or `rows_scrolled` anywhere but in a group of `[main]`
 - Sections that no drawing uses
 - A design without `format = 2` at the top. Oxytide reads it as a colour theme and uses only its colours. If it has none that can be used, it is refused.
 - A group without `rows` in an `auto` row, or without `columns` in an `auto` column

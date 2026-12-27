@@ -15,7 +15,7 @@ use super::parts::{
     Click, ColorRef, Element, Font, GroupStyle, LyricsStyle, NavPart, Options, Piece, Role, Roles, Shade, Shape, TextSize, BORDER, FLOOD, RADIUS,
 };
 use super::reader::{
-    self, closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, STYLE_KEYS, TEXT_KEYS,
+    self, closest, find, words, words_of, Entry, Problem, Read, Reader, Section, Word, GRID_KEYS, SCROLLED_KEY, STYLE_KEYS, TEXT_KEYS,
 };
 
 #[derive(Clone, PartialEq, Debug)]
@@ -465,10 +465,14 @@ impl<'a> Reader<'a> {
                 return Err(self.problem(at, format!("{} has {missing}", section.path)));
             }
         }
-        for (_, test, least) in required {
-            self.check_room(walk, section, narrow, drawing, &Needs { test, least, full: Vec2::INFINITY })?;
-        }
-        Ok(())
+        let check = |drawing: &Drawing, is_scrolled: bool| {
+            required.iter().try_for_each(|(_, test, least)| {
+                let needs = Needs { test, least: *least, full: Vec2::INFINITY, is_scrolled, lowered_at: None };
+                self.check_room(walk, section, narrow, drawing, &needs).map_err(|found| found.problem)
+            })
+        };
+        check(drawing, false)?;
+        if drawing.shrinks() { check(&drawing.fully_scrolled(), true) } else { Ok(()) }
     }
 
     /// One of the pieces must be where it can get the room that it needs.
@@ -479,10 +483,14 @@ impl<'a> Reader<'a> {
         narrow: Option<&Section<'a>>,
         drawing: &Drawing,
         needs: &Needs,
-    ) -> Read<()> {
-        let Needs { test, least, full } = *needs;
+    ) -> Result<(), TooLittle> {
+        let Needs { test, least, full, is_scrolled, .. } = *needs;
         let mut result = Ok(());
         for cell in drawing.cells.iter().filter(|cell| cell_has(cell, test)) {
+            // [main] can have the key too, and there it means nothing.
+            let has_both = is_scrolled && drawing.rows_scrolled.is_some();
+            let own_lowered = if has_both { self.changed_at(section, &cell.rows)? } else { None };
+            let lowered_at = own_lowered.or(needs.lowered_at);
             let most = |sizes: &[Size], own: &Range<usize>, gap: Length, full: f32| {
                 let tracks: f32 = sizes[own.clone()].iter().map(|size| size.most(full)).sum();
                 // Otherwise `inf * 0`.
@@ -498,11 +506,13 @@ impl<'a> Reader<'a> {
             let found = match (too_little, &cell.what) {
                 (Some((kind, key, own, room, least)), what) => {
                     let own_entry = narrow.and_then(|narrow| narrow.get(key));
+                    let lowered_at = lowered_at.filter(|_| kind == "row");
                     let at = match (own_entry.or_else(|| section.get(key)), narrow.and_then(|narrow| narrow.get("layout"))) {
                         (_, Some(layout)) if own_entry.is_none() => layout.key_at,
                         (Some(entry), _) => self.items(entry)?[own.start].value_at(),
                         (None, _) => section.at,
                     };
+                    let at = lowered_at.unwrap_or(at);
                     let it = match what {
                         What::Piece(_) => "it".to_owned(),
                         What::Group(inner, _) => format!("the \"{}\" in it", name_of(inner, test).unwrap_or_default()),
@@ -515,19 +525,20 @@ impl<'a> Reader<'a> {
                         let [room, least] = [room.min(least - 1.0), least].map(|tenths| tenths / 10.0);
                         format!("\"{name}\" is in a {kind} of at most {room} points, {it} needs {least}")
                     };
-                    Err(self.problem(at, text))
+                    Err(TooLittle { is_at_rest: lowered_at.is_none(), problem: self.problem(at, text) })
                 }
                 (None, What::Group(inner, _)) => {
                     let table = walk.section.get(&cell.name).and_then(Entry::table);
                     let section = Section { path: String::new(), table, at: walk.section.at };
-                    self.check_room(walk, &section, None, inner, &Needs { full: room, ..*needs })
+                    self.check_room(walk, &section, None, inner, &Needs { full: room, lowered_at, ..*needs })
                 }
                 (None, What::Piece(_)) => Ok(()),
             };
-            if found.is_ok() {
-                return found;
-            }
-            result = result.and(found);
+            let Err(found) = found else { return Ok(()) };
+            result = match result {
+                Err(first @ TooLittle { is_at_rest, .. }) if !is_at_rest || found.is_at_rest => Err(first),
+                _ => Err(found),
+            };
         }
         result
     }
@@ -553,6 +564,8 @@ impl<'a> Reader<'a> {
             parse_layout(self.string(layout)?).map_err(|text| self.problem(layout.key_at, text))?;
         let columns = self.tracks("columns", width, section, narrow, layout, &areas)?;
         let rows = self.tracks("rows", height, section, narrow, layout, &areas)?;
+        let is_group_of_main = depth > 0 && walk.name == "main";
+        let rows_scrolled = if is_group_of_main { self.rows_scrolled(section, &rows)? } else { None };
         let gap = Length::Points(if depth == 0 { walk.shape.gap } else { 0.0 });
         let [column_gap, row_gap] =
             ["column_gap", "row_gap"].map(|key| section.get(key).map_or(Ok(gap), |entry| self.length(entry)));
@@ -569,7 +582,18 @@ impl<'a> Reader<'a> {
         }
         self.check_fitted(walk, &cells, &columns, &rows)?;
         self.warn_of_shares(walk, depth, &cells, &columns, &rows);
-        Ok(Drawing { columns, rows, column_gap: column_gap?, row_gap: row_gap?, padding, align, valign, cells, fitted: [None, None] })
+        Ok(Drawing {
+            columns,
+            rows,
+            rows_scrolled,
+            column_gap: column_gap?,
+            row_gap: row_gap?,
+            padding,
+            align,
+            valign,
+            cells,
+            fitted: [None, None],
+        })
     }
 
     fn tracks(
@@ -600,6 +624,39 @@ impl<'a> Reader<'a> {
                 size => Ok(size),
             })
             .collect()
+    }
+
+    fn rows_scrolled(&self, section: &Section<'a>, rows: &[Size]) -> Read<Option<Vec<Size>>> {
+        let Some(entry) = rows_scrolled(section) else { return Ok(None) };
+        if section.get("rows").is_none() {
+            return Err(self.problem(entry.key_at, format!("\"{SCROLLED_KEY}\" needs \"rows\" in the same section")));
+        }
+        let items = self.items(entry)?;
+        if items.len() != rows.len() {
+            let text = format!("\"{SCROLLED_KEY}\" has {} entries, \"rows\" has {}", items.len(), rows.len());
+            return Err(self.problem(entry.key_at, text));
+        }
+        let sizes = items.into_iter().zip(rows).enumerate().map(|(row, (item, rest))| {
+            let size = self.size(item)?;
+            if size == *rest || (size.is_of_window() && rest.is_of_window()) {
+                return Ok(size);
+            }
+            let row = row + 1;
+            let text = format!("\"{SCROLLED_KEY}\" changes row {row}, which needs a size in points, \"vw\" or \"vh\" in both lists");
+            Err(self.problem(item.value_at(), text))
+        });
+        sizes.collect::<Read<_>>().map(Some)
+    }
+
+    /// The first entry of `rows_scrolled` that gives one of these rows another size than `rows`.
+    fn changed_at(&self, section: &Section<'a>, own: &Range<usize>) -> Read<Option<usize>> {
+        let (Some(rest), Some(scrolled)) = (section.get("rows"), rows_scrolled(section)) else { return Ok(None) };
+        for (rest, scrolled) in self.items(rest)?.into_iter().zip(self.items(scrolled)?).take(own.end).skip(own.start) {
+            if self.size(rest)? != self.size(scrolled)? {
+                return Ok(Some(scrolled.value_at()));
+            }
+        }
+        Ok(None)
     }
 
     /// `at` is where the layout says `name`, `depth` how many groups are around it.
@@ -663,7 +720,11 @@ impl<'a> Reader<'a> {
         }
         walk.groups += 1;
         self.check_count(at, name, "group", walk.groups)?;
-        self.check_keys(&section, &[GRID_KEYS, STYLE_KEYS].concat())?;
+        let mut known = [GRID_KEYS, STYLE_KEYS].concat();
+        if walk.name == "main" && rows_scrolled(&section).is_some() {
+            known.push(SCROLLED_KEY);
+        }
+        self.check_keys(&section, &known)?;
         let style = self.style(&section, None, walk.shape)?;
         let inner = self.drawing(walk, &section, None, depth + 1)?;
         Ok(What::Group(Box::new(inner), GroupStyle(style)))
@@ -736,12 +797,32 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The key of a group. A section of this name can only be an area in the wrong place.
+fn rows_scrolled<'a>(section: &Section<'a>) -> Option<Entry<'a>> {
+    section.get(SCROLLED_KEY).filter(|entry| entry.table().is_none())
+}
+
 /// The room that one of the pieces that pass the `test` needs, in an area that is never larger than `full`.
 #[derive(Clone, Copy)]
 struct Needs<'t> {
     test: &'t dyn Fn(&Piece) -> bool,
     least: Vec2,
     full: Vec2,
+    is_scrolled: bool,
+    /// The entry of `rows_scrolled` that made a row around this so low.
+    lowered_at: Option<usize>,
+}
+
+struct TooLittle {
+    /// Not because of `rows_scrolled`.
+    is_at_rest: bool,
+    problem: Problem,
+}
+
+impl From<Problem> for TooLittle {
+    fn from(problem: Problem) -> Self {
+        Self { is_at_rest: true, problem }
+    }
 }
 
 pub fn has(drawing: &Drawing, test: &dyn Fn(&Piece) -> bool) -> bool {
@@ -1826,6 +1907,122 @@ settings
         assert_eq!(small_refused("rows = [9, 9, -4]"), "line 10: \"-4\" is not a size");
     }
 
+    /// A group with a title, an artist and the controls below each other. `more` starts in line 12, inside it.
+    fn with_foot(more: &str) -> String {
+        format!("{}[main.foot]\nlayout = \"title\\nartist\\ncontrols\"\n{more}", SMALL.replace("controls\n", "foot\n"))
+    }
+
+    #[test]
+    fn a_group_takes_rows_scrolled() {
+        let design = read(&with_foot("rows = [\"25vh\", 24, 48]\nrows_scrolled = [\"6vh\", 24.0, \"48\"]")).unwrap();
+        let foot = group(&design.main.wide, "foot").0;
+        let [title, artist, controls] = [Length::Vh(6.0), Length::Points(24.0), Length::Points(48.0)].map(Size::Fixed);
+        assert_eq!(foot.rows_scrolled, Some(vec![title, artist, controls]));
+        assert_eq!(foot.rows[0], Size::Fixed(Length::Vh(25.0)));
+        assert_eq!(warnings(&design), Vec::<String>::new());
+        assert!(design.main.wide.shrinks() && design.main.wide.rows_scrolled.is_none());
+    }
+
+    #[test]
+    fn rows_scrolled_needs_as_many_entries_as_rows() {
+        for scrolled in ["[\"6vh\", 24]", "[\"6vh\",\n24]"] {
+            assert_eq!(
+                refused(&with_foot(&format!("rows = [\"25vh\", 24, 48]\nrows_scrolled = {scrolled}"))),
+                "line 13: \"rows_scrolled\" has 2 entries, \"rows\" has 3"
+            );
+        }
+        assert_eq!(refused(&with_foot("rows = [\"25vh\", 24, 48]\nrows_scrolled = \"6vh\"")), "line 13: \"rows_scrolled\" must be a list");
+        assert_eq!(refused(&with_foot("rows = [\"25vh\", 24, 48]\nrows_scrolled = [\"6vh\",\n24, \"12px\"]")), "line 14: \"12px\" is not a size");
+    }
+
+    #[test]
+    fn rows_scrolled_needs_rows() {
+        let problem = "line 12: \"rows_scrolled\" needs \"rows\" in the same section";
+        assert_eq!(refused(&with_foot("rows_scrolled = [\"6vh\", 24, 48]")), problem);
+        assert_eq!(refused(&with_foot("rows_scrolled = [\"1fr\", \"1fr\", \"1fr\"]")), problem);
+    }
+
+    #[test]
+    fn rows_scrolled_changes_only_rows_of_the_window() {
+        let rows = |rest: &str, scrolled: &str| read(&with_foot(&format!("rows = [48,\n24, {rest}]\nrows_scrolled = [48,\n24,\n{scrolled}]")));
+        for (rest, scrolled) in [
+            ("\"1fr\"", "\"6vh\""), ("\"25vh\"", "\"auto\""), ("\"25vh\"", "\"10%\""), ("\"25vh\"", "\"clamp(40, 6%, 80)\""),
+            ("\"clamp(40, 6vh, 80%)\"", "40"), ("\"auto(controls)\"", "40"), ("\"1fr\"", "\"2fr\""),
+        ] {
+            assert_eq!(
+                rows(rest, scrolled).unwrap_err().to_string(),
+                "line 16: \"rows_scrolled\" changes row 3, which needs a size in points, \"vw\" or \"vh\" in both lists",
+                "{rest} {scrolled}"
+            );
+        }
+        for (rest, scrolled) in [
+            ("\"1fr\"", "\"1fr\""), ("\"auto(controls)\"", "\"auto(controls)\""), ("\"25vh\"", "\"clamp(40, 6vh, 80)\""), ("\"50vw\"", "\"5vh\""),
+        ] {
+            rows(rest, scrolled).unwrap_or_else(|problem| panic!("{rest} {scrolled}: {problem}"));
+        }
+    }
+
+    #[test]
+    fn rows_scrolled_does_nothing_outside_a_group_of_main() {
+        let detail = "[detail]\nlayout = \"foot\"\n[detail.foot]\nlayout = \"title\"\nrows = [20]\n";
+        for (more, line, section) in [
+            ("rows_scrolled = [\"1fr\", 40, 40]", 10, "[main]"),
+            ("rows_scrolled = 3", 10, "[main]"),
+            ("[[main.narrow]]\nbelow = 900\nrows_scrolled = [1]", 12, "[[main.narrow]]"),
+            ("[main.controls]\nrows_scrolled = [1]", 11, "[main.controls]"),
+            (&format!("{detail}rows_scrolled = [10]"), 15, "[detail.foot]"),
+            (&format!("{detail}rows_scrolled = \"6vh\""), 15, "[detail.foot]"),
+        ] {
+            let design = accepted(more);
+            assert_eq!(warnings(&design), [format!("line {line}: \"rows_scrolled\" does nothing in {section}")]);
+            assert!(!design.main.wide.shrinks() && !design.detail.wide.shrinks());
+        }
+    }
+
+    #[test]
+    fn the_play_button_needs_room_in_the_scrolled_rows_too() {
+        let foot = |rows: &str, scrolled: &str| refused(&with_foot(&format!("rows = [{rows}]\nrows_scrolled = [{scrolled}]")));
+        assert_eq!(foot("24, 24, 60", "24,\n24,\n20"), "line 15: \"controls\" is in a row of at most 20 points, it needs 30");
+        assert_eq!(foot("24, 24, 60", "24, 24, 0"), "line 13: \"controls\" is in a row of size 0, nobody could reach it");
+        assert_eq!(foot("24,\n24, 20", "24, 24, 10"), "line 13: \"controls\" is in a row of at most 20 points, it needs 30", "the rows at rest go first");
+        read(&with_foot("rows = [24, 24, 60]\nrows_scrolled = [0, 0, 30]")).unwrap();
+
+        let two_rows = SMALL.replace("controls\n", "foot\n") + "[main.foot]\nlayout = \"controls\\ncontrols\"\nrows = [20, 20]\nrows_scrolled = [20,\n0]";
+        assert_eq!(refused(&two_rows), "line 14: \"controls\" is in a row of at most 20 points, it needs 30");
+
+        let inner = |rest: &str| {
+            let text = SMALL.replace("controls\n", "foot\n");
+            format!("rows_scrolled = 3\n[main.foot]\nlayout = \"title\\nbar\"\nrows = [24, 60]\nrows_scrolled = [24,\n40]\n[main.bar]\nlayout = \"controls\"\n{rest}")
+                .lines().fold(text, |text, line| text + line + "\n")
+        };
+        read(&inner("")).unwrap();
+        assert_eq!(refused(&inner("rows = [\"50%\"]")), "line 15: \"controls\" is in a row of at most 20 points, it needs 30", "the group around it made it so low");
+        assert_eq!(
+            refused(&inner("rows = [50]\nrows_scrolled = [20]")),
+            "line 19: \"controls\" is in a row of at most 20 points, it needs 30"
+        );
+
+        // The first of the two could never be reached, but that is not what `rows_scrolled` changes.
+        let two = "format = 2\nname = \"x\"\n[main]\nlayout = \"\"\"\ncontent content\nsettings controls\nfoot foot\n\"\"\"\ncolumns = [0,\n\"1fr\"]\n\
+                   [main.foot]\nlayout = \"settings-2\"\nrows = [40]\nrows_scrolled = [0]";
+        assert_eq!(refused(two), "line 14: \"settings-2\" is in a row of size 0, nobody could reach it");
+        let two = "format = 2\nname = \"x\"\n[main]\nlayout = \"\"\"\ncontent\ncontrols\nfoot\n\"\"\"\nrows = [\"1fr\", 60, 80]\nrows_scrolled = 3\n\
+                   [main.foot]\nlayout = \"settings title\\nsettings-2 settings-2\"\ncolumns = [0, \"1fr\"]\nrows = [40, 40]\nrows_scrolled = [20,\nLAST]";
+        assert_eq!(refused(&two.replace("LAST", "0")), "line 16: \"settings-2\" is in a row of size 0, nobody could reach it");
+        read(&two.replace("LAST", "9")).unwrap();
+    }
+
+    #[test]
+    fn an_area_may_have_the_name_of_the_key() {
+        let text = SMALL.replace("controls\n", "rows_scrolled\n");
+        let design = read(&format!("{text}[main.rows_scrolled]\nlayout = \"controls\"")).unwrap();
+        assert_eq!(warnings(&design), Vec::<String>::new());
+        assert_eq!(names(group(&design.main.wide, "rows_scrolled").0), ["controls"]);
+
+        let inside = with_foot("rows = [24, 24, 48]\n[main.foot.rows_scrolled]\nlayout = \"cover\"");
+        assert_eq!(warnings(&read(&inside).unwrap()), ["line 13: \"rows_scrolled\" is not a key of [main.foot], write it as [main.rows_scrolled]"]);
+    }
+
     #[test]
     fn auto_of_a_name_must_find_it_in_the_same_drawing() {
         accepted("rows = [\"1fr\", \"auto(controls)\", 9]");
@@ -2324,6 +2521,7 @@ settings
         for (heading, names) in [
             ("## Whole designs", FILE_KEYS.to_vec()),
             ("### The drawing", GRID_KEYS.to_vec()),
+            ("### The drawing", vec![SCROLLED_KEY]),
             ("### The drawing", VIEW_KEYS.to_vec()),
             ("### Small windows", NARROW_KEYS.to_vec()),
             (elements, all::<Element>()),
@@ -2428,6 +2626,37 @@ below = 700
 layout = "relief timeline levels"
 "#;
 
+    const SHRINKING: &str = r#"format = 2
+name = "Shrinking"
+
+[main]
+rows = ["1fr", "auto"]
+layout = """
+content
+foot
+"""
+
+[main.foot]
+rows = ["22vh", "24", "clamp(60, 9vh, 90)"]
+rows_scrolled = ["6vh", "24", "clamp(40, 5vw, 80)"]
+layout = """
+title
+bar
+controls
+"""
+
+[main.bar]
+rows = ["20", "10"]
+rows_scrolled = ["0", "10"]
+layout = """
+artist
+settings
+"""
+
+[main.title]
+size = "fit"
+"#;
+
     #[test]
     fn broken_files_never_crash_the_reader() {
         let use_it = |text: &str| match read(text) {
@@ -2435,6 +2664,10 @@ layout = "relief timeline levels"
                 for view in [&design.main, &design.detail] {
                     place(view, 700.0, 500.0, 1.0, true);
                 }
+                let window = vec2(700.0, 500.0);
+                let half = design.main.drawing(window.x).scrolled(0.5, window);
+                assert!(design.main.drawing(window.x).gives_up(window) >= 0.0);
+                place(&View { wide: half, narrow: Vec::new(), ..design.main }, 700.0, 500.0, 1.0, true);
                 true
             }
             Err(problem) => {
@@ -2442,7 +2675,7 @@ layout = "relief timeline levels"
                 false
             }
         };
-        for file in [GLASS, FLOODED, STAGED] {
+        for file in [GLASS, FLOODED, STAGED, SHRINKING] {
             for end in 0..file.len() {
                 if let Some(cut) = file.get(..end) {
                     use_it(cut);
@@ -2457,7 +2690,7 @@ layout = "relief timeline levels"
             state ^= state << 17;
             (state % below as u64) as usize
         };
-        for file in [GLASS, FLOODED, STAGED] {
+        for file in [GLASS, FLOODED, STAGED, SHRINKING] {
             let mut still_good = 0;
             for _ in 0..20_000 {
                 let mut bytes = file.as_bytes().to_vec();
