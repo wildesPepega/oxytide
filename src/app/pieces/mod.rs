@@ -68,6 +68,8 @@ use more::{Extras, Missing};
 const QUEUE_WIDTH: f32 = 310.0;
 /// How far the scroll bar of the page lies out in the padding, if there is that much.
 const SCROLL_BAR_REACH: f32 = 18.0;
+/// How far what an element paints can reach out of its cell.
+const SPILL: f32 = 4.0;
 
 #[derive(Default)]
 pub struct PieceRects {
@@ -172,6 +174,7 @@ impl App {
         let is_detail = self.draws_detail();
         ui.set_opacity(self.stage.opening.opacity());
         self.forget_scrub_of_another_song();
+        self.song_links = std::mem::take(&mut self.song_links_now);
         if has(drawing, &|piece| piece.options == Options::Lyrics(LyricsStyle::Line)) {
             self.time_lyrics(ui.ctx());
         }
@@ -536,6 +539,9 @@ impl App {
 
     /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
     fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool) {
+        if matches!(piece.element, Element::Title | Element::Artist | Element::Status) {
+            self.song_links_now.push(cell);
+        }
         match (&piece.element, &piece.options) {
             (Element::Content, Options::Content(rows)) => {
                 self.name_size = piece.style.size.map(|_| points(piece));
@@ -770,7 +776,7 @@ fn section(ui: &Ui, name: &str, style: &Style, fill: Option<Color32>, ground: Gr
         Rect::from_x_y_ranges(rect.x_range().shrink(2.0), inner.y_range())
     } else {
         // (without a card there is no edge to keep free: only keep it on screen)
-        rect.expand(4.0)
+        rect.expand(SPILL)
     };
     // Not a child of `ui`: those are numbered in the order they come, and lose what egui
     // remembers of them when another cell comes or goes.

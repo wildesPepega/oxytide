@@ -255,7 +255,7 @@ The options and their values:
 | `click` | What a click on a free spot does: `"detail"` opens or closes the detail view, `"play"` plays or pauses, `"none"` does nothing | What the group around it does |
 | `drag` | `"seek"`: dragging moves through the song, and the width of the window is the whole song. `"none"`: nothing. | What the group around it does |
 
-Buttons and links always win over `click` and `drag`. In `[main]`, two things open the detail view without being told to: the outermost group around `controls`, and `cover`. A `click` on them, or on a group around them, takes the place of that.
+Buttons always win over `click` and `drag`. A link wins the click, but a drag that starts on the title, an artist or the note of a jam seeks. In `[main]`, two things open the detail view without being told to: the outermost group around `controls`, and `cover`. A `click` on them, or on a group around them, takes the place of that.
 
 These keys are only for elements:
 

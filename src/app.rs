@@ -438,6 +438,9 @@ pub struct App {
     /// The song that `scrub` is a place in.
     scrub_song: Option<u64>,
     seek_drag: Option<pieces::SeekDrag>,
+    /// Where `title`, `artist` and `status` were drawn: in the last frame, and so far in this one.
+    song_links: Vec<egui::Rect>,
+    song_links_now: Vec<egui::Rect>,
     large_text: pieces::LargeText,
     /// How the page shows its songs.
     rows: Rows,
@@ -780,6 +783,8 @@ impl App {
             scrubbing: false,
             scrub_song: None,
             seek_drag: None,
+            song_links: Vec::new(),
+            song_links_now: Vec::new(),
             large_text: pieces::LargeText::default(),
             rows: Rows::Text,
             name_size: None,

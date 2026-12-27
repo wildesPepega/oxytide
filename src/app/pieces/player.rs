@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, Rect, RichText, Vec2, WidgetText};
 
 use super::more::{ButtonRow, LEAST_SLIDER};
-use super::{corner, family, points, text_size, Drawer, Want};
+use super::{corner, family, points, text_size, Drawer, Want, SPILL};
 use crate::app::settings_view::khz;
 use crate::app::{artist_links, paint_cover_r, title_link, App, COVER_NOW};
 use crate::config::RepeatMode;
@@ -443,9 +443,8 @@ impl App {
     pub(super) fn drag_seek(&mut self, ui: &egui::Ui, area: &egui::Response) {
         let (pressed, let_go, pointer) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
         let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
-        // egui would drag the area even if the mouse button went down on a button or link in it.
-        let hits_nothing_else = || ui.ctx().viewport(|view| [&view.hits.click, &view.hits.drag].iter().all(|hit| hit.is_some_and(|hit| hit.id == area.id)));
-        if pressed && self.can_seek() && hits_nothing_else() {
+        let starts = || ui.ctx().viewport(|view| starts_seek(view.hits.click.as_ref(), view.hits.drag.as_ref(), area.id, &self.song_links));
+        if pressed && self.can_seek() && starts() {
             self.seek_drag = pointer.map(|pos| SeekDrag { area: area.id, grabbed: pos.x, from: None });
         }
         let Some(drag) = self.seek_drag.as_mut().filter(|drag| drag.area == area.id) else { return };
@@ -495,6 +494,12 @@ impl App {
         }
         time(ui, self.duration, egui::Align::Min);
     }
+}
+
+/// Whether a press starts a seek in `area`. `click` and `drag` are egui's hits of this frame.
+fn starts_seek(click: Option<&egui::WidgetRect>, drag: Option<&egui::WidgetRect>, area: egui::Id, links: &[Rect]) -> bool {
+    let is_link = |hit: &egui::WidgetRect| links.iter().any(|link| link.expand(SPILL).contains_rect(hit.interact_rect));
+    drag.is_some_and(|hit| hit.id == area) && click.is_some_and(|hit| hit.id == area || is_link(hit))
 }
 
 /// Which size of its picture a cover of this size on the screen shows.
@@ -553,13 +558,17 @@ pub fn gap(style: ControlsStyle, left: Button, right: Button) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
+    use std::sync::mpsc::Receiver;
 
-    use super::super::tests::{glass, only, place, themed, WINDOW};
-    use super::Note;
+    use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
+
+    use super::super::tests::{flood, glass, only, place, themed, WINDOW};
+    use super::super::Drawer;
+    use super::{starts_seek, Note};
     use crate::app::test_app::{song, TestApp};
     use crate::app::{App, Signal};
     use crate::audio::{Audio, AudioCmd};
+    use crate::jam::room::{Entry, Play, Room};
     use crate::model::StreamInfo;
     use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
@@ -734,8 +743,8 @@ mod tests {
 
         let drawn = seeking().frame(vec![]);
         let [play, speaker] = [icons::PAUSE, icons::SPEAKER_HIGH].map(|icon| only(&drawn, icon).center());
-        for from in [title, play, speaker] {
-            assert_eq!(after_drag(&mut seeking(), from, TENTH), 100.0, "from {from:?}");
+        for (from, there) in [(title, 120.0), (play, 100.0), (speaker, 100.0)] {
+            assert_eq!(after_drag(&mut seeking(), from, TENTH), there, "from {from:?}");
         }
 
         let mut test = seeking();
@@ -744,6 +753,154 @@ mod tests {
         assert_eq!(after_drag(&mut test, slider, 60.0), 100.0);
         assert!(test.app.cfg.volume > 0.4, "{}", test.app.cfg.volume);
         assert_eq!(after_drag(&mut test, EMPTY, TENTH), 120.0, "and beside them it is dragged");
+    }
+
+    fn hit(id: &str, rect: Rect) -> egui::WidgetRect {
+        egui::WidgetRect { id: egui::Id::new(id), layer_id: egui::LayerId::background(), rect, interact_rect: rect, sense: egui::Sense::click(), enabled: true }
+    }
+
+    #[test]
+    fn a_press_starts_a_seek_on_the_area_and_on_links_only() {
+        let link = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 50.0));
+        let area = hit("area", Rect::from_min_size(Pos2::ZERO, vec2(900.0, 300.0)));
+        let inside = hit("title", link.shrink(5.0));
+        let beside = hit("button", link.translate(vec2(150.0, 0.0)));
+        let starts = |click, drag| starts_seek(click, drag, area.id, &[link]);
+        assert!(starts(Some(&area), Some(&area)));
+        assert!(starts(Some(&inside), Some(&area)));
+        assert!(!starts(Some(&beside), Some(&area)));
+        assert!(!starts(Some(&inside), Some(&beside)));
+        assert!(!starts(Some(&area), Some(&beside)));
+        assert!(!starts(None, Some(&area)));
+        assert!(!starts(Some(&area), None));
+        assert!(!starts_seek(Some(&inside), Some(&area), area.id, &[]));
+    }
+
+    /// Flood, and what the player is asked.
+    fn watched_flood() -> (TestApp, Receiver<AudioCmd>) {
+        let mut test = flood(WINDOW);
+        let (audio, asked, _events) = Audio::watched();
+        test.app.audio = audio;
+        (test, asked)
+    }
+
+    fn seeks(asked: &Receiver<AudioCmd>) -> Vec<f64> {
+        asked.try_iter().filter_map(|cmd| if let AudioCmd::Seek(to) = cmd { Some(to.round()) } else { None }).collect()
+    }
+
+    /// The page, the list and the artist that are open on it, and whether the detail view is open.
+    fn page(test: &TestApp) -> (u8, Option<String>, Option<u64>, bool) {
+        let app = &test.app;
+        (app.view as u8, app.open_playlist.as_ref().map(|open| open.title.clone()), app.current_artist, app.now_open)
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_the_title_seeks() {
+        let (mut test, asked) = watched_flood();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        let before = page(&test);
+        press(&mut test, title);
+        move_to(&mut test, title + vec2(TENTH, 0.0));
+        assert!(test.app.scrubbing && seeks(&asked).is_empty());
+        let_go(&mut test, title + vec2(TENTH, 0.0));
+        assert_eq!((seeks(&asked), page(&test)), (vec![120.0], before));
+    }
+
+    #[test]
+    fn a_click_on_the_title_still_opens_the_album() {
+        let (mut test, asked) = watched_flood();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        test.click(title);
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("Album 2"));
+        assert!(seeks(&asked).is_empty() && !test.app.now_open);
+    }
+
+    #[test]
+    fn a_right_click_on_the_title_still_opens_its_menu() {
+        let (mut test, _) = watched_flood();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        test.press(title, PointerButton::Secondary);
+        assert!(test.frame(vec![]).contains("Add to queue"));
+
+        let (mut test, asked) = watched_flood();
+        test.frame(vec![Event::PointerMoved(title)]);
+        test.frame(vec![button(title, PointerButton::Secondary, true)]);
+        move_to(&mut test, title + vec2(TENTH, 0.0));
+        assert!(!test.app.scrubbing);
+        test.frame(vec![button(title + vec2(TENTH, 0.0), PointerButton::Secondary, false)]);
+        test.frame(vec![]);
+        assert_eq!((test.app.position, seeks(&asked)), (100.0, vec![]));
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_an_artist_seeks() {
+        let (mut test, asked) = watched_flood();
+        let artist = only(&test.frame(vec![]), "Artist 2").center();
+        let before = page(&test);
+        after_drag(&mut test, artist, TENTH);
+        assert_eq!((seeks(&asked), page(&test)), (vec![120.0], before));
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_the_jam_note_seeks() {
+        let mut test = flood(WINDOW);
+        test.app.join_silent_jam();
+        let mut room = Room::new();
+        room.queue.push(Entry { id: ([1; 8], 1), track: song(2), added_by: [1; 8], duration_ms: None });
+        room.play = Play::Paused { entry: ([1; 8], 1), pos: 100.0 };
+        test.app.jam.as_mut().unwrap().room = std::sync::Arc::new(room);
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        let drawn = test.frame(vec![]);
+        let note = drawn.containing("LISTENING")[0].center();
+        let from = test.app.position;
+        press(&mut test, note);
+        move_to(&mut test, note + vec2(TENTH, 0.0));
+        assert!(test.app.scrubbing);
+        assert_eq!(test.app.scrub.round(), (from + 20.0).round());
+        let_go(&mut test, note + vec2(TENTH, 0.0));
+        let sought = test.app.sought_place().expect("a seek");
+        assert_eq!(sought.round(), (from + 20.0).round());
+        assert_eq!((test.app.drawer, test.app.queue_open, test.app.now_open), (None, false, false));
+        test.click(note);
+        assert_eq!(test.app.drawer, Some(Drawer::Jam), "it is the note that opens the jam");
+    }
+
+    #[test]
+    fn a_slip_on_a_button_seeks_nothing() {
+        let (mut test, asked) = watched_flood();
+        let play = only(&test.frame(vec![]), icons::PAUSE).center();
+        after_drag(&mut test, play, TENTH);
+        assert_eq!((seeks(&asked), test.app.playing, test.app.now_open), (vec![], true, false));
+    }
+
+    #[test]
+    fn a_drag_on_the_volume_changes_the_volume_only() {
+        let (mut test, asked) = watched_flood();
+        test.app.cfg.volume = 0.2;
+        let speaker = only(&test.frame(vec![]), icons::SPEAKER_LOW).center();
+        after_drag(&mut test, speaker + vec2(40.0, 0.0), 40.0);
+        assert!(seeks(&asked).is_empty());
+        assert!(test.app.cfg.volume > 0.3, "{}", test.app.cfg.volume);
+    }
+
+    #[test]
+    fn board_seeks_from_its_title_too() {
+        let mut test = TestApp::new(WINDOW);
+        test.pick(read(include_str!("../../../examples/themes/board.toml")).unwrap());
+        test.wait_for_fonts();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        let before = page(&test);
+        assert_eq!(after_drag(&mut test, title, TENTH), 120.0);
+        assert_eq!(page(&test), before);
+    }
+
+    #[test]
+    fn glass_takes_no_drag() {
+        let mut test = glass();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        assert_eq!(after_drag(&mut test, title, TENTH), 100.0);
     }
 
     #[test]

@@ -496,11 +496,12 @@ playhead = "34%"
 
 Every group and every element can have `click` (`"detail"`, `"play"` or `"none"`)
 and `drag` (`"seek"` or `"none"`). They apply where nothing inside handles the
-mouse itself, such as a button or a link. If a file says nothing, two things in
-the main view have `click = "detail"`: the outermost group around `controls`, and
-`cover`. Neither gets it inside a group that already has a `click`. A theme in
-which nothing opens the detail view is allowed; the "…" menu and the key F open
-it in every theme. F is a new shortcut.
+mouse itself. A button takes both. A link takes the click, but a drag that starts
+on the title, an artist or the note of a jam seeks. If a file says nothing, two
+things in the main view have `click = "detail"`: the outermost group around
+`controls`, and `cover`. Neither gets it inside a group that already has a
+`click`. A theme in which nothing opens the detail view is allowed; the "…" menu
+and the key F open it in every theme. F is a new shortcut.
 
 Dragging the width of the window goes through the whole song. The song jumps when
 the mouse button is let go, and the time shows the new place until then. If the
