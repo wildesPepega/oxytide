@@ -213,7 +213,15 @@ seeks as on the other levels. Pointing at a cover shows a button to remove it,
 and a "Clear" button at the top right of the timeline empties the queue. Up to
 nine songs fit into the window (the one before, the current one and the next
 seven). Dragging reaches the rest, up to the 150 songs the queue panel shows
-today. The queue button opens the detail view on this level.
+today. The row then stays for four seconds after the pointer last moved over the
+view and glides back. The queue button opens the detail view on this level, and
+pressed again it goes back to the level from before. From the keyboard it opens
+the drawer, because on the level Tab reaches only the songs in view.
+
+A click acts on the song that the mouse button went down on, or on nothing: if
+the queue has changed before it was let go, other than by songs added at the
+end, or if the pointer has moved away in between, nothing happens. In a jam the
+entry of the room decides.
 
 **Everything else from today's full-screen player** opens in a drawer from the
 right, 360 points wide. Two buttons next to the zoom levels open it: "Text" for
@@ -553,8 +561,9 @@ text asks the area for its size, so the area cannot ask the text.
 A theme may leave elements out. Their functions stay reachable:
 
 - No `search`: the search page has the field at its top, and Ctrl + F opens it.
-- No `queue`: the queue button opens the detail view on the queue level if the
-  theme has a `timeline`, otherwise the drawer.
+- No `queue`: the queue button opens the detail view on the queue level if that
+  has a `timeline` and a `relief`, otherwise the drawer. Without the covers of
+  the relief no song could be removed.
 - No `close`: the button is drawn in the top right corner.
 - No `tabs`: "Text" and "Credits" are in the "…" menu of `controls` and open the
   drawer.
@@ -1019,7 +1028,7 @@ default only in the last one.
 4. Flood's main view with the wall of covers, selectable.
 5. The detail view with relief, timeline, queue level and waveforms, in three
    pull requests. Relief and timeline and the loading of whole-song waveforms
-   are merged; the queue level is still open. Plan:
+   are merged; the queue level is built. Plan:
    `docs/superpowers/plans/2026-12-25-design-detail.md`.
 
    Word-by-word lyrics from LRCLIB come next, before the queue level. They were

@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use eframe::egui::{Color32, Pos2, Rangef, Rect, TextureHandle, Vec2};
 
 use super::opening::Opening;
+use super::queue_level::{Press, Shown};
 use super::ribbon::Ribbon;
 use crate::app::sight::Sight;
 use crate::lyrics::smoothstep;
@@ -35,6 +36,14 @@ pub struct Stage {
     /// The songs on the timeline, each with the pass in which it was last drawn.
     pub waves: HashMap<u64, (Wave, u64)>,
     pub grab: Option<Grab>,
+    /// The mouse button went down on the covers of the queue level.
+    pub press: Option<Press>,
+    /// For the next opening of the view, in place of [`timeline::Wish::Auto`].
+    pub opens_on: Option<timeline::Wish>,
+    /// What the queue button took the view away from.
+    pub before_queue: Option<timeline::Wish>,
+    /// Those covers in the last frame that had any.
+    pub row: Vec<Shown>,
     pub ribbon: Ribbon,
     pub fade: Fade,
     /// Whether the song has timed lyrics, and the zoom of its words. While they are awaited: those of the song before.

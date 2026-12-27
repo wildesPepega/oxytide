@@ -287,6 +287,10 @@ impl View {
         self.wish = wish;
     }
 
+    pub fn wished(&self) -> Wish {
+        self.wish
+    }
+
     /// A positive `delta` zooms out: the browser's sign, the opposite of egui's scroll delta.
     pub fn wheel(&mut self, delta: f32, zooms: Zooms, has_lyrics: bool) {
         self.has_lyrics = has_lyrics;
@@ -439,9 +443,13 @@ impl View {
         self.shown(now) + (f64::from(x) - self.playhead(now, zooms)) / f64::from(self.points_per_second())
     }
 
+    /// How many seconds a moved row still stays where it is.
+    pub fn row_rests(&self, clock: f64) -> Option<f64> {
+        self.moved_at.map(|at| (ROW_HOLD - (clock - at)).max(0.0))
+    }
+
     /// `points`: how far the covers were dragged to the right. 0 keeps a moved row where it is for longer.
     /// Where the covers cannot be touched it does nothing.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the covers cannot be dragged yet"))]
     pub fn move_row(&mut self, points: f32, at: f64, axis: &Axis) {
         if !points.is_finite() || axis.spans.is_empty() || (points == 0.0 && self.moved_at.is_none()) {
             return;
