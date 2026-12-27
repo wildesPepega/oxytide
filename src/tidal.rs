@@ -118,7 +118,7 @@ pub fn is_session_expired(error: &anyhow::Error) -> bool {
 #[error("refused by TIDAL")]
 pub struct Refused(pub u16);
 
-/// TIDAL answered 404. The status, because a message holds the address and with it the id.
+/// TIDAL answered a read with 404. The status, because a message holds the address and with it the id.
 #[derive(Debug, thiserror::Error)]
 #[error("not found at TIDAL")]
 struct Missing;
@@ -130,7 +130,6 @@ fn is_missing(error: &anyhow::Error) -> bool {
 fn failed(status: reqwest::StatusCode, message: String) -> anyhow::Error {
     match status.as_u16() {
         refused @ (403 | 429) => anyhow::Error::new(Refused(refused)).context(message),
-        404 => anyhow::Error::new(Missing).context(message),
         _ => anyhow!(message),
     }
 }
@@ -405,7 +404,12 @@ impl TidalClient {
             if !status.is_success() {
                 let message = format!("HTTP {status} for {url}: {}", truncate(&body, 200));
                 let is_about_the_song = status == reqwest::StatusCode::FORBIDDEN && is_playbackinfo_sub_status(&body);
-                return Err(if is_about_the_song { anyhow!(message) } else { failed(status, message) });
+                return Err(match status {
+                    _ if is_about_the_song => anyhow!(message),
+                    // not in `failed`, which also serves the token refresh
+                    reqwest::StatusCode::NOT_FOUND => anyhow::Error::new(Missing).context(message),
+                    _ => failed(status, message),
+                });
             }
             return serde_json::from_str(&body).context("invalid JSON response");
         }
@@ -1699,6 +1703,14 @@ mod lyrics_tests {
             let lyrics = runtime.block_on(client(&address).lyrics(140404));
             assert_eq!(lyrics.ok(), is_none.then(Lyrics::default), "{status}");
         }
+    }
+
+    #[test]
+    fn a_404_of_the_token_refresh_is_not_one_of_the_lyrics() {
+        let (address, seen) = serve(|line| (if line.starts_with("POST ") { 404 } else { 401 }, "{}".into()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(runtime.block_on(client(&address).lyrics(7)).ok(), None);
+        assert_eq!(seen.lock().unwrap().len(), 2, "the read and the refresh");
     }
 }
 
