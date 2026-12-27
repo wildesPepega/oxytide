@@ -49,6 +49,12 @@ pub struct Settings {
     /// Load a small stream of the current song and the next one, to draw their loudness ahead of the music.
     #[serde(deserialize_with = "or_on")]
     pub whole_waveform: bool,
+    /// Ask LRCLIB for lyrics. It is told title, artist, album and length of a song.
+    #[serde(deserialize_with = "or_default")]
+    pub word_lyrics: bool,
+    /// The songs that show TIDAL's lyrics all the same, the oldest first. Changed by [`Settings::set_word_lyrics`].
+    #[serde(deserialize_with = "or_default")]
+    pub word_lyrics_off: Vec<u64>,
     /// A mirror image below the cover in the full-screen player.
     pub cover_reflection: bool,
     /// A rainbow foil sheen on the cover that follows the mouse.
@@ -248,6 +254,8 @@ impl Default for Settings {
             theme: String::new(),
             motion: Motion::Full,
             whole_waveform: true,
+            word_lyrics: false,
+            word_lyrics_off: Vec::new(),
             cover_reflection: true,
             cover_holo: true,
             fluid_backdrop: false,
@@ -342,6 +350,20 @@ impl Settings {
         self.jam_offset_ms.clamp(-JAM_OFFSET_MAX_MS, JAM_OFFSET_MAX_MS)
     }
 
+    /// Whether this song may show LRCLIB's lyrics, as far as the settings go.
+    pub fn uses_word_lyrics(&self, song: u64) -> bool {
+        self.word_lyrics && !self.word_lyrics_off.contains(&song)
+    }
+
+    pub fn set_word_lyrics(&mut self, song: u64, is_on: bool) {
+        self.word_lyrics_off.retain(|off| *off != song);
+        if !is_on {
+            self.word_lyrics_off.push(song);
+            let surplus = self.word_lyrics_off.len().saturating_sub(WORD_LYRICS_OFF_MAX);
+            self.word_lyrics_off.drain(..surplus);
+        }
+    }
+
     fn load_from(path: &std::path::Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
         #[cfg(unix)]
@@ -393,6 +415,8 @@ pub fn ui_scale(wanted: f32) -> f32 {
 
 /// egui's own step for a notch of the mouse wheel, in points.
 pub const WHEEL_STEP: f32 = 40.0;
+
+const WORD_LYRICS_OFF_MAX: usize = 5000;
 
 pub const JAM_OFFSET_MAX_MS: i32 = 500;
 /// The jam server used while none is set (replaceable in Settings, Jam).
@@ -487,6 +511,32 @@ mod tests {
             let settings = Settings { whole_waveform: chosen, motion: Motion::Calm, refresh_token: "r".into(), ..Settings::default() };
             assert_eq!(is_on(&serde_json::to_string(&settings).unwrap()), chosen);
         }
+    }
+
+    #[test]
+    fn lrclib_is_off_until_it_is_switched_on() {
+        assert!(!Settings::default().word_lyrics);
+        for text in ["{}", r#"{"word_lyrics": 1, "word_lyrics_off": "all"}"#, r#"{"word_lyrics": null, "word_lyrics_off": null}"#] {
+            let settings: Settings = serde_json::from_str(text).unwrap();
+            assert!(!settings.word_lyrics && settings.word_lyrics_off.is_empty(), "{text}");
+        }
+        let mut settings = Settings { word_lyrics: true, ..Settings::default() };
+        settings.set_word_lyrics(7, false);
+        let settings: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(settings.uses_word_lyrics(6) && !settings.uses_word_lyrics(7));
+        assert!(!Settings::default().uses_word_lyrics(6));
+    }
+
+    #[test]
+    fn of_5001_songs_without_lrclib_the_oldest_is_forgotten() {
+        let mut settings = Settings::default();
+        (1..=5000).for_each(|song| settings.set_word_lyrics(song, false));
+        settings.set_word_lyrics(1, false);
+        assert_eq!((settings.word_lyrics_off.len(), settings.word_lyrics_off[0]), (5000, 2), "it is the newest one now");
+        settings.set_word_lyrics(5001, false);
+        assert_eq!((settings.word_lyrics_off.len(), settings.word_lyrics_off[0]), (5000, 3));
+        settings.set_word_lyrics(5001, true);
+        assert_eq!((settings.word_lyrics_off.len(), settings.word_lyrics_off.last()), (4999, Some(&1)));
     }
 
     #[test]

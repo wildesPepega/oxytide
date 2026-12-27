@@ -196,6 +196,14 @@ impl Curve {
         &self.0
     }
 
+    /// A sound begins at each of these times, and nowhere else.
+    #[cfg(test)]
+    pub fn with_beginnings(starts: &[f64], seconds: f64) -> Self {
+        let mut values = vec![0.0; (seconds * 100.0) as usize];
+        starts.iter().for_each(|start| values[(start * 100.0).round() as usize] = 4.0);
+        Self(values)
+    }
+
     /// How far the best shift near 0 stands above the others; `starts` in seconds.
     pub fn gate(&self, starts: &[f64]) -> f32 {
         if starts.is_empty() {
@@ -235,7 +243,6 @@ impl Curve {
 }
 
 /// Whether word times may be shown: `short_gaps` is the share of gaps between neighbouring words under 100 ms.
-#[cfg_attr(not(test), expect(dead_code, reason = "the app checks word times once it has them"))]
 pub fn accepts(curve: &Curve, starts: &[f64], short_gaps: f32) -> bool {
     let gate = curve.gate(starts);
     gate.is_finite() && gate >= GATE && short_gaps <= SHORT_GAPS

@@ -111,11 +111,13 @@ mod tests {
     use crate::app::{Dialog, NowTab, View as Page};
     use crate::config::RepeatMode;
     use crate::model::{CreditGroup, Lyrics, SearchResults};
+    use crate::net::Ev;
     use crate::theme::parts::Note;
     use crate::theme::read::read;
     use crate::theme::test_fonts::{largest, sized_boxes};
     use crate::transition::TransitionMode;
     use crate::ui::icons;
+    use crate::words::tests::with_lines;
 
     const BOARD: &str = include_str!("../../../examples/themes/board.toml");
     const SMALLEST: &str = include_str!("../../theme/testdata/smallest.toml");
@@ -740,6 +742,62 @@ mod tests {
                 choose(&mut test, "Add to queue");
                 assert_eq!(test.app.queue.last().unwrap().id, 3, "{window:?}, beside: {is_beside}: a new menu");
             }
+        }
+    }
+
+    /// LRCLIB's lyrics are shown for song 2.
+    fn show_lrclib(test: &mut TestApp) {
+        (test.app.cfg.word_lyrics, test.app.info_for) = (true, Some(2));
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Lyrics::default() }).unwrap();
+        test.events.send(Ev::WordLyrics { track_id: 2, answer: with_lines() }).unwrap();
+        settled(test);
+        assert!(test.app.lyrics.as_ref().is_some_and(|lyrics| lyrics.synced[0].1 == "Of LRCLIB"));
+    }
+
+    #[test]
+    fn the_menu_of_a_song_switches_lrclibs_lyrics() {
+        const HIDE: &str = "Hide LRCLIB lyrics for this song";
+        const USE: &str = "Use LRCLIB lyrics for this song";
+        type Open = fn(&mut TestApp) -> Drawn;
+        let on_title: Open = |test| {
+            let (letters, _) = on_the_title(test);
+            test.press(letters, PointerButton::Secondary);
+            settled(test)
+        };
+        let in_more: Open = |test| from_menu(test, MORE, &["Song"]);
+        for (what, mut test, open) in [("flood", flood(WINDOW), on_title), ("glass", glass(), on_title), ("the menu with the dots", smallest(), in_more)] {
+            let close = |test: &mut TestApp| drop((0..2).map(|_| key(test, Key::Escape, Modifiers::NONE)).last());
+            let menu = open(&mut test);
+            assert!(menu.contains("Add to queue") && !menu.contains("LRCLIB"), "{what}: it shows TIDAL's");
+            close(&mut test);
+            show_lrclib(&mut test);
+            let menu = open(&mut test);
+            assert!(menu.contains(HIDE) && !menu.contains(USE), "{what}");
+            choose(&mut test, HIDE);
+            assert_eq!(test.app.cfg.word_lyrics_off, [2], "{what}");
+            assert!(test.app.dirty && test.app.lyrics.as_ref().is_some_and(|lyrics| lyrics.synced.is_empty()), "{what}");
+            close(&mut test);
+            let menu = open(&mut test);
+            assert!(menu.contains(USE) && !menu.contains(HIDE), "{what}");
+            choose(&mut test, USE);
+            assert!(test.app.cfg.word_lyrics_off.is_empty(), "{what}");
+            assert!(test.app.lyrics.as_ref().is_some_and(|lyrics| !lyrics.synced.is_empty()), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_song_in_a_list_offers_only_to_use_lrclib_again() {
+        let mut test = glass();
+        test.open_songs(4);
+        show_lrclib(&mut test);
+        test.app.cfg.word_lyrics_off = vec![3];
+        for (song, wanted) in [("Song 3", Some("Use LRCLIB")), ("Song 4", None)] {
+            let row = *settled(&mut test).texts(song).first().unwrap();
+            let menu = test.press(row.center(), PointerButton::Secondary);
+            assert!(menu.contains("Add to queue"), "{song}");
+            assert_eq!(menu.contains("LRCLIB"), wanted.is_some(), "{song}");
+            assert!(wanted.is_none_or(|wanted| menu.contains(wanted)), "{song}");
+            key(&mut test, Key::Escape, Modifiers::NONE);
         }
     }
 

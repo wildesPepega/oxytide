@@ -15,6 +15,7 @@ struct Turn {
     seconds: f64,
     /// `None` if TIDAL has to be asked for it.
     stream: Option<StreamInfo>,
+    with_onsets: bool,
 }
 
 impl App {
@@ -39,9 +40,9 @@ impl App {
         if !self.fed || self.waveforms.loads().is_some() {
             return;
         }
-        let Some(Turn { song, seconds, stream }) = self.next_waveform() else { return };
+        let Some(Turn { song, seconds, stream, with_onsets }) = self.next_waveform() else { return };
         if let Some(info) = stream {
-            self.waveforms.load(song, info, seconds, false);
+            self.waveforms.load(song, info, seconds, with_onsets);
         } else if self.net.send(Cmd::ResolveEnvelope { track_id: song }) {
             self.waveforms.note_asked(song);
         } else {
@@ -59,7 +60,13 @@ impl App {
     }
 
     fn take_waveform(&mut self) {
-        if let Some(Arrived { song, envelope, .. }) = self.waveforms.take(self.offline) {
+        if let Some(Arrived { song, envelope, onsets }) = self.waveforms.take(self.offline) {
+            if let Some(curve) = onsets.filter(|_| self.uses_lrclib(song)) {
+                self.words.put_curve(song, curve);
+            }
+            if self.envelopes.has_whole(song) {
+                self.waveforms.note_loaded_again(song);
+            }
             self.envelopes.set_whole(song, envelope);
             if !self.stage.waves.contains_key(&song) {
                 self.envelopes.forget_before(song);
@@ -76,7 +83,8 @@ impl App {
         is_shown
     }
 
-    /// In the order in which they are loaded, each with whether TIDAL may be asked for it.
+    /// In the order in which they are loaded, each with whether it plays now or next. Only then may TIDAL be asked
+    /// for it, and may it need onsets.
     fn waveform_songs(&self) -> impl Iterator<Item = (&Track, bool)> {
         let ahead = self.songs_ahead().take(AHEAD);
         let in_row = self.songs_in_row().filter(|song| self.downloads.is_saved(song.id));
@@ -120,16 +128,18 @@ impl App {
             return None;
         }
         let may_ask_now = self.waveforms.may_ask() && !self.offline;
-        for (song, may_ask) in self.waveform_songs() {
+        for (song, plays_soon) in self.waveform_songs() {
             let seconds = f64::from(song.duration);
-            if self.envelopes.has_whole(song.id) || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
+            let with_onsets = plays_soon && self.uses_lrclib(song.id) && self.words.wants_onsets(song.id);
+            let is_complete = self.envelopes.has_whole(song.id) && (!with_onsets || self.waveforms.was_loaded_again(song.id));
+            if is_complete || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
                 continue;
             }
             let stream = self.downloads.local(song.id).or_else(|| self.waveforms.address(song.id));
-            if stream.is_some() || may_ask && may_ask_now && !self.waveforms.is_refused(song.id) {
+            if stream.is_some() || plays_soon && may_ask_now && !self.waveforms.is_refused(song.id) {
                 // one request at a time
                 let can_begin = stream.is_some() || !self.waveforms.is_asked();
-                return can_begin.then_some(Turn { song: song.id, seconds, stream });
+                return can_begin.then_some(Turn { song: song.id, seconds, stream, with_onsets });
             }
         }
         None
@@ -137,7 +147,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
@@ -162,12 +172,12 @@ mod tests {
     const LENGTH: u32 = 3;
 
     /// Short enough to be loaded in a test.
-    fn short(id: u64) -> Track {
+    pub fn short(id: u64) -> Track {
         Track { duration: LENGTH, ..song(id) }
     }
 
     /// The second of four songs has just begun, in a view with a timeline.
-    fn listening() -> (TestApp, Sender<AudioEv>) {
+    pub fn listening() -> (TestApp, Sender<AudioEv>) {
         let mut test = detailed(VIEW);
         test.app.queue = (1..=4).map(short).collect();
         test.app.current = Some(short(2));
@@ -197,7 +207,7 @@ mod tests {
         std::iter::from_fn(|| test.commands.try_recv().ok()).filter_map(|cmd| if let Cmd::ResolveEnvelope { track_id } = cmd { Some(track_id) } else { None }).collect()
     }
 
-    fn answer(test: &mut TestApp, track_id: u64, url: &str) {
+    pub fn answer(test: &mut TestApp, track_id: u64, url: &str) {
         let info = StreamInfo { source: Source::File(url.into()), ..StreamInfo::default() };
         test.events.send(Ev::EnvelopeStream { track_id, info }).unwrap();
         test.frame(vec![]);
@@ -213,7 +223,7 @@ mod tests {
         test_server(Arc::new(wav()), true)
     }
 
-    fn wav() -> Vec<u8> {
+    pub fn wav() -> Vec<u8> {
         test_wav(8000, LENGTH.into())
     }
 
@@ -234,7 +244,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn until_idle(test: &mut TestApp) {
+    pub fn until_idle(test: &mut TestApp) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while test.app.waveforms.loads().is_some() {
             assert!(Instant::now() < deadline, "it still loads");
@@ -243,7 +253,7 @@ mod tests {
         }
     }
 
-    fn know(test: &mut TestApp, id: u64) {
+    pub fn know(test: &mut TestApp, id: u64) {
         test.app.envelopes.set_whole(id, Envelope::whole(vec![200; LENGTH as usize * 100]).unwrap());
     }
 

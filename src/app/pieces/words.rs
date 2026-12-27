@@ -1,0 +1,877 @@
+//! Asks LRCLIB about the current song and picks the lyrics that are shown.
+
+use super::Drawer;
+use crate::app::sight::Sight;
+use crate::app::App;
+use crate::lrclib::Ask;
+use crate::model::{Lyrics, Track};
+use crate::net::Cmd;
+use crate::words::{Shown, Tidal};
+
+/// What needs the lyrics of a song.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reader {
+    Main,
+    Detail,
+    Drawer,
+}
+
+/// LRCLIB knows no song outside of this many seconds.
+const LENGTHS: std::ops::RangeInclusive<u32> = 1..=3600;
+
+/// `None` if the song has too little to be found by.
+fn ask_for(track: &Track) -> Option<Ask> {
+    let artist = track.artist.as_ref().or_else(|| track.artists.as_ref()?.first())?;
+    let ask = Ask {
+        title: track.title.clone(),
+        artist: artist.name.clone(),
+        album: track.album.as_ref().map(|album| album.title.clone()).filter(|title| !title.trim().is_empty()),
+        seconds: track.duration,
+    };
+    (!ask.title.trim().is_empty() && !ask.artist.trim().is_empty() && LENGTHS.contains(&ask.seconds)).then_some(ask)
+}
+
+/// What can be switched for this song: LRCLIB's lyrics on (`true`) or off, or nothing. `shown` is the song that
+/// shows them.
+pub fn word_lyrics_switch(song: u64, off: &[u64], shown: Option<u64>) -> Option<bool> {
+    if off.contains(&song) { Some(true) } else { (shown == Some(song)).then_some(false) }
+}
+
+impl App {
+    /// Once in each tick, after the answers of the network.
+    pub(in crate::app) fn choose_lyrics(&mut self) {
+        let needed = self.lyrics_needed.take();
+        let current = self.current.as_ref().map(|song| song.id);
+        if self.cfg.word_lyrics {
+            self.words.follow(current);
+        }
+        if let Some(asked) = self.words.waits_for() {
+            // `needed` is still the song before when the song has just changed
+            let may_go_on = needed.is_some() && self.may_name_to_lrclib(asked);
+            if !may_go_on && self.net.send(Cmd::WithdrawWordLyrics) {
+                self.words.note_withdrawn();
+            }
+        }
+        let Some(song) = current else { return };
+        if needed.is_some_and(|(of, reader)| of == song && self.is_open(reader)) {
+            self.ask_lrclib(song);
+        }
+        if self.info_for == Some(song) {
+            let wanted = self.wanted_lyrics(song);
+            if wanted != self.shown {
+                self.show_lyrics(wanted);
+            }
+        }
+    }
+
+    /// It was drawn in the last frame, but a click in that frame may have closed it.
+    fn is_open(&self, reader: Reader) -> bool {
+        match reader {
+            Reader::Main => true,
+            Reader::Detail => self.shows_detail(),
+            Reader::Drawer => self.drawer == Some(Drawer::Text),
+        }
+    }
+
+    pub(super) fn uses_lrclib(&self, song: u64) -> bool {
+        let is_used = self.cfg.uses_word_lyrics(song) && self.user.is_some();
+        #[cfg(debug_assertions)]
+        let is_used = is_used && !crate::demo::is_silent();
+        is_used
+    }
+
+    fn may_name_to_lrclib(&self, song: u64) -> bool {
+        self.uses_lrclib(song) && !self.offline && !self.window_hidden && self.sight != Sight::Hidden
+    }
+
+    fn ask_lrclib(&mut self, song: u64) {
+        let tidal = Tidal::of(self.tidal_lyrics.as_ref().filter(|_| self.info_for == Some(song)));
+        // a song that never starts is not named just because it has no lyrics
+        let is_there = tidal != Tidal::Nothing || self.loading.is_none();
+        if !(is_there && self.may_name_to_lrclib(song) && self.words.may_ask(song, tidal)) {
+            return;
+        }
+        let Some(ask) = self.current.as_ref().and_then(ask_for) else { return };
+        if self.net.send(Cmd::WordLyrics { track_id: song, ask }) {
+            self.words.note_asked(song);
+        }
+    }
+
+    /// For the song that `tidal_lyrics` belong to.
+    fn wanted_lyrics(&self, song: u64) -> Option<(u64, Shown)> {
+        let tidal = Tidal::of(self.tidal_lyrics.as_ref());
+        match if self.uses_lrclib(song) { self.words.choose(song, tidal) } else { Shown::Tidal } {
+            Shown::Wait => self.shown,
+            Shown::Tidal if tidal == Tidal::NotYet => None,
+            shown => Some((song, shown)),
+        }
+    }
+
+    /// The current song, if it shows LRCLIB's lyrics.
+    pub(in crate::app) fn song_of_lrclib(&self) -> Option<u64> {
+        let (song, _) = self.shown.filter(|(_, shown)| matches!(shown, Shown::Lrclib | Shown::Words))?;
+        self.current.as_ref().map(|current| current.id).filter(|current| *current == song)
+    }
+
+    pub(in crate::app) fn set_word_lyrics(&mut self, song: u64, is_on: bool) {
+        self.cfg.set_word_lyrics(song, is_on);
+        self.touch();
+    }
+
+    /// What the song's menu offers, for the current song.
+    pub(in crate::app) fn toggle_word_lyrics(&mut self) {
+        let Some(song) = self.current.as_ref().map(|song| song.id) else { return };
+        let Some(is_on) = word_lyrics_switch(song, &self.cfg.word_lyrics_off, self.song_of_lrclib()) else { return };
+        self.set_word_lyrics(song, is_on);
+        self.toast(format!("LRCLIB lyrics {} for this song", if is_on { "on" } else { "off" }));
+    }
+
+    pub(in crate::app) fn tidal_lyrics_arrived(&mut self, lyrics: Lyrics) {
+        self.tidal_lyrics = Some(lyrics);
+        // a second answer takes the place of the first one
+        self.shown.take_if(|(_, shown)| *shown == Shown::Tidal);
+    }
+
+    /// The only place where `lyrics` changes.
+    pub(super) fn show_lyrics(&mut self, shown: Option<(u64, Shown)>) {
+        self.lyrics = match shown {
+            None => None,
+            Some((_, Shown::Wait | Shown::Tidal)) => self.tidal_lyrics.clone(),
+            Some((song, of_lrclib)) => self.words.lyrics(song, of_lrclib),
+        };
+        self.lyrics_rev += 1;
+        self.shown = shown;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::Sender;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, Shape};
+
+    use super::super::detail::tests::{detailed, play};
+    use super::super::tests::{flood, glass, WINDOW};
+    use super::super::timeline::tests::VIEW;
+    use super::super::waveforms::tests::{answer, know, listening, short, until_idle, wav};
+    use super::*;
+    use crate::app::test_app::{Drawn, TestApp};
+    use crate::app::SettingsTab;
+    use crate::audio::{test_server, AudioEv};
+    use crate::config::RepeatMode;
+    use crate::lrclib::{Answer, Ask, Record, Words};
+    use crate::model::Track;
+    use crate::net::{Cmd, Ev};
+    use crate::timeline::{Level, Wish};
+    use crate::words::tests::{curve, with_lines, with_words};
+
+    fn pass(test: &mut TestApp, seconds: f64) -> Drawn {
+        test.app.waveforms.clock += Duration::from_secs_f64(seconds);
+        test.app.words.clock += Duration::from_secs_f64(seconds);
+        test.frame(vec![])
+    }
+
+    /// What LRCLIB was asked since the last call, a withdrawal as `None`.
+    fn told(test: &mut TestApp) -> Vec<Option<u64>> {
+        let commands = std::iter::from_fn(|| test.commands.try_recv().ok());
+        let of_lrclib = commands.filter_map(|cmd| match cmd {
+            Cmd::WordLyrics { track_id, .. } => Some(Some(track_id)),
+            Cmd::WithdrawWordLyrics => Some(None),
+            _ => None,
+        });
+        of_lrclib.collect()
+    }
+
+    fn of_tidal() -> Lyrics {
+        Lyrics { plain: "Of TIDAL".into(), synced: vec![(0.0, "Of TIDAL".into())], word_times: Vec::new() }
+    }
+
+    fn tidal_answers(test: &mut TestApp, track_id: u64, lyrics: Lyrics) {
+        test.events.send(Ev::Lyrics { track_id, lyrics }).unwrap();
+        test.frame(vec![]);
+    }
+
+    fn lrclib_answers(test: &mut TestApp, track_id: u64, answer: Answer) {
+        test.events.send(Ev::WordLyrics { track_id, answer }).unwrap();
+        test.frame(vec![]);
+    }
+
+    /// The first line that is shown.
+    fn line(test: &TestApp) -> &str {
+        test.app.lyrics.as_ref().map_or("none", |lyrics| lyrics.synced.first().map_or("no line", |(_, line)| line))
+    }
+
+    fn has_word_times(test: &TestApp) -> bool {
+        test.app.lyrics.as_ref().is_some_and(|lyrics| !lyrics.word_times.is_empty())
+    }
+
+    /// Its waveform and its curve are there.
+    fn hear(test: &mut TestApp, song: u64) {
+        know(test, song);
+        test.app.words.put_curve(song, curve());
+    }
+
+    /// The second of four songs has begun, in a view with a timeline. TIDAL has lines for it, and nothing
+    /// is loaded or asked yet.
+    fn begun() -> (TestApp, Sender<AudioEv>) {
+        let (mut test, said) = listening();
+        test.app.cfg.word_lyrics = true;
+        test.app.cfg.repeat = RepeatMode::One;
+        tidal_answers(&mut test, 2, of_tidal());
+        assert!(told(&mut test).is_empty());
+        (test, said)
+    }
+
+    /// As above, and the song was there for 5 seconds. Its curve is there from the next frame on.
+    fn ready() -> TestApp {
+        let (mut test, _) = begun();
+        know(&mut test, 2);
+        pass(&mut test, 5.0);
+        test.app.words.put_curve(2, curve());
+        test
+    }
+
+    /// As above, and LRCLIB was asked just now.
+    fn asked() -> TestApp {
+        let mut test = ready();
+        test.frame(vec![]);
+        assert_eq!(told(&mut test), [Some(2)]);
+        test
+    }
+
+    #[test]
+    fn with_the_setting_off_nobody_asks_or_listens() {
+        let (mut test, _) = listening();
+        assert!(!test.app.cfg.word_lyrics);
+        test.app.cfg.repeat = RepeatMode::One;
+        tidal_answers(&mut test, 2, Lyrics::default());
+        pass(&mut test, 2.0);
+        answer(&mut test, 2, &test_server(Arc::new(wav()), true).0);
+        until_idle(&mut test);
+        assert!(test.app.envelopes.has_whole(2) && !test.app.words.has_curve(2));
+        for _ in 0..200 {
+            pass(&mut test, 1.0);
+        }
+        assert!(told(&mut test).is_empty());
+        lrclib_answers(&mut test, 2, with_lines());
+        assert_eq!(line(&test), "no line");
+        test.app.cfg.word_lyrics = true;
+        test.frame(vec![]);
+        assert_eq!(line(&test), "no line", "the answer was not kept");
+    }
+
+    #[test]
+    fn lrclib_is_asked_once_the_waveform_is_there() {
+        let (mut test, _) = begun();
+        pass(&mut test, 2.0);
+        assert!(told(&mut test).is_empty());
+        answer(&mut test, 2, &test_server(Arc::new(wav()), true).0);
+        until_idle(&mut test);
+        test.frame(vec![]);
+        let asks: Vec<(u64, Ask)> = std::iter::from_fn(|| test.commands.try_recv().ok())
+            .filter_map(|cmd| if let Cmd::WordLyrics { track_id, ask } = cmd { Some((track_id, ask)) } else { None })
+            .collect();
+        let ask = Ask { title: "Song 2".into(), artist: "Artist 2".into(), album: Some("Album 2".into()), seconds: 3 };
+        assert_eq!(asks, [(2, ask)]);
+        for _ in 0..50 {
+            pass(&mut test, 1.0);
+        }
+        assert!(told(&mut test).is_empty());
+    }
+
+    #[test]
+    fn the_first_artist_stands_in_for_a_missing_main_artist() {
+        let mut test = ready();
+        let artists = [7, 8].map(|id| crate::model::Artist { id, name: format!("Artist {id}"), picture: None });
+        test.app.current = Some(Track { artist: None, artists: Some(artists.into()), album: None, ..short(2) });
+        test.frame(vec![]);
+        let ask = std::iter::from_fn(|| test.commands.try_recv().ok()).find_map(|cmd| if let Cmd::WordLyrics { ask, .. } = cmd { Some(ask) } else { None });
+        assert_eq!(ask, Some(Ask { title: "Song 2".into(), artist: "Artist 7".into(), album: None, seconds: 3 }));
+    }
+
+    #[test]
+    fn words_that_fit_take_the_place_of_tidals_lines_once() {
+        let mut test = asked();
+        assert_eq!((line(&test), has_word_times(&test)), ("Of TIDAL", false));
+        let rev = test.app.lyrics_rev;
+        lrclib_answers(&mut test, 2, with_words(true));
+        assert_eq!((line(&test), has_word_times(&test)), ("Word0", true));
+        assert_eq!(test.app.lyrics_view.lines[0].words, ["Word0"]);
+        for _ in 0..20 {
+            pass(&mut test, 1.0);
+        }
+        assert_eq!(test.app.lyrics_rev, rev + 1);
+        assert!(told(&mut test).is_empty());
+    }
+
+    #[test]
+    fn words_that_do_not_fit_leave_tidals_lines() {
+        for answer in [|| with_words(false), with_lines, || Answer::Missing, || Answer::Failed, || Answer::Wait(Duration::from_secs(60))] {
+            let mut test = asked();
+            let rev = test.app.lyrics_rev;
+            lrclib_answers(&mut test, 2, answer());
+            pass(&mut test, 5.0);
+            assert_eq!((line(&test), has_word_times(&test), test.app.lyrics_rev), ("Of TIDAL", false, rev));
+        }
+    }
+
+    /// Loud for a moment at each of these times, and quiet otherwise.
+    fn beats(starts: &[f64]) -> Vec<u8> {
+        let mut sound = wav();
+        let mut noise = 1_u32;
+        for (i, frame) in sound[44..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let at = i as f64 / 8000.0;
+            let since = starts.iter().map(|start| at - start).filter(|since| *since >= 0.0).fold(f64::INFINITY, f64::min);
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let loudness = 200.0 + 12_000.0 * (1.0 - since / 0.08).max(0.0);
+            let sample = ((f64::from(noise >> 16) / 32_768.0 - 1.0) * loudness) as i16;
+            frame[..2].copy_from_slice(&sample.to_le_bytes());
+            frame[2..].copy_from_slice(&sample.to_le_bytes());
+        }
+        sound
+    }
+
+    #[test]
+    fn the_sound_that_was_loaded_decides() {
+        const STARTS: [f64; 9] = [0.31, 0.52, 0.83, 1.04, 1.42, 1.61, 1.99, 2.31, 2.55];
+        for (late, wanted) in [(0.0, "Word"), (0.12, "Of TIDAL")] {
+            let (mut test, _) = begun();
+            pass(&mut test, 2.0);
+            answer(&mut test, 2, &test_server(Arc::new(beats(&STARTS)), true).0);
+            until_idle(&mut test);
+            let starts = STARTS.map(|start| start + late);
+            let synced = vec![(starts[0], "Word".into())];
+            let word_times = vec![starts.map(|start| (start, start + 0.1)).into()];
+            let words = Words { starts: starts.into(), short_gaps: 0.0 };
+            lrclib_answers(&mut test, 2, Answer::Found(Box::new(Record { lyrics: Lyrics { plain: String::new(), synced, word_times }, words: Some(words) })));
+            assert_eq!(line(&test), wanted, "{late} s late");
+        }
+    }
+
+    /// Song 3 comes after song 2, and its waveform and curve were loaded ahead.
+    fn next_song() -> TestApp {
+        let mut test = asked();
+        hear(&mut test, 3);
+        test.frame(vec![]);
+        play(&mut test, 3);
+        test.app.current = Some(short(3));
+        test.frame(vec![]);
+        test
+    }
+
+    #[test]
+    fn a_song_change_goes_straight_to_the_words() {
+        let mut test = next_song();
+        let mut lines = vec![line(&test).to_owned()];
+        test.frame(vec![]);
+        assert_eq!(told(&mut test), [Some(3)]);
+        tidal_answers(&mut test, 3, of_tidal());
+        for _ in 0..14 {
+            lines.push(line(&test).to_owned());
+            pass(&mut test, 0.1);
+        }
+        assert!(lines.iter().all(|line| line == "none"), "{lines:?}");
+        lrclib_answers(&mut test, 3, with_words(true));
+        assert_eq!((line(&test), has_word_times(&test)), ("Word0", true));
+    }
+
+    #[test]
+    fn tidals_lines_are_not_held_back_for_longer() {
+        let mut test = next_song();
+        tidal_answers(&mut test, 3, of_tidal());
+        pass(&mut test, 1.4);
+        assert_eq!(line(&test), "none");
+        pass(&mut test, 0.1);
+        assert_eq!(line(&test), "Of TIDAL");
+
+        let mut test = next_song();
+        tidal_answers(&mut test, 3, of_tidal());
+        lrclib_answers(&mut test, 3, Answer::Wait(Duration::from_secs(60)));
+        assert_eq!(line(&test), "Of TIDAL", "LRCLIB wants to be left alone");
+    }
+
+    #[test]
+    fn a_song_that_plays_again_has_its_words_at_once() {
+        let mut test = next_song();
+        tidal_answers(&mut test, 3, of_tidal());
+        lrclib_answers(&mut test, 2, with_words(true));
+        assert_eq!(line(&test), "none");
+        play(&mut test, 2);
+        test.app.current = Some(short(2));
+        test.frame(vec![]);
+        told(&mut test);
+        test.frame(vec![]);
+        assert_eq!((line(&test), has_word_times(&test)), ("Word0", true));
+        assert!(told(&mut test).is_empty());
+    }
+
+    #[test]
+    fn a_closed_view_asks_nobody() {
+        let (mut test, _) = begun();
+        pass(&mut test, 1.0);
+        test.app.now_open = false;
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        test.app.words.put_curve(2, curve());
+        for _ in 0..30 {
+            pass(&mut test, 1.0);
+        }
+        assert!(told(&mut test).is_empty());
+        test.app.now_open = true;
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        assert_eq!(told(&mut test), [Some(2)]);
+    }
+
+    /// Glass with its lyrics column open, for a song without lyrics at TIDAL.
+    fn without_lyrics() -> TestApp {
+        let mut test = glass();
+        (test.app.now_open, test.app.cfg.word_lyrics) = (true, true);
+        test.app.current = Some(short(2));
+        test.frame(vec![]);
+        tidal_answers(&mut test, 2, Lyrics::default());
+        assert!(told(&mut test).is_empty());
+        test
+    }
+
+    #[test]
+    fn a_song_without_lyrics_gets_those_of_lrclib_in_every_design() {
+        let mut test = without_lyrics();
+        pass(&mut test, 1.9);
+        assert!(told(&mut test).is_empty());
+        assert!(test.frame(vec![]).contains("No lyrics available"));
+        pass(&mut test, 0.1);
+        assert_eq!(told(&mut test), [Some(2)]);
+        lrclib_answers(&mut test, 2, with_lines());
+        assert_eq!(line(&test), "Of LRCLIB");
+        test.frame(vec![]);
+        assert!(test.frame(vec![]).contains("LRCLIB"));
+        for _ in 0..50 {
+            pass(&mut test, 1.0);
+        }
+        assert!(told(&mut test).is_empty());
+
+        // nobody checks its words without a waveform, so they are lines
+        let mut test = without_lyrics();
+        pass(&mut test, 2.0);
+        lrclib_answers(&mut test, 2, with_words(true));
+        assert_eq!((line(&test), has_word_times(&test)), ("Word0", false));
+    }
+
+    #[test]
+    fn a_song_without_lyrics_is_not_named_with_the_view_closed() {
+        let mut test = without_lyrics();
+        pass(&mut test, 1.0);
+        test.app.now_open = false;
+        for _ in 0..30 {
+            pass(&mut test, 1.0);
+        }
+        assert!(told(&mut test).is_empty());
+        test.app.now_open = true;
+        (0..2).for_each(|_| drop(test.frame(vec![])));
+        assert_eq!(told(&mut test), [Some(2)]);
+    }
+
+    #[test]
+    fn a_song_that_still_loads_is_not_named_for_its_missing_lyrics() {
+        let mut test = without_lyrics();
+        test.app.loading = Some(2);
+        pass(&mut test, 30.0);
+        assert!(told(&mut test).is_empty());
+        test.app.loading = None;
+        test.frame(vec![]);
+        assert_eq!(told(&mut test), [Some(2)]);
+    }
+
+    #[test]
+    fn the_text_drawer_asks_too() {
+        let mut test = without_lyrics();
+        test.app.now_open = false;
+        pass(&mut test, 5.0);
+        for drawer in [Drawer::Queue, Drawer::Credits] {
+            test.app.open_drawer(drawer);
+            (0..5).for_each(|_| drop(test.frame(vec![])));
+        }
+        assert!(told(&mut test).is_empty(), "nobody reads lyrics there");
+        test.app.open_drawer(Drawer::Text);
+        test.frame(vec![]);
+        test.app.drawer = None;
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        assert!(told(&mut test).is_empty(), "it was closed at once");
+        test.app.open_drawer(Drawer::Text);
+        (0..2).for_each(|_| drop(test.frame(vec![])));
+        assert_eq!(told(&mut test), [Some(2)]);
+    }
+
+    #[test]
+    fn the_credits_over_a_timeline_do_not_interrupt_the_request() {
+        let mut test = asked();
+        test.app.open_drawer(Drawer::Credits);
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        test.app.drawer = None;
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        assert!(told(&mut test).is_empty());
+    }
+
+    #[test]
+    fn glass_shows_tidals_lyrics_and_asks_nobody() {
+        for lyrics in [of_tidal(), Lyrics { plain: "Only text".into(), ..Lyrics::default() }] {
+            let mut test = glass();
+            (test.app.now_open, test.app.cfg.word_lyrics) = (true, true);
+            test.frame(vec![]);
+            tidal_answers(&mut test, 2, lyrics);
+            for _ in 0..100 {
+                pass(&mut test, 1.0);
+            }
+            assert!(told(&mut test).is_empty());
+        }
+    }
+
+    type Change = (&'static str, fn(&mut TestApp));
+
+    /// Each of these alone keeps every song from LRCLIB.
+    const ENDS: [Change; 9] = [
+        ("the setting is off", |test| test.app.cfg.word_lyrics = false),
+        ("the song is switched off", |test| test.app.cfg.word_lyrics_off = vec![2]),
+        ("signed out", |test| test.app.user = None),
+        ("offline", |test| test.app.offline = true),
+        ("covered", |test| test.app.is_covered = Some(true)),
+        ("hidden", |test| test.app.window_hidden = true),
+        ("minimized", |test| (test.viewport.minimized, test.viewport.focused) = (Some(true), Some(false))),
+        ("the view is closed", |test| test.app.now_open = false),
+        ("the WinAMP look", |test| test.app.enter_winamp(&test.ctx.clone())),
+    ];
+
+    #[test]
+    fn each_condition_alone_keeps_a_song_from_lrclib() {
+        let of_the_song: [Change; 5] = [
+            ("no title", |test| test.app.current.as_mut().unwrap().title = " ".into()),
+            ("no artist", |test| test.app.current.as_mut().unwrap().artist = None),
+            ("an empty artist", |test| test.app.current.as_mut().unwrap().artist.as_mut().unwrap().name.clear()),
+            ("no length", |test| test.app.current.as_mut().unwrap().duration = 0),
+            ("over an hour", |test| test.app.current.as_mut().unwrap().duration = 3601),
+        ];
+        for (what, change) in ENDS.into_iter().chain(of_the_song) {
+            let mut test = ready();
+            change(&mut test);
+            for _ in 0..30 {
+                pass(&mut test, 1.0);
+            }
+            assert!(told(&mut test).is_empty(), "{what}");
+        }
+        let mut test = ready();
+        test.frame(vec![]);
+        assert_eq!(told(&mut test), [Some(2)], "with all of them met");
+    }
+
+    #[test]
+    fn a_request_is_withdrawn_as_soon_as_a_condition_fails() {
+        for (what, change) in ENDS {
+            let mut test = asked();
+            change(&mut test);
+            (0..3).for_each(|_| drop(test.frame(vec![])));
+            assert_eq!(told(&mut test), [None], "{what}");
+            for _ in 0..200 {
+                pass(&mut test, 1.0);
+            }
+            assert!(told(&mut test).is_empty(), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_answered_request_is_not_withdrawn() {
+        for (what, change) in ENDS {
+            let mut test = asked();
+            lrclib_answers(&mut test, 2, with_words(true));
+            change(&mut test);
+            (0..3).for_each(|_| drop(test.frame(vec![])));
+            assert!(told(&mut test).is_empty(), "{what}");
+        }
+    }
+
+    #[test]
+    fn opening_and_closing_the_view_does_not_ask_each_time() {
+        let mut test = asked();
+        let mut sent = Vec::new();
+        for _ in 0..20 {
+            for is_open in [false, true] {
+                test.app.now_open = is_open;
+                (0..3).for_each(|_| drop(test.frame(vec![])));
+                pass(&mut test, 0.2);
+            }
+            sent.extend(told(&mut test));
+        }
+        assert_eq!(sent, [None], "8 s");
+        pass(&mut test, 2.0);
+        assert_eq!(told(&mut test), [Some(2)]);
+        lrclib_answers(&mut test, 2, with_words(true));
+        assert_eq!(line(&test), "Word0");
+    }
+
+    #[test]
+    fn a_song_change_does_not_withdraw_the_request() {
+        let mut test = next_song();
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        assert_eq!(told(&mut test), [Some(3)]);
+
+        // the song after it is not asked about, and the view closes while the first answer is under way
+        let mut test = asked();
+        play(&mut test, 4);
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        assert!(told(&mut test).is_empty());
+        test.app.now_open = false;
+        (0..3).for_each(|_| drop(test.frame(vec![])));
+        assert_eq!(told(&mut test), [None]);
+    }
+
+    #[test]
+    fn an_answer_from_just_before_the_withdrawal_is_kept_unless_nobody_may_have_it() {
+        for (what, is_kept) in [("the view is closed", true), ("offline", true), ("the song is switched off", true), ("the setting is off", false), ("signed out", false)] {
+            let change = ENDS.into_iter().find(|(name, _)| *name == what).unwrap().1;
+            let mut test = asked();
+            change(&mut test);
+            (0..2).for_each(|_| drop(test.frame(vec![])));
+            lrclib_answers(&mut test, 2, with_words(true));
+            assert_eq!(test.app.words.lyrics(2, Shown::Words).is_some(), is_kept, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_the_network_does_not_take_does_not_count() {
+        let mut test = ready();
+        test.commands.close();
+        test.frame(vec![]);
+        assert_eq!(test.app.words.waits_for(), None);
+        assert!(test.app.words.may_ask(2, Tidal::Lines));
+
+        let mut test = asked();
+        test.commands.close();
+        test.app.now_open = false;
+        (0..3).for_each(|_| drop(test.frame(vec![])));
+        assert_eq!(test.app.words.waits_for(), Some(2));
+    }
+
+    #[test]
+    fn the_next_song_is_not_asked_about() {
+        let mut test = ready();
+        test.app.cfg.repeat = RepeatMode::Off;
+        hear(&mut test, 3);
+        for _ in 0..100 {
+            pass(&mut test, 1.0);
+        }
+        let all = told(&mut test);
+        assert!(!all.is_empty() && all.iter().all(|song| *song == Some(2)), "{all:?}");
+    }
+
+    #[test]
+    fn a_waveform_that_came_without_its_curve_is_loaded_once_more() {
+        let (mut test, _) = begun();
+        test.app.cfg.word_lyrics = false;
+        let (url, fetched) = test_server(Arc::new(wav()), true);
+        pass(&mut test, 2.0);
+        answer(&mut test, 2, &url);
+        until_idle(&mut test);
+        pass(&mut test, 100.0);
+        let streams = |test: &mut TestApp| std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::ResolveEnvelope { .. })).count();
+        assert_eq!(streams(&mut test), 1);
+        let once = fetched.load(std::sync::atomic::Ordering::SeqCst);
+
+        test.app.cfg.word_lyrics = true;
+        test.frame(vec![]);
+        assert_eq!(streams(&mut test), 1);
+        assert!(test.app.envelopes.has_whole(2), "it stays until the new one is there");
+        answer(&mut test, 2, &url);
+        until_idle(&mut test);
+        assert!(test.app.words.has_curve(2) && fetched.load(std::sync::atomic::Ordering::SeqCst) == 2 * once);
+
+        test.app.cfg.word_lyrics = false;
+        test.app.words.clear();
+        test.frame(vec![]);
+        test.app.cfg.word_lyrics = true;
+        for _ in 0..100 {
+            pass(&mut test, 1.0);
+        }
+        assert!(test.app.words.wants_onsets(2) && streams(&mut test) == 0);
+    }
+
+    #[test]
+    fn a_waveform_whose_outcome_is_known_is_not_loaded_again() {
+        for answer in [|| with_words(false), with_lines, || Answer::Missing] {
+            let mut test = asked();
+            lrclib_answers(&mut test, 2, answer());
+            for _ in 0..100 {
+                pass(&mut test, 1.0);
+            }
+            assert!(!std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::ResolveEnvelope { .. })));
+        }
+    }
+
+    #[test]
+    fn only_the_current_and_the_next_song_get_a_curve() {
+        let (mut test, _) = begun();
+        test.app.cfg.repeat = RepeatMode::Off;
+        // LRCLIB is not asked, so the curves stay
+        test.app.offline = true;
+        for id in 1..=4 {
+            test.app.downloads.save(&short(id), &wav());
+        }
+        (test.app.playing, test.app.position) = (false, 0.05);
+        test.app.stage.view.wish(Wish::Level(Level::Queue));
+        (0..400).for_each(|_| drop(test.frame(vec![])));
+        pass(&mut test, 3.0);
+        for _ in 0..4 {
+            until_idle(&mut test);
+            test.frame(vec![]);
+        }
+        assert!((1..=4).all(|id| test.app.envelopes.has_whole(id)));
+        assert_eq!([1, 2, 3, 4].map(|id| test.app.words.has_curve(id)), [false, true, true, false]);
+    }
+
+    #[test]
+    fn the_flood_that_opens_the_view_does_not_interrupt_the_request() {
+        let mut test = flood(WINDOW);
+        test.app.cfg.word_lyrics = true;
+        test.step = 1.0 / 60.0;
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        test.app.now_open = true;
+        test.app.words.put_curve(2, curve());
+        (0..120).for_each(|_| drop(test.frame(vec![])));
+        assert_eq!(told(&mut test), [Some(2)]);
+    }
+
+    /// Everything but what the graphics card draws by itself, which is never equal to another one.
+    fn shapes(drawn: Drawn) -> Vec<eframe::egui::epaint::ClippedShape> {
+        drawn.shapes.into_iter().filter(|clipped| !matches!(clipped.shape, Shape::Callback(_))).collect()
+    }
+
+    #[test]
+    fn the_setting_changes_no_picture_where_lrclib_has_no_say() {
+        type Design = (&'static str, fn() -> TestApp);
+        let designs: [Design; 3] = [("glass", glass), ("flood", || flood(WINDOW)), ("a timeline", || detailed(VIEW))];
+        for (what, design) in designs {
+            let mut pair = [false, true].map(|is_on| {
+                let mut test = design();
+                (test.app.cfg.word_lyrics, test.app.now_open, test.app.playing) = (is_on, true, false);
+                test.app.track_changed -= Duration::from_secs(60);
+                // the call of the Rewind moves with the real time
+                test.app.window_opened -= Duration::from_secs(60);
+                test
+            });
+            for frame in 0..60 {
+                if frame == 5 {
+                    pair.iter().for_each(|test| test.events.send(Ev::Lyrics { track_id: 2, lyrics: of_tidal() }).unwrap());
+                }
+                if frame == 30 && what != "glass" {
+                    pair.iter_mut().for_each(|test| hear(test, 2));
+                }
+                let [off, on] = pair.each_mut().map(|test| shapes(test.frame(vec![])));
+                assert!(off == on, "{what}, frame {frame}");
+            }
+            let [off, on] = pair.each_mut().map(told);
+            assert!(off.is_empty() && on.is_empty() == (what == "glass"), "{what}: {on:?}");
+        }
+    }
+
+    fn press_w(test: &mut TestApp) {
+        let event = Event::Key { key: Key::W, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        test.frame(vec![event]);
+        test.frame(vec![]);
+    }
+
+    fn message(test: &TestApp) -> &str {
+        test.app.toast.as_ref().map_or("", |(message, _)| message)
+    }
+
+    #[test]
+    fn the_key_w_switches_the_song_that_shows_lrclibs_lyrics() {
+        let mut test = asked();
+        press_w(&mut test);
+        assert!(message(&test).is_empty() && test.app.cfg.word_lyrics_off.is_empty(), "it shows TIDAL's");
+        lrclib_answers(&mut test, 2, with_words(true));
+        press_w(&mut test);
+        assert_eq!((line(&test), message(&test)), ("Of TIDAL", "LRCLIB lyrics off for this song"));
+        assert_eq!(test.app.cfg.word_lyrics_off, [2]);
+        assert!(test.app.dirty);
+        press_w(&mut test);
+        assert_eq!((line(&test), message(&test)), ("Word0", "LRCLIB lyrics on for this song"));
+        assert!(test.app.cfg.word_lyrics_off.is_empty());
+        assert!(told(&mut test).is_empty(), "the answer is still there");
+
+        let mut test = without_lyrics();
+        pass(&mut test, 2.0);
+        lrclib_answers(&mut test, 2, with_lines());
+        press_w(&mut test);
+        assert_eq!(line(&test), "no line");
+        press_w(&mut test);
+        assert_eq!(line(&test), "Of LRCLIB");
+    }
+
+    #[test]
+    fn the_setting_is_the_first_of_the_lyrics_in_every_design() {
+        const TITLE: &str = "Lyrics from LRCLIB, word by word";
+        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\". Where TIDAL has no lyrics, LRCLIB's are shown.";
+        const NOTE: &str = "“Waveform of the whole song” is off, so words are not shown one by one.";
+        for mut test in [glass(), asked()] {
+            test.app.cfg.word_lyrics = false;
+            (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Appearance);
+            let page = pos2(test.window.x / 2.0 + 100.0, test.window.y / 2.0);
+            // the section is the last one of its page
+            let settled = |test: &mut TestApp| {
+                test.frame(vec![Event::PointerMoved(page)]);
+                test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -9000.0), modifiers: Modifiers::NONE }]);
+                (0..40).map(|_| test.frame(vec![])).last().unwrap()
+            };
+            let drawn = settled(&mut test);
+            let row = drawn.texts(TITLE)[0];
+            assert_eq!(drawn.texts(HELP).len(), 1);
+            assert!(row.bottom() < drawn.texts("Timing")[0].top());
+            assert!(drawn.texts("Depth blur").iter().all(|depth| row.bottom() < depth.top()));
+
+            test.app.cfg.whole_waveform = false;
+            assert!(!settled(&mut test).contains(NOTE), "it is off");
+            test.click(row.center());
+            assert!(test.app.cfg.word_lyrics && test.app.dirty);
+            assert!(settled(&mut test).contains(NOTE));
+            test.app.cfg.whole_waveform = true;
+            assert!(!settled(&mut test).contains(NOTE));
+
+            test.app.words.answered(9, with_lines());
+            let row = settled(&mut test).texts(TITLE)[0];
+            test.click(row.center());
+            assert!(!test.app.cfg.word_lyrics && test.app.words.lyrics(9, Shown::Lrclib).is_none());
+        }
+    }
+
+    #[test]
+    fn the_key_w_is_on_the_page_of_the_shortcuts() {
+        let mut test = glass();
+        (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Shortcuts);
+        let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
+        let row = drawn.texts("LRCLIB lyrics for this song on / off")[0];
+        assert!(drawn.texts("W").iter().any(|key| (key.center().y - row.center().y).abs() < 10.0));
+    }
+
+    #[test]
+    fn a_song_that_is_switched_off_wants_no_curve_and_no_answer() {
+        let (mut test, _) = begun();
+        test.app.cfg.word_lyrics_off = vec![2];
+        pass(&mut test, 2.0);
+        answer(&mut test, 2, &test_server(Arc::new(wav()), true).0);
+        until_idle(&mut test);
+        pass(&mut test, 100.0);
+        assert!(told(&mut test).is_empty() && !test.app.words.has_curve(2));
+    }
+
+    #[test]
+    fn the_key_w_does_nothing_while_typing() {
+        let mut test = asked();
+        lrclib_answers(&mut test, 2, with_words(true));
+        test.app.now_open = false;
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        test.app.focus_search(&test.ctx.clone());
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        assert!(test.ctx.wants_keyboard_input());
+        press_w(&mut test);
+        assert!(message(&test).is_empty() && test.app.cfg.word_lyrics_off.is_empty());
+    }
+}

@@ -23,6 +23,7 @@ mod text_nav;
 mod timeline;
 mod wall;
 mod waveforms;
+mod words;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -56,6 +57,7 @@ pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
 pub use wall::{Pointed, Wall};
+pub use words::{word_lyrics_switch, Reader};
 use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
@@ -665,7 +667,7 @@ impl App {
         }
         let Some(track) = &self.menu_song else { return };
         let mut action = None;
-        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
+        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: &self.cfg.word_lyrics_off, lrclib_shown: self.song_of_lrclib(), remove_at: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
         self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));

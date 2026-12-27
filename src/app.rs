@@ -503,6 +503,14 @@ pub struct App {
     now_open: bool,
     now_tab: NowTab,
     info_for: Option<u64>,
+    /// The song whose lyrics were needed since the last tick, and by what.
+    lyrics_needed: Option<(u64, pieces::Reader)>,
+    /// What TIDAL has answered for `info_for`.
+    tidal_lyrics: Option<Lyrics>,
+    words: crate::words::Book,
+    /// The song that `lyrics` belong to, and whose they are. `None` as long as there are none.
+    shown: Option<(u64, crate::words::Shown)>,
+    /// What every view shows. Changed by [`App::show_lyrics`].
     lyrics: Option<Lyrics>,
     /// Raised with every change of `lyrics`: a song can get a second answer.
     lyrics_rev: u64,
@@ -778,6 +786,10 @@ impl App {
             now_open: false,
             now_tab: NowTab::Lyrics,
             info_for: None,
+            lyrics_needed: None,
+            tidal_lyrics: None,
+            words: crate::words::Book::default(),
+            shown: None,
             lyrics: None,
             lyrics_rev: 0,
             credits: None,
@@ -1116,11 +1128,14 @@ impl App {
                 }
                 Ev::Lyrics { track_id, lyrics } => {
                     if self.info_for == Some(track_id) {
-                        self.lyrics = Some(lyrics);
-                        self.lyrics_rev += 1;
+                        self.tidal_lyrics_arrived(lyrics);
                     }
                 }
-                Ev::WordLyrics { .. } => {}
+                Ev::WordLyrics { track_id, answer } => {
+                    if self.cfg.word_lyrics && self.user.is_some() {
+                        self.words.answered(track_id, answer);
+                    }
+                }
                 Ev::Credits { track_id, groups } => {
                     if self.info_for == Some(track_id) {
                         self.credits = Some(groups);
@@ -1624,6 +1639,7 @@ impl App {
                 self.toast("Downloading".into());
             }
             TrackAction::RemoveFromPlaylist(index) => self.remove_from_open_playlist(&track, index),
+            TrackAction::WordLyrics { track_id, is_on } => self.set_word_lyrics(track_id, is_on),
             TrackAction::Download(false) => {
                 if self.downloads.forget_track(track.id) {
                     self.toast("It stays downloaded: a downloaded album or playlist holds it".into());
@@ -2274,6 +2290,9 @@ impl App {
         }
         if pressed(Modifiers::NONE, Key::M) {
             self.toggle_mute();
+        }
+        if pressed(Modifiers::NONE, Key::W) {
+            self.toggle_word_lyrics();
         }
         if !shows_view {
             return;
@@ -3168,6 +3187,7 @@ impl App {
             self.quit();
         }
         self.load_waveforms();
+        self.choose_lyrics();
         self.maybe_save();
     }
 
@@ -3646,7 +3666,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: &self.cfg.word_lyrics_off, lrclib_shown: self.song_of_lrclib(), remove_at: None, rows: self.rows };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -4339,7 +4359,7 @@ impl App {
         for (pos, &i) in rows.iter().enumerate() {
             let Some(track) = open.tracks.get(i) else { continue };
             let is_current = current_id == Some(track.id);
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: own.then_some(i), rows: self.rows };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: &self.cfg.word_lyrics_off, lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), rows: self.rows };
             let resp = track_row(ui, &self.textures, pos + 1, track, is_current, &mut want, &ctx, &mut menu_action);
             if resp.clicked() {
                 play = Some(pos);
@@ -4801,7 +4821,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, remove_at: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: &self.cfg.word_lyrics_off, lrclib_shown: self.song_of_lrclib(), remove_at: None, rows: self.rows };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -5634,6 +5654,7 @@ enum TrackAction {
     Download(bool),
     /// Take it out of the open playlist, at this place in it.
     RemoveFromPlaylist(usize),
+    WordLyrics { track_id: u64, is_on: bool },
 }
 
 struct TrackCtx<'a> {
@@ -5643,6 +5664,9 @@ struct TrackCtx<'a> {
     bars: [f32; VIZ_BARS],
     downloads: &'a crate::download::Downloads,
     offline: bool,
+    /// The songs for which LRCLIB's lyrics are switched off, and the one that shows them.
+    lrclib_off: &'a [u64],
+    lrclib_shown: Option<u64>,
     /// The row's place in the open playlist, when it is one of the user's own (it can be taken out).
     remove_at: Option<usize>,
     rows: Rows,
@@ -5826,6 +5850,13 @@ fn track_menu(
         let (icon, label) = if kept { (icons::TRASH, "Remove download") } else { (icons::DOWNLOAD_SIMPLE, "Download") };
         if ui.button(item(icon, label)).clicked() {
             *action = Some((track.clone(), TrackAction::Download(!kept)));
+            ui.close_menu();
+        }
+    }
+    if let Some(is_on) = pieces::word_lyrics_switch(track.id, ctx.lrclib_off, ctx.lrclib_shown) {
+        let (icon, label) = if is_on { (icons::SUBTITLES, "Use LRCLIB lyrics for this song") } else { (icons::SUBTITLES_SLASH, "Hide LRCLIB lyrics for this song") };
+        if ui.button(item(icon, label)).clicked() {
+            *action = Some((track.clone(), TrackAction::WordLyrics { track_id: track.id, is_on }));
             ui.close_menu();
         }
     }
@@ -8193,7 +8224,7 @@ mod tests {
             .collect();
         let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
         let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
-        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, remove_at: None, rows: Rows::Text };
+        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, rows: Rows::Text };
         let ctx = egui::Context::default();
         ui::setup_fonts(&ctx);
         let draw = |offset: f32| {

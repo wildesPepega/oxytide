@@ -50,7 +50,6 @@ mod kwin;
 mod link;
 mod markdown;
 mod login;
-#[cfg_attr(not(test), expect(dead_code, reason = "nobody asks LRCLIB yet"))]
 mod lrclib;
 mod lyrics;
 mod manifest;
@@ -78,6 +77,7 @@ mod ui;
 mod update;
 mod wake;
 mod winamp;
+mod words;
 #[cfg(target_os = "linux")]
 mod xembed;
 

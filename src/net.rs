@@ -125,13 +125,11 @@ pub enum Cmd {
     },
     /// Ask LRCLIB for the lyrics of a song. A newer song takes the place of one that still waits, and that
     /// one gets no answer.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the app does not ask yet"))]
     WordLyrics {
         track_id: u64,
         ask: crate::lrclib::Ask,
     },
     /// Give up the song LRCLIB is being asked about and the one that waits. Neither gets an answer.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the app does not ask yet"))]
     WithdrawWordLyrics,
     /// Create a linkhop share link for a TIDAL URL and hand it back as `Ev::Copy`.
     Share {
@@ -238,7 +236,6 @@ pub enum Ev {
         track_id: u64,
         lyrics: Lyrics,
     },
-    #[cfg_attr(not(test), expect(dead_code, reason = "the app does not look at it yet"))]
     WordLyrics {
         track_id: u64,
         answer: crate::lrclib::Answer,

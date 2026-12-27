@@ -325,7 +325,6 @@ pub enum Loaded {
 pub struct Arrived {
     pub song: u64,
     pub envelope: Envelope,
-    #[cfg_attr(not(test), expect(dead_code, reason = "the check of word times takes it"))]
     pub onsets: Option<onsets::Curve>,
 }
 
@@ -489,6 +488,8 @@ struct Past {
     is_refused: bool,
     /// How often it was stopped because playback ran short.
     stops: u8,
+    /// Its waveform came once more, for the sake of its onsets.
+    was_loaded_again: bool,
     /// How often the connection was lost over it.
     losses: u8,
     /// Not to be tried before this.
@@ -540,6 +541,14 @@ impl Waveforms {
     /// Whether this song may be tried (again) now.
     pub fn may_try(&self, song: u64) -> bool {
         self.past.get(&song).is_none_or(|past| !past.has_failed && past.stops < GIVE_WAY && self.has_passed(past.again))
+    }
+
+    pub fn was_loaded_again(&self, song: u64) -> bool {
+        self.past.get(&song).is_some_and(|past| past.was_loaded_again)
+    }
+
+    pub fn note_loaded_again(&mut self, song: u64) {
+        self.past.entry(song).or_default().was_loaded_again = true;
     }
 
     pub fn may_ask(&self) -> bool {

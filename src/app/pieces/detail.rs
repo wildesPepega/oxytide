@@ -8,7 +8,7 @@ use eframe::egui::{self, Galley, RichText, Vec2};
 
 use super::header::top_tile;
 use super::player::picture_size;
-use super::{corner, Drawer, Want};
+use super::{corner, Drawer, Reader, Want};
 use crate::app::{paint_cover_r, App, NowTab, COVER_NOW};
 use crate::lyrics::active_line;
 use crate::model::{Artist, Track};
@@ -101,9 +101,14 @@ impl App {
 
     /// The same with a scroll position of its own: a column with other lyrics can lie beside the drawer.
     pub(super) fn drawer_info(&mut self, ui: &mut egui::Ui, tab: NowTab) {
+        let needed_below = self.lyrics_needed;
         std::mem::swap(&mut self.lyrics_view, &mut self.drawer_lyrics);
         self.track_info(ui, tab);
         std::mem::swap(&mut self.lyrics_view, &mut self.drawer_lyrics);
+        self.lyrics_needed = match tab {
+            NowTab::Lyrics => self.lyrics_needed.map(|(song, _)| (song, Reader::Drawer)),
+            NowTab::Credits => needed_below,
+        };
     }
 
     fn track_info(&mut self, ui: &mut egui::Ui, tab: NowTab) {
@@ -124,10 +129,11 @@ impl App {
     /// Asks for the lyrics and credits of a song that has not been shown yet.
     pub(super) fn load_track_info(&mut self) {
         let id = self.current.as_ref().map(|t| t.id);
+        self.lyrics_needed = id.map(|id| (id, if self.draws_detail() { Reader::Detail } else { Reader::Main }));
         if self.info_for != id {
             self.info_for = id;
-            self.lyrics = None;
-            self.lyrics_rev += 1;
+            self.tidal_lyrics = None;
+            self.show_lyrics(None);
             self.credits = None;
             self.lyrics_view.clear();
             self.drawer_lyrics.clear();
