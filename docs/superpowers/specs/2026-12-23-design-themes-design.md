@@ -222,10 +222,10 @@ A click acts on the song that the mouse button went down on, or on nothing: if
 the queue has changed before it was let go, other than by songs added at the
 end, or if the pointer has moved away in between, nothing happens. In a jam the
 entry of the room decides. A double-click on a cover plays its song and does not
-pause it: within the time and place of a double-click, the click after the one
-that started the song does nothing. After a removal the covers close up, so a
-click plays or pauses nothing until the pointer has moved. A button that comes
-to lie under the pointer still removes.
+pause it: for half a second, another click at the place of the one that started
+the song does nothing. After a removal the covers close up, so a click plays or
+pauses nothing until the pointer has moved. A button that comes to lie under the
+pointer still removes.
 
 **Everything else from today's full-screen player** opens in a drawer from the
 right, 360 points wide. Two buttons next to the zoom levels open it: "Text" for

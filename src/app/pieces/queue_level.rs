@@ -33,6 +33,8 @@ const SONGS_IN_VIEW: f32 = 9.0;
 const LEAST_SONG: f32 = 20.0;
 /// Below this the waveform cannot be told from a line.
 const LEAST_TIMELINE: f32 = 16.0;
+/// In seconds. Desktops allow 0.4 to 0.5, egui only 0.3.
+const DOUBLE_CLICK: f64 = 0.5;
 const TEXT: f32 = 14.0;
 const NOTHING_LEFT: &str = "No more tracks in the queue.";
 
@@ -251,11 +253,17 @@ impl App {
             let id = Id::new(("queue cover", target.id, target.index, target.entry));
             places.push((ui.interact(cover.body(), id, Sense::click()), target));
         }
-        if let Some((place, (resp, _))) = pointed.zip(places.last().cloned()) {
-            let remover = self.touch_pointed(ui, ground.rect, &mut row[place], &songs[place], resp);
-            places.extend(remover.map(|resp| (resp, Target { removes: true, ..row[place].target })));
-        } else if let Some((resp, target)) = places.iter().find(|(resp, _)| resp.has_focus()) {
-            let song = row.iter().position(|shown| shown.target == *target).map(|place| &songs[place]);
+        // Enter plays the one with the focus, wherever the pointer rests
+        let focused = places.iter().find(|(resp, _)| resp.has_focus() && self.stage.press.is_none()).cloned();
+        if let Some((place, (resp, target))) = pointed.zip(places.last().cloned()) {
+            let remover = self.touch_pointed(ui, ground.rect, &mut row[place], &resp);
+            places.extend(remover.map(|resp| (resp, Target { removes: true, ..target })));
+            if resp.hovered() && focused.is_none() {
+                resp.on_hover_text(self.song_hint(&songs[place], target.index));
+            }
+        }
+        if let Some((resp, target)) = focused {
+            let song = row.iter().position(|shown| shown.target == target).map(|place| &songs[place]);
             song.into_iter().for_each(|song| resp.show_tooltip_text(self.song_hint(song, target.index)));
         }
         let last = std::mem::replace(&mut self.stage.row, row);
@@ -263,7 +271,7 @@ impl App {
     }
 
     /// `ground`: where the row takes the mouse. Returns the button to remove the song, if it can be removed.
-    fn touch_pointed(&self, ui: &egui::Ui, ground: Rect, shown: &mut Shown, song: &Track, resp: Response) -> Option<Response> {
+    fn touch_pointed(&self, ui: &egui::Ui, ground: Rect, shown: &mut Shown, resp: &Response) -> Option<Response> {
         let Target { index, is_current, .. } = shown.target;
         let is_pointed = self.stage.press.is_some() || ui::is_pointed_at(ui, resp.rect);
         // the queue never drops the song that it is at, which in a jam can be a later one than the one that is heard
@@ -274,10 +282,7 @@ impl App {
             Some(ui.interact(rect, resp.id.with("remove"), Sense::click()))
         });
         let remover = remover.flatten();
-        remover.iter().chain([&resp]).for_each(ui::pointer_on_hover);
-        if resp.hovered() {
-            resp.on_hover_text(self.song_hint(song, index));
-        }
+        remover.iter().chain([resp]).for_each(ui::pointer_on_hover);
         remover
     }
 
@@ -334,8 +339,8 @@ impl App {
 
     /// Whether a click started a song just before, there. By now another cover may have come to lie under it.
     fn is_double_click(&self, ui: &egui::Ui, at: Pos2, time: f64) -> bool {
-        let (delay, slack) = ui.ctx().options(|options| (options.input_options.max_double_click_delay, options.input_options.max_click_dist));
-        self.stage.started.is_some_and(|(place, then)| time - then < delay && at.distance(place) <= slack)
+        let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
+        self.stage.started.is_some_and(|(place, then)| time - then < DOUBLE_CLICK && at.distance(place) <= slack)
     }
 
     /// The covers close up after a removal, so the next click there is not meant for what lies there then.
@@ -1676,7 +1681,7 @@ mod tests {
     fn a_double_click_on_a_cover_plays_it() {
         for place in [0, 2, 3, 4, 5, 6] {
             for clicks in [2, 3] {
-                for waits in [0, 1, 5, 12] {
+                for waits in [0, 1, 5, 12, 17, 25] {
                     let mut test = uneven_queue();
                     let (id, body) = bodies(&test)[place];
                     let at = body.center();
@@ -1703,7 +1708,7 @@ mod tests {
         let at = on_cover(&test, 0);
         test.click(at);
         assert_eq!(plays(&test), (0, 1, true));
-        frames(&mut test, 30);
+        frames(&mut test, 33);
         test.click(at);
         assert_eq!(plays(&test), (0, 1, false));
     }
@@ -1789,6 +1794,30 @@ mod tests {
         }
         said.sort_unstable();
         assert_eq!(said, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_hint_names_what_enter_plays_and_not_what_the_pointer_rests_on() {
+        use eframe::egui::Key;
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let hints = |drawn: &Drawn| (1..=4).filter(|id| drawn.contains(&format!("Song {id} · "))).collect::<Vec<u64>>();
+        let mut test = queue_of(&[1, 2, 3, 4]);
+        let place = bodies(&test).iter().position(|(id, _)| *id == 2).unwrap();
+        let at = on_cover(&test, place);
+        test.frame(vec![Event::PointerMoved(at)]);
+        assert_eq!(hints(&frames(&mut test, 90)), [2]);
+        let third = eframe::egui::Id::new(("queue cover", 3_u64, 2_usize, None::<crate::jam::room::EntryId>));
+        let found = (0..60).any(|_| {
+            test.frame(vec![key(Key::Tab)]);
+            test.frame(vec![]);
+            test.ctx.memory(|memory| memory.focused()) == Some(third)
+        });
+        assert!(found);
+        assert_eq!(hints(&frames(&mut test, 60)), [3]);
+        test.frame(vec![Event::PointerMoved(at + vec2(3.0, 0.0))]);
+        assert_eq!(hints(&frames(&mut test, 90)), [3], "Enter still plays it");
+        test.frame(vec![key(Key::Enter)]);
+        assert_eq!(plays(&test).1, 3);
     }
 
     #[test]
