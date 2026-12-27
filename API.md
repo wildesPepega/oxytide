@@ -234,7 +234,7 @@ The options and their values:
 | `time` | `follow` | `"flood"`: the time moves with the front of [the flood](#the-flood), inside its area | It stays in its place |
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
-| `status` | `show` | A list of `"quality"`, `"crossfade"` and `"jam"`, in the order you want | `["crossfade", "jam"]` |
+| `status` | `show` | A list of `"quality"`, `"rate"`, `"crossfade"` and `"jam"`, in the order you want. `"rate"` is the sample rate of the song, and after an arrow the one Oxytide converts it to, if it does. | `["crossfade", "jam"]` |
 | `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
 | `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |

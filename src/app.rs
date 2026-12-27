@@ -7031,6 +7031,16 @@ mod debug_shot {
                     self.finished = false;
                     self.loading = None;
                     self.now_quality = "HI_RES_LOSSLESS".into();
+                    self.now_signal = Some(super::Signal {
+                        codec: Some("FLAC".into()),
+                        rate: 96_000,
+                        channels: 2,
+                        bits: Some(24),
+                        decoded_rate: 96_000,
+                        loudness: None,
+                        out_rate: if std::env::var_os("OXYTIDE_SHOT_CONVERTED").is_some() { 48_000 } else { 96_000 },
+                        out_format: "f32".into(),
+                    });
                 }
             }
             if let Ok(n) = std::env::var("OXYTIDE_SHOT_EFFECT").unwrap_or_default().parse::<usize>() {

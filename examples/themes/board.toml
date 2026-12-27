@@ -77,7 +77,7 @@ color = "text_dim"
 valign = "center"
 
 [main.status]
-show = ["quality", "crossfade", "jam"]
+show = ["quality", "rate", "crossfade", "jam"]
 valign = "center"
 
 [main.transport]

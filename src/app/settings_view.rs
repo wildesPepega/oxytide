@@ -1259,7 +1259,7 @@ fn usage_bar(ui: &mut Ui, share: f32) {
 }
 
 /// "44.1 kHz", "96 kHz".
-fn khz(rate: u32) -> String {
+pub(super) fn khz(rate: u32) -> String {
     if rate.is_multiple_of(1000) { format!("{} kHz", rate / 1000) } else { format!("{:.1} kHz", f64::from(rate) / 1000.0) }
 }
 
