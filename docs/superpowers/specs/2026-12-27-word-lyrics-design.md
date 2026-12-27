@@ -321,7 +321,8 @@ of decision 7.
 
 > **Lyrics from LRCLIB, word by word**
 > Sends title, artist, album and length of songs you play while the full-screen
-> player or their lyrics are open to lrclib.net, a free lyrics service that has nothing to do
+> player or their lyrics are open (in Flood also the main window) to lrclib.net,
+> a free lyrics service that has nothing to do
 > with TIDAL. Nothing about you or your account goes with them; like any
 > website it sees your IP address. Words are then shown one by one where LRCLIB
 > times them and they fit the sound of the song. That needs a design with a
