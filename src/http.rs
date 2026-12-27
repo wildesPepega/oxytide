@@ -40,9 +40,10 @@ pub fn client(timeout: Duration) -> Result<reqwest::Client> {
         .context("building HTTP client")
 }
 
-/// For what may reach one host only: a redirect is an answer like any other, and no connection is kept alive.
-pub fn single_host_client(timeout: Duration) -> Result<reqwest::Client> {
-    builder(timeout).redirect(reqwest::redirect::Policy::none()).build().context("building HTTP client")
+/// For what may reach one host only, and once: a redirect is an answer like any other, and reqwest does not repeat
+/// a request that an HTTP/2 server refused. Nothing is unpacked, so a limit on the body counts what was sent.
+pub fn single_host(timeout: Duration) -> reqwest::ClientBuilder {
+    builder(timeout).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).no_gzip()
 }
 
 pub fn blocking(timeout: Duration) -> Result<reqwest::blocking::Client> {

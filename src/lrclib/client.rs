@@ -64,7 +64,7 @@ impl Client {
 
     fn with(address: &str, pace: Pace) -> Result<Self> {
         Ok(Self {
-            http: crate::http::single_host_client(pace.timeout)?,
+            http: crate::http::single_host(pace.timeout).build().context("building HTTP client")?,
             address: address.to_string(),
             pace,
             last_start: None,
@@ -160,6 +160,7 @@ fn retry_after(headers: &HeaderMap) -> Duration {
 mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::super::tests::EXAMPLE;
@@ -239,7 +240,8 @@ mod tests {
     }
 
     fn run<T>(future: impl std::future::Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+        let limited = async { tokio::time::timeout(Duration::from_secs(10), future).await.expect("it hangs") };
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(limited)
     }
 
     fn get(client: &mut Client, ask: &Ask) -> Answer {
@@ -267,7 +269,7 @@ mod tests {
         let song = "GET /api/get?track_name=M%C3%B6wen+%26+a%2Bb+%231&artist_name=Hall+%26+%C3%96l&duration=181";
         assert_eq!(lines, [format!("{song}&album_name=50%25+%3D+%3F HTTP/1.1"), format!("{song} HTTP/1.1")]);
         let agent = concat!("Oxytide v", env!("CARGO_PKG_VERSION"), " (https://github.com/wildesPepega/oxytide)");
-        let headers = [("accept", "*/*"), ("accept-encoding", "gzip"), ("host", address.trim_start_matches("http://")), ("user-agent", agent)];
+        let headers = [("accept", "*/*"), ("host", address.trim_start_matches("http://")), ("user-agent", agent)];
         for request in seen.iter() {
             assert_eq!(request.headers, headers.map(|(name, value)| (name.to_string(), value.to_string())));
         }
@@ -428,7 +430,10 @@ mod tests {
 
     #[test]
     fn a_server_that_cannot_be_reached_fails() {
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        // does not listen, and keeps the port from the servers of other tests
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = &closed.local_addr().unwrap();
         assert!(matches!(get(&mut Client::at(&format!("http://{closed}")), &song()), Answer::Failed));
     }
 
@@ -456,6 +461,45 @@ mod tests {
         for server in [silent, endless] {
             assert_fails(server, Pace { timeout: Duration::from_millis(200), gap: Duration::ZERO });
         }
+    }
+
+    /// Speaks HTTP/2 without TLS, answers every request with `refusal`, which gets its stream, and counts them.
+    fn refuse_http2(refusal: impl Fn([u8; 4]) -> Vec<u8> + Send + 'static) -> (String, Arc<AtomicUsize>) {
+        const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+        const HEADERS: u8 = 1;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let requests = count.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut preface = [0; 24];
+                let _ = stream.read_exact(&mut preface).and_then(|()| stream.write_all(&SETTINGS));
+                let mut head = [0; 9];
+                while stream.read_exact(&mut head).is_ok() {
+                    let [a, b, c, kind, _, id @ ..] = head;
+                    let _ = stream.read_exact(&mut vec![0; u32::from_be_bytes([0, a, b, c]) as usize]);
+                    if kind == HEADERS {
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream.write_all(&refusal(id));
+                    }
+                }
+            }
+        });
+        (address, count)
+    }
+
+    #[test]
+    fn a_refused_request_is_not_repeated() {
+        let refused_stream = |id: [u8; 4]| [&[0, 0, 4, 3, 0], &id[..], &[0, 0, 0, 7]].concat();
+        let graceful_goaway = |_: [u8; 4]| [&[0, 0, 8, 7, 0][..], &[0; 12]].concat();
+        let requests = [refuse_http2(refused_stream), refuse_http2(graceful_goaway)].map(|(address, requests)| {
+            let mut client = Client::at(&address);
+            client.http = crate::http::single_host(PACE.timeout).http2_prior_knowledge().build().unwrap();
+            assert!(matches!(get(&mut client, &single()), Answer::Failed));
+            requests.load(Ordering::Relaxed)
+        });
+        assert_eq!(requests, [1, 1]);
     }
 
     #[test]
