@@ -137,6 +137,12 @@ the app keeps at most 8. Rejected: computing it always, which would cost every
 user processor time for a setting that is off. Cost if wrong: about 3 MB of
 traffic for such a song.
 
+A load whose file has arrived is not stopped when playback needs the
+connection; one that still downloads gives way as before. With the curve a load
+takes a few times longer. Where it was still computing when the next song is
+fetched ahead, at second 5, it was stopped although its file was there, and the
+words came about 4 s later.
+
 **3. Without a curve there is no check and so no words.** That covers a closed
 or hidden detail view, designs without a timeline, *Waveform of the whole song*
 off, songs over 20 minutes, a failed load and no connection. These show TIDAL's
@@ -351,6 +357,16 @@ It does not show:
 - single words lighting up in the lyrics column or the Text drawer. They show
   lines;
 - anything from LRCLIB after a restart without asking again.
+
+To try with your own songs, in Flood with the setting on:
+
+- A song you know well, on the Lyrics level: do the words come with the
+  singing? *Timing* below the setting shifts all lyrics.
+- A jump to another song: TIDAL's lines first, then the fade to the words.
+- A song switched off with W and on again, then the same from the right click
+  on its title. A song left off stays off after a restart.
+- A saved song.
+- The setting off again: TIDAL's lines as before.
 
 ## Left to the builder
 
