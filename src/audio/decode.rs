@@ -93,6 +93,8 @@ pub struct Ready {
     pub rate: u32,
     pub channels: u16,
     pub bits: Option<u32>,
+    /// What is decoded of the stream has this rate: for HE-AAC, of which only the core is, usually half of `rate`.
+    pub decoded_rate: u32,
 }
 
 /// Shared between a deck's decoder thread and the engine.
@@ -401,8 +403,8 @@ fn find_box<'a>(mut boxes: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
 struct Edit {
     /// In the time base of the track.
     start: u64,
-    /// In that of the movie.
-    length: u64,
+    /// In that of the movie; `None` if another part of the file follows.
+    length: Option<u64>,
 }
 
 impl Edit {
@@ -418,10 +420,10 @@ impl Edit {
                 _ => (u32::from_be_bytes(*edit.first_chunk()?).into(), i32::from_be_bytes(*edit.get(4..)?.first_chunk()?).into()),
             })
         };
-        // -1 is a pause before the song
-        let mut edits = edits.chunks(if *version == 1 { 20 } else { 12 }).take(count).map_while(read);
-        let (length, start) = edits.find(|&(_, start)| start != -1)?;
-        Some(Self { start: start.try_into().ok()?, length })
+        // -1 is a pause
+        let mut edits = edits.chunks(if *version == 1 { 20 } else { 12 }).take(count).map_while(read).filter(|&(_, start)| start != -1);
+        let (length, start) = edits.next()?;
+        Some(Self { start: start.try_into().ok()?, length: edits.next().is_none().then_some(length) })
     }
 }
 
@@ -436,12 +438,22 @@ fn movie_scale(index: &[u8]) -> Option<u32> {
 /// The rate at which AAC is decoded here: for HE-AAC that of its core.
 fn core_rate(params: &CodecParameters) -> Option<u32> {
     const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+    if params.codec != CODEC_TYPE_AAC {
+        return None;
+    }
     let [first, second, ..] = **params.extra_data.as_ref()? else { return None };
     RATES.get(usize::from((first & 7) << 1 | second >> 7)).copied()
 }
 
+/// A track of an MP4 file may count in another rate than the one the container names.
+fn seconds(params: &CodecParameters, time: u64) -> f64 {
+    let Some(base) = params.time_base else { return time as f64 / f64::from(params.sample_rate.unwrap_or(1)) };
+    let time = base.calc_time(time);
+    time.seconds as f64 + time.frac
+}
+
 /// Seconds of the decoded sound before the song begins, and the second at which it ends if the file says so.
-fn bounds(params: &CodecParameters, index: &[u8]) -> (f64, Option<f64>) {
+fn bounds(params: &CodecParameters, index: &[u8], known_duration: f64) -> (f64, Option<f64>) {
     /// What TIDAL's encoder puts first, for AAC-LC and for the core of HE-AAC.
     const USUAL: f64 = 2048.0;
     /// A whole HE-AAC decoder is late by so many frames of the core, and the edit list counts them. Symphonia
@@ -451,6 +463,8 @@ fn bounds(params: &CodecParameters, index: &[u8]) -> (f64, Option<f64>) {
     /// An encoder fills up the last packet and adds one or two for its own delay. A list that leaves out more than
     /// these frames is taken for a wrong one: a little silence is better than a song without its end.
     const MOST_PADDING: f64 = 4096.0;
+    /// TIDAL names whole seconds. An end that comes sooner than this before them is that of a part of the song.
+    const MOST_MISSING: f64 = 2.0;
     if params.codec != CODEC_TYPE_AAC {
         return (0.0, None);
     }
@@ -458,21 +472,20 @@ fn bounds(params: &CodecParameters, index: &[u8]) -> (f64, Option<f64>) {
     let core = core_rate(params).filter(|core| core * 2 == rate);
     let own_rate = f64::from(core.unwrap_or(rate));
     let late = if core.is_some() { SPECTRAL_DELAY / own_rate } else { 0.0 };
-    let seconds = |time| params.time_base.map(|base| base.calc_time(time)).map(|time| time.seconds as f64 + time.frac);
 
-    let edit = Edit::find(index).and_then(|edit| Some((edit, seconds(edit.start)?)));
+    let edit = Edit::find(index).map(|edit| (edit, seconds(params, edit.start)));
     let Some((edit, start, lead)) = edit.map(|(edit, start)| (edit, start, (start - late).max(0.0))).filter(|&(.., lead)| lead <= MOST) else {
         return (USUAL / own_rate, None);
     };
     let end = || {
         let tick = 1.0 / f64::from(movie_scale(index)?);
-        let whole = seconds(params.n_frames.filter(|&frames| frames > 0)?)?;
-        let end = start + edit.length as f64 * tick;
+        let whole = seconds(params, params.n_frames.filter(|&frames| frames > 0)?);
+        let end = start + edit.length? as f64 * tick;
         let padding = whole - end;
         let is_likely = (-tick..=MOST_PADDING / own_rate).contains(&padding);
         // the movie often counts in milliseconds, the track in frames
         let end = if padding <= tick { whole } else { end };
-        Some(end - late).filter(|&end| is_likely && end > lead)
+        Some(end - late).filter(|&end| is_likely && end > lead && end - lead >= known_duration - MOST_MISSING)
     };
     (lead, end())
 }
@@ -503,7 +516,7 @@ enum Next {
 }
 
 impl Song {
-    fn open(reader: Box<dyn MediaSource>, hint: &Hint) -> Result<Self> {
+    fn open(reader: Box<dyn MediaSource>, hint: &Hint, known_duration: f64) -> Result<Self> {
         let is_seekable = reader.is_seekable();
         let index = Arc::default();
         let reader = Listening { inner: reader, pos: 0, from: 0, index: Arc::clone(&index) };
@@ -521,7 +534,7 @@ impl Song {
         let rate = track.codec_params.sample_rate.ok_or_else(|| anyhow!("stream without a sample rate"))?;
         let decoder =
             symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| anyhow!("unsupported codec: {e}"))?;
-        let (lead, end) = bounds(&track.codec_params, &index.lock().unwrap_or_else(PoisonError::into_inner));
+        let (lead, end) = bounds(&track.codec_params, &index.lock().unwrap_or_else(PoisonError::into_inner), known_duration);
         Ok(Self { format, track, decoder, rate, is_seekable, lead, end, samples: None, stereo: Vec::new() })
     }
 
@@ -581,12 +594,13 @@ pub struct Piece<'a> {
     pub worked: Duration,
 }
 
-/// Calls `each` with every packet of `source` from where the song begins, until it says `false`.
-pub fn read_all(source: &Source, codec: Option<&str>, halt: &Halt, each: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
-    read_within(source, codec, halt, MOST_BYTES, PATIENCE, each)
+/// Calls `each` with every packet of `source` from where the song begins, until it says `false`. `known_duration` as in
+/// `Feed::start`, so that both end a song at the same place.
+pub fn read_all(source: &Source, codec: Option<&str>, known_duration: f64, halt: &Halt, each: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
+    read_within(source, codec, known_duration, halt, MOST_BYTES, PATIENCE, each)
 }
 
-fn read_within(source: &Source, codec: Option<&str>, halt: &Halt, bytes: u64, time: Duration, each: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
+fn read_within(source: &Source, codec: Option<&str>, known_duration: f64, halt: &Halt, bytes: u64, time: Duration, each: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
     let mut began = Instant::now();
     let until = began + time;
     let left = Arc::new(AtomicU64::new(bytes));
@@ -599,7 +613,7 @@ fn read_within(source: &Source, codec: Option<&str>, halt: &Halt, bytes: u64, ti
             waited.fetch_add(nanoseconds(asked), Ordering::Relaxed);
             Ok(Box::new(Bounded { inner, may_seek, left: left.clone(), until, waited: waited.clone() }))
         })?;
-        Song::open(reader, &hint)
+        Song::open(reader, &hint, known_duration)
     };
     // symphonia goes through a whole MP4 file that can seek before it begins, and so would fetch it twice
     let mut song = match open(false) {
@@ -747,9 +761,9 @@ impl Job {
         let began = std::time::Instant::now();
         let (reader, hint, offset) = locate(source, codec, start_at, |plan| Ok(Box::new(self.open(plan, status)?)))?;
         log::debug!("stream open after {:?}", began.elapsed());
-        let mut song = Song::open(reader, &hint)?;
+        let mut song = Song::open(reader, &hint, known_duration)?;
         let rate = song.rate;
-        let length = song.track.codec_params.n_frames.filter(|&n| n > 0 && song.is_seekable).map(|n| n as f64 / f64::from(rate));
+        let length = song.track.codec_params.n_frames.filter(|&n| n > 0 && song.is_seekable).map(|n| seconds(&song.track.codec_params, n));
         let end = song.end.or(length);
         let duration = end.map_or(known_duration, |end| (end - song.lead).max(0.0));
         // In the time of the stream. A start beyond the end stays there and fails: a jam would load the song again and
@@ -761,9 +775,9 @@ impl Job {
             return Err(anyhow!("seeking failed: the song ends before {start_at:.2} s"));
         }
 
-        // frames of the track (at its own rate) to drop before the first one heard
-        let mut skip = ((target - offset) * f64::from(rate)).round() as u64;
-        let mut start = offset + skip as f64 / f64::from(rate);
+        // to drop before the first frame heard, in whole frames
+        let mut skip = ((target - offset) * f64::from(rate)).round() / f64::from(rate);
+        let mut start = offset + skip;
         // a jump costs a request, and what the encoder put first is no reason for one
         if song.is_seekable && start_at - offset > 0.05 {
             let seeked = song
@@ -771,17 +785,16 @@ impl Job {
                 .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(target), track_id: Some(song.track.id) })
                 .map_err(|e| anyhow!("seeking failed: {e}"))?;
             song.decoder.reset();
-            // a timestamp in the track's time base: with codecs we play that is the sample rate
-            start = seeked.required_ts as f64 / f64::from(rate);
-            skip = seeked.required_ts.saturating_sub(seeked.actual_ts);
+            start = seconds(&song.track.codec_params, seeked.required_ts);
+            skip = seconds(&song.track.codec_params, seeked.required_ts.saturating_sub(seeked.actual_ts));
         }
-        let mut part = Part::of(&song, skip as f64 / f64::from(rate), start);
+        let mut part = Part::of(&song, skip, start);
         let start = (start - song.lead).max(0.0);
         log::debug!("decoder ready after {:?} (at {start:.2} s)", began.elapsed());
         let params = &song.track.codec_params;
         let channels = params.channels.map_or(2, |c| u16::try_from(c.count()).unwrap_or(2));
         let bits = params.bits_per_sample.filter(|b| (1..=64).contains(b));
-        let _ = status.ready.set(Ready { duration, start, rate, channels, bits });
+        let _ = status.ready.set(Ready { duration, start, rate, channels, bits, decoded_rate: core_rate(params).unwrap_or(rate) });
         crate::wake::wake();
 
         // the engine picks the rate to write at, now that it knows the stream's
@@ -941,8 +954,13 @@ fn write(ring: &mut rtrb::Producer<f32>, mut samples: &[f32], stop: &AtomicBool)
 /// Decode up to `frames` frames of `source` from `start_at` at `out_rate` (tests).
 #[cfg(test)]
 pub fn decode_some(source: Source, codec: Option<String>, start_at: f64, out_rate: u32, frames: usize) -> Result<(Ready, Vec<f32>)> {
+    decode_known(source, codec, 0.0, start_at, out_rate, frames)
+}
+
+#[cfg(test)]
+fn decode_known(source: Source, codec: Option<String>, known_duration: f64, start_at: f64, out_rate: u32, frames: usize) -> Result<(Ready, Vec<f32>)> {
     let (producer, mut consumer) = rtrb::RingBuffer::new(out_rate as usize * 2);
-    let feed = Feed::start(source, codec, start_at, 0.0, Arc::new(AtomicU32::new(out_rate)), producer);
+    let feed = Feed::start(source, codec, start_at, known_duration, Arc::new(AtomicU32::new(out_rate)), producer);
     let mut out = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while out.len() < frames * 2 && std::time::Instant::now() < deadline {
@@ -1195,7 +1213,7 @@ pub mod tests {
     /// The frames of all packets, and how many of those there are.
     fn read_through(source: &Source, codec: &str) -> Result<(usize, usize)> {
         let (mut frames, mut packets) = (0, 0);
-        read_all(source, Some(codec), &Halt::default(), &mut |piece| {
+        read_all(source, Some(codec), 0.0, &Halt::default(), &mut |piece| {
             frames += piece.stereo.len() / 2;
             packets += usize::from(!piece.stereo.is_empty());
             true
@@ -1249,11 +1267,11 @@ pub mod tests {
             Ok(Box::new(Bounded { inner, may_seek: true, left: left.clone(), until: Instant::now() + PATIENCE, waited: Arc::default() }))
         })
         .unwrap();
-        let mut song = Song::open(reader, &hint).unwrap();
+        let mut song = Song::open(reader, &hint, 0.0).unwrap();
         while !matches!(song.next().unwrap(), Next::End) {}
         let of_the_second = MOST_BYTES - left.load(Ordering::Relaxed);
 
-        let read = |bytes| read_within(&source, None, &Halt::default(), bytes, PATIENCE, &mut |_| true);
+        let read = |bytes| read_within(&source, None, 0.0, &Halt::default(), bytes, PATIENCE, &mut |_| true);
         assert!(read(of_the_second + 1).is_err());
         assert!(read(of_the_second + 100_000).is_ok());
     }
@@ -1272,7 +1290,7 @@ pub mod tests {
             }
         });
         let read = |time, worked: &mut Duration| {
-            read_within(&source, None, &Halt::default(), MOST_BYTES, time, &mut |piece| {
+            read_within(&source, None, 0.0, &Halt::default(), MOST_BYTES, time, &mut |piece| {
                 *worked += piece.worked;
                 true
             })
@@ -1291,7 +1309,7 @@ pub mod tests {
         let source = Source::File(url);
         assert_eq!(decode_some(source.clone(), None, 0.0, 44_100, 100).unwrap().0.rate, 44_100);
         let mut packets = Vec::new();
-        read_all(&source, Some("MP4A.40.5"), &Halt::default(), &mut |piece| {
+        read_all(&source, Some("MP4A.40.5"), 0.0, &Halt::default(), &mut |piece| {
             packets.push((piece.rate, piece.stereo.len()));
             true
         })
@@ -1359,8 +1377,12 @@ pub mod tests {
 
     /// The seconds that `read_all` gives.
     fn read(file: &[u8]) -> f64 {
+        read_known(file, 0.0)
+    }
+
+    fn read_known(file: &[u8], known_duration: f64) -> f64 {
         let mut seconds = 0.0;
-        read_all(&Source::File(served(file).0), None, &Halt::default(), &mut |piece| {
+        read_all(&Source::File(served(file).0), None, known_duration, &Halt::default(), &mut |piece| {
             seconds += piece.stereo.len() as f64 / 2.0 / f64::from(piece.rate);
             true
         })
@@ -1453,6 +1475,96 @@ pub mod tests {
     }
 
     #[test]
+    fn a_header_as_short_as_the_list_ends_no_song_that_is_longer() {
+        const FROM: u32 = 5000;
+        let whole = f64::from(204_800 - FROM) / 44_100.0;
+        let play = |file: &[u8], known, start_at: f64| {
+            let (_, sound) = decode_known(Source::File(served(file).0), None, known, start_at, 44_100, 1_000_000).unwrap();
+            start_at + sound.len() as f64 / 2.0 / 44_100.0
+        };
+        // seconds of the header, those TIDAL names, and those that are to come
+        let cases = [(1, 5.0, whole), (1, 4.0, whole), (2, 5.0, whole), (2, 4.0, whole), (2, 3.0, 2.0 - f64::from(FROM) / 44_100.0), (4, 5.0, 4.0 - f64::from(FROM) / 44_100.0)];
+        let mut wrong = Vec::new();
+        for (header, known, expected) in cases {
+            let file = padded(false, FROM, 204_800 - header * 44_100, false);
+            let came = [play(&file, known, 0.0), play(&file, known, 0.5), read_known(&file, known)];
+            if came.iter().any(|came| (came - expected).abs() > 1e-4) {
+                wrong.push(format!("{header} s in the file, {known} s at TIDAL: up to {came:.2?} s and not {expected:.2}"));
+            }
+        }
+        // the index knows only the first of two fragments
+        let [init, first, second] = burst_in_fragments(false, Some(FROM));
+        let edits = table(b"elst", &[1, in_movie_time(102_400 - FROM), FROM, 0x1_0000]);
+        let at = init.windows(4).position(|bytes| bytes == b"elst").unwrap() - 4;
+        let mut init = with_header(init, 102_400);
+        init[at..at + edits.len()].copy_from_slice(&edits);
+        for start_at in [0.0, 2.33] {
+            let [init, first, second] = [&init, &first, &second].map(|part| served(part).0);
+            let source = Source::Segments { init, media: vec![first, second], starts: vec![0.0, 102_400.0 / 44_100.0] };
+            let came = decode_known(source, None, 5.0, start_at, 44_100, 1_000_000).map(|(_, sound)| start_at + sound.len() as f64 / 2.0 / 44_100.0);
+            if !came.as_ref().is_ok_and(|came| (came - whole).abs() < 1e-4) {
+                wrong.push(format!("in segments from {start_at}: up to {came:.2?} s and not {whole:.2}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_track_may_count_in_another_rate_than_the_container_names() {
+        // HE-AAC that names the rate of its core, with twice that as the scale of its track
+        let of_core = |mut file: Vec<u8>| {
+            let at = file.windows(4).position(|bytes| bytes == b"mp4a").unwrap() + 28;
+            assert_eq!(file[at..at + 4], (44_100_u32 << 16).to_be_bytes());
+            file[at..at + 4].copy_from_slice(&(22_050_u32 << 16).to_be_bytes());
+            file
+        };
+        let mut wrong = Vec::new();
+        for (name, file, from, end) in [("with a list", padded(true, 5962, 434, false), 5962.0, 409_166.0), ("without one", burst(true, None), 4096.0, 409_600.0)] {
+            let (file, length, place) = (of_core(file), (end - from) / 44_100.0, f64::from(2 * 101 * 1024) / 44_100.0 - from / 44_100.0);
+            for start_at in [0.0, 0.03, 3.0, 6.0] {
+                let (ready, sound) = decode_some(Source::File(served(&file).0), None, start_at, 44_100, 1_000_000).unwrap();
+                let came = start_at + sound.len() as f64 / 2.0 / 44_100.0;
+                let heard = sound.iter().step_by(2).position(|v| v.abs() > 0.2).map(|at| start_at + at as f64 / 44_100.0);
+                let is_heard = if start_at < place { heard.is_some_and(|at| (at - place).abs() < 0.01) } else { heard.is_none() };
+                if (ready.start - start_at).abs() > 1e-4 || (ready.duration - length).abs() > 1e-4 || (came - length).abs() > 1e-4 || !is_heard {
+                    wrong.push(format!("{name} from {start_at}: told {:.2} of {:.2} s, up to {came:.2} s and not {length:.2}, the burst at {heard:.2?} and not {place:.2}", ready.start, ready.duration));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn the_rate_that_is_decoded_is_told_at_once() {
+        for (name, file, rates) in [
+            ("AAC-LC", burst(false, None), (44_100, 44_100)),
+            ("HE-AAC", burst(true, None), (44_100, 22_050)),
+            ("FLAC", flac(20), (44_100, 44_100)),
+            ("WAV", wav(48_000, 0.2), (48_000, 48_000)),
+        ] {
+            let source = Source::File(served(&file).0);
+            let ready = decode_some(source.clone(), None, 0.0, 44_100, 100).unwrap().0;
+            assert_eq!((ready.rate, ready.decoded_rate), rates, "{name}");
+            read_all(&source, None, 0.0, &Halt::default(), &mut |piece| {
+                assert_eq!(piece.rate, ready.decoded_rate, "{name}");
+                false
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_list_with_more_than_one_part_ends_no_song() {
+        let length = in_movie_time(204_800 - 5000);
+        let whole = f64::from(204_800 - 5000) / 44_100.0;
+        for (more, after, expected) in [(60, 5000 + (length - 60) * 441 / 10, whole), (60, 0, whole), (60, u32::MAX, f64::from(length - 60) / 1000.0)] {
+            let file = with_edits(false, &table(b"elst", &[2, length - 60, 5000, 0x1_0000, more, after, 0x1_0000]));
+            let came = heard(&file, 0.0, 44_100).1;
+            assert!((came - expected).abs() < 1e-4 && (read(&file) - expected).abs() < 1e-4, "{more} ms from {after}: {came} s and not {expected}");
+        }
+    }
+
+    #[test]
     fn a_long_version_of_the_edit_list_ends_a_song_too() {
         let length = in_movie_time(204_800 - 1500 - 5000);
         let paused = [2, 0, 100, u32::MAX, u32::MAX, 0x1_0000, 0, length, 0, 5000, 0x1_0000];
@@ -1466,7 +1578,7 @@ pub mod tests {
     fn only_a_sensible_edit_list_counts() {
         let of = |file: &[u8]| {
             let (reader, hint, _) = locate(&Source::File(served(file).0), None, 0.0, |plan| Ok(Box::new(StreamReader::start(plan)))).unwrap();
-            Song::open(reader, &hint).unwrap().lead * 44_100.0
+            Song::open(reader, &hint, 0.0).unwrap().lead * 44_100.0
         };
         let near = |lead: f64, expected: f64| (lead - expected).abs() < 1e-6;
         assert!(near(of(&burst(false, Some(5000))), 5000.0));
@@ -1491,7 +1603,7 @@ pub mod tests {
         let file = burst(false, Some(5000));
         let begin = file.windows(4).position(|bytes| bytes == b"moov").unwrap() - 4;
         let index = &file[begin..begin + 600];
-        let whole = Some(Edit { start: 5000, length: 4531 });
+        let whole = Some(Edit { start: 5000, length: Some(4531) });
         assert_eq!((Edit::find(index), movie_scale(index)), (whole, Some(1000)));
         for length in 0..index.len() {
             let (edit, scale) = (Edit::find(&index[..length]), movie_scale(&index[..length]));
@@ -1671,7 +1783,7 @@ pub mod tests {
         let segments = Source::Segments { init: serve(init), media: vec![serve(first), serve(second)], starts: vec![0.0, 1.13] };
         for source in [Source::File(serve(&data)), segments] {
             let (mut samples, mut rates) = (Vec::new(), Vec::new());
-            read_all(&source, None, &Halt::default(), &mut |piece| {
+            read_all(&source, None, 0.0, &Halt::default(), &mut |piece| {
                 samples.extend_from_slice(piece.stereo);
                 rates.push(piece.rate);
                 true
@@ -1682,7 +1794,7 @@ pub mod tests {
             assert!(rates.iter().all(|&rate| rate == 44_100));
 
             let mut calls = 0;
-            read_all(&source, None, &Halt::default(), &mut |_| {
+            read_all(&source, None, 0.0, &Halt::default(), &mut |_| {
                 calls += 1;
                 calls < 3
             })
@@ -1739,7 +1851,7 @@ pub mod tests {
         });
         let began = std::time::Instant::now();
         let mut worked = Duration::ZERO;
-        read_all(&Source::File(url), None, &Halt::default(), &mut |piece| {
+        read_all(&Source::File(url), None, 0.0, &Halt::default(), &mut |piece| {
             worked += piece.worked;
             true
         })
@@ -1753,7 +1865,7 @@ pub mod tests {
     fn a_stream_without_an_end_is_given_up() {
         let fast = Source::File(endless(endless_wav(), vec![0; 64 * 1024], Duration::ZERO));
         let mut frames = 0;
-        let read = read_within(&fast, None, &Halt::default(), 1_000_000, PATIENCE, &mut |piece| {
+        let read = read_within(&fast, None, 0.0, &Halt::default(), 1_000_000, PATIENCE, &mut |piece| {
             frames += piece.stereo.len() / 2;
             true
         });
@@ -1763,7 +1875,7 @@ pub mod tests {
         // the bytes keep coming, so nothing else would call it stalled
         let slow = Source::File(endless(endless_wav(), vec![0; 100], Duration::from_millis(50)));
         let began = Instant::now();
-        let read = read_within(&slow, None, &Halt::default(), MOST_BYTES, Duration::from_secs(1), &mut |_| began.elapsed() < Duration::from_secs(20));
+        let read = read_within(&slow, None, 0.0, &Halt::default(), MOST_BYTES, Duration::from_secs(1), &mut |_| began.elapsed() < Duration::from_secs(20));
         assert!(read.is_err());
         assert!(began.elapsed() >= Duration::from_secs(1), "{:?}", began.elapsed());
     }
@@ -1775,7 +1887,7 @@ pub mod tests {
         frames.resize(16 + 207, 0);
         let (url, _) = super::super::stream::tests::serve(Arc::new(frames.repeat(50)), true);
         let mut lengths = Vec::new();
-        read_all(&Source::File(url), Some("MP4A.40.2"), &Halt::default(), &mut |piece| {
+        read_all(&Source::File(url), Some("MP4A.40.2"), 0.0, &Halt::default(), &mut |piece| {
             lengths.push(piece.stereo.len());
             true
         })
@@ -1789,7 +1901,7 @@ pub mod tests {
         let (url, _) = super::super::stream::tests::serve(Arc::new(wav(44_100, 3.0)), true);
         let halt = Halt::default();
         let mut calls = 0;
-        let read = read_all(&Source::File(url), None, &halt, &mut |_| {
+        let read = read_all(&Source::File(url), None, 0.0, &halt, &mut |_| {
             calls += 1;
             halt.stop();
             true
@@ -1799,7 +1911,7 @@ pub mod tests {
 
         let (silent, ..) = super::super::stream::tests::hush(None);
         let began = Instant::now();
-        assert!(read_all(&Source::File(silent), None, &halt, &mut |_| true).is_err());
+        assert!(read_all(&Source::File(silent), None, 0.0, &halt, &mut |_| true).is_err());
         assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
     }
 

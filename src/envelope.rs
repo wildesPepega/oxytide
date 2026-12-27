@@ -401,7 +401,7 @@ fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, halt: &Halt) -
     let mut collector = Collector::default();
     let mut worked = Duration::ZERO;
     let mut due = PER_SECOND;
-    audio::read_all(source, codec, halt, &mut |piece| {
+    audio::read_all(source, codec, seconds, halt, &mut |piece| {
         let began = Instant::now();
         collector.push(piece.rate, piece.stereo);
         worked += piece.worked + began.elapsed();
@@ -1360,6 +1360,13 @@ mod tests {
             let place = place_of_burst(name, &values);
             assert!((place - expected).abs() <= 0.01, "{name}: at {place} and not at {expected}");
         }
+    }
+
+    #[test]
+    fn a_file_that_names_two_seconds_of_a_song_gives_a_whole_waveform() {
+        let file = audio::test_padded(false, 5000, 204_800 - 88_200, false);
+        let (_, values) = done(load(served(file), 5.0));
+        assert_eq!(values.len(), ((204_800 - 5000) as f64 / 44_100.0 * PER_SECOND as f64) as usize);
     }
 
     #[test]

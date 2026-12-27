@@ -260,16 +260,10 @@ struct Signal {
     rate: u32,
     channels: u16,
     bits: Option<u32>,
+    decoded_rate: u32,
     loudness: Option<crate::audio::Loudness>,
     out_rate: u32,
     out_format: String,
-}
-
-impl Signal {
-    /// Of HE-AAC only the core is decoded, which has half the rate.
-    fn decoded_rate(&self) -> u32 {
-        if self.codec.as_deref() == Some("MP4A.40.5") { self.rate / 2 } else { self.rate }
-    }
 }
 
 pub struct App {
@@ -1227,6 +1221,7 @@ impl App {
                     rate,
                     channels,
                     bits,
+                    decoded_rate,
                     loudness,
                     out_rate,
                     out_format,
@@ -1272,7 +1267,7 @@ impl App {
                     self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
-                    self.now_signal = Some(Signal { codec, rate, channels, bits, loudness, out_rate, out_format });
+                    self.now_signal = Some(Signal { codec, rate, channels, bits, decoded_rate, loudness, out_rate, out_format });
                     // what the engine really does, not what was meant when the load was sent: a
                     // click on play/pause in between must not leave the button the wrong way round
                     self.playing = engine_playing;
@@ -7187,6 +7182,7 @@ mod tests {
                 rate: 44100,
                 channels: 2,
                 bits: None,
+                decoded_rate: 44100,
                 loudness: None,
                 out_rate: 44100,
                 out_format: String::new(),
@@ -8350,17 +8346,26 @@ mod tests {
         (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Playback);
         test.app.cfg.volume = 1.0;
         test.app.cfg.normalize = false;
-        for (codec, out_rate, title, text) in [
-            ("MP4A.40.2", 44_100, "Bit-perfect", "Oxytide hands the song on unchanged."),
-            ("MP4A.40.5", 44_100, "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
-            ("MP4A.40.5", 48_000, "Changed by Oxytide", "Converted from 22.1 kHz to 48 kHz."),
-            ("MP4A.40.2", 48_000, "Changed by Oxytide", "Converted from 44.1 kHz to 48 kHz."),
+        let mut wrong = Vec::new();
+        for (codec, rate, decoded_rate, out_rate, song, title, text) in [
+            (Some("MP4A.40.2"), 44_100, 44_100, 44_100, "AAC · 44.1 kHz · stereo", "Bit-perfect", "Oxytide hands the song on unchanged."),
+            (Some("MP4A.40.2"), 44_100, 44_100, 48_000, "AAC · 44.1 kHz · stereo", "Changed by Oxytide", "Converted from 44.1 kHz to 48 kHz."),
+            (Some("MP4A.40.5"), 44_100, 22_050, 44_100, "AAC · 44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
+            (Some("MP4A.40.5"), 44_100, 22_050, 48_000, "AAC · 44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 48 kHz."),
+            (Some("MP4A.40.29"), 44_100, 22_050, 44_100, "AAC · 44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
+            (None, 44_100, 22_050, 44_100, "44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
+            (Some("MP4A.40.5"), 22_050, 22_050, 44_100, "AAC · 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
         ] {
-            test.app.now_signal = Some(Signal { codec: Some(codec.into()), rate: 44_100, channels: 2, bits: None, loudness: None, out_rate, out_format: "f32".into() });
+            test.app.now_signal = Some(Signal { codec: codec.map(str::to_string), rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
             test.frame(vec![]);
             let drawn = test.frame(vec![]);
-            assert!(drawn.contains(title) && drawn.contains(text), "{codec} at {out_rate} Hz");
+            for text in [song, title, text] {
+                if !drawn.contains(text) {
+                    wrong.push(format!("{codec:?} of {rate} Hz, decoded at {decoded_rate}, at {out_rate} Hz: no {text:?}"));
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

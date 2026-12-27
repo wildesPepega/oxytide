@@ -270,7 +270,9 @@ impl App {
             2 => "stereo".to_string(),
             n => format!("{n} channels (as stereo)"),
         };
-        let source = [codec.map(str::to_string), signal.bits.map(|b| format!("{b} bit")), Some(khz(signal.rate)), Some(channels)];
+        let decoded = signal.decoded_rate;
+        let rate = if decoded == signal.rate { khz(decoded) } else { format!("{}, decoded at {}", khz(signal.rate), khz(decoded)) };
+        let source = [codec.map(str::to_string), signal.bits.map(|b| format!("{b} bit")), Some(rate), Some(channels)];
         row(ui, "This song", &source.into_iter().flatten().collect::<Vec<_>>().join(" · "), |_| {});
         divider(ui);
         let sample = match signal.out_format.as_str() {
@@ -285,7 +287,6 @@ impl App {
         divider(ui);
 
         let mut changes = Vec::new();
-        let decoded = signal.decoded_rate();
         if signal.out_rate != decoded {
             changes.push(format!("converted from {} to {}", khz(decoded), khz(signal.out_rate)));
         }

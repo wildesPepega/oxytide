@@ -149,6 +149,8 @@ pub enum AudioEv {
         rate: u32,
         channels: u16,
         bits: Option<u32>,
+        /// Of HE-AAC only the core is decoded.
+        decoded_rate: u32,
         loudness: Option<Loudness>,
         /// The output: its rate and sample format ("f32", "i16", …).
         out_rate: u32,
@@ -766,6 +768,7 @@ impl Engine {
                 rate: ready.rate,
                 channels: ready.channels,
                 bits: ready.bits,
+                decoded_rate: ready.decoded_rate,
                 loudness: cur.req.loudness,
                 out_rate: rate,
                 out_format,
@@ -1492,10 +1495,10 @@ mod broken_stream_tests {
     /// A room says when a song is over by adding up the lengths that the engine tells.
     #[test]
     fn songs_that_follow_each_other_stay_with_the_clock_of_a_room() {
-        // 434 frames follow a song at TIDAL
-        let low = || test_padded(true, 2 * (2500 + 481), 434, false);
-        let high = || test_padded(false, 5000, 434, false);
-        let lossless = test_flac(50, |_| 0);
+        // with the seconds that TIDAL would name; there, 434 frames follow a song
+        let low = || (test_padded(true, 2 * (2500 + 481), 434, false), 9);
+        let high = || (test_padded(false, 5000, 434, false), 5);
+        let lossless = (test_flac(50, |_| 0), 5);
         for (name, files) in [("High", [high(), high(), high(), high()]), ("Low", [low(), low(), low(), low()]), ("Low, High, FLAC, Low", [low(), high(), lossless, low()])] {
             for fade in [0.0, 1.0] {
                 follow_a_room(&format!("{name}, fade {fade}"), &files, fade);
@@ -1503,15 +1506,34 @@ mod broken_stream_tests {
         }
     }
 
+    #[test]
+    fn the_app_hears_at_which_rate_a_song_is_decoded() {
+        let mut player = Player::new();
+        player.engine.load(request(7, &test_server(Arc::new(test_padded(true, 2 * (2500 + 481), 434, false)), true).0), true, 0.0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let told = loop {
+            assert!(Instant::now() < deadline, "nothing was told");
+            player.engine.tick(&player.tx);
+            if let Ok(AudioEv::Started { rate, decoded_rate, .. }) = player.events.recv_timeout(Duration::from_millis(1)) {
+                break (rate, decoded_rate);
+            }
+        };
+        assert_eq!(told, (44_100, 22_050));
+    }
+
     /// With a crossfade each song begins that much sooner.
     #[track_caller]
-    fn follow_a_room(name: &str, files: &[Vec<u8>], fade: f32) {
+    fn follow_a_room(name: &str, files: &[(Vec<u8>, u32)], fade: f32) {
         const FRAMES: usize = 441;
         let mut player = Player::new();
         if fade > 0.0 {
             player.engine.transition = Transition { mode: transition::TransitionMode::Crossfade, seconds: fade };
         }
-        let mut songs = (1..).zip(files).map(|(id, file)| request(id, &test_server(Arc::new(file.clone()), true).0));
+        let mut songs = (1..).zip(files).map(|(id, (file, seconds))| {
+            let mut song = request(id, &test_server(Arc::new(file.clone()), true).0);
+            song.track.duration = *seconds;
+            song
+        });
         player.engine.load(songs.next().unwrap(), true, 0.0);
         let (mut mixed, mut begins, mut length, mut playing) = (0, None, 0.0, 0);
         let deadline = Instant::now() + Duration::from_secs(60);
