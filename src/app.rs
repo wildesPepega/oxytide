@@ -1120,6 +1120,7 @@ impl App {
                         self.lyrics_rev += 1;
                     }
                 }
+                Ev::WordLyrics { .. } => {}
                 Ev::Credits { track_id, groups } => {
                     if self.info_for == Some(track_id) {
                         self.credits = Some(groups);

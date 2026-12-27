@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self as tmpsc, Receiver as CmdReceiver, Sender as CmdSender};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 use crate::link::{self, Kind, Link, Service};
 use crate::model::{Album, ImportTrack, ArtistPage, CreditGroup, Lyrics, Playlist, SearchResults, StreamInfo, Track};
@@ -123,6 +123,13 @@ pub enum Cmd {
     LoadTrackInfo {
         track_id: u64,
     },
+    /// Ask LRCLIB for the lyrics of a song. A newer song takes the place of one that still waits, and that
+    /// one gets no answer.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the app does not ask yet"))]
+    WordLyrics {
+        track_id: u64,
+        ask: crate::lrclib::Ask,
+    },
     /// Create a linkhop share link for a TIDAL URL and hand it back as `Ev::Copy`.
     Share {
         url: String,
@@ -228,6 +235,11 @@ pub enum Ev {
         track_id: u64,
         lyrics: Lyrics,
     },
+    #[cfg_attr(not(test), expect(dead_code, reason = "the app does not look at it yet"))]
+    WordLyrics {
+        track_id: u64,
+        answer: crate::lrclib::Answer,
+    },
     Credits {
         track_id: u64,
         groups: Vec<CreditGroup>,
@@ -309,7 +321,7 @@ impl Net {
             rt.spawn(crate::demo::worker(cmd_rx, ev_tx));
             return Ok(Self { tx: cmd_tx, rx: ev_rx, prepared, _rt: rt });
         }
-        rt.spawn(worker(client, cmd_rx, cmd_tx.clone(), ev_tx, prepared.clone()));
+        rt.spawn(worker(client, crate::lrclib::Client::new()?, cmd_rx, cmd_tx.clone(), ev_tx, prepared.clone()));
 
         Ok(Self {
             tx: cmd_tx,
@@ -362,6 +374,7 @@ impl Net {
 
 async fn worker(
     mut client: TidalClient,
+    lrclib: crate::lrclib::Client,
     mut rx: CmdReceiver<Cmd>,
     tx: CmdSender<Cmd>,
     ev: Sender<Ev>,
@@ -370,6 +383,8 @@ async fn worker(
     let mut import_job = 0u64;
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
+    let (wanted, waiting) = watch::channel(None);
+    tokio::spawn(word_lyrics(lrclib, waiting, ev.clone()));
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -441,6 +456,9 @@ async fn worker(
             | Cmd::Image(_)
             // answered on their own task above
             | Cmd::Search(_) => {}
+            Cmd::WordLyrics { track_id, ask } => {
+                wanted.send_replace(Some((track_id, ask)));
+            }
             Cmd::SetLiked { track_id, liked } => {
                 if let Err(e) = client.set_liked(track_id, liked).await {
                     send_error(&ev, &e);
@@ -588,6 +606,14 @@ async fn worker(
             }
 
         }
+    }
+}
+
+async fn word_lyrics(mut client: crate::lrclib::Client, mut waiting: watch::Receiver<Option<(u64, crate::lrclib::Ask)>>, ev: Sender<Ev>) {
+    while waiting.changed().await.is_ok() {
+        let Some((track_id, ask)) = waiting.borrow_and_update().clone() else { continue };
+        let answer = client.get(&ask).await;
+        let _ = ev.send(Ev::WordLyrics { track_id, answer });
     }
 }
 
@@ -1461,7 +1487,7 @@ mod waveform_tests {
         let (sender, events) = mpsc::channel();
         let (commands, queue) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client(&address), queue, commands.clone(), sender, Prepared::default()));
+        rt.spawn(worker(client(&address), crate::lrclib::Client::at(&address), queue, commands.clone(), sender, Prepared::default()));
         for track_id in 0..super::PARALLEL_READS as u64 {
             assert!(commands.try_send(Cmd::ResolveEnvelope { track_id }).is_ok());
         }
@@ -1474,6 +1500,57 @@ mod waveform_tests {
         assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Stream { track_id: 100, .. })));
         drop(closed);
         assert!(matches!(events.recv_timeout(Duration::from_secs(10)), Ok(Ev::EnvelopeStream { .. })));
+        rt.shutdown_background();
+    }
+}
+
+#[cfg(test)]
+mod word_lyrics_tests {
+    use super::{worker, Cmd, Ev, Prepared};
+    use crate::lrclib::{Answer, Ask, Client};
+    use crate::tidal::test_server::{client, playback_info, serve};
+    use std::sync::{mpsc, Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    fn ask(track_id: u64) -> Cmd {
+        Cmd::WordLyrics { track_id, ask: Ask { title: format!("song{track_id}"), artist: "a".into(), album: None, seconds: 100 } }
+    }
+
+    #[test]
+    fn of_the_songs_that_wait_for_lrclib_only_the_newest_is_asked_and_tidal_does_not_wait() {
+        let gate = Arc::new(RwLock::new(()));
+        let closed = gate.write().unwrap();
+        let waiting = gate.clone();
+        let (lrclib, asked) = serve(move |_| {
+            drop(waiting.read());
+            (404, "{}".into())
+        });
+        let (tidal, _) = serve(|_| (200, playback_info("https://a.example/a.flac", "NONE")));
+        let (sender, events) = mpsc::channel();
+        let (commands, queue) = tokio::sync::mpsc::channel(64);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.spawn(worker(client(&tidal), Client::at(&lrclib), queue, commands.clone(), sender, Prepared::default()));
+        let send = |cmd| assert!(commands.try_send(cmd).is_ok());
+        let next = || events.recv_timeout(Duration::from_secs(3)).expect("an event");
+
+        send(ask(1));
+        let began = Instant::now();
+        while asked.lock().unwrap().is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(3), "LRCLIB was not asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        send(ask(2));
+        send(ask(3));
+        send(Cmd::ResolveTrack { track_id: 100, preload: false });
+        assert!(matches!(next(), Ev::Stream { track_id: 100, .. }));
+
+        drop(closed);
+        assert!(matches!(next(), Ev::WordLyrics { track_id: 1, answer: Answer::Missing }));
+        assert!(matches!(next(), Ev::WordLyrics { track_id: 3, answer: Answer::Missing }));
+        send(ask(4));
+        assert!(matches!(next(), Ev::WordLyrics { track_id: 4, answer: Answer::Missing }));
+        let titles: Vec<String> = asked.lock().unwrap().iter().map(|line| line.split(['=', '&']).nth(1).unwrap().to_string()).collect();
+        assert_eq!(titles, ["song1", "song3", "song4"]);
         rt.shutdown_background();
     }
 }

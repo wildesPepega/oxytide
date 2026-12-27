@@ -1,10 +1,12 @@
 //! What LRCLIB knows about a song. An answer comes from the net and is hostile until it has passed.
 
+mod client;
 mod yaml;
 
 use serde_json::Value;
 
 use crate::model::Lyrics;
+pub use client::{Answer, Ask, Client};
 use yaml::Node;
 
 const BODY: usize = 1024 * 1024;
@@ -185,14 +187,14 @@ fn short_gaps(lines: &[Line]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::json;
 
     use super::*;
 
-    const EXAMPLE: &str = r#"{"id": 1, "trackName": "Paper Boats", "artistName": "Nobody", "albumName": "Examples",
+    pub const EXAMPLE: &str = r#"{"id": 1, "trackName": "Paper Boats", "artistName": "Nobody", "albumName": "Examples",
  "duration": 181.0, "instrumental": false,
  "plainLyrics": "Green lamps hum\n", "syncedLyrics": "[00:12.50] Green lamps hum",
  "lyricsfile": "version: '1.0'\nmetadata:\n  title: Paper Boats\n  duration_ms: 181000\n  instrumental: false\nlines:\n- text: Green lamps hum\n  start_ms: 12500\n  end_ms: 14900\n  words:\n  - text: 'Green '\n    start_ms: 12500\n  - text: 'lamps '\n    start_ms: 13010\n  - text: hum\n    start_ms: 13640\nplain: |\n  Green lamps hum\n"}"#;
