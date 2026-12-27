@@ -198,8 +198,9 @@ block sequences, `[]` as the empty list and scalars (plain, single quoted,
 double quoted with the escapes of both writers). A value may go on over lines
 that are indented deeper than its map or list, folded as YAML says, because
 LRCGET folds at 80 columns: without that, one long line would cost a song all
-its words. Keys stay on one line. Block text (`|`, `>`) is skipped and counts
-as no value; only `plain` needs it, which is not read from here. The reader
+its words. Keys stay on one line. Block text (`|`, `>`) is skipped, which is
+fine for `plain`, as that is not read from here; under any key that is read it
+costs the record its word times. The reader
 takes every text as the characters that stand there, so `No` and `1.0` stay
 text. Anything else (other flow style, anchors, tags, a second document) makes
 the record a record without word times. It never guesses. Cost if wrong: songs
@@ -279,12 +280,13 @@ The answer comes from the net and is treated as hostile until it has passed.
 | Times | whole milliseconds from 0 to 3600000 |
 | Order | line starts do not go back, nor word starts within a line |
 | Words and line | every line with text has words, and they spell its text |
-| Text | control characters are removed |
+| Text | a control character that is white space (a tab, a line break) becomes a space, the others are removed; `plainLyrics` keeps its line breaks |
 | `plainLyrics` | cut at 64 KiB |
 
 A `lyricsfile` that breaks a limit gives a record without word times. Its lines
 then come from `syncedLyrics`, sorted, without times that are no number or lie
-beyond an hour, and else from `plainLyrics`. A record with none of these counts
+beyond an hour, and else from `plainLyrics`. A line of `syncedLyrics` with
+several times is shown at each of them. A record with none of these counts
 as not found.
 
 ### When it does not answer

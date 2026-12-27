@@ -9,6 +9,8 @@ use std::str::{Chars, Lines};
 #[derive(Debug, PartialEq)]
 pub(super) enum Node {
     None,
+    /// Text after a `|` or `>`, which is not read.
+    Block,
     Text(String),
     Map(Vec<(String, Node)>),
     List(Vec<Node>),
@@ -28,8 +30,11 @@ impl Node {
 
 /// How many maps and lists may lie in each other.
 const DEPTH: usize = 8;
+/// A number for the reason that stands in `escaped`.
+const BYTE_ORDER_MARK: u32 = 0xfeff;
 
 pub(super) fn read(text: &str) -> Option<Node> {
+    let text = text.strip_prefix(|c| u32::from(c) == BYTE_ORDER_MARK).unwrap_or(text);
     // YAML ends a line at a lone carriage return too, `str::lines` does not.
     if text.split('\r').skip(1).any(|after| !after.starts_with('\n')) {
         return None;
@@ -148,7 +153,7 @@ impl<'a> Reader<'a> {
                 return None;
             }
             while self.lines.next_if(|line| { let (at, rest) = split_indent(line); rest.is_empty() || at > indent }).is_some() {}
-            Node::None
+            Node::Block
         } else {
             let quote = written.chars().next().filter(|c| ['\'', '"'].contains(c));
             let (text, rest) = match quote {
@@ -370,8 +375,10 @@ mod tests {
             ("words", list([word("Green ", "12500"), word("lamps ", "13010"), word("hum", "13640")])),
         ]);
         let metadata = map([("title", text("Paper Boats")), ("duration_ms", text("181000")), ("instrumental", text("false"))]);
-        let tree = map([("version", text("1.0")), ("metadata", metadata), ("lines", list([line])), ("plain", Node::None)]);
+        let tree = map([("version", text("1.0")), ("metadata", metadata), ("lines", list([line])), ("plain", Node::Block)]);
         assert_eq!(read(file).as_ref(), Some(&tree));
+        assert_eq!(read(&format!("\u{feff}{file}")).as_ref(), Some(&tree));
+        assert_eq!(read(&format!("\u{feff}---\n{file}")).as_ref(), Some(&tree));
         assert_eq!(read(&file.replace('\n', "\r\n")).as_ref(), Some(&tree));
         assert_eq!(read(&format!("---\n{file}")).as_ref(), Some(&tree));
     }
@@ -433,10 +440,10 @@ mod tests {
     fn a_block_of_text_is_passed_over() {
         for head in ["|", ">", "|-", ">+", "|2", "|2-", ">-2", "| # why"] {
             let file = format!("a: {head}\n  one: [\n\n  \t{{\n    two\n  # three\n  ---\nb: 1");
-            assert_eq!(read(&file), Some(map([("a", Node::None), ("b", text("1"))])), "{head}");
+            assert_eq!(read(&file), Some(map([("a", Node::Block), ("b", text("1"))])), "{head}");
         }
-        assert_eq!(read("- a: |\n    one\n  b: 1\n- >\n one\n- 2"), Some(list([map([("a", Node::None), ("b", text("1"))]), Node::None, text("2")])));
-        assert_eq!(read("a: |"), Some(map([("a", Node::None)])));
+        assert_eq!(read("- a: |\n    one\n  b: 1\n- >\n one\n- 2"), Some(list([map([("a", Node::Block), ("b", text("1"))]), Node::Block, text("2")])));
+        assert_eq!(read("a: |"), Some(map([("a", Node::Block)])));
     }
 
     #[test]

@@ -55,24 +55,41 @@ pub fn read(body: &[u8]) -> Option<Record> {
 }
 
 fn plain_text(text: &str) -> String {
-    let mut text: String = text.chars().filter(|&c| c == '\n' || !c.is_control()).collect();
+    let text = text.replace("\r\n", "\n");
+    let mut text: String = text.chars().filter_map(|c| if c == '\n' { Some(c) } else { without_control(c) }).collect();
     text.truncate(text.floor_char_boundary(PLAIN));
     if text.trim().is_empty() { String::new() } else { text }
 }
 
 fn synced_lines(text: &str) -> Vec<(f64, String)> {
-    let mut lines = crate::tidal::parse_synced_lyrics(text);
+    let mut lines: Vec<(f64, &str)> = Vec::new();
+    for line in text.lines() {
+        let first = lines.len();
+        let mut rest = line.trim();
+        while let Some((stamp, after)) = rest.find(']').map(|end| rest.split_at(end + 1)) {
+            let Some((at, _)) = crate::tidal::parse_synced_lyrics(stamp).pop() else { break };
+            lines.push((at, ""));
+            rest = after.trim_start();
+        }
+        lines[first..].iter_mut().for_each(|(_, text)| *text = rest);
+    }
     lines.retain(|(at, _)| (0.0..=seconds(LATEST_MS)).contains(at));
-    for (_, text) in &mut lines {
-        *text = without_control(text);
+    // Before the texts are copied: many times can share one long text.
+    if !are_within_limits(lines.iter().map(|&(_, text)| text)) {
+        return Vec::new();
     }
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let has_text = lines.iter().any(|(_, text)| !text.is_empty());
-    if has_text && are_within_limits(lines.iter().map(|(_, text)| text.as_str())) { lines } else { Vec::new() }
+    let lines: Vec<(f64, String)> = lines.into_iter().map(|(at, text)| (at, line_text(text))).collect();
+    if lines.iter().any(|(_, text)| !text.is_empty()) { lines } else { Vec::new() }
 }
 
-fn without_control(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
+/// A tab or a line break parts words, so a space takes its place.
+fn without_control(c: char) -> Option<char> {
+    if c.is_control() { c.is_whitespace().then_some(' ') } else { Some(c) }
+}
+
+fn line_text(text: &str) -> String {
+    text.chars().filter_map(without_control).collect::<String>().trim().to_string()
 }
 
 fn are_within_limits<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> bool {
@@ -124,7 +141,8 @@ fn read_lyricsfile(text: &str) -> Option<Record> {
 
 /// The format does not settle which way an offset moves the times.
 fn has_offset(map: &Node) -> bool {
-    map.get("offset_ms").is_some_and(|offset| !matches!(offset, Node::None) && offset.text() != Some("0"))
+    let is_set = map.get("offset_ms").is_some_and(|offset| !matches!(offset, Node::None) && offset.text() != Some("0"));
+    is_set || matches!(map, Node::Block)
 }
 
 fn line(node: &Node) -> Option<Line> {
@@ -137,14 +155,14 @@ fn line(node: &Node) -> Option<Line> {
         None | Some(Node::None) => None,
         Some(end) => Some(milliseconds(end)?),
     };
-    let line = Line { text: without_control(node.get("text")?.text()?), start: milliseconds(node.get("start_ms")?)?, end, words };
+    let line = Line { text: line_text(node.get("text")?.text()?), start: milliseconds(node.get("start_ms")?)?, end, words };
     let spelled: String = line.words.iter().map(|word| word.text.as_str()).collect();
     let is_spelled = spelled.split_whitespace().eq(line.text.split_whitespace());
     (is_spelled && line.words.is_sorted_by_key(|word| word.start)).then_some(line)
 }
 
 fn word(node: &Node) -> Option<Word> {
-    let text: String = node.get("text")?.text()?.chars().filter(|c| !c.is_control()).collect();
+    let text: String = node.get("text")?.text()?.chars().filter_map(without_control).collect();
     let start = milliseconds(node.get("start_ms")?)?;
     (text.chars().count() <= WORD_CHARS).then_some(Word { text, start })
 }
@@ -333,6 +351,10 @@ pub mod tests {
             ("metadata:\n", "metadata:\n  offset_ms: 40\n"),
             ("metadata:\n", "offset_ms: 40\nmetadata:\n"),
             ("metadata:\n", "metadata:\n  offset_ms: -40\n"),
+            ("metadata:\n", "metadata:\n  offset_ms: >-\n    4000\n"),
+            ("metadata:\n", "offset_ms: |\n  4000\nmetadata:\n"),
+            ("metadata:\n", "metadata: |\n"),
+            ("end_ms: 14900", "end_ms: |\n    14900"),
             ("lines:\n", "lines:\n- la\n"),
             ("lines:\n", "words:\n"),
             ("Paper Boats", "[Paper Boats]"),
@@ -342,6 +364,8 @@ pub mod tests {
         }
         assert_only_lines(&file(&[line(1000, None, &[("a", 1000)]), "- text: b\n  start_ms: 2000\n".into()]));
         assert_only_lines(&file(&[line(1000, None, &[("a", 1000)]), "- text: b\n  start_ms: 2000\n  words: b\n".into()]));
+        assert_only_lines(&file(&[line(1000, None, &[("a", 1000)]), "- text: ''\n  start_ms: 2000\n  words: |\n    b\n".into()]));
+        with_words(&("\u{feff}".to_string() + &good));
         for nothing in ["", "lines:", "version: '1.0'", "version: '1.0'\nlines:\n", "- a", "la"] {
             assert_only_lines(nothing);
         }
@@ -418,10 +442,37 @@ pub mod tests {
 
     #[test]
     fn control_characters_are_removed() {
-        let (lyrics, _) = with_words("version: '1.0'\nlines:\n- text: \"\\x1b[1mla\\0 la\\n\"\n  start_ms: 0\n  words:\n  - text: \"\\x1b[1mla \"\n    start_ms: 0\n  - text: \"l\\u0085a\\t\"\n    start_ms: 1\n");
+        let (lyrics, _) = with_words("version: '1.0'\nlines:\n- text: \"\\x1b[1mla\\0 la\\n\"\n  start_ms: 0\n  words:\n  - text: \"\\x1b[1mla \"\n    start_ms: 0\n  - text: \"l\\u009ba\\t\"\n    start_ms: 1\n");
         assert_eq!(lyrics.synced, [(0.0, "[1mla la".into())]);
         assert_eq!(synced("[00:01.00] l\u{7}a\u{9b}"), [(1.0, "la".into())]);
         assert_eq!(read(br#"{"plainLyrics": "l\u0000a\r\nla\u001b"}"#).expect("a record").lyrics.plain, "la\nla");
+    }
+
+    #[test]
+    fn a_tab_or_a_line_break_parts_words() {
+        let two = |line: &str, word: &str| format!("version: '1.0'\nlines:\n- text: {line}\n  start_ms: 0\n  words:\n  - text: {word}\n    start_ms: 0\n  - text: lamps\n    start_ms: 500\n");
+        for blank in ["\\t", "\\n", "\\r\\n", "\\v", "\\f", "\\N", " "] {
+            for (line, word) in [(blank, blank), (" ", blank), (blank, " ")] {
+                let (lyrics, _) = with_words(&two(&format!("\"green{line}lamps\""), &format!("\"green{word}\"")));
+                assert_eq!(lyrics.synced[0].1.split_whitespace().collect::<Vec<_>>(), ["green", "lamps"], "{blank}");
+                assert_eq!(lyrics.word_times, [[(0.0, 0.5), (0.5, 0.5)]]);
+            }
+        }
+        assert_eq!(with_words(&two("green\n\n    lamps", "'green '")).0.synced, [(0.0, "green lamps".into())]);
+        assert_only_lines(&two("\"green\\tlamps\"", "green"));
+        assert_eq!(synced("[00:01.00] green\tlamps\u{85}hum"), [(1.0, "green lamps hum".into())]);
+        assert_eq!(read(br#"{"plainLyrics": "green\tlamps\r\nhum\rla\n"}"#).expect("a record").lyrics.plain, "green lamps\nhum la\n");
+    }
+
+    #[test]
+    fn a_synced_line_can_have_several_times() {
+        assert_eq!(synced("[00:01.00][00:05.00] green lamps\n[00:03.00] hum"), [(1.0, "green lamps".into()), (3.0, "hum".into()), (5.0, "green lamps".into())]);
+        assert_eq!(synced("[00:01.00] [00:02.00]\t[61:00.00] [la] hum [00:09.00]"), [1.0, 2.0].map(|at| (at, "[la] hum [00:09.00]".to_string())));
+        assert_eq!(synced(&("[00:01.00]".repeat(2000) + "a")).len(), 2000);
+        assert_eq!(synced(&("[00:01.00]".repeat(2001) + "a")), []);
+        for hostile in ["[0:0]".repeat(200_000), "[0:0]".repeat(100_000) + &"a".repeat(500_000), "[0:0]a\n".repeat(140_000), "[".repeat(1_000_000), "]".repeat(1_000_000)] {
+            assert!(!has_words(json!({ "syncedLyrics": hostile }).to_string().as_bytes()));
+        }
     }
 
     #[test]
