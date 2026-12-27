@@ -293,8 +293,7 @@ impl Deck {
 
     fn position(&self, rate: u32) -> f64 {
         let start = self.feed.status.ready().map_or(self.begin, |r| r.start);
-        let position = start + self.played.load(Ordering::Relaxed) as f64 / f64::from(rate);
-        position.max(0.0)
+        start + self.played.load(Ordering::Relaxed) as f64 / f64::from(rate)
     }
 
     fn duration(&self) -> f64 {
@@ -762,7 +761,7 @@ impl Engine {
                 auto,
                 fade,
                 playing,
-                start: if auto { 0.0 } else { ready.start.max(0.0) },
+                start: if auto { 0.0 } else { ready.start },
                 codec: cur.req.codec.clone(),
                 rate: ready.rate,
                 channels: ready.channels,
@@ -1490,28 +1489,47 @@ mod broken_stream_tests {
         assert_eq!(player.hear_on().0, ["broke off at 8.0"]);
     }
 
+    /// A room says when a song is over by adding up the lengths that the engine tells.
     #[test]
-    fn what_the_encoder_put_first_passes_at_the_start_of_the_song() {
+    fn songs_that_follow_each_other_stay_with_the_clock_of_a_room() {
+        const FRAMES: usize = 441;
+        let song = |id| request(id, &test_server(Arc::new(test_burst(false, Some(5000))), true).0);
         let mut player = Player::new();
-        player.engine.load(request(7, &test_server(Arc::new(test_burst(false, Some(44_100))), true).0), true, 0.0);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let start = loop {
+        player.engine.load(song(1), true, 0.0);
+        let (mut mixed, mut begins, mut length, mut playing) = (0, None, 0.0, 0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < deadline, "song {playing} does not end");
             player.engine.tick(&player.tx);
-            if let Some(start) = player.events.try_iter().find_map(|ev| if let AudioEv::Started { start, .. } = ev { Some(start) } else { None }) {
-                break start;
+            for event in player.events.try_iter() {
+                if let AudioEv::Started { track, duration, start, .. } = event {
+                    assert_eq!((track.id, start), (playing + 1, 0.0));
+                    playing = track.id;
+                    begins = begins.map(|begins| begins + length);
+                    length = duration;
+                    player.engine.preload(song(playing + 1));
+                }
             }
-            assert!(Instant::now() < deadline, "it never began");
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        let position = |player: &Player| player.engine.cur.as_ref().unwrap().position(RATE);
-        assert_eq!([start, position(&player)], [0.0; 2]);
-        for (until, expected) in [(0.5, 0.0), (1.5, 0.5)] {
-            player.until("more was played", |player| {
-                player.listener.hear(441);
-                player.engine.cur.as_ref().unwrap().played.load(Ordering::Relaxed) as f64 >= until * f64::from(RATE)
-            });
-            let position = position(&player);
-            assert!((position - expected).abs() < 0.05, "at {position} after {until} s");
+            let Some(cur) = player.engine.cur.as_ref().filter(|_| playing > 0) else { continue };
+            let played = cur.played.load(Ordering::Relaxed);
+            let is_ready = |deck: &Deck, frames| deck.held.is_none() && deck.feed.status.written() >= frames;
+            // an empty ring would be a pause
+            let goes_on = is_ready(cur, played + FRAMES as u64) || cur.feed.status.finished() && player.engine.next.as_ref().is_some_and(|next| is_ready(next, FRAMES as u64));
+            if played > 0 && cur.req.track.id == playing {
+                let now = mixed as f64 / f64::from(RATE);
+                let position = cur.position(RATE);
+                let expected = now - *begins.get_or_insert(now - position);
+                assert!((position - expected).abs() < 0.001, "song {playing} is at {position}, the room at {expected}");
+                if playing == 4 && position > 1.0 {
+                    break;
+                }
+            }
+            if goes_on {
+                player.listener.hear(FRAMES);
+                mixed += FRAMES;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
