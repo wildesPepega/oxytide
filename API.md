@@ -588,7 +588,7 @@ A design does not need a place for everything. The functions that it leaves out,
 | `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
 | `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. |
 | `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home and *Playlists* unless the view has a `home`, and to *Search* unless it has a `search`. |
-| `queue` | If the detail view has a `timeline` and a `relief` at that window width, the queue button opens it on *Queue*. Otherwise, without a song, or pressed from the keyboard, it opens a drawer. The jam always opens in the drawer. |
+| `queue` | If the detail view has a `timeline` and a `relief` with room for the covers of *Queue* in that window, the queue button opens it on *Queue*. The covers need about 22 points of the relief's own area around the height where they stand, and a timeline at least 180 wide and 16 high. Otherwise, without a song, or pressed from the keyboard, it opens a drawer. The jam always opens in the drawer. |
 | `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
 | `levels`, if it has no room | The mouse wheel over the `timeline` |
 | `close` | A tile in the top right corner |

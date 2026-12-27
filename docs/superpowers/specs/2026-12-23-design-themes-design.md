@@ -562,8 +562,8 @@ A theme may leave elements out. Their functions stay reachable:
 
 - No `search`: the search page has the field at its top, and Ctrl + F opens it.
 - No `queue`: the queue button opens the detail view on the queue level if that
-  has a `timeline` and a `relief`, otherwise the drawer. Without the covers of
-  the relief no song could be removed.
+  has a `timeline` and a `relief` with room for a cover and its button, otherwise
+  the drawer. Without the covers of the relief no song could be removed.
 - No `close`: the button is drawn in the top right corner.
 - No `tabs`: "Text" and "Credits" are in the "…" menu of `controls` and open the
   drawer.

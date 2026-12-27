@@ -5,6 +5,7 @@ use eframe::egui::{self, pos2, vec2, Button as Entry, Rect, RichText, Ui, UiBuil
 
 use super::header::top_tile;
 use super::player::{gap, side};
+use super::queue_level::has_room_for_row;
 use super::{beside, content_rect, detail, family, points, text_nav, Drawer, Want};
 use crate::app::{track_menu, App, TrackCtx};
 use crate::config::RepeatMode;
@@ -40,6 +41,8 @@ pub struct Missing {
     /// And nothing in the main view leads to that page.
     pub search_entry: bool,
     pub queue: bool,
+    /// The detail view has room for the queue level, which then takes its place.
+    pub queue_has_level: bool,
     /// Home or the playlists.
     pub nav: bool,
     /// The main view may have them, but a detail view that has neither them nor the settings covers it.
@@ -203,6 +206,12 @@ impl App {
             queue = has_room(&opened, LEAST_QUEUE, &element(Element::Queue));
             self.queue_open = false;
         }
+        // from the outline in both views, or the answer could change while one gives way to the other
+        let names_row = || [Element::Relief, Element::Timeline].iter().all(|own| has(detail_view, &element(*own)));
+        let queue_has_level = !queue && names_row() && {
+            let own = in_detail.then(|| self.outline(ui, detail_view));
+            has_room_for_row(own.as_deref().unwrap_or(in_detail_view), window)
+        };
         let covers = has_room(in_main, LEAST_NAV, &|piece| matches!(piece.options, Options::Nav { style: NavStyle::Covers, .. }));
         let words_have = |part: NavPart| {
             in_main.iter().any(|Placed { cell, rect }| match &cell.what {
@@ -241,6 +250,7 @@ impl App {
             search,
             search_entry: search && !words_have(NavPart::Search),
             queue: !queue,
+            queue_has_level,
             nav: !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists)),
             is_home_covered: is_covered(Element::Home),
             is_search_covered: is_covered(Element::Search),

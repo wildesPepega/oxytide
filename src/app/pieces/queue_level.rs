@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Event, FontFamily, FontId, Id, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Sense,
-    TextureId, Vec2,
+    self, pos2, vec2, Align2, Event, FontFamily, FontId, Id, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rangef, Rect, Response,
+    Sense, TextureId, Vec2,
 };
 
 use super::stage::Scene;
@@ -14,9 +14,9 @@ use crate::app::{App, COVER_NOW};
 use crate::jam::room::EntryId;
 use crate::model::Track;
 use crate::relief::{self, Cover, Rung};
+use crate::theme::layout::{inside, Placed, What};
 use crate::theme::look;
 use crate::theme::parts::Element;
-use crate::theme::read::has;
 use crate::timeline::{Axis, Level, Span, Wish, TOUCHABLE_FAR};
 use crate::ui::{self, icons};
 
@@ -27,6 +27,11 @@ const MOST_COVERS: usize = 12;
 /// The side of the button on a cover, and how much of what is seen of the cover it takes at most.
 const REMOVE: f32 = 22.0;
 const MOST_OF_COVER: f32 = 0.3;
+/// About as many as fit into the window, and how wide they have to be for their covers to be hit.
+const SONGS_IN_VIEW: f32 = 9.0;
+const LEAST_SONG: f32 = 20.0;
+/// Below this the waveform cannot be told from a line.
+const LEAST_TIMELINE: f32 = 16.0;
 const TEXT: f32 = 14.0;
 const NOTHING_LEFT: &str = "No more tracks in the queue.";
 
@@ -72,6 +77,36 @@ fn target_at(row: &[Shown], at: Pos2) -> Option<Target> {
     let remover = row.iter().find(|shown| shown.remover.is_some_and(|rect| rect.contains(at)));
     let remover = remover.map(|shown| Target { removes: true, ..shown.target });
     remover.or_else(|| row.iter().rfind(|shown| shown.cover.contains(at)).map(|shown| shown.target))
+}
+
+/// Where the button is that removes the song. `seen` is the part of the cover that takes the mouse.
+fn remover_on(cover: &Cover, seen: Rect) -> Option<Rect> {
+    // in whole points, as every size of an icon is a font of its own
+    let side = REMOVE.min(MOST_OF_COVER * seen.width()).min(seen.height()).floor();
+    if side < 1.0 {
+        return None;
+    }
+    let room = seen.shrink(side / 2.0);
+    Some(Rect::from_center_size(cover.place(0.7, 0.7).min(room.max).max(room.min), Vec2::splat(side)))
+}
+
+/// Whether the row on the queue level can do what the queue does: whether a cover of usual width has its button.
+pub(super) fn has_room_for_row(placed: &[Placed], window: Vec2) -> bool {
+    let area = |element| {
+        placed.iter().find_map(|Placed { cell, rect }| match &cell.what {
+            What::Piece(piece) if piece.element == element => Some(inside(*rect, &piece.style.padding, window)),
+            _ => None,
+        })
+    };
+    let (Some(relief), Some(timeline)) = (area(Element::Relief), area(Element::Timeline)) else { return false };
+    let width = timeline.width() / SONGS_IN_VIEW;
+    if width < LEAST_SONG || timeline.height() < LEAST_TIMELINE {
+        return false;
+    }
+    let scene = relief::Scene { window, area: relief.y_range(), focus: 0.0, closeness: 0.0, far: 1.0, mouse: Vec2::ZERO, time: 0.0 };
+    let body = relief::cover(&scene, 0.0, 0.0, Some((window.x / 2.0, width)), Rung::Plain).body();
+    let seen = body.y_range().intersection(relief.y_range()).intersection(Rangef::new(0.0, window.y));
+    seen.span() >= REMOVE.min(body.height() / 2.0)
 }
 
 /// Where the pointer is with this event. `None` when the button is let go, as that ends a drag.
@@ -216,26 +251,25 @@ impl App {
             places.push((ui.interact(cover.body(), id, Sense::click()), target));
         }
         if let Some((place, (resp, _))) = pointed.zip(places.last().cloned()) {
-            let remover = self.touch_pointed(ui, &mut row[place], &songs[place], resp);
+            let remover = self.touch_pointed(ui, ground.rect, &mut row[place], &songs[place], resp);
             places.extend(remover.map(|resp| (resp, Target { removes: true, ..row[place].target })));
         }
         let last = std::mem::replace(&mut self.stage.row, row);
         self.take_press(ui, ground, &last, &places);
     }
 
-    /// Returns the button to remove the song, if it can be removed.
-    fn touch_pointed(&self, ui: &egui::Ui, shown: &mut Shown, song: &Track, resp: Response) -> Option<Response> {
+    /// `ground`: where the row takes the mouse. Returns the button to remove the song, if it can be removed.
+    fn touch_pointed(&self, ui: &egui::Ui, ground: Rect, shown: &mut Shown, song: &Track, resp: Response) -> Option<Response> {
         let Target { index, is_current, .. } = shown.target;
         let is_pointed = self.stage.press.is_some() || ui::is_pointed_at(ui, resp.rect);
         // the queue never drops the song that it is at, which in a jam can be a later one than the one that is heard
         let remover = (is_pointed && !is_current && index != self.queue_index).then(|| {
-            let seen = resp.rect.intersect(ui.ctx().screen_rect());
-            let side = REMOVE.min(MOST_OF_COVER * seen.width()).max(0.0);
-            let center = seen.shrink(side / 2.0).clamp(shown.cover.place(0.7, 0.7));
-            let rect = Rect::from_center_size(center, Vec2::splat(side));
+            // elsewhere no click counts
+            let rect = remover_on(&shown.cover, resp.rect.intersect(ground))?;
             shown.remover = Some(rect);
-            ui.interact(rect, resp.id.with("remove"), Sense::click())
+            Some(ui.interact(rect, resp.id.with("remove"), Sense::click()))
         });
+        let remover = remover.flatten();
         remover.iter().chain([&resp]).for_each(ui::pointer_on_hover);
         if resp.hovered() {
             let mut text = format!("{} · {}", song.title, song.artist_name());
@@ -304,13 +338,9 @@ impl App {
         }
     }
 
-    /// Whether the queue level stands in for a queue that the main view leaves out. Without a relief it has no
-    /// covers, which do what the queue does.
+    /// Whether the queue level stands in for a queue that the main view leaves out.
     pub(super) fn has_queue_level(&self) -> bool {
-        let Some(ctx) = &self.egui_ctx else { return false };
-        let drawing = self.design.detail.drawing(ctx.screen_rect().width());
-        let has = |element| has(drawing, &|piece| piece.element == element);
-        self.rects.missing.queue && self.current.is_some() && has(Element::Timeline) && has(Element::Relief)
+        self.rects.missing.queue && self.rects.missing.queue_has_level && self.current.is_some()
     }
 
     pub(super) fn is_on_queue_level(&self) -> bool {
@@ -1414,6 +1444,145 @@ mod tests {
             frames(&mut test, 5);
             assert_eq!((test.app.drawer, test.app.now_open), (is_flood.then_some(Drawer::Queue), now_open));
             assert_ne!(test.app.queue_open, is_flood);
+        }
+    }
+
+    const WITHOUT_QUEUE: &str = "columns = [\"1fr\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"\"\"\ncontent\ncontrols\nsettings\n\"\"\"";
+    const WINDOWS: [Vec2; 5] = [WINDOW, vec2(960.0, 600.0), vec2(900.0, 600.0), vec2(480.0, 300.0), vec2(300.0, 200.0)];
+
+    /// Themes whose relief is low, narrow, at the bottom or has no room at all.
+    fn cramped() -> Vec<String> {
+        let mut details = Vec::new();
+        for low in ["0", "1", "5", "12", "21", "30", "60", "120"] {
+            for (rows, order) in [
+                (format!("\"60\", \"1fr\", \"27vh\", \"{low}\""), "levels\ntitle\ntimeline\nrelief"),
+                (format!("\"60\", \"{low}\", \"1fr\", \"27vh\""), "levels\nrelief\ntitle\ntimeline"),
+            ] {
+                details.push(format!("padding = 0\ncolumns = [\"1fr\"]\nrows = [{rows}]\nrow_gap = 0\nlayout = \"\"\"\n{order}\n\"\"\""));
+            }
+        }
+        for narrow in ["1", "20", "90", "200"] {
+            for order in ["levels title\nrelief title\ntimeline title", "levels levels\nrelief relief\ntimeline title"] {
+                details.push(format!("padding = 0\ncolumns = [\"{narrow}\", \"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\"]\nlayout = \"\"\"\n{order}\n\"\"\""));
+            }
+        }
+        details.push("rows = [\"60\", \"1fr\", \"700\", \"60\"]\nlayout = \"\"\"\nlevels\nrelief\ntimeline\ncontrols\n\"\"\"".into());
+        details
+    }
+
+    fn without_queue(detail: &str, window: Vec2) -> TestApp {
+        let mut test = TestApp::new(window);
+        test.pick(read(&format!("format = 2\nname = \"Test\"\n[main]\n{WITHOUT_QUEUE}\n[detail]\n{detail}")).unwrap_or_else(|problem| panic!("{problem}: {detail}")));
+        test.app.stage.painter.set_state(State::Works);
+        test.app.queue = (1..=6).map(song).collect();
+        test.step = 1.0 / 60.0;
+        frames(&mut test, 5);
+        test
+    }
+
+    #[test]
+    fn a_cramped_relief_never_crashes() {
+        let mut found = 0;
+        for (window, detail) in WINDOWS.into_iter().flat_map(|window| cramped().into_iter().map(move |detail| (window, detail))) {
+            let mut test = without_queue(&detail, window);
+            test.app.now_open = true;
+            frames(&mut test, 2);
+            test.app.stage.view.wish(Wish::Level(Level::Queue));
+            frames(&mut test, 150);
+            for (_, body) in bodies(&test) {
+                for share in [0.02, 0.1, 0.3, 0.5, 0.7, 0.9] {
+                    let at = body.lerp_inside(vec2(0.5, share));
+                    test.frame(vec![Event::PointerMoved(at)]);
+                    test.frame(vec![]);
+                    for remover in test.app.stage.row.iter().filter_map(|shown| shown.remover) {
+                        found += 1;
+                        let seen = Rect::from_min_size(Pos2::ZERO, window).expand(0.01);
+                        // a click counts only in the area of the relief
+                        let seen = seen.intersect(Rect::everything_below(place(&test, "relief").top() - 0.01)).intersect(Rect::everything_above(place(&test, "relief").bottom() + 0.01));
+                        assert!(remover.is_positive() && seen.contains_rect(remover), "{remover} in {window}: {detail}");
+                    }
+                }
+            }
+        }
+        assert!(found > 100, "{found}");
+    }
+
+    #[test]
+    fn the_level_stands_in_only_if_a_cover_can_be_used() {
+        let mut levels = 0;
+        for (window, detail) in WINDOWS.into_iter().flat_map(|window| cramped().into_iter().map(move |detail| (window, detail))) {
+            let mut test = without_queue(&detail, window);
+            test.app.carry_out(Want::Queue);
+            frames(&mut test, 300);
+            if test.app.drawer == Some(Drawer::Queue) {
+                assert!(!test.app.now_open);
+                continue;
+            }
+            levels += 1;
+            assert_eq!(level(&test), Some(Level::Queue), "{window}: {detail}");
+            let removed = bodies(&test).into_iter().any(|(_, body)| {
+                (1..20).any(|share| {
+                    test.frame(vec![Event::PointerMoved(body.lerp_inside(vec2(0.5, share as f32 / 20.0)))]);
+                    test.frame(vec![]);
+                    let Some(remover) = test.app.stage.row.iter().find_map(|shown| shown.remover) else { return false };
+                    test.click(remover.center());
+                    queue(&test).len() == 5
+                })
+            });
+            assert!(removed, "no song can be removed in {window}: {detail}");
+        }
+        assert!(levels > 10, "{levels}");
+        for detail in [cramped().pop().unwrap(), VIEW.replace("27vh", "8")] {
+            let mut test = without_queue(&detail, vec2(900.0, 600.0));
+            test.app.carry_out(Want::Queue);
+            assert_eq!(test.app.drawer, Some(Drawer::Queue), "{detail}");
+        }
+    }
+
+    #[test]
+    fn floods_relief_has_room_in_every_window() {
+        for window in [vec2(300.0, 300.0), vec2(400.0, 300.0), vec2(480.0, 300.0), vec2(640.0, 400.0), vec2(899.0, 600.0), vec2(960.0, 600.0), WINDOW, vec2(2560.0, 1440.0)] {
+            let mut test = flood(window);
+            assert!(test.app.has_queue_level(), "{window}");
+            test.app.now_open = true;
+            rest(&mut test);
+            assert!(test.app.has_queue_level(), "{window}");
+        }
+    }
+
+    #[test]
+    fn whether_there_is_room_changes_once_on_the_way() {
+        let detail = "columns = [\"1fr\"]\nrows = [\"auto\", \"1fr\", \"300\", \"60\"]\nlayout = \"\"\"\nhead\nrelief\ntimeline\ncontrols\n\"\"\"\n[detail.head]\ncolumns = [\"1fr\", \"auto\"]\nrows = [\"auto\"]\nlayout = \"title levels\"\n";
+        for size in [20.0, 47.0, 61.5, 83.0] {
+            turns_once(&format!("{detail}[detail.title]\nfont = \"display\"\nsize = {size}\n"), |step| vec2(900.0, 400.0 + step));
+        }
+        // here the width of the title decides, which is only estimated while the view is closed
+        let detail = "columns = [\"auto\", \"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\", \"60\"]\nlayout = \"\"\"\nlevels levels\nrelief relief\ntitle timeline\ncontrols controls\n\"\"\"\n";
+        for size in [20.0, 33.0, 47.0] {
+            turns_once(&format!("{detail}[detail.title]\nfont = \"display\"\nsize = {size}\n"), |step| vec2(200.0 + step, 900.0));
+        }
+    }
+
+    fn turns_once(detail: &str, window: impl Fn(f32) -> Vec2) {
+        let mut test = without_queue(detail, window(0.0));
+        let mut answers = Vec::new();
+        for step in 0..400 {
+            test.window = window(step as f32);
+            test.frame(vec![]);
+            answers.push(test.app.has_queue_level());
+        }
+        let turns: Vec<usize> = (1..answers.len()).filter(|at| answers[*at] != answers[at - 1]).collect();
+        assert!(!answers[0] && turns.len() == 1, "{turns:?}, first {}", answers[0]);
+        for step in turns[0].saturating_sub(3)..=turns[0] + 3 {
+            let mut test = without_queue(detail, window(step as f32));
+            let before = test.app.has_queue_level();
+            for now_open in [true, false] {
+                test.app.now_open = now_open;
+                for frame in 0..90 {
+                    test.frame(vec![]);
+                    assert_eq!(test.app.has_queue_level(), before, "{step}, open: {now_open}, frame {frame}");
+                }
+            }
         }
     }
 
