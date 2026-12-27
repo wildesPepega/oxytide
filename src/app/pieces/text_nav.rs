@@ -1,6 +1,8 @@
 //! The way around in words: a `nav` with `style = "text"`.
 
-use eframe::egui::{self, pos2, vec2, FontId, Rect, Response, Sense, Stroke, Ui, Vec2};
+use std::ops::Range;
+
+use eframe::egui::{self, pos2, vec2, FontId, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2};
 
 use super::Want;
 use crate::app::{allocate_for, playlist_menu, App, PlAction, View};
@@ -14,7 +16,8 @@ const TEXT: f32 = 16.0;
 const ROW: f32 = 36.0;
 /// Before the names of the playlists.
 const GAP: f32 = 18.0;
-const LISTED: usize = 5;
+/// So many playlists can be seen at least before all of the `nav` scrolls.
+const LEAST_LISTED: usize = 5;
 /// The dot for news: how wide it is with the gap before it, and without.
 const DOT: Vec2 = vec2(16.0, 8.0);
 /// Any of the words can still be told from the others.
@@ -24,12 +27,14 @@ const LEAST_WIDTH: f32 = 60.0;
 pub fn room_for(show: &[NavPart], part: NavPart) -> Option<Vec2> {
     let before = show.iter().take_while(|other| **other != part);
     let is_there = show.contains(&part);
-    let height = |part: &NavPart| if *part == NavPart::Library { GAP + LISTED as f32 * ROW } else { ROW };
+    let height = |part: &NavPart| if *part == NavPart::Library { GAP + LEAST_LISTED as f32 * ROW } else { ROW };
     is_there.then(|| vec2(LEAST_WIDTH, before.map(height).sum::<f32>() + height(&part)))
 }
 
 impl App {
     pub(super) fn piece_text_nav(&mut self, ui: &mut Ui, show: &[NavPart]) {
+        let words = show.iter().filter(|part| **part != NavPart::Library).count();
+        let for_playlists = (ui.available_height() - GAP - words as f32 * ROW).max(LEAST_LISTED as f32 * ROW);
         egui::ScrollArea::vertical().id_salt("nav_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let on_page = !self.wall.is_open;
@@ -63,21 +68,44 @@ impl App {
                             ui.painter().circle_filled(dot, DOT.y / 2.0, look().accent);
                         }
                     }
-                    NavPart::Library => self.first_playlists(ui),
+                    NavPart::Library => self.listed_playlists(ui, for_playlists),
                 }
             }
         });
     }
 
-    fn first_playlists(&mut self, ui: &mut Ui) {
+    fn listed_playlists(&mut self, ui: &mut Ui, height: f32) {
         ui.add_space(GAP);
+        let count = self.known_playlist_count();
+        // Tab goes to what comes next in the frame, so the names around those in sight are there too. A wall in motion
+        // takes the keyboard from what cannot be seen.
+        let around = usize::from(self.wall.is_at_rest());
+        let list = egui::ScrollArea::vertical().id_salt("nav_playlists").auto_shrink([false, true]).animated(false);
+        list.min_scrolled_height(height).max_height(height).show_viewport(ui, |ui, seen| {
+            ui.set_height(count as f32 * ROW);
+            let first = ((seen.top() / ROW).floor().max(0.0) as usize).saturating_sub(around).min(count);
+            let end = ((seen.bottom() / ROW).ceil().max(0.0) as usize + around).clamp(first, count);
+            let top = ui.max_rect().top();
+            let rows = Rect::from_x_y_ranges(ui.max_rect().x_range(), top + first as f32 * ROW..=top + end as f32 * ROW);
+            ui.allocate_new_ui(UiBuilder::new().max_rect(rows), |ui| {
+                // a name keeps its id, and with it the keyboard and its menu, while the list scrolls
+                ui.skip_ahead_auto_ids(first);
+                self.playlist_names(ui, first..end);
+            });
+        });
+    }
+
+    fn playlist_names(&mut self, ui: &mut Ui, rows: Range<usize>) {
         let mut chosen = None;
-        for playlist in self.known_playlists(LISTED) {
+        for playlist in self.known_playlists(rows) {
             let on_page = self.view == View::Playlists && !self.wall.is_open;
             let is_shown = on_page && self.open_playlist.as_ref().is_some_and(|open| open.uuid == playlist.uuid);
             let state = self.card_state(&playlist.uuid);
             let place = allocate_for(ui, vec2(ui.available_width(), ROW), state.id);
             let name = entry_at(ui, place, &playlist.title, is_shown, 0.0).0;
+            if name.gained_focus() {
+                ui.scroll_to_rect(name.rect, None);
+            }
             let mut action = name.clicked().then_some(PlAction::Open);
             name.context_menu(|ui| with_look(popup_look(), || playlist_menu(ui, &state, &mut action)));
             chosen = action.map(|action| (playlist, action)).or(chosen);
@@ -117,7 +145,7 @@ fn entry_at(ui: &Ui, (row, response): (Rect, Response), label: &str, is_shown: b
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{vec2, Event, PointerButton, Rect};
+    use eframe::egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
     use super::super::tests::{flood, place, themed, WINDOW};
     use crate::app::test_app::{Drawn, TestApp};
@@ -181,20 +209,104 @@ mod tests {
         assert!(!test.app.profile_menu_open, "a second click closes the menu");
     }
 
+    /// The names in the `nav` that can be seen, from the top.
+    fn listed(test: &mut TestApp) -> Vec<(Rect, String)> {
+        let drawn = settled(test);
+        let nav = place(test, "nav").expand(1.0);
+        let names = std::iter::once("Liked Songs".to_owned()).chain(test.app.playlists.iter().map(|playlist| playlist.title.clone()));
+        let mut seen: Vec<(Rect, String)> = names.filter_map(|name| Some((*drawn.texts(&name).iter().find(|text| nav.contains_rect(**text))?, name))).collect();
+        seen.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()));
+        seen
+    }
+
+    fn scroll(test: &mut TestApp, at: Pos2, by: f32) {
+        test.frame(vec![Event::PointerMoved(at)]);
+        test.frame(vec![Event::MouseWheel { unit: eframe::egui::MouseWheelUnit::Point, delta: vec2(0.0, by), modifiers: Default::default() }]);
+        for _ in 0..40 {
+            test.frame(vec![]);
+        }
+    }
+
     #[test]
-    fn only_five_playlists_are_listed() {
-        let listed = |count: usize| {
-            let mut test = with_playlists(WINDOW, count);
+    fn the_playlists_fill_the_room_there_is() {
+        for window in [WINDOW, vec2(1920.0, 1200.0), vec2(2560.0, 1400.0)] {
+            let mut test = with_playlists(window, 60);
+            let seen = listed(&mut test);
+            let names: Vec<&str> = seen.iter().map(|(_, name)| name.as_str()).collect();
+            let wanted: Vec<String> = std::iter::once("Liked Songs".to_owned()).chain((1..seen.len()).map(|n| format!("List {n}"))).collect();
+            assert_eq!(names, wanted, "{window:?}");
+            let free = place(&test, "nav").bottom() - seen.last().unwrap().0.bottom();
+            assert!(free < 1.5 * super::ROW, "{free} points stay empty in {window:?} below {} names", seen.len());
+        }
+        for count in [0, 1, 4] {
+            assert_eq!(listed(&mut with_playlists(WINDOW, count)).len(), count + 1);
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_library_is_what_all_of_it_has_there() {
+        let app = with_playlists(WINDOW, 4).app;
+        let uuids = |rows| app.known_playlists(rows).into_iter().map(|playlist| playlist.uuid).collect::<Vec<_>>();
+        let all = uuids(0..usize::MAX);
+        assert_eq!(all.len(), app.known_playlist_count());
+        for start in 0..=all.len() {
+            for end in start..=all.len() {
+                assert_eq!(uuids(start..end), all[start..end], "{start}..{end}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_playlists_scroll_and_the_words_stay() {
+        let mut test = with_playlists(WINDOW, 60);
+        let words = ["Home", "Search", "Playlists", "Settings"];
+        let before = words.map(|word| entry(&mut test, word));
+        let at = entry(&mut test, "List 2").center();
+        scroll(&mut test, at, -9000.0);
+        assert_eq!(words.map(|word| entry(&mut test, word)), before);
+        assert_eq!(listed(&mut test).last().unwrap().1, "List 60");
+        choose(&mut test, "List 58");
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("List 58"));
+    }
+
+    #[test]
+    fn the_keyboard_gets_to_every_playlist_and_takes_the_list_along() {
+        let mut test = with_playlists(WINDOW, 40);
+        let nav = place(&test, "nav").expand(1.0);
+        let mut press = |modifiers: Modifiers| {
+            let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers };
+            test.frame(vec![tab]);
             let drawn = settled(&mut test);
-            let nav = place(&test, "nav");
-            let names = std::iter::once("Liked Songs".to_owned()).chain((1..=count).map(|n| format!("List {n}")));
-            let mut seen: Vec<(f32, String)> = names.filter_map(|name| Some((drawn.texts(&name).iter().find(|text| nav.contains_rect(**text))?.top(), name))).collect();
-            seen.sort_by(|a, b| a.0.total_cmp(&b.0));
-            seen.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+            let row = test.ctx.memory(|memory| memory.focused()).and_then(|id| test.ctx.read_response(id))?.rect;
+            (1..=40).find(|n| drawn.texts(&format!("List {n}")).iter().any(|name| nav.contains_rect(*name) && row.contains(name.center()) && row.height() == super::ROW))
         };
-        assert_eq!(listed(12), ["Liked Songs", "List 1", "List 2", "List 3", "List 4"]);
-        assert_eq!(listed(1), ["Liked Songs", "List 1"]);
-        assert_eq!(listed(0), ["Liked Songs"]);
+        let down: Vec<usize> = (0..60).filter_map(|_| press(Modifiers::NONE)).take(40).collect();
+        assert_eq!(down, (1..=40).collect::<Vec<_>>());
+        let up: Vec<usize> = (0..60).filter_map(|_| press(Modifiers::SHIFT)).take(39).collect();
+        assert_eq!(up, (1..40).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn what_comes_after_the_playlists_keeps_its_place() {
+        let mut test = themed(
+            "columns = [\"200\", \"1fr\"]\nrows = [\"1fr\", \"88\"]\nlayout = \"\"\"\nnav content\ncontrols controls\n\"\"\"\n[main.nav]\nstyle = \"text\"\nshow = [\"home\", \"library\", \"playlists\", \"settings\"]",
+        );
+        test.app.playlists = (1..=60).map(|n| Playlist { uuid: format!("p{n}"), title: format!("List {n}"), ..Default::default() }).collect();
+        let last = listed(&mut test).last().unwrap().0;
+        let (playlists, settings) = (entry(&mut test, "Playlists"), entry(&mut test, "Settings"));
+        assert!(last.bottom() <= playlists.top() && playlists.bottom() <= settings.top(), "{last:?} {playlists:?} {settings:?}");
+        test.app.playlists.truncate(2);
+        assert!(entry(&mut test, "Playlists").top() - entry(&mut test, "List 2").bottom() < super::ROW, "no hole behind a short list");
+    }
+
+    #[test]
+    fn of_a_thousand_playlists_only_those_in_sight_are_drawn() {
+        let mut test = with_playlists(WINDOW, 1000);
+        let at = entry(&mut test, "List 2").center();
+        scroll(&mut test, at, -9000.0);
+        let drawn = settled(&mut test);
+        let count = (1..=1000).filter(|n| !drawn.texts(&format!("List {n}")).is_empty()).count();
+        assert!((5..40).contains(&count), "{count}");
     }
 
     #[test]
@@ -277,15 +389,11 @@ mod tests {
     #[test]
     fn a_low_window_scrolls_to_the_last_playlist() {
         let mut test = with_playlists(vec2(700.0, 300.0), 12);
-        let nav = place(&test, "nav");
-        let wheel = Event::MouseWheel { unit: eframe::egui::MouseWheelUnit::Point, delta: vec2(0.0, -500.0), modifiers: Default::default() };
-        test.frame(vec![Event::PointerMoved(nav.center())]);
-        test.frame(vec![wheel]);
-        for _ in 0..30 {
-            test.frame(vec![]);
-        }
-        choose(&mut test, "List 4");
-        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("List 4"));
+        let at = place(&test, "nav").center();
+        scroll(&mut test, at, -500.0);
+        scroll(&mut test, at, -500.0);
+        choose(&mut test, "List 12");
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("List 12"));
     }
 
     #[test]
