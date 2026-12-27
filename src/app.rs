@@ -265,6 +265,13 @@ struct Signal {
     out_format: String,
 }
 
+impl Signal {
+    /// Of HE-AAC only the core is decoded, which has half the rate.
+    fn decoded_rate(&self) -> u32 {
+        if self.codec.as_deref() == Some("MP4A.40.5") { self.rate / 2 } else { self.rate }
+    }
+}
+
 pub struct App {
     cfg: Settings,
     net: Net,
@@ -8335,6 +8342,25 @@ mod tests {
         assert_eq!(human_bytes(1500), "2 kB");
         assert_eq!(human_bytes(320_000_000), "320 MB");
         assert_eq!(human_bytes(1_450_000_000), "1.4 GB");
+    }
+
+    #[test]
+    fn a_song_of_low_quality_is_no_bit_perfect_one() {
+        let mut test = test_app::TestApp::new(egui::vec2(1080.0, 2400.0));
+        (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Playback);
+        test.app.cfg.volume = 1.0;
+        test.app.cfg.normalize = false;
+        for (codec, out_rate, title, text) in [
+            ("MP4A.40.2", 44_100, "Bit-perfect", "Oxytide hands the song on unchanged."),
+            ("MP4A.40.5", 44_100, "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
+            ("MP4A.40.5", 48_000, "Changed by Oxytide", "Converted from 22.1 kHz to 48 kHz."),
+            ("MP4A.40.2", 48_000, "Changed by Oxytide", "Converted from 44.1 kHz to 48 kHz."),
+        ] {
+            test.app.now_signal = Some(Signal { codec: Some(codec.into()), rate: 44_100, channels: 2, bits: None, loudness: None, out_rate, out_format: "f32".into() });
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            assert!(drawn.contains(title) && drawn.contains(text), "{codec} at {out_rate} Hz");
+        }
     }
 
     #[test]

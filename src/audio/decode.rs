@@ -734,7 +734,7 @@ impl Job {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        let mut out = Output::new(rate, out_rate)?;
+        let mut out = None;
         let mut meter = None;
         loop {
             if self.stopped() {
@@ -754,6 +754,10 @@ impl Job {
                 skip = skip.saturating_sub(n * of_track / own);
                 from = n as usize * 2;
             }
+            let out = match &mut out {
+                Some(out) => out,
+                none => none.insert(Output::new(packet_rate, out_rate)?),
+            };
             out.push(&stereo[from..], &mut self.ring, &self.halt.0.stop)?;
             let waiting = self.ring.buffer().capacity() - self.ring.slots();
             status.filled.store((waiting / 2) as u64, Ordering::Relaxed);
@@ -766,7 +770,9 @@ impl Job {
         if let Some(meter) = &mut meter {
             status.hand_over(meter);
         }
-        out.finish(&mut self.ring, &self.halt.0.stop)?;
+        if let Some(mut out) = out {
+            out.finish(&mut self.ring, &self.halt.0.stop)?;
+        }
         status.finished.store(true, Ordering::Release);
         crate::wake::wake();
         Ok(())
@@ -1227,16 +1233,16 @@ pub mod tests {
         assert!(sound == whole[LEAD * 2..], "nothing else happens at the cut, and it is as long as it says");
 
         // whoever comes later hears the same at the same time
-        for (out_rate, is_he) in [(44_100, false), (48_000, false), (44_100, true)] {
+        for (out_rate, is_he) in [(44_100, false), (48_000, false), (44_100, true), (48_000, true)] {
             let edit = if is_he { 2 * (2500 + 481) } else { LEAD as u32 };
             let heard = [0.0, 0.02, 1.0].map(|start_at| {
                 let source = Source::File(served(&burst(is_he, Some(edit))).0);
                 let (ready, sound) = decode_some(source, None, start_at, out_rate, 300_000).unwrap();
                 assert!((ready.start - start_at).abs() < 1e-4, "{ready:?}");
-                let place = sound.iter().step_by(2).position(|v| v.abs() > 0.2).unwrap() as f64;
-                // the core of HE-AAC is played at the rate of the container, twice its own
-                start_at + place / f64::from(out_rate) * if is_he { 2.0 } else { 1.0 }
+                start_at + sound.iter().step_by(2).position(|v| v.abs() > 0.2).unwrap() as f64 / f64::from(out_rate)
             });
+            let expected = if is_he { f64::from(101 * 1024 - 2500) / 22_050.0 } else { (101 * 1024 - LEAD) as f64 / 44_100.0 };
+            assert!((heard[0] - expected).abs() < 0.01, "{out_rate} Hz, HE {is_he}: {heard:?} and not {expected}");
             assert!(heard.iter().all(|place| (place - heard[0]).abs() < 1e-3), "{out_rate} Hz, HE {is_he}: {heard:?}");
         }
 
@@ -1249,6 +1255,18 @@ pub mod tests {
             for beyond in [0.1, 15.0] {
                 let source = Source::File(served(&file).0);
                 assert!(decode_some(source, None, end + beyond, 44_100, 1).is_err(), "{name}, {beyond} s beyond the end");
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_is_as_long_as_it_says() {
+        let files = [("AAC-LC", burst(false, Some(5000))), ("HE-AAC", burst(true, Some(2 * (2500 + 481)))), ("HE-AAC without an edit list", burst(true, None)), ("FLAC", flac(50))];
+        for (name, file) in files {
+            for (start_at, out_rate) in [(0.0, 44_100), (0.0, 48_000), (1.5, 44_100), (1.5, 48_000)] {
+                let (ready, sound) = decode_some(Source::File(served(&file).0), None, start_at, out_rate, 1_000_000).unwrap();
+                let heard = sound.len() as f64 / 2.0 / f64::from(out_rate);
+                assert!((heard - (ready.duration - start_at)).abs() < 1e-4, "{name} from {start_at} at {out_rate} Hz: {heard} s of {}", ready.duration);
             }
         }
     }

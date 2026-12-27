@@ -285,8 +285,9 @@ impl App {
         divider(ui);
 
         let mut changes = Vec::new();
-        if signal.out_rate != signal.rate {
-            changes.push(format!("converted from {} to {}", khz(signal.rate), khz(signal.out_rate)));
+        let decoded = signal.decoded_rate();
+        if signal.out_rate != decoded {
+            changes.push(format!("converted from {} to {}", khz(decoded), khz(signal.out_rate)));
         }
         if self.cfg.volume < 0.995 {
             changes.push(format!("volume {:.0} %", self.cfg.volume.max(0.0) * 100.0));
@@ -312,7 +313,7 @@ impl App {
             ("Changed by Oxytide", format!("{}.", capitalise(&changes.join(", "))))
         };
         row(ui, title, &text, |_| {});
-        if signal.out_rate != signal.rate {
+        if signal.out_rate != signal.rate && decoded == signal.rate {
             ui.add_space(10.0);
             if cfg!(target_os = "linux") {
                 note(ui, &format!(

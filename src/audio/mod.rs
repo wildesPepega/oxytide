@@ -1492,35 +1492,54 @@ mod broken_stream_tests {
     /// A room says when a song is over by adding up the lengths that the engine tells.
     #[test]
     fn songs_that_follow_each_other_stay_with_the_clock_of_a_room() {
+        let low = || test_burst(true, Some(2 * (2500 + 481)));
+        let high = || test_burst(false, Some(5000));
+        let lossless = test_flac(50, |_| 0);
+        for (name, files) in [("High", [high(), high(), high(), high()]), ("Low", [low(), low(), low(), low()]), ("Low, High, FLAC, Low", [low(), high(), lossless, low()])] {
+            for fade in [0.0, 1.0] {
+                follow_a_room(&format!("{name}, fade {fade}"), &files, fade);
+            }
+        }
+    }
+
+    /// With a crossfade each song begins that much sooner.
+    #[track_caller]
+    fn follow_a_room(name: &str, files: &[Vec<u8>], fade: f32) {
         const FRAMES: usize = 441;
-        let song = |id| request(id, &test_server(Arc::new(test_burst(false, Some(5000))), true).0);
         let mut player = Player::new();
-        player.engine.load(song(1), true, 0.0);
+        if fade > 0.0 {
+            player.engine.transition = Transition { mode: transition::TransitionMode::Crossfade, seconds: fade };
+        }
+        let mut songs = (1..).zip(files).map(|(id, file)| request(id, &test_server(Arc::new(file.clone()), true).0));
+        player.engine.load(songs.next().unwrap(), true, 0.0);
         let (mut mixed, mut begins, mut length, mut playing) = (0, None, 0.0, 0);
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            assert!(Instant::now() < deadline, "song {playing} does not end");
+            assert!(Instant::now() < deadline, "{name}: song {playing} does not end");
             player.engine.tick(&player.tx);
             for event in player.events.try_iter() {
                 if let AudioEv::Started { track, duration, start, .. } = event {
-                    assert_eq!((track.id, start), (playing + 1, 0.0));
+                    assert_eq!((track.id, start), (playing + 1, 0.0), "{name}");
                     playing = track.id;
-                    begins = begins.map(|begins| begins + length);
+                    begins = begins.map(|begins| begins + length - f64::from(fade));
                     length = duration;
-                    player.engine.preload(song(playing + 1));
+                    if let Some(next) = songs.next() {
+                        player.engine.preload(next);
+                    }
                 }
             }
             let Some(cur) = player.engine.cur.as_ref().filter(|_| playing > 0) else { continue };
             let played = cur.played.load(Ordering::Relaxed);
             let is_ready = |deck: &Deck, frames| deck.held.is_none() && deck.feed.status.written() >= frames;
+            let is_next_ready = player.engine.next.as_ref().is_none_or(|next| is_ready(next, FRAMES as u64) && (fade == 0.0 || player.engine.planned));
             // an empty ring would be a pause
-            let goes_on = is_ready(cur, played + FRAMES as u64) || cur.feed.status.finished() && player.engine.next.as_ref().is_some_and(|next| is_ready(next, FRAMES as u64));
+            let goes_on = is_next_ready && (is_ready(cur, played + FRAMES as u64) || cur.feed.status.finished());
             if played > 0 && cur.req.track.id == playing {
                 let now = mixed as f64 / f64::from(RATE);
                 let position = cur.position(RATE);
                 let expected = now - *begins.get_or_insert(now - position);
-                assert!((position - expected).abs() < 0.001, "song {playing} is at {position}, the room at {expected}");
-                if playing == 4 && position > 1.0 {
+                assert!((position - expected).abs() < 0.001, "{name}: song {playing} is at {position}, the room at {expected}");
+                if playing == files.len() as u64 && position > 1.0 {
                     break;
                 }
             }
