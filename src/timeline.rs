@@ -287,6 +287,10 @@ impl View {
         self.wish = wish;
     }
 
+    pub fn wished(&self) -> Wish {
+        self.wish
+    }
+
     /// A positive `delta` zooms out: the browser's sign, the opposite of egui's scroll delta.
     pub fn wheel(&mut self, delta: f32, zooms: Zooms, has_lyrics: bool) {
         self.has_lyrics = has_lyrics;

@@ -702,6 +702,7 @@ impl App {
             Want::Volume(vol) => self.set_volume(vol),
             Want::Mute => self.toggle_mute(),
             Want::Like(id, liked) => self.set_liked(id, liked),
+            Want::Queue if self.has_queue_level() => self.toggle_queue_level(),
             Want::Queue if self.rects.missing.queue => self.open_drawer(Drawer::Queue),
             Want::Queue => self.queue_open = !self.queue_open,
             Want::Detail => self.now_open = !self.now_open,

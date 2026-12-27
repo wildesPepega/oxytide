@@ -15,7 +15,9 @@ use crate::jam::room::EntryId;
 use crate::model::Track;
 use crate::relief::{self, Cover, Rung};
 use crate::theme::look;
-use crate::timeline::{Axis, Span, TOUCHABLE_FAR};
+use crate::theme::parts::Element;
+use crate::theme::read::has;
+use crate::timeline::{Axis, Level, Span, Wish, TOUCHABLE_FAR};
 use crate::ui::{self, icons};
 
 /// Songs in the row that are narrower than this have no cover, in points.
@@ -302,6 +304,35 @@ impl App {
         }
     }
 
+    /// Whether the queue level stands in for a queue that the main view leaves out. Without a relief it has no
+    /// covers, which do what the queue does.
+    pub(super) fn has_queue_level(&self) -> bool {
+        let Some(ctx) = &self.egui_ctx else { return false };
+        let drawing = self.design.detail.drawing(ctx.screen_rect().width());
+        let has = |element| has(drawing, &|piece| piece.element == element);
+        self.rects.missing.queue && self.current.is_some() && has(Element::Timeline) && has(Element::Relief)
+    }
+
+    pub(super) fn is_on_queue_level(&self) -> bool {
+        self.stage.scene.as_ref().is_some_and(|scene| self.stage.view.level(scene.zooms) == Level::Queue)
+    }
+
+    pub(super) fn toggle_queue_level(&mut self) {
+        let queue = Wish::Level(Level::Queue);
+        if !self.shows_detail() {
+            (self.now_open, self.stage.opens_on, self.stage.before_queue) = (true, Some(queue), None);
+        } else if self.is_on_queue_level() {
+            let before = self.stage.before_queue.take().unwrap_or_default();
+            self.stage.view.wish(before);
+        } else {
+            self.stage.before_queue = Some(self.stage.view.wished());
+            self.stage.view.wish(queue);
+        }
+        if let Some(ctx) = &self.egui_ctx {
+            ui::repaint_in(ctx, Duration::ZERO);
+        }
+    }
+
     /// `area` is that of the timeline.
     pub(super) fn queue_texts(&mut self, ui: &egui::Ui, area: Rect) {
         let Some(scene) = &self.stage.scene else { return };
@@ -354,10 +385,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{pos2, vec2, Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Vec2};
+    use eframe::egui::{pos2, vec2, Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::detail::tests::{detailed, load};
+    use super::super::drawer::Drawer;
+    use super::super::tests::{flood, glass, place, WINDOW};
     use super::super::timeline::tests::VIEW;
+    use super::super::Want;
     use crate::app::jam::tests::in_jam;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::jam::room::Op;
@@ -988,7 +1022,7 @@ mod tests {
     #[test]
     fn a_drag_on_a_drawer_does_not_move_the_row_below() {
         let mut test = many(20);
-        test.app.open_drawer(super::super::drawer::Drawer::Text);
+        test.app.open_drawer(Drawer::Text);
         assert!(frames(&mut test, 200).contains("Lyrics"));
         let before = left_of(&test, 5).unwrap();
         drag(&mut test, pos2(1300.0, 400.0), -200.0);
@@ -1035,7 +1069,7 @@ mod tests {
         let before = left_of(&test, 5).unwrap();
         let end = drag_cover(&mut test, 4, -300.0);
         test.frame(button(end, false));
-        test.app.open_drawer(super::super::drawer::Drawer::Text);
+        test.app.open_drawer(Drawer::Text);
         for turn in 0..600 {
             test.frame(vec![Event::PointerMoved(pos2(1300.0 + (turn % 2) as f32, 400.0))]);
         }
@@ -1160,6 +1194,227 @@ mod tests {
         let end = drag(&mut test, pos2(1300.0, 400.0), -1200.0);
         test.frame(button(end, false));
         assert!(widgets(&test) < 14 && left_of(&test, 2).is_none());
+    }
+
+    fn in_flood() -> TestApp {
+        let mut test = flood(WINDOW);
+        test.step = 1.0 / 60.0;
+        test
+    }
+
+    fn rest(test: &mut TestApp) -> Drawn {
+        frames(test, 400)
+    }
+
+    fn press_queue(test: &mut TestApp) {
+        let at = *rest(test).texts(icons::QUEUE).last().unwrap();
+        test.click(at.center());
+        rest(test);
+    }
+
+    /// The level of the detail view, if it is open.
+    fn level(test: &TestApp) -> Option<Level> {
+        let scene = test.app.stage.scene.as_ref().filter(|_| test.app.now_open)?;
+        Some(test.app.stage.view.level(scene.zooms))
+    }
+
+    fn pick_level(test: &mut TestApp, name: &str) {
+        let levels = place(test, "levels");
+        let at = rest(test).texts(name).into_iter().find(|at| levels.contains(at.center())).unwrap();
+        test.click(at.center());
+        rest(test);
+    }
+
+    #[test]
+    fn the_queue_button_opens_the_queue_level_in_flood() {
+        let mut test = in_flood();
+        press_queue(&mut test);
+        assert_eq!((level(&test), test.app.drawer), (Some(Level::Queue), None));
+        assert!(rest(&mut test).contains("Clear"));
+
+        // that was for this time only
+        test.app.now_open = false;
+        rest(&mut test);
+        test.app.now_open = true;
+        rest(&mut test);
+        assert_eq!(level(&test), Some(Level::Song));
+    }
+
+    #[test]
+    fn a_view_that_never_came_leaves_no_wish_behind() {
+        let mut test = in_flood();
+        test.app.carry_out(Want::Queue);
+        test.app.now_open = false;
+        rest(&mut test);
+        test.app.now_open = true;
+        rest(&mut test);
+        assert_eq!(level(&test), Some(Level::Song));
+    }
+
+    #[test]
+    fn pressed_again_it_goes_back_to_the_level_before() {
+        let wish = |test: &TestApp| test.app.stage.view.wished();
+        let open = || {
+            let mut test = in_flood();
+            test.app.now_open = true;
+            rest(&mut test);
+            test
+        };
+        let mut test = open();
+        pick_level(&mut test, "Song");
+        press_queue(&mut test);
+        assert_eq!(level(&test), Some(Level::Queue));
+        press_queue(&mut test);
+        assert_eq!(wish(&test), Wish::Level(Level::Song));
+
+        let mut test = open();
+        press_queue(&mut test);
+        press_queue(&mut test);
+        assert_eq!(wish(&test), Wish::Auto);
+
+        let mut test = in_flood();
+        press_queue(&mut test);
+        press_queue(&mut test);
+        assert_eq!((wish(&test), test.app.now_open), (Wish::Auto, true));
+
+        // what was before is over once a level was picked
+        let mut test = open();
+        pick_level(&mut test, "Song");
+        press_queue(&mut test);
+        pick_level(&mut test, "Song");
+        pick_level(&mut test, "Queue");
+        press_queue(&mut test);
+        assert_eq!(wish(&test), Wish::Auto);
+
+        let mut test = open();
+        pick_level(&mut test, "Song");
+        press_queue(&mut test);
+        let over = place(&test, "timeline").center();
+        test.frame(vec![Event::PointerMoved(over)]);
+        for notches in [1.0, -30.0] {
+            test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, notches), modifiers: Modifiers::NONE }]);
+            rest(&mut test);
+        }
+        assert_eq!(level(&test), Some(Level::Queue));
+        press_queue(&mut test);
+        assert_eq!(wish(&test), Wish::Auto);
+
+        // nor does it outlast the view
+        let mut test = open();
+        pick_level(&mut test, "Song");
+        press_queue(&mut test);
+        test.app.now_open = false;
+        press_queue(&mut test);
+        assert_eq!(level(&test), Some(Level::Queue));
+        press_queue(&mut test);
+        assert_eq!(wish(&test), Wish::Auto);
+    }
+
+    #[test]
+    fn the_queue_button_is_lit_on_the_queue_level() {
+        let is_lit = |drawn: &Drawn| {
+            let icon = drawn.texts(icons::QUEUE).last().unwrap().center();
+            let is_line = |rect: Rect| rect.size() == vec2(12.0, 2.0) && rect.center().distance(icon) < 20.0;
+            drawn.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Rect(shape) if is_line(shape.rect)))
+        };
+        let mut test = in_flood();
+        assert!(!is_lit(&rest(&mut test)));
+        test.app.now_open = true;
+        assert!(!is_lit(&rest(&mut test)));
+        press_queue(&mut test);
+        assert!(is_lit(&rest(&mut test)));
+        test.app.now_open = false;
+        assert!(!is_lit(&rest(&mut test)));
+    }
+
+    #[test]
+    fn without_a_song_it_opens_the_drawer() {
+        let mut test = in_flood();
+        test.app.current = None;
+        test.app.carry_out(Want::Queue);
+        assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Queue), false));
+    }
+
+    #[test]
+    fn glass_and_board_keep_their_queue_panel() {
+        let board = include_str!("../../../examples/themes/board.toml");
+        for theme in [None, Some(board)] {
+            let mut test = glass();
+            if let Some(text) = theme {
+                test.pick(read(text).unwrap());
+            }
+            frames(&mut test, 5);
+            for is_open in [true, false] {
+                test.app.carry_out(Want::Queue);
+                assert_eq!((test.app.queue_open, test.app.drawer, test.app.now_open), (is_open, None, false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_without_a_row_of_covers_keeps_the_drawer() {
+        let without_relief = VIEW.replace("relief", "cover");
+        let two = |cover: &str| format!("columns = [\"1fr\"]\nrows = [\"1fr\", \"60\"]\nlayout = \"\"\"\n{cover}\ncontrols\n\"\"\"");
+        for detail in [two("cover"), two("relief"), without_relief] {
+            let main = "columns = [\"1fr\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"\"\"\ncontent\ncontrols\nsettings\n\"\"\"";
+            let text = format!("format = 2\nname = \"Test\"\n[main]\n{main}\n[detail]\n{detail}");
+            let mut test = TestApp::new(WINDOW);
+            test.pick(read(&text).unwrap_or_else(|problem| panic!("{problem}")));
+            frames(&mut test, 5);
+            assert!(test.app.current.is_some());
+            for now_open in [false, true] {
+                (test.app.now_open, test.app.drawer) = (now_open, None);
+                frames(&mut test, 5);
+                test.app.carry_out(Want::Queue);
+                assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Queue), now_open));
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_with_a_queue_of_its_own_opens_that() {
+        let main = "columns = [\"1fr\", \"auto\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"\"\"\ncontent queue\ncontrols controls\nsettings settings\n\"\"\"";
+        let mut test = TestApp::new(WINDOW);
+        test.pick(read(&format!("format = 2\nname = \"Test\"\n[main]\n{main}\n[detail]\n{VIEW}")).unwrap_or_else(|problem| panic!("{problem}")));
+        frames(&mut test, 5);
+        assert!(test.app.current.is_some());
+        test.app.carry_out(Want::Queue);
+        assert_eq!((test.app.queue_open, test.app.drawer, test.app.now_open), (true, None, false));
+    }
+
+    #[test]
+    fn the_jam_still_opens_in_the_drawer() {
+        let mut test = in_flood();
+        test.app.join_silent_jam();
+        rest(&mut test);
+        test.app.open_jam();
+        assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Jam), false));
+    }
+
+    /// The drawer has all of the queue in reach of the Tab key, the level only what is in view.
+    #[test]
+    fn the_keyboard_opens_the_queue_in_the_drawer() {
+        use eframe::egui::Key;
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        for (is_flood, now_open) in [(true, false), (true, true), (false, false)] {
+            let mut test = if is_flood { in_flood() } else { glass() };
+            test.app.now_open = now_open;
+            let button =rest(&mut test).texts(icons::QUEUE).last().unwrap().center();
+            let is_on_it = |test: &TestApp| {
+                let focus = test.ctx.memory(|memory| memory.focused());
+                focus.and_then(|id| test.ctx.read_response(id)).is_some_and(|resp| resp.rect.contains(button) && resp.rect.width() < 60.0)
+            };
+            let found = (0..200).any(|_| {
+                test.frame(vec![key(Key::Tab)]);
+                test.frame(vec![]);
+                is_on_it(&test)
+            });
+            assert!(found, "Tab does not reach the button");
+            test.frame(vec![key(Key::Enter)]);
+            frames(&mut test, 5);
+            assert_eq!((test.app.drawer, test.app.now_open), (is_flood.then_some(Drawer::Queue), now_open));
+            assert_ne!(test.app.queue_open, is_flood);
+        }
     }
 
     #[test]

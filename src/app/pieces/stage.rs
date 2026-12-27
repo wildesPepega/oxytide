@@ -38,6 +38,10 @@ pub struct Stage {
     pub grab: Option<Grab>,
     /// The mouse button went down on the covers of the queue level.
     pub press: Option<Press>,
+    /// For the next opening of the view, in place of [`timeline::Wish::Auto`].
+    pub opens_on: Option<timeline::Wish>,
+    /// What the queue button took the view away from.
+    pub before_queue: Option<timeline::Wish>,
     /// Those covers in the last frame that had any.
     pub row: Vec<Shown>,
     pub ribbon: Ribbon,

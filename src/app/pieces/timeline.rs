@@ -214,8 +214,13 @@ impl App {
         let margins = margins(area.x_range(), ctx.screen_rect().x_range());
         let zooms = zooms(area.width(), margins, &axis, lyrics_zoom);
         let current = |axis: &Axis| axis.spans.get(axis.current).map(|span| (span.index, span.id));
+        let opens_on = self.stage.opens_on.take();
         match &last {
             Some(last) => {
+                // it was still closing
+                if let Some(wish) = opens_on {
+                    self.stage.view.wish(wish);
+                }
                 if current(&last.axis) != current(&axis) {
                     self.stage.view.follow_song(&last.axis, &axis);
                 }
@@ -226,7 +231,7 @@ impl App {
             }
             None => {
                 self.end_drag();
-                self.stage.view.open(Wish::Auto, zooms);
+                self.stage.view.open(opens_on.unwrap_or_default(), zooms);
             }
         }
         let dragged = self.stage.grab.as_ref().and_then(|grab| grab.place).or(self.scrubbing.then_some(self.scrub));
@@ -337,6 +342,7 @@ impl App {
         let is_without = !scene.now.has_lyrics && !self.stage.awaits_lyrics(scene.now.clock);
         let without = is_without.then_some((2, why));
         if let Some(clicked) = ui::segmented_without(ui, ui.id().with("levels"), &labels(), selected, without) {
+            self.stage.before_queue = None;
             self.stage.view.wish(Wish::Level(LEVELS[clicked].1));
             ui::repaint_in(ui.ctx(), Duration::ZERO);
         }
@@ -406,6 +412,7 @@ impl App {
                 input.events.iter().map(|event| wheel(event, page)).sum()
             });
             if delta != 0.0 {
+                self.stage.before_queue = None;
                 self.stage.view.wheel(-delta, scene.zooms, scene.now.has_lyrics);
                 ui::repaint_in(ui.ctx(), Duration::ZERO);
             }
