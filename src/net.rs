@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,9 +13,9 @@ use tokio::sync::mpsc::{self as tmpsc, Receiver as CmdReceiver, Sender as CmdSen
 use tokio::sync::{watch, Semaphore};
 
 use crate::link::{self, Kind, Link, Service};
-use crate::model::{Album, ImportTrack, ArtistPage, CreditGroup, Lyrics, Playlist, SearchResults, StreamInfo, Track};
+use crate::model::{Album, Brake, ImportTrack, ArtistPage, CreditGroup, LikedStamp, Lyrics, Playlist, SearchResults, StreamInfo, Track};
 use crate::streaming_right::StreamingRight;
-use crate::tidal::{Poll, TidalClient, Tokens};
+use crate::tidal::{Listing, Poll, TidalClient, Tokens};
 
 pub enum Cmd {
     /// Begin the device-code login flow.
@@ -37,6 +38,10 @@ pub enum Cmd {
         title: String,
         track_id: u64,
     },
+    /// Keep a list, to show and play it next time without asking.
+    CacheList { uuid: String, tracks: Arc<Vec<Track>> },
+    /// A removal made here: the kept list loses the entry.
+    UncacheSong { uuid: String, track_id: u64, occurrence: usize },
     /// Take a song out of an own playlist: the `occurrence`-th time it is in there (from 0).
     RemoveFromPlaylist {
         uuid: String,
@@ -67,6 +72,18 @@ pub enum Cmd {
     },
     /// Load the liked-songs list (delivered as `PlaylistTracks` with uuid `liked`).
     LoadFavorites,
+    /// Load the liked songs only if they are no longer as `known`; `songs` are those of that time.
+    CheckLiked {
+        known: Option<LikedStamp>,
+        songs: Arc<Vec<Track>>,
+        brake: Brake,
+    },
+    /// The list of the user's playlists, to see whether one has changed.
+    CheckPlaylists,
+    /// `LoadPlaylist` that nobody waits for: a failure is not told.
+    RefreshPlaylist {
+        uuid: String,
+    },
     Search(String),
     ResolveTrack {
         track_id: u64,
@@ -196,10 +213,32 @@ pub enum Ev {
         picture: Option<String>,
         country_code: String,
     },
-    Playlists(Vec<Playlist>),
+    /// `asked`, here and below: the number of the command that asked for this. Changes of the account and
+    /// requests for lists are numbered in the order they are sent.
+    Playlists(Vec<Playlist>, u64),
     PlaylistTracks {
         uuid: String,
         tracks: Vec<Track>,
+        /// With the liked songs.
+        stamp: Option<LikedStamp>,
+        /// Every song of the list is in `tracks`, as far as it can be shown: what is not may go.
+        whole: bool,
+        asked: u64,
+    },
+    LikedUnchanged(u64),
+    /// The numbers of the liked songs have changed, but the list has not.
+    LikedNothingNew { stamp: LikedStamp, asked: u64 },
+    /// What TIDAL has of the hearts is not known: a change failed, and reading them back did too.
+    LikedUnknown,
+    /// TIDAL has taken a removal made here: of the `occurrence`-th entry of the song in the list.
+    Removed { uuid: String, track_id: u64, occurrence: usize },
+    /// TIDAL has deleted the playlist.
+    Deleted { uuid: String },
+    /// A `CheckLiked`, `CheckPlaylists` or `RefreshPlaylist` had no answer; `what` is `liked`, `playlists`
+    /// or the playlist.
+    CheckFailed {
+        what: String,
+        is_refused: bool,
     },
     /// The songs of this list could not be loaded.
     TracksFailed {
@@ -322,7 +361,38 @@ pub struct Net {
     word_lyrics: Option<watch::Sender<Wanted>>,
     rx: Receiver<Ev>,
     prepared: Prepared,
+    numbered: AtomicU64,
+    /// The number of the last sign-out: the worker drops what was asked for before it.
+    signed_out: Arc<AtomicU64>,
     _rt: Runtime,
+}
+
+impl Cmd {
+    /// Loads or checks a list.
+    fn is_list(&self) -> bool {
+        matches!(self, Self::LoadFavorites | Self::LoadPlaylist { .. } | Self::RefreshPlaylist { .. } | Self::CheckLiked { .. } | Self::CheckPlaylists)
+    }
+
+    /// App and worker count these alike, so that an answer says what had been sent when it was
+    /// asked for.
+    fn is_numbered(&self) -> bool {
+        // (what is kept in the cache is numbered to be held against the last sign-out)
+        self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSong { .. } | Self::Logout)
+    }
+
+    /// Changes something in the account: answers asked for before it may no longer hold.
+    fn is_change(&self) -> bool {
+        matches!(
+            self,
+            Self::SetLiked { .. }
+                | Self::AddToPlaylist { .. }
+                | Self::RemoveFromPlaylist { .. }
+                | Self::EditPlaylist { .. }
+                | Self::DeletePlaylist { .. }
+                | Self::CreatePlaylist { .. }
+                | Self::ImportCreate { .. }
+        )
+    }
 }
 
 impl Net {
@@ -352,7 +422,7 @@ impl Net {
         if crate::demo::enabled() {
             let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
             rt.spawn(crate::demo::worker(commands, ev_tx));
-            return Ok(Self { tx, word_lyrics: None, rx: ev_rx, prepared: Prepared::default(), _rt: rt });
+            return Ok(Self { tx, word_lyrics: None, rx: ev_rx, prepared: Prepared::default(), numbered: Default::default(), signed_out: Default::default(), _rt: rt });
         }
         Ok(Self::with_clients(rt, client, crate::lrclib::Client::new()?, ev_tx, ev_rx))
     }
@@ -362,8 +432,9 @@ impl Net {
         let prepared = Prepared::default();
         let (wanted, receiver) = watch::channel(Wanted::default());
         rt.spawn(word_lyrics(lrclib, receiver, ev.clone()));
-        rt.spawn(worker(tidal, commands, tx.clone(), ev, prepared.clone()));
-        Self { tx, word_lyrics: Some(wanted), rx, prepared, _rt: rt }
+        let signed_out = Arc::<AtomicU64>::default();
+        rt.spawn(worker(tidal, commands, tx.clone(), ev, prepared.clone(), signed_out.clone()));
+        Self { tx, word_lyrics: Some(wanted), rx, prepared, numbered: Default::default(), signed_out, _rt: rt }
     }
 
     /// The next request for the stream of this song gets a new address.
@@ -387,7 +458,7 @@ impl Net {
         let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
         let (events, rx) = mpsc::channel();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        (Self { tx, word_lyrics: None, rx, prepared: Prepared::default(), _rt: rt }, commands, events)
+        (Self { tx, word_lyrics: None, rx, prepared: Prepared::default(), numbered: Default::default(), signed_out: Default::default(), _rt: rt }, commands, events)
     }
 
     /// Answers whether the request was taken. If not, no event will ever come of it.
@@ -406,14 +477,25 @@ impl Net {
             }
             (_, cmd) => cmd,
         };
+        let (is_numbered, is_logout) = (cmd.is_numbered(), matches!(cmd, Cmd::Logout));
         let sent = self.tx.try_send(cmd);
         if let Err(e) = &sent {
             log::warn!("network worker busy, request dropped: {}", match e {
                 tmpsc::error::TrySendError::Full(_) => "queue full",
                 tmpsc::error::TrySendError::Closed(_) => "worker gone",
             });
+        } else if is_numbered {
+            let number = self.numbered.fetch_add(1, Ordering::Relaxed) + 1;
+            if is_logout {
+                self.signed_out.fetch_max(number, Ordering::Relaxed);
+            }
         }
         sent.is_ok()
+    }
+
+    /// The number of the last command sent that has one.
+    pub fn sent(&self) -> u64 {
+        self.numbered.load(Ordering::Relaxed)
     }
 
     pub fn try_recv(&self) -> Option<Ev> {
@@ -427,8 +509,10 @@ async fn worker(
     tx: CmdSender<Cmd>,
     ev: Sender<Ev>,
     prepared: Prepared,
+    signed_out: Arc<AtomicU64>,
 ) {
     let mut import_job = 0u64;
+    let mut number = 0u64;
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
     let right = StreamingRight::spawn(client.clone(), ev.clone());
@@ -440,6 +524,7 @@ async fn worker(
         });
     };
     while let Some(cmd) = rx.recv().await {
+        number += u64::from(cmd.is_numbered());
         // Reads that only fetch something run side by side on a copy of the client (it shares
         // the sign-in), so starting a song never waits for a slow artist page or an import.
         // Edits stay in this loop, one after the other, in the order they were made.
@@ -455,11 +540,18 @@ async fn worker(
                 tokio::spawn(async move { read_only(client, cmd, ev, &prepared, &right).await });
                 continue;
             }
+            _ if cmd.is_list() => {
+                let (client, ev, reads, signed_out) = (client.clone(), ev.clone(), reads.clone(), signed_out.clone());
+                tokio::spawn(async move {
+                    let Ok(_turn) = reads.acquire_owned().await else { return };
+                    read_list(client, cmd, ev, number, &signed_out).await;
+                });
+                continue;
+            }
             Cmd::ResolveTrack { .. }
             | Cmd::ResolveDownload { .. }
             | Cmd::LoadRewind { .. }
             | Cmd::LoadTrackInfo { .. }
-            | Cmd::LoadPlaylist { .. }
             | Cmd::LoadArtist { .. }
             | Cmd::Radio { .. }
             | Cmd::AlbumInfo { .. }
@@ -467,7 +559,6 @@ async fn worker(
             | Cmd::OpenLink { .. }
             | Cmd::Prepare { .. }
             | Cmd::LoadHome
-            | Cmd::LoadFavorites
             | Cmd::Search(_) => {
                 let (client, ev, reads, prepared, right) = (client.clone(), ev.clone(), reads.clone(), prepared.clone(), right.clone());
                 tokio::spawn(async move {
@@ -479,10 +570,28 @@ async fn worker(
             other => other,
         };
         match cmd {
-            Cmd::Login => login(&mut client, &ev).await,
+            Cmd::Login => login(&mut client, &ev, number, &signed_out).await,
             Cmd::Logout => {
+                signed_out.fetch_max(number, Ordering::Relaxed);
                 right.end();
                 client.clear_tokens();
+                // the app has cleared it already; a write that was under way then has ended by now
+                crate::cache::clear();
+            }
+            // here, one after the other: a list is written in the order the app took it in
+            Cmd::CacheList { uuid, tracks } => {
+                if number >= signed_out.load(Ordering::Relaxed) {
+                    crate::cache::write(&format!("tracks-{uuid}"), &*tracks);
+                }
+            }
+            Cmd::UncacheSong { uuid, track_id, occurrence } => {
+                let name = format!("tracks-{uuid}");
+                if number >= signed_out.load(Ordering::Relaxed) {
+                    if let Some(mut tracks) = crate::cache::read::<Vec<Track>>(&name) {
+                        crate::download::drop_entry(&mut tracks, track_id, occurrence);
+                        crate::cache::write(&name, &tracks);
+                    }
+                }
             }
             Cmd::Claim => right.claim(),
             Cmd::DropClaim => right.drop_claim(),
@@ -491,7 +600,7 @@ async fn worker(
                 client.set_max_quality(&quality);
                 prepared.clear();
             }
-            Cmd::LoadUser => load_user(&mut client, &ev).await,
+            Cmd::LoadUser => load_user(&mut client, &ev, number, &signed_out).await,
             Cmd::ResolveTrack { .. }
             | Cmd::ResolveEnvelope { .. }
             | Cmd::ResolveDownload { .. }
@@ -506,17 +615,27 @@ async fn worker(
             | Cmd::Prepare { .. }
             | Cmd::LoadHome
             | Cmd::LoadFavorites
+            | Cmd::CheckLiked { .. }
+            | Cmd::CheckPlaylists
+            | Cmd::RefreshPlaylist { .. }
             | Cmd::Image(_)
             // answered on their own task above
             | Cmd::Search(_) => {}
             Cmd::WordLyrics { .. } | Cmd::WithdrawWordLyrics => log::error!("a command for LRCLIB came to TIDAL's worker"),
             Cmd::SetLiked { track_id, liked } => {
-                if let Err(e) = client.set_liked(track_id, liked).await {
+                let result = client.set_liked(track_id, liked).await;
+                if result.is_ok() && !liked {
+                    send_removal(&ev, Ev::Removed { uuid: "liked".into(), track_id, occurrence: 0 }, number, &signed_out);
+                }
+                if let Err(e) = result {
                     send_error(&ev, &e);
                     // resync the liked list so the hearts show the real state
                     if let Some(id) = client.user_id {
-                        if let Ok(tracks) = client.favorite_tracks(id).await {
-                            send_tracks(&ev, "liked".into(), tracks);
+                        match client.favorite_tracks(id).await {
+                            Ok((list, stamp)) => send_tracks(&ev, "liked".into(), list, Some(stamp), number, &signed_out),
+                            Err(_) => {
+                                let _ = ev.send(Ev::LikedUnknown);
+                            }
                         }
                     }
                 }
@@ -526,12 +645,11 @@ async fn worker(
                     Ok(true) => {
                         let _ = ev.send(Ev::Info(format!("Added to “{title}”")));
                         if let Ok(tracks) = client.collection_tracks(&uuid).await {
-                            send_tracks(&ev, uuid, tracks);
+                            send_tracks(&ev, uuid, tracks, None, number, &signed_out);
                         }
                         if let Some(id) = client.user_id {
                             if let Ok(list) = client.user_playlists(id).await {
-                                crate::cache::write("playlists", &list);
-                                let _ = ev.send(Ev::Playlists(list));
+                                send_playlists(&ev, list, number, &signed_out);
                             }
                         }
                     }
@@ -544,6 +662,7 @@ async fn worker(
             Cmd::RemoveFromPlaylist { uuid, title, track_id, occurrence } => {
                 match client.remove_from_playlist(&uuid, track_id, occurrence).await {
                     Ok(true) => {
+                        send_removal(&ev, Ev::Removed { uuid: uuid.clone(), track_id, occurrence }, number, &signed_out);
                         let _ = ev.send(Ev::Info(format!("Removed from “{title}”")));
                     }
                     Ok(false) => {
@@ -553,12 +672,11 @@ async fn worker(
                 }
                 // the app took it out already: the real list from TIDAL puts that right if need be
                 if let Ok(tracks) = client.collection_tracks(&uuid).await {
-                    send_tracks(&ev, uuid, tracks);
+                    send_tracks(&ev, uuid, tracks, None, number, &signed_out);
                 }
                 if let Some(id) = client.user_id {
                     if let Ok(list) = client.user_playlists(id).await {
-                        crate::cache::write("playlists", &list);
-                        let _ = ev.send(Ev::Playlists(list));
+                        send_playlists(&ev, list, number, &signed_out);
                     }
                 }
             }
@@ -576,15 +694,18 @@ async fn worker(
                     Ok(())
                 }
                 .await;
-                finish_playlist_edit(&mut client, &ev, result, "Playlist updated").await;
+                finish_playlist_edit(&mut client, &ev, result, "Playlist updated", number, &signed_out).await;
             }
             Cmd::DeletePlaylist { uuid } => {
                 let result = client.delete_playlist(&uuid).await;
-                finish_playlist_edit(&mut client, &ev, result, "Playlist deleted").await;
+                if result.is_ok() {
+                    send_removal(&ev, Ev::Deleted { uuid }, number, &signed_out);
+                }
+                finish_playlist_edit(&mut client, &ev, result, "Playlist deleted", number, &signed_out).await;
             }
             Cmd::CreatePlaylist { title } => {
                 let result = client.create_playlist(&title).await.map(|_| ());
-                finish_playlist_edit(&mut client, &ev, result, "Playlist created").await;
+                finish_playlist_edit(&mut client, &ev, result, "Playlist created", number, &signed_out).await;
             }
             Cmd::ImportSpotify { id, job } => {
                 import_job = job;
@@ -630,7 +751,7 @@ async fn worker(
                 }
                 .await;
                 let message = format!("Playlist “{title}” created with {count} tracks");
-                finish_playlist_edit(&mut client, &ev, result, &message).await;
+                finish_playlist_edit(&mut client, &ev, result, &message, number, &signed_out).await;
             }
             Cmd::Share { url, target } => {
                 let http = client.http();
@@ -743,6 +864,95 @@ async fn stream_to_play(client: &mut TidalClient, track_id: u64, by_hand: bool, 
     answer.inspect(|info| prepared.put(track_id, info.clone()))
 }
 
+/// The commands that load or check a list. `asked` is the number of the command.
+async fn read_list(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, asked: u64, signed_out: &AtomicU64) {
+    // an answer belongs to the sign-in that asked for it
+    let is_over = || asked < signed_out.load(Ordering::Relaxed);
+    match cmd {
+        Cmd::LoadFavorites => {
+            let list = match client.user_id {
+                Some(id) => client.favorite_tracks(id).await,
+                None => Err(anyhow::anyhow!("not signed in")),
+            };
+            match list {
+                _ if is_over() => {}
+                Ok((list, stamp)) => send_tracks(&ev, "liked".into(), list, Some(stamp), asked, signed_out),
+                Err(e) => send_failure(&ev, &e, tracks_failed("liked".into())),
+            }
+        }
+        Cmd::LoadPlaylist { uuid } => match client.collection_tracks(&uuid).await {
+            _ if is_over() => {}
+            Ok(list) => send_tracks(&ev, uuid, list, None, asked, signed_out),
+            Err(e) => send_failure(&ev, &e, tracks_failed(uuid)),
+        },
+        Cmd::RefreshPlaylist { uuid } => match client.collection_tracks(&uuid).await {
+            _ if is_over() => {}
+            Ok(list) => send_tracks(&ev, uuid, list, None, asked, signed_out),
+            Err(e) => check_failed(&ev, &e, uuid),
+        },
+        Cmd::CheckLiked { known, songs, brake } => match changed_likes(&mut client, known, &songs, &brake).await {
+            _ if is_over() => {}
+            Ok(Likes::Changed(list, stamp)) => send_tracks(&ev, "liked".into(), list, Some(stamp), asked, signed_out),
+            Ok(Likes::NothingNew(stamp)) => {
+                let _ = ev.send(Ev::LikedNothingNew { stamp, asked });
+            }
+            Ok(Likes::Same) => {
+                let _ = ev.send(Ev::LikedUnchanged(asked));
+            }
+            Err(e) => check_failed(&ev, &e, "liked".into()),
+        },
+        Cmd::CheckPlaylists => {
+            let list = match client.user_id {
+                Some(id) => client.user_playlists(id).await,
+                None => Err(anyhow::anyhow!("not signed in")),
+            };
+            match list {
+                _ if is_over() => {}
+                Ok(list) => send_playlists(&ev, list, asked, signed_out),
+                Err(e) => check_failed(&ev, &e, "playlists".into()),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a check of the liked songs has found.
+enum Likes {
+    Same,
+    /// The numbers are others, the list is not.
+    NothingNew(LikedStamp),
+    Changed(Listing, LikedStamp),
+}
+
+/// Loads the liked songs if they are no longer as `known`.
+async fn changed_likes(client: &mut TidalClient, known: Option<LikedStamp>, songs: &[Track], brake: &Brake) -> anyhow::Result<Likes> {
+    let id = client.user_id.ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+    let now = client.liked_stamp(id).await?;
+    let is_braked = brake.idle.contains(&now) || brake.held.is_some_and(|held| held.newest == now.newest);
+    if known == Some(now) || (known.is_some() && is_braked) {
+        return Ok(Likes::Same);
+    }
+    let mut joined = None;
+    if let Some(known) = known.filter(|known| now.total > known.total) {
+        // (songs put on top take nothing away, and what was loaded before may not have been whole)
+        joined = client.liked_added_on_top(id, known, now, songs).await?.map(|tracks| Listing { tracks, whole: false });
+    }
+    let list = match joined {
+        Some(list) => list,
+        None => client.favorite_tracks(id).await?.0,
+    };
+    let is_same = known.is_some() && list.tracks.iter().map(|t| t.id).eq(songs.iter().map(|t| t.id));
+    // stamped with the numbers of the check, not of the load: like is compared with like
+    Ok(if is_same { Likes::NothingNew(now) } else { Likes::Changed(list, now) })
+}
+
+/// Nobody waits for a check: it fails without a word, and the next one that the user waits for says
+/// what is wrong.
+fn check_failed(ev: &Sender<Ev>, error: &anyhow::Error, what: String) {
+    log::warn!("could not look for changes of {what}: {}", crate::http::describe(error));
+    let _ = ev.send(Ev::CheckFailed { what, is_refused: crate::tidal::refusal(error).is_some() });
+}
+
 /// The commands that only read: each runs on its own copy of the client.
 async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: &Prepared, right: &StreamingRight) {
     let no_right = |track_id, purpose| {
@@ -752,15 +962,6 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
     match cmd {
         Cmd::OpenLink { link, show } => open_link(&mut client, &ev, link, show).await,
         Cmd::LoadHome => load_home(&mut client, &ev).await,
-        Cmd::LoadFavorites => match client.user_id {
-            Some(id) => match client.favorite_tracks(id).await {
-                Ok(tracks) => {
-                    send_tracks(&ev, "liked".to_string(), tracks);
-                }
-                Err(e) => send_failure(&ev, &e, tracks_failed("liked".into())),
-            },
-            None => send_failure(&ev, &anyhow::anyhow!("not signed in"), tracks_failed("liked".into())),
-        },
         Cmd::Prepare { track_id } => {
             let info = match prepared.get(track_id) {
                 Some(info) => info,
@@ -778,10 +979,6 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             };
             crate::audio::warm(&info.source);
         }
-        Cmd::LoadPlaylist { uuid } => match client.collection_tracks(&uuid).await {
-            Ok(tracks) => send_tracks(&ev, uuid, tracks),
-            Err(e) => send_failure(&ev, &e, tracks_failed(uuid)),
-        },
         Cmd::ResolveTrack { track_id, preload, request, by_hand } => match match prepared.get(track_id) {
             Some(info) if preload => Ok(info),
             None if preload => client.stream_info(track_id).await.inspect(|info| prepared.put(track_id, info.clone())),
@@ -1128,7 +1325,7 @@ async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
     };
     let mut complete = true;
     match top_tracks {
-        Ok(tracks) => page.top_tracks = tracks,
+        Ok(list) => page.top_tracks = list.tracks,
         Err(e) => {
             warn("top tracks", &e);
             complete = false;
@@ -1167,7 +1364,7 @@ async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
     let _ = ev.send(Ev::Artist(Box::new(page)));
 }
 
-async fn login(client: &mut TidalClient, ev: &Sender<Ev>) {
+async fn login(client: &mut TidalClient, ev: &Sender<Ev>, number: u64, signed_out: &Arc<AtomicU64>) {
     let device = match client.device_authorization().await {
         Ok(d) => d,
         Err(e) => return send_error(ev, &e),
@@ -1191,7 +1388,7 @@ async fn login(client: &mut TidalClient, ev: &Sender<Ev>) {
         match client.poll_device_token(&device.device_code).await {
             Ok(Poll::Done(tokens)) => {
                 let _ = ev.send(Ev::Tokens(*tokens));
-                load_user(client, ev).await;
+                load_user(client, ev, number, signed_out).await;
                 return;
             }
             Ok(Poll::SlowDown) => interval += 2,
@@ -1204,22 +1401,19 @@ async fn login(client: &mut TidalClient, ev: &Sender<Ev>) {
 /// The session (which sets the account and country of the client) in order with the other
 /// commands; the profile, the playlists and the home page then load on their own task, so the
 /// commands behind this one do not wait for them.
-async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>) {
+async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed_out: &Arc<AtomicU64>) {
     match client.session_info().await {
         Ok((user_id, country_code)) => {
             // The session call may have refreshed the token; persist the result.
             let _ = ev.send(Ev::Tokens(client.current_tokens()));
-            let (mut client, ev) = (client.clone(), ev.clone());
+            let (mut client, ev, signed_out) = (client.clone(), ev.clone(), signed_out.clone());
             tokio::spawn(async move {
                 let (user_name, picture) = client.user_profile(user_id).await.unwrap_or_default();
                 let _ = ev.send(Ev::LoggedIn { user_id, user_name, picture, country_code });
                 let mut home_client = client.clone();
                 let (playlists, ()) = tokio::join!(client.user_playlists(user_id), load_home(&mut home_client, &ev));
                 match playlists {
-                    Ok(playlists) => {
-                        crate::cache::write("playlists", &playlists);
-                        let _ = ev.send(Ev::Playlists(playlists));
-                    }
+                    Ok(playlists) => send_playlists(&ev, playlists, asked, &signed_out),
                     Err(e) => send_error(&ev, &e),
                 }
             });
@@ -1234,6 +1428,8 @@ async fn finish_playlist_edit(
     ev: &Sender<Ev>,
     result: anyhow::Result<()>,
     message: &str,
+    number: u64,
+    signed_out: &AtomicU64,
 ) {
     match result {
         Ok(()) => {
@@ -1243,15 +1439,32 @@ async fn finish_playlist_edit(
     }
     if let Some(id) = client.user_id {
         if let Ok(list) = client.user_playlists(id).await {
-            crate::cache::write("playlists", &list);
-            let _ = ev.send(Ev::Playlists(list));
+            send_playlists(ev, list, number, signed_out);
         }
     }
 }
 
-fn send_tracks(ev: &Sender<Ev>, uuid: String, tracks: Vec<Track>) {
-    crate::cache::write(&format!("tracks-{uuid}"), &tracks);
-    let _ = ev.send(Ev::PlaylistTracks { uuid, tracks });
+fn send_tracks(ev: &Sender<Ev>, uuid: String, list: Listing, stamp: Option<LikedStamp>, asked: u64, signed_out: &AtomicU64) {
+    if asked < signed_out.load(Ordering::Relaxed) {
+        return;
+    }
+    let Listing { tracks, whole } = list;
+    let _ = ev.send(Ev::PlaylistTracks { uuid, tracks, stamp, whole, asked });
+}
+
+/// What may take a saved song belongs to the sign-in that asked for it, as the lists do.
+fn send_removal(ev: &Sender<Ev>, event: Ev, number: u64, signed_out: &AtomicU64) {
+    if number >= signed_out.load(Ordering::Relaxed) {
+        let _ = ev.send(event);
+    }
+}
+
+fn send_playlists(ev: &Sender<Ev>, list: Vec<Playlist>, asked: u64, signed_out: &AtomicU64) {
+    if asked < signed_out.load(Ordering::Relaxed) {
+        return;
+    }
+    crate::cache::write("playlists", &list);
+    let _ = ev.send(Ev::Playlists(list, asked));
 }
 
 async fn load_home(client: &mut TidalClient, ev: &Sender<Ev>) {
@@ -1686,7 +1899,7 @@ mod waveform_tests {
             let (sender, events) = mpsc::channel();
             let (commands, queue) = tokio::sync::mpsc::channel(64);
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default()));
+            rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default(), Default::default()));
             if is_dead {
                 assert!(commands.try_send(Cmd::Claim).is_ok());
                 tidal.until("the first claim", |state| state.claims.len() == 1);
@@ -1759,7 +1972,7 @@ mod waveform_tests {
         let (sender, _events) = mpsc::channel();
         let (commands, queue) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default()));
+        rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default(), Default::default()));
         assert!(commands.try_send(Cmd::Claim).is_ok());
         tidal.until("the claim", |state| state.claims.len() == 1);
         // an answer that is still to come from TIDAL shows that there is a connection after all
@@ -1793,7 +2006,7 @@ mod waveform_tests {
         let (sender, events) = mpsc::channel();
         let (commands, queue) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client(&address), queue, commands.clone(), sender, Prepared::default()));
+        rt.spawn(worker(client(&address), queue, commands.clone(), sender, Prepared::default(), Default::default()));
         for track_id in 0..super::PARALLEL_READS as u64 {
             assert!(commands.try_send(Cmd::ResolveEnvelope { track_id }).is_ok());
         }
@@ -2015,6 +2228,465 @@ mod word_lyrics_tests {
             test.send(Cmd::WithdrawWordLyrics);
         }
         test.assert_asked(&["song1"]);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod change_tests {
+    use super::{worker, Cmd, Ev, Prepared};
+    use crate::model::{Brake, LikedStamp};
+    use crate::tidal::test_server::{client, serve, Seen};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    fn page(ids: &[u64], offset: usize, limit: usize) -> String {
+        let items: Vec<_> = ids.iter().skip(offset).take(limit).map(|id| serde_json::json!({ "item": { "id": id, "title": "t", "duration": 1 } })).collect();
+        serde_json::json!({ "items": items, "totalNumberOfItems": ids.len() }).to_string()
+    }
+
+    fn number(line: &str, name: &str) -> Option<usize> {
+        line.split(['?', '&', ' ']).find_map(|part| part.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+    }
+
+    /// TIDAL with these liked songs, newest first.
+    fn favorites(ids: Vec<u64>) -> (String, Seen) {
+        serve(move |line| {
+            if line.starts_with("GET /v1/users/1/favorites/tracks?") {
+                (200, page(&ids, number(line, "offset").unwrap(), number(line, "limit").unwrap()))
+            } else {
+                (404, "{}".into())
+            }
+        })
+    }
+
+    /// What the worker answers to these commands, each sent after the one before was answered with
+    /// an event that `ends` it.
+    fn answers(address: &str, commands: Vec<Cmd>, ends: impl Fn(&Ev) -> bool) -> Vec<Ev> {
+        let mut client = client(address);
+        client.user_id = Some(1);
+        let (sender, events) = mpsc::channel();
+        let (queue, receiver) = tokio::sync::mpsc::channel(64);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default()));
+        let mut told = Vec::new();
+        for command in commands {
+            assert!(queue.try_send(command).is_ok());
+            loop {
+                let event = events.recv_timeout(Duration::from_secs(10)).expect("an answer");
+                let is_last = ends(&event);
+                told.push(event);
+                if is_last {
+                    break;
+                }
+            }
+        }
+        rt.shutdown_background();
+        told
+    }
+
+    /// A worker that stays, for more than one exchange with it.
+    pub struct Wire {
+        queue: tokio::sync::mpsc::Sender<Cmd>,
+        events: mpsc::Receiver<Ev>,
+        _rt: tokio::runtime::Runtime,
+        /// As `Net` has it: the number of the last sign-out, set when that is sent.
+        pub signed_out: Arc<AtomicU64>,
+    }
+
+    impl Wire {
+        pub fn new(address: &str) -> Self {
+            let mut client = client(address);
+            client.user_id = Some(1);
+            let (sender, events) = mpsc::channel();
+            let (queue, receiver) = tokio::sync::mpsc::channel(64);
+            let cache = crate::cache::dir();
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).on_thread_start(move || crate::cache::use_dir(cache.clone())).enable_all().build().unwrap();
+            let signed_out = Arc::<AtomicU64>::default();
+            rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), signed_out.clone()));
+            Self { queue, events, _rt: rt, signed_out }
+        }
+
+        /// Sends those of the commands that load or check a list or change the account (the others
+        /// would reach for the real covers), and gives the answer to each list asked for.
+        pub fn run(&self, commands: Vec<Cmd>) -> Vec<Ev> {
+            let is_wanted = |event: &Ev| is_answer(event) || matches!(event, Ev::Removed { .. } | Ev::Deleted { .. });
+            let mut answers = Vec::new();
+            let mut is_changing = false;
+            for command in commands.into_iter().filter(Cmd::is_numbered) {
+                let is_list = matches!(command, Cmd::LoadFavorites | Cmd::LoadPlaylist { .. } | Cmd::RefreshPlaylist { .. } | Cmd::CheckLiked { .. } | Cmd::CheckPlaylists);
+                is_changing |= command.is_numbered() && !is_list;
+                assert!(self.queue.try_send(command).is_ok());
+                if !is_list {
+                    continue;
+                }
+                loop {
+                    let event = self.events.recv_timeout(Duration::from_secs(10)).expect("an answer");
+                    let is_last = is_answer(&event);
+                    if is_wanted(&event) {
+                        answers.push(event);
+                    }
+                    if is_last {
+                        break;
+                    }
+                }
+            }
+            if is_changing {
+                // a list asked for behind the changes: whatever they say comes before its answer
+                const BEHIND: &str = "behind";
+                assert!(self.queue.try_send(Cmd::LoadPlaylist { uuid: BEHIND.into() }).is_ok());
+                loop {
+                    match self.events.recv_timeout(Duration::from_secs(10)).expect("an answer") {
+                        Ev::PlaylistTracks { uuid, .. } | Ev::TracksFailed { uuid, .. } if uuid == BEHIND => break,
+                        event if is_wanted(&event) => answers.push(event),
+                        _ => {}
+                    }
+                }
+            }
+            answers
+        }
+    }
+
+    fn cache_list(uuid: &str, ids: &[u64]) -> Cmd {
+        Cmd::CacheList { uuid: uuid.into(), tracks: songs(ids) }
+    }
+
+    fn cached(uuid: &str) -> Option<Vec<u64>> {
+        crate::cache::read::<Vec<crate::model::Track>>(&format!("tracks-{uuid}")).map(|tracks| tracks.iter().map(|t| t.id).collect())
+    }
+
+    #[test]
+    fn writes_of_a_list_keep_their_order() {
+        let _cache = crate::cache::test_dir();
+        let wire = Wire::new("http://127.0.0.1:1");
+        // a long list takes longer to write than the short one behind it
+        let long: Vec<u64> = (1..=20_000).collect();
+        wire.run(vec![cache_list("a", &long), cache_list("a", &[1, 2, 3]), Cmd::UncacheSong { uuid: "a".into(), track_id: 2, occurrence: 0 }]);
+        assert_eq!(cached("a"), Some(vec![1, 3]));
+    }
+
+    #[test]
+    fn nothing_is_cached_for_a_sign_in_that_is_over() {
+        let _cache = crate::cache::test_dir();
+        let wire = Wire::new("http://127.0.0.1:1");
+        wire.run(vec![cache_list("before", &[1])]);
+        assert_eq!(cached("before"), Some(vec![1]));
+        // as `Net::send` does with a sign-out, before the worker gets to what was queued ahead of it
+        // (commands 1 and 2 are those above with the harness's own behind them; the write below is 3)
+        wire.signed_out.store(4, Ordering::Relaxed);
+        wire.run(vec![cache_list("a", &[1])]);
+        assert_eq!(cached("a"), None);
+    }
+
+    #[test]
+    fn a_sign_out_clears_what_was_written_while_it_was_made() {
+        let _cache = crate::cache::test_dir();
+        let wire = Wire::new("http://127.0.0.1:1");
+        // a write that had passed the check before the sign-out, and ended after the app's own clearing
+        crate::cache::write("tracks-a", &*songs(&[1]));
+        wire.run(vec![Cmd::Logout]);
+        assert_eq!(cached("a"), None);
+    }
+
+    pub fn is_answer(event: &Ev) -> bool {
+        matches!(event, Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::PlaylistTracks { .. } | Ev::Playlists(..) | Ev::CheckFailed { .. } | Ev::TracksFailed { .. } | Ev::Error(_))
+    }
+
+    fn songs(ids: &[u64]) -> Arc<Vec<crate::model::Track>> {
+        Arc::new(ids.iter().map(|&id| serde_json::from_value(serde_json::json!({ "id": id })).unwrap()).collect())
+    }
+
+    fn check(known: &[u64]) -> Cmd {
+        Cmd::CheckLiked { known: Some(LikedStamp { newest: known.first().copied(), total: known.len() as u64 }), songs: songs(known), brake: Brake::default() }
+    }
+
+    /// The songs and the stamp that came, and the `limit` of each request.
+    fn loaded(there: &[u64], command: Cmd) -> (Vec<u64>, Option<LikedStamp>, Vec<usize>) {
+        let (address, seen) = favorites(there.to_vec());
+        let told = answers(&address, vec![command], is_answer);
+        let requests = seen.lock().unwrap().iter().map(|line| number(line, "limit").unwrap()).collect();
+        match &told[..] {
+            [Ev::PlaylistTracks { uuid, tracks, stamp, .. }] if uuid == "liked" => (tracks.iter().map(|t| t.id).collect(), *stamp, requests),
+            _ => panic!("no list"),
+        }
+    }
+
+    #[test]
+    fn unchanged_liked_songs_cost_one_small_request() {
+        let ids: Vec<u64> = (1..=250).rev().collect();
+        let (address, seen) = favorites(ids.clone());
+        let told = answers(&address, vec![check(&ids)], is_answer);
+        assert!(matches!(&told[..], [Ev::LikedUnchanged(_)]));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains("limit=1&") && seen[0].contains("order=DATE&orderDirection=DESC"), "{seen:?}");
+    }
+
+    #[test]
+    fn a_full_load_says_what_it_was() {
+        let ids: Vec<u64> = (1..=150).rev().collect();
+        let (got, stamp, requests) = loaded(&ids, Cmd::LoadFavorites);
+        assert_eq!((got, stamp, requests), (ids, Some(LikedStamp { newest: Some(150), total: 150 }), vec![100, 100]));
+    }
+
+    #[test]
+    fn songs_added_on_top_cost_one_page() {
+        let known: Vec<u64> = (1..=250).rev().collect();
+        for added in [1u64, 3, 98] {
+            let there: Vec<u64> = (1..=250 + added).rev().collect();
+            let (got, stamp, requests) = loaded(&there, check(&known));
+            assert_eq!(got, there, "{added}");
+            assert_eq!(stamp, Some(LikedStamp { newest: Some(250 + added), total: 250 + added }));
+            assert_eq!(requests, [1, 100], "{added}");
+        }
+    }
+
+    #[test]
+    fn a_first_song_and_a_short_list_are_joined_too() {
+        for known in [vec![], vec![1], vec![2, 1]] {
+            let there: Vec<u64> = [9].into_iter().chain(known.clone()).collect();
+            let (got, _, requests) = loaded(&there, check(&known));
+            assert_eq!((got, requests), (there, vec![1, 100]));
+        }
+    }
+
+    #[test]
+    fn anything_but_songs_on_top_loads_the_whole_list() {
+        let known: Vec<u64> = (1..=150).rev().collect();
+        let without = |gone: u64| known.iter().copied().filter(|&id| id != gone).collect::<Vec<u64>>();
+        let on_top = |new: &[u64], rest: Vec<u64>| new.iter().copied().chain(rest).collect::<Vec<u64>>();
+        for (what, there) in [
+            ("one removed", without(10)),
+            ("the newest removed", without(150)),
+            ("one removed, one added", on_top(&[151], without(10))),
+            ("one far down removed, two added", on_top(&[152, 151], without(1))),
+            ("one near the top removed, two added", on_top(&[152, 151], without(149))),
+            ("one liked again", on_top(&[10], without(10))),
+            ("the newest liked again after one more", on_top(&[150, 151], without(150))),
+            ("too many for a page", (1..=249).rev().collect()),
+        ] {
+            let (got, stamp, _) = loaded(&there, check(&known));
+            assert_eq!(got, there, "{what}");
+            assert_eq!(stamp.unwrap().total, there.len() as u64, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_was_never_loaded_is_loaded() {
+        let (got, _, requests) = loaded(&[2, 1], Cmd::CheckLiked { known: None, songs: songs(&[]), brake: Brake::default() });
+        assert_eq!((got, requests), (vec![2, 1], vec![1, 100]));
+    }
+
+    fn checks() -> [(Cmd, &'static str); 3] {
+        [(check(&[1]), "liked"), (Cmd::CheckPlaylists, "playlists"), (Cmd::RefreshPlaylist { uuid: "a".into() }, "a")]
+    }
+
+    /// A list of `there` songs of which TIDAL sends only the first `sent`, under the total `total`.
+    fn cut(there: u64, sent: usize, total: u64) -> (String, Seen) {
+        serve(move |line| {
+            let ids: Vec<u64> = (1..=there).collect();
+            let items: Vec<_> = ids.iter().take(sent).skip(number(line, "offset").unwrap()).take(number(line, "limit").unwrap()).map(|id| serde_json::json!({ "item": { "id": id, "title": "t", "duration": 1 } })).collect();
+            (200, serde_json::json!({ "items": items, "totalNumberOfItems": total }).to_string())
+        })
+    }
+
+    fn every_list() -> [Cmd; 3] {
+        [Cmd::LoadFavorites, Cmd::LoadPlaylist { uuid: "a".into() }, Cmd::LoadPlaylist { uuid: "album:5".into() }]
+    }
+
+    #[test]
+    fn a_list_with_a_page_missing_has_not_ended() {
+        for sent in [0, 100, 200] {
+            for command in every_list() {
+                let (address, _) = cut(250, sent, 250);
+                let told = answers(&address, vec![command], is_answer);
+                assert!(matches!(&told[..], [Ev::TracksFailed { .. }]), "{sent}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_counts_and_leaves_the_list_not_whole() {
+        for unread in [serde_json::json!({ "item": null }), serde_json::json!({ "item": { "title": "no id" } })] {
+            for command in every_list() {
+                let unread = unread.clone();
+                let (address, _) = serve(move |line| {
+                    let items: Vec<_> = (0..150)
+                        .skip(number(line, "offset").unwrap())
+                        .take(number(line, "limit").unwrap())
+                        .map(|id| match id {
+                            3 => unread.clone(),
+                            _ => serde_json::json!({ "item": { "id": id + 1, "title": "t", "duration": 1 } }),
+                        })
+                        .collect();
+                    (200, serde_json::json!({ "items": items, "totalNumberOfItems": 150 }).to_string())
+                });
+                let told = answers(&address, vec![command], is_answer);
+                assert!(matches!(&told[..], [Ev::PlaylistTracks { tracks, whole: false, .. }] if tracks.len() == 149));
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_that_ends_before_its_total_is_shown_but_is_not_whole() {
+        for command in every_list() {
+            let (address, _) = cut(250, 250, 251);
+            let told = answers(&address, vec![command], is_answer);
+            assert!(matches!(&told[..], [Ev::PlaylistTracks { tracks, whole: false, .. }] if tracks.len() == 250));
+        }
+    }
+
+    #[test]
+    fn a_total_that_moves_while_the_list_is_read_leaves_it_not_whole() {
+        for command in every_list() {
+            let (address, _) = serve(|line| {
+                let offset = number(line, "offset").unwrap();
+                let ids: Vec<u64> = (1..=if offset == 0 { 150 } else { 149 }).collect();
+                let mut answer: serde_json::Value = serde_json::from_str(&page(&ids, offset, 100)).unwrap();
+                answer["totalNumberOfItems"] = serde_json::json!(ids.len());
+                (200, answer.to_string())
+            });
+            let told = answers(&address, vec![command], is_answer);
+            assert!(matches!(&told[..], [Ev::PlaylistTracks { whole: false, .. }]));
+        }
+    }
+
+    #[test]
+    fn a_check_stamps_the_list_with_its_own_numbers() {
+        let (address, _) = serve(|line| {
+            let limit = number(line, "limit").unwrap();
+            let mut answer: serde_json::Value = serde_json::from_str(&page(&[3, 2, 1], number(line, "offset").unwrap(), limit)).unwrap();
+            if limit == 1 {
+                answer["totalNumberOfItems"] = serde_json::json!(4);
+            }
+            (200, answer.to_string())
+        });
+        let told = answers(&address, vec![check(&[2, 1])], is_answer);
+        let stamp = LikedStamp { newest: Some(3), total: 4 };
+        assert!(matches!(&told[..], [Ev::PlaylistTracks { stamp: Some(s), .. }] if *s == stamp));
+    }
+
+    #[test]
+    fn an_answer_for_the_sign_in_before_is_dropped() {
+        let gate = Arc::new(std::sync::RwLock::new(()));
+        let closed = gate.write().unwrap();
+        let waiting = gate.clone();
+        let (address, seen) = serve(move |line| {
+            if line.contains("favorites") {
+                drop(waiting.read());
+            }
+            (200, page(&[2, 1], number(line, "offset").unwrap_or(0), 100))
+        });
+        let mut client = client(&address);
+        client.user_id = Some(1);
+        let (sender, events) = mpsc::channel();
+        let (queue, receiver) = tokio::sync::mpsc::channel(64);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default()));
+        for command in [Cmd::LoadFavorites, check(&[2, 1]), Cmd::Logout] {
+            assert!(queue.try_send(command).is_ok());
+        }
+        let began = std::time::Instant::now();
+        while seen.lock().unwrap().len() < 2 {
+            assert!(began.elapsed() < Duration::from_secs(10), "the lists were not asked for");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // the sign-out has been taken in once a command behind it is answered
+        assert!(queue.try_send(Cmd::LoadPlaylist { uuid: "a".into() }).is_ok());
+        let first = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(&first, Ev::PlaylistTracks { uuid, .. } if uuid == "a"));
+        drop(closed);
+        let later = events.recv_timeout(Duration::from_secs(1));
+        assert!(later.is_err(), "an answer of the old sign-in came");
+    }
+
+    #[test]
+    fn a_refused_heart_that_cannot_be_read_back_is_told() {
+        let (address, _) = serve(|_| (500, "{}".into()));
+        let told = answers(&address, vec![Cmd::SetLiked { track_id: 7, liked: true }], |event| matches!(event, Ev::LikedUnknown));
+        assert!(matches!(&told[..], [Ev::Error(_), Ev::LikedUnknown]));
+    }
+
+    #[test]
+    fn a_failed_check_is_only_a_failed_check() {
+        for (status, refused) in [(429, true), (500, false), (200, false)] {
+            for (command, of) in checks() {
+                let (address, _) = serve(move |_| (status, "{}".into()));
+                let told = answers(&address, vec![command], is_answer);
+                assert!(matches!(&told[..], [Ev::CheckFailed { what, is_refused }] if what == of && *is_refused == refused), "{status} {of}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_no_list_is_not_an_empty_one() {
+        for body in ["{}", r#"{"totalNumberOfItems":3}"#] {
+            for command in [Cmd::LoadFavorites, Cmd::LoadPlaylist { uuid: "a".into() }] {
+                let (address, _) = serve(move |_| (200, body.to_string()));
+                let told = answers(&address, vec![command], is_answer);
+                assert!(matches!(&told[..], [Ev::TracksFailed { .. }]), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_without_a_connection_or_a_session_says_nothing_else() {
+        // nothing listens there
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        for (command, of) in checks() {
+            let told = answers(&format!("http://{closed}"), vec![command], is_answer);
+            assert!(matches!(&told[..], [Ev::CheckFailed { what, is_refused: false }] if what == of), "{of}");
+        }
+        for (command, of) in checks() {
+            let (address, _) = serve(|line| if line.contains("oauth2/token") { (400, r#"{"error":"invalid_grant"}"#.into()) } else { (401, "{}".into()) });
+            let told = answers(&address, vec![command], is_answer);
+            assert!(matches!(&told[..], [Ev::CheckFailed { what, .. }] if what == of), "{of}");
+        }
+    }
+
+    #[test]
+    fn an_answer_says_what_had_been_sent_when_it_was_asked_for() {
+        let asked_for_favorites = Arc::new(Mutex::new(0));
+        let count = asked_for_favorites.clone();
+        let (address, _) = serve(move |line| {
+            if line.starts_with("GET /v1/users/1/favorites/tracks?") {
+                *count.lock().unwrap() += 1;
+                (200, page(&[1], 0, 100))
+            } else if line.starts_with("GET /v1/users/1/playlists?") {
+                (200, r#"{"items":[],"totalNumberOfItems":0}"#.into())
+            } else {
+                (200, "{}".into())
+            }
+        });
+        let commands = vec![
+            Cmd::LoadFavorites,
+            Cmd::SetLiked { track_id: 7, liked: true },
+            Cmd::LoadFavorites,
+            Cmd::DeletePlaylist { uuid: "a".into() },
+            Cmd::CheckPlaylists,
+        ];
+        // (the change of a heart has no answer of its own)
+        let mut asked = Vec::new();
+        let mut client = client(&address);
+        client.user_id = Some(1);
+        let (sender, events) = mpsc::channel();
+        let (queue, receiver) = tokio::sync::mpsc::channel(64);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default()));
+        for (command, answered) in commands.into_iter().zip([true, false, true, true, true]) {
+            assert!(queue.try_send(command).is_ok());
+            if !answered {
+                continue;
+            }
+            loop {
+                if let Ev::PlaylistTracks { asked: n, .. } | Ev::Playlists(_, n) = events.recv_timeout(Duration::from_secs(10)).expect("an answer") {
+                    asked.push(n);
+                    break;
+                }
+            }
+        }
+        rt.shutdown_background();
+        assert_eq!(asked, [1, 3, 4, 5]);
     }
 }
 

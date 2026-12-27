@@ -197,6 +197,7 @@ fn playlist(uuid: &str, title: &str, description: &str, tracks: u32, creator: &s
         number_of_tracks: Some(tracks),
         number_of_videos: None,
         creator: Some(PlaylistCreator { id: Some(u64::from(creator == "Alex")), name: Some(creator.into()) }),
+        last_updated: None,
     }
 }
 
@@ -392,18 +393,24 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
         match cmd {
             Cmd::LoadUser => {
                 let _ = ev.send(Ev::LoggedIn { user_id: 1, user_name: "Alex".into(), picture: None, country_code: "US".into() });
-                let _ = ev.send(Ev::Playlists(own_playlists()));
+                let _ = ev.send(Ev::Playlists(own_playlists(), u64::MAX));
                 let _ = ev.send(Ev::Home(home_sections()));
             }
             Cmd::LoadHome => {
                 let _ = ev.send(Ev::Home(home_sections()));
             }
             Cmd::LoadFavorites => {
-                let _ = ev.send(Ev::PlaylistTracks { uuid: "liked".into(), tracks: tracks_for("liked") });
+                let _ = ev.send(Ev::PlaylistTracks { uuid: "liked".into(), tracks: tracks_for("liked"), stamp: None, whole: true, asked: u64::MAX });
             }
-            Cmd::LoadPlaylist { uuid } => {
+            Cmd::CheckLiked { .. } => {
+                let _ = ev.send(Ev::LikedUnchanged(u64::MAX));
+            }
+            Cmd::CheckPlaylists => {
+                let _ = ev.send(Ev::Playlists(own_playlists(), u64::MAX));
+            }
+            Cmd::RefreshPlaylist { uuid } | Cmd::LoadPlaylist { uuid } => {
                 let tracks = tracks_for(&uuid);
-                let _ = ev.send(Ev::PlaylistTracks { uuid, tracks });
+                let _ = ev.send(Ev::PlaylistTracks { uuid, tracks, stamp: None, whole: true, asked: u64::MAX });
             }
             Cmd::Search(query) => {
                 let _ = ev.send(Ev::Search { results: search(&query), query });
