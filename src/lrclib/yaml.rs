@@ -17,7 +17,6 @@ pub(super) enum Node {
 }
 
 impl Node {
-    /// The value of `key` in a map.
     pub(super) fn get(&self, key: &str) -> Option<&Node> {
         let Node::Map(entries) = self else { return None };
         entries.iter().find(|(name, _)| name == key).map(|(_, value)| value)

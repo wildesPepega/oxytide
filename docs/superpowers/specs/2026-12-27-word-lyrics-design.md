@@ -288,13 +288,13 @@ The answer comes from the net and is treated as hostile until it has passed.
 |---|---|
 | Body | 1 MiB |
 | `lyricsfile` | 512 KiB, `version` is `1.0`, no `offset_ms` other than 0 |
-| Lines | 2000, their texts 128 KiB together, one text 1000 characters |
+| Lines | 2000, their texts 64 KiB together, one text 1000 characters |
 | Words | 20000 in a record, one word 200 characters |
 | Times | whole milliseconds from 0 to 3600000 |
 | Order | line starts do not go back, nor word starts within a line |
 | Words and line | every line with text has words, and they spell its text |
 | Text | a control character that is white space (a tab, a line break) becomes a space, the others are removed; `plainLyrics` keeps its line breaks |
-| `plainLyrics` | cut at 64 KiB |
+| `plainLyrics` | cut at 64 KiB and at 2000 lines |
 
 A `lyricsfile` that breaks a limit gives a record without word times. Its lines
 then come from `syncedLyrics`, sorted, without times that are no number or lie

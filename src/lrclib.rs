@@ -14,7 +14,8 @@ const LYRICSFILE: usize = 512 * 1024;
 const PLAIN: usize = 64 * 1024;
 const LINES: usize = 2000;
 const LINE_CHARS: usize = 1000;
-const ALL_LINES: usize = 128 * 1024;
+/// A fast rap of 20 minutes in Cyrillic, the longest song whose words are checked, takes some 50 KiB.
+const ALL_LINES: usize = 64 * 1024;
 const WORDS: usize = 20_000;
 const WORD_CHARS: usize = 200;
 const LATEST_MS: u32 = 60 * 60 * 1000;
@@ -55,9 +56,13 @@ pub fn read(body: &[u8]) -> Option<Record> {
 }
 
 fn plain_text(text: &str) -> String {
-    let text = text.replace("\r\n", "\n");
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut text: String = text.chars().filter_map(|c| if c == '\n' { Some(c) } else { without_control(c) }).collect();
     text.truncate(text.floor_char_boundary(PLAIN));
+    // Every line is laid out in every frame.
+    if let Some((end, _)) = text.match_indices('\n').nth(LINES - 1) {
+        text.truncate(end + 1);
+    }
     if text.trim().is_empty() { String::new() } else { text }
 }
 
@@ -400,9 +405,10 @@ pub mod tests {
 
         let word = "a".repeat(200);
         let full = line(0, None, &[(&word, 0), (&word, 0), (&word, 0), (&word, 0), (&word, 0)]);
-        let together = |rest: usize| file(&[vec![full.clone(); 131], vec![line(0, None, &[(&word[..rest], 0)])]].concat());
-        with_words(&together(72));
-        assert_only_lines(&together(73));
+        // 65 full lines and one of 400 letters and the rest make 64 KiB with a rest of 136
+        let together = |rest: usize| file(&[vec![full.clone(); 65], vec![line(0, None, &[(&word, 0), (&word, 0), (&word[..rest], 0)])]].concat());
+        with_words(&together(136));
+        assert_only_lines(&together(137));
     }
 
     #[test]
@@ -461,7 +467,7 @@ pub mod tests {
         assert_eq!(with_words(&two("green\n\n    lamps", "'green '")).0.synced, [(0.0, "green lamps".into())]);
         assert_only_lines(&two("\"green\\tlamps\"", "green"));
         assert_eq!(synced("[00:01.00] green\tlamps\u{85}hum"), [(1.0, "green lamps hum".into())]);
-        assert_eq!(read(br#"{"plainLyrics": "green\tlamps\r\nhum\rla\n"}"#).expect("a record").lyrics.plain, "green lamps\nhum la\n");
+        assert_eq!(read(br#"{"plainLyrics": "green\tlamps\r\nhum\rla\n"}"#).expect("a record").lyrics.plain, "green lamps\nhum\nla\n");
     }
 
     #[test]
@@ -488,9 +494,9 @@ pub mod tests {
         assert_eq!(synced(&"[00:01.00] a\n".repeat(2001)), []);
         assert_eq!(synced(&format!("[00:01.00] {}", "ö".repeat(1000))).len(), 1);
         assert_eq!(synced(&format!("[00:01.00] {}", "ö".repeat(1001))), []);
-        let full = format!("[00:01.00] {}\n", "a".repeat(1000)).repeat(131);
-        assert_eq!(synced(&format!("{full}[00:01.00] {}", "a".repeat(72))).len(), 132);
-        assert_eq!(synced(&format!("{full}[00:01.00] {}", "a".repeat(73))), []);
+        let full = format!("[00:01.00] {}\n", "a".repeat(1000)).repeat(65);
+        assert_eq!(synced(&format!("{full}[00:01.00] {}", "a".repeat(536))).len(), 66);
+        assert_eq!(synced(&format!("{full}[00:01.00] {}", "a".repeat(537))), []);
     }
 
     #[test]
@@ -502,6 +508,9 @@ pub mod tests {
         assert_eq!(plain(&"a".repeat(64 * 1024)).lyrics.plain.len(), 64 * 1024);
         assert_eq!(plain(&"a".repeat(64 * 1024 + 1)).lyrics.plain.len(), 64 * 1024);
         assert_eq!(plain(&("a".to_string() + &"ö".repeat(64 * 1024))).lyrics.plain.len(), 64 * 1024 - 1);
+        assert_eq!(plain(&"a\n".repeat(2000)).lyrics.plain, "a\n".repeat(2000));
+        assert_eq!(plain(&"a\n".repeat(2001)).lyrics.plain, "a\n".repeat(2000));
+        assert_eq!(plain(&("a\r".repeat(2000) + "b")).lyrics.plain, "a\n".repeat(2000));
     }
 
     #[test]
@@ -552,7 +561,8 @@ pub mod tests {
         let Some(Record { lyrics, words }) = within_2_s(|| read(body)) else { return false };
         assert!(!lyrics.synced.is_empty() || !lyrics.plain.is_empty());
         assert!(lyrics.plain.len() <= 64 * 1024 && !lyrics.plain.contains(|c: char| c.is_control() && c != '\n'));
-        assert!(lyrics.synced.len() <= 2000 && lyrics.synced.iter().map(|(_, text)| text.len()).sum::<usize>() <= 128 * 1024);
+        assert!(lyrics.plain.lines().count() <= 2000);
+        assert!(lyrics.synced.len() <= 2000 && lyrics.synced.iter().map(|(_, text)| text.len()).sum::<usize>() <= 64 * 1024);
         assert!(lyrics.synced.iter().all(|(at, text)| (0.0..=3600.0).contains(at) && text.chars().count() <= 1000 && !text.contains(char::is_control)));
         assert!(lyrics.synced.is_sorted_by_key(|(at, _)| *at));
         let Some(words) = words else {
