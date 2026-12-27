@@ -248,13 +248,19 @@ impl Downloads {
         self.plan();
     }
 
-    /// The list of a kept collection was loaded again: follow its changes.
-    pub fn sync(&mut self, kind: &str, id: &str, tracks: &[Track]) {
+    /// The list of a kept collection was loaded again: follow its changes. Unless the answer is whole,
+    /// nothing is taken out.
+    pub fn sync(&mut self, kind: &str, id: &str, tracks: &[Track], is_whole: bool) {
         let Some(c) = self.collections.iter_mut().find(|c| c.kind == kind && c.id == id) else { return };
+        let mut tracks = tracks.to_vec();
+        if !is_whole {
+            let listed: HashSet<u64> = tracks.iter().map(|t| t.id).collect();
+            tracks.extend(c.tracks.iter().filter(|t| !listed.contains(&t.id)).cloned());
+        }
         if c.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)) {
             return;
         }
-        c.tracks = tracks.to_vec();
+        c.tracks = tracks;
         self.store.save_collection(c);
         self.plan();
     }
@@ -487,6 +493,11 @@ impl Downloads {
         let mut writer = Writer::open(&path, key, track.id).unwrap();
         writer.write(audio).unwrap();
         writer.finish().unwrap();
+    }
+
+    #[cfg(test)]
+    pub fn file(&self, track_id: u64) -> std::path::PathBuf {
+        self.store.audio(track_id)
     }
 
     /// How to play a saved song: as a stream from disk.

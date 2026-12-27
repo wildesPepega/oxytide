@@ -804,21 +804,19 @@ impl TidalClient {
     }
 
     /// The user's liked tracks, newest first.
-    pub async fn favorite_tracks(&mut self, user_id: u64) -> Result<(Vec<Track>, LikedStamp)> {
+    pub async fn favorite_tracks(&mut self, user_id: u64) -> Result<(Listing, LikedStamp)> {
         let mut tracks = Vec::new();
-        let mut offset = 0u32;
+        let mut pages = Pages::default();
         let mut stamp = None;
         loop {
-            let (items, total) = self.liked_page(user_id, offset, LIKED_PAGE).await?;
+            let (items, total) = self.liked_page(user_id, pages.sent as u32, LIKED_PAGE).await?;
             stamp.get_or_insert_with(|| liked_stamp(&items, total));
-            let fetched = items.len() as u32;
             tracks.extend(items.iter().filter_map(parse_playlist_item));
-            if fetched == 0 || tracks.len() as u64 >= total {
+            if pages.take(items.len(), Some(total), LIKED_PAGE)? {
                 break;
             }
-            offset += fetched;
         }
-        Ok((tracks, stamp.unwrap_or(LikedStamp { newest: None, total: 0 })))
+        Ok((Listing { tracks, whole: pages.is_whole() }, stamp.unwrap_or(LikedStamp { newest: None, total: 0 })))
     }
 
     pub async fn liked_stamp(&mut self, user_id: u64) -> Result<LikedStamp> {
@@ -827,12 +825,15 @@ impl TidalClient {
     }
 
     /// The liked songs from the first page alone, if all that has happened since `songs` was loaded
-    /// (when they were as `known`) is that songs were added on top; `None` if that is not certain.
-    pub async fn liked_added_on_top(&mut self, user_id: u64, known: LikedStamp, songs: &[Track]) -> Result<Option<(Vec<Track>, LikedStamp)>> {
+    /// (when they were as `known`) is that songs were added on top, up to `now`; `None` if that is not
+    /// certain.
+    pub async fn liked_added_on_top(&mut self, user_id: u64, known: LikedStamp, now: LikedStamp, songs: &[Track]) -> Result<Option<Vec<Track>>> {
         let (items, total) = self.liked_page(user_id, 0, LIKED_PAGE).await?;
-        let stamp = liked_stamp(&items, total);
+        if liked_stamp(&items, total).newest != now.newest {
+            return Ok(None);
+        }
         let page: Vec<Track> = items.iter().filter_map(parse_playlist_item).collect();
-        Ok(added_on_top(known, songs, &page, items.len(), total).map(|tracks| (tracks, stamp)))
+        Ok(added_on_top(known, songs, &page, items.len(), now.total))
     }
 
     pub async fn user_playlists(&mut self, user_id: u64) -> Result<Vec<Playlist>> {
@@ -868,13 +869,13 @@ impl TidalClient {
             .collect())
     }
 
-    pub async fn playlist_tracks(&mut self, uuid: &str) -> Result<Vec<Track>> {
+    pub async fn playlist_tracks(&mut self, uuid: &str) -> Result<Listing> {
         let cc = self.country_code.clone();
         let mut tracks = Vec::new();
-        let mut offset = 0u32;
+        let mut pages = Pages::default();
         let page = 100u32;
         loop {
-            let offset_s = offset.to_string();
+            let offset_s = pages.sent.to_string();
             let limit_s = page.to_string();
             let value = self
                 .get_value(
@@ -891,27 +892,22 @@ impl TidalClient {
                 .and_then(Value::as_array)
                 .cloned()
                 .ok_or_else(|| anyhow!("no list in the answer"))?;
-            let total = value
-                .get("totalNumberOfItems")
-                .and_then(Value::as_u64)
-                .unwrap_or(items.len() as u64);
-            let fetched = items.len() as u32;
+            let total = value.get("totalNumberOfItems").and_then(Value::as_u64);
             tracks.extend(items.iter().filter_map(parse_playlist_item));
-            if fetched == 0 || tracks.len() as u64 >= total {
+            if pages.take(items.len(), total, page)? {
                 break;
             }
-            offset += fetched;
         }
-        Ok(tracks)
+        Ok(Listing { tracks, whole: pages.is_whole() })
     }
 
     /// Page through a track list endpoint. `wrapped` lists nest each track in `item`.
-    async fn paged_tracks(&mut self, url: &str, wrapped: bool, max: usize) -> Result<Vec<Track>> {
+    async fn paged_tracks(&mut self, url: &str, wrapped: bool, max: usize) -> Result<Listing> {
         let cc = self.country_code.clone();
         let mut tracks = Vec::new();
-        let mut offset = 0u32;
+        let mut pages = Pages::default();
         loop {
-            let offset_s = offset.to_string();
+            let offset_s = pages.sent.to_string();
             let value = self
                 .get_value(
                     url,
@@ -922,28 +918,24 @@ impl TidalClient {
                 .get("items")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default();
-            let total = value
-                .get("totalNumberOfItems")
-                .and_then(Value::as_u64)
-                .unwrap_or(items.len() as u64);
-            let fetched = items.len() as u32;
+                .ok_or_else(|| anyhow!("no list in the answer"))?;
+            let total = value.get("totalNumberOfItems").and_then(Value::as_u64);
+            let fetched = items.len();
             for entry in items {
                 let entry = if wrapped { entry } else { serde_json::json!({ "item": entry }) };
                 if let Some(track) = parse_playlist_item(&entry) {
                     tracks.push(track);
                 }
             }
-            if fetched == 0 || tracks.len() as u64 >= total || tracks.len() >= max {
+            if pages.take(fetched, total, 100)? || tracks.len() >= max {
                 break;
             }
-            offset += fetched;
         }
-        Ok(tracks)
+        Ok(Listing { tracks, whole: pages.is_whole() })
     }
 
     /// Tracks of any collection: playlists, `mix:<id>`, `album:<id>`, `artist:<id>`.
-    pub async fn collection_tracks(&mut self, uuid: &str) -> Result<Vec<Track>> {
+    pub async fn collection_tracks(&mut self, uuid: &str) -> Result<Listing> {
         if let Some(id) = uuid.strip_prefix("mix:") {
             self.paged_tracks(&format!("{API_URL}/mixes/{id}/items"), true, 500).await
         } else if let Some(id) = uuid.strip_prefix("album:") {
@@ -1082,7 +1074,7 @@ impl TidalClient {
 
     /// Similar tracks chosen by TIDAL's algorithm (used for autoplay).
     pub async fn track_radio(&mut self, track_id: u64) -> Result<Vec<Track>> {
-        self.paged_tracks(&format!("{API_URL}/tracks/{track_id}/radio"), false, 100).await
+        Ok(self.paged_tracks(&format!("{API_URL}/tracks/{track_id}/radio"), false, 100).await?.tracks)
     }
 
     /// Personal mixes (Daily Discovery, New Arrivals, My Mix …) and editorial
@@ -1462,6 +1454,43 @@ fn liked_stamp(items: &[Value], total: u64) -> LikedStamp {
     LikedStamp { newest: items.first().and_then(|entry| entry.pointer("/item/id")).and_then(Value::as_u64), total }
 }
 
+/// The songs of a list as TIDAL sent them.
+pub struct Listing {
+    pub tracks: Vec<Track>,
+    /// TIDAL sent as many entries as it says the list has: what is not among them is gone.
+    pub whole: bool,
+}
+
+/// Counts what TIDAL sends of a list page by page, entries that cannot be shown included.
+#[derive(Default)]
+struct Pages {
+    sent: u64,
+    total: Option<u64>,
+    /// The pages did not agree on the total: the list changed while it was read.
+    moved: bool,
+    /// Entries of the last page.
+    last: Option<usize>,
+}
+
+impl Pages {
+    /// Takes in a page of at most `limit`; true if there is no further one to ask for.
+    fn take(&mut self, entries: usize, total: Option<u64>, limit: u32) -> Result<bool> {
+        self.moved |= self.total.is_some() && total != self.total;
+        self.total = total.or(self.total);
+        // (after a page that is not full, nothing more means that TIDAL counts songs it does not list)
+        if entries == 0 && self.total.is_some_and(|total| self.sent < total) && self.last.is_none_or(|last| last >= limit as usize) {
+            return Err(anyhow!("only a part of the list came"));
+        }
+        self.sent += entries as u64;
+        self.last = Some(entries);
+        Ok(entries == 0 || self.total.map_or(entries < limit as usize, |total| self.sent >= total))
+    }
+
+    fn is_whole(&self) -> bool {
+        !self.moved && self.total == Some(self.sent)
+    }
+}
+
 /// The list of now, from the one before and the first `page`: the `total` grew by some songs, and behind
 /// that many new ones the page goes on as the old list began. Had a song been taken out as well, the
 /// total would have grown by less than the number of new songs on top.
@@ -1762,13 +1791,13 @@ mod live_tests {
                 println!("{t}: {} -> {:?}", l.len(), l.iter().take(3).map(|p| (&p.uuid, &p.title, p.cover_url())).collect::<Vec<_>>());
             }
             let mix = &sections[0].1[0];
-            let t = c.collection_tracks(&mix.uuid).await.unwrap();
+            let t = c.collection_tracks(&mix.uuid).await.unwrap().tracks;
             println!("mix {} tracks, first {:?}", t.len(), t.first().map(|t| (&t.title, t.artist_name())));
             let r = c.track_radio(t[0].id).await.unwrap();
             println!("radio {} first {:?}", r.len(), r.first().map(|t| &t.title));
-            let a = c.collection_tracks("album:573283").await.unwrap();
+            let a = c.collection_tracks("album:573283").await.unwrap().tracks;
             println!("album {}", a.len());
-            let ar = c.collection_tracks("artist:17275").await.unwrap();
+            let ar = c.collection_tracks("artist:17275").await.unwrap().tracks;
             println!("artist {}", ar.len());
             let s = c.search("eminem").await.unwrap();
             println!("search a={} ar={} pl={} t={} first album cover {:?} artists {}", s.albums.len(), s.artists.len(), s.playlists.len(), s.tracks.len(), s.albums.first().map(|a| (a.cover_url(160), a.artist_names())), s.artists.first().is_some_and(|a| a.picture_url(160).is_some()));
@@ -1840,21 +1869,21 @@ mod live {
         rt.block_on(async {
             let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
             c.set_tokens(&tokens);
-            let (liked, _) = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
+            let liked = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap().0.tracks;
             let ids: Vec<u64> = liked.iter().map(|t| t.id).take(3).collect();
             assert_eq!(ids.len(), 3, "needs three liked songs");
             let uuid = c.create_playlist("oxytide api test (deleted right away)").await.unwrap();
             let result = async {
                 c.add_tracks(&uuid, &ids).await?;
-                let before: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                let before: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
                 println!("in it: {before:?}");
                 let removed = c.remove_from_playlist(&uuid, ids[1], 0).await?;
-                let after: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                let after: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
                 println!("removed {removed}, left: {after:?}");
                 let again = c.remove_from_playlist(&uuid, ids[1], 0).await?;
                 // a song added later goes at the end
                 let added = c.add_to_playlist(&uuid, ids[1]).await?;
-                let last: Vec<u64> = c.playlist_tracks(&uuid).await?.iter().map(|t| t.id).collect();
+                let last: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
                 println!("added {added}, now: {last:?}");
                 anyhow::ensure!(before == ids && removed && after == [ids[0], ids[2]] && !again, "unexpected result");
                 anyhow::ensure!(added && last == [ids[0], ids[2], ids[1]], "not added at the end");
@@ -1887,7 +1916,7 @@ mod live {
         rt.block_on(async {
             let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
             c.set_tokens(&tokens);
-            let (favs, _) = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap();
+            let favs = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap().0.tracks;
             for track in favs.iter().take(25) {
                 let Ok(info) = c.stream_info_at(track.id, "HI_RES_LOSSLESS").await else { continue };
                 println!("{}: {:?} codec {:?} {:?} bit {:?} Hz", track.id, info.audio_quality, info.codec, info.bit_depth, info.sample_rate);

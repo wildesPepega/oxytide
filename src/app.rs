@@ -938,7 +938,7 @@ impl App {
     fn handle_net_events(&mut self) {
         while let Some(ev) = self.net.try_recv() {
             // an answer with content: the connection is there
-            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::LikedUnchanged | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_)) && self.offline {
+            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_)) && self.offline {
                 self.offline = false;
                 self.refresh.back_online();
                 self.toast("Back online".into());
@@ -1010,11 +1010,34 @@ impl App {
                 }
                 // after a sign-out, lists that were still under way belong to nobody
                 Ev::Playlists(..) | Ev::PlaylistTracks { .. } if self.user.is_none() => {}
-                Ev::Playlists(_, asked) if self.is_outdated(refresh::PLAYLISTS, asked) => self.ask_again_for_playlists(),
-                Ev::PlaylistTracks { uuid, asked, .. } if self.is_outdated(&uuid, asked) => self.ask_again_for_songs(&uuid),
-                Ev::LikedUnchanged => self.refresh.liked_unchanged(),
+                Ev::Playlists(_, asked) if self.is_outdated(refresh::PLAYLISTS, asked) => {
+                    self.refresh.arrived(refresh::PLAYLISTS, asked);
+                    self.ask_again_for_playlists();
+                }
+                Ev::PlaylistTracks { uuid, asked, .. } if self.is_outdated(&uuid, asked) => {
+                    self.refresh.arrived(&uuid, asked);
+                    self.ask_again_for_songs(&uuid);
+                }
+                Ev::LikedUnchanged(asked) | Ev::LikedNothingNew { asked, .. } if self.is_outdated(LIKED_UUID, asked) => {
+                    self.refresh.arrived(LIKED_UUID, asked);
+                    self.ask_again_for_songs(LIKED_UUID);
+                }
+                Ev::LikedUnchanged(asked) => {
+                    if self.refresh.arrived(LIKED_UUID, asked) {
+                        self.refresh.liked_unchanged();
+                    }
+                }
+                Ev::LikedNothingNew { stamp, asked } => {
+                    if self.refresh.arrived(LIKED_UUID, asked) {
+                        self.refresh.liked_nothing_new(stamp);
+                    }
+                }
+                Ev::LikedUnknown => self.refresh.forget_stamp(),
                 Ev::CheckFailed { what, is_refused } => self.refresh.check_failed(&what, is_refused),
-                Ev::Playlists(playlists, _) => {
+                Ev::Playlists(playlists, asked) => {
+                    if !self.refresh.arrived(refresh::PLAYLISTS, asked) {
+                        continue;
+                    }
                     // an edit changes what the open playlist shows
                     if let Some(open) = &mut self.open_playlist {
                         if let Some(pl) = playlists.iter().find(|p| p.uuid == open.uuid) {
@@ -1028,9 +1051,23 @@ impl App {
                     self.playlists_loading = false;
                     self.reload_open_playlist();
                 }
-                Ev::PlaylistTracks { uuid, tracks, stamp, .. } => {
-                    self.downloads.sync(collection_kind(&uuid), &uuid, &tracks);
-                    self.refresh.songs_loaded(&uuid);
+                Ev::PlaylistTracks { uuid, tracks, stamp, whole, asked } => {
+                    if !self.refresh.arrived(&uuid, asked) {
+                        continue;
+                    }
+                    let kind = collection_kind(&uuid);
+                    let is_kept = self.downloads.collection(kind, &uuid).is_some_and(|c| !c.tracks.is_empty());
+                    if whole && tracks.is_empty() && is_kept && self.refresh.is_first_empty(&uuid) {
+                        // the list stays as it is until a second answer says the same
+                        self.refresh.load_failed(&uuid);
+                        if let Some(open) = self.open_playlist.as_mut().filter(|open| open.uuid == uuid) {
+                            open.loading = false;
+                        }
+                        continue;
+                    }
+                    self.downloads.sync(kind, &uuid, &tracks, whole);
+                    let shown = self.open_playlist.as_ref().filter(|open| open.uuid == uuid);
+                    self.refresh.songs_loaded(&uuid, shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id))));
                     let tracks = Arc::new(tracks);
                     if uuid == LIKED_UUID {
                         self.liked_count = Some(tracks.len());
@@ -1604,7 +1641,7 @@ impl App {
             .is_some_and(|o| o.uuid == LIKED_UUID)
         {
             // refresh the open liked list after the server applied the change
-            self.request_collection(LIKED_UUID);
+            self.look_at_liked();
         } else if !liked && self.downloads.collection(collection_kind(LIKED_UUID), LIKED_UUID).is_none() {
             // (kept songs follow only a list that is loaded)
             self.refresh.unliked(track_id);
@@ -3233,6 +3270,9 @@ impl App {
         self.cfg.user_picture.clear();
         self.cfg.last_track = None;
         self.cfg.last_source = None;
+        // the network side forgets the tokens too, and drops what was asked for until now; first, so that
+        // no answer on its way writes to the cache after it is cleared
+        self.net.send(Cmd::Logout);
         crate::cache::clear();
         self.home.clear();
         self.liked_ids.clear();
@@ -3254,8 +3294,6 @@ impl App {
         self.waveforms.forget();
         self.audio.send(AudioCmd::Stop);
         self.discord.send(DiscordCmd::Clear);
-        // the network side forgets the tokens too (requests under way can no longer use them)
-        self.net.send(Cmd::Logout);
         // saved songs stay (only this account can play them); Settings can delete them
         self.downloads.sign_out(false);
         self.device_code = None;
@@ -3872,7 +3910,7 @@ impl App {
     fn request_collection(&mut self, uuid: &str) {
         let cmd = if uuid == LIKED_UUID { Cmd::LoadFavorites } else { Cmd::LoadPlaylist { uuid: uuid.to_string() } };
         if self.net.send(cmd) {
-            self.refresh.loading(uuid);
+            self.refresh.loading(uuid, self.net.sent());
         } else {
             self.tracks_failed(uuid, "too much is going on, try again in a moment".into());
         }
@@ -3904,11 +3942,10 @@ impl App {
         if matches!(action, PlAction::Play | PlAction::Shuffle) {
             self.forget_pending_music();
         }
-        // what was read before a change that has been seen since is not taken while TIDAL can be asked
-        let is_old = !self.offline && self.refresh.is_stale(&pl.uuid);
-        let known = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid))
-            .or_else(|| self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone()))
-            .filter(|tracks| !is_old && !tracks.is_empty());
+        let is_stale = !self.offline && self.refresh.is_stale(&pl.uuid);
+        let cached = crate::cache::read::<Vec<Track>>(&format!("tracks-{}", pl.uuid));
+        let kept = self.downloads.collection(collection_kind(&pl.uuid), &pl.uuid).map(|c| c.tracks.clone());
+        let known = refresh::known_tracks(cached, kept, is_stale);
         // What was read may be old, and what is kept follows only what is loaded.
         let is_wanted = known.is_none() || (matches!(action, PlAction::Download(_)) && !self.offline);
         if known.is_none() && !self.pending.iter().any(|(waiting, what)| waiting.uuid == pl.uuid && *what == action) {
@@ -3916,6 +3953,8 @@ impl App {
         }
         if is_wanted && !is_requested {
             self.request_collection(&pl.uuid);
+        } else if is_stale && !is_wanted {
+            self.reload_beside(&pl.uuid);
         }
         if let Some(tracks) = known {
             self.use_tracks(&pl, action, tracks);

@@ -228,6 +228,15 @@ pub struct LikedStamp {
     pub total: u64,
 }
 
+/// Numbers of the liked songs that a check does not load the list for.
+#[derive(Clone, Debug, Default)]
+pub struct Brake {
+    /// A load for these has brought nothing new.
+    pub idle: Vec<LikedStamp>,
+    /// Such a load was short ago: the next one waits, unless another song is the newest.
+    pub held: Option<LikedStamp>,
+}
+
 impl Playlist {
     /// A ready-to-use square cover URL (playlist covers are already full URLs).
     pub fn cover_url(&self) -> Option<String> {
