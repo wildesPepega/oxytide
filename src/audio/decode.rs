@@ -4,14 +4,14 @@
 //! for it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use rubato::Resampler as _;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{CodecParameters, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
@@ -85,9 +85,9 @@ const CHUNK: usize = 1024;
 /// What the decoder found out once the stream was open.
 #[derive(Clone, Copy, Debug)]
 pub struct Ready {
-    /// Length of the track in seconds (0 if unknown).
+    /// Length of the song in seconds (0 if unknown), without what the encoder put before it.
     pub duration: f64,
-    /// Where in the track the first frame of the ring is.
+    /// Where in the song the first frame of the ring is.
     pub start: f64,
     /// The stream's own sample rate, channels and bits per sample (lossless only).
     pub rate: u32,
@@ -105,7 +105,7 @@ pub struct Status {
     filled: AtomicU64,
     /// Frames put into the ring so far.
     written: AtomicU64,
-    /// The loudness the engine has not taken yet, and the second it begins at. One decoder's pieces follow
+    /// The loudness the engine has not taken yet, and the second of the song it begins at. One decoder's pieces follow
     /// each other, so there is never more than one here.
     measured: Mutex<Option<(f64, Vec<u8>)>>,
     /// For a stream, once it is open.
@@ -313,6 +313,133 @@ fn locate(source: &Source, codec: Option<&str>, start_at: f64, fetch: impl FnOnc
     Ok((reader, hint, offset))
 }
 
+/// Notes the beginning of an MP4 file's index as it passes: a look ahead would cost a file that has it at its end
+/// more requests.
+struct Listening {
+    inner: Box<dyn MediaSource>,
+    pos: u64,
+    /// Where the box begins that is waited for.
+    from: u64,
+    index: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Listening {
+    /// The edit list comes before everything that grows with the length of the song.
+    const MOST: usize = 4096;
+
+    fn note(&mut self, bytes: &[u8]) {
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let next = self.from.saturating_add(index.len() as u64);
+            let Some(new) = next.checked_sub(self.pos).and_then(|at| bytes.get(usize::try_from(at).ok()?..)) else { return };
+            // the size and the name; a size of 1 stands for a longer one behind them
+            let wanted = match index.first_chunk() {
+                _ if index.get(4..8) == Some(b"moov") => Self::MOST,
+                Some([0, 0, 0, 1]) => 16,
+                _ => 8,
+            };
+            let missing = wanted - index.len();
+            index.extend_from_slice(&new[..new.len().min(missing)]);
+            if index.len() < wanted || wanted == Self::MOST {
+                return;
+            }
+            let length = match u32::from_be_bytes([index[0], index[1], index[2], index[3]]) {
+                _ if index[4..8] == *b"moov" => continue,
+                1 if wanted == 8 => continue,
+                1 => u64::from_be_bytes(std::array::from_fn(|i| index[8 + i])),
+                length => length.into(),
+            };
+            // nothing comes after a box without a length
+            self.from = if length < 8 { u64::MAX } else { self.from.saturating_add(length) };
+            index.clear();
+        }
+    }
+}
+
+impl std::io::Read for Listening {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(out)?;
+        self.note(&out[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Listening {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.pos = self.inner.seek(to)?;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for Listening {
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.inner.byte_len()
+    }
+}
+
+/// What the first box of this name in `boxes` holds, as far as it is there.
+fn find_box<'a>(mut boxes: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    loop {
+        let (size, rest) = boxes.split_first_chunk::<4>()?;
+        let (found, body) = rest.split_first_chunk::<4>()?;
+        let length = (u32::from_be_bytes(*size) as usize).checked_sub(8)?;
+        if found == name {
+            return Some(body.get(..length).unwrap_or(body));
+        }
+        boxes = body.get(length..)?;
+    }
+}
+
+/// Where the song begins in the first track of an MP4 file, in the track's time base. Symphonia reads the edit
+/// list, but neither uses it nor hands it on.
+fn edit_start(index: &[u8]) -> Option<u64> {
+    let edits = [b"moov", b"trak", b"edts", b"elst"].into_iter().try_fold(index, find_box)?;
+    let ([version, _, _, _], edits) = edits.split_first_chunk()?;
+    let (count, edits) = edits.split_first_chunk()?;
+    let count = u32::from_be_bytes(*count) as usize;
+    // each has a length, a start and a speed
+    let start = |edit: &[u8]| match version {
+        1 => edit.get(8..)?.first_chunk().map(|start| i64::from_be_bytes(*start)),
+        _ => edit.get(4..)?.first_chunk().map(|start| i32::from_be_bytes(*start).into()),
+    };
+    // -1 is a pause before the song
+    let mut starts = edits.chunks(if *version == 1 { 20 } else { 12 }).take(count).map_while(start);
+    starts.find(|&start| start != -1).and_then(|start| start.try_into().ok())
+}
+
+/// The rate at which AAC is decoded here: for HE-AAC that of its core.
+fn core_rate(params: &CodecParameters) -> Option<u32> {
+    const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+    let [first, second, ..] = **params.extra_data.as_ref()? else { return None };
+    RATES.get(usize::from((first & 7) << 1 | second >> 7)).copied()
+}
+
+/// Seconds of the decoded sound before the song begins.
+fn lead_in(params: &CodecParameters, index: &[u8]) -> f64 {
+    /// What TIDAL's encoder puts first, for AAC-LC and for the core of HE-AAC.
+    const USUAL: f64 = 2048.0;
+    /// A whole HE-AAC decoder is late by so many frames of the core, and the edit list counts them. Symphonia
+    /// decodes only the core, which is not late.
+    const SPECTRAL_DELAY: f64 = 481.0;
+    const MOST: f64 = 1.0;
+    if params.codec != CODEC_TYPE_AAC {
+        return 0.0;
+    }
+    let Some(rate) = params.sample_rate.filter(|&rate| rate > 0) else { return 0.0 };
+    let core = core_rate(params).filter(|core| core * 2 == rate);
+    let of_file = edit_start(index).zip(params.time_base).map(|(start, base)| {
+        let time = base.calc_time(start);
+        let late = core.map_or(0.0, |core| SPECTRAL_DELAY / f64::from(core));
+        (time.seconds as f64 + time.frac - late).max(0.0)
+    });
+    of_file.filter(|&lead| lead <= MOST).unwrap_or(USUAL / f64::from(core.unwrap_or(rate)))
+}
+
 /// The audio track of a stream, packet by packet.
 struct Song {
     format: Box<dyn FormatReader>,
@@ -321,6 +448,8 @@ struct Song {
     /// As the container names it, see `measure`.
     rate: u32,
     is_seekable: bool,
+    /// Seconds the encoder put before the song.
+    lead: f64,
     samples: Option<SampleBuffer<f32>>,
     /// The last packet, interleaved.
     stereo: Vec<f32>,
@@ -337,7 +466,9 @@ enum Next {
 impl Song {
     fn open(reader: Box<dyn MediaSource>, hint: &Hint) -> Result<Self> {
         let is_seekable = reader.is_seekable();
-        let mss = MediaSourceStream::new(reader, MediaSourceStreamOptions::default());
+        let index = Arc::default();
+        let reader = Listening { inner: reader, pos: 0, from: 0, index: Arc::clone(&index) };
+        let mss = MediaSourceStream::new(Box::new(reader), MediaSourceStreamOptions::default());
         let probed = symphonia::default::get_probe()
             .format(hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
             .context("unknown stream format")?;
@@ -351,7 +482,8 @@ impl Song {
         let rate = track.codec_params.sample_rate.ok_or_else(|| anyhow!("stream without a sample rate"))?;
         let decoder =
             symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| anyhow!("unsupported codec: {e}"))?;
-        Ok(Self { format, track, decoder, rate, is_seekable, samples: None, stereo: Vec::new() })
+        let lead = lead_in(&track.codec_params, &index.lock().unwrap_or_else(PoisonError::into_inner));
+        Ok(Self { format, track, decoder, rate, is_seekable, lead, samples: None, stereo: Vec::new() })
     }
 
     fn next(&mut self) -> Result<Next> {
@@ -404,13 +536,13 @@ const PATIENCE: Duration = Duration::from_secs(600);
 pub struct Piece<'a> {
     /// The packet's own rate, see `measure`.
     pub rate: u32,
-    /// Interleaved; empty for a packet that gave no audio.
+    /// Interleaved; empty for a packet that gave no audio or came before the song.
     pub stereo: &'a [f32],
     /// How long it took, without the time spent waiting for the server.
     pub worked: Duration,
 }
 
-/// Calls `each` with every packet of `source` from its start, until it says `false`.
+/// Calls `each` with every packet of `source` from where the song begins, until it says `false`.
 pub fn read_all(source: &Source, codec: Option<&str>, halt: &Halt, each: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
     read_within(source, codec, halt, MOST_BYTES, PATIENCE, each)
 }
@@ -435,6 +567,7 @@ fn read_within(source: &Source, codec: Option<&str>, halt: &Halt, bytes: u64, ti
         Err(e) if matches!(source, Source::File(_)) && lacks_index(&e) => open(true)?,
         opened => opened?,
     };
+    let mut before = Before(song.lead);
     loop {
         if halt.is_stopped() {
             return Err(anyhow!("stopped"));
@@ -451,10 +584,22 @@ fn read_within(source: &Source, codec: Option<&str>, halt: &Halt, bytes: u64, ti
             Next::End => return Ok(()),
         };
         let worked = began.elapsed().saturating_sub(Duration::from_nanos(waited.swap(0, Ordering::Relaxed)));
-        if !each(Piece { rate, stereo: &song.stereo, worked }) {
+        if !each(Piece { rate, stereo: before.cut(rate, &song.stereo), worked }) {
             return Ok(());
         }
         began = Instant::now();
+    }
+}
+
+/// The seconds still to come before the song.
+struct Before(f64);
+
+impl Before {
+    /// What of `stereo` belongs to the song.
+    fn cut<'a>(&mut self, rate: u32, stereo: &'a [f32]) -> &'a [f32] {
+        let frames = ((self.0 * f64::from(rate)).round() as usize).min(stereo.len() / 2);
+        self.0 -= frames as f64 / f64::from(rate.max(1));
+        &stereo[frames * 2..]
     }
 }
 
@@ -549,34 +694,33 @@ impl Job {
         log::debug!("stream open after {:?}", began.elapsed());
         let mut song = Song::open(reader, &hint)?;
         let rate = song.rate;
-        let duration = match song.track.codec_params.n_frames {
-            Some(n) if n > 0 && song.is_seekable => n as f64 / f64::from(rate),
-            _ => known_duration,
-        };
+        let length = song.track.codec_params.n_frames.filter(|&n| n > 0 && song.is_seekable).map(|n| n as f64 / f64::from(rate));
+        let duration = length.map_or(known_duration, |length| (length - song.lead).max(0.0));
+        // In the time of the stream. A start beyond the end stays there and fails: a jam would load the song again and
+        // again if it only ended.
+        let last = length.map_or(f64::MAX, |length| length - 1.0 / f64::from(rate));
+        let target = (start_at + song.lead).min(last).max(start_at).max(offset);
 
         // frames of the track (at its own rate) to drop before the first one heard
-        let mut skip: u64 = 0;
-        let mut start = offset;
-        if start_at - offset > 0.05 {
-            if song.is_seekable {
-                let seeked = song
-                    .format
-                    .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(start_at), track_id: Some(song.track.id) })
-                    .map_err(|e| anyhow!("seeking failed: {e}"))?;
-                song.decoder.reset();
-                // a timestamp in the track's time base: with codecs we play that is the sample rate
-                start = seeked.required_ts as f64 / f64::from(rate);
-                skip = seeked.required_ts.saturating_sub(seeked.actual_ts);
-            } else {
-                skip = ((start_at - offset) * f64::from(rate)) as u64;
-                start = start_at;
-            }
+        let mut skip = ((target - offset) * f64::from(rate)).round() as u64;
+        let mut start = offset + skip as f64 / f64::from(rate);
+        // a jump costs a request, and what the encoder put first is no reason for one
+        if song.is_seekable && start_at - offset > 0.05 {
+            let seeked = song
+                .format
+                .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(target), track_id: Some(song.track.id) })
+                .map_err(|e| anyhow!("seeking failed: {e}"))?;
+            song.decoder.reset();
+            // a timestamp in the track's time base: with codecs we play that is the sample rate
+            start = seeked.required_ts as f64 / f64::from(rate);
+            skip = seeked.required_ts.saturating_sub(seeked.actual_ts);
         }
+        let start = (start - song.lead).max(0.0);
         log::debug!("decoder ready after {:?} (at {start:.2} s)", began.elapsed());
         let params = &song.track.codec_params;
         let channels = params.channels.map_or(2, |c| u16::try_from(c.count()).unwrap_or(2));
         let bits = params.bits_per_sample.filter(|b| (1..=64).contains(b));
-        let _ = status.ready.set(Ready { duration, start: start.max(0.0), rate, channels, bits });
+        let _ = status.ready.set(Ready { duration, start, rate, channels, bits });
         crate::wake::wake();
 
         // the engine picks the rate to write at, now that it knows the stream's
@@ -604,15 +748,17 @@ impl Job {
             let stereo = &song.stereo;
             let mut from = 0;
             if skip > 0 {
-                let n = (skip as usize).min(stereo.len() / 2);
-                skip -= n as u64;
-                from = n * 2;
+                // the core of HE-AAC has its own rate
+                let (own, of_track) = (u64::from(packet_rate.max(1)), u64::from(rate.max(1)));
+                let n = (skip.saturating_mul(own) / of_track).min(stereo.len() as u64 / 2);
+                skip = skip.saturating_sub(n * of_track / own);
+                from = n as usize * 2;
             }
             out.push(&stereo[from..], &mut self.ring, &self.halt.0.stop)?;
             let waiting = self.ring.buffer().capacity() - self.ring.slots();
             status.filled.store((waiting / 2) as u64, Ordering::Relaxed);
             status.written.store(out.out_frames, Ordering::Relaxed);
-            measure(&mut meter, packet_rate, start.max(0.0), &stereo[from..]);
+            measure(&mut meter, packet_rate, start, &stereo[from..]);
             if let Some(meter) = meter.as_mut().filter(|m| m.finished() >= PER_SECOND) {
                 status.hand_over(meter);
             }
@@ -785,62 +931,153 @@ pub mod tests {
     /// An AAC-LC packet in stereo.
     const SILENCE: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
 
+    /// AAC-LC in stereo at 44.1 kHz: 400 frames of a loud square wave, which begin with the frames of the packet
+    /// after it.
+    #[rustfmt::skip]
+    const BURST: [u8; 187] = [
+        0x21, 0x46, 0xcc, 0x81, 0xff, 0xff, 0xc6, 0x06, 0xbd, 0x7a, 0xf0, 0x3e, 0xff, 0x60, 0xfb, 0xfd, 0x83, 0xee, 0x86, 0x7d, 0xdb, 0x00, 0x00, 0x13,
+        0x85, 0x10, 0x9c, 0x48, 0x64, 0xe2, 0xc9, 0x27, 0x2e, 0x59, 0x3a, 0x18, 0x22, 0x79, 0x2c, 0x61, 0x28, 0xb1, 0x88, 0x60, 0x6e, 0x10, 0x8e, 0x72,
+        0x04, 0x21, 0x0a, 0xf0, 0x88, 0x2d, 0x52, 0xe8, 0x32, 0xb8, 0x11, 0x39, 0x53, 0x2c, 0x90, 0x6a, 0x2a, 0x41, 0x24, 0xde, 0x2e, 0x2a, 0xa6, 0xeb,
+        0x41, 0x37, 0xc3, 0xd6, 0x84, 0x45, 0xa8, 0xeb, 0x22, 0x2f, 0x21, 0x39, 0x33, 0xc9, 0x23, 0x3e, 0x4b, 0xc8, 0xfa, 0x82, 0x2d, 0x80, 0x43, 0xd3,
+        0x18, 0xb9, 0x96, 0x91, 0x3f, 0x0e, 0xf5, 0x22, 0x71, 0x53, 0xc5, 0x19, 0x47, 0xb6, 0xb2, 0x49, 0x38, 0x0b, 0xea, 0xfe, 0x5c, 0xfc, 0xac, 0x69,
+        0xdb, 0xb4, 0x30, 0xbf, 0x93, 0x69, 0xea, 0x87, 0x51, 0x01, 0x1f, 0x9d, 0x73, 0x36, 0x0a, 0x92, 0x30, 0xa4, 0x91, 0x97, 0x18, 0x8b, 0x89, 0x69,
+        0x4d, 0x25, 0x8f, 0xcf, 0x92, 0xc7, 0xc6, 0xc9, 0xa3, 0xba, 0x94, 0x49, 0x22, 0x25, 0x4a, 0x55, 0x06, 0x8d, 0xf1, 0x90, 0x81, 0x18, 0x18, 0x70,
+        0xe1, 0xc0, 0xfb, 0xfd, 0x83, 0xef, 0xf6, 0x0f, 0xba, 0x19, 0xf7, 0x6c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38,
+    ];
+    /// The same for the core of HE-AAC, at 22,050 Hz.
+    #[rustfmt::skip]
+    const CORE_BURST: [u8; 221] = [
+        0x21, 0x48, 0xcc, 0x80, 0x7f, 0xff, 0xff, 0xc6, 0x07, 0x37, 0xcd, 0xf3, 0x7c, 0x81, 0xf7, 0xfb, 0x03, 0xef, 0x7b, 0xf9, 0x0f, 0xbb, 0xec, 0x09,
+        0xc2, 0x88, 0x4e, 0x24, 0x32, 0x71, 0x64, 0x93, 0x97, 0x2c, 0x9d, 0x0c, 0x11, 0x3c, 0x96, 0x30, 0x94, 0x58, 0xc4, 0x30, 0x37, 0x08, 0x47, 0x39,
+        0x02, 0x13, 0xf0, 0x99, 0x82, 0x5d, 0x06, 0x57, 0x06, 0x7f, 0xfa, 0xff, 0xfa, 0xc9, 0x91, 0xa8, 0x9c, 0xa9, 0x96, 0x48, 0x35, 0x15, 0x20, 0x92,
+        0x6f, 0x17, 0x15, 0x53, 0x75, 0xa0, 0x9b, 0xe1, 0xeb, 0x42, 0x22, 0xd4, 0x75, 0x91, 0x17, 0x90, 0x9c, 0x99, 0xe4, 0x91, 0x9f, 0x25, 0xe4, 0x7d,
+        0x41, 0x16, 0xc0, 0x21, 0xe9, 0x8c, 0x5c, 0xcb, 0x48, 0x9f, 0x87, 0x7a, 0x91, 0x38, 0xa9, 0xe2, 0x8c, 0xa3, 0xdb, 0x59, 0x24, 0x9c, 0x05, 0xf5,
+        0x7f, 0x2e, 0x7e, 0x56, 0x86, 0x17, 0xf2, 0x3a, 0x88, 0x08, 0xf7, 0x87, 0xd5, 0x7a, 0xbf, 0xae, 0x25, 0x50, 0x74, 0x33, 0xc7, 0xac, 0xb7, 0xc8,
+        0xaa, 0x06, 0x6b, 0xe6, 0x0b, 0xac, 0x44, 0x03, 0x27, 0xf4, 0x84, 0x0f, 0x08, 0x84, 0x87, 0xfe, 0xf3, 0x05, 0x49, 0x18, 0x52, 0x48, 0xcb, 0x8c,
+        0x45, 0xc4, 0xb4, 0xa6, 0x92, 0xc7, 0xe7, 0xc9, 0x63, 0xe3, 0x64, 0xd1, 0xdd, 0x4a, 0x24, 0x91, 0x12, 0xa5, 0x2a, 0x83, 0x46, 0xf8, 0xc8, 0x40,
+        0xdc, 0x59, 0xcb, 0x44, 0x91, 0x03, 0xe3, 0x03, 0x91, 0xe4, 0x79, 0x1e, 0x40, 0xfb, 0xfd, 0x81, 0xf7, 0xbd, 0xfc, 0x87, 0xdd, 0xf6, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xe0,
+    ];
+    const AFTER_BURST: [u8; 7] = [0x21, 0x40, 0x6c, 0x46, 0x08, 0xc1, 0xc0];
+
+    /// 200 packets of silence with a burst that begins with the frames of packet 101. `edit`: the first frame that
+    /// is part of the song, as the edit list has it.
+    pub fn burst(is_he: bool, edit: Option<u32>) -> Vec<u8> {
+        with_edits(is_he, &edits_of(is_he, edit))
+    }
+
+    /// The same with any `elst`.
+    fn with_edits(is_he: bool, edits: &[u8]) -> Vec<u8> {
+        file(&burst_packets(is_he), is_he, false, edits)
+    }
+
+    /// The length counts in the movie's time, the start in the track's.
+    fn edits_of(is_he: bool, edit: Option<u32>) -> Vec<u8> {
+        let length = if is_he { 9288 } else { 4644 };
+        edit.map_or_else(Vec::new, |from| table(b"elst", &[1, length, from, 0x1_0000]))
+    }
+
+    fn burst_packets(is_he: bool) -> Vec<&'static [u8]> {
+        let mut packets = vec![&SILENCE[..]; 200];
+        (packets[100], packets[101]) = (if is_he { &CORE_BURST[..] } else { &BURST }, &AFTER_BURST);
+        packets
+    }
+
+    /// The same as a fragmented file: what comes before the fragments, and the two of them.
+    pub fn burst_in_fragments(is_he: bool, edit: Option<u32>) -> [Vec<u8>; 3] {
+        let frames = if is_he { 2048 } else { 1024 };
+        let packets = burst_packets(is_he);
+        let more = atom(b"mvex", &[&table(b"trex", &[1, 1, frames, 0, 0])]);
+        let init = [atom(b"ftyp", &[b"iso6\0\0\0\0iso6mp41"]), index(&[], is_he, &edits_of(is_he, edit), 0, &more)].concat();
+        let fragment = |n: u32| {
+            let packets = &packets[n as usize * 100..][..100];
+            let head = |to_sound: u32| {
+                let sizes: Vec<u32> = [100, to_sound].into_iter().chain(packets.iter().map(|packet| packet.len() as u32)).collect();
+                // with the place of the sound and the size of each packet; the place counts from the fragment on
+                let run = flagged(b"trun", 0x0201, &sizes);
+                let parts = [flagged(b"tfhd", 0x2_0000, &[1]), table(b"tfdt", &[n * 100 * frames]), run].concat();
+                atom(b"moof", &[&table(b"mfhd", &[n + 1]), &atom(b"traf", &[&parts])])
+            };
+            let to_sound = head(0).len() as u32 + 8;
+            [head(to_sound), atom(b"mdat", &[&packets.concat()])].concat()
+        };
+        [init, fragment(0), fragment(1)]
+    }
+
     /// An MP4 file with `packets` packets of silence, 9 bytes each at its end, as HE-AAC comes: the container
     /// names 44.1 kHz, and the core has half of that (1024 frames a packet).
     pub fn he_aac(packets: u32) -> Vec<u8> {
         mp4(packets, SILENCE.len(), true, false)
     }
 
-    /// As above with packets of so many bytes, also as AAC-LC, and with its index behind the packets.
+    /// As above with packets of so many bytes, also as AAC-LC, and with its index behind the packets. The song begins
+    /// with the first of them.
     pub fn mp4(packets: u32, size: usize, is_he: bool, is_index_last: bool) -> Vec<u8> {
-        fn atom(name: &[u8], body: &[&[u8]]) -> Vec<u8> {
-            let body = body.concat();
-            [&(body.len() as u32 + 8).to_be_bytes(), name, &body].concat()
+        let mut packet = SILENCE.to_vec();
+        packet.resize(size, 0);
+        file(&vec![&packet[..]; packets as usize], is_he, is_index_last, &table(b"elst", &[1, 1, 0, 0x1_0000]))
+    }
+
+    fn atom(name: &[u8], body: &[&[u8]]) -> Vec<u8> {
+        let body = body.concat();
+        [&(body.len() as u32 + 8).to_be_bytes(), name, &body].concat()
+    }
+
+    /// The words of an atom, after its version and flags.
+    fn table(name: &[u8], words: &[u32]) -> Vec<u8> {
+        flagged(name, 0, words)
+    }
+
+    fn flagged(name: &[u8], flags: u32, words: &[u32]) -> Vec<u8> {
+        atom(name, &[&std::iter::once(&flags).chain(words).flat_map(|word| word.to_be_bytes()).collect::<Vec<_>>()])
+    }
+
+    fn file(packets: &[&[u8]], is_he: bool, is_index_last: bool, edits: &[u8]) -> Vec<u8> {
+        let kind = atom(b"ftyp", &[b"M4A \0\0\0\0M4A mp42"]);
+        let sound = atom(b"mdat", &[&packets.concat()]);
+        let index = |place: usize| index(packets, is_he, edits, place as u32, &[]);
+        if is_index_last {
+            let place = kind.len() + 8;
+            return [kind, sound, index(place)].concat();
         }
-        /// The words of an atom, after its version and flags.
-        fn table(name: &[u8], words: &[u32]) -> Vec<u8> {
-            atom(name, &[&[0; 4], &words.iter().flat_map(|word| word.to_be_bytes()).collect::<Vec<_>>()])
-        }
+        let place = kind.len() + index(0).len() + 8;
+        [kind, index(place), sound].concat()
+    }
+
+    /// Everything about the packets, which follow each other from `place` on, and `more`.
+    fn index(packets: &[&[u8]], is_he: bool, edits: &[u8], place: u32, more: &[u8]) -> Vec<u8> {
         let frames = if is_he { 2048 } else { 1024 };
-        let duration = packets * frames;
+        let count = packets.len() as u32;
+        let duration = count * frames;
         // AAC-LC in stereo, 22,050 or 44,100 Hz
         let [core, stereo] = if is_he { [0x13, 0x90] } else { [0x12, 0x10] };
         let descriptor = [0x03, 25, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, core, stereo, 0x06, 1, 2];
         let sound = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &[0; 8], &[0, 2, 0, 16, 0, 0, 0, 0], &(44_100_u32 << 16).to_be_bytes()].concat();
         let mp4a = atom(b"mp4a", &[&sound, &atom(b"esds", &[&[0; 4], &descriptor])]);
-        let kind = atom(b"ftyp", &[b"M4A \0\0\0\0M4A mp42"]);
-        let index = |place: u32| {
-            let samples = atom(
-                b"stbl",
-                &[
-                    &atom(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &mp4a]),
-                    &table(b"stts", &[1, packets, frames]),
-                    &table(b"stsc", &[1, 1, packets, 1]),
-                    &table(b"stsz", &[size as u32, packets]),
-                    &table(b"stco", &[1, place]),
-                ],
-            );
-            let handler = table(b"hdlr", &[0, u32::from_be_bytes(*b"soun"), 0, 0, 0, 0]);
-            let media = atom(b"mdia", &[&table(b"mdhd", &[0, 0, 44_100, duration, 0]), &handler, &atom(b"minf", &[&table(b"smhd", &[0]), &samples])]);
-            let mut track = [0; 20];
-            (track[2], track[4]) = (1, duration);
-            let mut movie = [0; 24];
-            (movie[2], movie[3], movie[4], movie[5], movie[23]) = (44_100, duration, 0x1_0000, 0x100_0000, 2);
-            atom(b"moov", &[&table(b"mvhd", &movie), &atom(b"trak", &[&table(b"tkhd", &track), &media])])
+        let sizes: Vec<u32> = [0, count].into_iter().chain(packets.iter().map(|packet| packet.len() as u32)).collect();
+        let samples = if packets.is_empty() {
+            [table(b"stts", &[0]), table(b"stsc", &[0]), table(b"stsz", &[0, 0]), table(b"stco", &[0])]
+        } else {
+            [table(b"stts", &[1, count, frames]), table(b"stsc", &[1, 1, count, 1]), table(b"stsz", &sizes), table(b"stco", &[1, place])]
         };
-        let mut packet = SILENCE.to_vec();
-        packet.resize(size, 0);
-        let sound = atom(b"mdat", &[&packet.repeat(packets as usize)]);
-        if is_index_last {
-            let place = kind.len() + 8;
-            return [kind, sound, index(place as u32)].concat();
-        }
-        let place = kind.len() + index(0).len() + 8;
-        [kind, index(place as u32), sound].concat()
+        let samples = atom(b"stbl", &[&atom(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &mp4a]), &samples.concat()]);
+        let handler = table(b"hdlr", &[0, u32::from_be_bytes(*b"soun"), 0, 0, 0, 0]);
+        let media = atom(b"mdia", &[&table(b"mdhd", &[0, 0, 44_100, duration, 0]), &handler, &atom(b"minf", &[&table(b"smhd", &[0]), &samples])]);
+        let edits = if edits.is_empty() { Vec::new() } else { atom(b"edts", &[edits]) };
+        let in_movie = (u64::from(duration) * 1000 / 44_100) as u32;
+        let mut track = [0; 20];
+        (track[2], track[4]) = (1, in_movie);
+        let mut movie = [0; 24];
+        (movie[2], movie[3], movie[4], movie[5], movie[23]) = (1000, in_movie, 0x1_0000, 0x100_0000, 2);
+        atom(b"moov", &[&table(b"mvhd", &movie), &atom(b"trak", &[&table(b"tkhd", &track), &edits, &media]), more])
+    }
+
+    fn flac(blocks: u8) -> Vec<u8> {
+        flac_of(blocks, |frame| (frame % 4096 % 100 * 100) as i16)
     }
 
     /// A FLAC file with `blocks` blocks of 4096 frames in stereo at 44.1 kHz, 16 bits and not compressed.
-    fn flac(blocks: u8) -> Vec<u8> {
+    pub fn flac_of(blocks: u8, sample: impl Fn(u32) -> i16) -> Vec<u8> {
         fn crc(bytes: &[u8], polynomial: u16, bits: u32) -> u16 {
             let top = 1 << (bits - 1);
             bytes.iter().fold(0, |sum, &byte| {
@@ -858,7 +1095,7 @@ pub mod tests {
             frame.push(crc(&frame, 0x07, 8) as u8);
             for _ in 0..2 {
                 frame.push(0x02);
-                frame.extend((0..4096_u16).flat_map(|i| ((i % 100) * 100).to_be_bytes()));
+                frame.extend((0..4096).flat_map(|i| sample(u32::from(block) * 4096 + i).to_be_bytes()));
             }
             frame.extend_from_slice(&crc(&frame, 0x8005, 16).to_be_bytes());
             out.extend(frame);
@@ -975,6 +1212,110 @@ pub mod tests {
         })
         .unwrap();
         assert_eq!(packets, [(22_050, 2048); 216]);
+    }
+
+    #[test]
+    fn a_song_begins_where_its_file_says() {
+        const LEAD: usize = 5000;
+        let play = |edit, start_at, out_rate| {
+            let source = Source::File(served(&burst(false, Some(edit))).0);
+            decode_some(source, None, start_at, out_rate, 300_000).unwrap()
+        };
+        let (_, whole) = play(0, 0.0, 44_100);
+        let (ready, sound) = play(LEAD as u32, 0.0, 44_100);
+        assert_eq!((ready.start, ready.duration), (0.0, (204_800 - LEAD) as f64 / 44_100.0));
+        assert!(sound == whole[LEAD * 2..], "nothing else happens at the cut, and it is as long as it says");
+
+        // whoever comes later hears the same at the same time
+        for (out_rate, is_he) in [(44_100, false), (48_000, false), (44_100, true)] {
+            let edit = if is_he { 2 * (2500 + 481) } else { LEAD as u32 };
+            let heard = [0.0, 0.02, 1.0].map(|start_at| {
+                let source = Source::File(served(&burst(is_he, Some(edit))).0);
+                let (ready, sound) = decode_some(source, None, start_at, out_rate, 300_000).unwrap();
+                assert!((ready.start - start_at).abs() < 1e-4, "{ready:?}");
+                let place = sound.iter().step_by(2).position(|v| v.abs() > 0.2).unwrap() as f64;
+                // the core of HE-AAC is played at the rate of the container, twice its own
+                start_at + place / f64::from(out_rate) * if is_he { 2.0 } else { 1.0 }
+            });
+            assert!(heard.iter().all(|place| (place - heard[0]).abs() < 1e-3), "{out_rate} Hz, HE {is_he}: {heard:?}");
+        }
+
+        let end = 204_800.0 / 44_100.0;
+        for start_at in [end - LEAD as f64 / 44_100.0, end - 0.01] {
+            let source = Source::File(served(&burst(false, Some(LEAD as u32))).0);
+            assert!(decode_some(source, None, start_at, 44_100, 1).is_ok(), "at {start_at}");
+        }
+        for (name, file, end) in [("AAC-LC", burst(false, Some(LEAD as u32)), end), ("HE-AAC", burst(true, None), 2.0 * end), ("FLAC", flac(20), 81_920.0 / 44_100.0)] {
+            for beyond in [0.1, 15.0] {
+                let source = Source::File(served(&file).0);
+                assert!(decode_some(source, None, end + beyond, 44_100, 1).is_err(), "{name}, {beyond} s beyond the end");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_sensible_edit_list_counts() {
+        let of = |file: &[u8]| {
+            let (reader, hint, _) = locate(&Source::File(served(file).0), None, 0.0, |plan| Ok(Box::new(StreamReader::start(plan)))).unwrap();
+            Song::open(reader, &hint).unwrap().lead * 44_100.0
+        };
+        let near = |lead: f64, expected: f64| (lead - expected).abs() < 1e-6;
+        assert!(near(of(&burst(false, Some(5000))), 5000.0));
+        // an empty edit (-1), a negative one, and more than a second
+        for start in [u32::MAX, 0x8000_0000, 44_101, i32::MAX as u32] {
+            assert!(near(of(&burst(false, Some(start))), 2048.0), "{start}");
+        }
+        let near_five = |edits: &[u8]| near(of(&with_edits(false, edits)), 5000.0);
+        assert!(near_five(&table(b"elst", &[2, 100, u32::MAX, 0x1_0000, 4531, 5000, 0x1_0000])), "a pause before the song");
+        assert!(near_five(&flagged(b"elst", 0x0100_0000, &[1, 0, 4531, 0, 5000, 0x1_0000])), "version 1");
+        let paused = [2, 0, 100, u32::MAX, u32::MAX, 0x1_0000, 0, 4531, 0, 5000, 0x1_0000];
+        assert!(near_five(&flagged(b"elst", 0x0100_0000, &paused)), "version 1 with a pause");
+        // the second one is not there, whatever the bytes after it are
+        assert!(near(of(&with_edits(false, &table(b"elst", &[1, 100, u32::MAX, 0x1_0000, 4531, 5000, 0x1_0000]))), 2048.0));
+        // less than the delay of the decoder that is not there
+        assert!(near(of(&burst(true, Some(100))), 0.0));
+        assert!(near(of(&burst(true, None)), 4096.0));
+    }
+
+    #[test]
+    fn a_broken_index_is_no_edit_list() {
+        let file = burst(false, Some(5000));
+        let begin = file.windows(4).position(|bytes| bytes == b"moov").unwrap() - 4;
+        let index = &file[begin..begin + 600];
+        assert_eq!(edit_start(index), Some(5000));
+        for length in 0..index.len() {
+            let start = edit_start(&index[..length]);
+            assert!(start.is_none_or(|start| start == 5000), "{length}: {start:?}");
+        }
+        for at in 0..200 {
+            for byte in [0, 1, 7, 0x80, 0xff] {
+                let mut broken = index.to_vec();
+                broken[at] = byte;
+                edit_start(&broken);
+            }
+        }
+        let mut long = vec![0, 0, 0, 1];
+        long.extend_from_slice(b"free");
+        long.extend_from_slice(&u64::MAX.to_be_bytes());
+        for bytes in [&long[..], &[0; 100], &[0xff; 100], &[0, 0, 0, 8, 0, 0, 0, 0].repeat(50)] {
+            let noted = Arc::default();
+            let mut reader = Listening { inner: Box::new(std::io::Cursor::new(bytes.to_vec())), pos: 0, from: 0, index: Arc::clone(&noted) };
+            std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+            assert_eq!(edit_start(&noted.lock().unwrap()), None);
+        }
+
+        // however the bytes come, also behind a box of 8 bytes or one with a long size
+        let kind = begin;
+        let long_box = [&[0, 0, 0, 1][..], b"free", &20_u64.to_be_bytes(), &[0; 4]].concat();
+        for between in [&[][..], &atom(b"free", &[]), &atom(b"wide", &[]).repeat(3), &long_box] {
+            let file = [&file[..kind], between, &file[kind..]].concat();
+            for step in [1, 7, 8, 33, 4096] {
+                let noted = Arc::default();
+                let mut reader = Listening { inner: Box::new(std::io::Cursor::new(file.clone())), pos: 0, from: 0, index: Arc::clone(&noted) };
+                while std::io::Read::read(&mut reader, &mut vec![0; step]).unwrap() > 0 {}
+                assert_eq!(edit_start(&noted.lock().unwrap()), Some(5000), "{} bytes between, in steps of {step}", between.len());
+            }
+        }
     }
 
     #[test]
@@ -1227,7 +1568,8 @@ pub mod tests {
             true
         })
         .unwrap();
-        assert_eq!(lengths, [2048, 0].repeat(50));
+        // the first two of silence come before the song
+        assert_eq!(lengths, [[0, 0].repeat(2), [2048, 0].repeat(48)].concat());
     }
 
     #[test]

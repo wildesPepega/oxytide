@@ -1325,6 +1325,57 @@ mod tests {
         assert_eq!(values, [1; 1003]);
     }
 
+    /// The second at which the burst begins.
+    fn place_of_burst(name: &str, values: &[u8]) -> f64 {
+        let place = values.iter().position(|&v| v > value(0.1));
+        place.unwrap_or_else(|| panic!("{name}: no burst in {} values up to {:?}", values.len(), values.iter().max())) as f64 / PER_SECOND as f64
+    }
+
+    /// Files with a burst: their name, the file, and the second the burst belongs to.
+    fn bursts() -> Vec<(&'static str, Source, f64)> {
+        let place = |lead: u32, rate: f64| f64::from(101 * 1024 - lead) / rate;
+        let in_fragments = |is_he, edit| {
+            let [init, media @ ..] = audio::test_burst_in_fragments(is_he, edit).map(|part| audio::test_server(Arc::new(part), true).0);
+            let starts = vec![0.0, if is_he { 4.6 } else { 2.3 }];
+            Source::Segments { init, media: media.into(), starts }
+        };
+        vec![
+            ("AAC-LC", served(audio::test_burst(false, Some(5000))), place(5000, 44_100.0)),
+            ("AAC-LC without an edit list", served(audio::test_burst(false, None)), place(2048, 44_100.0)),
+            ("AAC-LC in fragments", in_fragments(false, Some(5000)), place(5000, 44_100.0)),
+            ("AAC-LC in fragments without an edit list", in_fragments(false, None), place(2048, 44_100.0)),
+            // the edit list counts at 44,100 Hz, and with the 481 frames by which a whole decoder is late
+            ("HE-AAC", served(audio::test_burst(true, Some(2 * (5000 + 481)))), place(5000, 22_050.0)),
+            ("HE-AAC without an edit list", served(audio::test_burst(true, None)), place(2048, 22_050.0)),
+            ("HE-AAC in fragments", in_fragments(true, Some(2 * (5000 + 481))), place(5000, 22_050.0)),
+            ("AAC-LC that begins at once", served(audio::test_burst(false, Some(0))), place(0, 44_100.0)),
+            ("FLAC", served(audio::test_flac(50, |frame| if (98_424..98_824).contains(&frame) { 16_000 } else { 0 })), 98_424.0 / 44_100.0),
+        ]
+    }
+
+    #[test]
+    fn a_loaded_waveform_begins_with_the_song_and_not_with_what_the_encoder_put_before_it() {
+        for (name, source, expected) in bursts() {
+            let (_, values) = done(load(source, 4.0));
+            let place = place_of_burst(name, &values);
+            assert!((place - expected).abs() <= 0.01, "{name}: at {place} and not at {expected}");
+        }
+    }
+
+    #[test]
+    fn what_is_heard_lies_where_the_loaded_waveform_has_it() {
+        for (name, source, expected) in bursts() {
+            for start_at in [0.0, 1.0] {
+                let mut heard = Envelope::default();
+                for (from, values) in audio::test_pieces(source.clone(), start_at, 44_100, true) {
+                    assert!(heard.put(from, &values), "{name} from {start_at}: a piece at {from}");
+                }
+                let place = place_of_burst(name, &heard.values);
+                assert!((place - expected).abs() <= 0.01, "{name} from {start_at}: at {place} and not at {expected}");
+            }
+        }
+    }
+
     #[test]
     fn a_saved_song_is_read_from_disk() {
         use crate::download::{crypto, Local};
