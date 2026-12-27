@@ -1355,7 +1355,7 @@ impl TidalClient {
 }
 
 /// Parse LRC-style lines (`[mm:ss.xx] text`).
-fn parse_synced_lyrics(text: &str) -> Vec<(f64, String)> {
+pub(crate) fn parse_synced_lyrics(text: &str) -> Vec<(f64, String)> {
     text.lines()
         .filter_map(|line| {
             let rest = line.trim().strip_prefix('[')?;

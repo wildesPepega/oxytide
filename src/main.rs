@@ -50,6 +50,8 @@ mod kwin;
 mod link;
 mod markdown;
 mod login;
+#[cfg_attr(not(test), expect(dead_code, reason = "nobody asks LRCLIB yet"))]
+mod lrclib;
 mod lyrics;
 mod manifest;
 mod lru;
