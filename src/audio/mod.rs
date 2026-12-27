@@ -41,7 +41,7 @@ pub fn warm(source: &Source) {
     }
 }
 #[cfg(test)]
-pub use decode::tests::{burst as test_burst, burst_in_fragments as test_burst_in_fragments, flac_of as test_flac, he_aac as test_he_aac, mp4 as test_mp4, pieces as test_pieces, wav as test_wav};
+pub use decode::tests::{burst as test_burst, burst_in_fragments as test_burst_in_fragments, flac_of as test_flac, he_aac as test_he_aac, mp4 as test_mp4, padded as test_padded, pieces as test_pieces, wav as test_wav};
 #[cfg(test)]
 pub use stream::tests::{break_off as test_broken_server, hush as test_silent_server, serve as test_server, NOBODY as TEST_NOBODY};
 use decode::Feed;
@@ -1492,8 +1492,9 @@ mod broken_stream_tests {
     /// A room says when a song is over by adding up the lengths that the engine tells.
     #[test]
     fn songs_that_follow_each_other_stay_with_the_clock_of_a_room() {
-        let low = || test_burst(true, Some(2 * (2500 + 481)));
-        let high = || test_burst(false, Some(5000));
+        // 434 frames follow a song at TIDAL
+        let low = || test_padded(true, 2 * (2500 + 481), 434, false);
+        let high = || test_padded(false, 5000, 434, false);
         let lossless = test_flac(50, |_| 0);
         for (name, files) in [("High", [high(), high(), high(), high()]), ("Low", [low(), low(), low(), low()]), ("Low, High, FLAC, Low", [low(), high(), lossless, low()])] {
             for fade in [0.0, 1.0] {
