@@ -260,6 +260,7 @@ struct Signal {
     rate: u32,
     channels: u16,
     bits: Option<u32>,
+    decoded_rate: u32,
     loudness: Option<crate::audio::Loudness>,
     out_rate: u32,
     out_format: String,
@@ -1220,6 +1221,7 @@ impl App {
                     rate,
                     channels,
                     bits,
+                    decoded_rate,
                     loudness,
                     out_rate,
                     out_format,
@@ -1265,7 +1267,7 @@ impl App {
                     self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
-                    self.now_signal = Some(Signal { codec, rate, channels, bits, loudness, out_rate, out_format });
+                    self.now_signal = Some(Signal { codec, rate, channels, bits, decoded_rate, loudness, out_rate, out_format });
                     // what the engine really does, not what was meant when the load was sent: a
                     // click on play/pause in between must not leave the button the wrong way round
                     self.playing = engine_playing;
@@ -7180,6 +7182,7 @@ mod tests {
                 rate: 44100,
                 channels: 2,
                 bits: None,
+                decoded_rate: 44100,
                 loudness: None,
                 out_rate: 44100,
                 out_format: String::new(),
@@ -8335,6 +8338,34 @@ mod tests {
         assert_eq!(human_bytes(1500), "2 kB");
         assert_eq!(human_bytes(320_000_000), "320 MB");
         assert_eq!(human_bytes(1_450_000_000), "1.4 GB");
+    }
+
+    #[test]
+    fn a_song_of_low_quality_is_no_bit_perfect_one() {
+        let mut test = test_app::TestApp::new(egui::vec2(1080.0, 2400.0));
+        (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Playback);
+        test.app.cfg.volume = 1.0;
+        test.app.cfg.normalize = false;
+        let mut wrong = Vec::new();
+        for (codec, rate, decoded_rate, out_rate, song, title, text) in [
+            (Some("MP4A.40.2"), 44_100, 44_100, 44_100, "AAC · 44.1 kHz · stereo", "Bit-perfect", "Oxytide hands the song on unchanged."),
+            (Some("MP4A.40.2"), 44_100, 44_100, 48_000, "AAC · 44.1 kHz · stereo", "Changed by Oxytide", "Converted from 44.1 kHz to 48 kHz."),
+            (Some("MP4A.40.5"), 44_100, 22_050, 44_100, "AAC · 44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
+            (Some("MP4A.40.5"), 44_100, 22_050, 48_000, "AAC · 44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 48 kHz."),
+            (Some("MP4A.40.29"), 44_100, 22_050, 44_100, "AAC · 44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
+            (None, 44_100, 22_050, 44_100, "44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
+            (Some("MP4A.40.5"), 22_050, 22_050, 44_100, "AAC · 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
+        ] {
+            test.app.now_signal = Some(Signal { codec: codec.map(str::to_string), rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
+            test.frame(vec![]);
+            let drawn = test.frame(vec![]);
+            for text in [song, title, text] {
+                if !drawn.contains(text) {
+                    wrong.push(format!("{codec:?} of {rate} Hz, decoded at {decoded_rate}, at {out_rate} Hz: no {text:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
