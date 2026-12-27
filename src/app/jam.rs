@@ -150,8 +150,7 @@ impl SavedQueue {
         app.duration = s.current.as_ref().map_or(0.0, |t| f64::from(t.duration));
         app.resume = resume;
         app.current = s.current;
-        app.position = s.position;
-        app.position_at = Instant::now();
+        app.place_at(s.position);
     }
 }
 
@@ -427,8 +426,7 @@ impl App {
 
     pub(super) fn jam_seek(&mut self, pos: f64) {
         if self.jam_current().is_some() {
-            self.position = pos;
-            self.position_at = Instant::now();
+            self.place_at(pos);
             self.jam_seek_current(pos);
         }
     }
@@ -718,8 +716,7 @@ impl App {
         self.finished = false;
         if let Some(pos) = paused_at {
             if self.loading.is_none() {
-                self.position = pos;
-                self.position_at = Instant::now();
+                self.place_at(pos);
             }
         }
     }
@@ -788,9 +785,14 @@ impl App {
                 }
             }
             Action::StartAt { at, pos } => {
-                self.audio.send(AudioCmd::StartAt { at: shifted(at, offset, true), pos });
+                let at = shifted(at, offset, true);
+                self.heard.plan(Some(at));
+                self.audio.send(AudioCmd::StartAt { at, pos });
             }
-            Action::Pause => self.audio.send(AudioCmd::Pause),
+            Action::Pause => {
+                self.heard.plan(None);
+                self.audio.send(AudioCmd::Pause);
+            }
             Action::Seek { pos } => {
                 // the deck is built anew: what was in the buffer is gone
                 if let Some(state) = &mut self.jam {
@@ -956,6 +958,24 @@ pub(super) mod tests {
     fn song_breaks_off(test: &mut TestApp, said: &Sender<AudioEv>, track_id: u64) {
         said.send(AudioEv::BrokeOff { track_id, at: 30.0, message: "Playback failed: gone".into(), is_saved: false, is_lost: true }).unwrap();
         (0..3).for_each(|_| drop(test.frame(vec![])));
+    }
+
+    #[test]
+    fn the_time_stands_until_the_planned_start_is_heard() {
+        for (is_taken_back, shown) in [(false, 40.0), (true, 40.3)] {
+            let (mut test, _ops) = in_jam(3);
+            let now = Instant::now();
+            test.app.heard.put(40.0);
+            test.app.heard.step(now, true);
+            test.app.jam_act(Action::StartAt { at: now + Duration::from_secs(1), pos: 40.0 });
+            if is_taken_back {
+                test.app.jam_act(Action::Pause);
+            }
+            test.app.heard.date(40.0, now);
+            test.app.heard.report(40.0, now);
+            let found = test.app.heard.step(now + Duration::from_millis(300), true);
+            assert!((found - shown).abs() < 1e-6, "{found}, taken back: {is_taken_back}");
+        }
     }
 
     #[test]

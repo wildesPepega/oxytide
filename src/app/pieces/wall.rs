@@ -1877,11 +1877,13 @@ mod tests {
     }
 
     #[test]
-    fn a_moving_wall_is_drawn_no_more_than_sixty_times_a_second() {
-        let mut test = flood(WINDOW);
-        let drawn = halfway(&mut test, 0.3);
-        let gap = drawn.repaint.as_secs_f32();
-        assert!((0.0166..0.04).contains(&gap), "{gap}");
+    fn a_moving_wall_is_drawn_as_often_as_the_screen_shows_it() {
+        for (motion, gaps) in [(Motion::Full, 0.0..0.001), (Motion::Calm, 0.0166..0.04)] {
+            let mut test = flood(WINDOW);
+            test.app.cfg.motion = motion;
+            let gap = halfway(&mut test, 0.3).repaint.as_secs_f32();
+            assert!(gaps.contains(&gap), "{motion:?}: {gap}");
+        }
     }
 
     #[test]

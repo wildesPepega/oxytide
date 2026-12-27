@@ -625,13 +625,13 @@ pub fn repaint_in(ctx: &egui::Context, after: Duration) {
 }
 
 /// The seconds since the last frame, for what moves at a speed of its own and is drawn with [`repaint_in`]:
-/// egui's `stable_dt` is always 1/60 there. A pause counts as one such frame, so that nothing jumps after it.
+/// egui's `stable_dt` is always one picture of the screen there. A pause counts as one such frame, so that nothing jumps after it.
 pub fn frame_time(ctx: &egui::Context) -> f32 {
     ctx.input(|input| if input.unstable_dt <= 0.1 { input.unstable_dt } else { input.predicted_dt })
 }
 
 /// The seconds since the last frame, for what glides to a goal, asks [`repaint_in`] for the next frame at once
-/// and rests in between. After a rest it is one frame of 1/60 s; egui's `stable_dt` is the whole rest if another
+/// and rests in between. After a rest it is one frame of the screen; egui's `stable_dt` is the whole rest if another
 /// thread woke the window. At most 0.2, because a window without focus may get a frame every 150 ms.
 pub fn glide_time(ctx: &egui::Context) -> f32 {
     let MovedAt(times) = ctx.data(|data| data.get_temp(moved_at_id())).unwrap_or_default();
