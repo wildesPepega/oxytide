@@ -191,13 +191,18 @@ inside becomes two words with the same times; parts without a space between
 them become one word that starts with the first part.
 
 **11. `lyricsfile` is read by a small reader of our own.** There is no YAML
-library in `Cargo.lock`, and a new dependency is not needed for one known
-shape. The reader knows block mappings, block sequences and scalars on one line
-(plain, single quoted, double quoted). It reads every text as the characters
-that stand there, so `No` and `1.0` stay text. Anything else (flow style,
-anchors, tags, folded or multi-line scalars inside a line) makes the record a
-record without word times. It never guesses. Cost if wrong: songs whose file is
-written in another style get no words, visible in the log.
+library in `Cargo.lock`, and a new dependency is not needed for the one shape
+that two known writers give it (see "LRCLIB"). The reader knows block mappings,
+block sequences, `[]` as the empty list and scalars (plain, single quoted,
+double quoted with the escapes of both writers). A value may go on over lines
+that are indented deeper than its map or list, folded as YAML says, because
+LRCGET folds at 80 columns: without that, one long line would cost a song all
+its words. Keys stay on one line. Block text (`|`, `>`) is skipped and counts
+as no value; only `plain` needs it, which is not read from here. The reader
+takes every text as the characters that stand there, so `No` and `1.0` stay
+text. Anything else (other flow style, anchors, tags, a second document) makes
+the record a record without word times. It never guesses. Cost if wrong: songs
+whose file is written in another style get no words, visible in the log.
 
 **12. No new dependency for the spectrum either.** `eq::fft` is a radix-2
 transform in the tree, and all frame sizes are powers of two.
@@ -244,6 +249,12 @@ https://lrclib.net/privacy, the server's code
   word's text carries its own trailing space. Unquoted words that YAML 1.1
   would read as something else hit 9 of 56 files in the tests. The meaning of
   `offset_ms` is unsettled and no file had it.
+- The server stores a published `lyricsfile` byte for byte as the client sent
+  it. LRCGET, the main client, writes it with the npm library `yaml` 2.x and its
+  default options (https://github.com/tranxuanthang/lrcget,
+  `src/utils/lyricsfile.js`): texts longer than 80 columns are folded, plain or
+  in either kind of quotes, and a line without words has `words: []`. Files the
+  server makes itself come from Rust's `serde_yaml`.
 
 Example with made-up text:
 

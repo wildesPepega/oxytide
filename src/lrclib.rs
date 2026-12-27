@@ -251,6 +251,24 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_lrcget_has_words() {
+        // Written by the library LRCGET uses, npm's `yaml` 2.8.3.
+        let written = include_str!("lrclib/lrcget.yaml");
+        let (lyrics, words) = with_words(written);
+        let lines = [
+            (1.0, "Seven wooden kettles sing below the attic stairs, and every one of them - so they say: is tuned to rain"),
+            (8.0, ""),
+            (9.0, "Seven wooden kettles sing below the attic stairs and nobody has ever learned - not one - to pour the tea"),
+            (22.0, "\"Paint the harbour yellow,\" said the cat, \"and paint it twice: once for luck, and once for Tuesday night\""),
+            (28.0, "Möhren und 雨の日 #1"),
+        ];
+        assert_eq!(lyrics.synced, lines.map(|(at, text)| (at, text.to_string())));
+        assert_eq!(words.starts.len(), 5 + 5 + 4 + 6);
+        assert_eq!(lyrics.word_times[4], [(28.0, 28.25), (28.25, 28.5), (28.5, 29.0), (29.0, 30.0)]);
+        assert_only_lines(&written.replace("\n      so they say", "\n   so they say"));
+    }
+
+    #[test]
     fn a_word_is_what_stands_between_spaces() {
         let (lyrics, words) = with_words(&file(&[
             line(1000, Some(3000), &[("la la ", 1000), ("oh", 2000)]),
@@ -533,7 +551,7 @@ mod tests {
 
     #[test]
     fn large_and_deep_files_do_no_harm() {
-        let signs = ["a", " ", "'", "''", "\"", "\\", "- ", "-", ": ", "a: ", ":", "#", " #", "|", "[", "\t", "\r", "ö"];
+        let signs = ["a", " ", "'", "''", "\"", "\\", "- ", "-", ": ", "a: ", ":", "#", " #", "|", "[", "\t", "\r", "ö", "\n", "a\n   ", "''\n   ", "\\\n   ", "\\ \n   ", "\n   #"];
         for sign in signs {
             for start in ["", "a: ", "a: '", "a: \"", "- ", "version: '1.0'\nlines:\n- text: "] {
                 let line = start.to_string() + &sign.repeat((512 * 1024 - start.len()) / sign.len());
