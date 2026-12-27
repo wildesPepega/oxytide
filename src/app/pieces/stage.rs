@@ -42,6 +42,10 @@ pub struct Stage {
     pub opens_on: Option<timeline::Wish>,
     /// What the queue button took the view away from.
     pub before_queue: Option<timeline::Wish>,
+    /// Where and when a click on a cover started its song.
+    pub started: Option<(Pos2, f64)>,
+    /// Where a click removed a song, until the pointer moves away.
+    pub removed_at: Option<Pos2>,
     /// Those covers in the last frame that had any.
     pub row: Vec<Shown>,
     pub ribbon: Ribbon,

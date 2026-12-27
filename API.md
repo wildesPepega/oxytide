@@ -526,7 +526,7 @@ The timeline has three zoom levels:
 - The mouse wheel over the timeline zooms between the levels, and turning it up zooms in. With Ctrl or Alt held it does nothing. Turned sideways, or with Shift held, it moves the row on *Queue*.
 - A click on the waveform jumps there. A click on another song plays it from that place. In a jam, the jump is for everyone.
 - Dragging goes through the queue, and the music jumps when you let go. On *Song* and *Lyrics* you pull the waveform along under the playhead. On *Queue* the playhead follows the mouse. Esc during a drag gives it up.
-- On *Queue* a click on a cover plays its song, and a click on the current one pauses. Pointing at another cover shows the title, the artist, in a jam who added the song, and a button that removes it. *Clear* removes every song to come.
+- On *Queue* a click on a cover plays its song, and a click on the current one pauses. Pointing at another cover shows the title, the artist, in a jam who added the song, and a button that removes it. A double-click plays the song too. The covers close up after a removal, so a click at the same place can remove the next song, but plays or pauses nothing until the pointer has moved. *Clear* removes every song to come.
 - Dragging the covers on *Queue* moves the row, as far as the 150th song to come. It stays there for four seconds after the pointer last moved over the view, then glides back.
 - The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. From the keyboard it opens the queue in the drawer, where Tab reaches every song.
 - On *Song* and *Lyrics* a click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.

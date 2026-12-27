@@ -300,16 +300,51 @@ impl App {
             let songs = if self.in_jam() { Vec::new() } else { self.queue.iter().map(|song| song.id).collect() };
             self.stage.press = is_on_row.then(|| Press { at, pointer: at.x, is_drag: false, on: target_at(last, at), songs });
         }
+        self.forget_removal(ui);
         let Some((resp, target)) = places.iter().find(|(resp, _)| resp.clicked()) else { return };
         let target = if resp.clicked_by(PointerButton::Primary) {
-            let Some(Press { on, songs, is_drag: false, .. }) = self.stage.press.take() else { return };
+            let Some(Press { at, on, songs, is_drag: false, .. }) = self.stage.press.take() else { return };
+            let time = ui.input(|input| input.time);
+            if self.is_double_click(ui, at, time) {
+                self.stage.started = Some((at, time));
+                return;
+            }
             // songs may have been added at the end
             let is_same_queue = songs.len() <= self.queue.len() && songs.iter().zip(&self.queue).all(|(id, song)| *id == song.id);
-            on.filter(|on| is_same_queue && places.iter().any(|(_, target)| target == on))
+            let on = on.filter(|on| is_same_queue && places.iter().any(|(_, target)| target == on));
+            let on = on.filter(|on| on.removes || self.stage.removed_at.is_none());
+            self.stage.started = on.filter(|on| !on.removes && !on.is_current).map(|_| (at, time));
+            if on.is_some_and(|on| on.removes) {
+                self.stage.removed_at = Some(at);
+            }
+            on
         } else {
             Some(*target)
         };
         self.wants.extend(target.and_then(|target| self.want_of(target)));
+    }
+
+    /// Whether a click started a song just before, there. By now another cover may have come to lie under it.
+    fn is_double_click(&self, ui: &egui::Ui, at: Pos2, time: f64) -> bool {
+        let (delay, slack) = ui.ctx().options(|options| (options.input_options.max_double_click_delay, options.input_options.max_click_dist));
+        self.stage.started.is_some_and(|(place, then)| time - then < delay && at.distance(place) <= slack)
+    }
+
+    /// The covers close up after a removal, so the next click there is not meant for what lies there then.
+    fn forget_removal(&mut self, ui: &egui::Ui) {
+        let Some(place) = self.stage.removed_at else { return };
+        let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
+        let is_gone = ui.input(|input| {
+            let moved = input.events.iter().any(|event| match event {
+                Event::PointerMoved(at) | Event::PointerButton { pos: at, .. } => at.distance(place) > slack,
+                Event::PointerGone => true,
+                _ => false,
+            });
+            moved || input.pointer.latest_pos().is_none_or(|at| at.distance(place) > slack)
+        });
+        if is_gone {
+            self.stage.removed_at = None;
+        }
     }
 
     fn want_of(&self, Target { index, id, entry, is_current, removes }: Target) -> Option<Want> {
@@ -1583,6 +1618,110 @@ mod tests {
                     assert_eq!(test.app.has_queue_level(), before, "{step}, open: {now_open}, frame {frame}");
                 }
             }
+        }
+    }
+
+    fn uneven_queue() -> TestApp {
+        let mut test = queue_of(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        for (song, length) in test.app.queue.iter_mut().zip([200, 200, 90, 400, 150, 320, 60, 240, 500, 100, 180, 300]) {
+            song.duration = length;
+        }
+        frames(&mut test, 400);
+        test
+    }
+
+    #[test]
+    fn a_double_click_on_a_cover_plays_it() {
+        for place in [0, 2, 3, 4, 5, 6] {
+            for clicks in [2, 3] {
+                for waits in [0, 1, 5, 12] {
+                    let mut test = uneven_queue();
+                    let (id, body) = bodies(&test)[place];
+                    let at = body.center();
+                    for _ in 0..clicks {
+                        test.frame(button(at, true));
+                        test.frame(button(at + vec2(2.0, 0.0), false));
+                        frames(&mut test, waits + 1);
+                    }
+                    assert_eq!((plays(&test), queue(&test).len()), ((id as usize - 1, id, true), 12), "{clicks} clicks, {waits} frames between");
+                    frames(&mut test, 400);
+                    let current = test.app.stage.drawn.iter().find(|(own, _)| *own == id).unwrap().1.body().center();
+                    test.click(current);
+                    assert!(!test.app.playing, "a later click pauses");
+                    test.click(current);
+                    assert!(test.app.playing, "it is no double-click after a pause");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_click_at_the_same_place_pauses() {
+        let mut test = queue_of(&[1, 2, 3, 4]);
+        let at = on_cover(&test, 0);
+        test.click(at);
+        assert_eq!(plays(&test), (0, 1, true));
+        frames(&mut test, 30);
+        test.click(at);
+        assert_eq!(plays(&test), (0, 1, false));
+    }
+
+    #[test]
+    fn a_removal_is_forgotten_when_the_view_opens_again() {
+        let mut test = queue_of(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let x = remover(&mut test, 3);
+        test.click(x);
+        assert_eq!(test.app.stage.removed_at, Some(x));
+        test.app.now_open = false;
+        frames(&mut test, 60);
+        test.app.now_open = true;
+        frames(&mut test, 60);
+        assert_eq!(test.app.stage.removed_at, None);
+    }
+
+    #[test]
+    fn a_quick_click_elsewhere_still_counts() {
+        let mut test = queue_of(&[1, 2, 3, 4]);
+        let (first, second) = (on_cover(&test, 2), on_cover(&test, 3));
+        test.frame(button(first, true));
+        test.frame(button(first, false));
+        assert_eq!(plays(&test).1, 3);
+        test.frame(button(second, true));
+        test.frame(button(second, false));
+        assert_eq!(plays(&test).1, 4);
+    }
+
+    #[test]
+    fn a_click_after_a_removal_only_removes() {
+        for place in 2..7 {
+            for waits in [0, 1, 10, 30, 120] {
+                let mut test = uneven_queue();
+                let x = remover(&mut test, place);
+                for _ in 0..4 {
+                    test.frame(button(x, true));
+                    test.frame(button(x + vec2(1.0, 1.0), false));
+                    frames(&mut test, waits + 1);
+                }
+                assert!((8..12).contains(&queue(&test).len()));
+                assert_eq!(plays(&test), (1, 2, true), "at {place}, {waits} frames between");
+                // from another place it plays again
+                frames(&mut test, 400);
+                let (id, body) = bodies(&test)[3];
+                test.click(body.center());
+                assert_eq!((plays(&test).1, plays(&test).2), (id, true));
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_that_comes_to_lie_under_the_pointer_still_removes() {
+        let mut test = queue_of(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let x = remover(&mut test, 3);
+        for left in [11, 10, 9] {
+            test.frame(button(x, true));
+            test.frame(button(x, false));
+            frames(&mut test, 400);
+            assert_eq!((queue(&test).len(), plays(&test)), (left, (1, 2, true)));
         }
     }
 

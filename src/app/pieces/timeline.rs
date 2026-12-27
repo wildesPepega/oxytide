@@ -231,6 +231,7 @@ impl App {
             }
             None => {
                 self.end_drag();
+                self.stage.removed_at = None;
                 self.stage.view.open(opens_on.unwrap_or_default(), zooms);
             }
         }
