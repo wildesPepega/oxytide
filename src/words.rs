@@ -28,6 +28,8 @@ const HELD_BACK: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tidal {
     NotYet,
+    /// The request failed, so what TIDAL has is not known.
+    Failed,
     Nothing,
     Text,
     Lines,

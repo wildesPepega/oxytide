@@ -427,7 +427,7 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 let _ = ev.send(Ev::AlbumMeta { id, meta });
             }
             Cmd::LoadTrackInfo { track_id } => {
-                let _ = ev.send(Ev::Lyrics { track_id, lyrics: lyrics() });
+                let _ = ev.send(Ev::Lyrics { track_id, lyrics: Some(lyrics()) });
                 let _ = ev.send(Ev::Credits { track_id, groups: credits() });
             }
             Cmd::WordLyrics { track_id, .. } => {

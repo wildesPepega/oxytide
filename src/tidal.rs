@@ -118,9 +118,19 @@ pub fn is_session_expired(error: &anyhow::Error) -> bool {
 #[error("refused by TIDAL")]
 pub struct Refused(pub u16);
 
+/// TIDAL answered 404. The status, because a message holds the address and with it the id.
+#[derive(Debug, thiserror::Error)]
+#[error("not found at TIDAL")]
+struct Missing;
+
+fn is_missing(error: &anyhow::Error) -> bool {
+    error.chain().any(<dyn std::error::Error + 'static>::is::<Missing>)
+}
+
 fn failed(status: reqwest::StatusCode, message: String) -> anyhow::Error {
     match status.as_u16() {
         refused @ (403 | 429) => anyhow::Error::new(Refused(refused)).context(message),
+        404 => anyhow::Error::new(Missing).context(message),
         _ => anyhow!(message),
     }
 }
@@ -996,7 +1006,7 @@ impl TidalClient {
             .await
         {
             Ok(v) => v,
-            Err(e) if e.to_string().contains("404") => return Ok(Lyrics::default()),
+            Err(e) if is_missing(&e) => return Ok(Lyrics::default()),
             Err(e) => return Err(e),
         };
         let plain = value.get("lyrics").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1015,7 +1025,7 @@ impl TidalClient {
             .await
         {
             Ok(v) => v,
-            Err(e) if e.to_string().contains("404") => return Ok(Vec::new()),
+            Err(e) if is_missing(&e) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         Ok(value
@@ -1671,6 +1681,23 @@ mod waveform_tests {
             assert_eq!(error.to_string(), format!("HTTP {name} for {url}: {body}"));
             assert!(!is_session_expired(&error) && !crate::net::is_offline(&error));
             assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod lyrics_tests {
+    use super::test_server::{client, serve};
+    use super::*;
+
+    #[test]
+    fn only_a_404_means_that_a_song_has_no_lyrics() {
+        for (status, is_none) in [(404, true), (500, false)] {
+            let (address, _) = serve(move |_| (status, "{}".into()));
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            // the id is in the address and so in every message of a failure
+            let lyrics = runtime.block_on(client(&address).lyrics(140404));
+            assert_eq!(lyrics.ok(), is_none.then(Lyrics::default), "{status}");
         }
     }
 }

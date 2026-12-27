@@ -234,7 +234,8 @@ pub enum Ev {
     },
     Lyrics {
         track_id: u64,
-        lyrics: Lyrics,
+        /// `None`: the request failed.
+        lyrics: Option<Lyrics>,
     },
     WordLyrics {
         track_id: u64,
@@ -778,10 +779,8 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             let _ = ev.send(Ev::DownloadStream { track_id, info });
         }
         Cmd::LoadTrackInfo { track_id } => {
-            let lyrics = client.lyrics(track_id).await.unwrap_or_else(|e| {
-                log::warn!("lyrics failed: {}", crate::http::describe(&e));
-                Lyrics::default()
-            });
+            let lyrics = client.lyrics(track_id).await;
+            let lyrics = lyrics.inspect_err(|e| log::warn!("lyrics failed: {}", crate::http::describe(e))).ok();
             let _ = ev.send(Ev::Lyrics { track_id, lyrics });
             let groups = client.credits(track_id).await.unwrap_or_else(|e| {
                 log::warn!("credits failed: {}", crate::http::describe(&e));
@@ -1364,6 +1363,24 @@ mod failure_tests {
         };
         assert!(matches!(&told(anyhow::anyhow!("no route"))[..], [Ev::TracksFailed { uuid, message }] if uuid == "a" && message == "no route"));
         assert!(matches!(&told(crate::tidal::SessionExpired.into())[..], [Ev::SessionExpired]));
+    }
+}
+
+#[cfg(test)]
+mod lyrics_tests {
+    use super::{read_only, Cmd, Ev, Prepared};
+    use crate::tidal::test_server::{client, serve};
+
+    #[test]
+    fn a_failed_lyrics_request_says_so() {
+        for (status, is_answer) in [(200, true), (404, true), (500, false)] {
+            let (address, _) = serve(move |_| (status, "{}".into()));
+            let (sender, events) = std::sync::mpsc::channel();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(read_only(client(&address), Cmd::LoadTrackInfo { track_id: 7 }, sender, &Prepared::default()));
+            let told = events.try_iter().find_map(|ev| if let Ev::Lyrics { lyrics, .. } = ev { Some(lyrics.is_some()) } else { None });
+            assert_eq!(told, Some(is_answer), "{status}");
+        }
     }
 }
 

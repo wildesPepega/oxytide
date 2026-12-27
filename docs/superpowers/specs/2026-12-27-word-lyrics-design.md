@@ -113,7 +113,9 @@ Each with its reason, and what it costs if it is wrong.
 lyrics.** The app asks about the current song only once it has played in this
 run, while a view that needs its lyrics is open, and either its curve is there,
 or TIDAL has answered that it has no lyrics and the song began to play at least
-two seconds ago. A pause after that changes nothing. A song that is there
+two seconds ago. A request that failed is no such answer. The song then shows as
+one without lyrics, only its curve lets it be asked about, and no lines of
+LRCLIB stand in for TIDAL's without the check. A pause after that changes nothing. A song that is there
 paused after the start is not asked about before its first play. Such a view is
 one that calls `load_track_info` in the frame: a detail view with a timeline on
 any level (the words have to be there when the user goes on to the Lyrics

@@ -91,8 +91,15 @@ impl App {
         self.uses_lrclib(song) && !self.offline && !self.window_hidden && self.sight != Sight::Hidden
     }
 
+    fn tidal(&self) -> Tidal {
+        match &self.tidal_lyrics {
+            Some(_) if self.has_tidal_failed => Tidal::Failed,
+            answer => Tidal::of(answer.as_ref()),
+        }
+    }
+
     fn ask_lrclib(&mut self, song: u64) {
-        let tidal = Tidal::of(self.tidal_lyrics.as_ref().filter(|_| self.info_for == Some(song)));
+        let tidal = if self.info_for == Some(song) { self.tidal() } else { Tidal::NotYet };
         if !(self.may_name_to_lrclib(song) && self.words.may_ask(song, tidal)) {
             return;
         }
@@ -104,7 +111,7 @@ impl App {
 
     /// For the song that `tidal_lyrics` belong to.
     fn wanted_lyrics(&self, song: u64) -> Option<(u64, Shown)> {
-        let tidal = Tidal::of(self.tidal_lyrics.as_ref());
+        let tidal = self.tidal();
         match if self.uses_lrclib(song) { self.words.choose(song, tidal) } else { Shown::Tidal } {
             Shown::Wait => self.shown,
             Shown::Tidal if tidal == Tidal::NotYet => None,
@@ -141,7 +148,14 @@ impl App {
         self.toast(format!("LRCLIB lyrics {} for this song", if is_on { "on" } else { "off" }));
     }
 
-    pub(in crate::app) fn tidal_lyrics_arrived(&mut self, lyrics: Lyrics) {
+    /// `None`: the request failed. The song then shows as one without lyrics, but is not taken for one.
+    pub(in crate::app) fn tidal_lyrics_arrived(&mut self, answer: Option<Lyrics>) {
+        // a failure takes the place of nothing that TIDAL has said
+        if answer.is_none() && self.tidal_lyrics.is_some() {
+            return;
+        }
+        self.has_tidal_failed = answer.is_none();
+        let lyrics = answer.unwrap_or_default();
         // the same once more would fade out and in for nothing
         if self.tidal_lyrics.as_ref() == Some(&lyrics) {
             return;
@@ -208,7 +222,12 @@ mod tests {
     }
 
     fn tidal_answers(test: &mut TestApp, track_id: u64, lyrics: Lyrics) {
-        test.events.send(Ev::Lyrics { track_id, lyrics }).unwrap();
+        test.events.send(Ev::Lyrics { track_id, lyrics: Some(lyrics) }).unwrap();
+        test.frame(vec![]);
+    }
+
+    fn tidal_fails(test: &mut TestApp, track_id: u64) {
+        test.events.send(Ev::Lyrics { track_id, lyrics: None }).unwrap();
         test.frame(vec![]);
     }
 
@@ -522,15 +541,75 @@ mod tests {
         assert_eq!(told(&mut test), [Some(2)]);
     }
 
-    /// Glass with its lyrics column open, for a song without lyrics at TIDAL.
-    fn without_lyrics() -> TestApp {
+    /// Glass with its lyrics column open. TIDAL has not answered for the song.
+    fn waiting_for_tidal() -> TestApp {
         let mut test = glass();
         (test.app.now_open, test.app.cfg.word_lyrics, test.app.playing) = (true, true, true);
         test.app.current = Some(short(2));
         test.frame(vec![]);
+        test
+    }
+
+    /// As above, for a song without lyrics at TIDAL.
+    fn without_lyrics() -> TestApp {
+        let mut test = waiting_for_tidal();
         tidal_answers(&mut test, 2, Lyrics::default());
         assert!(told(&mut test).is_empty());
         test
+    }
+
+    #[test]
+    fn a_failed_request_at_tidal_is_not_a_song_without_lyrics() {
+        let mut test = waiting_for_tidal();
+        tidal_fails(&mut test, 2);
+        for _ in 0..10 {
+            pass(&mut test, 1.0);
+        }
+        assert!(told(&mut test).is_empty());
+        assert!(test.frame(vec![]).contains("No lyrics available"));
+        tidal_answers(&mut test, 2, Lyrics::default());
+        test.frame(vec![]);
+        assert_eq!(told(&mut test), [Some(2)], "now it is known");
+    }
+
+    #[test]
+    fn a_saved_song_that_starts_offline_is_not_named_once_the_connection_is_back() {
+        let mut test = waiting_for_tidal();
+        test.app.offline = true;
+        tidal_fails(&mut test, 2);
+        for _ in 0..5 {
+            pass(&mut test, 1.0);
+        }
+        test.app.offline = false;
+        for _ in 0..10 {
+            pass(&mut test, 1.0);
+        }
+        assert!(told(&mut test).is_empty());
+    }
+
+    #[test]
+    fn a_heard_song_is_asked_about_although_tidal_failed() {
+        for (what, answer, has_words) in [("lines", with_lines(), false), ("words that fit", with_words(true), true)] {
+            let (mut test, _) = listening();
+            (test.app.cfg.word_lyrics, test.app.cfg.repeat) = (true, RepeatMode::One);
+            tidal_fails(&mut test, 2);
+            know(&mut test, 2);
+            pass(&mut test, 5.0);
+            test.app.words.put_curve(2, curve());
+            test.frame(vec![]);
+            assert_eq!(told(&mut test), [Some(2)], "{what}");
+            lrclib_answers(&mut test, 2, answer);
+            assert_eq!(has_word_times(&test), has_words, "{what}");
+            assert_eq!(line(&test) == "no line", !has_words, "lines that nothing vouches for do not stand in: {what}");
+        }
+    }
+
+    #[test]
+    fn a_failure_after_an_answer_takes_nothing_away() {
+        let (mut test, _) = begun();
+        tidal_fails(&mut test, 2);
+        fade_through(&mut test);
+        assert_eq!(line(&test), "Of TIDAL");
     }
 
     #[test]
@@ -953,7 +1032,7 @@ mod tests {
             });
             for frame in 0..60 {
                 if frame == 5 {
-                    pair.iter().for_each(|test| test.events.send(Ev::Lyrics { track_id: 2, lyrics: of_tidal() }).unwrap());
+                    pair.iter().for_each(|test| test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(of_tidal()) }).unwrap());
                 }
                 if frame == 30 && what != "glass" {
                     pair.iter_mut().for_each(|test| { hear(test, 2); test.app.words.note_playing(2); });

@@ -871,7 +871,7 @@ pub mod tests {
     fn lyrics_that_come_again_replace_the_first_ones() {
         let send = |test: &mut TestApp, lines: &[(f64, &str)]| {
             let synced = lines.iter().map(|&(at, line)| (at, line.into())).collect();
-            test.events.send(Ev::Lyrics { track_id: 2, lyrics: Lyrics { synced, ..Lyrics::default() } }).unwrap();
+            test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(Lyrics { synced, ..Lyrics::default() }) }).unwrap();
         };
         let mut test = sung();
         test.app.lyrics = None;
@@ -1038,7 +1038,7 @@ pub mod tests {
 
     fn answer(test: &mut TestApp, synced: &[(f64, &str)], plain: &str) {
         let lyrics = Lyrics { word_times: Vec::new(), plain: plain.into(), synced: synced.iter().map(|(at, line)| (*at, (*line).into())).collect() };
-        test.events.send(Ev::Lyrics { track_id: 2, lyrics }).unwrap();
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(lyrics) }).unwrap();
         test.frame(vec![]);
         test.frame(vec![]);
     }

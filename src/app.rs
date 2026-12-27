@@ -507,6 +507,8 @@ pub struct App {
     lyrics_needed: Option<(u64, pieces::Reader)>,
     /// What TIDAL has answered for `info_for`.
     tidal_lyrics: Option<Lyrics>,
+    /// The request failed, and `tidal_lyrics` are empty for that reason.
+    has_tidal_failed: bool,
     words: crate::words::Book,
     /// The song that `lyrics` belong to, and whose they are. `None` as long as there are none.
     shown: Option<(u64, crate::words::Shown)>,
@@ -788,6 +790,7 @@ impl App {
             info_for: None,
             lyrics_needed: None,
             tidal_lyrics: None,
+            has_tidal_failed: false,
             words: crate::words::Book::default(),
             shown: None,
             lyrics: None,

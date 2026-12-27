@@ -761,7 +761,7 @@ pub mod tests {
     }
 
     fn answer(test: &mut TestApp, track_id: u64, lyrics: Lyrics) {
-        test.events.send(Ev::Lyrics { track_id, lyrics }).unwrap();
+        test.events.send(Ev::Lyrics { track_id, lyrics: Some(lyrics) }).unwrap();
         test.frame(vec![]);
     }
 
@@ -1796,7 +1796,7 @@ pub mod tests {
     }
 
     fn tidal_answers_again(test: &mut TestApp) {
-        test.events.send(Ev::Lyrics { track_id: 2, lyrics: of_tidal("b") }).unwrap();
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(of_tidal("b")) }).unwrap();
     }
 
     /// The strongest lyrics that were painted: 1 for the sung ones at rest, 0 without any.
@@ -1924,7 +1924,7 @@ pub mod tests {
             frames(&mut test, 7);
             play(&mut test, 3);
             let mut seen = vec![text_opacity(&test.frame(vec![]))];
-            test.events.send(Ev::Lyrics { track_id: 3, lyrics: of_tidal("") }).unwrap();
+            test.events.send(Ev::Lyrics { track_id: 3, lyrics: Some(of_tidal("")) }).unwrap();
             seen.extend((0..60).map(|_| text_opacity(&test.frame(vec![]))));
             seen
         });
@@ -1936,7 +1936,7 @@ pub mod tests {
     fn the_same_lines_again_change_nothing() {
         let mut test = showing_tidal(Level::Lyrics);
         let rev = test.app.lyrics_rev;
-        test.events.send(Ev::Lyrics { track_id: 2, lyrics: of_tidal("") }).unwrap();
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(of_tidal("")) }).unwrap();
         for _ in 0..30 {
             assert_eq!(text_opacity(&test.frame(vec![])), 1.0);
         }

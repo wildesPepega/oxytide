@@ -748,7 +748,7 @@ mod tests {
     /// LRCLIB's lyrics are shown for song 2.
     fn show_lrclib(test: &mut TestApp) {
         (test.app.cfg.word_lyrics, test.app.info_for) = (true, Some(2));
-        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Lyrics::default() }).unwrap();
+        test.events.send(Ev::Lyrics { track_id: 2, lyrics: Some(Lyrics::default()) }).unwrap();
         test.events.send(Ev::WordLyrics { track_id: 2, answer: with_lines() }).unwrap();
         settled(test);
         assert!(test.app.lyrics.as_ref().is_some_and(|lyrics| lyrics.synced[0].1 == "Of LRCLIB"));
