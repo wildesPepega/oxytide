@@ -119,7 +119,7 @@ impl App {
         if !self.waveforms.is_settled() {
             return None;
         }
-        let may_ask_now = self.waveforms.may_ask() && !self.offline;
+        let may_ask_now = self.waveforms.may_ask() && !self.offline && !self.is_elsewhere;
         for (song, may_ask) in self.waveform_songs() {
             let seconds = f64::from(song.duration);
             if self.envelopes.has_whole(song.id) || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
@@ -206,6 +206,28 @@ mod tests {
     fn fail(test: &mut TestApp, track_id: u64, is_refused: bool, is_lost: bool) {
         test.events.send(Ev::EnvelopeFailed { track_id, is_refused, is_lost }).unwrap();
         test.frame(vec![]);
+    }
+
+    #[test]
+    fn another_device_is_no_fault_of_the_waveform() {
+        let (mut test, _said) = settled();
+        assert_eq!(asked(&mut test), [2]);
+        // right after a claim: the refusal can be from before it
+        test.app.note_claim();
+        test.events.send(Ev::NoRight { track_id: 2, purpose: crate::net::Purpose::Waveform }).unwrap();
+        test.frame(vec![]);
+        assert!(asked(&mut test).is_empty());
+        pass(&mut test, 3600.0);
+        assert_eq!(asked(&mut test), [2], "neither the song nor the others are marked");
+        // and long after it
+        test.app.claimed_at = None;
+        test.events.send(Ev::NoRight { track_id: 2, purpose: crate::net::Purpose::Waveform }).unwrap();
+        test.frame(vec![]);
+        pass(&mut test, 3600.0);
+        assert!(asked(&mut test).is_empty());
+        test.app.note_claim();
+        test.frame(vec![]);
+        assert_eq!(asked(&mut test), [2]);
     }
 
     /// A song of the length they all have, and how often it was fetched.

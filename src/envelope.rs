@@ -535,6 +535,13 @@ impl Waveforms {
         self.quiet_until = Some(self.now() + BUSY);
     }
 
+    /// Another device plays: that is no fault of the song.
+    pub fn not_allowed(&mut self, song: u64) {
+        if self.take_asked(song).is_some() {
+            self.ask_later();
+        }
+    }
+
     /// The request that this answers.
     fn take_asked(&mut self, song: u64) -> Option<Asked> {
         self.asked.take_if(|asked| asked.song == song)

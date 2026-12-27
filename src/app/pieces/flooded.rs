@@ -820,7 +820,7 @@ mod tests {
     fn a_song_that_starts_again_starts_at_the_edge() {
         type Start = fn(&mut App);
         let starts: [(&str, Start); 2] = [
-            ("by the user", App::start_current),
+            ("by the user", |app| app.start_current(crate::app::elsewhere::By::Hand)),
             ("by the player", |app| {
                 app.audio = Audio::that_says(AudioEv::Started {
                     track: Box::new(song(2)),
