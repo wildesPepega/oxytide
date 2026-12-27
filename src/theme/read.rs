@@ -78,6 +78,10 @@ impl Design {
         [&self.main, &self.detail].iter().any(|view| view.background == Background::Cover)
     }
 
+    pub fn has_relief(&self) -> bool {
+        self.detail.has(&|piece| piece.element == Element::Relief)
+    }
+
     pub fn has_cover_effects(&self) -> bool {
         self.detail.has(&|piece| matches!(piece.options, Options::Cover { effects: true, .. }))
     }

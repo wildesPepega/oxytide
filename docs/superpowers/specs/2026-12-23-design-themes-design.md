@@ -176,6 +176,8 @@ of its place on the cover. Its height comes from three things: a small base, the
 bass running outwards from the centre as rings over 0.77 seconds, and one of
 eight frequency bands picked by the block's brightness. When paused, the blocks
 sink and the cover stands up flat. A click on the relief plays or pauses.
+*Settings → Appearance → Cover → Cover moves with the music* (on by default)
+keeps the cover flat when it is turned off.
 Neighbouring songs of the queue stand left and right of it, mostly outside the
 window.
 

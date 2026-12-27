@@ -49,6 +49,9 @@ pub struct Settings {
     /// Load a small stream of the current song and the next one, to draw their loudness ahead of the music.
     #[serde(deserialize_with = "or_on")]
     pub whole_waveform: bool,
+    /// The cover of the full-screen player rises in blocks with the music.
+    #[serde(deserialize_with = "or_on")]
+    pub cover_relief: bool,
     /// A mirror image below the cover in the full-screen player.
     pub cover_reflection: bool,
     /// A rainbow foil sheen on the cover that follows the mouse.
@@ -248,6 +251,7 @@ impl Default for Settings {
             theme: String::new(),
             motion: Motion::Full,
             whole_waveform: true,
+            cover_relief: true,
             cover_reflection: true,
             cover_holo: true,
             fluid_backdrop: false,
