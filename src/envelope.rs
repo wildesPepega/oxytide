@@ -1664,6 +1664,20 @@ mod tests {
     }
 
     #[test]
+    fn what_still_downloads_has_not_arrived() {
+        let file = audio::test_wav(30, 300.0);
+        let (url, ..) = audio::test_silent_server(Some((file.len(), file[..file.len() / 2].to_vec())));
+        let mut loader = Loader::default();
+        loader.load(7, Source::File(url), None, 30.0, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !loader.run.as_ref().unwrap().reads.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "no packet came");
+            std::thread::yield_now();
+        }
+        assert!(!loader.has_arrived());
+    }
+
+    #[test]
     fn what_has_arrived_is_not_fetched_again() {
         // its index is at its end, so the first try reads all of it for nothing
         let (url, requests) = audio::test_server(Arc::new(audio::test_mp4(3000, 3200, true, true)), true);

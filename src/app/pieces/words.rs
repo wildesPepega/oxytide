@@ -914,6 +914,25 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_asked_in_the_frame_after_signing_out() {
+        // the main window has Flood's sung line, which stays open without a user, unlike the detail view
+        for (signs_out, wanted) in [(false, &[Some(2)][..]), (true, &[])] {
+            let mut test = flood(WINDOW);
+            (test.app.cfg.word_lyrics, test.app.playing) = (true, true);
+            test.app.current = Some(short(2));
+            test.frame(vec![]);
+            tidal_answers(&mut test, 2, Lyrics::default());
+            pass(&mut test, 1.9);
+            assert!(told(&mut test).is_empty());
+            if signs_out {
+                test.app.user = None;
+            }
+            pass(&mut test, 0.1);
+            assert_eq!(told(&mut test), wanted, "signs out: {signs_out}");
+        }
+    }
+
+    #[test]
     fn a_request_that_the_network_does_not_take_does_not_count() {
         let mut test = ready();
         test.commands.close();
