@@ -61,11 +61,13 @@ impl App {
 
     fn take_waveform(&mut self) {
         if let Some(Arrived { song, envelope, onsets }) = self.waveforms.take(self.offline) {
-            if let Some(curve) = onsets.filter(|_| self.uses_lrclib(song)) {
-                self.words.put_curve(song, curve);
-            }
-            if self.envelopes.has_whole(song) {
-                self.waveforms.note_loaded_again(song);
+            if self.uses_lrclib(song) {
+                if self.envelopes.has_whole(song) {
+                    self.waveforms.note_loaded_again(song);
+                }
+                if let Some(curve) = onsets {
+                    self.words.put_curve(song, curve);
+                }
             }
             self.envelopes.set_whole(song, envelope);
             if !self.stage.waves.contains_key(&song) {

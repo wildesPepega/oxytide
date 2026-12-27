@@ -551,6 +551,11 @@ impl Waveforms {
         self.past.entry(song).or_default().was_loaded_again = true;
     }
 
+    /// Every song may be loaded once more again.
+    pub fn forget_loaded_again(&mut self) {
+        self.past.values_mut().for_each(|past| past.was_loaded_again = false);
+    }
+
     pub fn may_ask(&self) -> bool {
         self.refusals < 2 && self.has_passed(self.quiet_until)
     }

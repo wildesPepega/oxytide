@@ -113,6 +113,16 @@ impl App {
         self.current.as_ref().map(|current| current.id).filter(|current| *current == song)
     }
 
+    /// The setting, for all songs.
+    pub(in crate::app) fn switch_lrclib(&mut self, is_on: bool) {
+        self.cfg.word_lyrics = is_on;
+        if !is_on {
+            self.words.clear();
+            self.waveforms.forget_loaded_again();
+        }
+        self.touch();
+    }
+
     pub(in crate::app) fn set_word_lyrics(&mut self, song: u64, is_on: bool) {
         self.cfg.set_word_lyrics(song, is_on);
         self.touch();
@@ -333,21 +343,67 @@ mod tests {
         sound
     }
 
+    const STARTS: [f64; 9] = [0.31, 0.52, 0.83, 1.04, 1.42, 1.61, 1.99, 2.31, 2.55];
+
+    /// Words for the sound of `beats(&STARTS)`, this many seconds late.
+    fn words_of_beats(late: f64) -> Answer {
+        let starts = STARTS.map(|start| start + late);
+        let synced = vec![(starts[0], "Word".into())];
+        let word_times = vec![starts.map(|start| (start, start + 0.1)).into()];
+        let words = Words { starts: starts.into(), short_gaps: 0.0 };
+        Answer::Found(Box::new(Record { lyrics: Lyrics { plain: String::new(), synced, word_times }, words: Some(words) }))
+    }
+
     #[test]
     fn the_sound_that_was_loaded_decides() {
-        const STARTS: [f64; 9] = [0.31, 0.52, 0.83, 1.04, 1.42, 1.61, 1.99, 2.31, 2.55];
         for (late, wanted) in [(0.0, "Word"), (0.12, "Of TIDAL")] {
             let (mut test, _) = begun();
             pass(&mut test, 2.0);
             answer(&mut test, 2, &test_server(Arc::new(beats(&STARTS)), true).0);
             until_idle(&mut test);
-            let starts = STARTS.map(|start| start + late);
-            let synced = vec![(starts[0], "Word".into())];
-            let word_times = vec![starts.map(|start| (start, start + 0.1)).into()];
-            let words = Words { starts: starts.into(), short_gaps: 0.0 };
-            lrclib_answers(&mut test, 2, Answer::Found(Box::new(Record { lyrics: Lyrics { plain: String::new(), synced, word_times }, words: Some(words) })));
+            lrclib_answers(&mut test, 2, words_of_beats(late));
             assert_eq!(line(&test), wanted, "{late} s late");
         }
+    }
+
+    /// How often a waveform was asked for since the last call.
+    fn streams(test: &mut TestApp) -> usize {
+        std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::ResolveEnvelope { .. })).count()
+    }
+
+    #[test]
+    fn the_words_come_back_each_time_the_setting_is_switched_on() {
+        let (mut test, _) = begun();
+        let (url, _) = test_server(Arc::new(beats(&STARTS)), true);
+        for round in 0..4 {
+            pass(&mut test, 20.0);
+            assert_eq!(streams(&mut test), 1, "round {round}");
+            answer(&mut test, 2, &url);
+            until_idle(&mut test);
+            test.frame(vec![]);
+            assert_eq!(told(&mut test), [Some(2)], "round {round}");
+            lrclib_answers(&mut test, 2, words_of_beats(0.0));
+            assert_eq!(line(&test), "Word", "round {round}");
+            test.app.switch_lrclib(false);
+            test.frame(vec![]);
+            assert_eq!(line(&test), "Of TIDAL", "round {round}");
+            test.app.switch_lrclib(true);
+        }
+    }
+
+    #[test]
+    fn a_waveform_that_comes_while_the_setting_is_off_does_not_count() {
+        let (mut test, _) = begun();
+        know(&mut test, 2);
+        pass(&mut test, 2.0);
+        assert_eq!(streams(&mut test), 1);
+        answer(&mut test, 2, &test_server(Arc::new(wav()), true).0);
+        assert!(test.app.waveforms.loads().is_some());
+        test.app.switch_lrclib(false);
+        until_idle(&mut test);
+        test.app.switch_lrclib(true);
+        pass(&mut test, 20.0);
+        assert_eq!(streams(&mut test), 1);
     }
 
     /// Song 3 comes after song 2, and its waveform and curve were loaded ahead.
@@ -672,7 +728,6 @@ mod tests {
         answer(&mut test, 2, &url);
         until_idle(&mut test);
         pass(&mut test, 100.0);
-        let streams = |test: &mut TestApp| std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::ResolveEnvelope { .. })).count();
         assert_eq!(streams(&mut test), 1);
         let once = fetched.load(std::sync::atomic::Ordering::SeqCst);
 
@@ -684,10 +739,7 @@ mod tests {
         until_idle(&mut test);
         assert!(test.app.words.has_curve(2) && fetched.load(std::sync::atomic::Ordering::SeqCst) == 2 * once);
 
-        test.app.cfg.word_lyrics = false;
         test.app.words.clear();
-        test.frame(vec![]);
-        test.app.cfg.word_lyrics = true;
         for _ in 0..100 {
             pass(&mut test, 1.0);
         }
