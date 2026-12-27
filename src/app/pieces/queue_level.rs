@@ -7,6 +7,7 @@ use eframe::egui::{
     Sense, TextureId, Vec2,
 };
 
+use super::drawer::Drawer;
 use super::stage::Scene;
 use super::timeline::{lay_out, pressed_at, Inks, BESIDE_PLAYHEAD, HALF, NOTCH, REACH, TIME};
 use super::Want;
@@ -253,6 +254,9 @@ impl App {
         if let Some((place, (resp, _))) = pointed.zip(places.last().cloned()) {
             let remover = self.touch_pointed(ui, ground.rect, &mut row[place], &songs[place], resp);
             places.extend(remover.map(|resp| (resp, Target { removes: true, ..row[place].target })));
+        } else if let Some((resp, target)) = places.iter().find(|(resp, _)| resp.has_focus()) {
+            let song = row.iter().position(|shown| shown.target == *target).map(|place| &songs[place]);
+            song.into_iter().for_each(|song| resp.show_tooltip_text(self.song_hint(song, target.index)));
         }
         let last = std::mem::replace(&mut self.stage.row, row);
         self.take_press(ui, ground, &last, &places);
@@ -272,13 +276,17 @@ impl App {
         let remover = remover.flatten();
         remover.iter().chain([&resp]).for_each(ui::pointer_on_hover);
         if resp.hovered() {
-            let mut text = format!("{} · {}", song.title, song.artist_name());
-            if let Some(name) = self.jam_added_by(index) {
-                text += &format!("\nadded by {name}");
-            }
-            resp.on_hover_text(text);
+            resp.on_hover_text(self.song_hint(song, index));
         }
         remover
+    }
+
+    fn song_hint(&self, song: &Track, index: usize) -> String {
+        let mut text = format!("{} · {}", song.title, song.artist_name());
+        if let Some(name) = self.jam_added_by(index) {
+            text += &format!("\nadded by {name}");
+        }
+        text
     }
 
     /// After the covers were drawn.
@@ -345,6 +353,13 @@ impl App {
         if is_gone {
             self.stage.removed_at = None;
         }
+    }
+
+    /// What a click on the queue's button or its entry in a menu asks for.
+    pub(super) fn queue_want(&self, resp: &Response) -> Want {
+        // Tab reaches every song in the drawer, on the level only those in view
+        let by_keyboard = !resp.clicked_by(PointerButton::Primary);
+        if by_keyboard && self.has_queue_level() { Want::Open(Drawer::Queue) } else { Want::Queue }
     }
 
     fn want_of(&self, Target { index, id, entry, is_current, removes }: Target) -> Option<Want> {
@@ -1621,6 +1636,33 @@ mod tests {
         }
     }
 
+    /// "Queue" in the "…" menu, where the button has no room.
+    #[test]
+    fn the_queue_in_the_menu_obeys_the_keyboard_too() {
+        use eframe::egui::Key;
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let go_to = |test: &mut TestApp, at: Pos2| {
+            let found = (0..200).any(|_| {
+                test.frame(vec![key(Key::Tab)]);
+                test.frame(vec![]);
+                let focus = test.ctx.memory(|memory| memory.focused());
+                focus.and_then(|id| test.ctx.read_response(id)).is_some_and(|resp| resp.rect.contains(at) && resp.rect.height() < 60.0)
+            });
+            assert!(found, "Tab does not reach {at}");
+            test.frame(vec![key(Key::Enter)]);
+            frames(test, 5);
+        };
+        for by_keyboard in [true, false] {
+            let mut test = flood(vec2(480.0, 300.0));
+            test.step = 1.0 / 60.0;
+            let more = rest(&mut test).texts(icons::DOTS_THREE).last().unwrap().center();
+            if by_keyboard { go_to(&mut test, more) } else { drop(test.click(more)) }
+            let entry = frames(&mut test, 5).containing(icons::QUEUE).last().unwrap().center();
+            if by_keyboard { go_to(&mut test, entry) } else { drop(test.click(entry)) }
+            assert_eq!((test.app.drawer, test.app.now_open), (by_keyboard.then_some(Drawer::Queue), !by_keyboard));
+        }
+    }
+
     fn uneven_queue() -> TestApp {
         let mut test = queue_of(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         for (song, length) in test.app.queue.iter_mut().zip([200, 200, 90, 400, 150, 320, 60, 240, 500, 100, 180, 300]) {
@@ -1723,6 +1765,30 @@ mod tests {
             frames(&mut test, 400);
             assert_eq!((queue(&test).len(), plays(&test)), (left, (1, 2, true)));
         }
+    }
+
+    #[test]
+    fn a_cover_with_the_focus_says_which_song_it_is() {
+        use eframe::egui::Key;
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let mut test = queue_of(&[1, 2, 3, 4]);
+        test.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        let mut said = Vec::new();
+        for _ in 0..40 {
+            test.frame(vec![key(Key::Tab)]);
+            let drawn = frames(&mut test, 3);
+            let hints: Vec<u64> = (1..=4).filter(|id| drawn.contains(&format!("Song {id} · Artist {}", 10 + id)) || drawn.contains(&format!("Song {id} · Artist {id}"))).collect();
+            assert!(hints.len() < 2, "{hints:?}");
+            if let Some(id) = hints.first().filter(|id| !said.contains(*id)) {
+                said.push(*id);
+                test.frame(vec![key(Key::Enter)]);
+                let current = plays(&test).1;
+                assert_eq!(current, *id);
+                frames(&mut test, 200);
+            }
+        }
+        said.sort_unstable();
+        assert_eq!(said, [1, 2, 3, 4]);
     }
 
     #[test]

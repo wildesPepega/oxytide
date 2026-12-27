@@ -528,7 +528,7 @@ The timeline has three zoom levels:
 - Dragging goes through the queue, and the music jumps when you let go. On *Song* and *Lyrics* you pull the waveform along under the playhead. On *Queue* the playhead follows the mouse. Esc during a drag gives it up.
 - On *Queue* a click on a cover plays its song, and a click on the current one pauses. Pointing at another cover shows the title, the artist, in a jam who added the song, and a button that removes it. A double-click plays the song too. The covers close up after a removal, so a click at the same place can remove the next song, but plays or pauses nothing until the pointer has moved. *Clear* removes every song to come.
 - Dragging the covers on *Queue* moves the row, as far as the 150th song to come. It stays there for four seconds after the pointer last moved over the view, then glides back.
-- The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. From the keyboard it opens the queue in the drawer, where Tab reaches every song.
+- The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. *Queue* in the "…" menu does the same. From the keyboard both open the queue in the drawer, where Tab reaches every song.
 - On *Song* and *Lyrics* a click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
 - The keys are the same as everywhere. Esc or F closes the view, and no key picks a level.
 - *Settings* in the "…" menu leads to the settings, Home, *Playlists* and *Search*. In windows narrower than 900 points, *Text* and *Credits* are in that menu too, and below 640 the artist is left out.

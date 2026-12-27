@@ -410,7 +410,13 @@ impl App {
             Button::Shuffle => (icons::SHUFFLE, super::player::shuffle_tip(self.shuffle_on()), Want::Shuffle),
             Button::Previous => (icons::SKIP_BACK, "Previous", Want::Previous),
             Button::Next => (icons::SKIP_FORWARD, "Next", Want::Next),
-            Button::Queue => (icons::QUEUE, "Queue", Want::Queue),
+            Button::Queue => {
+                let resp = entry_response(ui, true, icons::QUEUE, "Queue");
+                if resp.clicked() {
+                    self.wants.push(self.queue_want(&resp));
+                }
+                return;
+            }
             Button::Play => (icons::PLAY, "Play / Pause", Want::Play),
         };
         if entry(ui, true, icon, label) {
@@ -506,11 +512,15 @@ pub fn menu_scroll(height: f32) -> egui::ScrollArea {
 
 /// An entry of the menu. The answer is whether it was clicked, and then the menu closes.
 fn entry(ui: &mut Ui, enabled: bool, icon: &str, label: &str) -> bool {
-    let clicked = ui.add_enabled(enabled, Entry::new(RichText::new(format!("{icon}  {label}")))).clicked();
-    if clicked {
+    entry_response(ui, enabled, icon, label).clicked()
+}
+
+fn entry_response(ui: &mut Ui, enabled: bool, icon: &str, label: &str) -> egui::Response {
+    let resp = ui.add_enabled(enabled, Entry::new(RichText::new(format!("{icon}  {label}"))));
+    if resp.clicked() {
         ui.close_menu();
     }
-    clicked
+    resp
 }
 
 /// The first element that passes the `test` and has at least this much room.
