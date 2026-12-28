@@ -520,7 +520,13 @@ impl App {
 
     fn appearance_page(&mut self, ui: &mut Ui) {
         page_header(ui, "Appearance", "Colours, covers and lyrics.");
-        section(ui, "Theme", |ui| self.theme_settings(ui));
+        section(ui, "Theme", |ui| {
+            self.theme_settings(ui);
+            if !(self.design.shows_blurred_cover() && self.design.has_cover_effects() && self.design.has_lyrics_column()) {
+                divider(ui);
+                note(ui, "Backdrop, cover effects and depth blur are settings of Glass and of themes built like it. They are hidden here and stay as you set them.");
+            }
+        });
 
         section(ui, "Motion", |ui| {
             const MOTIONS: [(Motion, &str); 2] = [(Motion::Full, "Full"), (Motion::Calm, "Calm")];
@@ -588,7 +594,7 @@ impl App {
         section(ui, "Colours", |ui| {
             let mut v = self.cfg.theme_from_cover;
             if switch_row(ui, &mut v, "Match the interface to the cover",
-                "Accent colour, panels and menus take the colours of the playing cover. Grey, very dark or very bright covers fall back to the default look.") {
+                "Accent colour, panels and menus take the colours of the playing cover. Grey, very dark or very bright covers fall back to the theme's own colours.") {
                 self.cfg.theme_from_cover = v;
                 self.touch();
             }

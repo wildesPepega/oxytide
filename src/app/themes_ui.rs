@@ -963,6 +963,9 @@ mod tests {
             ("a sung line", plain("").replace("cover\n", "cover\nlyrics\n") + "[detail.lyrics]\nstyle = \"line\"\n", [false; 3]),
             ("a column in small windows", plain(narrow), [false, false, true]),
             ("a relief", plain("").replace("cover\n", "relief\n"), [false; 3]),
+            ("Glass on a plain ground", GLASS_TEXT.replace("background = \"cover\"", "background = \"#102030\""), [false, true, true]),
+            ("Glass without cover effects", GLASS_TEXT.replace("effects = true", "effects = false"), [true, false, true]),
+            ("Glass without a lyrics column", GLASS_TEXT.replace("style = \"column\"", "style = \"line\""), [true, true, false]),
         ];
         for (what, text, expected) in cases {
             let mut test = TestApp::new(vec2(1440.0, 4000.0));
@@ -978,10 +981,63 @@ mod tests {
             };
             assert_eq!([shows(&COVER), shows(&EFFECTS), shows(&["Depth blur"])], expected, "{what}");
             assert_eq!(shows(&[RELIEF]), what == "a relief", "{what}");
+            assert_eq!(page.contains(WHERE_GLASS_IS), expected != [true; 3], "{what}");
             for stays in ["Match the interface to the cover", "Timing", "Interface size"] {
                 assert!(shows(&[stays]), "{what}: {stays}");
             }
         }
+    }
+
+    const WHERE_GLASS_IS: &str = "Backdrop, cover effects and depth blur are settings of Glass";
+
+    /// The Appearance page with this theme, in a window that holds all of it.
+    fn appearance_with(theme: &str) -> TestApp {
+        let mut test = TestApp::new(vec2(1440.0, 4000.0));
+        test.app.cfg.theme = theme.to_owned();
+        test.app.settings_open = true;
+        test.app.settings_tab = SettingsTab::Appearance;
+        test.frame(vec![]);
+        test
+    }
+
+    #[test]
+    fn the_settings_say_where_the_rows_of_glass_are() {
+        const ROWS: [&str; 3] = ["Cover backdrop", "Reflection", "Depth blur"];
+        for (theme, has_rows) in [(FLOOD, false), ("", false), (GLASS, true)] {
+            let mut test = appearance_with(theme);
+            let page = appearance(&mut test);
+            assert_eq!(ROWS.map(|row| page.contains(row)), [has_rows; 3], "{theme:?}");
+            assert_eq!(page.contains(WHERE_GLASS_IS), !has_rows, "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_of_glass_outlast_flood() {
+        let mut test = appearance_with(GLASS);
+        let cfg = &mut test.app.cfg;
+        cfg.cover_backdrop = !cfg.cover_backdrop;
+        cfg.fluid_backdrop = !cfg.fluid_backdrop;
+        cfg.cover_relief = !cfg.cover_relief;
+        cfg.animated_covers = !cfg.animated_covers;
+        cfg.cover_reflection = !cfg.cover_reflection;
+        cfg.cover_holo = !cfg.cover_holo;
+        cfg.lyric_depth = !cfg.lyric_depth;
+        cfg.cover_effect = crate::cover3d::CoverEffect::ALL.into_iter().find(|effect| *effect != cfg.cover_effect).unwrap();
+        let before = serde_json::to_value(&test.app.cfg).unwrap();
+        for (name, theme) in [("Flood", FLOOD), ("Glass", GLASS)] {
+            let place = test.frame(vec![]).texts(name)[0].center();
+            test.click(place);
+            assert_eq!(test.app.cfg.theme, theme);
+            appearance(&mut test);
+            let up = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, 10_000.0), modifiers: Modifiers::NONE };
+            test.frame(vec![Event::PointerMoved(Rect::from_min_size(Default::default(), test.window).center()), up]);
+            for _ in 0..30 {
+                test.frame(vec![]);
+            }
+        }
+        let mut after = serde_json::to_value(&test.app.cfg).unwrap();
+        after["theme"] = before["theme"].clone();
+        assert_eq!(after, before);
     }
 
     /// What the whole page says, by scrolling through it.
@@ -995,6 +1051,7 @@ mod tests {
         for _ in 0..30 {
             let drawn = test.frame(vec![]);
             found.extend(ALL.iter().filter(|text| !drawn.texts(text).is_empty()).map(|text| (*text).to_owned()));
+            found.extend(drawn.contains(WHERE_GLASS_IS).then(|| WHERE_GLASS_IS.to_owned()));
             let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -200.0), modifiers: Modifiers::NONE };
             test.frame(vec![Event::PointerMoved(Rect::from_min_size(Default::default(), test.window).center()), wheel]);
         }
