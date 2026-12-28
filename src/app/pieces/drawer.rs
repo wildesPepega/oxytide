@@ -119,7 +119,8 @@ mod tests {
     use crate::demo::home_sections;
     use crate::model::{CreditGroup, Lyrics, SearchResults};
     use crate::net::Ev;
-    use crate::theme::parts::{NavPart, Note};
+    use crate::theme::layout::{Drawing, What};
+    use crate::theme::parts::{Click, GroupStyle, NavPart, Note};
     use crate::theme::read::{has, read, Design};
     use crate::theme::test_fonts::{largest, sized_boxes};
     use crate::transition::TransitionMode;
@@ -202,9 +203,11 @@ mod tests {
         test.frame(vec![])
     }
 
-    /// Somewhere in what lies on top.
+    /// Somewhere in what lies on top. Its last text can be in the margin, where the wheel does nothing.
     fn on_top(test: &mut TestApp) -> Pos2 {
-        settled(test).containing("").last().map_or(Pos2::ZERO, |text| text.center())
+        let text = settled(test).containing("").last().map_or(Pos2::ZERO, |text| text.center());
+        let area = test.ctx.layer_id_at(text).and_then(|layer| test.ctx.memory(|memory| memory.area_rect(layer.id)));
+        area.map_or(text, |area| pos2(text.x, area.center().y))
     }
 
     /// Whether `text` is in the lyrics or credits, which can be in the view or in the drawer.
@@ -248,15 +251,59 @@ mod tests {
         drawn.texts(text).into_iter().map(|text| text.center()).find(|at| area.contains(*at))
     }
 
+    /// Beside everything else in the area of the main view where a click opens the detail view.
+    fn on_the_area(test: &mut TestApp) -> Option<Pos2> {
+        fn opens(drawing: &Drawing) -> Option<&str> {
+            drawing.cells.iter().find_map(|cell| {
+                let (style, inner) = match &cell.what {
+                    What::Group(inner, GroupStyle(style)) => (style, Some(inner)),
+                    What::Piece(piece) => (&piece.style, None),
+                };
+                if style.click == Some(Click::Detail) { Some(cell.name.as_str()) } else { inner.and_then(|inner| opens(inner)) }
+            })
+        }
+        settled(test);
+        let design = test.app.design.clone();
+        let name = opens(design.main.drawing(test.window.x)).filter(|_| !test.app.now_open)?;
+        test.app.rects.places.iter().find(|(own, _)| own == name).map(|(_, area)| area.left_bottom() + vec2(3.0, -3.0))
+    }
+
+    /// Whether the text in the search field can be seen, which is in the view or at the top of the page.
+    fn is_typed(test: &mut TestApp, text: &str) -> bool {
+        test.app.view == Page::Search && test.app.search_query == text && (in_element(test, "search", text).is_some() || on_page(test, text))
+    }
+
+    fn open_the_jam(test: &mut TestApp) {
+        settled(test);
+        let entry = if test.app.queue_is_in_drawer() { "Open the jam" } else { "Jam" };
+        settings_menu(test, entry);
+    }
+
+    fn sees_the_jam(test: &mut TestApp) -> bool {
+        test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab || in_element(test, "queue", "Code").is_some()
+    }
+
     fn on_the_jam_note(test: &mut TestApp) -> Option<Pos2> {
         let (_, note) = test.app.status(&[Note::Jam])?;
         in_element(test, "status", &note)
     }
 
-    /// From the settings menu, or without it where a `nav` of words has the entry itself.
+    /// From the settings menu, or without it where the view has a place for the entry.
     #[track_caller]
     fn settings_menu(test: &mut TestApp, entry: &str) -> Drawn {
-        if let Some(at) = in_element(test, "nav", entry).filter(|_| entry != "Settings") {
+        let icon = match entry {
+            "Home" => icons::HOUSE,
+            "Search" => icons::MAGNIFYING_GLASS,
+            // It opens the library, where the playlists have their names.
+            "Playlists" => icons::CARET_DOUBLE_RIGHT,
+            own => own,
+        };
+        let direct = in_element(test, "nav", entry).filter(|_| entry != "Settings");
+        let direct = direct.or_else(|| ["home", "search", "nav"].into_iter().filter(|_| icon != entry).find_map(|piece| in_element(test, piece, icon)));
+        if let Some(at) = direct {
+            // In its first frame, a tooltip can lie over its own button and take the click.
+            test.frame(vec![Event::PointerMoved(at)]);
+            settled(test);
             test.click(at);
             return settled(test);
         }
@@ -281,11 +328,11 @@ mod tests {
             "Previous" => icons::SKIP_BACK,
             "Next" => icons::SKIP_FORWARD,
             "Add to Liked Songs" => icons::HEART,
+            "Full-screen player" => icons::ARROWS_OUT_SIMPLE,
             own => own,
         };
-        let direct = in_element(test, "controls", icon).or_else(|| in_element(test, "tabs", entry));
-        let foot = || test.app.rects.places.iter().find(|(name, _)| name == "foot").map(|(_, foot)| foot.left_bottom() + vec2(3.0, -3.0));
-        match direct.or_else(|| foot().filter(|_| entry == "Full-screen player")) {
+        let area = on_the_area(test).filter(|_| entry == "Full-screen player");
+        match area.or_else(|| in_element(test, "controls", icon)).or_else(|| in_element(test, "tabs", entry)) {
             Some(at) => {
                 test.click(at);
                 settled(test)
@@ -305,7 +352,7 @@ mod tests {
 
     /// The cover of this song on the queue level, if that is what stands in for the queue.
     fn on_queue_level(test: &mut TestApp, id: u64) -> Option<Pos2> {
-        if !test.app.now_open {
+        if !test.app.now_open || !test.app.has_queue_level() {
             return None;
         }
         assert_eq!(test.app.drawer, None);
@@ -314,6 +361,16 @@ mod tests {
             test.frame(vec![]);
         }
         test.app.stage.drawn.iter().find(|(own, _)| *own == id).map(|(_, cover)| cover.center)
+    }
+
+    /// Where exactly `text` is in the queue, which can be in the view or in the drawer.
+    #[track_caller]
+    fn in_queue(test: &mut TestApp, text: &str) -> Pos2 {
+        let top = on_top(test);
+        let column = test.app.rects.places.iter().find(|(name, _)| name == "queue" && test.app.drawer.is_none()).map(|(_, column)| *column);
+        let is_there = |at: &Rect| column.is_none_or(|column| column.contains(at.center()));
+        let place = scrolled(test, column.map_or(top, |column| column.center()), &|drawn| drawn.texts(text).into_iter().rfind(is_there));
+        place.unwrap_or_else(|| panic!("there is no \"{text}\" in the queue")).center()
     }
 
     /// What it is, and how the app gets there. The answer is whether it did.
@@ -330,18 +387,18 @@ mod tests {
         ("search", |test| {
             settings_menu(test, "Search");
             test.frame(vec![Event::Text("neon".into())]);
-            test.app.view == Page::Search && test.app.search_query == "neon" && on_page(test, "neon")
+            is_typed(test, "neon")
         }),
         ("search with the keyboard", |test| {
             key(test, Key::F, Modifiers::COMMAND);
             test.frame(vec![Event::Text("neon".into())]);
-            test.app.view == Page::Search && test.app.search_query == "neon" && on_page(test, "neon")
+            is_typed(test, "neon")
         }),
         ("the results of a search", |test| {
             settings_menu(test, "Search");
             test.frame(vec![Event::Text("neon".into())]);
             test.app.results = Some(SearchResults { tracks: vec![song(41), song(42)], ..Default::default() });
-            on_page(test, "neon") && on_page(test, "Song 41")
+            is_typed(test, "neon") && on_page(test, "Song 41")
         }),
         ("a playlist", |test| {
             settings_menu(test, "Playlists");
@@ -413,8 +470,15 @@ mod tests {
         }),
         ("the jam", |test| {
             test.app.join_silent_jam();
-            settings_menu(test, "Open the jam");
-            test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
+            open_the_jam(test);
+            sees_the_jam(test)
+        }),
+        ("the queue in the detail view", |test| {
+            open_detail(test);
+            more(test, "Queue");
+            let song = on_queue_level(test, 4).unwrap_or_else(|| in_queue(test, "Song 4"));
+            test.click(song);
+            test.app.queue_index == 3 && test.app.shows_detail()
         }),
         ("the jam in the detail view", |test| {
             test.app.join_silent_jam();
@@ -425,10 +489,10 @@ mod tests {
                     settled(test);
                 }
                 None => {
-                    settings_menu(test, "Open the jam");
+                    open_the_jam(test);
                 }
             }
-            test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
+            sees_the_jam(test)
         }),
         ("the detail view", |test| {
             more(test, "Full-screen player");
@@ -464,15 +528,13 @@ mod tests {
         }),
         ("a song in the queue", |test| {
             more(test, "Queue");
-            match on_queue_level(test, 4) {
-                Some(cover) => test.click(cover),
-                None => choose(test, "Song 4"),
-            };
+            let song = on_queue_level(test, 4).unwrap_or_else(|| in_queue(test, "Song 4"));
+            test.click(song);
             test.app.queue_index == 3
         }),
         ("a song less in the queue", |test| {
-            let drawn = more(test, "Queue");
-            let song = on_queue_level(test, 3).unwrap_or_else(|| only(&drawn, "Song 3").center());
+            more(test, "Queue");
+            let song = on_queue_level(test, 3).unwrap_or_else(|| in_queue(test, "Song 3"));
             test.frame(vec![Event::PointerMoved(song)]);
             let button = *settled(test).texts(icons::X).last().unwrap();
             test.click(button.center());
@@ -480,9 +542,11 @@ mod tests {
         }),
         ("an empty queue", |test| {
             more(test, "Queue");
-            on_queue_level(test, 2);
-            let clear = *settled(test).texts("Clear").last().unwrap();
-            test.click(clear.center());
+            let clear = match on_queue_level(test, 2) {
+                Some(_) => settled(test).texts("Clear").last().unwrap().center(),
+                None => in_queue(test, "Clear"),
+            };
+            test.click(clear);
             settled(test);
             test.app.upcoming().is_empty()
         }),
@@ -609,9 +673,9 @@ mod tests {
             by_escape && !test.app.now_open
         }),
         ("the song's menu", |test| {
-            match test.app.rects.places.iter().find(|(name, _)| name == "foot").map(|(_, foot)| foot.left_bottom() + vec2(3.0, -3.0)) {
-                Some(free) => {
-                    test.press(free, PointerButton::Secondary);
+            match in_element(test, "title", "Song 2") {
+                Some(title) => {
+                    test.press(title, PointerButton::Secondary);
                     choose(test, "Go to album");
                 }
                 None => {
@@ -656,6 +720,24 @@ mod tests {
             open_detail(&mut test);
             assert!(on_timeline(&mut test, 50.0).is_some(), "{window:?}");
         }
+    }
+
+    /// Those with views of their own, by their file names.
+    fn examples() -> Vec<(String, String)> {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/themes");
+        let files = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path());
+        let texts = files.map(|path| (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap()));
+        texts.filter(|(_, text)| text.lines().any(|line| line.starts_with("format"))).collect()
+    }
+
+    #[test]
+    fn nothing_is_lost_in_the_examples() {
+        let lost = |(name, text): &(String, String)| {
+            let lost = WINDOWS.map(|window| (window, missed(|| with(text, window))));
+            lost.into_iter().filter(|(_, lost)| !lost.is_empty()).map(|(window, lost)| format!("{name} {window:?}: {lost:?}")).collect::<Vec<_>>()
+        };
+        let lost: Vec<String> = examples().iter().flat_map(lost).collect();
+        assert!(lost.is_empty(), "{}", lost.join("\n"));
     }
 
     #[test]
