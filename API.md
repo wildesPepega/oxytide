@@ -188,6 +188,13 @@ rows_scrolled = ["6vh",  "24", "48"]
 - Put the group below the page. Then only the lower edge of the page moves, and the list stays where it is. A group above the page would push the list up and down. Oxytide does not check this.
 - `rows_scrolled` is not a reserved word, so a group can have that name.
 
+What counts is how far the page is scrolled, or the wall of covers while that is open. Menus, the playlists in `nav` and the queue do not count.
+
+- The rows get lower when the page is scrolled by more than 24 points, and higher again when it is less than 1 point from its top. In between, nothing changes.
+- In a short list the rows keep their height. They only get lower if the page can still be scrolled by at least 24 points afterwards.
+- The change takes a quarter of a second, with Motion on Calm too. In a window that nobody sees it happens at once.
+- What stands in the rows moves with them. Text with `size = "fit"` is [scaled](#large-text) on the way.
+
 ### Small windows
 
 `[[main.narrow]]` and `[[detail.narrow]]` give another drawing to narrow windows. A view can have eight of them.
@@ -291,6 +298,7 @@ These keys are only for elements:
 - A view can have two different pairs of font and size above 100 points. Every element with `"fit"` counts as one, even if it ends up smaller.
 - Graphics cards have limited room for letters. If large text needs more than there is, the largest sizes get smaller until everything fits. This mostly happens on screens with a high resolution.
 - Large text can get smaller once during a song, when its lyrics arrive. From then on it keeps its size, whichever line is sung.
+- While the rows of [`rows_scrolled`](#rows-that-make-room) move, a text with `"fit"` is laid out as large as at rest and only drawn smaller. It gets a size of its own when they stand still.
 - Sizes that round to the same number of pixels, such as `13` and `13.4` on many screens, get the same line height.
 
 ### Shape

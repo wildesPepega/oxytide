@@ -20,6 +20,7 @@ mod queue_level;
 mod relief;
 mod ribbon;
 mod seek_line;
+mod shrink;
 mod stage;
 mod text_nav;
 mod timeline;
@@ -58,6 +59,7 @@ pub use relief::{has_stage, has_still_cover};
 pub use relief::tests::covers_of_a_glide;
 #[cfg(test)]
 pub use seek_line::Line as SeekLine;
+pub use shrink::Shrink;
 pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
@@ -174,7 +176,11 @@ impl App {
     /// Draws a whole view and carries out what was clicked.
     pub(super) fn draw_view(&mut self, ui: &mut Ui, view: &View) {
         let area = ui.max_rect();
-        let drawing = view.drawing(area.width());
+        let window = ui.ctx().screen_rect().size();
+        let at_rest = view.drawing(area.width());
+        let share = self.step_shrink(ui.ctx(), at_rest, window);
+        let scrolled = (share > 0.0).then(|| at_rest.scrolled(share, window));
+        let drawing = scrolled.as_ref().unwrap_or(at_rest);
         let is_detail = self.draws_detail();
         ui.set_opacity(self.stage.opening.opacity());
         self.forget_scrub_of_another_song();
@@ -215,6 +221,9 @@ impl App {
         if made.is_some() {
             placed = self.arrange_with_menu(ui, drawing);
         }
+        if share > 0.0 && share < 1.0 {
+            self.find_rooms_at_rest(ui, at_rest);
+        }
         self.pointed = pointed;
         let placed = self.arrange_pointed(ui, drawing, placed);
         self.step_stage(ui, drawing, &placed);
@@ -242,7 +251,6 @@ impl App {
         self.rects.own_grounds.extend(ground.breaks_glass.then(|| ui.ctx().screen_rect()));
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draws_view = true;
-        let window = ui.ctx().screen_rect().size();
         let flows = self.wall_flows(tide.is_some());
         let wall = self.step_wall(ui.ctx(), flows).then(|| Covered::find(area, window, drawing, &placed)).flatten();
         if let Some(wall) = wall.as_ref().filter(|_| self.wall.t < 1.0) {
@@ -340,6 +348,7 @@ impl App {
             let What::Piece(piece) = &cell.what else { continue };
             if is_fit(piece) {
                 let room = inside(*rect, &piece.style.padding, window).size();
+                let room = self.shrink.at_rest.get(&cell.name).copied().unwrap_or(room);
                 self.large_text.fit(ctx, &cell.name, self.widest_texts(piece), family(piece.font()), room);
                 texts.extend(self.texts(piece, self.large_text.fitted_size(&cell.name)));
                 names.insert(cell.name.as_str());
@@ -467,7 +476,8 @@ impl App {
                 What::Piece(piece) if around.hidden.contains(&cell.name.as_str()) => self.load_for_hidden(ui, &cell.name, piece, rect),
                 What::Piece(piece) => {
                     let piece = &*self.sized(&cell.name, piece);
-                    let size = self.drawn_size(ui, &cell.name, piece, rect.size());
+                    let smaller = self.smaller(ui, &cell.name, piece, rect.size());
+                    let size = smaller.as_ref().map_or_else(|| self.drawn_size(ui, &cell.name, piece, rect.size()), |smaller| smaller.size);
                     if size == Vec2::ZERO {
                         continue;
                     }
@@ -489,7 +499,9 @@ impl App {
                         Element::Controls | Element::Seek => Layout::left_to_right(egui::Align::Center),
                         _ => downwards,
                     };
-                    let mut child = section(ui, &cell.name, &piece.style, fill, around.ground, rect, content, layout);
+                    let place = smaller.as_ref().map(|smaller| smaller.place(content));
+                    let laid_out = place.map_or(content, |(_, laid_out, _)| laid_out);
+                    let mut child = section(ui, &cell.name, &piece.style, fill, around.ground, rect, laid_out, layout);
                     if piece.element == Element::Settings {
                         // The rings around it when the Rewind is there reach beyond it.
                         child.set_clip_rect(ui.clip_rect());
@@ -515,9 +527,16 @@ impl App {
                         self.cover3d.mirrored = mirror(around.ground, self.cover_ends).strength;
                     }
                     let opens = around.click == Some(Click::Detail) && around.hovered;
+                    if matches!(piece.element, Element::Title | Element::Artist | Element::Status) {
+                        self.song_links_now.push(rect);
+                    }
                     with_look(element_look(piece.style.color, around.ground_at(rect)), || {
                         ui::use_look(&mut child);
-                        self.draw_piece(&mut child, &cell.name, piece, rect, opens);
+                        if let Some((smaller, (room, _, transform))) = smaller.as_ref().zip(place) {
+                            shrink::transformed(&mut child, transform, |ui| self.draw_piece(ui, &cell.name, &smaller.piece, room, opens));
+                        } else {
+                            self.draw_piece(&mut child, &cell.name, piece, rect, opens);
+                        }
                     });
                 }
             }
@@ -551,9 +570,6 @@ impl App {
 
     /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
     fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool) {
-        if matches!(piece.element, Element::Title | Element::Artist | Element::Status) {
-            self.song_links_now.push(cell);
-        }
         match (&piece.element, &piece.options) {
             (Element::Content, Options::Content(rows)) => {
                 self.name_size = piece.style.size.map(|_| points(piece));
@@ -757,10 +773,9 @@ impl App {
         let pad = egui::Margin { left: reach(page.left() - cell.left()), right: reach(cell.right() - page.right()), top: 0, bottom: 0 };
         let mut ui = ui.new_child(UiBuilder::new().max_rect(page + pad));
         let list = self.open_playlist.as_ref().filter(|_| self.view == Page::Playlists).map(|open| open.uuid.clone());
-        let mut area = egui::ScrollArea::vertical()
-            .id_salt(("main_scroll", self.view as u8))
-            .auto_shrink([false, false]);
-        if let Some(offset) = self.refresh.take_scroll(list.as_deref()) {
+        let id = Id::new(("main_scroll", self.view as u8));
+        let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
+        if let Some(offset) = self.refresh.take_scroll(list.as_deref()).or_else(|| self.shrink.end_of(id, page.height())) {
             area = area.vertical_scroll_offset(offset);
         }
         let shown = area.show(&mut ui, |ui| {
@@ -774,6 +789,7 @@ impl App {
             ui.add_space(8.0);
         });
         self.refresh.scrolled_to(list.as_deref(), shown.state.offset.y);
+        self.shrink.report(ui.ctx(), id, &shown);
     }
 }
 

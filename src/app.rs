@@ -447,6 +447,7 @@ pub struct App {
     #[cfg(test)]
     seek_line: Option<pieces::SeekLine>,
     large_text: pieces::LargeText,
+    shrink: pieces::Shrink,
     /// How the page shows its songs.
     rows: Rows,
     /// The size of the page's name, if the file has one.
@@ -794,6 +795,7 @@ impl App {
             #[cfg(test)]
             seek_line: None,
             large_text: pieces::LargeText::default(),
+            shrink: pieces::Shrink::default(),
             rows: Rows::Text,
             name_size: None,
             front: None,

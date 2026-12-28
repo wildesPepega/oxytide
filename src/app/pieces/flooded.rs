@@ -369,11 +369,12 @@ mod tests {
         assert!(found.iter().any(is_cover), "{cover:?} in {found:?}");
         assert!(found.iter().any(|hole| hole.size() == vec2(36.0, 36.0) && (hole.center().y - row).abs() < 3.0), "{found:?}");
 
+        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -180.0), modifiers: Modifiers::NONE };
+        let pointer = place(&test, "content").center();
+        test.frame(vec![Event::PointerMoved(pointer), wheel]);
+        frames(&mut test, 10);
         // a list draws a little beyond its edge
         let content = place(&test, "content").expand(4.0);
-        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -180.0), modifiers: Modifiers::NONE };
-        test.frame(vec![Event::PointerMoved(content.center()), wheel]);
-        frames(&mut test, 10);
         let rows: Vec<Rect> = holes(&test).into_iter().filter(|hole| !is_cover(hole)).collect();
         assert!(rows.iter().all(|hole| content.contains_rect(*hole)), "{rows:?} in {content:?}");
         assert!(rows.iter().any(|hole| hole.is_positive() && hole.height() < 35.0), "none is cut off: {rows:?}");

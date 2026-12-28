@@ -434,8 +434,12 @@ impl App {
 
         let mut ui = ui.new_child(UiBuilder::new().max_rect(room.with_max_x(room.right() + reach)));
         // The way back to where one was is another one with the filter.
-        let area = ScrollArea::vertical().id_salt(("tiles", only_downloads)).auto_shrink([false, false]).animated(false);
-        area.enable_scrolling(takes_clicks).drag_to_scroll(takes_clicks).show_viewport(&mut ui, |ui, seen| {
+        let scroll_id = Id::new(("tiles", only_downloads));
+        let mut area = ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).animated(false);
+        if let Some(offset) = self.shrink.end_of(scroll_id, room.height()) {
+            area = area.vertical_scroll_offset(offset);
+        }
+        let shown = area.enable_scrolling(takes_clicks).drag_to_scroll(takes_clicks).show_viewport(&mut ui, |ui, seen| {
             let (grid, _) = ui.allocate_exact_size(vec2(room.width(), (rows as f32 * pitch - GAP).max(0.0)), Sense::hover());
             // The scroll area shows a hair more than its own room.
             let row_at = |y: f32| (y / pitch).floor().max(0.0) as usize;
@@ -486,6 +490,9 @@ impl App {
             }
             self.wall_note(ui, only_downloads, all.is_empty());
         });
+        if self.wall.is_open {
+            self.shrink.report(ui.ctx(), scroll_id, &shown);
+        }
         self.wall.focused = now_focused;
         self.request_all(want);
         self.aim_at(ui.ctx(), with_menu.or(hovered));
@@ -1499,10 +1506,10 @@ mod tests {
         assert!(holes(&test).iter().any(is_cover));
 
         let mut test = opened(test);
-        let wall = place(&test, "wall");
-        turn_wheel(&mut test, wall.center(), 90.0);
+        let pointer = place(&test, "wall").center();
+        turn_wheel(&mut test, pointer, 90.0);
         let drawn = test.frame(vec![]);
-        let seen = holes(&test);
+        let (wall, seen) = (place(&test, "wall"), holes(&test));
         assert!(!seen.iter().any(is_cover));
         let (per_row, side) = tiles(cover.right() - place(&test, "content").left(), WINDOW.y);
         assert!(seen.len() >= 2 * per_row && seen.iter().all(|hole| wall.contains_rect(*hole) && hole.width() <= side + 1.0), "{seen:?}");

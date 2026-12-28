@@ -123,7 +123,6 @@ impl Drawing {
     }
 
     /// With every changed row `share` of the way to its scrolled size, in points.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the main view glides with it in the next step"))]
     pub fn scrolled(&self, share: f32, window: Vec2) -> Drawing {
         self.with_rows(&|rest, scrolled| match given_up(rest, scrolled, window) {
             Some((height, less)) => Size::Fixed(Length::Points(height - share * less)),
@@ -132,7 +131,6 @@ impl Drawing {
     }
 
     /// The height that all groups give up when they are fully scrolled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the main view glides with it in the next step"))]
     pub fn gives_up(&self, window: Vec2) -> f32 {
         let rows = self.rows.iter().zip(self.rows_scrolled.iter().flatten());
         let own: f32 = rows.filter_map(|(rest, scrolled)| given_up(rest, scrolled, window)).map(|(_, less)| less).sum();

@@ -143,6 +143,12 @@ in the bottom third, a handle shows where the front crosses the line, and a tick
 with a time shows where a click would go. The full rules are in
 `2026-12-27-flood-usability-design.md`.
 
+While the page or the wall of covers is scrolled, the row of the title is 6 vh
+high instead of 22, and the page gets the difference below its lower edge. At 900
+points that is 144, about three more songs. At the top the title is large again.
+The page does not move under the pointer, and a list too short to need the room
+keeps the large title.
+
 ### The wall of covers
 
 The wall shows the whole library as a grid of covers. It lies over the page, the
@@ -730,6 +736,9 @@ does not use them. "Match the interface to the cover" stays and turns
   longer than a picture at 240 Hz, so it still costs one or two.
 - Lyrics without word times rest on whole pixels, where they are sharp, and glide
   between them.
+- The rows of `rows_scrolled` glide for a quarter of a second, in Calm too, and ask
+  for frames only on the way. A hidden window jumps. Fitted text is laid out in its
+  size at rest and scaled, so no frame on the way draws new letters.
 - The relief steps down by the time between frames (22 ms), so a fast screen does
   not trigger it.
 - Paused, once everything has settled: no animation. The app still wakes up twice

@@ -65,6 +65,7 @@ click = "detail"
 drag = "seek"
 columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
 rows = ["22vh", "24", "48"]
+rows_scrolled = ["6vh", "24", "48"]
 column_gap = "16"
 layout = """
 title  title  title title

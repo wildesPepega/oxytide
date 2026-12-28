@@ -330,8 +330,10 @@ never on the screen together. In a normal window the small title is below 100
 points anyway. Only in a window higher than about 2000 points is the small
 size a large one too, and there the return to the top can cost one slow frame.
 
-Where a drawing had to be made smaller for a low window, the scaled text can
-be a little off during the glide. It is right again when the glide ends.
+What is scaled is the text, not its room: a long title that its width keeps low
+only starts to shrink when the row is as low as the title. Where a drawing had to
+be made smaller for a low window, the same is done with the drawing at rest, so
+the text is right there too.
 
 The title keeps its click, its right click and its drag in every size.
 
