@@ -2015,7 +2015,8 @@ pub mod tests {
             assert_eq!(ready.start, start_at);
             assert!((ready.duration - 100.0 * 4096.0 / 44_100.0).abs() < 1e-6, "that of the song");
             let place = ((start_at + tempo.passed(3.0)) * 44_100.0).round() as usize;
-            assert!(pcm[3 * 44_100 * 2..] == whole[place * 2..], "from {start_at} s");
+            // it may be up to 5 ms beside it, where the sound fits
+            assert!((place - 230..=place + 230).any(|place| pcm[3 * 44_100 * 2..] == whole[place * 2..]), "from {start_at} s");
         }
     }
 

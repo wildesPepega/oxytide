@@ -1,151 +1,186 @@
 use std::f64::consts::PI;
+use std::ops::RangeInclusive;
 
 use crate::transition::Tempo;
 
-/// Seconds from one piece of the song to the next; a piece fades in over one step and out over the next.
-const STEP: f64 = 0.023;
-/// Seconds a piece may lie beside its place, to fit the one before it.
+/// Seconds the song may be away from the place where the tempo puts it.
 const REACH: f64 = 0.012;
-/// Seconds between two places of the first, rough search, and between two samples that are compared: 8 and 4 frames
-/// at 44.1 kHz.
-const ROUGH: f64 = 8.0 / 44_100.0;
+/// Seconds the song may be away from it for good, once it has its own tempo again. A held note finds its next wave there.
+const SETTLED: f64 = 0.005;
+/// Seconds in which one place of the song gives way to another.
+const FADE: f64 = 0.010;
+/// Seconds ahead in which the least audible moment for that is looked for.
+const CHOICE: f64 = 0.4;
+/// Seconds that a jump wins at least.
+const SHORTEST: f64 = 0.0015;
+/// Seconds between two moments, two places and two samples that are compared: 4 ms, 8 and 4 frames at 44.1 kHz.
+const MOMENTS: f64 = 0.004;
+const PLACES: f64 = 8.0 / 44_100.0;
 const APART: f64 = 4.0 / 44_100.0;
-/// Seconds at the end of the glide over which `REACH` shrinks to nothing: the untouched song comes in at its exact
-/// place, and a jump there would leave a hole in a held note.
-const NARROWING: f64 = 2.0;
+/// Seconds of a block whose loudness is measured. A hit is louder over 4 blocks than over the 12 before.
+const BLOCK: f64 = 0.001;
+const BEFORE: usize = 12;
+const AFTER: usize = 4;
 
-/// Changes the tempo of interleaved stereo and keeps the pitch.
+/// Changes the tempo of interleaved stereo and keeps the pitch: the song is played as it is, and jumps now and then by a
+/// few milliseconds, where it sounds the same before and after and no drum is hit.
 pub struct Stretch {
     tempo: Tempo,
     rate: f64,
-    /// These four in frames, `narrowing` in steps.
-    step: usize,
+    /// These in frames.
     reach: usize,
-    rough: usize,
+    settled: usize,
+    fade: usize,
+    choice: usize,
+    shortest: usize,
+    moments: usize,
+    places: usize,
     apart: usize,
-    narrowing: usize,
+    block: usize,
     /// What is still needed of the song, from frame `base` on.
     buffer: Vec<f32>,
     base: usize,
-    /// Steps handed on.
-    steps: usize,
-    /// The frame of the song that would follow without a change of tempo.
+    /// Frames handed on.
+    heard: usize,
+    /// The frame of the song that follows without a jump.
     next: usize,
-    /// The step in which the untouched song fades in, and how many frames it is ahead of what was heard by then.
-    last: usize,
-    ahead: isize,
+    end: Option<End>,
     is_untouched: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Jump {
+    /// How many frames are heard before it.
+    at: usize,
+    /// The frame of the song to which it goes.
+    to: usize,
+    /// From there on the song stays as it is.
+    is_last: bool,
+}
+
+/// Where the song runs at its own tempo again.
+#[derive(Clone, Copy)]
+struct End {
+    at: usize,
+    /// How many frames the song is ahead of what was heard by then.
+    ahead: isize,
+    /// From here on the song can already run as it does after the end.
+    meets: usize,
 }
 
 impl Stretch {
     pub fn new(rate: u32, tempo: Tempo) -> Self {
         let tempo = tempo.limited();
         let rate = f64::from(rate.max(1));
-        let frames = |seconds: f64| (seconds * rate).round() as usize;
-        let step = frames(STEP).max(1);
+        let frames = |seconds: f64| ((seconds * rate).round() as usize).max(1);
         let end = tempo.hold + tempo.glide;
-        Self {
+        let mut stretch = Self {
             tempo,
             rate,
-            step,
             reach: frames(REACH),
-            rough: frames(ROUGH).max(1),
-            apart: frames(APART).max(1),
-            narrowing: frames(tempo.glide.min(NARROWING)) / step,
+            settled: frames(SETTLED),
+            fade: frames(FADE),
+            choice: frames(CHOICE),
+            shortest: frames(SHORTEST),
+            moments: frames(MOMENTS),
+            places: frames(PLACES),
+            apart: frames(APART),
+            block: frames(BLOCK),
             buffer: Vec::new(),
             base: 0,
-            steps: 0,
+            heard: 0,
             next: 0,
-            last: ((end * rate).ceil() as usize / step).saturating_sub(1).max(1),
-            ahead: ((tempo.passed(end) - end) * rate).round() as isize,
+            end: None,
             is_untouched: tempo.speed == 1.0 || end == 0.0,
+        };
+        if end.is_finite() {
+            let at = (end * rate).ceil() as usize;
+            let ahead = ((tempo.passed(end) - end) * rate).round() as isize;
+            let is_near = |heard: usize| (stretch.place(heard) - heard as f64 - ahead as f64).abs() <= (stretch.reach - stretch.settled.min(stretch.reach)) as f64;
+            stretch.end = Some(End { at, ahead, meets: first(0, at, is_near) });
         }
+        stretch
     }
 
     /// Hands on what is ready. Once the tempo is the song's own again, samples pass unchanged.
     pub fn push(&mut self, stereo: &[f32], out: &mut Vec<f32>) {
         // in small pieces, so that the buffer stays small
-        for piece in stereo.chunks(self.step * 2) {
+        for piece in stereo.chunks(self.fade * 2) {
             if self.is_untouched {
                 out.extend_from_slice(piece);
             } else {
                 self.buffer.extend_from_slice(piece);
-                while self.advance(out) {}
+                while self.advance(false, out) {}
             }
         }
     }
 
-    /// The rest of the song follows as it is: no other place would fit as well, and it ends less than a step off.
+    /// The rest of the song.
     pub fn finish(&mut self, out: &mut Vec<f32>) {
+        while self.advance(true, out) {}
         if !self.is_untouched {
             self.pass_on(out);
         }
     }
 
-    fn end(&self) -> usize {
+    /// Where the tempo puts the song after so many frames.
+    fn place(&self, heard: usize) -> f64 {
+        self.tempo.passed(heard as f64 / self.rate) * self.rate
+    }
+
+    fn available(&self) -> usize {
         self.base + self.buffer.len() / 2
     }
 
-    /// Hands on one step if everything it could need is there.
-    fn advance(&mut self, out: &mut Vec<f32>) -> bool {
+    /// Takes the next step, if everything it could need is there. `is_all`: nothing more comes.
+    fn advance(&mut self, is_all: bool, out: &mut Vec<f32>) -> bool {
         if self.is_untouched {
             return false;
         }
-        let is_last = self.steps == self.last;
-        let (want, reach) = if self.steps == 0 {
-            (0, 0)
-        } else if is_last {
-            ((self.steps * self.step).saturating_add_signed(self.ahead), 0)
-        } else {
-            // the middle of the piece is where the tempo puts it
-            let middle = ((self.steps + 1) * self.step) as f64 / self.rate;
-            let reach = match self.narrowing {
-                0 => self.reach,
-                steps => {
-                    let left = steps.min(self.last - self.steps) as f64 / steps as f64;
-                    // flatter at its end, where the steps of an even one are a third of a wave at 2.5 kHz
-                    (self.reach as f64 * left.powf(1.5)).round() as usize
-                }
-            };
-            (((self.tempo.passed(middle) * self.rate).round() as usize).saturating_sub(self.step), reach)
-        };
-        let want = want.max(self.base);
-        if self.end() < self.next.max(want + reach) + self.step {
-            return false;
-        }
-        let first = want.saturating_sub(reach).max(self.base);
-        let is_near = want.abs_diff(self.next) <= 1;
-        let at = if reach == 0 {
-            want
-        } else if is_near {
-            self.next
-        } else {
-            self.search(first, want, reach)
-        };
-        self.fade(at, out);
-        self.steps += 1;
-        if is_last {
+        if self.end.is_some_and(|end| self.heard >= end.meets && self.next.abs_diff(self.heard.saturating_add_signed(end.ahead)) <= self.settled) {
             self.pass_on(out);
             return false;
         }
-        let unneeded = self.next.min(first) - self.base;
+        let Some(jump) = self.plan(is_all, out) else { return false };
+        self.play_to(jump.at, out);
+        self.jump(jump.to, out);
+        if jump.is_last {
+            self.pass_on(out);
+        }
+        !jump.is_last
+    }
+
+    /// Hands on the song as it is until so many frames are heard, as far as it is there.
+    fn play_to(&mut self, heard: usize, out: &mut Vec<f32>) {
+        let count = heard.saturating_sub(self.heard).min(self.available() - self.next);
+        out.extend_from_slice(self.frames(self.next, count).as_flattened());
+        self.go_on(self.next + count, count);
+    }
+
+    fn jump(&mut self, to: usize, out: &mut Vec<f32>) {
+        let (old, new) = (self.frames(self.next, self.fade), self.frames(to, self.fade));
+        // Two sounds that are not alike add up to less. The more unlike they are, the more that is made up for.
+        let alike = likeness(old, new, 1).clamp(-0.5, 1.0);
+        for (i, (old, new)) in old.iter().zip(new).enumerate() {
+            let share = 0.5 - 0.5 * (PI * i as f64 / self.fade as f64).cos();
+            let power = (1.0 - share).powi(2) + share.powi(2) + 2.0 * alike * share * (1.0 - share);
+            out.extend([0, 1].map(|side| ((f64::from(old[side]) * (1.0 - share) + f64::from(new[side]) * share) / power.sqrt()) as f32));
+        }
+        self.go_on(to + self.fade, self.fade);
+    }
+
+    fn go_on(&mut self, next: usize, heard: usize) {
+        self.next = next;
+        self.heard += heard;
+        // a jump goes back by two reaches at most, and hits are looked for before it
+        let keep = 2 * (self.reach + self.places) + (BEFORE + AFTER + 2) * self.block;
+        let unneeded = self.next.saturating_sub(keep).saturating_sub(self.base);
         self.buffer.drain(..unneeded * 2);
         self.base += unneeded;
-        true
     }
 
     fn frames(&self, from: usize, count: usize) -> &[[f32; 2]] {
         self.buffer[(from - self.base) * 2..][..count * 2].as_chunks().0
-    }
-
-    /// From what would follow to the song from `at` on.
-    fn fade(&mut self, at: usize, out: &mut Vec<f32>) {
-        for (i, (old, new)) in self.frames(self.next, self.step).iter().zip(self.frames(at, self.step)).enumerate() {
-            let share = (0.5 - 0.5 * (PI * i as f64 / self.step as f64).cos()) as f32;
-            // of two equal samples this is that sample
-            out.extend([0, 1].map(|side| old[side] + (new[side] - old[side]) * share));
-        }
-        self.next = at + self.step;
     }
 
     /// The rest of the buffer; what comes after it needs none.
@@ -155,30 +190,174 @@ impl Stretch {
         self.is_untouched = true;
     }
 
-    /// The place from `first` to as far behind `want` where the song is most like what would follow; the nearest to
-    /// `want` if there are several, as in silence.
-    fn search(&self, first: usize, want: usize, reach: usize) -> usize {
-        let middle = want - first;
-        let most = middle + reach;
-        let wanted = self.frames(self.next, self.step);
-        let song = self.frames(first, most + self.step);
-        // both sides and not their sum, in which a sound in opposite phase is missing
-        let likeness = |at: usize| {
-            let (mut both, mut power) = (0.0f64, 1e-9f64);
-            for (a, b) in wanted.iter().zip(&song[at..]).step_by(self.apart) {
-                let ([al, ar], [bl, br]) = (a.map(f64::from), b.map(f64::from));
-                both += al * bl + ar * br;
-                power += bl * bl + br * br;
-            }
-            both / power.sqrt()
+    /// The last moment for a jump, before the song is too far from its place.
+    fn latest(&self) -> usize {
+        let is_slower = self.tempo.speed < 1.0;
+        let is_too_far = |heard: usize| {
+            let away = (self.next + (heard - self.heard)) as f64 - self.place(heard);
+            if is_slower { away > self.reach as f64 } else { away < -(self.reach as f64) }
         };
-        let best = |places: &mut dyn Iterator<Item = usize>| {
-            let by_likeness = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(b.1.abs_diff(middle).cmp(&a.1.abs_diff(middle)));
-            places.map(|at| (likeness(at), at)).max_by(by_likeness).map_or(middle, |(_, at)| at)
-        };
-        let rough = best(&mut (middle % self.rough..=most).step_by(self.rough));
-        first + best(&mut (rough.saturating_sub(self.rough)..=(rough + self.rough).min(most)))
+        let end = self.end.map_or(usize::MAX, |end| end.at.max(self.heard));
+        let mut far = self.reach;
+        while self.heard.saturating_add(far) < end && !is_too_far(self.heard.saturating_add(far)) && far < 1 << 40 {
+            far *= 2;
+        }
+        first(self.heard, self.heard.saturating_add(far).min(end), is_too_far).saturating_sub(self.fade + 1).max(self.heard)
     }
+
+    /// Chooses the next jump. `None` if more of the song is needed or none is left.
+    fn plan(&mut self, is_all: bool, out: &mut Vec<f32>) -> Option<Jump> {
+        let latest = self.latest();
+        let last = self.end.filter(|end| {
+            let from = end.meets.max(self.heard);
+            latest + self.fade + 1 >= end.at || latest >= from + self.choice / 2
+        });
+        let (from, to) = match last {
+            Some(end) => {
+                let from = end.meets.max(self.heard);
+                (from, latest.min(from + self.choice).max(from))
+            }
+            None => (latest.saturating_sub(self.choice).max(self.heard), latest),
+        };
+        // So close to the end of a song there is little to choose from, and nobody hears that it runs on for a moment.
+        if is_all && self.available() < self.next + (latest - self.heard) + 10 * self.fade {
+            return None;
+        }
+        self.play_to(from, out);
+        let ahead = 2 * (self.reach + self.places) + self.fade + (AFTER + 2) * self.block;
+        let needed = |heard: usize| self.next + (heard - self.heard) + ahead;
+        if self.heard < from || self.available() < needed(from) || self.available() < needed(to) && !is_all {
+            return None;
+        }
+        let to = to.min(from + self.available() - needed(from));
+        let search = Search { song: self, hits: self.hits(to), from, to };
+        Some(match last {
+            Some(end) => search.last(end),
+            None => search.next(),
+        })
+    }
+
+    /// By how many dB each block from the first one in the buffer on is louder than what comes before it. High sounds count
+    /// more, because drums have them.
+    fn hits(&self, to: usize) -> Hits {
+        let first = self.base.div_ceil(self.block);
+        let end = (self.next + (to - self.heard) + 2 * (self.reach + self.places) + self.fade) / self.block + AFTER + 1;
+        let end = end.min(self.available() / self.block).max(first);
+        let song = self.frames(self.base, self.available() - self.base);
+        let power = |block: usize| {
+            let from = (block * self.block - self.base).max(1);
+            let to = ((block + 1) * self.block - self.base).max(from);
+            let steps = song[from - 1..to].windows(2).map(|pair| (pair[1][0] - pair[0][0]).powi(2) + (pair[1][1] - pair[0][1]).powi(2));
+            f64::from(steps.sum::<f32>()) + 1e-6
+        };
+        let powers: Vec<f64> = (first..end).map(power).collect();
+        let mean = |powers: &[f64]| powers.iter().sum::<f64>() / powers.len() as f64;
+        let rise = |i: usize| if i == 0 { 0.0 } else { 10.0 * (mean(&powers[i..(i + AFTER).min(powers.len())]) / mean(&powers[i.saturating_sub(BEFORE)..i])).log10() };
+        Hits { first, rises: (0..powers.len()).map(rise).collect() }
+    }
+}
+
+struct Hits {
+    first: usize,
+    rises: Vec<f64>,
+}
+
+/// The jumps that can begin after `from` to `to` heard frames.
+struct Search<'a> {
+    song: &'a Stretch,
+    hits: Hits,
+    from: usize,
+    to: usize,
+}
+
+impl Search<'_> {
+    fn moments(&self) -> impl Iterator<Item = usize> {
+        (self.from..=self.to).step_by(self.song.moments)
+    }
+
+    /// The frame that follows at that moment without a jump.
+    fn follows(&self, at: usize) -> usize {
+        self.song.next + (at - self.song.heard)
+    }
+
+    /// Where a jump can go: what is there of the song.
+    fn places(&self) -> RangeInclusive<usize> {
+        self.song.base..=self.song.available() - self.song.fade
+    }
+
+    /// How much a jump is heard: 0 not at all. What lies between both places is lost or heard twice, so no hit may be there.
+    fn cost(&self, old: usize, new: usize) -> f64 {
+        let Stretch { fade, block, apart, .. } = *self.song;
+        if !self.places().contains(&new) {
+            return f64::INFINITY;
+        }
+        let blocks = [old.min(new) / block, (old.max(new) + fade) / block + 2].map(|block| block.saturating_sub(self.hits.first).min(self.hits.rises.len()));
+        let hit = self.hits.rises[blocks[0].saturating_sub(AFTER)..blocks[1]].iter().fold(0.0, |a: f64, b| a.max(*b));
+        let alike = likeness(self.song.frames(old, fade), self.song.frames(new, fade), 2 * apart);
+        // opposite sounds cancel each other
+        1.0 - alike + 2.0 * (-alike).max(0.0) + 0.05 * (hit - 3.0).max(0.0) + 0.02
+    }
+
+    /// The place close to `new` that is most like the one at `old`.
+    fn nearest(&self, old: usize, new: usize) -> usize {
+        let Stretch { fade, places, apart, .. } = *self.song;
+        let alike = |new: &usize| likeness(self.song.frames(old, fade), self.song.frames(*new, fade), apart);
+        let near = new.saturating_sub(places)..=new + places;
+        near.filter(|new| self.places().contains(new)).max_by(|a, b| alike(a).total_cmp(&alike(b))).unwrap_or(new)
+    }
+
+    /// The jump that is heard least for what it wins.
+    fn next(&self) -> Jump {
+        let Stretch { reach, shortest, places, .. } = *self.song;
+        let is_slower = self.song.tempo.speed < 1.0;
+        let jumps = self.moments().flat_map(|at| {
+            let (old, place) = (self.follows(at), self.song.place(at));
+            let most = if is_slower { old as f64 - place } else { place - old as f64 } + reach as f64;
+            let lengths = (shortest..=most.clamp(0.0, 2.0 * reach as f64) as usize).step_by(places);
+            lengths.filter_map(move |length| Some((at, length, if is_slower { old.checked_sub(length)? } else { old + length })))
+        });
+        self.best(jumps.map(|(at, length, to)| (self.cost(self.follows(at), to) / (length as f64 / reach as f64).powf(0.7), at, to)), false)
+    }
+
+    /// To where the song runs as it does after `end`.
+    fn last(&self, end: End) -> Jump {
+        let Stretch { settled, places, .. } = *self.song;
+        let jumps = self.moments().flat_map(|at| {
+            let own = at.saturating_add_signed(end.ahead);
+            (own.saturating_sub(settled)..=own + settled).step_by(places).map(move |to| (at, to, to.abs_diff(own)))
+        });
+        self.best(jumps.map(|(at, to, beside)| (self.cost(self.follows(at), to) + 0.1 * beside as f64 / settled as f64, at, to)), true)
+    }
+
+    fn best(&self, jumps: impl Iterator<Item = (f64, usize, usize)>, is_last: bool) -> Jump {
+        let possible = jumps.filter(|(cost, ..)| cost.is_finite());
+        let (_, at, to) = possible.min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, self.to, self.follows(self.to)));
+        Jump { at, to: self.nearest(self.follows(at), to), is_last }
+    }
+}
+
+/// 1 for the same sound, 0 for sounds that have nothing in common, -1 for the opposite one. Both sides are compared and not
+/// their sum, in which a sound in opposite phase is missing.
+fn likeness(a: &[[f32; 2]], b: &[[f32; 2]], apart: usize) -> f64 {
+    let (mut both, mut old, mut new) = (0.0f32, 0.0f32, 0.0f32);
+    for (a, b) in a.iter().zip(b).step_by(apart) {
+        both += a[0] * b[0] + a[1] * b[1];
+        old += a[0] * a[0] + a[1] * a[1];
+        new += b[0] * b[0] + b[1] * b[1];
+    }
+    // silence is like silence
+    const HUSH: f64 = 1e-6;
+    (f64::from(both) + HUSH) / ((f64::from(old) + HUSH) * (f64::from(new) + HUSH)).sqrt()
+}
+
+/// The first number from `from` on for which it holds, or `to`. It has to hold for all after that one.
+fn first(from: usize, to: usize, holds: impl Fn(usize) -> bool) -> usize {
+    let (mut from, mut to) = (from, to);
+    while from < to {
+        let middle = from + (to - from) / 2;
+        if holds(middle) { to = middle } else { from = middle + 1 }
+    }
+    from
 }
 
 #[cfg(test)]
@@ -362,7 +541,8 @@ pub mod tests {
                 let out = stretched(rate, tempo, &source, 2304);
                 let own = ((hold + glide) * f64::from(rate)).ceil() as usize;
                 let place = (tempo.passed(own as f64 / f64::from(rate)) * f64::from(rate)).round() as usize;
-                assert!(out[own * 2..] == source[place * 2..], "{tempo:?} at {rate} Hz");
+                let near = rate as usize / 190;
+                assert!((place - near..=place + near).any(|place| out[own * 2..] == source[place * 2..]), "{tempo:?} at {rate} Hz");
                 assert_ne!(out[..own * 2], source[..own * 2]);
             }
         }
@@ -417,7 +597,7 @@ pub mod tests {
             stretch.push(piece, &mut out);
             pushed += piece.len();
             let place = out.len() as f64 / 2.0 * 1.08;
-            assert!(pushed as f64 / 2.0 - place < f64::from(RATE) * 0.1, "{pushed} samples in, {} out", out.len());
+            assert!(pushed as f64 / 2.0 - place < f64::from(RATE) * 0.5, "{pushed} samples in, {} out", out.len());
         }
         assert_ne!(out[..], noise(RATE as usize * 3)[..out.len()]);
     }
@@ -437,6 +617,67 @@ pub mod tests {
         }
         let broken = stretched(RATE, Tempo { speed: 1.08, hold: 9.0, glide: 0.0 }, &[f32::NAN; 60_000], 2304);
         assert!(broken.len() > 50_000);
+    }
+
+    /// A dense song: a chord of rough notes that changes twice a second, and a drum every 90 ms.
+    fn dense(seconds: f64) -> (Vec<f32>, Vec<f64>) {
+        let hiss = noise((seconds * f64::from(RATE)) as usize);
+        let mut song = stereo(RATE, seconds, |t| {
+            let root = [55.0, 65.4, 49.0, 73.4][(t * 2.0) as usize % 4];
+            let notes = [1.0, 1.498, 2.0, 2.994, 4.01].map(|times| (0..12).map(|over| (t * root * times * f64::from(over + 1) * TAU).sin() / f64::from(over + 2)).sum::<f64>());
+            (notes.iter().sum::<f64>() * 0.6).tanh() * 0.25
+        });
+        let hits: Vec<f64> = (1..).map(|hit| f64::from(hit) * 0.09).take_while(|at| *at < seconds - 0.1).collect();
+        for at in &hits {
+            let from = (at * f64::from(RATE)) as usize;
+            for i in 0..1300 {
+                let fall = (-(i as f32) / 260.0).exp();
+                for side in 0..2 {
+                    song[(from + i) * 2 + side] += hiss[(from + i) * 2 + side] * fall * 1.2;
+                }
+            }
+        }
+        (song, hits)
+    }
+
+    /// For every 32 frames of `out`: the frame of the song they are a copy of.
+    fn copied_from(out: &[f32], song: &[f32], tempo: Tempo) -> Vec<Option<usize>> {
+        let (out, song) = (out.as_chunks::<2>().0, song.as_chunks::<2>().0);
+        let mut ahead = 0isize;
+        let copies = out.as_chunks::<32>().0.iter().enumerate().map(|(i, block)| {
+            let is_copy = |at: usize| song.get(at..at + 32).is_some_and(|part| part == block);
+            let middle = (tempo.passed((i * 32) as f64 / f64::from(RATE)) * f64::from(RATE)) as usize;
+            let near = middle.saturating_sub(900)..middle + 900;
+            let found = (i * 32).checked_add_signed(ahead).filter(|at| is_copy(*at)).or_else(|| near.into_iter().find(|at| is_copy(*at)));
+            ahead = found.map_or(ahead, |at| at as isize - (i * 32) as isize);
+            found
+        });
+        copies.collect()
+    }
+
+    #[test]
+    fn a_dense_song_is_nearly_everywhere_a_copy_of_itself() {
+        let (song, _) = dense(12.0);
+        for (speed, least) in [(0.9444, 0.93), (0.9762, 0.96), (1.0118, 0.98), (1.06, 0.93)] {
+            let tempo = Tempo { speed, hold: 5.0, glide: 5.0 };
+            let copies = copied_from(&stretched(RATE, tempo, &song, 2304), &song, tempo);
+            let share = copies.iter().flatten().count() as f64 / copies.len() as f64;
+            assert!(share >= least, "{speed}: {share:.3}");
+        }
+    }
+
+    #[test]
+    fn no_hit_is_lost_or_heard_twice() {
+        let (song, hits) = dense(12.0);
+        for speed in [0.9444, 0.9762, 1.0118, 1.06] {
+            let tempo = Tempo { speed, hold: 5.0, glide: 5.0 };
+            let copies = copied_from(&stretched(RATE, tempo, &song, 2304), &song, tempo);
+            for hit in &hits {
+                let at = (hit * f64::from(RATE)) as usize;
+                let times = copies.iter().flatten().filter(|from| (**from..**from + 32).contains(&at)).count();
+                assert_eq!(times, 1, "{speed}: the hit at {hit:.2} s");
+            }
+        }
     }
 
     #[test]

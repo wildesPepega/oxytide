@@ -200,9 +200,11 @@ equal, relative, or a fifth apart.
   of the old song three times, quieter each time. Filters run only during a
   transition. Outside of one the samples stay untouched.
 - The new song is stretched in its decoder thread, before the ring, with the
-  pitch kept (WSOLA, as in the probe, no new dependency). It runs at the tempo
-  of the old song during the transition and returns to its own over the next 8
-  bars.
+  pitch kept and no new dependency. It plays unchanged and jumps by a few
+  milliseconds now and then. For each jump, the thread looks 0.4 s ahead for the
+  moment and the place where it is heard least, away from drum hits. The song
+  runs at the tempo of the old one during the transition and returns to its own
+  over the next 8 bars.
 - A stretched deck tells which place in the song each written frame came from.
   Position, lyrics, waveform and scrobbling go by that, not by the frames
   played.
