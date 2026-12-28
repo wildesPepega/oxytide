@@ -10,7 +10,7 @@ use super::header::top_tile;
 use super::player::picture_size;
 use super::{corner, Drawer, Reader, Want};
 use crate::app::{paint_cover_r, App, NowTab, COVER_NOW};
-use crate::lyrics::active_line;
+use crate::lyrics::{fronts, paint_sung, UNSUNG};
 use crate::model::{Artist, Track};
 use crate::net::Cmd;
 use crate::theme::layout::Align;
@@ -194,10 +194,9 @@ impl App {
             return;
         }
         let time = self.lyric_time();
-        self.lyrics_view.sung = active_line(&self.lyrics_view.lines, time);
-        let next = self.lyrics_view.lines.iter().find(|line| line.start > time);
-        if let Some(line) = next.filter(|_| self.playing && !self.finished) {
-            ui::repaint_in(ctx, Duration::from_secs_f64(line.start - time));
+        let next = self.lyrics_view.follow(time);
+        if let Some(wait) = next.filter(|_| self.playing && !self.finished) {
+            ui::repaint_in(ctx, Duration::from_secs_f64(wait));
         }
     }
 
@@ -235,7 +234,13 @@ impl App {
             Align::Center => area.center().x,
             Align::End => area.right(),
         };
-        ui.painter().galley(egui::pos2(x, area.top()), galley, look().text);
+        let pos = egui::pos2(x, area.top());
+        let Some(letters) = self.lyrics_view.letters_sung else {
+            ui.painter().galley(pos, galley, look().text);
+            return;
+        };
+        let soft = galley.rows.first().map_or(0.0, |row| row.height() * 0.4);
+        paint_sung(ui.painter(), pos, &galley, &fronts(&galley, letters), soft, [look().text, look().text.gamma_multiply(UNSUNG)]);
     }
 
     /// Whether the place in the song moves on by itself.
@@ -895,6 +900,81 @@ pub mod tests {
         let drawn = test.frame(vec![]);
         let line = ["Alpha", "Beta", "Gamma"].into_iter().find(|line| drawn.contains(line));
         (test.app.rects.settings.unwrap().top(), line)
+    }
+
+    /// Each piece in which `text` is painted: from where to where, and how opaque.
+    fn pieces_of(drawn: &Drawn, text: &str) -> Vec<(f32, f32, u8)> {
+        let shapes = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            Shape::Text(shape) if shape.galley.text() == text => {
+                let seen = shape.visual_bounding_rect().intersect(clipped.clip_rect);
+                seen.is_positive().then_some((seen.left(), seen.right(), shape.override_text_color?.a()))
+            }
+            _ => None,
+        });
+        shapes.collect()
+    }
+
+    #[test]
+    fn the_sung_line_lights_up_word_by_word() {
+        let mut test = sung();
+        test.app.playing = false;
+        let word_times = vec![vec![(20.0, 21.0), (30.0, 30.2), (40.0, 41.0)]];
+        test.app.lyrics = Some(Lyrics { word_times, plain: String::new(), synced: vec![(20.0, "Alpha Beta Gamma".into())] });
+        let mut at = |position| {
+            line_at(&mut test, position);
+            pieces_of(&test.frame(vec![]), "Alpha Beta Gamma")
+        };
+        let [before, all] = [at(20.0), at(60.0)];
+        assert!(before.len() == 1 && all.len() == 1 && before[0].2 < 150 && all[0].2 == 255, "{before:?} {all:?}");
+        let (left, right) = (all[0].0, all[0].1);
+        let mut last = left;
+        for (time, share) in [(25.0, 0.31), (30.1, 0.44), (35.0, 0.6), (40.3, 0.8)] {
+            let pieces = at(time);
+            let lit = pieces.iter().filter(|(.., alpha)| *alpha == 255).map(|(_, to, _)| *to).fold(left, f32::max);
+            assert!(lit > last && ((lit - left) / (right - left) - share).abs() < 0.12, "{lit} of {left} to {right} at {time}");
+            assert!(pieces.windows(2).all(|pair| (pair[0].1 - pair[1].0).abs() < 0.6 && pair[0].2 >= pair[1].2), "{pieces:?}");
+            last = lit;
+        }
+    }
+
+    #[test]
+    fn the_light_goes_through_the_rows_of_a_long_line() {
+        let words = ["word"; 80].join(" ");
+        let mut test = themed("columns = [\"1fr\"]\nrows = [\"200\", \"44\", \"1fr\", \"88\"]\nrow_gap = 0\nlayout = \"\"\"\nlyrics\nsettings\ncontent\ncontrols\n\"\"\"\n[main.lyrics]\nstyle = \"line\"\nsize = 20\nalign = \"center\"");
+        test.app.playing = false;
+        let word_times = vec![(0..80).map(|i| (f64::from(i), f64::from(i) + 0.2)).collect()];
+        test.app.lyrics = Some(Lyrics { word_times, plain: String::new(), synced: vec![(0.0, words.clone())] });
+        let shares = [10.5, 40.5, 79.9].map(|position| {
+            line_at(&mut test, position);
+            let pieces = pieces_of(&test.frame(vec![]), &words);
+            let width = |lit: bool| pieces.iter().filter(|(.., alpha)| (*alpha == 255) == lit).map(|(from, to, _)| to - from).sum::<f32>();
+            width(true) / (width(true) + width(false))
+        });
+        for (share, wanted) in shares.into_iter().zip([11.0 / 80.0, 41.0 / 80.0, 1.0]) {
+            assert!((share - wanted).abs() < 0.06, "{shares:?}");
+        }
+    }
+
+    #[test]
+    fn the_column_lights_up_word_by_word() {
+        let mut test = glass();
+        (test.app.playing, test.app.now_open) = (false, true);
+        test.frame(vec![]);
+        let word_times = vec![vec![(20.0, 20.5), (30.0, 30.2), (40.0, 41.0)]];
+        test.app.lyrics = Some(Lyrics { word_times, plain: String::new(), synced: vec![(20.0, "Alpha Beta Gamma".into())] });
+        let mut at = |position| {
+            test.app.position = position;
+            let drawn = (0..3).map(|_| test.frame(vec![])).last().unwrap();
+            ["Alpha", "Beta", "Gamma"].map(|word| {
+                let alphas = pieces_of(&drawn, word).into_iter().map(|(.., alpha)| alpha);
+                alphas.clone().max().zip(alphas.min()).unwrap()
+            })
+        };
+        let [alpha, beta, gamma] = at(30.1);
+        assert!(alpha.0 == 255 && alpha.1 == 255, "{alpha:?}");
+        assert!(beta.0 == 255 && beta.1 < 150, "{beta:?}");
+        assert!(gamma.0 < 150, "{gamma:?}");
+        assert!(at(60.0).iter().all(|word| *word == (255, 255)));
     }
 
     #[test]

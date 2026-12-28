@@ -80,6 +80,11 @@ impl App {
         is_shown || self.drawer == Some(Drawer::Text)
     }
 
+    /// Whether lyrics could be seen in the last frame.
+    pub(super) fn reads_lyrics(&self) -> bool {
+        self.lyrics_needed.is_some_and(|(_, reader)| self.is_open(reader))
+    }
+
     pub(super) fn uses_lrclib(&self, song: u64) -> bool {
         let is_used = self.cfg.uses_word_lyrics(song) && self.user.is_some();
         #[cfg(debug_assertions)]
@@ -792,18 +797,99 @@ mod tests {
         assert!(told(&mut test).is_empty());
     }
 
-    #[test]
-    fn glass_shows_tidals_lyrics_and_asks_nobody() {
-        for lyrics in [of_tidal(), Lyrics { plain: "Only text".into(), ..Lyrics::default() }] {
-            let mut test = glass();
-            (test.app.now_open, test.app.cfg.word_lyrics) = (true, true);
-            test.frame(vec![]);
-            tidal_answers(&mut test, 2, lyrics);
-            for _ in 0..100 {
-                pass(&mut test, 1.0);
-            }
-            assert!(told(&mut test).is_empty());
+    /// Every place without a timeline where lyrics are seen.
+    fn places() -> [(&'static str, TestApp); 4] {
+        let [mut column, mut drawer] = [glass(), glass()];
+        column.app.now_open = true;
+        drawer.app.open_drawer(Drawer::Text);
+        let mut board = glass();
+        board.pick(crate::theme::read::read(include_str!("../../../examples/themes/board.toml")).unwrap());
+        let mut places = [("the column of Glass", column), ("the drawer", drawer), ("the sung line of Flood", flood(WINDOW)), ("Board", board)];
+        for (_, test) in &mut places {
+            test.app.queue = (1..=4).map(short).collect();
+            test.app.current = Some(short(2));
+            (test.app.duration, test.app.position, test.app.playing) = (3.0, 1.0, true);
+            (test.app.cfg.word_lyrics, test.app.cfg.repeat) = (true, RepeatMode::One);
+            (0..3).for_each(|_| drop(test.frame(vec![])));
+            tidal_answers(test, 2, of_tidal());
         }
+        places
+    }
+
+    #[test]
+    fn words_that_fit_are_shown_wherever_there_are_lyrics() {
+        for whole_waveform in [true, false] {
+            for (place, mut test) in places() {
+                test.app.cfg.whole_waveform = whole_waveform;
+                pass(&mut test, 2.1);
+                assert_eq!(streams(&mut test), 1, "{place}");
+                answer(&mut test, 2, &test_server(Arc::new(wav()), true).0);
+                until_idle(&mut test);
+                test.app.words.put_curve(2, curve());
+                test.frame(vec![]);
+                assert_eq!(told(&mut test), [Some(2)], "{place}");
+                lrclib_answers(&mut test, 2, with_words(true));
+                assert!(has_word_times(&test), "{place}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_loaded_for_words_that_nobody_sees() {
+        let ends: [Change; 3] = [
+            ("the setting is off", |test| test.app.cfg.word_lyrics = false),
+            ("signed out", |test| test.app.user = None),
+            ("hidden", |test| test.app.window_hidden = true),
+        ];
+        for (what, change) in ends {
+            for (place, mut test) in places() {
+                change(&mut test);
+                (0..20).for_each(|_| drop(pass(&mut test, 1.0)));
+                assert_eq!(streams(&mut test), 0, "{what}, {place}");
+            }
+        }
+        let [(_, mut column), (_, mut drawer), ..] = places();
+        (column.app.now_open, drawer.app.drawer) = (false, None);
+        for mut test in [column, drawer] {
+            (0..20).for_each(|_| drop(pass(&mut test, 1.0)));
+            assert_eq!(streams(&mut test), 0, "the main view of Glass has no lyrics");
+        }
+    }
+
+    #[test]
+    fn a_song_whose_words_are_judged_is_not_loaded_without_a_timeline() {
+        for (place, mut test) in places() {
+            test.app.words.answered(2, with_words(true));
+            test.app.words.put_curve(2, curve());
+            (0..20).for_each(|_| drop(pass(&mut test, 1.0)));
+            assert_eq!(streams(&mut test), 0, "{place}");
+            assert!(has_word_times(&test), "{place}");
+        }
+    }
+
+    #[test]
+    fn a_load_for_the_words_ends_when_the_lyrics_are_closed() {
+        let [(_, mut test), ..] = places();
+        pass(&mut test, 2.1);
+        answer(&mut test, 2, &crate::audio::test_silent_server(None).0);
+        assert_eq!(test.app.waveforms.loads(), Some(2));
+        test.app.now_open = false;
+        (0..3).for_each(|_| drop(test.frame(vec![])));
+        assert_eq!(test.app.waveforms.loads(), None);
+    }
+
+    /// `needed` is of the song before in the first frame of a new one.
+    #[test]
+    fn the_next_song_is_loaded_ahead_and_goes_on_loading_when_it_starts() {
+        let [(_, mut test), ..] = places();
+        test.app.cfg.repeat = RepeatMode::Off;
+        test.app.words.answered(2, with_words(true));
+        test.app.words.put_curve(2, curve());
+        pass(&mut test, 2.1);
+        answer(&mut test, 3, &crate::audio::test_silent_server(None).0);
+        assert_eq!(test.app.waveforms.loads(), Some(3));
+        play(&mut test, 3);
+        assert_eq!(test.app.waveforms.loads(), Some(3));
     }
 
     /// Each of these alone keeps every song from LRCLIB.
@@ -1102,8 +1188,7 @@ mod tests {
     #[test]
     fn the_setting_is_the_first_of_the_lyrics_in_every_design() {
         const TITLE: &str = "Lyrics from LRCLIB, word by word";
-        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\", and loads the small version of each song with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
-        const NOTE: &str = "“Waveform of the whole song” is off, so words are not shown one by one.";
+        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
         for mut test in [glass(), asked()] {
             test.app.cfg.word_lyrics = false;
             (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Appearance);
@@ -1120,13 +1205,8 @@ mod tests {
             assert!(row.bottom() < drawn.texts("Timing")[0].top());
             assert!(drawn.texts("Depth blur").iter().all(|depth| row.bottom() < depth.top()));
 
-            test.app.cfg.whole_waveform = false;
-            assert!(!settled(&mut test).contains(NOTE), "it is off");
             test.click(row.center());
             assert!(test.app.cfg.word_lyrics && test.app.dirty);
-            assert!(settled(&mut test).contains(NOTE));
-            test.app.cfg.whole_waveform = true;
-            assert!(!settled(&mut test).contains(NOTE));
 
             test.app.words.answered(9, with_lines());
             let row = settled(&mut test).texts(TITLE)[0];

@@ -27,7 +27,7 @@ impl App {
         self.envelopes.set_playing(current);
         self.waveforms.follow(current.filter(|_| self.loading.is_none()));
         let arrived = self.waveforms.take_arrived();
-        if !self.shows_waveforms() {
+        if !self.is_waveform_needed() {
             self.waveforms.stop();
             return;
         }
@@ -79,13 +79,18 @@ impl App {
         }
     }
 
-    fn shows_waveforms(&self) -> bool {
-        let is_seen = self.egui_ctx.is_some() && !self.window_hidden && self.sight != Sight::Hidden;
-        let is_shown = is_seen && self.cfg.whole_waveform && self.shows_detail() && self.winamp.is_none() && self.stage.scene.is_some();
+    fn is_waveform_needed(&self) -> bool {
+        let is_seen = self.egui_ctx.is_some() && !self.window_hidden && self.sight != Sight::Hidden && self.winamp.is_none();
+        let is_needed = is_seen && (self.shows_waveforms() || self.cfg.word_lyrics && self.reads_lyrics());
         // nobody would answer there
         #[cfg(debug_assertions)]
-        let is_shown = is_shown && !crate::demo::is_silent();
-        is_shown
+        let is_needed = is_needed && !crate::demo::is_silent();
+        is_needed
+    }
+
+    /// On a timeline. Elsewhere only the check of LRCLIB's words needs them.
+    fn shows_waveforms(&self) -> bool {
+        self.cfg.whole_waveform && self.shows_detail() && self.stage.scene.is_some()
     }
 
     fn may_fetch_waveforms(&self) -> bool {
@@ -96,7 +101,7 @@ impl App {
     /// for it, and may it need onsets.
     fn waveform_songs(&self) -> impl Iterator<Item = (&Track, bool)> {
         let ahead = self.songs_ahead().take(AHEAD);
-        let in_row = self.songs_in_row().filter(|song| self.downloads.is_saved(song.id));
+        let in_row = self.songs_in_row().filter(|song| self.shows_waveforms() && self.downloads.is_saved(song.id));
         self.current.iter().chain(ahead).map(|song| (song, true)).chain(in_row.map(|song| (song, false)))
     }
 
@@ -141,7 +146,8 @@ impl App {
         for (song, plays_soon) in self.waveform_songs() {
             let seconds = f64::from(song.duration);
             let with_onsets = plays_soon && self.uses_lrclib(song.id) && self.words.wants_onsets(song.id);
-            let is_complete = self.envelopes.has_whole(song.id) && (!with_onsets || self.waveforms.was_loaded_again(song.id));
+            let has_enough = self.envelopes.has_whole(song.id) || !self.shows_waveforms();
+            let is_complete = has_enough && (!with_onsets || self.envelopes.has_whole(song.id) && self.waveforms.was_loaded_again(song.id));
             if is_complete || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
                 continue;
             }
@@ -1184,7 +1190,7 @@ pub mod tests {
             test.window.y = 3000.0;
             let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
             assert!(drawn.contains("about 3 MB each"));
-            assert!(drawn.contains("With Data saver, only downloaded songs are loaded, unless the lyrics from LRCLIB are on."));
+            assert!(drawn.contains("With Data saver, only downloaded songs are loaded. The lyrics from LRCLIB load both in any case."));
             let row = drawn.texts("Waveform of the whole song")[0].center();
             test.click(row);
             assert!(!test.app.cfg.whole_waveform);
