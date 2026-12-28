@@ -174,6 +174,7 @@ impl TestApp {
             uuid: "Morning".into(),
             title: "Morning".into(),
             creator: String::new(),
+            creator_id: None,
             description: String::new(),
             cover: None,
             tracks: Arc::new((1..=count).map(song).collect()),

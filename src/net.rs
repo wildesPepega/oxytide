@@ -13,7 +13,7 @@ use tokio::sync::mpsc::{self as tmpsc, Receiver as CmdReceiver, Sender as CmdSen
 use tokio::sync::{watch, Semaphore};
 
 use crate::link::{self, Kind, Link, Service};
-use crate::model::{Album, Brake, ImportTrack, ArtistPage, CreditGroup, LikedStamp, Lyrics, Playlist, SearchResults, StreamInfo, Track};
+use crate::model::{Album, Brake, ImportTrack, ArtistPage, CreditGroup, LikedStamp, Lyrics, Playlist, Saved, SavedKind, SearchResults, StreamInfo, Track};
 use crate::streaming_right::StreamingRight;
 use crate::tidal::{Listing, Poll, TidalClient, Tokens};
 
@@ -32,6 +32,11 @@ pub enum Cmd {
     SetLiked {
         track_id: u64,
         liked: bool,
+    },
+    /// Save a playlist of somebody else, a mix or an album to the library, or take it out.
+    SetSaved {
+        entry: Box<Saved>,
+        is_saved: bool,
     },
     AddToPlaylist {
         uuid: String,
@@ -80,6 +85,8 @@ pub enum Cmd {
     },
     /// The list of the user's playlists, to see whether one has changed.
     CheckPlaylists,
+    /// What is saved to the library besides songs.
+    CheckSaved,
     /// `LoadPlaylist` that nobody waits for: a failure is not told.
     RefreshPlaylist {
         uuid: String,
@@ -216,6 +223,10 @@ pub enum Ev {
     /// `asked`, here and below: the number of the command that asked for this. Changes of the account and
     /// requests for lists are numbered in the order they are sent.
     Playlists(Vec<Playlist>, u64),
+    /// What is saved to the library, by kind. One that is missing could not be read, or was not asked for.
+    Saved(Vec<(SavedKind, Vec<Saved>)>, u64),
+    /// As `LikedUnknown`, for what is saved.
+    SavedUnknown,
     PlaylistTracks {
         uuid: String,
         tracks: Vec<Track>,
@@ -234,8 +245,8 @@ pub enum Ev {
     Removed { uuid: String, track_id: u64, occurrence: usize },
     /// TIDAL has deleted the playlist.
     Deleted { uuid: String },
-    /// A `CheckLiked`, `CheckPlaylists` or `RefreshPlaylist` had no answer; `what` is `liked`, `playlists`
-    /// or the playlist.
+    /// A `CheckLiked`, `CheckPlaylists`, `CheckSaved` or `RefreshPlaylist` had no answer; `what` is `liked`,
+    /// `playlists`, `saved` or the playlist. What did come of `CheckSaved` follows as `Saved`.
     CheckFailed {
         what: String,
         is_refused: bool,
@@ -371,7 +382,7 @@ pub struct Net {
 impl Cmd {
     /// Loads or checks a list.
     fn is_list(&self) -> bool {
-        matches!(self, Self::LoadFavorites | Self::LoadPlaylist { .. } | Self::RefreshPlaylist { .. } | Self::CheckLiked { .. } | Self::CheckPlaylists)
+        matches!(self, Self::LoadFavorites | Self::LoadPlaylist { .. } | Self::RefreshPlaylist { .. } | Self::CheckLiked { .. } | Self::CheckPlaylists | Self::CheckSaved)
     }
 
     /// App and worker count these alike, so that an answer says what had been sent when it was
@@ -386,6 +397,7 @@ impl Cmd {
         matches!(
             self,
             Self::SetLiked { .. }
+                | Self::SetSaved { .. }
                 | Self::AddToPlaylist { .. }
                 | Self::RemoveFromPlaylist { .. }
                 | Self::EditPlaylist { .. }
@@ -618,6 +630,7 @@ async fn worker(
             | Cmd::LoadFavorites
             | Cmd::CheckLiked { .. }
             | Cmd::CheckPlaylists
+            | Cmd::CheckSaved
             | Cmd::RefreshPlaylist { .. }
             | Cmd::Image(_)
             // answered on their own task above
@@ -636,6 +649,26 @@ async fn worker(
                             Ok((list, stamp)) => send_tracks(&ev, "liked".into(), list, Some(stamp), number, &signed_out),
                             Err(_) => {
                                 let _ = ev.send(Ev::LikedUnknown);
+                            }
+                        }
+                    }
+                }
+            }
+            Cmd::SetSaved { entry, is_saved } => {
+                let kind = SavedKind::of(&entry.list.uuid);
+                match client.set_saved(&entry.list.uuid, is_saved).await {
+                    Ok(()) if number < signed_out.load(Ordering::Relaxed) => {}
+                    Ok(()) => {
+                        let mut kept: Vec<Saved> = crate::cache::read(kind.cache_name()).unwrap_or_default();
+                        Saved::change(&mut kept, *entry, is_saved);
+                        crate::cache::write(kind.cache_name(), &kept);
+                    }
+                    Err(e) => {
+                        send_error(&ev, &e);
+                        match client.saved(kind).await {
+                            Ok(all) => send_saved(&ev, vec![(kind, all)], number, &signed_out),
+                            Err(_) => {
+                                let _ = ev.send(Ev::SavedUnknown);
                             }
                         }
                     }
@@ -913,7 +946,36 @@ async fn read_list(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, asked: u64
                 Err(e) => check_failed(&ev, &e, "playlists".into()),
             }
         }
+        Cmd::CheckSaved => read_saved(&client, &ev, asked, signed_out).await,
         _ => {}
+    }
+}
+
+/// Reads each kind on its own, so that one that fails does not keep back the others.
+async fn read_saved(client: &TidalClient, ev: &Sender<Ev>, asked: u64, signed_out: &AtomicU64) {
+    let read = |kind| {
+        let mut client = client.clone();
+        async move { (kind, client.saved(kind).await) }
+    };
+    let [a, b, c] = SavedKind::ALL;
+    let (a, b, c) = tokio::join!(read(a), read(b), read(c));
+    if asked < signed_out.load(Ordering::Relaxed) {
+        return;
+    }
+    let (mut came, mut failure) = (Vec::new(), None);
+    for (kind, result) in [a, b, c] {
+        match result {
+            Ok(all) => came.push((kind, all)),
+            // a refusal says more than anything else
+            Err(e) if failure.is_none() || crate::tidal::refusal(&e).is_some() => failure = Some(e),
+            Err(_) => {}
+        }
+    }
+    if let Some(e) = failure {
+        check_failed(ev, &e, "saved".into());
+    }
+    if !came.is_empty() {
+        send_saved(ev, came, asked, signed_out);
     }
 }
 
@@ -1411,8 +1473,9 @@ async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed
             tokio::spawn(async move {
                 let (user_name, picture) = client.user_profile(user_id).await.unwrap_or_default();
                 let _ = ev.send(Ev::LoggedIn { user_id, user_name, picture, country_code });
-                let mut home_client = client.clone();
-                let (playlists, ()) = tokio::join!(client.user_playlists(user_id), load_home(&mut home_client, &ev));
+                let (mut home_client, saved_client) = (client.clone(), client.clone());
+                let (playlists, (), ()) =
+                    tokio::join!(client.user_playlists(user_id), load_home(&mut home_client, &ev), read_saved(&saved_client, &ev, asked, &signed_out));
                 match playlists {
                     Ok(playlists) => send_playlists(&ev, playlists, asked, &signed_out),
                     Err(e) => send_error(&ev, &e),
@@ -1469,6 +1532,16 @@ fn send_playlists(ev: &Sender<Ev>, list: Vec<Playlist>, asked: u64, signed_out: 
     }
     crate::cache::write("playlists", &list);
     let _ = ev.send(Ev::Playlists(list, asked));
+}
+
+fn send_saved(ev: &Sender<Ev>, kinds: Vec<(SavedKind, Vec<Saved>)>, asked: u64, signed_out: &AtomicU64) {
+    if asked < signed_out.load(Ordering::Relaxed) {
+        return;
+    }
+    for (kind, all) in &kinds {
+        crate::cache::write(kind.cache_name(), all);
+    }
+    let _ = ev.send(Ev::Saved(kinds, asked));
 }
 
 async fn load_home(client: &mut TidalClient, ev: &Sender<Ev>) {
@@ -2259,7 +2332,7 @@ mod word_lyrics_tests {
 #[cfg(test)]
 pub(crate) mod change_tests {
     use super::{worker, Cmd, Ev, Prepared};
-    use crate::model::{Brake, LikedStamp};
+    use crate::model::{Brake, LikedStamp, Saved, SavedKind};
     use crate::tidal::test_server::{client, serve, Seen};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -2339,7 +2412,7 @@ pub(crate) mod change_tests {
             let mut answers = Vec::new();
             let mut is_changing = false;
             for command in commands.into_iter().filter(Cmd::is_numbered) {
-                let is_list = matches!(command, Cmd::LoadFavorites | Cmd::LoadPlaylist { .. } | Cmd::RefreshPlaylist { .. } | Cmd::CheckLiked { .. } | Cmd::CheckPlaylists);
+                let is_list = command.is_list();
                 is_changing |= command.is_numbered() && !is_list;
                 assert!(self.queue.try_send(command).is_ok());
                 if !is_list {
@@ -2414,7 +2487,7 @@ pub(crate) mod change_tests {
     }
 
     pub fn is_answer(event: &Ev) -> bool {
-        matches!(event, Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::PlaylistTracks { .. } | Ev::Playlists(..) | Ev::CheckFailed { .. } | Ev::TracksFailed { .. } | Ev::Error(_))
+        matches!(event, Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::PlaylistTracks { .. } | Ev::Playlists(..) | Ev::Saved(..) | Ev::CheckFailed { .. } | Ev::TracksFailed { .. } | Ev::Error(_))
     }
 
     fn songs(ids: &[u64]) -> Arc<Vec<crate::model::Track>> {
@@ -2502,8 +2575,8 @@ pub(crate) mod change_tests {
         assert_eq!((got, requests), (vec![2, 1], vec![1, 100]));
     }
 
-    fn checks() -> [(Cmd, &'static str); 3] {
-        [(check(&[1]), "liked"), (Cmd::CheckPlaylists, "playlists"), (Cmd::RefreshPlaylist { uuid: "a".into() }, "a")]
+    fn checks() -> [(Cmd, &'static str); 4] {
+        [(check(&[1]), "liked"), (Cmd::CheckPlaylists, "playlists"), (Cmd::CheckSaved, "saved"), (Cmd::RefreshPlaylist { uuid: "a".into() }, "a")]
     }
 
     /// A list of `there` songs of which TIDAL sends only the first `sent`, under the total `total`.
@@ -2608,11 +2681,11 @@ pub(crate) mod change_tests {
         let (queue, receiver) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default()));
-        for command in [Cmd::LoadFavorites, check(&[2, 1]), Cmd::Logout] {
+        for command in [Cmd::LoadFavorites, check(&[2, 1]), Cmd::CheckSaved, Cmd::Logout] {
             assert!(queue.try_send(command).is_ok());
         }
         let began = std::time::Instant::now();
-        while seen.lock().unwrap().len() < 2 {
+        while seen.lock().unwrap().len() < 5 {
             assert!(began.elapsed() < Duration::from_secs(10), "the lists were not asked for");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2623,6 +2696,91 @@ pub(crate) mod change_tests {
         drop(closed);
         let later = events.recv_timeout(Duration::from_secs(1));
         assert!(later.is_err(), "an answer of the old sign-in came");
+    }
+
+    /// TIDAL with one saved list of each kind and no own playlists. `status` answers for the first line of a
+    /// request.
+    fn library(status: impl Fn(&str) -> u16 + Send + Sync + 'static) -> (String, Seen) {
+        serve(move |line| {
+            let entry = |date: &str, item: serde_json::Value| serde_json::json!({ "items": [{ "created": date, "item": item }], "totalNumberOfItems": 1 }).to_string();
+            let body = if line.contains("/sessions") {
+                r#"{"userId":1,"countryCode":"DE"}"#.into()
+            } else if line.starts_with("GET /v1/playlists/") {
+                r#"{"uuid":"p","title":"p","creator":{"id":2}}"#.into()
+            } else if line.contains("/favorites/playlists") {
+                entry("2026-01-01", serde_json::json!({ "uuid": "p", "title": "p", "creator": { "id": 0 } }))
+            } else if line.contains("/favorites/albums") {
+                entry("2026-01-02", serde_json::json!({ "id": 7, "title": "a" }))
+            } else if line.contains("/favorites/mixes?") {
+                r#"{"items":[{"dateAdded":"2026-01-03","id":"m","title":"m"}],"cursor":null}"#.into()
+            } else {
+                r#"{"items":[],"totalNumberOfItems":0}"#.into()
+            };
+            (status(line), body)
+        })
+    }
+
+    fn saved(uuid: &str) -> Saved {
+        Saved { added: None, list: crate::model::Playlist { uuid: uuid.into(), title: uuid.into(), ..Default::default() } }
+    }
+
+    fn set_saved(uuid: &str, is_saved: bool) -> Cmd {
+        Cmd::SetSaved { entry: Box::new(saved(uuid)), is_saved }
+    }
+
+    fn uuids(event: &Ev) -> Vec<&str> {
+        let Ev::Saved(kinds, _) = event else { panic!("not what is saved") };
+        kinds.iter().flat_map(|(_, all)| all).map(|saved| saved.list.uuid.as_str()).collect()
+    }
+
+    #[test]
+    fn what_is_saved_comes_with_the_user() {
+        let (address, _) = library(|_| 200);
+        let told = answers(&address, vec![Cmd::LoadUser], |event| matches!(event, Ev::Saved(..)));
+        assert_eq!(uuids(told.last().unwrap()), ["p", "mix:m", "album:7"]);
+    }
+
+    #[test]
+    fn a_kind_that_fails_does_not_keep_back_the_others() {
+        for (failing, status, came) in [("/playlists", 500, ["mix:m", "album:7"]), ("/mixes", 429, ["p", "album:7"]), ("/albums", 403, ["p", "mix:m"])] {
+            let (address, _) = library(move |line| if line.contains(failing) { status } else { 200 });
+            let told = answers(&address, vec![Cmd::CheckSaved], |event| matches!(event, Ev::Saved(..)));
+            assert!(matches!(&told[..], [Ev::CheckFailed { what, is_refused }, Ev::Saved(..)] if what == "saved" && *is_refused == (status != 500)), "{failing}");
+            assert_eq!(uuids(&told[1]), came, "{failing}");
+        }
+    }
+
+    #[test]
+    fn a_change_that_fails_reads_back_its_own_kind() {
+        let (address, seen) = library(|line| if line.starts_with("PUT ") { 500 } else { 200 });
+        let told = answers(&address, vec![set_saved("mix:x", true)], |event| matches!(event, Ev::Saved(..)));
+        assert!(matches!(&told[..], [Ev::Error(_), Ev::Saved(kinds, 1)] if kinds.len() == 1));
+        assert_eq!(uuids(&told[1]), ["mix:m"]);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        let (address, _) = library(|_| 500);
+        let told = answers(&address, vec![set_saved("mix:x", true)], |event| matches!(event, Ev::SavedUnknown));
+        assert!(matches!(&told[..], [Ev::Error(_), Ev::SavedUnknown]));
+    }
+
+    #[test]
+    fn what_is_saved_is_kept_for_the_next_start() {
+        let _cache = crate::cache::test_dir();
+        let kept = |kind: SavedKind| {
+            let all: Option<Vec<Saved>> = crate::cache::read(kind.cache_name());
+            all.map(|all| all.into_iter().map(|saved| saved.list.uuid).collect::<Vec<_>>())
+        };
+        let (address, _) = library(|line| if line.starts_with("DELETE ") { 500 } else { 200 });
+        let wire = Wire::new(&address);
+        wire.run(vec![Cmd::CheckSaved]);
+        assert_eq!(SavedKind::ALL.map(kept), [Some(vec!["p".to_string()]), Some(vec!["mix:m".into()]), Some(vec!["album:7".into()])]);
+        wire.run(vec![set_saved("mix:x", true), set_saved("p", false), set_saved("album:7", false)]);
+        assert_eq!(SavedKind::ALL.map(kept), [Some(vec![]), Some(vec!["mix:x".to_string(), "mix:m".into()]), Some(vec!["album:7".into()])]);
+        // a sign-out that is sent before the change is made: the changes above were 2 to 4, this one is 6, and
+        // the harness has a command of its own behind each
+        wire.signed_out.store(7, Ordering::Relaxed);
+        wire.run(vec![set_saved("mix:y", true)]);
+        assert_eq!(kept(SavedKind::Mix).unwrap(), ["mix:x", "mix:m"]);
     }
 
     #[test]

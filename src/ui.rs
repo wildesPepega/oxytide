@@ -830,6 +830,15 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
 }
 
 pub fn action_button_with(ui: &mut Ui, sense: Sense, icon: &str, label: &str, primary: bool) -> Response {
+    paint_action_button(ui, sense, icon, label, primary, primary)
+}
+
+/// An [`action_button`] for something that is on or off, which its icon shows.
+pub fn toggle_button(ui: &mut Ui, icon: &str, label: &str, is_on: bool) -> Response {
+    paint_action_button(ui, Sense::click(), icon, label, false, is_on)
+}
+
+fn paint_action_button(ui: &mut Ui, sense: Sense, icon: &str, label: &str, primary: bool, is_filled: bool) -> Response {
     let l = look();
     let icon_w = if icon.is_empty() { 0.0 } else { 24.0 };
     let room = ui.max_rect().width() - icon_w - 32.0;
@@ -852,7 +861,7 @@ pub fn action_button_with(ui: &mut Ui, sense: Sense, icon: &str, label: &str, pr
     p.rect_filled(rect, l.pill(rect.height()), fill);
     let mut x = rect.left() + 16.0;
     if !icon.is_empty() {
-        let family = if primary { fill_family() } else { FontFamily::Proportional };
+        let family = if is_filled { fill_family() } else { FontFamily::Proportional };
         paint_icon(p, egui::pos2(x + 8.0, rect.center().y), icon, 17.0, ink, family);
         x += icon_w;
     }

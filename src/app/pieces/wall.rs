@@ -77,6 +77,7 @@ impl Pointed {
             Some(1) => "1 song".to_owned(),
             Some(count) => format!("{count} songs"),
             None if playlist.uuid.starts_with("mix:") => playlist.description.clone().unwrap_or_default(),
+            None if playlist.uuid.starts_with("album:") => playlist.creator.as_ref().and_then(|creator| creator.name.clone()).unwrap_or_default(),
             None => String::new(),
         };
         Self { title: playlist.title.clone(), note }
@@ -505,7 +506,7 @@ impl App {
                     if !visible.contains(&row) {
                         continue;
                     }
-                    let (action, has_menu) = tile.draw(ui, response, &self.textures, playlist, &self.card_state(&playlist.uuid));
+                    let (action, has_menu) = tile.draw(ui, response, &self.textures, playlist, &self.card_state(playlist));
                     if let Some(action) = action {
                         chosen = Some((playlist.clone(), action));
                     }
@@ -539,13 +540,15 @@ impl App {
 
     /// Why there is little to see.
     fn wall_note(&self, ui: &mut Ui, only_downloads: bool, is_empty: bool) {
-        let shows_downloads = only_downloads || (self.offline && self.playlists.is_empty());
+        let shows_downloads = only_downloads || self.knows_only_downloads();
         let note = if shows_downloads {
             is_empty.then_some("Nothing is downloaded yet.")
         } else if !self.playlists.is_empty() {
             None
         } else if self.playlists_loading {
             Some("Loading playlists…")
+        } else if !self.saved.is_empty() {
+            None
         } else {
             Some("You have no playlists yet.")
         };
@@ -2294,6 +2297,8 @@ mod tests {
         ] {
             assert_eq!(super::Pointed::new(&list(uuid, count, description)).note, note, "{uuid}, {count:?}, {description:?}");
         }
+        let creator = Some(crate::model::PlaylistCreator { id: None, name: Some("Neon Orchard".into()) });
+        assert_eq!(super::Pointed::new(&Playlist { creator, ..list("album:1", None, None) }).note, "Neon Orchard");
         let mut test = with_open_mixes(with_mixes(WINDOW));
         let drawn = point_at(&mut test, "Daily Mix 2");
         assert_eq!(["title", "artist"].map(|name| texts_in(&test, &drawn, name)), [["Daily Mix 2"], ["Kite Harbor, Glass Meridian and more"]]);
@@ -2964,7 +2969,8 @@ mod tests {
         assert_eq!(entries(&mut test, "Liked Songs"), ["Play", "Shuffle", "Add to queue", "Open", "Download"]);
         test.app.downloads.keep(Collection { kind: "liked".into(), id: LIKED_UUID.into(), title: "Liked Songs".into(), cover: None, tracks: vec![song(5)] });
         assert_eq!(entries(&mut test, "Liked Songs"), ["Play", "Shuffle", "Add to queue", "Open", "Remove download"]);
-        assert!(test.app.card_state("artist:7").download.is_none(), "an artist cannot be downloaded");
+        let artist = Playlist { uuid: "artist:7".into(), ..Default::default() };
+        assert!(test.app.card_state(&artist).download.is_none(), "an artist cannot be downloaded");
     }
 
     #[test]

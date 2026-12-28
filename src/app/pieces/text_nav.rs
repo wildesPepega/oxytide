@@ -105,7 +105,7 @@ impl App {
         for playlist in self.known_playlists(rows) {
             let on_page = self.view == View::Playlists && !self.wall.is_open;
             let is_shown = on_page && self.open_playlist.as_ref().is_some_and(|open| open.uuid == playlist.uuid);
-            let state = self.card_state(&playlist.uuid);
+            let state = self.card_state(&playlist);
             let place = allocate_for(ui, vec2(ui.available_width(), ROW), state.id);
             let name = entry_at(ui, place, &playlist.title, is_shown, 0.0).0;
             if name.gained_focus() {
