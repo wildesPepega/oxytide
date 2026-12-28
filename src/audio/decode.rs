@@ -20,8 +20,10 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use super::stream::{Plan, StreamReader, Stopper, Supply};
+use super::stretch::Stretch;
 use crate::envelope::{Meter, PER_SECOND};
 use crate::manifest::Source;
+use crate::transition::Tempo;
 
 /// A saved song that cannot be read (changed on disk, or another installation's).
 #[derive(Debug)]
@@ -228,10 +230,11 @@ pub struct Feed {
 }
 
 impl Feed {
-    /// Decode `source` from `start_at` seconds into `ring` at `out_rate`. `known_duration` is the
-    /// track length TIDAL gives, for streams that do not say. An `out_rate` of 0 is decided by the
-    /// engine once the stream's own rate is known (see `Status::ready`): the decoder waits for it.
-    pub fn start(source: Source, codec: Option<String>, start_at: f64, known_duration: f64, out_rate: Arc<AtomicU32>, ring: rtrb::Producer<f32>) -> Self {
+    /// Decode `source` from `start_at` seconds, where `tempo` begins, into `ring` at `out_rate`.
+    /// `known_duration` is the track length TIDAL gives, for streams that do not say. An `out_rate`
+    /// of 0 is decided by the engine once the stream's own rate is known (see `Status::ready`): the
+    /// decoder waits for it.
+    pub fn start(source: Source, codec: Option<String>, start_at: f64, known_duration: f64, tempo: Tempo, out_rate: Arc<AtomicU32>, ring: rtrb::Producer<f32>) -> Self {
         let status = Arc::new(Status::default());
         let halt = Halt::default();
         let (st, halted) = (status.clone(), halt.clone());
@@ -239,7 +242,7 @@ impl Feed {
             .name("oxytide-decode".into())
             .spawn(move || {
                 let mut job = Job { halt: halted, ring, out_rate };
-                if let Err(e) = job.run(&source, codec.as_deref(), start_at, known_duration, &st) {
+                if let Err(e) = job.run(&source, codec.as_deref(), start_at, known_duration, tempo, &st) {
                     if !job.stopped() {
                         let message = crate::http::describe(&e);
                         log::warn!("decoding failed: {message}");
@@ -762,7 +765,15 @@ impl Job {
         Ok(reader)
     }
 
-    fn run(&mut self, source: &Source, codec: Option<&str>, start_at: f64, known_duration: f64, status: &Status) -> Result<()> {
+    fn hand_on(&mut self, stereo: &[f32], out: &mut Output, status: &Status) -> Result<()> {
+        out.push(stereo, &mut self.ring, &self.halt.0.stop)?;
+        let waiting = self.ring.buffer().capacity() - self.ring.slots();
+        status.filled.store((waiting / 2) as u64, Ordering::Relaxed);
+        status.written.store(out.out_frames, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn run(&mut self, source: &Source, codec: Option<&str>, start_at: f64, known_duration: f64, tempo: Tempo, status: &Status) -> Result<()> {
         let began = std::time::Instant::now();
         let (reader, hint, offset) = locate(source, codec, start_at, |plan| Ok(Box::new(self.open(plan, status)?)))?;
         log::debug!("stream open after {:?}", began.elapsed());
@@ -814,6 +825,7 @@ impl Job {
             std::thread::sleep(Duration::from_millis(2));
         };
         let mut out = None;
+        let mut stretched = Vec::new();
         let mut meter = None;
         loop {
             if self.stopped() {
@@ -825,14 +837,19 @@ impl Job {
                 Next::End => break,
             };
             let stereo = part.cut(packet_rate, &song.stereo);
-            let out = match &mut out {
+            let (out, stretch) = match &mut out {
                 Some(out) => out,
-                none => none.insert(Output::new(packet_rate, out_rate)?),
+                none => none.insert((Output::new(packet_rate, out_rate)?, (tempo != Tempo::SAME).then(|| Stretch::new(packet_rate, tempo)))),
             };
-            out.push(stereo, &mut self.ring, &self.halt.0.stop)?;
-            let waiting = self.ring.buffer().capacity() - self.ring.slots();
-            status.filled.store((waiting / 2) as u64, Ordering::Relaxed);
-            status.written.store(out.out_frames, Ordering::Relaxed);
+            let ready = match stretch {
+                Some(stretch) => {
+                    stretched.clear();
+                    stretch.push(stereo, &mut stretched);
+                    &stretched
+                }
+                None => stereo,
+            };
+            self.hand_on(ready, out, status)?;
             measure(&mut meter, packet_rate, start, stereo);
             if let Some(meter) = meter.as_mut().filter(|m| m.finished() >= PER_SECOND) {
                 status.hand_over(meter);
@@ -844,7 +861,12 @@ impl Job {
         if let Some(meter) = &mut meter {
             status.hand_over(meter);
         }
-        if let Some(mut out) = out {
+        if let Some((mut out, stretch)) = out {
+            if let Some(mut stretch) = stretch {
+                stretched.clear();
+                stretch.finish(&mut stretched);
+                self.hand_on(&stretched, &mut out, status)?;
+            }
             out.finish(&mut self.ring, &self.halt.0.stop)?;
         }
         status.finished.store(true, Ordering::Release);
@@ -964,8 +986,13 @@ pub fn decode_some(source: Source, codec: Option<String>, start_at: f64, out_rat
 
 #[cfg(test)]
 fn decode_known(source: Source, codec: Option<String>, known_duration: f64, start_at: f64, out_rate: u32, frames: usize) -> Result<(Ready, Vec<f32>)> {
+    decode_at(source, codec, known_duration, start_at, Tempo::SAME, out_rate, frames)
+}
+
+#[cfg(test)]
+fn decode_at(source: Source, codec: Option<String>, known_duration: f64, start_at: f64, tempo: Tempo, out_rate: u32, frames: usize) -> Result<(Ready, Vec<f32>)> {
     let (producer, mut consumer) = rtrb::RingBuffer::new(out_rate as usize * 2);
-    let feed = Feed::start(source, codec, start_at, known_duration, Arc::new(AtomicU32::new(out_rate)), producer);
+    let feed = Feed::start(source, codec, start_at, known_duration, tempo, Arc::new(AtomicU32::new(out_rate)), producer);
     let mut out = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while out.len() < frames * 2 && std::time::Instant::now() < deadline {
@@ -1672,7 +1699,7 @@ pub mod tests {
     /// Plays `source` to its end; the engine looks for pieces all the time, or only then.
     pub fn pieces(source: Source, start_at: f64, out_rate: u32, is_quick: bool) -> Vec<(f64, Vec<u8>)> {
         let (producer, mut consumer) = rtrb::RingBuffer::new(out_rate as usize);
-        let feed = Feed::start(source, None, start_at, 0.0, Arc::new(AtomicU32::new(out_rate)), producer);
+        let feed = Feed::start(source, None, start_at, 0.0, Tempo::SAME, Arc::new(AtomicU32::new(out_rate)), producer);
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut pieces = Vec::new();
         loop {
@@ -1833,7 +1860,7 @@ pub mod tests {
         while replaced() == 0 {
             assert!(began.elapsed() < Duration::from_secs(20), "still the first client");
             let (producer, _consumer) = rtrb::RingBuffer::new(1000);
-            let skipped = Feed::start(source.clone(), None, 0.0, 10.0, Arc::new(AtomicU32::new(44_100)), producer);
+            let skipped = Feed::start(source.clone(), None, 0.0, 10.0, Tempo::SAME, Arc::new(AtomicU32::new(44_100)), producer);
             std::thread::sleep(Duration::from_millis(500));
             drop(skipped);
         }
@@ -1929,7 +1956,7 @@ pub mod tests {
         data.resize(data.len() + 8 * 1024 * 1024, 0);
         let (url, _) = super::super::stream::tests::serve(Arc::new(data), true);
         let (producer, _consumer) = rtrb::RingBuffer::new(100_000);
-        let feed = Feed::start(Source::File(url), None, 0.0, 0.0, Arc::new(AtomicU32::new(44_100)), producer);
+        let feed = Feed::start(Source::File(url), None, 0.0, 0.0, Tempo::SAME, Arc::new(AtomicU32::new(44_100)), producer);
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while !feed.status.finished() {
             assert!(std::time::Instant::now() < deadline && feed.status.failed().is_none());
@@ -1948,5 +1975,92 @@ pub mod tests {
         // the sine is still a sine of about the same level
         let peak = pcm.iter().step_by(2).fold(0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.4 && peak < 0.55, "{peak}");
+    }
+
+    #[test]
+    fn at_its_own_tempo_a_song_is_handed_on_as_it_is() {
+        for (codec, file) in [("FLAC", flac(20)), ("MP4A.40.2", burst(false, Some(2048)))] {
+            let source = Source::File(served(&file).0);
+            let mut whole = Vec::new();
+            read_all(&source, Some(codec), 0.0, &Halt::default(), &mut |piece| {
+                whole.extend_from_slice(piece.stereo);
+                true
+            })
+            .unwrap();
+            for out_rate in [44_100, 48_000] {
+                let (mut ring, mut rest) = rtrb::RingBuffer::new(whole.len() * 2);
+                let (mut out, stop) = (Output::new(44_100, out_rate).unwrap(), AtomicBool::new(false));
+                out.push(&whole, &mut ring, &stop).unwrap();
+                out.finish(&mut ring, &stop).unwrap();
+                let expected: Vec<f32> = std::iter::from_fn(|| rest.pop().ok()).collect();
+                let (_, pcm) = decode_some(source.clone(), Some(codec.into()), 0.0, out_rate, 1_000_000).unwrap();
+                assert!(pcm == expected, "{codec} at {out_rate} Hz: {} and {} samples", pcm.len(), expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretched_song_goes_back_to_its_own_samples() {
+        let noise = super::super::stretch::tests::noise(100 * 4096);
+        let source = Source::File(served(&flac_of(100, |frame| (noise[frame as usize] * 30_000.0) as i16)).0);
+        let whole = decode_some(source.clone(), None, 0.0, 44_100, 1_000_000).unwrap().1;
+        let tempo = Tempo { speed: 1.06, hold: 1.0, glide: 2.0 };
+        for start_at in [0.0, 2.5] {
+            let (ready, pcm) = decode_at(source.clone(), None, 0.0, start_at, tempo, 44_100, 1_000_000).unwrap();
+            assert_eq!(ready.start, start_at);
+            assert!((ready.duration - 100.0 * 4096.0 / 44_100.0).abs() < 1e-6, "that of the song");
+            let place = ((start_at + tempo.passed(3.0)) * 44_100.0).round() as usize;
+            assert!(pcm[3 * 44_100 * 2..] == whole[place * 2..], "from {start_at} s");
+        }
+    }
+
+    #[test]
+    fn a_song_that_ends_while_it_is_stretched_is_heard_to_its_end() {
+        let source = Source::File(served(&flac(60)).0);
+        let tempo = Tempo { speed: 0.93, hold: 60.0, glide: 16.0 };
+        for out_rate in [44_100, 48_000] {
+            let (producer, mut consumer) = rtrb::RingBuffer::new(20_000);
+            let feed = Feed::start(source.clone(), None, 0.0, 0.0, tempo, Arc::new(AtomicU32::new(out_rate)), producer);
+            let (began, mut samples) = (Instant::now(), 0);
+            loop {
+                assert!(began.elapsed() < Duration::from_secs(30) && feed.status.failed().is_none());
+                let is_over = feed.status.finished();
+                match consumer.pop() {
+                    Ok(_) => samples += 1,
+                    Err(_) if is_over => break,
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            let heard = f64::from(samples / 2) / f64::from(out_rate);
+            let expected = 60.0 * 4096.0 / 44_100.0 / 0.93;
+            assert!((heard - expected).abs() <= 0.023, "{heard} s instead of {expected} s");
+            if out_rate == 44_100 {
+                assert_eq!(feed.status.written(), u64::from(samples as u32 / 2));
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretching_decoder_stops_at_once() {
+        let tempo = Tempo { speed: 1.08, hold: 600.0, glide: 16.0 };
+        for is_heard in [true, false] {
+            let url = endless(endless_wav(), vec![1; 64 * 1024], Duration::ZERO);
+            let (producer, mut consumer) = rtrb::RingBuffer::new(88_200);
+            let feed = Feed::start(Source::File(url), None, 0.0, 0.0, tempo, Arc::new(AtomicU32::new(48_000)), producer);
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_millis(500) || feed.status.written() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(20) && feed.status.failed().is_none());
+                while is_heard && consumer.pop().is_ok() {}
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let thread = feed.thread.as_ref().unwrap();
+            assert!(!thread.is_finished());
+            let asked = Instant::now();
+            feed.stop();
+            while !thread.is_finished() {
+                assert!(asked.elapsed() < Duration::from_millis(100), "is heard: {is_heard}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 }

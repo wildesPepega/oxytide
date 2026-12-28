@@ -80,7 +80,6 @@ impl Voice {
 }
 
 /// How fast a song runs: at `speed` for `hold` seconds, then evenly back to 1 over `glide` seconds.
-#[cfg_attr(not(test), expect(dead_code, reason = "the decoder thread stretches by it"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tempo {
     pub speed: f64,
@@ -88,7 +87,6 @@ pub struct Tempo {
     pub glide: f64,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the decoder thread stretches by it"))]
 impl Tempo {
     pub const SAME: Self = Self { speed: 1.0, hold: 0.0, glide: 0.0 };
 

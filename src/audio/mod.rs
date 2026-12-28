@@ -15,6 +15,7 @@ mod output;
 #[cfg(target_os = "linux")]
 mod server;
 mod stream;
+mod stretch;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,7 +28,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use crate::eq::EqShared;
 use crate::manifest::Source;
 use crate::model::Track;
-use crate::transition::{self, Transition};
+use crate::transition::{self, Tempo, Transition};
 #[cfg(test)]
 pub use decode::decode_some;
 pub use decode::{measure, read_all, Halt};
@@ -462,7 +463,7 @@ impl Engine {
         let ring_rate = self.output.as_ref().map_or(0, |o| o.rate).max(RING_RATE);
         let (producer, consumer) = rtrb::RingBuffer::new(ring_rate as usize * 2);
         let out_rate = Arc::new(AtomicU32::new(rate.unwrap_or(0)));
-        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), out_rate.clone(), producer);
+        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), Tempo::SAME, out_rate.clone(), producer);
         let played = Arc::new(AtomicU64::new(0));
         let slot = Slot::new(id, consumer, played.clone(), feed.status.clone(), self.level(req.loudness));
         let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None, was_ahead: false };
