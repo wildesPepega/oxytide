@@ -1068,7 +1068,7 @@ mod tests {
         }
     }
 
-    const WHERE_GLASS_IS: &str = "Backdrop, cover effects and depth blur are settings of Glass";
+    const WHERE_GLASS_IS: &str = "Backdrop, cover effects and depth blur are settings of Glass and of themes built like it. What this theme does not use is hidden here and stays as you set it.";
 
     /// The Appearance page with this theme, in a window that holds all of it.
     fn appearance_with(theme: &str) -> TestApp {

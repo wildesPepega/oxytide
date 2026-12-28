@@ -524,7 +524,7 @@ impl App {
             self.theme_settings(ui);
             if !(self.design.shows_blurred_cover() && self.design.has_cover_effects() && self.design.has_lyrics_column()) {
                 divider(ui);
-                note(ui, "Backdrop, cover effects and depth blur are settings of Glass and of themes built like it. They are hidden here and stay as you set them.");
+                note(ui, "Backdrop, cover effects and depth blur are settings of Glass and of themes built like it. What this theme does not use is hidden here and stays as you set it.");
             }
         });
 
