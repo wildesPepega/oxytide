@@ -5528,7 +5528,7 @@ impl App {
         let design = self.design.clone();
         // a theme file sets the colours itself (and with `from_cover` still follows the cover)
         let mut duo = None;
-        let (from_cover, target, target_theme) = match &design.colors {
+        let (target, target_theme) = match &design.colors {
             Colors::Duo { from_cover, fixed, roles } => {
                 let cover = palette.filter(|_| *from_cover && self.cfg.theme_from_cover);
                 let own = match self.own_duo {
@@ -5537,7 +5537,7 @@ impl App {
                 };
                 self.own_duo = Some((*fixed, cover, own));
                 duo = Some((own, roles));
-                (*from_cover, own.wallpaper(), theme::Song::default())
+                (own.wallpaper(), theme::Song::default())
             }
             Colors::Glass { from_cover, fixed: Some(c) } => {
                 let cover = if *from_cover { palette } else { None };
@@ -5549,10 +5549,9 @@ impl App {
                     }
                     None => c.theme(),
                 };
-                (*from_cover, cover.unwrap_or(c.wallpaper), theme)
+                (cover.unwrap_or(c.wallpaper), theme)
             }
-            Colors::Glass { from_cover, fixed: None } => (
-                *from_cover,
+            Colors::Glass { fixed: None, .. } => (
                 if self.cfg.cover_backdrop { palette.unwrap_or(color::DEFAULT_PALETTE) } else { color::DEFAULT_PALETTE },
                 match palette {
                     Some(p) if self.cfg.theme_from_cover => color::theme_for(p),
@@ -5561,7 +5560,7 @@ impl App {
             ),
         };
         // a theme with fixed colours has no blurred cover behind it
-        let use_cover_backdrop = self.cfg.cover_backdrop && from_cover;
+        let use_cover_backdrop = self.cfg.cover_backdrop && design.colors.follows_cover();
         let song = self.current.as_ref().map(|track| track.id);
         // a cover that never comes must not hold up the glides of the next songs
         self.awaits_colors &= self.drawn_song.is_none() || self.drawn_song == song;
@@ -5619,7 +5618,7 @@ impl App {
         self.ensure_wallpaper();
         // animated cover: its pictures also move the backdrop a little
         let width = ctx.screen_rect().width();
-        let shows_video = |view: &theme::read::View| !self.has_flood(view.background) && !pieces::has_still_cover(view, width, use_cover_backdrop);
+        let shows_video = |view: &theme::read::View| self.shows_video(view, view.drawing(width), use_cover_backdrop);
         let (is_shown, is_ever_shown) = (shows_video(view), shows_video(&design.main) || shows_video(&design.detail));
         let video = self
             .current

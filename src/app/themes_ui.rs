@@ -1090,18 +1090,27 @@ mod tests {
         };
         let plain = |more: &str| format!("format = 2\nname = \"x\"\n{}{}", view("main", "#102030", ""), view("detail", "#102030", more));
         let narrow = "[[detail.narrow]]\nbelow = 600\nlayout = \"cover lyrics\"\n[detail.lyrics]\nstyle = \"column\"\n";
+        let (without_detail, detail) = FLOOD_TEXT.split_at(FLOOD_TEXT.find("[detail]").unwrap());
+        let on = |ground: &str| format!("{without_detail}{}", detail.replacen("background = \"dark\"", &format!("background = \"{ground}\""), 1));
+        let effects = "[[detail.narrow]]\nbelow = 500\ncolumns = [\"1fr\", \"1fr\"]\nrows = [\"1fr\"]\nlayout = \"relief cover\"\n[detail.cover]\neffects = true\n";
         let cases = [
-            ("Glass", GLASS_TEXT.to_owned(), [true; 3]),
-            ("nothing", plain(""), [false; 3]),
-            ("a cover behind the detail view", plain("").replacen("[detail]\nbackground = \"#102030\"", "[detail]\nbackground = \"cover\"", 1), [true, false, false]),
-            ("a fluid ground", plain("").replacen("#102030", "fluid", 1), [false; 3]),
-            ("effects", plain("[detail.cover]\neffects = true\n"), [false, true, false]),
-            ("a sung line", plain("").replace("cover\n", "cover\nlyrics\n") + "[detail.lyrics]\nstyle = \"line\"\n", [false; 3]),
-            ("a column in small windows", plain(narrow), [false, false, true]),
-            ("a relief", plain("").replace("cover\n", "relief\n"), [false; 3]),
-            ("Glass on a plain ground", GLASS_TEXT.replace("background = \"cover\"", "background = \"#102030\""), [false, true, true]),
-            ("Glass without cover effects", GLASS_TEXT.replace("effects = true", "effects = false"), [true, false, true]),
-            ("Glass without a lyrics column", GLASS_TEXT.replace("style = \"column\"", "style = \"line\""), [true, true, false]),
+            ("Glass", GLASS_TEXT.to_owned(), [true; 4]),
+            ("Flood", FLOOD_TEXT.to_owned(), [false; 4]),
+            ("Flood with the detail view of Glass", without_detail.to_owned(), [true; 4]),
+            ("Flood with the cover behind the relief", on("cover"), [true, false, false, true]),
+            ("Flood with a fluid ground behind the relief", on("fluid"), [false, false, false, true]),
+            ("the same in colours of its own", on("fluid").replace("source = \"cover\"", "source = \"fixed\""), [false; 4]),
+            ("Flood with effects in small windows", FLOOD_TEXT.to_owned() + effects, [false, true, false, true]),
+            ("nothing", plain(""), [false, false, false, true]),
+            ("a cover behind the detail view", plain("").replacen("[detail]\nbackground = \"#102030\"", "[detail]\nbackground = \"cover\"", 1), [true, false, false, true]),
+            ("a fluid ground", plain("").replacen("#102030", "fluid", 1), [false, false, false, true]),
+            ("effects", plain("[detail.cover]\neffects = true\n"), [false, true, false, true]),
+            ("a sung line", plain("").replace("cover\n", "cover\nlyrics\n") + "[detail.lyrics]\nstyle = \"line\"\n", [false, false, false, true]),
+            ("a column in small windows", plain(narrow), [false, false, true, true]),
+            ("a relief", plain("").replace("cover\n", "relief\n"), [false, false, false, true]),
+            ("Glass on a plain ground", GLASS_TEXT.replace("background = \"cover\"", "background = \"#102030\""), [false, true, true, true]),
+            ("Glass without cover effects", GLASS_TEXT.replace("effects = true", "effects = false"), [true, false, true, true]),
+            ("Glass without a lyrics column", GLASS_TEXT.replace("style = \"column\"", "style = \"line\""), [true, true, false, true]),
         ];
         for (what, text, expected) in cases {
             let mut test = TestApp::new(vec2(1440.0, 4000.0));
@@ -1115,16 +1124,18 @@ mod tests {
                 assert!(shown == 0 || shown == labels.len(), "{what}: {shown} of {labels:?}");
                 shown > 0
             };
-            assert_eq!([shows(&COVER), shows(&EFFECTS), shows(&["Depth blur"])], expected, "{what}");
-            assert_eq!(shows(&[RELIEF]), what == "a relief", "{what}");
-            assert_eq!(page.contains(WHERE_GLASS_IS), expected != [true; 3], "{what}");
+            let [of_cover, of_effects, of_depth, of_video] = expected;
+            let has_video = of_video && cfg!(feature = "animated-covers");
+            assert_eq!([shows(&COVER), shows(&EFFECTS), shows(&["Depth blur"]), shows(&["Animated covers"])], [of_cover, of_effects, of_depth, has_video], "{what}");
+            assert_eq!(shows(&[RELIEF]), text.contains("relief"), "{what}");
+            assert_eq!(page.contains(WHERE_GLASS_IS), expected != [true; 4], "{what}");
             for stays in ["Match the interface to the cover", "Timing", "Interface size"] {
                 assert!(shows(&[stays]), "{what}: {stays}");
             }
         }
     }
 
-    const WHERE_GLASS_IS: &str = "Backdrop, cover effects and depth blur are settings of Glass and of themes built like it. What this theme does not use is hidden here and stays as you set it.";
+    const WHERE_GLASS_IS: &str = "Backdrop, animated covers, cover effects and depth blur are settings of Glass and of themes built like it. What this theme does not use is hidden here and stays as you set it.";
 
     /// The Appearance page with this theme, in a window that holds all of it.
     fn appearance_with(theme: &str) -> TestApp {
@@ -1138,11 +1149,11 @@ mod tests {
 
     #[test]
     fn the_settings_say_where_the_rows_of_glass_are() {
-        const ROWS: [&str; 3] = ["Cover backdrop", "Reflection", "Depth blur"];
+        const ROWS: &[&str] = &["Cover backdrop", "Reflection", "Depth blur", #[cfg(feature = "animated-covers")] "Animated covers"];
         for (theme, has_rows) in [(FLOOD, false), ("", false), (GLASS, true)] {
             let mut test = appearance_with(theme);
             let page = appearance(&mut test);
-            assert_eq!(ROWS.map(|row| page.contains(row)), [has_rows; 3], "{theme:?}");
+            assert!(ROWS.iter().all(|row| page.contains(*row) == has_rows), "{theme:?}: {page:?}");
             assert_eq!(page.contains(WHERE_GLASS_IS), !has_rows, "{theme:?}");
         }
     }
@@ -1178,8 +1189,8 @@ mod tests {
 
     /// What the whole page says, by scrolling through it.
     fn appearance(test: &mut TestApp) -> std::collections::BTreeSet<String> {
-        const ALL: [&str; 10] = [
-            "Cover moves with the music",
+        const ALL: [&str; 11] = [
+            "Cover moves with the music", "Animated covers",
             "Cover backdrop", "Fluid gradient", "Reflection", "Holo foil", "Transition when the song changes", "Depth blur",
             "Match the interface to the cover", "Timing", "Interface size",
         ];

@@ -10,15 +10,15 @@ use crate::config::Motion;
 use crate::model::Track;
 use crate::relief::{self, Cover, Rung, Scene};
 use crate::relief_gl::{Frame, State};
-use crate::theme::layout::inside;
+use crate::theme::layout::{inside, Drawing};
 use crate::theme::parts::{Element, Options, Piece};
 use crate::theme::read::{has, Background, View};
 use crate::theme::{look, window_ground};
 use crate::timeline::TOUCHABLE_FAR;
 use crate::ui;
 
-fn has_relief(view: &View, width: f32) -> bool {
-    has(view.drawing(width), &|piece| piece.element == Element::Relief)
+fn has_relief(drawing: &Drawing) -> bool {
+    has(drawing, &|piece| piece.element == Element::Relief)
 }
 
 /// Whether anything in it moves by itself: a relief or a timeline.
@@ -26,15 +26,22 @@ pub fn has_stage(view: &View, width: f32) -> bool {
     has(view.drawing(width), &|piece| matches!(piece.element, Element::Relief | Element::Timeline))
 }
 
-/// Whether the cover stands still in every place of a view: the relief is made from the picture alone.
-/// `has_backdrop`: a view that asks for it has the cover behind everything.
-pub fn has_still_cover(view: &View, width: f32, has_backdrop: bool) -> bool {
-    let shows_backdrop = has_backdrop && matches!(view.background, Background::Cover | Background::Fluid);
-    let has_effects = |piece: &Piece| matches!(piece.options, Options::Cover { effects: true, .. });
-    has_relief(view, width) && !shows_backdrop && !has(view.drawing(width), &has_effects)
-}
-
 impl App {
+    /// Whether an animated cover runs in one of the drawings of a view. The relief is made from the still picture.
+    /// `has_backdrop`: a view that asks for it has the cover behind everything.
+    pub(in crate::app) fn shows_video(&self, view: &View, drawing: &Drawing, has_backdrop: bool) -> bool {
+        let shows_backdrop = has_backdrop && matches!(view.background, Background::Cover | Background::Fluid);
+        let has_effects = |piece: &Piece| matches!(piece.options, Options::Cover { effects: true, .. });
+        !self.has_flood(view.background) && (!has_relief(drawing) || shows_backdrop || has(drawing, &has_effects))
+    }
+
+    /// Whether one runs in some window, with the settings that the design has.
+    pub(in crate::app) fn can_show_video(&self) -> bool {
+        let design = &self.design;
+        let runs = |view: &View| view.drawings().any(|drawing| self.shows_video(view, drawing, design.colors.follows_cover()));
+        runs(&design.main) || runs(&design.detail)
+    }
+
     /// How much the user and the design want of what moves with the music.
     pub(super) fn motion_amount(&self) -> f32 {
         match self.cfg.motion {
@@ -172,7 +179,7 @@ impl App {
 
     /// In the main view, so that the detail view does not begin with a stutter.
     pub(super) fn prepare_relief(&self, ui: &egui::Ui) {
-        if self.stage.painter.state() == State::Untried && has_relief(&self.design.detail, ui.ctx().screen_rect().width()) {
+        if self.stage.painter.state() == State::Untried && has_relief(self.design.detail.drawing(ui.ctx().screen_rect().width())) {
             self.stage.painter.prepare(ui.painter());
         }
     }
