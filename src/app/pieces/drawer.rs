@@ -35,6 +35,8 @@ impl App {
         let t = ctx.animate_bool_with_time_and_easing(Id::new("drawer"), self.drawer.is_some(), SECONDS, egui::emath::easing::cubic_in_out);
         // Sliding out, it still shows what it did.
         self.drawer_content = self.drawer.or(self.drawer_content.filter(|what| t > 0.0 && has_content(what)));
+        let (pointer, scrolls) = ctx.input(|input| (input.pointer.latest_pos(), input.raw_scroll_delta != egui::Vec2::ZERO));
+        self.drawer_button = self.drawer_button.filter(|button| self.drawer.is_some() && !scrolls && pointer.is_none_or(|at| button.contains(at)));
         let Some(what) = self.drawer_content else { return };
 
         let is_open = self.drawer.is_some();
@@ -57,7 +59,10 @@ impl App {
             if is_open {
                 ui.interact(panel, ui.id().with("panel"), all);
             }
-            with_look(popup_look(), || self.drawer_panel(ui, panel, what)) || beside
+            let close = with_look(popup_look(), || self.drawer_panel(ui, panel, what));
+            // Or a second press on the button would hit what covers it, which can be the one that removes a song.
+            let again = self.drawer_button.is_some_and(|button| ui.interact(button, ui.id().with("button"), Sense::click()).clicked());
+            close || beside || again
         });
         if close.inner && is_open {
             self.drawer = None;
@@ -103,6 +108,7 @@ fn drawer_header(ui: &mut Ui, title: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::epaint::text::Glyph;
     use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::tests::{flood, glass, only, themed, WINDOW};
@@ -114,8 +120,9 @@ mod tests {
     use crate::demo::home_sections;
     use crate::model::{CreditGroup, Lyrics, SearchResults};
     use crate::net::Ev;
-    use crate::theme::parts::{NavPart, Note};
-    use crate::theme::read::{has, read};
+    use crate::theme::layout::{Drawing, What};
+    use crate::theme::parts::{Click, GroupStyle, NavPart, Note};
+    use crate::theme::read::{has, read, Design};
     use crate::theme::test_fonts::{largest, sized_boxes};
     use crate::transition::TransitionMode;
     use crate::ui::icons;
@@ -125,6 +132,8 @@ mod tests {
     const SMALLEST: &str = include_str!("../../theme/testdata/smallest.toml");
     const MORE: &str = icons::DOTS_THREE;
     const ALL_BUTTONS: &str = "[\"previous\", \"play\", \"next\", \"shuffle\", \"repeat\", \"like\", \"queue\", \"volume\"]";
+
+    const WINDOWS: [Vec2; 5] = [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(640.0, 400.0), vec2(480.0, 300.0)];
 
     fn with(design: &str, window: Vec2) -> TestApp {
         let mut test = TestApp::new(window);
@@ -195,9 +204,11 @@ mod tests {
         test.frame(vec![])
     }
 
-    /// Somewhere in what lies on top.
+    /// Somewhere in what lies on top. Its last text can be in the margin, where the wheel does nothing.
     fn on_top(test: &mut TestApp) -> Pos2 {
-        settled(test).containing("").last().map_or(Pos2::ZERO, |text| text.center())
+        let text = settled(test).containing("").last().map_or(Pos2::ZERO, |text| text.center());
+        let area = test.ctx.layer_id_at(text).and_then(|layer| test.ctx.memory(|memory| memory.area_rect(layer.id)));
+        area.map_or(text, |area| pos2(text.x, area.center().y))
     }
 
     /// Whether `text` is in the lyrics or credits, which can be in the view or in the drawer.
@@ -241,15 +252,59 @@ mod tests {
         drawn.texts(text).into_iter().map(|text| text.center()).find(|at| area.contains(*at))
     }
 
+    /// Beside everything else in the area of the main view where a click opens the detail view.
+    fn on_the_area(test: &mut TestApp) -> Option<Pos2> {
+        fn opens(drawing: &Drawing) -> Option<&str> {
+            drawing.cells.iter().find_map(|cell| {
+                let (style, inner) = match &cell.what {
+                    What::Group(inner, GroupStyle(style)) => (style, Some(inner)),
+                    What::Piece(piece) => (&piece.style, None),
+                };
+                if style.click == Some(Click::Detail) { Some(cell.name.as_str()) } else { inner.and_then(|inner| opens(inner)) }
+            })
+        }
+        settled(test);
+        let design = test.app.design.clone();
+        let name = opens(design.main.drawing(test.window.x)).filter(|_| !test.app.now_open)?;
+        test.app.rects.places.iter().find(|(own, _)| own == name).map(|(_, area)| area.left_bottom() + vec2(3.0, -3.0))
+    }
+
+    /// Whether the text in the search field can be seen, which is in the view or at the top of the page.
+    fn is_typed(test: &mut TestApp, text: &str) -> bool {
+        test.app.view == Page::Search && test.app.search_query == text && (in_element(test, "search", text).is_some() || on_page(test, text))
+    }
+
+    fn open_the_jam(test: &mut TestApp) {
+        settled(test);
+        let entry = if test.app.queue_is_in_drawer() { "Open the jam" } else { "Jam" };
+        settings_menu(test, entry);
+    }
+
+    fn sees_the_jam(test: &mut TestApp) -> bool {
+        test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab || in_element(test, "queue", "Code").is_some()
+    }
+
     fn on_the_jam_note(test: &mut TestApp) -> Option<Pos2> {
         let (_, note) = test.app.status(&[Note::Jam])?;
         in_element(test, "status", &note)
     }
 
-    /// From the settings menu, or without it where a `nav` of words has the entry itself.
+    /// From the settings menu, or without it where the view has a place for the entry.
     #[track_caller]
     fn settings_menu(test: &mut TestApp, entry: &str) -> Drawn {
-        if let Some(at) = in_element(test, "nav", entry).filter(|_| entry != "Settings") {
+        let icon = match entry {
+            "Home" => icons::HOUSE,
+            "Search" => icons::MAGNIFYING_GLASS,
+            // It opens the library, where the playlists have their names.
+            "Playlists" => icons::CARET_DOUBLE_RIGHT,
+            own => own,
+        };
+        let direct = in_element(test, "nav", entry).filter(|_| entry != "Settings");
+        let direct = direct.or_else(|| ["home", "search", "nav"].into_iter().filter(|_| icon != entry).find_map(|piece| in_element(test, piece, icon)));
+        if let Some(at) = direct {
+            // In its first frame, a tooltip can lie over its own button and take the click.
+            test.frame(vec![Event::PointerMoved(at)]);
+            settled(test);
             test.click(at);
             return settled(test);
         }
@@ -274,11 +329,11 @@ mod tests {
             "Previous" => icons::SKIP_BACK,
             "Next" => icons::SKIP_FORWARD,
             "Add to Liked Songs" => icons::HEART,
+            "Full-screen player" => icons::ARROWS_OUT_SIMPLE,
             own => own,
         };
-        let direct = in_element(test, "controls", icon).or_else(|| in_element(test, "tabs", entry));
-        let foot = || test.app.rects.places.iter().find(|(name, _)| name == "foot").map(|(_, foot)| foot.left_bottom() + vec2(3.0, -3.0));
-        match direct.or_else(|| foot().filter(|_| entry == "Full-screen player")) {
+        let area = on_the_area(test).filter(|_| entry == "Full-screen player");
+        match area.or_else(|| in_element(test, "controls", icon)).or_else(|| in_element(test, "tabs", entry)) {
             Some(at) => {
                 test.click(at);
                 settled(test)
@@ -298,7 +353,7 @@ mod tests {
 
     /// The cover of this song on the queue level, if that is what stands in for the queue.
     fn on_queue_level(test: &mut TestApp, id: u64) -> Option<Pos2> {
-        if !test.app.now_open {
+        if !test.app.now_open || !test.app.has_queue_level() {
             return None;
         }
         assert_eq!(test.app.drawer, None);
@@ -307,6 +362,16 @@ mod tests {
             test.frame(vec![]);
         }
         test.app.stage.drawn.iter().find(|(own, _)| *own == id).map(|(_, cover)| cover.center)
+    }
+
+    /// Where exactly `text` is in the queue, which can be in the view or in the drawer.
+    #[track_caller]
+    fn in_queue(test: &mut TestApp, text: &str) -> Pos2 {
+        let top = on_top(test);
+        let column = test.app.rects.places.iter().find(|(name, _)| name == "queue" && test.app.drawer.is_none()).map(|(_, column)| *column);
+        let is_there = |at: &Rect| column.is_none_or(|column| column.contains(at.center()));
+        let place = scrolled(test, column.map_or(top, |column| column.center()), &|drawn| drawn.texts(text).into_iter().rfind(is_there));
+        place.unwrap_or_else(|| panic!("there is no \"{text}\" in the queue")).center()
     }
 
     /// What it is, and how the app gets there. The answer is whether it did.
@@ -323,18 +388,18 @@ mod tests {
         ("search", |test| {
             settings_menu(test, "Search");
             test.frame(vec![Event::Text("neon".into())]);
-            test.app.view == Page::Search && test.app.search_query == "neon" && on_page(test, "neon")
+            is_typed(test, "neon")
         }),
         ("search with the keyboard", |test| {
             key(test, Key::F, Modifiers::COMMAND);
             test.frame(vec![Event::Text("neon".into())]);
-            test.app.view == Page::Search && test.app.search_query == "neon" && on_page(test, "neon")
+            is_typed(test, "neon")
         }),
         ("the results of a search", |test| {
             settings_menu(test, "Search");
             test.frame(vec![Event::Text("neon".into())]);
             test.app.results = Some(SearchResults { tracks: vec![song(41), song(42)], ..Default::default() });
-            on_page(test, "neon") && on_page(test, "Song 41")
+            is_typed(test, "neon") && on_page(test, "Song 41")
         }),
         ("a playlist", |test| {
             settings_menu(test, "Playlists");
@@ -406,8 +471,15 @@ mod tests {
         }),
         ("the jam", |test| {
             test.app.join_silent_jam();
-            settings_menu(test, "Open the jam");
-            test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
+            open_the_jam(test);
+            sees_the_jam(test)
+        }),
+        ("the queue in the detail view", |test| {
+            open_detail(test);
+            more(test, "Queue");
+            let song = on_queue_level(test, 4).unwrap_or_else(|| in_queue(test, "Song 4"));
+            test.click(song);
+            test.app.queue_index == 3 && test.app.shows_detail()
         }),
         ("the jam in the detail view", |test| {
             test.app.join_silent_jam();
@@ -418,10 +490,10 @@ mod tests {
                     settled(test);
                 }
                 None => {
-                    settings_menu(test, "Open the jam");
+                    open_the_jam(test);
                 }
             }
-            test.app.drawer == Some(Drawer::Jam) && test.app.jam_tab
+            sees_the_jam(test)
         }),
         ("the detail view", |test| {
             more(test, "Full-screen player");
@@ -457,15 +529,13 @@ mod tests {
         }),
         ("a song in the queue", |test| {
             more(test, "Queue");
-            match on_queue_level(test, 4) {
-                Some(cover) => test.click(cover),
-                None => choose(test, "Song 4"),
-            };
+            let song = on_queue_level(test, 4).unwrap_or_else(|| in_queue(test, "Song 4"));
+            test.click(song);
             test.app.queue_index == 3
         }),
         ("a song less in the queue", |test| {
-            let drawn = more(test, "Queue");
-            let song = on_queue_level(test, 3).unwrap_or_else(|| only(&drawn, "Song 3").center());
+            more(test, "Queue");
+            let song = on_queue_level(test, 3).unwrap_or_else(|| in_queue(test, "Song 3"));
             test.frame(vec![Event::PointerMoved(song)]);
             let button = *settled(test).texts(icons::X).last().unwrap();
             test.click(button.center());
@@ -473,9 +543,11 @@ mod tests {
         }),
         ("an empty queue", |test| {
             more(test, "Queue");
-            on_queue_level(test, 2);
-            let clear = *settled(test).texts("Clear").last().unwrap();
-            test.click(clear.center());
+            let clear = match on_queue_level(test, 2) {
+                Some(_) => settled(test).texts("Clear").last().unwrap().center(),
+                None => in_queue(test, "Clear"),
+            };
+            test.click(clear);
             settled(test);
             test.app.upcoming().is_empty()
         }),
@@ -602,9 +674,9 @@ mod tests {
             by_escape && !test.app.now_open
         }),
         ("the song's menu", |test| {
-            match test.app.rects.places.iter().find(|(name, _)| name == "foot").map(|(_, foot)| foot.left_bottom() + vec2(3.0, -3.0)) {
-                Some(free) => {
-                    test.press(free, PointerButton::Secondary);
+            match in_element(test, "title", "Song 2") {
+                Some(title) => {
+                    test.press(title, PointerButton::Secondary);
                     choose(test, "Go to album");
                 }
                 None => {
@@ -643,11 +715,57 @@ mod tests {
 
     #[test]
     fn nothing_is_lost_in_flood() {
-        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(640.0, 400.0), vec2(480.0, 300.0)] {
+        for window in WINDOWS {
             assert_eq!(missed(|| flood(window)), [""; 0], "{window:?}");
             let mut test = flood(window);
             open_detail(&mut test);
             assert!(on_timeline(&mut test, 50.0).is_some(), "{window:?}");
+        }
+    }
+
+    /// Those with views of their own, by their file names.
+    fn examples() -> Vec<(String, String)> {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/themes");
+        let files = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path());
+        let texts = files.map(|path| (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap()));
+        texts.filter(|(_, text)| text.lines().any(|line| line.starts_with("format"))).collect()
+    }
+
+    #[test]
+    fn nothing_is_lost_in_the_examples() {
+        let lost = |(name, text): &(String, String)| {
+            let lost = WINDOWS.map(|window| (window, missed(|| with(text, window))));
+            lost.into_iter().filter(|(_, lost)| !lost.is_empty()).map(|(window, lost)| format!("{name} {window:?}: {lost:?}")).collect::<Vec<_>>()
+        };
+        let lost: Vec<String> = examples().iter().flat_map(lost).collect();
+        assert!(lost.is_empty(), "{}", lost.join("\n"));
+    }
+
+    #[test]
+    fn the_examples_show_the_title_of_the_song() {
+        const TITLE: &str = "Midnight Skyline";
+        for name in ["sidecar", "songbook", "marquee"] {
+            let text = examples().into_iter().find(|(file, _)| *file == format!("{name}.toml")).unwrap().1;
+            for (window, in_detail) in WINDOWS.into_iter().flat_map(|window| [(window, false), (window, true)]) {
+                // The page takes all of this one.
+                if name == "marquee" && window.x < 760.0 && !in_detail {
+                    continue;
+                }
+                let mut test = with(&text, window);
+                test.app.current.as_mut().unwrap().title = TITLE.into();
+                test.app.now_open = in_detail;
+                let drawn = settled(&mut test);
+                let title = test.app.rects.places.iter().find(|(own, _)| own.starts_with("title")).unwrap().1;
+                let letters = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    Shape::Text(shape) if shape.galley.text() == TITLE && title.contains(shape.visual_bounding_rect().center()) => {
+                        let is_seen = |glyph: &Glyph| TITLE.contains(glyph.chr) && clipped.clip_rect.contains(shape.pos + glyph.logical_rect().center().to_vec2());
+                        Some(shape.galley.rows.iter().flat_map(|row| &row.glyphs).filter(|glyph| is_seen(glyph)).count())
+                    }
+                    _ => None,
+                });
+                let letters = letters.max().unwrap_or(0);
+                assert!(letters >= 8, "{name} {window:?}, detail view: {in_detail}: {letters} letters");
+            }
         }
     }
 
@@ -1124,7 +1242,7 @@ mod tests {
             );
             test.app.now_open = detail;
             more(&mut test, "Queue");
-            assert_eq!((test.app.queue_open, test.app.drawer), (true, None), "{detail}");
+            assert_eq!((test.app.queue_open, test.app.drawer), if detail { (false, Some(Drawer::Queue)) } else { (true, None) }, "{detail}");
         }
     }
 
@@ -1598,7 +1716,7 @@ mod tests {
     #[test]
     fn the_queue_opens_in_the_main_view_if_that_has_room_for_it() {
         // The view, the window's height, and whether the queue has a place there.
-        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, true), (false, 200.0, false), (true, 200.0, false)] {
+        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, false), (false, 200.0, false), (true, 200.0, false)] {
             let mut test = with(BOARD, vec2(1440.0, height));
             test.app.now_open = detail;
             choose(&mut test, icons::QUEUE);
@@ -1606,12 +1724,181 @@ mod tests {
         }
     }
 
+    /// [`BOARD`] with a queue in its detail view, but only in wide windows.
+    fn with_queue_in_wide_detail() -> String {
+        let layout = "head      cover\ntitle     cover\nfacts     cover\nlyrics    cover\ntransport transport\n";
+        let columns = "columns = [\"1fr\", \"clamp(200, 42%, 76vh)\"]";
+        let with_queue = layout.replace(" cover", " cover queue").replace("transport transport", "transport transport transport");
+        let narrow = format!("[[detail.narrow]]\nbelow = 900\n{columns}\nlayout = \"\"\"\n{layout}\"\"\"\n\n[detail.head]");
+        let (main, detail) = BOARD.split_once("[detail]").unwrap();
+        assert!(detail.contains(layout) && detail.contains(columns));
+        let detail = detail.replacen(layout, &with_queue, 1).replacen(columns, "columns = [\"1fr\", \"clamp(200, 42%, 76vh)\", \"auto\"]", 1);
+        format!("{main}[detail]{}", detail.replacen("[detail.head]", &narrow, 1))
+    }
+
     #[test]
-    fn the_queue_button_of_glass_does_what_it_did() {
+    fn the_queue_opens_where_the_detail_view_can_show_it() {
+        let in_wide = with_queue_in_wide_detail();
+        for (design, window, was_open) in [BOARD, &in_wide].into_iter().flat_map(|design| WINDOWS.into_iter().flat_map(move |window| [(design, window, false), (design, window, true)])) {
+            let has_place = design != BOARD && window.x >= 900.0;
+            let opened = |test: &TestApp| (test.app.queue_open, test.app.drawer);
+            let shown = || {
+                let mut test = with(design, window);
+                (test.app.now_open, test.app.queue_open) = (true, was_open);
+                settled(&mut test);
+                test
+            };
+            let what = format!("{window:?}, has a place: {has_place}, was open: {was_open}");
+
+            let mut test = shown();
+            more(&mut test, "Queue");
+            assert_eq!(opened(&test), if has_place { (!was_open, None) } else { (was_open, Some(Drawer::Queue)) }, "{what}");
+            if !has_place {
+                assert_eq!(settled(&mut test).texts("Next up").len(), 1, "{what}");
+                test.click(pos2(30.0, window.y - 30.0));
+                assert_eq!(opened(&test), (was_open, None), "{what}, a second press");
+            }
+
+            let mut test = shown();
+            test.app.join_silent_jam();
+            settings_menu(&mut test, if has_place { "Jam" } else { "Open the jam" });
+            assert_eq!(opened(&test), if has_place { (true, None) } else { (was_open, Some(Drawer::Jam)) }, "{what}");
+            assert!(test.app.jam_tab, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_queue_that_only_the_detail_view_has_opens_there() {
+        let with_both = with_queue_in_wide_detail();
+        let design = format!("{}[detail]{}", SMALLEST.split_once("[detail]").unwrap().0, with_both.split_once("[detail]").unwrap().1);
+        for (in_detail, was_open) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut test = with(&design, WINDOW);
+            (test.app.now_open, test.app.queue_open) = (in_detail, was_open);
+            settled(&mut test);
+            more(&mut test, "Queue");
+            assert_eq!((test.app.queue_open, test.app.drawer), if in_detail { (!was_open, None) } else { (was_open, Some(Drawer::Queue)) });
+            let is_shown = !in_detail || !was_open;
+            assert_eq!(settled(&mut test).texts("Next up").len(), usize::from(is_shown), "{in_detail}, {was_open}");
+        }
+    }
+
+    #[test]
+    fn after_a_scroll_a_click_in_the_drawer_is_for_the_song() {
+        for scrolls in [false, true] {
+            let mut test = with(BOARD, vec2(560.0, 600.0));
+            test.app.queue = (1..=40).map(song).collect();
+            test.app.now_open = true;
+            settled(&mut test);
+            let button = in_element(&mut test, "controls", icons::QUEUE).unwrap();
+            test.click(button);
+            settled(&mut test);
+            assert_eq!(test.app.drawer, Some(Drawer::Queue));
+            let before = test.app.queue_index;
+            if scrolls {
+                test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -200.0), modifiers: Modifiers::NONE }]);
+                settled(&mut test);
+            }
+            test.click(button);
+            settled(&mut test);
+            assert_eq!((test.app.drawer.is_some(), test.app.queue_index != before), (scrolls, scrolls));
+            assert_eq!(test.app.queue.len(), 40);
+        }
+    }
+
+    /// As a touch screen does it: there is no pointer before and after.
+    fn tap(test: &mut TestApp, at: Pos2) {
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        test.frame(vec![Event::PointerMoved(at), button(true)]);
+        test.frame(vec![button(false), Event::PointerGone]);
+        settled(test);
+    }
+
+    #[test]
+    fn a_second_tap_on_the_queue_button_closes_the_drawer_too() {
         let mut test = glass();
+        test.app.queue = (1..=40).map(song).collect();
         test.app.now_open = true;
-        choose(&mut test, icons::QUEUE);
-        assert_eq!((test.app.queue_open, test.app.drawer), (true, None));
+        let button = settled(&mut test).texts(icons::QUEUE).last().unwrap().center();
+        let playing = test.app.queue_index;
+        for drawer in [Some(Drawer::Queue), None, Some(Drawer::Queue)] {
+            tap(&mut test, button);
+            assert_eq!((test.app.drawer, test.app.queue.len(), test.app.queue_index), (drawer, 40, playing));
+        }
+        let other = only(&settled(&mut test), "Song 6").center();
+        tap(&mut test, other);
+        assert_eq!((test.app.drawer, test.app.queue.len(), test.app.queue_index), (Some(Drawer::Queue), 40, 5));
+    }
+
+    #[test]
+    fn a_second_press_on_the_queue_button_closes_the_drawer() {
+        let mut test = with(BOARD, WINDOW);
+        test.app.now_open = true;
+        settled(&mut test);
+        let button = in_element(&mut test, "controls", icons::QUEUE).unwrap();
+        for drawer in [Some(Drawer::Queue), None, Some(Drawer::Queue)] {
+            test.click(button);
+            settled(&mut test);
+            assert_eq!((test.app.queue_open, test.app.drawer, test.app.now_open), (false, drawer, true));
+        }
+    }
+
+    #[test]
+    fn the_queue_opens_in_the_view_that_comes() {
+        for opens in [true, false] {
+            let mut test = with(BOARD, WINDOW);
+            test.app.now_open = !opens;
+            settled(&mut test);
+            test.app.now_open = opens;
+            for want in [super::super::Want::Queue, super::super::Want::Jam] {
+                (test.app.queue_open, test.app.drawer) = (false, None);
+                test.app.wants.push(want);
+                test.app.carry_out_wants();
+                assert_eq!((test.app.queue_open, test.app.drawer.is_some()), (!opens, opens));
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_opens_the_queue_where_the_detail_view_can_show_it() {
+        let mut test = with(BOARD, WINDOW);
+        test.app.now_open = true;
+        settled(&mut test);
+        let button = in_element(&mut test, "controls", icons::QUEUE).unwrap();
+        let is_there = (0..100).any(|_| {
+            key(&mut test, Key::Tab, Modifiers::NONE);
+            let focus = test.ctx.memory(|memory| memory.focused());
+            focus.and_then(|id| test.ctx.read_response(id)).is_some_and(|resp| resp.rect.contains(button) && resp.rect.width() < 60.0)
+        });
+        assert!(is_there);
+        key(&mut test, Key::Enter, Modifiers::NONE);
+        assert_eq!((test.app.queue_open, test.app.drawer), (false, Some(Drawer::Queue)));
+    }
+
+    #[test]
+    fn the_queue_of_glass_opens_in_the_main_view_and_in_a_drawer_over_the_detail_view() {
+        let of_format_1 = crate::theme::old::parse("midnight", include_str!("../../../examples/themes/midnight.toml")).unwrap();
+        for design in [Design::clone(crate::theme::read::glass()), Design::with_old_colors(of_format_1)] {
+            for was_open in [false, true] {
+                let mut test = TestApp::new(WINDOW);
+                test.pick(design.clone());
+                test.app.queue = (1..=40).map(song).collect();
+                test.app.queue_open = was_open;
+                for is_open in [!was_open, was_open] {
+                    choose(&mut test, icons::QUEUE);
+                    assert_eq!((test.app.queue_open, test.app.drawer), (is_open, None));
+                }
+                test.app.now_open = true;
+                let button = settled(&mut test).texts(icons::QUEUE).last().unwrap().center();
+                let playing = test.app.queue_index;
+                // The drawer covers the button with a song.
+                for drawer in [Some(Drawer::Queue), None, Some(Drawer::Queue)] {
+                    test.click(button);
+                    settled(&mut test);
+                    assert_eq!((test.app.queue.len(), test.app.queue_index), (40, playing));
+                    assert_eq!((test.app.queue_open, test.app.drawer, test.app.now_open), (was_open, drawer, true));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1649,7 +1936,7 @@ mod tests {
             assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Text), in_detail));
 
             let test = shown("rows = [\"40\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntabs\nlyrics\ncontrols\n\"\"\"");
-            assert_eq!(test.app.rects.missing.of_the_views(), [false; 5], "{in_detail}");
+            assert_eq!(test.app.rects.missing.of_the_views(), [false, false, false, true, false, false], "{in_detail}, only the queue");
         }
     }
 

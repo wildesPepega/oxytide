@@ -1,7 +1,7 @@
 //! Draws the whole app in colours of a file and looks at every letter: what does it lie on, and can
 //! it be read there?
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::ColorMode;
@@ -374,6 +374,9 @@ fn themes() -> Vec<(&'static str, Design)> {
         ("Glass on white", glass("\"panel_clear\"", "\"#fff\"")),
         ("Glass on grey", glass("\"card\"", "\"#888\"")),
         ("board", read(include_str!("../../../examples/themes/board.toml")).unwrap()),
+        ("sidecar", read(include_str!("../../../examples/themes/sidecar.toml")).unwrap()),
+        ("songbook", read(include_str!("../../../examples/themes/songbook.toml")).unwrap()),
+        ("marquee", read(include_str!("../../../examples/themes/marquee.toml")).unwrap()),
         ("Flood", read(include_str!("../../theme/flood.toml")).unwrap()),
         ("paper", duo(&fixed(PAPER), role(Role::Background))),
         ("paper on a wallpaper", duo(&fixed(PAPER), Background::Fluid)),
@@ -686,6 +689,20 @@ fn only_the_level_that_is_not_there_may_be_faint() {
     assert_eq!(faint(false, 304.0), [true, true, true], "on the tabs");
 }
 
+/// The text without its place and its colours.
+fn label(found: &str) -> String {
+    found.split(" at [").next().unwrap_or_default().to_owned()
+}
+
+/// Two contrasts that are the same can be this far apart in a report, which has one decimal.
+const ROUNDING: f32 = 0.11;
+
+/// Whether each text of Glass with the same label has more contrast than `found`, also if there is none.
+fn is_fainter_than_in(of_glass: &BTreeSet<String>, found: &str) -> bool {
+    let contrast = |text: &str| text.rsplit(' ').next().unwrap().parse::<f32>().unwrap();
+    of_glass.iter().filter(|text| label(text) == label(found)).all(|text| contrast(found) < contrast(text) - ROUNDING)
+}
+
 fn report(theme: &str, scene: &str, found: &BTreeSet<String>) -> Vec<String> {
     found.iter().map(|text| format!("{theme}, {scene}: {text}")).collect()
 }
@@ -711,6 +728,9 @@ fn every_text_can_be_read_in_every_theme() {
             if theme.starts_with("Glass") {
                 found = &found - &of_glass;
             }
+            if theme == "sidecar" {
+                found.retain(|text| is_fainter_than_in(&of_glass, text));
+            }
             wrong.extend(report(theme, scene, &found));
         }
     }
@@ -733,7 +753,6 @@ fn glass_on_white_can_be_read_with_every_cover() {
                 unreadable(&settle(&mut test), READABLE_AS_PAINTED)
             };
             let of_glass = unreadable_in(glass());
-            let label = |found: &str| found.split(" at [").next().unwrap_or_default().to_owned();
             let known: BTreeSet<_> = of_glass.iter().map(|text| label(text)).collect();
             for (theme, design) in &themes {
                 let mut found = unreadable_in(design);
@@ -838,9 +857,8 @@ fn a_cover_on_a_background_of_its_own_forgets_the_reflection_of_the_theme_before
 #[test]
 fn every_text_can_be_read_under_the_pointer() {
     let mut wrong = BTreeSet::new();
-    let mut of_glass = BTreeSet::new();
-    let label = |found: &str| found.split(" at [").next().unwrap_or_default().to_owned();
-    for (theme, design) in std::iter::once(("built-in Glass", Design::clone(glass()))).chain(themes().into_iter().take(7)) {
+    let mut of_glass: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (theme, design) in std::iter::once(("built-in Glass", Design::clone(glass()))).chain(themes().into_iter().take(10)) {
         for (scene, set) in SCENES.iter().filter(|(name, _)| ["songs", "library", "queue in the drawer", "the wall", "more", "settings menu", "song menu", "equalizer on", "create", "sign-in code"].contains(name)) {
             let mut test = TestApp::new(WINDOW);
             test.pick(design.clone());
@@ -865,13 +883,18 @@ fn every_text_can_be_read_under_the_pointer() {
                 // The heart of the liked songs steps back with its tile, as in Glass.
                 found.retain(|text| !text.starts_with(&format!("{:?}", crate::ui::icons::HEART)));
                 if theme == "built-in Glass" {
-                    of_glass.extend(found.iter().map(|text| label(text)));
+                    of_glass.entry(scene).or_default().extend(found);
                     continue;
                 }
+                let of_glass = &of_glass[scene];
                 if theme.starts_with("Glass") {
                     // It lies on the cover, which has not arrived here.
                     let on_the_cover = format!("{:?}", crate::ui::icons::ARROWS_OUT_SIMPLE);
-                    found.retain(|text| !of_glass.contains(&label(text)) && !text.starts_with(&on_the_cover));
+                    let known: BTreeSet<_> = of_glass.iter().map(|text| label(text)).collect();
+                    found.retain(|text| !known.contains(&label(text)) && !text.starts_with(&on_the_cover));
+                }
+                if theme == "sidecar" {
+                    found.retain(|text| is_fainter_than_in(of_glass, text));
                 }
                 wrong.extend(report(theme, scene, &found));
             }

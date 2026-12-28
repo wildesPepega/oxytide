@@ -42,6 +42,8 @@ pub struct Missing {
     /// And nothing in the main view leads to that page.
     pub search_entry: bool,
     pub queue: bool,
+    /// In the detail view.
+    pub queue_in_detail: bool,
     /// The detail view has room for the queue level, which then takes its place.
     pub queue_has_level: bool,
     /// Home or the playlists.
@@ -74,8 +76,8 @@ impl Missing {
 
     /// What does not depend on which of the two is shown. With `levels`, the last one can.
     #[cfg(test)]
-    pub fn of_the_views(&self) -> [bool; 5] {
-        [self.search, self.search_entry, self.queue, self.nav, self.text]
+    pub fn of_the_views(&self) -> [bool; 6] {
+        [self.search, self.search_entry, self.queue, self.queue_in_detail, self.nav, self.text]
     }
 }
 
@@ -134,6 +136,12 @@ impl ButtonRow {
 }
 
 impl App {
+    /// Whether the view that is open, or that opens, cannot show the queue.
+    pub(in crate::app) fn queue_is_in_drawer(&self) -> bool {
+        let missing = &self.rects.missing;
+        if self.shows_detail() { missing.queue_in_detail } else { missing.queue }
+    }
+
     pub(super) fn button_row(&self, ui: &Ui, name: &str, buttons: &[Button], style: ControlsStyle, room: f32) -> ButtonRow {
         let has_extras = self.rects.extras.are_in(name);
         let fits = |row: &ButtonRow| {
@@ -231,6 +239,13 @@ impl App {
             queue = has_room(&opened, LEAST_QUEUE, &element(Element::Queue));
             self.queue_open = false;
         }
+        let mut in_detail_too = has_room(in_detail_view, LEAST_QUEUE, &element(Element::Queue));
+        if !in_detail_too && !self.queue_open && has(detail_view, &element(Element::Queue)) {
+            self.queue_open = true;
+            let opened = if in_detail { self.arranged(ui, detail_view) } else { self.outline(ui, detail_view) };
+            in_detail_too = has_room(&opened, LEAST_QUEUE, &element(Element::Queue));
+            self.queue_open = false;
+        }
         // from the outline in both views, or the answer could change while one gives way to the other
         let names_row = || [Element::Relief, Element::Timeline].iter().all(|own| has(detail_view, &element(*own)));
         let queue_has_level = !queue
@@ -284,6 +299,7 @@ impl App {
             search,
             search_entry: search && !words_have(NavPart::Search),
             queue: !queue,
+            queue_in_detail: !in_detail_too,
             queue_has_level,
             nav,
             mixes: offers_mixes && (!words_have(NavPart::Mixes) || nav || is_home_covered),

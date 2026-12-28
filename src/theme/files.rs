@@ -846,7 +846,7 @@ pub mod tests {
     fn the_example_themes_have_no_problems_and_no_warnings() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/themes");
         let found = discover(&dir);
-        assert!(found.len() >= 4);
+        assert_eq!(found.len(), 7);
         for (id, found) in found {
             assert!(matches!(&found, Found::Design(design) if design.warnings.is_empty()), "{id}: {found:?}");
         }

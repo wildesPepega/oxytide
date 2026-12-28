@@ -361,10 +361,11 @@ impl App {
                 }
                 Button::Queue => {
                     let is_level = || self.has_queue_level() && self.is_on_queue_level();
-                    let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) || is_level() } else { self.queue_open };
+                    let is_open = is_level() || if self.queue_is_in_drawer() { self.drawer == Some(Drawer::Queue) } else { self.queue_open };
                     let resp = flat_button(ui, Icon::Queue, is_open).on_hover_text("Queue");
                     if resp.clicked() {
                         self.wants.push(self.queue_want(&resp));
+                        self.drawer_button = Some(resp.rect);
                     }
                 }
                 Button::Detail => {
