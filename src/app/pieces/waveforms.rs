@@ -441,7 +441,7 @@ pub mod tests {
 
     #[test]
     fn nothing_is_loaded_in_glass() {
-        ends_loading(|test| test.app.cfg.theme = String::new());
+        ends_loading(|test| test.app.cfg.theme = crate::theme::files::GLASS.into());
     }
 
     #[test]

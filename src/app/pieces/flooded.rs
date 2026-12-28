@@ -63,6 +63,13 @@ impl App {
         background == Background::Flood && self.flooded.painter.state() != State::Failed
     }
 
+    /// Asked before the first frame: the paint callback would find out after a frame that is arranged for the flood.
+    pub(in crate::app) fn meet_driver(&mut self, version: &eframe::glow::Version) {
+        if let Err(why) = crate::cover3d::header_of(version) {
+            self.flooded.painter.give_up(why);
+        }
+    }
+
     pub(in crate::app) fn note_seek(&mut self, position: f64) {
         let now = Instant::now();
         self.flooded.sought = Some(Sought { song: self.song_id(), position, at: now, played: 0.0, seen: now });

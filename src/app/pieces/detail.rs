@@ -526,7 +526,7 @@ pub mod tests {
     fn a_theme_change_keeps_the_view_open() {
         let mut test = open(flood(WINDOW));
         assert!(test.app.stage.scene.is_some());
-        test.app.cfg.theme = String::new();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         let drawn = (0..5).map(|_| test.frame(vec![])).last().unwrap();
         assert!(test.app.shows_detail() && test.app.stage.scene.is_none() && drawn.contains("Lyrics"));
         test.app.cfg.theme = FLOOD.into();

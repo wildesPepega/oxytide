@@ -348,8 +348,14 @@ fn builtin(id: &str) -> Option<&'static Arc<Design>> {
     }
 }
 
-/// The design with this id, or the default.
+/// The id that `id` stands for: Flood where nothing is chosen.
+pub fn chosen(id: &str) -> &str {
+    if id.is_empty() { FLOOD } else { id }
+}
+
+/// The design of the theme with this id. Glass where it cannot be had.
 pub fn choose(id: &str, found: &[(String, Found)]) -> Arc<Design> {
+    let id = chosen(id);
     let own = found.iter().find_map(|(other, found)| match found {
         Found::Design(design) if other == id => Some(design),
         _ => None,
@@ -544,10 +550,11 @@ pub mod tests {
     }
 
     #[test]
-    fn no_choice_an_unknown_one_and_glass_give_glass() {
+    fn no_choice_gives_flood_and_an_unknown_one_glass() {
         let own = Arc::new(read(NEW).unwrap());
         let found = [("own".to_owned(), Found::Design(own.clone())), ("bad".to_owned(), Found::Problem("why".into()))];
-        for id in ["", "gone", "bad", GLASS] {
+        assert!(Arc::ptr_eq(&choose("", &[]), flood()));
+        for id in ["gone", "bad", GLASS] {
             assert!(Arc::ptr_eq(&choose(id, &found), glass()), "{id}");
         }
         assert!(Arc::ptr_eq(&choose("own", &found), &own));

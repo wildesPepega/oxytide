@@ -947,7 +947,7 @@ pub(super) mod tests {
     #[test]
     fn the_glide_goes_on_behind_nothing_that_shrinks() {
         let mut test = small(WINDOW, 40);
-        test.app.cfg.theme = String::new();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         frames(&mut test, 4);
         assert!(!test.app.shrink.is_small && test.app.shrink.t == 0.0);
         test.app.cfg.theme = FLOOD.into();

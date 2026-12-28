@@ -66,6 +66,13 @@ impl Painter {
         lock(&self.0).state = state;
     }
 
+    /// The driver is known not to draw it before anything was tried.
+    pub fn give_up(&self, why: String) {
+        let mut shared = lock(&self.0);
+        shared.say("draw the flood", why);
+        shared.state = State::Failed;
+    }
+
     /// Saves what the next flood finds and what it leaves behind, as `before.rgba` and `after.rgba`, and the
     /// page below a moving wall as `page.rgba`.
     #[cfg(debug_assertions)]

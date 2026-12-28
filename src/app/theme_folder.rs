@@ -314,10 +314,10 @@ mod tests {
             fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
         }
         let mut test = TestApp::new(vec2(960.0, 600.0));
-        test.app.themes = Themes::load_from(folder.0.clone(), "", Duration::ZERO);
+        test.app.themes = Themes::load_from(folder.0.clone(), GLASS, Duration::ZERO);
         assert!(test.app.themes.is_waiting() && test.app.themes.found.is_empty());
-        assert!(test.app.themes.copy(""), "nobody has clicked before");
-        assert!(!test.app.themes.read(""), "one is enough");
+        assert!(test.app.themes.copy(GLASS), "nobody has clicked before");
+        assert!(!test.app.themes.read(GLASS), "one is enough");
         test.wait_for_themes();
         assert_eq!((test.app.cfg.theme.as_str(), test.app.themes.found.len()), ("glass-copy", 101));
         OPENED.with_borrow_mut(std::mem::take);

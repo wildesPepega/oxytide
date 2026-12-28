@@ -115,7 +115,9 @@ impl TestApp {
 
     /// Signed in, with two playlists, in the middle of the second of four songs.
     pub fn new(window: Vec2) -> Self {
-        let cfg = Settings { check_updates: false, discord: false, media_keys: false, ..Settings::default() };
+        // Most tests are about Glass.
+        let theme = crate::theme::files::GLASS.into();
+        let cfg = Settings { check_updates: false, discord: false, media_keys: false, theme, ..Settings::default() };
         let (net, commands, events) = Net::silent();
         static APPS: AtomicUsize = AtomicUsize::new(0);
         let name = format!("oxytide-downloads-{}-{}", std::process::id(), APPS.fetch_add(1, Ordering::Relaxed));

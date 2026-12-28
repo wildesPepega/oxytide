@@ -1749,7 +1749,7 @@ mod tests {
         test.frame(vec![]);
         assert!(Arc::ptr_eq(&chosen, &test.app.design));
 
-        test.app.cfg.theme.clear();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         assert_eq!(accent(&mut test), own);
         assert_eq!(test.app.design, *crate::theme::read::glass());
     }

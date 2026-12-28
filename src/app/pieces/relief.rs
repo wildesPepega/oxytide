@@ -554,7 +554,7 @@ pub mod tests {
         assert_eq!(effects(&frames(&mut test, 2)), []);
         test.app.stage.painter.set_state(State::Untried);
         assert_eq!(effects(&test.frame(vec![])).len(), 1);
-        test.app.cfg.theme = String::new();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         assert_eq!(effects(&frames(&mut test, 2)), [], "a design without a relief needs none");
     }
 

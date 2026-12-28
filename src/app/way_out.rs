@@ -5,7 +5,7 @@ use eframe::egui::{pos2, vec2, Event, Id, Modifiers, MouseWheelUnit, Pos2, Rect,
 
 use super::test_app::{Drawn, TestApp};
 use super::{jam, Dialog, SettingsTab};
-use crate::theme::files::GLASS;
+use crate::theme::files::{FLOOD, GLASS};
 use crate::theme::test_fonts::largest;
 use crate::ui::icons;
 
@@ -76,17 +76,26 @@ fn every_page_of_the_settings_and_the_picker_can_be_reached() {
         (SettingsTab::Appearance, icons::PALETTE),
     ];
     everywhere(|test, place| {
+        // The large font comes with a picked theme and goes with the choice.
+        if test.app.cfg.theme == GLASS {
+            test.app.cfg.theme.clear();
+            test.wait_for_fonts();
+        }
         test.app.settings_open = true;
         settled(test);
-        let [pages, page] = sides(test);
+        let [pages, _] = sides(test);
         for (tab, icon) in PAGES {
             let icon = reach(test, pages.center(), pages, icon, place);
             test.click(icon);
             assert!(test.app.settings_tab == tab, "{place}: {icon:?}");
         }
-        let glass = reach(test, page.center(), page, "Glass", place);
-        test.click(glass);
-        assert_eq!(test.app.cfg.theme, GLASS, "{place}");
+        for (name, id) in [("Glass", GLASS), ("Flood", FLOOD)] {
+            settled(test);
+            let page = sides(test)[1];
+            let pill = reach(test, page.center(), page, name, place);
+            test.click(pill);
+            assert_eq!(test.app.cfg.theme, id, "{place}");
+        }
     });
 }
 
