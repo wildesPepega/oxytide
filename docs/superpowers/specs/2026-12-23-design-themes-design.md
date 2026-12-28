@@ -1087,7 +1087,7 @@ default only in the last one.
 6. Flood as default, the rest of `API.md`, README with new pictures, more example
    themes (Sidecar, Songbook, Marquee). Two pull requests: examples and
    reference first, then the switch with its note and the texts that depend on
-   it. Plan: `docs/superpowers/plans/2026-12-28-flood-default.md`.
+   it. Both are built. Plan: `docs/superpowers/plans/2026-12-28-flood-default.md`.
 
 ## How we know it works
 
