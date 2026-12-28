@@ -14,6 +14,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
+use crate::config::RepeatMode;
 use crate::desktop::ICON_PNG;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +28,12 @@ pub enum SysEvent {
     /// Jump by this many seconds (negative = back).
     SeekBy(f64),
     SeekTo(f64),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only MPRIS asks for it"))]
+    SetVolume(f32),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only MPRIS asks for it"))]
+    SetShuffle(bool),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only MPRIS asks for it"))]
+    SetRepeat(RepeatMode),
     /// Bring the window back (from the tray or the desktop's "raise").
     Show,
     /// Tray icon clicked: show the window, or hide it when it is in front.
@@ -44,7 +51,17 @@ pub struct NowPlaying {
     pub artist: String,
     pub album: String,
     pub cover_url: String,
+    pub url: String,
     pub duration: f64,
+}
+
+/// What the desktop can set besides the playback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Controls {
+    /// From 0 to 1.
+    pub volume: f32,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
 }
 
 #[derive(Clone)]
@@ -74,6 +91,9 @@ pub struct System {
     now: Option<NowPlaying>,
     playback: Option<(bool, f64)>,
     playback_at: Instant,
+    controls: Option<Controls>,
+    /// The desktop has asked for other controls and shows them already, whether the app follows or not.
+    controls_asked: bool,
 }
 
 impl System {
@@ -91,6 +111,8 @@ impl System {
             now: None,
             playback: None,
             playback_at: Instant::now(),
+            controls: None,
+            controls_asked: false,
         }
     }
 
@@ -116,8 +138,20 @@ impl System {
         }
     }
 
-    pub fn poll(&self) -> Vec<SysEvent> {
-        self.rx.try_iter().collect()
+    pub fn poll(&mut self) -> Vec<SysEvent> {
+        let events: Vec<_> = self.rx.try_iter().collect();
+        self.controls_asked |= events.iter().any(|e| matches!(e, SysEvent::SetVolume(_) | SysEvent::SetShuffle(_) | SysEvent::SetRepeat(_)));
+        events
+    }
+
+    #[cfg(test)]
+    pub fn ask(&self, event: SysEvent) {
+        self.notifier.send(event);
+    }
+
+    #[cfg(test)]
+    pub fn controls(&self) -> Option<Controls> {
+        self.controls
     }
 
     pub fn tray_active(&self) -> bool {
@@ -145,6 +179,7 @@ impl System {
         self.media = Some(controls);
         self.push_now();
         self.push_playback();
+        self.push_controls();
     }
 
     /// Is the song somewhere else than the desktop believes (a restart, a stall while loading)?
@@ -185,6 +220,17 @@ impl System {
         }
     }
 
+    /// Returns whether the desktop had to be told.
+    pub fn set_controls(&mut self, controls: Controls) -> bool {
+        if self.controls == Some(controls) && !self.controls_asked {
+            return false;
+        }
+        self.controls = Some(controls);
+        self.controls_asked = false;
+        self.push_controls();
+        true
+    }
+
     fn push_now(&mut self) {
         let Some(media) = self.media.as_mut() else { return };
         media.set_track(self.now.clone());
@@ -194,6 +240,29 @@ impl System {
         let Some(media) = self.media.as_mut() else { return };
         let (playing, position) = self.playback.unwrap_or_default();
         media.set_playback(self.now.is_some(), playing, position);
+    }
+
+    fn push_controls(&mut self) {
+        if let (Some(media), Some(controls)) = (self.media.as_mut(), self.controls) {
+            media.set_controls(controls);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wish_the_app_does_not_follow_is_answered() {
+        let mut system = System::new();
+        let controls = Controls { volume: 1.0, shuffle: false, repeat: RepeatMode::Off };
+        assert!(system.set_controls(controls));
+        assert!(!system.set_controls(controls));
+        system.ask(SysEvent::SetShuffle(true));
+        system.poll();
+        assert!(system.set_controls(controls));
+        assert!(!system.set_controls(controls));
     }
 }
 
@@ -228,7 +297,7 @@ fn icon_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
 
 #[cfg(target_os = "linux")]
 mod media {
-    use super::{NowPlaying, SysEvent};
+    use super::{Controls, NowPlaying, SysEvent};
 
     pub struct Media(crate::mpris::Mpris);
 
@@ -244,6 +313,10 @@ mod media {
         pub fn set_playback(&mut self, _loaded: bool, playing: bool, position: f64) {
             self.0.set_playback(playing, position);
         }
+
+        pub fn set_controls(&mut self, controls: Controls) {
+            self.0.set_controls(controls);
+        }
     }
 }
 
@@ -253,7 +326,7 @@ mod media {
 
     use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection};
 
-    use super::{non_empty, NowPlaying, SysEvent};
+    use super::{non_empty, Controls, NowPlaying, SysEvent};
 
     pub struct Media(MediaControls);
 
@@ -311,12 +384,16 @@ mod media {
                 log::debug!("media playback state failed: {e:?}");
             }
         }
+
+        // these systems have no such controls for an app
+        #[allow(clippy::unused_self, reason = "like on Linux")]
+        pub fn set_controls(&mut self, _controls: Controls) {}
     }
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod media {
-    use super::{NowPlaying, SysEvent};
+    use super::{Controls, NowPlaying, SysEvent};
 
     pub struct Media;
 
@@ -328,6 +405,8 @@ mod media {
         pub fn set_track(&mut self, _now: Option<NowPlaying>) {}
 
         pub fn set_playback(&mut self, _loaded: bool, _playing: bool, _position: f64) {}
+
+        pub fn set_controls(&mut self, _controls: Controls) {}
     }
 }
 

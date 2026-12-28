@@ -31,7 +31,7 @@ use eframe::egui::{self, Color32, RichText, TextureHandle};
 
 use crate::audio::{Audio, AudioCmd, AudioEv, OutputDevice};
 use crate::config::{RepeatMode, Settings};
-use crate::system::{NowPlaying, SysEvent, System};
+use crate::system::{Controls, NowPlaying, SysEvent, System};
 use crate::update::{self, Release, UpdateEv, Updater};
 use crate::discord::{Discord, DiscordCmd};
 use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
@@ -144,6 +144,11 @@ const JAM_UNAVAILABLE: &str = "This song isn't available for you, the others kee
 /// So many seconds have to be heard after a break before the same song is loaded again for another one.
 const FURTHER: f64 = 10.0;
 
+/// The page of a song on the web.
+fn song_page(track: &Track) -> String {
+    track.url.clone().unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", track.id))
+}
+
 /// A track as the overlay API describes it.
 fn overlay_brief(t: &Track) -> crate::overlay::Brief {
     crate::overlay::Brief {
@@ -154,7 +159,7 @@ fn overlay_brief(t: &Track) -> crate::overlay::Brief {
         album: t.album_title(),
         cover: t.cover_url(COVER_NOW).unwrap_or_default(),
         duration: f64::from(t.duration),
-        url: t.url.clone().unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", t.id)),
+        url: song_page(t),
     }
 }
 
@@ -2139,10 +2144,7 @@ impl App {
             info: self.presence_info(track, meta),
             art_url: track.cover_url(COVER_NOW).unwrap_or_default(),
             artist_url: self.artist_picture(track).unwrap_or_default(),
-            url: track
-                .url
-                .clone()
-                .unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", track.id)),
+            url: song_page(track),
         });
     }
 
@@ -3065,6 +3067,10 @@ impl App {
                         self.seek(pos.clamp(0.0, (self.duration - 0.5).max(0.0)));
                     }
                 }
+                SysEvent::SetVolume(volume) => self.set_volume(volume),
+                SysEvent::SetShuffle(on) if on != self.shuffle_on() => self.toggle_shuffle(),
+                SysEvent::SetShuffle(_) => {}
+                SysEvent::SetRepeat(mode) => self.set_repeat(mode),
                 SysEvent::Show => self.show_window(),
                 SysEvent::ToggleWindow => {
                     // an open window goes to the tray, whether it has the focus or not (a click on
@@ -3092,6 +3098,7 @@ impl App {
                     artist: t.artist_name(),
                     album: t.album_title(),
                     cover_url: t.cover_url(COVER_NOW).unwrap_or_default(),
+                    url: song_page(t),
                     duration: f64::from(t.duration),
                 });
                 self.system.set_track(now);
@@ -3100,6 +3107,7 @@ impl App {
             self.sys_sent = Some((id, playing));
             self.sys_dirty = false;
         }
+        self.system.set_controls(Controls { volume: self.cfg.volume, shuffle: self.shuffle_on(), repeat: self.repeat_mode() });
     }
 
     fn show_window(&mut self) {
@@ -7064,6 +7072,69 @@ mod open_tests {
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "smb://host/share", "tidal://x", "https://", "relative/dir", "/no/such/folder/here"] {
             assert!(!super::openable(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use eframe::egui::vec2;
+
+    use super::jam::tests::in_jam;
+    use super::test_app::TestApp;
+    use crate::config::RepeatMode;
+    use crate::jam::room::Op;
+    use crate::system::{Controls, SysEvent};
+
+    fn asks(test: &mut TestApp, event: SysEvent) {
+        test.app.system.ask(event);
+        test.frame(vec![]);
+    }
+
+    #[test]
+    fn the_desktop_sets_volume_shuffle_and_repeat() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        asks(&mut test, SysEvent::SetVolume(0.3));
+        asks(&mut test, SysEvent::SetShuffle(true));
+        asks(&mut test, SysEvent::SetRepeat(RepeatMode::One));
+        let set = Controls { volume: 0.3, shuffle: true, repeat: RepeatMode::One };
+        assert_eq!((test.app.cfg.volume, test.app.cfg.shuffle, test.app.cfg.repeat), (0.3, true, RepeatMode::One));
+        assert_eq!(test.app.system.controls(), Some(set));
+        asks(&mut test, SysEvent::SetShuffle(false));
+        assert!(!test.app.cfg.shuffle && test.app.shuffle_order.is_empty());
+    }
+
+    #[test]
+    fn shuffle_that_is_on_already_keeps_its_order() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.toggle_shuffle();
+        test.app.shuffle_order = vec![1, 3, 0, 2];
+        asks(&mut test, SysEvent::SetShuffle(true));
+        assert_eq!(test.app.shuffle_order, [1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn the_desktop_hears_of_a_change_in_the_app() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.frame(vec![]);
+        test.app.set_volume(0.7);
+        test.app.toggle_shuffle();
+        test.app.set_repeat(RepeatMode::All);
+        test.frame(vec![]);
+        assert_eq!(test.app.system.controls(), Some(Controls { volume: 0.7, shuffle: true, repeat: RepeatMode::All }));
+    }
+
+    #[test]
+    fn in_a_jam_the_desktop_asks_the_room() {
+        let (mut test, mut ops) = in_jam(3);
+        asks(&mut test, SysEvent::SetShuffle(false));
+        assert_eq!(ops().len(), 0, "the room does not shuffle already");
+        asks(&mut test, SysEvent::SetShuffle(true));
+        assert!(matches!(ops()[..], [Op::SetShuffle { on: true, .. }]));
+        asks(&mut test, SysEvent::SetRepeat(RepeatMode::All));
+        assert!(matches!(ops()[..], [Op::SetRepeat(RepeatMode::All)]));
+        assert_eq!((test.app.cfg.shuffle, test.app.cfg.repeat), (false, RepeatMode::Off));
+        let room = test.app.system.controls().unwrap();
+        assert_eq!((room.shuffle, room.repeat), (false, RepeatMode::Off), "the room has not answered yet");
     }
 }
 

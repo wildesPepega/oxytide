@@ -47,7 +47,7 @@
 
 **On your desktop**
 
-- **Media keys and media widgets** (MPRIS on Linux, the media overlay on Windows, Now Playing on macOS), a tray or menu bar icon, and `tidal:` / `spotify:` links that open in the app.
+- **Media keys and media widgets** (MPRIS on Linux, where volume, shuffle and repeat can be set too; the media overlay on Windows, Now Playing on macOS), a tray or menu bar icon, and `tidal:` / `spotify:` links that open in the app.
 - **Discord Rich Presence** with cover, progress and texts of your own.
 - **Stream overlay:** a now-playing card for OBS and a small local JSON API.
 - **Updates itself:** it checks GitHub for new releases and installs them after verifying their checksum.
