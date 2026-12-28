@@ -6,12 +6,12 @@ use eframe::egui::{Rangef, Rect, Vec2, pos2, vec2};
 
 use super::parts::{GroupStyle, Piece};
 
-const MAX_TRACKS: usize = 32;
+pub(super) const MAX_TRACKS: usize = 32;
 /// More than any window can use, and small enough that no sum or product comes near the end of `f32`.
-const MOST_POINTS: f32 = 100_000.0;
-const MOST_FR: f32 = 100_000.0;
+pub(super) const MOST_POINTS: f32 = 100_000.0;
+pub(super) const MOST_FR: f32 = 100_000.0;
 /// Of `vw`, `vh` and `%`: a hundred windows.
-const MOST_SHARE: f32 = 10_000.0;
+pub(super) const MOST_SHARE: f32 = 10_000.0;
 /// The least height of a scrolled row, which nobody sees. An `auto` track around a group without any height would
 /// go away together with its gap, and the page would get more room than [`Drawing::gives_up`] says.
 const LEAST_SCROLLED: f32 = 0.01;

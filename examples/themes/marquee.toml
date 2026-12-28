@@ -1,0 +1,167 @@
+format = 2
+name = "Marquee"
+author = "oxytide"
+description = "For a screen across the room: the song in large type, the list at the side."
+
+[colors]
+source = "cover"
+recipe = "duo"
+dark = "#101014"
+mid = "#6b6b7a"
+light = "#f2f2f5"
+
+[fonts]
+text = { family = "Onest", weight = 400 }
+strong = { family = "Onest", weight = 700 }
+display = { family = "Unbounded", weight = 700 }
+
+[shape]
+radius = 0
+gap = 0
+border = 0
+
+# The large type of Flood on a plain ground. Flood and its relief need OpenGL 3.3 or OpenGL ES 3.0. This theme draws
+# neither, so it is the one to copy for a computer without them.
+[main]
+background = "dark"
+padding = ["4vh", "3vw", "14", "3vw"]
+columns = ["1fr", "clamp(320, 30%, 420)"]
+column_gap = "3vw"
+rows = ["1fr", "24", "48"]
+layout = """
+stage side
+seek  seek
+foot  foot
+"""
+
+[main.stage]
+columns = ["1fr"]
+rows = ["1fr", "18vh", "auto", "11vh"]
+layout = """
+cover
+title
+artist
+time
+"""
+
+[main.cover]
+click = "play"
+valign = "end"
+
+[main.title]
+font = "display"
+size = "fit"
+
+[main.artist]
+size = 24
+
+[main.time]
+font = "display"
+size = "fit"
+color = "text_dim"
+
+[main.side]
+columns = ["1fr", "44"]
+column_gap = 8
+rows = ["44", "1fr"]
+row_gap = 12
+layout = """
+search  settings
+content content
+"""
+
+[main.content]
+rows = "covers"
+size = 28
+
+[main.seek]
+style = "line"
+
+[main.foot]
+columns = ["1fr", "auto"]
+column_gap = 16
+rows = ["1fr"]
+layout = "status controls"
+
+[main.status]
+show = ["quality", "rate", "crossfade", "jam"]
+size = 13
+
+[main.controls]
+style = "plain"
+align = "end"
+buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue", "detail"]
+
+[[main.narrow]]
+below = 760
+columns = ["1fr"]
+rows = ["1fr", "24", "48"]
+layout = """
+side
+seek
+controls
+"""
+
+[detail]
+background = "dark"
+padding = ["4vh", "3vw", "14", "3vw"]
+columns = ["clamp(200, 40%, 70vh)", "1fr", "auto"]
+column_gap = "3vw"
+rows = ["38", "auto", "1fr", "24", "48"]
+layout = """
+title  title  close
+artist artist artist
+cover  lyrics lyrics
+seek   seek   seek
+foot   foot   foot
+"""
+
+[detail.title]
+font = "display"
+size = 30
+
+[detail.artist]
+size = 18
+
+[detail.cover]
+effects = true
+
+[detail.lyrics]
+style = "line"
+font = "display"
+size = 56
+
+[detail.seek]
+style = "line"
+
+[detail.foot]
+columns = ["1fr", "auto"]
+column_gap = 16
+rows = ["1fr"]
+layout = "status controls"
+
+[detail.status]
+show = ["quality", "rate", "crossfade", "jam"]
+size = 13
+
+[detail.controls]
+style = "plain"
+align = "end"
+buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue", "detail"]
+
+[[detail.narrow]]
+below = 760
+columns = ["1fr", "auto"]
+rows = ["38", "auto", "1fr", "24", "48"]
+layout = """
+title    close
+artist   artist
+lyrics-2 lyrics-2
+seek     seek
+controls controls
+"""
+
+[detail.lyrics-2]
+style = "line"
+font = "display"
+size = 30

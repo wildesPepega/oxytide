@@ -12,11 +12,11 @@ pub const RADIUS: RangeInclusive<f32> = 0.0..=64.0;
 pub const BORDER: RangeInclusive<f32> = 0.0..=8.0;
 pub const TEXT_SIZE: RangeInclusive<f32> = 1.0..=400.0;
 /// The name of a page. A theme's own fonts have room for letters as large as this in the font texture.
-const NAME_SIZE: RangeInclusive<f32> = 1.0..=64.0;
+pub(super) const NAME_SIZE: RangeInclusive<f32> = 1.0..=64.0;
 /// The background that is no colour.
 pub const FLOOD: &str = "flood";
 pub const PLAYHEAD: f32 = 0.34;
-const PLAYHEAD_SHARES: RangeInclusive<f32> = 0.2..=0.5;
+pub(super) const PLAYHEAD_SHARES: RangeInclusive<f32> = 0.2..=0.5;
 
 words!(Element {
     Content = "content",
@@ -59,6 +59,9 @@ words!(Button {
 });
 
 words!(Note { Quality = "quality", Rate = "rate", Crossfade = "crossfade", Jam = "jam" });
+
+pub(super) const DEFAULT_BUTTONS: [Button; 5] = [Button::Shuffle, Button::Previous, Button::Play, Button::Next, Button::Repeat];
+pub(super) const DEFAULT_NOTES: [Note; 2] = [Note::Crossfade, Note::Jam];
 
 words!(
     /// The songs of a page: today's list, or lower rows with smaller covers.
@@ -357,13 +360,11 @@ impl<'a> Reader<'a> {
             }
             Element::Status => {
                 let notes = section.get("show").map(|entry| self.words(entry)).transpose()?;
-                Ok(Options::Status(notes.unwrap_or_else(|| vec![Note::Crossfade, Note::Jam])))
+                Ok(Options::Status(notes.unwrap_or_else(|| DEFAULT_NOTES.to_vec())))
             }
             Element::Controls => {
                 let buttons = section.get("buttons").map(|entry| self.words(entry)).transpose()?;
-                let buttons = buttons.unwrap_or_else(|| {
-                    vec![Button::Shuffle, Button::Previous, Button::Play, Button::Next, Button::Repeat]
-                });
+                let buttons = buttons.unwrap_or_else(|| DEFAULT_BUTTONS.to_vec());
                 let style = section.get("style").map_or(Ok(ControlsStyle::Round), |entry| self.word(entry))?;
                 Ok(Options::Controls { buttons, style })
             }

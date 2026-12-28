@@ -731,7 +731,7 @@ impl App {
     }
 
     pub(super) fn open_jam(&mut self) {
-        if self.rects.missing.queue {
+        if self.queue_is_in_drawer() {
             return self.open_drawer(Drawer::Jam);
         }
         self.queue_open = true;
@@ -749,7 +749,7 @@ impl App {
             Want::Mute => self.toggle_mute(),
             Want::Like(id, liked) => self.set_liked(id, liked),
             Want::Queue if self.has_queue_level() => self.toggle_queue_level(),
-            Want::Queue if self.rects.missing.queue => self.open_drawer(Drawer::Queue),
+            Want::Queue if self.queue_is_in_drawer() => self.open_drawer(Drawer::Queue),
             Want::Queue => self.queue_open = !self.queue_open,
             Want::Detail => self.now_open = !self.now_open,
             Want::Jam => self.open_jam(),

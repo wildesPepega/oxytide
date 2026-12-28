@@ -539,11 +539,13 @@ song changes during a drag, the drag is over.
 
 ### What a file may leave out
 
-`name` is required. A missing `[colors]`, `[fonts]`, `[shape]`, `[motion]`,
-`[main]` or `[detail]` is taken from the default theme as a whole. That is Glass
-until the last step makes it Flood, so a file that should always look the same
-has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All other keys have a default value, listed in
-`API.md`.
+`name` is required. A missing `[colors]`, `[shape]`, `[main]` or `[detail]` is
+taken from Glass as a whole, also now that Flood is the default. Version 1.5.0
+documented it that way, and Flood's `[main]` needs the `duo` recipe, which a
+file with colours of its own may not have. Who wants to build on Flood copies
+it. A missing `[fonts]` is the default font, a missing `[motion]` the full
+amount. If `[main]` or `[detail]` is there, it needs a `layout`. All other keys
+have a default value, listed in `API.md`.
 
 ### Elements
 
@@ -700,17 +702,28 @@ and opens the folder, so nobody starts from an empty file.
 
 Settings that only matter for some themes (cover transition, reflection, foil,
 depth blur, fluid gradient, blurred backdrop) are hidden while the current theme
-does not use them. "Match the interface to the cover" stays and turns
+does not use them. Their values are kept, and one line on the page says where
+they went. "Match the interface to the cover" stays and turns
 `source = "cover"` into `"fixed"`.
 
 ### Who gets which look after the update
 
-- No theme chosen: Flood. A toast on the first start says where to switch back.
+- No theme chosen: Flood. The setting stays empty, so "no choice" and "Flood
+  chosen" remain two things. *Copy this theme* then copies Flood.
+- The toast is owed only by a settings file from before the update. It reads
+  "New look: Flood. The one from before, Glass, is in Settings → Appearance →
+  Theme.", stays 12 s, and waits until Flood is really seen: signed in, WinAMP
+  look off, shaders working, window not hidden. It counts as read when it has
+  run its whole time.
 - A colour theme chosen: that theme, with the Glass arrangement, as before.
+- A chosen file that is gone or cannot be read: Glass, as before, and the
+  picker says why.
 - WinAMP look on: nothing changes.
 - No OpenGL 3.3 or ES 3.0, or the shaders fail: Glass instead of Flood, with a
-  note in the picker. In other themes a `flood` background becomes a plain one
-  and `relief` a flat cover.
+  note in the picker and no toast. In other themes a `flood` background becomes
+  a plain one and `relief` a flat cover.
+- A software renderer gets Flood like everyone else. On llvmpipe with 32
+  threads the main view took 216 % of one core in Flood and 247 % in Glass.
 
 ## Motion and CPU
 
@@ -1072,7 +1085,9 @@ default only in the last one.
    they show. Design: `2026-12-27-word-lyrics-design.md`, plan:
    `docs/superpowers/plans/2026-12-27-word-lyrics.md`.
 6. Flood as default, the rest of `API.md`, README with new pictures, more example
-   themes.
+   themes (Sidecar, Songbook, Marquee). Two pull requests: examples and
+   reference first, then the switch with its note and the texts that depend on
+   it. Plan: `docs/superpowers/plans/2026-12-28-flood-default.md`.
 
 ## How we know it works
 
