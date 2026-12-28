@@ -53,6 +53,10 @@ pub enum DiscordCmd {
     Seek {
         position: f64,
     },
+    /// The song has run at another tempo and is here now, which is worth an update however small the difference.
+    Settled {
+        position: f64,
+    },
     /// Keep showing the song while it is paused.
     KeepWhenPaused(bool),
     /// A new song is announced but its details are still on their way: change nothing yet.
@@ -99,6 +103,8 @@ struct Shown {
     playing: bool,
     party: Option<JamParty>,
     at: Instant,
+    /// The start is not right, even if it is only a little wrong.
+    is_off: bool,
 }
 
 pub struct Discord {
@@ -119,6 +125,13 @@ impl Discord {
     #[cfg(test)]
     pub fn silent() -> Self {
         Self { tx: mpsc::channel().0 }
+    }
+
+    /// With what it is told.
+    #[cfg(test)]
+    pub fn watched() -> (Self, Receiver<DiscordCmd>) {
+        let (tx, told) = mpsc::channel();
+        (Self { tx }, told)
     }
 
     pub fn send(&self, cmd: DiscordCmd) {
@@ -227,6 +240,12 @@ impl Worker {
             DiscordCmd::Seek { position } => {
                 self.now.start_epoch = now_epoch() - position.max(0.0) as i64;
             }
+            DiscordCmd::Settled { position } => {
+                self.now.start_epoch = now_epoch() - position.max(0.0) as i64;
+                if let Some(shown) = &mut self.shown {
+                    shown.is_off = shown.start_epoch != self.now.start_epoch;
+                }
+            }
             DiscordCmd::SetFormat(format) => {
                 self.now.format = format;
             }
@@ -299,7 +318,7 @@ impl Worker {
                     || shown.format != self.now.format
                     || shown.playing != self.now.playing
                     || shown.party != self.now.party
-                    || (self.now.playing && (shown.start_epoch - self.now.start_epoch).abs() > DRIFT_SECS)
+                    || (self.now.playing && (shown.is_off || (shown.start_epoch - self.now.start_epoch).abs() > DRIFT_SECS))
             }
         }
     }
@@ -355,6 +374,7 @@ impl Worker {
             playing: self.now.playing,
             party: self.now.party.clone(),
             at: Instant::now(),
+            is_off: false,
         });
         true
     }
@@ -523,10 +543,31 @@ mod tests {
     fn a_change_in_the_party_is_published() {
         let mut w = Worker::new(true);
         w.now = now(true);
-        w.shown = Some(Shown { track: w.now.track.clone(), format: w.now.format.clone(), start_epoch: w.now.start_epoch, playing: true, party: None, at: Instant::now() });
+        w.shown = Some(Shown { track: w.now.track.clone(), format: w.now.format.clone(), start_epoch: w.now.start_epoch, playing: true, party: None, at: Instant::now(), is_off: false });
         assert!(!w.needs_update());
         w.apply(DiscordCmd::Party(Some(JamParty { id: "ab12".into(), people: 2 })));
         assert!(w.needs_update());
+    }
+
+    #[test]
+    fn the_end_of_another_tempo_is_published_once() {
+        let mut w = Worker::new(true);
+        w.now = now(true);
+        let shown = |w: &Worker| {
+            let track = w.now.track.clone();
+            Some(Shown { track, format: w.now.format.clone(), start_epoch: w.now.start_epoch, playing: true, party: None, at: Instant::now(), is_off: false })
+        };
+        w.apply(DiscordCmd::SetPlaying { playing: true, position: 10.0 });
+        w.shown = shown(&w);
+        // two seconds, of which the clock can take one
+        w.apply(DiscordCmd::SetPlaying { playing: true, position: 12.0 });
+        assert!(!w.needs_update(), "so small a jump is left out");
+        w.apply(DiscordCmd::Settled { position: 12.0 });
+        assert!(w.needs_update());
+        w.shown = shown(&w);
+        assert!(!w.needs_update());
+        w.apply(DiscordCmd::SetPlaying { playing: true, position: 11.0 });
+        assert!(!w.needs_update(), "a small jump after that is left out again");
     }
 
     #[test]

@@ -119,7 +119,6 @@ pub enum AudioCmd {
         follow: Follow,
     },
     /// The same next song with another transition. Does nothing if another song waits.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the app sends it once it has chosen another one"))]
     Refollow { track_id: u64, follow: Follow },
     /// Make songs or albums about equally loud (`ReplayGain`), or play them as mastered.
     SetNormalize(Normalize),
@@ -181,10 +180,7 @@ pub enum AudioEv {
     /// seek, says nothing about the connection.
     Fed { is_fed: bool, ran_short: bool },
     /// The next song has begun to sound under the current one, which stays the current one.
-    Entered {
-        #[cfg_attr(not(test), expect(dead_code, reason = "the app shows what comes in"))]
-        track_id: u64,
-    },
+    Entered { track_id: u64 },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
     /// The song is over.

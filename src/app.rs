@@ -5,6 +5,7 @@ mod eq_view;
 mod heard;
 mod jam;
 mod jam_view;
+mod mixing;
 mod pieces;
 mod refresh;
 mod settings_kit;
@@ -572,6 +573,7 @@ pub struct App {
     /// How loud the songs are that were played or prepared.
     envelopes: crate::envelope::Store,
     waveforms: crate::envelope::Waveforms,
+    mixing: mixing::Mixing,
     /// Playback has enough of its streams for others to load something too, see [`AudioEv::Fed`].
     fed: bool,
     design: Arc<Design>,
@@ -865,6 +867,7 @@ impl App {
             pulse: Pulse::default(),
             envelopes: crate::envelope::Store::default(),
             waveforms: crate::envelope::Waveforms::default(),
+            mixing: mixing::Mixing::default(),
             fed: true,
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
@@ -1256,7 +1259,8 @@ impl App {
                     }
                 }
                 Ev::Lyrics { track_id, lyrics } => {
-                    if self.info_for == Some(track_id) {
+                    self.mixing.lyrics_arrived(track_id, lyrics.as_ref());
+                    if self.info_for == Some(track_id) && !self.repeats_info_of(track_id) {
                         self.tidal_lyrics_arrived(lyrics);
                     }
                 }
@@ -1266,8 +1270,10 @@ impl App {
                     }
                 }
                 Ev::Credits { track_id, groups } => {
-                    if self.info_for == Some(track_id) {
-                        self.credits = Some(groups);
+                    self.mixing.credits_arrived(track_id, groups.as_deref());
+                    let has_news = groups.is_some() || self.credits.is_none();
+                    if self.info_for == Some(track_id) && has_news && !self.repeats_info_of(track_id) {
+                        self.credits = Some(groups.unwrap_or_default());
                     }
                 }
                 Ev::Copy(text) => {
@@ -1377,11 +1383,15 @@ impl App {
                     }
                     let track_id = track.id;
                     self.loading = None;
+                    let entered = self.mixing.started(track_id).filter(|_| auto);
+                    let fade = entered.map_or(fade, |mix| fade * (1.0 - mix.takeover));
                     if auto {
                         // the engine moved on to the preloaded track by itself, at the end of the one before
                         self.stream_failures = 0;
                         self.broken = None;
-                        if let Some((idx, shuffle_pos, id)) = self.preload.take() {
+                        if self.goes_on_by_song(track_id, entered.is_some()) {
+                            self.go_on_with(&track);
+                        } else if let Some((idx, shuffle_pos, id)) = self.preload.take() {
                             if self.queue.get(idx).map(|t| t.id) == Some(id) {
                                 self.queue_index = idx;
                                 if let Some(pos) = shuffle_pos {
@@ -1481,7 +1491,7 @@ impl App {
                 }
                 AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
                 AudioEv::Fed { is_fed, ran_short } => self.supply_changed(is_fed, ran_short),
-                AudioEv::Entered { .. } => {}
+                AudioEv::Entered { track_id } => self.entered(track_id),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Timing { position, audible_at } => {
                     self.heard.date(position, audible_at);
@@ -1528,13 +1538,14 @@ impl App {
                 if id == track_id {
                     self.note_source(track_id, is_from_disk);
                     if let Some(track) = self.queue.get(idx).cloned() {
+                        let follow = self.first_follow(track_id);
                         self.audio.send(AudioCmd::Preload {
                             loudness: crate::audio::Loudness::from_stream(&info),
                             source: info.source,
                             codec: info.codec,
                             track: Box::new(track),
                             quality: info.audio_quality.unwrap_or_default(),
-                            follow: crate::transition::Follow::AsSet,
+                            follow,
                         });
                     }
                 }
@@ -2052,6 +2063,7 @@ impl App {
         self.autoplay = play;
         self.finished = false;
         self.preload = None;
+        self.mixing.left();
         self.loading = Some(track.id);
         // the old song must not play on while the new one loads
         self.audio.send(AudioCmd::Halt);
@@ -2212,6 +2224,7 @@ impl App {
     /// The next song could not be fetched ahead of time: try again in a moment, so there is no
     /// gap at the end of this one.
     fn preload_failed(&mut self, track_id: u64) {
+        self.mixing.failed(track_id);
         if self.preload.is_some_and(|(_, _, id)| id == track_id) {
             self.preload = None;
             self.preload_retry = Some(Instant::now() + Duration::from_secs(5));
@@ -2226,7 +2239,7 @@ impl App {
         }
         // the engine throws away what waits when it loads a song
         let is_loading = self.loading.is_some() && !self.in_jam();
-        if self.current.is_none() || self.finished || is_loading {
+        if self.current.is_none() || self.finished || is_loading || self.is_entering() {
             return;
         }
         let want = if self.in_jam() {
@@ -2389,6 +2402,7 @@ impl App {
             *at = pos;
         }
         self.place_at(pos);
+        self.mixing.sought();
         self.cfg.last_position = pos;
         self.dirty = true;
         self.sys_dirty = true;
@@ -3035,7 +3049,8 @@ impl App {
             next: self.peek_next().and_then(|(i, _)| self.queue.get(i)).map(overlay_brief),
         });
         let place = self.heard_position();
-        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at));
+        let speed = self.mixing.speed(place);
+        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed);
     }
 
     fn start_update_install(&mut self) {
@@ -3097,7 +3112,9 @@ impl App {
         // keep the desktop's media widgets in step with what plays
         let id = self.current.as_ref().map(|t| t.id);
         let playing = self.playing && !self.finished;
-        if self.sys_sent != Some((id, playing)) || self.sys_dirty || self.system.drifted(self.position) {
+        let has_drifted = self.system.drifted(self.position, self.mixing.is_at_own_tempo(self.position));
+        let has_settled = self.mixing.has_settled(self.position);
+        if self.sys_sent != Some((id, playing)) || self.sys_dirty || has_drifted || has_settled {
             if self.sys_sent.map(|(sent, _)| sent) != Some(id) {
                 let now = self.current.as_ref().map(|t| NowPlaying {
                     title: t.title.clone(),
@@ -3112,6 +3129,10 @@ impl App {
             self.system.set_playback(playing, self.position);
             self.sys_sent = Some((id, playing));
             self.sys_dirty = false;
+        }
+        if has_settled {
+            self.system.announce_position();
+            self.discord.send(DiscordCmd::Settled { position: self.position });
         }
         self.system.set_controls(Controls { volume: self.cfg.volume, shuffle: self.shuffle_on(), repeat: self.repeat_mode() });
     }
@@ -3373,6 +3394,7 @@ impl App {
             self.quit();
         }
         self.load_waveforms();
+        self.plan_transition();
         self.choose_lyrics();
         self.tell_lyrics();
         self.maybe_save();
@@ -3382,6 +3404,7 @@ impl App {
     pub fn finish(&mut self) {
         self.remember_position();
         self.cfg.save();
+        self.mixing.save();
     }
 
     fn touch(&mut self) {
@@ -3423,6 +3446,7 @@ impl App {
         // the network side forgets the tokens too, and drops what was asked for until now; first, so that
         // no answer on its way writes to the cache after it is cleared
         self.net.send(Cmd::Logout);
+        self.mixing.forget();
         crate::cache::clear();
         self.home.clear();
         self.home_load = HomeLoad::Waiting;

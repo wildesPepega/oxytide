@@ -2,7 +2,6 @@
 
 mod store;
 
-#[expect(unused_imports, reason = "the app keeps the shapes of its songs in it")]
 pub use store::Shapes;
 
 use std::ops::RangeInclusive;
@@ -15,7 +14,6 @@ use crate::onsets::Curve;
 /// From this share of `Grid::head` or `Grid::tail` on a song has a beat there.
 pub const HAS_BEAT: f32 = 1.6;
 /// From this one on it is steady enough to lie on the beat of another song.
-#[cfg_attr(not(test), expect(dead_code, reason = "the choice of a transition goes by it"))]
 pub const STEADY: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,7 +76,6 @@ const FADE_BARS: usize = 4;
 
 impl Shape {
     /// `bass` as [`Envelope::values`], `hint` a tempo in beats a minute. `None` for less than 20 s of sound.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the app asks for it when a song has been loaded"))]
     pub fn of(envelope: &Envelope, onsets: &Curve, bass: &[u8], hint: Option<f32>) -> Option<Self> {
         let values = envelope.values();
         let first_sound = values.iter().position(|&value| rms(value) >= SOUND)? as f64 / VALUES;
@@ -429,7 +426,7 @@ mod tests {
     use anyhow::{bail, Result};
 
     use super::*;
-    use crate::envelope::{BassCollector, Collector, Loaded, Loader};
+    use crate::envelope::{BassCollector, Besides, Collector, Loaded, Loader, Whole};
     use crate::model::Track;
     use crate::onsets;
     use crate::tidal::TidalClient;
@@ -930,7 +927,7 @@ mod tests {
             let stream = client.envelope_info(id).await?;
             let mut loader = Loader::default();
             let began = Instant::now();
-            loader.load(id, stream.source, stream.codec, f64::from(track.duration), true);
+            loader.load(id, stream.source, stream.codec, f64::from(track.duration), Besides::Shape(track.bpm));
             let loaded = loop {
                 if let Some(loaded) = loader.take() {
                     break loaded;
@@ -942,7 +939,7 @@ mod tests {
             };
             let loading = began.elapsed();
             let (envelope, onsets, bass) = match loaded {
-                Loaded::Done { envelope, onsets: Some(onsets), bass, .. } => (envelope, onsets, bass),
+                Loaded::Done { whole: Whole { envelope, onsets: Some(onsets), bass, .. }, .. } => (envelope, onsets, bass),
                 Loaded::Done { .. } => bail!("it has no onsets"),
                 Loaded::Failed { is_lost: true, .. } => bail!(NotLoaded("the connection was lost while it loaded")),
                 Loaded::Failed { .. } => bail!(NotLoaded("the loader failed, RUST_LOG=oxytide::envelope=warn says why")),

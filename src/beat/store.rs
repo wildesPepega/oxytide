@@ -1,5 +1,6 @@
 //! The shapes of the songs heard last, kept on disk so that a song is analysed once.
 
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::Shape;
@@ -10,20 +11,19 @@ const FILE: &str = "shapes-1";
 const SONGS: usize = 2000;
 const WRITE_AFTER: Duration = Duration::from_secs(30);
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the app asks it for the songs of a transition"))]
 pub struct Shapes {
     /// The newest last.
     songs: Vec<(u64, Shape)>,
     is_changed: bool,
     written: Instant,
+    writer: Option<JoinHandle<()>>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the app asks it for the songs of a transition"))]
 impl Shapes {
     pub fn load() -> Self {
         // one by one, so that a broken entry costs only itself
         let entries: Vec<serde_json::Value> = cache::read(FILE).unwrap_or_default();
-        let mut store = Self { songs: Vec::new(), is_changed: false, written: Instant::now() };
+        let mut store = Self { songs: Vec::new(), is_changed: false, written: Instant::now(), writer: None };
         let entries = entries.into_iter().filter_map(|entry| serde_json::from_value(entry).ok());
         for (song, shape) in entries {
             store.insert(song, shape);
@@ -47,17 +47,50 @@ impl Shapes {
         self.songs.iter().rev().find(|(known, _)| *known == song).map(|(_, shape)| *shape)
     }
 
+    /// Writes on a thread of its own, because songs arrive while the window is drawn.
     pub fn put(&mut self, song: u64, shape: Shape) {
         self.is_changed |= self.insert(song, shape);
-        if self.is_changed && self.written.elapsed() >= WRITE_AFTER {
-            self.save();
+        if !self.is_changed || self.written.elapsed() < WRITE_AFTER {
+            return;
         }
+        self.wait();
+        let songs = self.songs.clone();
+        #[cfg(test)]
+        let dir = cache::dir();
+        let write = move || {
+            #[cfg(test)]
+            cache::use_dir(dir);
+            cache::write(FILE, &songs);
+        };
+        match std::thread::Builder::new().name("oxytide-shapes".into()).spawn(write) {
+            Ok(writer) => {
+                self.writer = Some(writer);
+                self.is_changed = false;
+            }
+            Err(e) => log::warn!("the shapes of the songs are not written: {e}"),
+        }
+        self.written = Instant::now();
     }
 
+    /// Ends with the file written, for the end of the app.
     pub fn save(&mut self) {
+        self.wait();
         if std::mem::take(&mut self.is_changed) {
             cache::write(FILE, &self.songs);
             self.written = Instant::now();
+        }
+    }
+
+    /// Nothing is written any more when it returns.
+    pub fn forget(&mut self) {
+        self.wait();
+        self.songs.clear();
+        self.is_changed = false;
+    }
+
+    fn wait(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
         }
     }
 }
@@ -115,8 +148,11 @@ mod tests {
         assert!(songs_in_file().is_empty());
         shapes.written = shapes.written.checked_sub(WRITE_AFTER).unwrap();
         shapes.put(2, shape(100.0));
+        assert!(shapes.writer.is_some(), "whoever draws does not wait for the disk");
+        shapes.wait();
         assert_eq!(songs_in_file(), [1, 2]);
         shapes.put(3, shape(100.0));
+        shapes.wait();
         assert_eq!(songs_in_file(), [1, 2]);
         shapes.save();
         assert_eq!(songs_in_file(), [1, 2, 3]);
@@ -124,6 +160,21 @@ mod tests {
         cache::clear();
         shapes.save();
         assert!(songs_in_file().is_empty(), "nothing has changed since");
+    }
+
+    #[test]
+    fn nothing_comes_back_after_it_was_forgotten() {
+        let _dir = cache::test_dir();
+        let mut shapes = Shapes::load();
+        (1..=2000).for_each(|song| shapes.put(song, shape(100.0)));
+        shapes.written = shapes.written.checked_sub(WRITE_AFTER).unwrap();
+        // so many are still being written when the user signs out
+        shapes.put(2001, shape(100.0));
+        shapes.forget();
+        cache::clear();
+        std::thread::sleep(Duration::from_millis(200));
+        shapes.save();
+        assert!(songs_in_file().is_empty() && shapes.get(1).is_none());
     }
 
     #[test]

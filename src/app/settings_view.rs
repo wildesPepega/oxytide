@@ -219,25 +219,29 @@ impl App {
         section(ui, "Signal path", |ui| self.signal_path(ui));
 
         section(ui, "Between songs", |ui| {
-            let before = (self.cfg.transition, self.cfg.crossfade_secs);
-            let modes = [(TransitionMode::Off, "Gapless"), (TransitionMode::Crossfade, "Crossfade")];
-            let chosen = usize::from(self.cfg.transition != TransitionMode::Off);
-            let help = match self.cfg.transition {
-                TransitionMode::Off => "The next song starts without a pause as soon as the current one ends.",
-                TransitionMode::Crossfade | TransitionMode::Mix => "The last seconds of a song fade into the next one.",
+            let before = self.cfg.transition();
+            let modes = [(TransitionMode::Off, "Gapless"), (TransitionMode::Crossfade, "Crossfade"), (TransitionMode::Mix, "Mix")];
+            let (chosen, help, length_help) = match before.mode {
+                TransitionMode::Off => (0, "The next song starts without a pause as soon as the current one ends.", None),
+                TransitionMode::Crossfade => (1, "The last seconds of a song fade into the next one.", Some("How long the two songs overlap.")),
+                TransitionMode::Mix => (
+                    2,
+                    "Songs change like in a DJ set: on the beat where the tempo allows it. Quiet endings may be cut short, and both songs play at one sample rate.",
+                    Some("How long two songs overlap where Mix finds no beat."),
+                ),
             };
             if let Some(i) = row_below(ui, "Transition", help, |ui| ui::segmented(ui, egui::Id::new("transition"), &modes.map(|(_, l)| l), chosen)) {
-                self.cfg.transition = modes[i].0;
+                self.cfg.set_transition(modes[i].0);
             }
-            if self.cfg.transition != TransitionMode::Off {
+            if let Some(help) = length_help {
                 divider(ui);
-                row(ui, "Crossfade length", "How long the two songs overlap.", |ui| {
+                row(ui, "Crossfade length", help, |ui| {
                     ui.spacing_mut().slider_width = SLIDER_W;
                     ui.add(egui::Slider::new(&mut self.cfg.crossfade_secs, 0.5..=15.0).suffix(" s").fixed_decimals(1).clamping(egui::SliderClamping::Never));
                 });
                 self.cfg.crossfade_secs = self.cfg.crossfade_secs.clamp(0.1, 30.0);
             }
-            if before != (self.cfg.transition, self.cfg.crossfade_secs) {
+            if before != self.cfg.transition() {
                 // in a jam songs follow each other without a gap: the setting counts afterwards
                 if !self.in_jam() {
                     self.audio.send(AudioCmd::SetTransition(self.cfg.transition()));
@@ -306,9 +310,12 @@ impl App {
         if sample == "16 bit" && signal.bits.is_some_and(|b| b > 16) {
             changes.push("cut to 16 bit".to_string());
         }
-        let crossfade = self.cfg.transition != TransitionMode::Off;
         let (title, text) = if changes.is_empty() {
-            let note = if crossfade { " (except where songs crossfade)" } else { "" };
+            let note = match self.cfg.transition().mode {
+                TransitionMode::Off => "",
+                TransitionMode::Crossfade => " (except where songs crossfade)",
+                TransitionMode::Mix => " (except where songs mix)",
+            };
             ("Bit-perfect", format!("Oxytide hands the song on unchanged{note}."))
         } else {
             ("Changed by Oxytide", format!("{}.", capitalise(&changes.join(", "))))
@@ -1121,6 +1128,7 @@ impl App {
             let total = self.cache_total.get(crate::cache::total_size);
             let help = format!("Covers and lists that Oxytide keeps to start fast: {}. Nothing in it is needed; it is made again as you listen.", human_bytes(total));
             if row(ui, "Cache", &help, |ui| action_button(ui, icons::TRASH, "Clear", false).clicked()) {
+                self.mixing.clear_shapes();
                 crate::cache::clear_all();
                 self.cache_total.reset();
                 // what was shown from the cache is loaded again

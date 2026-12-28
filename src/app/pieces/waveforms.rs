@@ -2,7 +2,7 @@
 
 use crate::app::App;
 use crate::config::{RepeatMode, StreamQuality};
-use crate::envelope::{Arrived, AHEAD, LONGEST};
+use crate::envelope::{Arrived, Besides, Whole, AHEAD, LONGEST};
 use crate::model::{StreamInfo, Track};
 use crate::nav::Nav;
 use crate::net::Cmd;
@@ -14,19 +14,19 @@ struct Turn {
     seconds: f64,
     /// `None` if TIDAL has to be asked for it.
     stream: Option<StreamInfo>,
-    with_onsets: bool,
+    besides: Besides,
 }
 
 impl App {
     /// Loads the waveforms that the timeline shows ahead of the music, one after the other, as long as somebody
-    /// can see them and playback does not need the connection. Once in each tick.
+    /// can see them or a mix needs them, and playback does not need the connection. Once in each tick.
     pub(in crate::app) fn load_waveforms(&mut self) {
         self.take_waveform();
         let current = self.current.as_ref().map(|song| song.id);
         self.envelopes.set_playing(current);
         self.waveforms.follow(current.filter(|_| self.loading.is_none()));
         let arrived = self.waveforms.take_arrived();
-        if !self.is_waveform_needed() {
+        if !self.is_waveform_needed() && !self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.lacks_shape(song.id)) {
             self.waveforms.stop();
             return;
         }
@@ -42,9 +42,9 @@ impl App {
         if !self.fed || self.waveforms.loads().is_some() {
             return;
         }
-        let Some(Turn { song, seconds, stream, with_onsets }) = self.next_waveform() else { return };
+        let Some(Turn { song, seconds, stream, besides }) = self.next_waveform() else { return };
         if let Some(info) = stream {
-            self.waveforms.load(song, info, seconds, with_onsets);
+            self.waveforms.load(song, info, seconds, besides);
         } else if self.net.send(Cmd::ResolveEnvelope { track_id: song }) {
             self.waveforms.note_asked(song);
         } else {
@@ -62,9 +62,12 @@ impl App {
     }
 
     fn take_waveform(&mut self) {
-        if let Some(Arrived { song, envelope, onsets, with_onsets, .. }) = self.waveforms.take(self.offline) {
+        if let Some(Arrived { song, besides, whole: Whole { envelope, onsets, shape, .. } }) = self.waveforms.take(self.offline) {
+            if matches!(besides, Besides::Shape(_)) {
+                self.mixing.shape_arrived(song, shape);
+            }
             if self.uses_lrclib(song) {
-                if self.envelopes.has_whole(song) || with_onsets && onsets.is_none() {
+                if self.envelopes.has_whole(song) || besides != Besides::Nothing && onsets.is_none() {
                     self.waveforms.note_loaded_again(song);
                 }
                 if let Some(curve) = onsets {
@@ -97,7 +100,7 @@ impl App {
     }
 
     fn may_fetch_waveforms(&self) -> bool {
-        self.cfg.stream_quality != StreamQuality::Low || self.cfg.word_lyrics
+        self.cfg.stream_quality != StreamQuality::Low || self.cfg.word_lyrics && self.is_waveform_needed()
     }
 
     /// In the order in which they are loaded, each with whether it plays now or next. Only then may TIDAL be asked
@@ -109,7 +112,8 @@ impl App {
     }
 
     fn wants_waveform(&self, id: u64) -> bool {
-        self.waveform_songs().any(|(song, _)| song.id == id)
+        let is_needed = self.is_waveform_needed();
+        self.waveform_songs().any(|(song, plays_soon)| song.id == id && (is_needed || plays_soon && self.lacks_shape(id)))
     }
 
     /// The songs that play after the current one.
@@ -144,21 +148,28 @@ impl App {
         if !self.waveforms.is_settled() {
             return None;
         }
-        let may_fetch = self.may_fetch_waveforms();
-        let may_ask_now = may_fetch && self.waveforms.may_ask() && !self.offline && !self.is_elsewhere;
+        let is_needed = self.is_waveform_needed();
+        let may_ask_now = self.waveforms.may_ask() && !self.offline && !self.is_elsewhere;
         for (song, plays_soon) in self.waveform_songs() {
             let seconds = f64::from(song.duration);
-            let with_onsets = plays_soon && self.uses_lrclib(song.id) && self.words.wants_onsets(song.id);
+            let with_onsets = is_needed && plays_soon && self.uses_lrclib(song.id) && self.words.wants_onsets(song.id);
             let has_enough = self.envelopes.has_whole(song.id) || !self.shows_waveforms();
-            let is_complete = has_enough && (!with_onsets || self.envelopes.has_whole(song.id) && self.waveforms.was_loaded_again(song.id));
-            if is_complete || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
+            let is_seen = has_enough && (!with_onsets || self.envelopes.has_whole(song.id) && self.waveforms.was_loaded_again(song.id));
+            let lacks_shape = plays_soon && self.lacks_shape(song.id);
+            if is_seen && !lacks_shape || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
                 continue;
             }
+            let may_fetch = self.may_fetch_waveforms() && (!is_seen || self.cfg.stream_quality != StreamQuality::Low);
             let stream = self.downloads.local(song.id).or_else(|| self.waveforms.address(song.id).filter(|_| may_fetch));
-            if stream.is_some() || plays_soon && may_ask_now && !self.waveforms.is_refused(song.id) {
+            if stream.is_some() || plays_soon && may_fetch && may_ask_now && !self.waveforms.is_refused(song.id) {
                 // one request at a time
                 let can_begin = stream.is_some() || !self.waveforms.is_asked();
-                return can_begin.then_some(Turn { song: song.id, seconds, stream, with_onsets });
+                let besides = match with_onsets {
+                    _ if lacks_shape => Besides::Shape(song.bpm),
+                    true => Besides::Onsets,
+                    false => Besides::Nothing,
+                };
+                return can_begin.then_some(Turn { song: song.id, seconds, stream, besides });
             }
         }
         None
@@ -216,13 +227,13 @@ pub mod tests {
         (test, said)
     }
 
-    fn pass(test: &mut TestApp, seconds: f64) -> Drawn {
+    pub fn pass(test: &mut TestApp, seconds: f64) -> Drawn {
         test.app.waveforms.clock += Duration::from_secs_f64(seconds);
         test.frame(vec![])
     }
 
     /// The songs whose stream was asked for since the last call.
-    fn asked(test: &mut TestApp) -> Vec<u64> {
+    pub fn asked(test: &mut TestApp) -> Vec<u64> {
         std::iter::from_fn(|| test.commands.try_recv().ok()).filter_map(|cmd| if let Cmd::ResolveEnvelope { track_id } = cmd { Some(track_id) } else { None }).collect()
     }
 

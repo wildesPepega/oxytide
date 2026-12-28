@@ -692,6 +692,7 @@ impl App {
         let saved = SavedQueue::of(self);
         // songs follow each other without a gap: a crossfade would start them apart
         self.audio.send(AudioCmd::SetTransition(Transition { mode: TransitionMode::Off, seconds: self.cfg.crossfade_secs }));
+        self.mixing.sought();
         self.radio_for = None;
         let state = JamState {
             jam,
@@ -1002,6 +1003,16 @@ pub(super) mod tests {
         test.app.jam.as_mut().unwrap().room = Arc::new(room);
         let ops = move || std::iter::from_fn(|| asked.try_recv().ok()).filter_map(|cmd| if let JamCmd::Op(op) = cmd { Some(op) } else { None }).collect();
         (test, ops)
+    }
+
+    /// Joins a room with these songs, of which one plays or none, before its clock is known.
+    pub fn joins(test: &mut TestApp, songs: &[u32], playing: Option<u32>) -> impl FnMut() -> Vec<Op> {
+        let (jam, mut asked) = Jam::watched();
+        test.app.jam_opened(jam, Code::from_bytes([7; 10]), None, SenderId::default(), false);
+        let entry = |n: &u32| Entry { id: (SenderId::default(), *n), track: song((*n).into()), added_by: SenderId::default(), duration_ms: None };
+        let play = playing.map_or(Play::Idle, |n| plays((SenderId::default(), n), 0));
+        test.app.jam_room(Arc::new(Room { queue: songs.iter().map(entry).collect(), play, ..Room::new() }), ClockView::default());
+        move || std::iter::from_fn(|| asked.try_recv().ok()).filter_map(|cmd| if let JamCmd::Op(op) = cmd { Some(op) } else { None }).collect()
     }
 
     /// The room as a member hears it, with a clock that is known.

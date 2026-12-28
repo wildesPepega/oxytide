@@ -103,8 +103,12 @@ pub struct Settings {
     pub auto_update: bool,
     /// Closing the window keeps oxytide running in the tray.
     pub close_to_tray: bool,
-    /// How one track leads into the next.
+    /// How one track leads into the next. With `mix` it stays `Crossfade`: versions up to 1.6.0 drop the whole file for
+    /// a mode they do not know. Read by [`Settings::transition`], changed by [`Settings::set_transition`].
+    #[serde(deserialize_with = "or_default")]
     pub transition: TransitionMode,
+    #[serde(deserialize_with = "or_default")]
+    pub mix: bool,
     /// Crossfade length in seconds.
     pub crossfade_secs: f32,
     /// Make songs about equally loud (TIDAL's `ReplayGain` values).
@@ -292,6 +296,7 @@ impl Default for Settings {
             auto_update: false,
             close_to_tray: false,
             transition: TransitionMode::Off,
+            mix: false,
             crossfade_secs: 6.0,
             normalize: true,
             normalize_album: false,
@@ -321,7 +326,13 @@ impl Default for Settings {
 
 impl Settings {
     pub fn transition(&self) -> Transition {
-        Transition { mode: self.transition, seconds: self.crossfade_secs }
+        let mode = if self.mix && self.transition == TransitionMode::Crossfade { TransitionMode::Mix } else { self.transition };
+        Transition { mode, seconds: self.crossfade_secs }
+    }
+
+    pub fn set_transition(&mut self, mode: TransitionMode) {
+        self.mix = mode == TransitionMode::Mix;
+        self.transition = if self.mix { TransitionMode::Crossfade } else { mode };
     }
 
     pub fn normalize(&self) -> crate::audio::Normalize {
@@ -542,6 +553,53 @@ mod tests {
         for chosen in [true, false] {
             let settings = Settings { whole_waveform: chosen, motion: Motion::Calm, refresh_token: "r".into(), ..Settings::default() };
             assert_eq!(is_on(&serde_json::to_string(&settings).unwrap()), chosen);
+        }
+    }
+
+    #[test]
+    fn a_file_with_mix_costs_older_versions_nothing() {
+        #[derive(Debug, Default, PartialEq, serde::Deserialize)]
+        enum OldMode {
+            #[default]
+            Off,
+            #[serde(alias = "Automix")]
+            Crossfade,
+        }
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct OldSettings {
+            refresh_token: String,
+            transition: OldMode,
+            crossfade_secs: f32,
+        }
+        for (mode, old) in [(TransitionMode::Off, OldMode::Off), (TransitionMode::Crossfade, OldMode::Crossfade), (TransitionMode::Mix, OldMode::Crossfade)] {
+            let mut settings = Settings { refresh_token: "r".into(), crossfade_secs: 4.5, ..Settings::default() };
+            settings.set_transition(mode);
+            assert_eq!(settings.transition(), Transition { mode, seconds: 4.5 });
+            let file = serde_json::to_string_pretty(&settings).unwrap();
+            let read: OldSettings = serde_json::from_str(&file).unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+            assert_eq!((read.refresh_token.as_str(), read.transition, read.crossfade_secs), ("r", old, 4.5), "{mode:?}");
+            let read: Settings = serde_json::from_str(&file).unwrap();
+            assert_eq!((read.refresh_token.as_str(), read.transition()), ("r", Transition { mode, seconds: 4.5 }));
+        }
+        // whatever the app has in memory
+        assert_eq!(serde_json::to_string(&TransitionMode::Mix).unwrap(), "\"Crossfade\"");
+    }
+
+    #[test]
+    fn a_transition_nobody_knows_costs_nothing_else() {
+        let read = |text: &str| {
+            let settings: Settings = serde_json::from_str(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(settings.refresh_token, "r", "{text}");
+            settings.transition().mode
+        };
+        assert_eq!(read(r#"{"refresh_token": "r"}"#), TransitionMode::Off);
+        assert_eq!(read(r#"{"refresh_token": "r", "transition": "Automix"}"#), TransitionMode::Crossfade);
+        assert_eq!(read(r#"{"refresh_token": "r", "transition": "Crossfade", "mix": true}"#), TransitionMode::Mix);
+        assert_eq!(read(r#"{"refresh_token": "r", "transition": "Off", "mix": true}"#), TransitionMode::Off);
+        for unknown in [r#""Spin""#, "3", "null", "[]"] {
+            assert_eq!(read(&format!(r#"{{"transition": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Off);
+            assert_eq!(read(&format!(r#"{{"transition": "Crossfade", "mix": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Crossfade);
         }
     }
 

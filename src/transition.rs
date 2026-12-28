@@ -2,7 +2,6 @@
 
 mod mix;
 
-#[expect(unused_imports, reason = "the app asks for the transition between its songs")]
 pub use mix::{key_of, mix, sung, Side};
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,8 @@ pub enum TransitionMode {
     // (settings written by older versions may still say "Automix")
     #[serde(alias = "Automix")]
     Crossfade,
+    /// In the settings it has a key of its own.
+    #[serde(rename = "Crossfade", skip_deserializing)]
     Mix,
 }
 
@@ -43,7 +44,6 @@ impl Curve {
     }
 
     /// The first six points; places are put in order, what is not a number becomes 0.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the choice of a transition makes it"))]
     pub fn new(points: &[(f32, f32)]) -> Self {
         // `total_cmp` sorts -0.0 before 0.0, and adding 0.0 makes them one
         let number = |x: f32| if x.is_finite() { x + 0.0 } else { 0.0 };
@@ -79,7 +79,6 @@ pub struct Voice {
 }
 
 impl Voice {
-    #[cfg_attr(not(test), expect(dead_code, reason = "the choice of a transition makes it"))]
     pub const PLAIN: Self = Self { volume: Curve::flat(1.0), bass: Curve::flat(1.0), filter: Curve::flat(0.0) };
 }
 
@@ -143,7 +142,6 @@ impl Tempo {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the app chooses it"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Blend,
@@ -184,7 +182,6 @@ pub enum Follow {
     #[default]
     AsSet,
     Gapless,
-    #[cfg_attr(not(test), expect(dead_code, reason = "the app chooses it"))]
     Mix(Mix),
 }
 
@@ -252,9 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn mix_loads_and_plays_as_a_crossfade() {
-        let mode: TransitionMode = serde_json::from_str("\"Mix\"").unwrap();
-        assert_eq!(mode, TransitionMode::Mix);
+    fn mix_plays_as_a_crossfade_where_it_finds_nothing() {
         let as_set = |mode| plan(Transition { mode, seconds: 6.0 }, 200.0);
         assert_eq!(as_set(TransitionMode::Mix), as_set(TransitionMode::Crossfade));
     }

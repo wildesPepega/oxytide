@@ -32,7 +32,7 @@
 **Listening**
 
 - **Hi-Res Lossless:** the best quality TIDAL has for each song, up to 24-bit/192 kHz. Songs start while they are still loading. *High* and *Data saver* are there for slow connections.
-- **Gapless or crossfade**, volume normalization from TIDAL's loudness data, and a 10-band parametric equalizer with presets.
+- **Gapless, crossfade or Mix**, volume normalization from TIDAL's loudness data, and a 10-band parametric equalizer with presets. With Mix, songs change like in a DJ set: on the beat where the tempo allows it.
 - **Downloads:** albums, playlists and songs for offline listening, stored encrypted for your account.
 - **Links:** paste a TIDAL, Spotify or YouTube link into the search and it opens on TIDAL. Public Spotify playlists can be imported as TIDAL playlists.
 - **Jams:** listen to one queue together with friends, everyone can play, pause, skip and add songs. Join with a 16-character code, on your network without any server, or over the internet through the built-in server or a [server you run yourself](docs/jam-server.md). With *Connect directly* (beta), friends connect straight to whoever started the jam and the server only introduces them.

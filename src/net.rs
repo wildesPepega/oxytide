@@ -313,7 +313,8 @@ pub enum Ev {
     },
     Credits {
         track_id: u64,
-        groups: Vec<CreditGroup>,
+        /// `None`: the request failed.
+        groups: Option<Vec<CreditGroup>>,
     },
     /// What an album is (single, EP, album), when it came out and how many tracks it has;
     /// `None` if it could not be found out.
@@ -1053,10 +1054,8 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             let lyrics = client.lyrics(track_id).await;
             let lyrics = lyrics.inspect_err(|e| log::warn!("lyrics failed: {}", crate::http::describe(e))).ok();
             let _ = ev.send(Ev::Lyrics { track_id, lyrics });
-            let groups = client.credits(track_id).await.unwrap_or_else(|e| {
-                log::warn!("credits failed: {}", crate::http::describe(&e));
-                Vec::new()
-            });
+            let groups = client.credits(track_id).await;
+            let groups = groups.inspect_err(|e| log::warn!("credits failed: {}", crate::http::describe(e))).ok();
             let _ = ev.send(Ev::Credits { track_id, groups });
         }
         Cmd::LoadArtist { id } => load_artist(&mut client, &ev, id).await,
@@ -1666,14 +1665,18 @@ mod lyrics_tests {
     use crate::tidal::test_server::{client, serve};
 
     #[test]
-    fn a_failed_lyrics_request_says_so() {
+    fn a_failed_request_for_lyrics_or_credits_says_so() {
         for (status, is_answer) in [(200, true), (404, true), (500, false)] {
             let (address, _) = serve(move |_| (status, "{}".into()));
             let (sender, events) = std::sync::mpsc::channel();
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(read_only(client(&address), Cmd::LoadTrackInfo { track_id: 7 }, sender, &Prepared::default(), &StreamingRight::none()));
-            let told = events.try_iter().find_map(|ev| if let Ev::Lyrics { lyrics, .. } = ev { Some(lyrics.is_some()) } else { None });
-            assert_eq!(told, Some(is_answer), "{status}");
+            let told = events.try_iter().map(|ev| match ev {
+                Ev::Lyrics { lyrics, .. } => ("lyrics", lyrics.is_some()),
+                Ev::Credits { groups, .. } => ("credits", groups.is_some()),
+                _ => ("another", false),
+            });
+            assert_eq!(told.collect::<Vec<_>>(), [("lyrics", is_answer), ("credits", is_answer)], "{status}");
         }
     }
 

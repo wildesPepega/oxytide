@@ -24,7 +24,6 @@ const SLACK: f64 = 0.015;
 const ROUNDING: f64 = 1e-6;
 
 /// `fallback`: the length set for the crossfade.
-#[cfg_attr(not(test), expect(dead_code, reason = "the app asks for the transition between its songs"))]
 pub fn mix(old: Side, new: Side, fallback: f32) -> Mix {
     let shapes = [old, new].map(|side| in_order(side.shape));
     let [old, new] = [Side { shape: &shapes[0], ..old }, Side { shape: &shapes[1], ..new }];
@@ -170,7 +169,6 @@ fn fit(old: (u8, bool), new: (u8, bool)) -> bool {
 }
 
 /// From names as "FSharp" or "Eb" and "MAJOR" or "MINOR". Other scales are not known.
-#[cfg_attr(not(test), expect(dead_code, reason = "the app asks for the transition between its songs"))]
 pub fn key_of(key: Option<&str>, scale: Option<&str>) -> Option<(u8, bool)> {
     let mut letters = key?.trim().chars();
     let tonic = match letters.next()?.to_ascii_uppercase() {
@@ -199,7 +197,6 @@ pub fn key_of(key: Option<&str>, scale: Option<&str>) -> Option<(u8, bool)> {
 
 /// From when to when somebody sings. Without times for the words a line ends when they can have been sung, because
 /// `Line::end` is where the next one begins.
-#[cfg_attr(not(test), expect(dead_code, reason = "the app asks for the transition between its songs"))]
 pub fn sung(lines: &[Line]) -> Vec<(f64, f64)> {
     let end = |line: &Line| match line.sung.as_ref().and_then(|words| words.last()) {
         Some(word) => word.1,

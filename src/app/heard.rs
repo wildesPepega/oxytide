@@ -31,6 +31,8 @@ pub struct Heard {
     starts: Option<Instant>,
     /// Between two frames the shown time has run.
     is_running: bool,
+    /// How much faster than usual the song runs: 0 at its own tempo.
+    faster: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -44,10 +46,10 @@ struct Report {
 }
 
 impl Report {
-    fn heard(&self, now: Instant) -> Option<f64> {
+    fn heard(&self, now: Instant, speed: f64) -> Option<f64> {
         let at = self.at?;
         let since = now.saturating_duration_since(at).as_secs_f64() - at.saturating_duration_since(now).as_secs_f64();
-        Some(self.position + since.min(if self.stands { 0.0 } else { PATIENCE }))
+        Some(self.position + since.min(if self.stands { 0.0 } else { PATIENCE }) * speed)
     }
 }
 
@@ -66,6 +68,11 @@ impl Heard {
 
     pub fn put(&mut self, position: f64) {
         *self = Self { position, from: position, shown: position, stepped: self.stepped, starts: self.starts, ..Self::default() };
+    }
+
+    /// `speed` is 1 unless a mix has changed the tempo of the song.
+    pub fn runs_at(&mut self, speed: f64) {
+        self.faster = speed - 1.0;
     }
 
     /// The song stands where it is and will be heard at `at`, or nothing is planned any more.
@@ -88,7 +95,7 @@ impl Heard {
         let is_later = |last: &Report| last.at.is_none_or(|before| at.is_none_or(|at| at > before));
         let stands = last.is_some_and(|last| last.position == position && is_later(&last));
         self.is_running &= !stands;
-        if let Some(heard) = self.report.filter(|last| last.stands && !stands).and_then(|last| last.heard(now)) {
+        if let Some(heard) = self.report.filter(|last| last.stands && !stands).and_then(|last| last.heard(now, 1.0 + self.faster)) {
             self.from = self.from.max(heard);
         }
         let at = if stands { last.and_then(|last| last.at) } else { at };
@@ -97,13 +104,14 @@ impl Heard {
 
     /// The place to show at `now`. `runs`: the song moves on by itself.
     pub fn step(&mut self, now: Instant, runs: bool) -> f64 {
-        let passed = self.stepped.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
+        let speed = 1.0 + self.faster;
+        let passed = self.stepped.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64()) * speed;
         self.stepped = self.stepped.max(Some(now));
         if !runs {
             // it says nothing about the time after the pause
             self.report = None;
         }
-        let Some(heard) = self.report.and_then(|report| report.heard(now)) else {
+        let Some(heard) = self.report.and_then(|report| report.heard(now, speed)) else {
             self.is_running = false;
             return self.shown;
         };
@@ -148,6 +156,8 @@ mod tests {
         is_fed: bool,
         runs: bool,
         gap: f64,
+        /// How fast the song runs in a mix.
+        speed: f64,
     }
 
     impl Player {
@@ -155,7 +165,7 @@ mod tests {
             let mut heard = Heard::default();
             heard.follow(position);
             let start = Instant::now() + Duration::from_secs(10);
-            Self { heard, start, now: 0.0, position, filled_at: 0.0, next_report: 0.0, latency: LATENCY, buffer: BUFFER, is_dated: true, is_fed: true, runs: true, gap: 1.0 / 240.0 }
+            Self { heard, start, now: 0.0, position, filled_at: 0.0, next_report: 0.0, latency: LATENCY, buffer: BUFFER, is_dated: true, is_fed: true, runs: true, gap: 1.0 / 240.0, speed: 1.0 }
         }
 
         fn instant(&self, at: f64) -> Instant {
@@ -171,7 +181,7 @@ mod tests {
                 while self.filled_at + self.buffer <= self.now {
                     self.filled_at += self.buffer;
                     if self.is_fed && self.runs {
-                        self.position += self.buffer;
+                        self.position += self.buffer * self.speed;
                     }
                 }
                 let audible_at = self.filled_at + self.latency + self.buffer;
@@ -183,8 +193,9 @@ mod tests {
                     }
                     self.heard.report(self.position, self.instant(self.now));
                 }
+                self.heard.runs_at(self.speed);
                 let shown = self.heard.step(self.instant(self.now), self.runs);
-                frames.push([self.now, shown, self.position - (audible_at - self.now)]);
+                frames.push([self.now, shown, self.position - (audible_at - self.now) * self.speed]);
             }
             frames
         }
@@ -220,6 +231,26 @@ mod tests {
             assert!(slip < 1e-3, "{gap}: a frame is {:.1} ms off", slip * 1e3);
             assert!(off(&frames) < 2e-3, "{gap}: {:.1} ms from what is heard", off(&frames) * 1e3);
             never_goes_back(&frames);
+        }
+    }
+
+    #[test]
+    fn a_song_at_another_tempo_is_shown_where_it_is_heard() {
+        for speed in [0.92, 1.08] {
+            for gap in [1.0 / 240.0, 1.0 / 30.0, 0.2] {
+                // it takes over in the middle of a mix, and glides back to its own tempo
+                let mut player = Player { gap, speed, ..Player::at(21.5) };
+                let mut frames = player.play(8.0);
+                for step in 0..160 {
+                    player.speed = speed + (1.0 - speed) * f64::from(step) / 160.0;
+                    frames.extend(player.play(0.1));
+                }
+                player.speed = 1.0;
+                frames.extend(player.play(4.0));
+                never_goes_back(&frames);
+                let settled = &frames[(1.0 / gap) as usize..];
+                assert!(off(settled) < 0.01, "{speed}, {gap}: {:.1} ms from what is heard", off(settled) * 1e3);
+            }
         }
     }
 
