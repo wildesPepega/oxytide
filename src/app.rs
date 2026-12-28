@@ -4124,7 +4124,23 @@ impl App {
         }
     }
 
-    fn use_tracks(&mut self, pl: &Playlist, action: PlAction, mut tracks: Vec<Track>) {
+    fn shuffle_tracks(&mut self, mut tracks: Vec<Track>, source: Option<String>) {
+        if self.in_jam() && self.jam_room_for(tracks.len()) == 0 {
+            return;
+        }
+        if !self.shuffle_on() {
+            self.toggle_shuffle();
+        }
+        if self.in_jam() {
+            // A jam plays what is added in the order it comes in, also with shuffle on.
+            shuffle_with(&mut tracks, clock_seed());
+            self.play_tracks(tracks, 0, source);
+        } else {
+            self.play_collection_tracks(tracks, source);
+        }
+    }
+
+    fn use_tracks(&mut self, pl: &Playlist, action: PlAction, tracks: Vec<Track>) {
         if tracks.is_empty() {
             if action != PlAction::Play {
                 self.toast(format!("“{}” has no songs", pl.title));
@@ -4133,21 +4149,7 @@ impl App {
         }
         let source = Some(pl.uuid.clone());
         match action {
-            PlAction::Shuffle => {
-                if self.in_jam() && self.jam_room_for(tracks.len()) == 0 {
-                    return;
-                }
-                if !self.shuffle_on() {
-                    self.toggle_shuffle();
-                }
-                if self.in_jam() {
-                    // A jam plays what is added in the order it comes in, also with shuffle on.
-                    shuffle_with(&mut tracks, clock_seed());
-                    self.play_tracks(tracks, 0, source);
-                } else {
-                    self.play_collection_tracks(tracks, source);
-                }
-            }
+            PlAction::Shuffle => self.shuffle_tracks(tracks, source),
             PlAction::Queue => {
                 // First, because a jam may have something to say about it.
                 self.toast("Added to queue".into());
@@ -4523,6 +4525,9 @@ impl App {
                 side_by_side(ui, self.page_adapts(), |ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
+                    }
+                    if !rows.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
+                        self.shuffle_tracks(shown(), Some(open.uuid.clone()));
                     }
                     self.collection_download_button(ui, &open);
                     if self.card_state(&open.uuid).own && action_button(ui, icons::PENCIL_SIMPLE, "Edit details", false).clicked() {
@@ -5011,7 +5016,7 @@ impl App {
         if let Some(url) = &pic {
             self.request_cover(url);
         }
-        let mut play_top = false;
+        let (mut play_top, mut shuffle_top) = (false, false);
         let mut share = false;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::hover());
@@ -5022,11 +5027,14 @@ impl App {
                 ui.label(ui::strong(RichText::new("ARTIST").size(11.5).color(look().accent)));
                 ui.label(ui::display(RichText::new(&artist.name).size(self.name_size.unwrap_or(34.0))));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                side_by_side(ui, self.page_adapts(), |ui| {
                     if !page.top_tracks.is_empty()
                         && action_button(ui, icons::PLAY, "Play", true).clicked()
                     {
                         play_top = true;
+                    }
+                    if !page.top_tracks.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
+                        shuffle_top = true;
                     }
                     if action_button(ui, icons::SHARE_NETWORK, "Share", false).clicked() {
                         share = true;
@@ -5123,6 +5131,9 @@ impl App {
         self.request_all(want);
         if play_top {
             self.play_collection_tracks(page.top_tracks.clone(), Some(format!("artist:{}", artist.id)));
+        }
+        if shuffle_top {
+            self.shuffle_tracks(page.top_tracks.clone(), Some(format!("artist:{}", artist.id)));
         }
         if share {
             self.share_url(format!("https://tidal.com/artist/{}", artist.id), ShareTarget::All);
@@ -8776,6 +8787,43 @@ mod tests {
         evening.breaks_off(50.0);
         assert_eq!((evening.test.app.loading, evening.test.app.stream_failures), (Some(4), 0));
         assert!(!evening.asked.try_iter().any(|cmd| matches!(cmd, AudioCmd::Halt)), "it goes on loading");
+    }
+
+    #[test]
+    fn the_shuffle_button_of_a_page_plays_what_the_page_shows() {
+        let click = |test: &mut test_app::TestApp| {
+            let button = test.frame(vec![]).texts("Shuffle")[0].center();
+            test.click(button);
+        };
+        let queued = |test: &test_app::TestApp| test.app.queue.iter().map(|track| track.id).collect::<std::collections::BTreeSet<u64>>();
+
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.open_songs(12);
+        test.app.queue.clear();
+        test.app.cfg.shuffle = false;
+        click(&mut test);
+        assert_eq!((queued(&test), test.app.cfg.shuffle), ((1..=12).collect(), true));
+        assert_eq!(test.app.playing_from.as_deref(), Some("Morning"));
+
+        test.app.list_filter = test_app::song(7).title;
+        click(&mut test);
+        assert_eq!((queued(&test), test.app.cfg.shuffle), ([7].into(), true), "only the songs that are shown, and shuffle stays on");
+
+        test.app.list_filter = "no such song".into();
+        assert!(!test.frame(vec![]).contains("Shuffle"));
+    }
+
+    #[test]
+    fn the_shuffle_button_of_an_artist_plays_the_popular_songs() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        let page = ArtistPage { artist: Artist { id: 9, ..Default::default() }, top_tracks: (1..=6).map(test_app::song).collect(), done: true, ..Default::default() };
+        test.app.artist_pages.insert(9, page, 1);
+        (test.app.view, test.app.current_artist) = (View::Artist, Some(9));
+        test.app.cfg.shuffle = false;
+        let button = test.frame(vec![]).texts("Shuffle")[0].center();
+        test.click(button);
+        assert_eq!((test.app.queue.len(), test.app.cfg.shuffle), (6, true));
+        assert_eq!(test.app.playing_from.as_deref(), Some("artist:9"));
     }
 
     #[test]
