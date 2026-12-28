@@ -3353,6 +3353,7 @@ impl App {
         }
         self.load_waveforms();
         self.choose_lyrics();
+        self.tell_lyrics();
         self.maybe_save();
     }
 

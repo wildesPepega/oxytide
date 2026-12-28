@@ -2,13 +2,15 @@
 //!
 //! A tiny HTTP server (localhost, or all interfaces if asked) with two independent parts:
 //! - the overlay page (`/`): a transparent card for a browser source,
-//! - the API (`/api/now`, `/api/cover`): what plays now and next, as JSON.
+//! - the API (`/api/now`, `/api/lyrics`, `/api/cover`): what plays now and next, as JSON.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::model::Lyrics;
 
 const PAGE: &str = include_str!("overlay.html");
 
@@ -49,6 +51,46 @@ pub struct Song {
     pub next: Option<Brief>,
 }
 
+/// The lyrics of the song that plays.
+#[derive(Clone, Copy)]
+pub struct SongLyrics<'a> {
+    pub song: u64,
+    /// `None` while they are loading.
+    pub lyrics: Option<&'a Lyrics>,
+    pub is_of_lrclib: bool,
+    /// Changes with `lyrics`.
+    pub rev: u64,
+    pub duration: f64,
+    pub offset_ms: i32,
+}
+
+impl SongLyrics<'_> {
+    fn json(&self) -> serde_json::Value {
+        // to the millisecond, which hides what adding up floating numbers leaves behind
+        let time = |seconds: f64| (seconds * 1000.0).round() / 1000.0;
+        let known = self.lyrics.filter(|lyrics| !(lyrics.plain.trim().is_empty() && lyrics.synced.is_empty()));
+        let lines = known.map_or_default(|lyrics| crate::lyrics::build(lyrics, self.duration));
+        let lines = lines.iter().map(|line| {
+            let words = line.words.iter().zip(line.sung.iter().flatten()).map(|(text, (start, end))| serde_json::json!({ "start": time(*start), "end": time(*end), "text": text }));
+            serde_json::json!({ "start": time(line.start), "end": time(line.end), "text": line.words.join(" "), "words": words.collect::<Vec<_>>() })
+        });
+        serde_json::json!({
+            "id": self.song,
+            "status": if self.lyrics.is_none() { "loading" } else if known.is_some() { "ready" } else { "none" },
+            "source": known.map(|_| if self.is_of_lrclib { "lrclib" } else { "tidal" }),
+            "offset": f64::from(self.offset_ms) / 1000.0,
+            "text": known.map_or("", |lyrics| &lyrics.plain),
+            "lines": lines.collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Song, `rev` and offset of the lyrics that were told last, and the answer made of them.
+type Told = ((u64, u64, i32), serde_json::Value);
+
+/// Who asked for lyrics within this time wants those of the next song too.
+const LYRICS_WANTED_FOR: Duration = Duration::from_secs(10);
+
 /// Which parts of the server answer.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Features {
@@ -78,6 +120,15 @@ struct Shared {
     features: Features,
     /// The cover being fetched or fetched (url, picture once it arrived).
     cover: Option<(String, Option<Cover>)>,
+    lyrics: Option<Told>,
+    /// When somebody asked for lyrics last.
+    lyrics_asked: Option<Instant>,
+}
+
+impl Shared {
+    fn wants_lyrics(&self) -> bool {
+        self.lyrics_asked.is_some_and(|at| at.elapsed() < LYRICS_WANTED_FOR)
+    }
 }
 
 /// The running server (or nothing, while the overlay is off).
@@ -171,6 +222,32 @@ impl Overlay {
     }
 }
 
+impl Overlay {
+    /// Somebody asks the API for lyrics, which nothing else may load.
+    pub fn wants_lyrics(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.wants_lyrics())
+    }
+
+    pub fn set_lyrics(&self, new: &SongLyrics) {
+        let Ok(mut s) = self.shared.lock() else { return };
+        let key = (new.song, new.rev, new.offset_ms);
+        if s.lyrics.as_ref().is_none_or(|(told, _)| *told != key) {
+            s.lyrics = Some((key, new.json()));
+        }
+    }
+}
+
+#[cfg(test)]
+impl Overlay {
+    pub fn ask_for_lyrics(&self, ago: Duration) {
+        self.shared.lock().unwrap().lyrics_asked = Instant::now().checked_sub(ago);
+    }
+
+    pub fn told_lyrics(&self) -> serde_json::Value {
+        self.shared.lock().unwrap().lyrics.as_ref().map_or_default(|(_, answer)| answer.clone())
+    }
+}
+
 impl Drop for Overlay {
     fn drop(&mut self) {
         if let Some((_, _, stop)) = &self.server {
@@ -252,6 +329,10 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> 
             let body = snapshot(shared).to_string();
             respond(&mut stream, "200 OK", "application/json", &body, cors)
         }
+        "/api/lyrics" => {
+            let body = lyrics_answer(shared).to_string();
+            respond(&mut stream, "200 OK", "application/json", &body, cors)
+        }
         "/api/cover" => {
             let cover = shared.lock().ok().and_then(|s| s.cover.as_ref().and_then(|(_, c)| c.as_ref().map(|c| c.bytes.clone())));
             match cover {
@@ -316,6 +397,23 @@ fn snapshot(shared: &Mutex<Shared>) -> serde_json::Value {
         "track": song.now.json(),
         "next": song.next.as_ref().map(Brief::json),
     })
+}
+
+fn lyrics_answer(shared: &Mutex<Shared>) -> serde_json::Value {
+    let nothing = || serde_json::json!({ "id": null, "status": "none", "source": null, "offset": 0.0, "text": "", "lines": [] });
+    let Ok(mut s) = shared.lock() else { return nothing() };
+    let was_wanted = s.wants_lyrics();
+    s.lyrics_asked = Some(Instant::now());
+    let answer = s.song.as_ref().map_or_else(nothing, |song| {
+        let told = s.lyrics.as_ref().filter(|((id, ..), _)| *id == song.now.id);
+        let loading = SongLyrics { song: song.now.id, lyrics: None, is_of_lrclib: false, rev: 0, duration: 0.0, offset_ms: 0 };
+        told.map_or_else(|| loading.json(), |(_, answer)| answer.clone())
+    });
+    drop(s);
+    if !was_wanted {
+        crate::wake::wake();
+    }
+    answer
 }
 
 fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str, cors: Option<&str>) -> std::io::Result<()> {
@@ -459,5 +557,48 @@ mod tests {
         assert!(ask("127.0.0.1:27234", Some("https://widgets.example")).contains("Access-Control-Allow-Origin: https://widgets.example"));
         assert!(ask("evil.example:27234", None).starts_with("HTTP/1.1 421"), "rebinding stays refused");
         o.apply(false, 27234, false);
+    }
+
+    fn body(answer: &str) -> serde_json::Value {
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[test]
+    fn lyrics_are_told_to_who_asks() {
+        let mut o = Overlay::new();
+        o.set_features(Features { page: true, api: false, any_origin: false });
+        o.apply(true, 27235, false);
+        let ask = || body(&get(27235, "/api/lyrics"));
+        assert!(get(27235, "/api/lyrics").starts_with("HTTP/1.1 404") && !o.wants_lyrics(), "the API is off");
+        o.set_features(Features { page: false, api: true, any_origin: false });
+        get(27235, "/api/now");
+        assert!(!o.wants_lyrics(), "nobody asked for lyrics");
+        assert_eq!(ask(), serde_json::json!({ "id": null, "status": "none", "source": null, "offset": 0.0, "text": "", "lines": [] }));
+        assert!(o.wants_lyrics());
+
+        o.set(Some(Song { now: brief(1, "T"), next: None }), false, 0.0);
+        assert_eq!((&ask()["id"], &ask()["status"]), (&1.into(), &"loading".into()));
+        let lyrics = Lyrics { plain: "Hey you\n\nBye".into(), synced: vec![(1.0, "Hey you".into()), (3.0, String::new()), (5.0, "Bye".into())], word_times: vec![vec![(1.0, 1.2 + 0.3), (1.5, 0.1 + 0.2 + 1.7)], vec![], vec![]] };
+        o.set_lyrics(&SongLyrics { song: 1, lyrics: Some(&lyrics), is_of_lrclib: true, rev: 1, duration: 100.0, offset_ms: -250 });
+        let line = |start: f64, end: f64, text: &str, words: serde_json::Value| serde_json::json!({ "start": start, "end": end, "text": text, "words": words });
+        let words = serde_json::json!([{ "start": 1.0, "end": 1.5, "text": "Hey" }, { "start": 1.5, "end": 2.0, "text": "you" }]);
+        let empty = serde_json::json!([]);
+        let lines = [line(1.0, 3.0, "Hey you", words), line(3.0, 5.0, "", empty.clone()), line(5.0, 100.0, "Bye", empty)];
+        assert_eq!(ask(), serde_json::json!({ "id": 1, "status": "ready", "source": "lrclib", "offset": -0.25, "text": "Hey you\n\nBye", "lines": lines }));
+
+        o.set_lyrics(&SongLyrics { song: 1, lyrics: Some(&Lyrics::default()), is_of_lrclib: false, rev: 2, duration: 100.0, offset_ms: 0 });
+        assert_eq!((&ask()["status"], &ask()["source"]), (&"none".into(), &serde_json::Value::Null));
+        o.set(Some(Song { now: brief(2, "N"), next: None }), false, 0.0);
+        assert_eq!((&ask()["id"], &ask()["status"]), (&2.into(), &"loading".into()), "not those of the song before");
+        o.apply(false, 27235, false);
+    }
+
+    #[test]
+    fn who_stops_asking_wants_no_lyrics() {
+        let o = Overlay::new();
+        for (seconds, wants) in [(0, true), (9, true), (11, false)] {
+            o.ask_for_lyrics(Duration::from_secs(seconds));
+            assert_eq!(o.wants_lyrics(), wants, "{seconds}");
+        }
     }
 }

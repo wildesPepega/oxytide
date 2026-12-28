@@ -624,7 +624,7 @@ impl App {
 
         section(ui, "Lyrics", |ui| {
             let mut is_on = self.cfg.word_lyrics;
-            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
+            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
             if switch_row(ui, &mut is_on, "Lyrics from LRCLIB, word by word", help) {
                 self.switch_lrclib(is_on);
             }
@@ -961,7 +961,7 @@ impl App {
             }
             divider(ui);
             let mut api = self.cfg.overlay_api;
-            if switch_row(ui, &mut api, "API", "JSON with what plays, the next song, the cover and the progress, for scripts and widgets.") {
+            if switch_row(ui, &mut api, "API", "JSON with what plays, the next song, the cover, the progress and the lyrics, for scripts and widgets.") {
                 self.cfg.overlay_api = api;
                 self.touch();
             }
