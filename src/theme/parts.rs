@@ -55,6 +55,7 @@ words!(Button {
     Like = "like",
     Volume = "volume",
     Queue = "queue",
+    Detail = "detail",
 });
 
 words!(Note { Quality = "quality", Rate = "rate", Crossfade = "crossfade", Jam = "jam" });

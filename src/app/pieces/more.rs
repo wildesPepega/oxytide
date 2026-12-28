@@ -31,6 +31,7 @@ pub const LEAST_SLIDER: f32 = 50.0;
 /// Tracks add up to a hair less than asked for.
 const HAIR: f32 = 0.5;
 const TILE_GAP: f32 = 8.0;
+const GROW: &str = "Full-screen player";
 
 /// What has to be somewhere else as long as the drawings for this window stay like this. Search, queue and
 /// library belong to the main view, also while the detail view is open.
@@ -256,7 +257,9 @@ impl App {
             .rows(ui, placed)
             .flat_map(|(_, row)| if row.has_menu { [row.shown, row.hidden].concat() } else { row.shown })
             .collect();
-        let buttons = Button::WORDS.iter().map(|(_, button)| *button);
+        // The way into the detail view has an entry of its own.
+        let buttons = Button::WORDS.iter().map(|(_, button)| *button).filter(|button| *button != Button::Detail);
+        let detail = in_detail || offered.contains(&Button::Detail) || opens_detail(drawing, placed, None);
         let search = !has_room(in_main, LEAST_SEARCH, &element(Element::Search));
         Missing {
             search,
@@ -271,7 +274,7 @@ impl App {
             settings_in_nav,
             close: in_detail && !has_room(placed, LEAST, &element(Element::Close)),
             text: !text,
-            detail: !in_detail && !opens_detail(drawing, placed, None),
+            detail: !detail,
             song: !song,
             settings_menu,
             buttons: buttons.filter(|button| !offered.contains(button)).collect(),
@@ -376,7 +379,7 @@ impl App {
         let entries = [
             (text, icons::QUOTES, words, Want::Open(Drawer::Text)),
             (text, icons::IDENTIFICATION_CARD, credits, Want::Open(Drawer::Credits)),
-            (detail, icons::ARROWS_OUT_SIMPLE, "Full-screen player", Want::Detail),
+            (detail, icons::ARROWS_OUT_SIMPLE, GROW, Want::Detail),
         ];
         for (_, icon, label, want) in entries.into_iter().filter(|(is_missing, ..)| *is_missing) {
             if entry(ui, has_song, icon, label) {
@@ -431,6 +434,13 @@ impl App {
                 return;
             }
             Button::Play => (icons::PLAY, "Play / Pause", Want::Play),
+            Button::Detail => {
+                let (icon, label) = if self.draws_detail() { (icons::ARROWS_IN_SIMPLE, "Minimize") } else { (icons::ARROWS_OUT_SIMPLE, GROW) };
+                if entry(ui, self.current.is_some(), icon, label) {
+                    self.wants.push(Want::Detail);
+                }
+                return;
+            }
         };
         if entry(ui, true, icon, label) {
             self.wants.push(want);

@@ -241,7 +241,7 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 | `relief` | detail | | The cover as a field of blocks that move with the music. A click on it plays or pauses. On *Queue* it is a row of covers that plays and removes the songs of the queue. See [Relief and timeline](#relief-and-timeline). |
 | `timeline` | detail | `playhead` | The waveforms of the songs in the queue on one time axis, with the lyrics. A click or a drag seeks. It needs `levels` in the same drawing. |
 | `levels` | detail | | The switch between *Queue*, *Song* and *Lyrics* for the zoom of the `timeline`, 38 high. It suits an `auto` column. |
-| `tabs` | detail | `style` | The switch between lyrics and credits. In a view with `levels`, the lyrics are called *Text*. |
+| `tabs` | detail | `style` | The switch between lyrics and credits. In a view with `levels`, the lyrics are called *Full lyrics*. |
 | `close` | detail | | The button that closes the detail view, 38 × 38 |
 
 `[main]` also needs `nav` or `settings`, because one of them has to lead to the settings. A `nav` whose `show` has no `"settings"` does not count.
@@ -260,7 +260,7 @@ The options and their values:
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
 | `status` | `show` | A list of `"quality"`, `"rate"`, `"crossfade"` and `"jam"`, in the order you want. `"rate"` is the sample rate of the song, and after an arrow the one Oxytide converts it to, if it does. | `["crossfade", "jam"]` |
-| `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
+| `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"`, `"queue"` and `"detail"`, in the order you want. `"detail"` opens the full-screen player, and closes it in `[detail]`. Without room for all of them, the last ones go into the "…" menu. | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
 | `seek` | `style` | `"bar"`: the bar with its two times. `"line"`: a thin line across the whole window, see [The flood](#the-flood). | `"bar"` |
 | `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
@@ -540,7 +540,7 @@ In a theme with `background = "flood"` in `[main]`, a detail view with a `relief
 
 ### The detail view of Flood
 
-Flood's full-screen player opens from the front of the flood. The front opens to both sides, the new view shows between the two edges, and the front becomes the playhead of the timeline. Closing runs the same way back. The title and artist, *Text*, *Credits*, the zoom levels and the close button are at the top, the cover as a relief is below them, then the timeline, and the buttons of the player are at the bottom.
+Flood's full-screen player opens from the front of the flood. The front opens to both sides, the new view shows between the two edges, and the front becomes the playhead of the timeline. Closing runs the same way back. The title and artist, *Full lyrics*, *Credits*, the zoom levels and the close button are at the top, the cover as a relief is below them, then the timeline, and the buttons of the player are at the bottom.
 
 The timeline has three zoom levels:
 
@@ -559,8 +559,8 @@ The timeline has three zoom levels:
 - The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. *Queue* in the "…" menu does the same. From the keyboard both open the queue in the drawer, where Tab reaches every song.
 - On *Song* and *Lyrics* a click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
 - The keys are the same as everywhere. Esc or F closes the view, and no key picks a level.
-- *Settings* in the "…" menu leads to the settings, Home, *Playlists*, *Mixes* and *Search*. In windows narrower than 900 points, *Text* and *Credits* are in that menu too, and below 640 the artist is left out.
-- To open the view, click the player at the bottom or the cover, press F, or pick *Full-screen player* in the "…" menu. The close button, Esc and F close it, also while it is still opening.
+- *Settings* in the "…" menu leads to the settings, Home, *Playlists*, *Mixes* and *Search*. In windows narrower than 900 points, *Full lyrics* and *Credits* are in that menu too, and below 640 the artist is left out.
+- To open the view, click the button with the two arrows, the player at the bottom or the cover, or press F. In windows narrower than 782 points the button is *Full-screen player* in the "…" menu. The close button, Esc and F close it, also while it is still opening.
 
 With *Motion* set to *Calm* in the settings, the front is straight, the blocks of the relief stay low and do not sway, and the waveform does not jump with the beat. The cover still turns with the mouse, the timeline still runs, and the view still opens from the front.
 
@@ -580,7 +580,7 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 
 TIDAL gives a time for each line only, so on *Lyrics* the whole sung line starts just right of the playhead. *Settings → Appearance → Lyrics → Lyrics from LRCLIB, word by word*, off at first, asks [LRCLIB](https://lrclib.net) for a time for each word:
 
-- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Text* drawer. The next song is not asked about before it plays.
+- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Full lyrics* drawer. The next song is not asked about before it plays.
 - Word times are shown only if they fit the sound of the song, which Oxytide checks while it loads the waveform. That takes a view with a `timeline`, *Waveform of the whole song*, and a song of at most 20 minutes. Songs that do not pass keep TIDAL's lines. Some songs with good word times do not pass, and now and then one with wrong times does.
 - At an ordinary change to the next song the words are there from the start. After a jump to another song TIDAL's lines show first and fade over to the words once the waveform is loaded.
 - With the setting on a waveform takes a few seconds longer to load. If you switch it on while a song's waveform is already there, that song is loaded once more.
@@ -601,7 +601,7 @@ What depends on your computer:
 
 It does not:
 
-- light up single words in the lyrics column or in the *Text* drawer. They show lines.
+- light up single words in the lyrics column or in the *Full lyrics* drawer. They show lines.
 - load the waveforms of songs further back in the queue than the next one. On *Queue* they are plain blocks, unless you have heard or downloaded them.
 - change the order of the songs on *Queue*.
 - remove a song on *Queue* from the keyboard. Tab, Enter and Space play the songs in view and press *Clear*.
@@ -617,11 +617,11 @@ A design does not need a place for everything. The functions that it leaves out,
 | `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. *Mixes* is below it if another drawing of `[main]` has `"mixes"` in a `show`. A design without that word has no such entry, and Home lists the mixes in every design. |
 | `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home, *Playlists* and, where the design offers it, *Mixes* unless the view has a `home`, and to *Search* unless it has a `search`. |
 | `queue` | If the detail view has a `timeline` and a `relief` with room for the covers of *Queue* in that window, the queue button opens it on *Queue*. The covers need about 22 points of the relief's own area around the height where they stand, and a timeline at least 180 wide and 16 high. Otherwise, without a song, or pressed from the keyboard, it opens a drawer. The jam always opens in the drawer. |
-| `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
+| `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Full lyrics* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
 | `levels`, if it has no room | The mouse wheel over the `timeline` |
 | `close` | A tile in the top right corner |
 | `seek` | A `timeline` seeks too. The left and right arrow keys move 10 seconds. Dragging works in areas with `drag = "seek"`. |
-| A button of `controls` | In the "…" menu |
+| A button of `controls` | In the "…" menu. `"detail"` is there only if nothing else opens the detail view, or if it is in `buttons` and has no room. |
 | Anything that opens the detail view | *Full-screen player* in the "…" menu, or the key F |
 | The song with its menu | *Song* in the "…" menu |
 

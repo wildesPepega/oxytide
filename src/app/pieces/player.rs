@@ -365,6 +365,13 @@ impl App {
                         self.wants.push(self.queue_want(&resp));
                     }
                 }
+                Button::Detail => {
+                    let (icon, tip) = if self.draws_detail() { (Icon::Shrink, "Minimize (Esc)") } else { (Icon::Grow, "Full-screen player (F)") };
+                    let button = ui.add_enabled_ui(self.current.is_some(), |ui| flat_button(ui, icon, false)).inner;
+                    if button.on_hover_text(tip).clicked() {
+                        self.wants.push(Want::Detail);
+                    }
+                }
             }
         }
         if row.has_menu && !from_right {
@@ -591,7 +598,7 @@ pub(super) mod tests {
     use super::super::tests::{flood, glass, only, place, themed, WINDOW};
     use super::super::Drawer;
     use super::{starts_seek, Note};
-    use crate::app::test_app::{song, TestApp};
+    use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{App, Signal};
     use crate::audio::{Audio, AudioCmd};
     use crate::jam::room::{Entry, Play, Room};
@@ -599,7 +606,7 @@ pub(super) mod tests {
     use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::transition::TransitionMode;
-    use crate::ui::icons;
+    use crate::ui::{self, icons};
 
     /// What it is called, and how the app gets there.
     type State = (&'static str, fn(&mut App));
@@ -1159,6 +1166,168 @@ pub(super) mod tests {
             let inside = if align == "start" { cell.left() + 5.0 } else { cell.right() - 5.0 };
             test.click(pos2(inside, cell.center().y));
             assert!(test.app.shuffle_on() != shuffle || test.app.drawer.is_some(), "{align}: the button itself works");
+        }
+    }
+
+    const GROW: &str = icons::ARROWS_OUT_SIMPLE;
+    const LEAVE: &str = icons::ARROWS_IN_SIMPLE;
+
+    fn frames(test: &mut TestApp, count: usize) -> Drawn {
+        for _ in 1..count {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    /// The icon in the `controls`.
+    #[track_caller]
+    fn in_controls(test: &mut TestApp, icon: &str) -> Rect {
+        let drawn = frames(test, 5);
+        let row = place(test, "controls");
+        let found: Vec<Rect> = drawn.texts(icon).into_iter().filter(|at| row.contains(at.center())).collect();
+        assert_eq!(found.len(), 1, "{icon:?} in {row:?}");
+        found[0]
+    }
+
+    fn hint(test: &mut TestApp, at: Pos2) -> Drawn {
+        frames(test, 60);
+        test.frame(vec![Event::PointerMoved(at)]);
+        frames(test, 60)
+    }
+
+    fn line_of_the_volume(drawn: &Drawn, row: Rect) -> f32 {
+        let lines = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(line) if line.rect.height() == 4.0 && row.contains(line.rect.center()) => Some(line.rect.width()),
+            _ => None,
+        });
+        lines.fold(0.0, f32::max).round()
+    }
+
+    #[test]
+    fn flood_has_a_button_for_the_full_screen_player() {
+        let mut test = flood(WINDOW);
+        let [queue, detail] = [icons::QUEUE, GROW].map(|icon| in_controls(&mut test, icon));
+        assert!((detail.center().x - queue.center().x - 42.0).abs() <= 1.0, "{queue:?}, {detail:?}");
+        assert!((detail.center().x + ui::PLAIN_ICON / 2.0 - place(&test, "controls").right()).abs() <= 1.0, "{detail:?} is not the last");
+        assert!(hint(&mut test, detail.center()).contains("Full-screen player (F)"));
+        test.click(detail.center());
+        assert!(test.app.now_open);
+    }
+
+    #[test]
+    fn the_full_screen_button_needs_a_song() {
+        let mut test = flood(WINDOW);
+        test.app.current = None;
+        let detail = in_controls(&mut test, GROW).center();
+        test.click(detail);
+        assert!(!test.app.now_open);
+
+        let mut test = flood(vec2(700.0, 600.0));
+        test.app.current = None;
+        let more = in_controls(&mut test, icons::DOTS_THREE).center();
+        test.click(more);
+        let entry = frames(&mut test, 5).containing("Full-screen player")[0].center();
+        test.click(entry);
+        assert!(!test.app.now_open, "from the menu");
+    }
+
+    #[test]
+    fn the_volume_slider_is_as_long_as_before() {
+        for width in [900.0, 1440.0, 2560.0] {
+            let mut test = flood(vec2(width, 900.0));
+            let drawn = frames(&mut test, 5);
+            assert_eq!(line_of_the_volume(&drawn, place(&test, "controls")), 86.0, "{width}");
+        }
+    }
+
+    #[test]
+    fn all_nine_fit_at_1440() {
+        let mut test = flood(WINDOW);
+        for icon in [icons::SHUFFLE, icons::SKIP_BACK, icons::PAUSE, icons::SKIP_FORWARD, icons::REPEAT, icons::HEART, icons::SPEAKER_HIGH, icons::QUEUE, GROW] {
+            in_controls(&mut test, icon);
+        }
+        assert!(!frames(&mut test, 1).contains(icons::DOTS_THREE));
+    }
+
+    #[test]
+    fn the_button_goes_into_the_menu_first() {
+        let mut width = 1440.0;
+        loop {
+            let mut test = flood(vec2(width, 900.0));
+            let drawn = frames(&mut test, 5);
+            let row = place(&test, "controls");
+            let is_there = |icon: &str| drawn.texts(icon).iter().any(|at| row.contains(at.center()));
+            if !is_there(icons::DOTS_THREE) {
+                assert!(is_there(GROW), "{width}");
+                width -= 20.0;
+                continue;
+            }
+            assert!(!is_there(GROW) && is_there(icons::SPEAKER_HIGH), "{width}");
+            let more = in_controls(&mut test, icons::DOTS_THREE).center();
+            test.click(more);
+            let menu = frames(&mut test, 5);
+            let entry = menu.containing("Full-screen player");
+            assert_eq!(entry.len(), 1, "{width}");
+            test.click(entry[0].center());
+            assert!(test.app.now_open, "{width}");
+            break;
+        }
+    }
+
+    #[test]
+    fn a_view_never_offers_the_full_screen_player_twice() {
+        // Nothing but the button opens the detail view, and the row has a menu for what is left out.
+        for (column, is_shown) in [("\"1fr\"", true), ("\"110\"", false)] {
+            for style in ["round", "plain"] {
+                let mut test = themed(&format!(
+                    "columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n\
+                     [main.bar]\nclick = \"none\"\ncolumns = [{column}]\nrows = [\"1fr\"]\nlayout = \"controls\"\n[main.controls]\nclick = \"none\"\nstyle = \"{style}\"\nbuttons = [\"play\", \"next\", \"repeat\", \"detail\"]"
+                ));
+                let drawn = frames(&mut test, 5);
+                let row = place(&test, "controls");
+                assert_eq!(drawn.texts(GROW).iter().filter(|at| row.contains(at.center())).count(), usize::from(is_shown), "{style}");
+                let more = in_controls(&mut test, icons::DOTS_THREE).center();
+                test.click(more);
+                let menu = frames(&mut test, 5);
+                assert_eq!(menu.containing("Full-screen player").len(), usize::from(!is_shown), "{style}, shown: {is_shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_without_the_button_gets_no_entry() {
+        let mut test = themed("columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n[main.bar]\nclick = \"detail\"\ncolumns = [\"1fr\", \"300\"]\nrows = [\"1fr\"]\nlayout = \"title controls\"\n[main.controls]\nbuttons = [\"play\"]");
+        let more = in_controls(&mut test, icons::DOTS_THREE).center();
+        test.click(more);
+        let menu = frames(&mut test, 5);
+        assert!(menu.contains(&format!("{}  Next", icons::SKIP_FORWARD)) && menu.containing("Full-screen player").is_empty());
+    }
+
+    #[test]
+    fn a_detail_view_with_the_button_closes_itself() {
+        let design = |column: &str| {
+            format!(
+                "{}[detail]\ncolumns = [{column}]\nrows = [\"44\", \"1fr\", \"60\"]\nlayout = \"\"\"\nclose\nlyrics\ncontrols\n\"\"\"\n\
+                 [detail.controls]\nbuttons = [\"play\", \"next\", \"repeat\", \"detail\"]\n",
+                include_str!("../../theme/testdata/smallest.toml").split("[detail]").next().unwrap()
+            )
+        };
+        for (column, is_shown) in [("\"1fr\"", true), ("\"110\"", false)] {
+            let mut test = TestApp::new(WINDOW);
+            test.pick(read(&design(column)).unwrap_or_else(|problem| panic!("{problem}")));
+            test.app.now_open = true;
+            if is_shown {
+                let leave = in_controls(&mut test, LEAVE).center();
+                assert!(hint(&mut test, leave).contains("Minimize (Esc)"));
+                test.click(leave);
+            } else {
+                let more = in_controls(&mut test, icons::DOTS_THREE).center();
+                test.click(more);
+                let menu = frames(&mut test, 5);
+                assert!(menu.containing("Full-screen player").is_empty());
+                test.click(menu.containing("Minimize")[0].center());
+            }
+            assert!(!test.app.now_open, "{column}");
         }
     }
 

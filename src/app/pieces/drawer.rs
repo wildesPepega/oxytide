@@ -438,14 +438,14 @@ mod tests {
         }),
         ("lyrics", |test| {
             open_detail(test);
-            let label = if test.app.stage.scene.is_some() { "Text" } else { "Lyrics" };
+            let label = if test.app.stage.scene.is_some() { "Full lyrics" } else { "Lyrics" };
             more(test, label);
             can_read(test, "Beta")
         }),
         ("a line of the lyrics", |test| {
             open_detail(test);
             test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (50.0, "Beta".into())] });
-            let label = if test.app.stage.scene.is_some() { "Text" } else { "Lyrics" };
+            let label = if test.app.stage.scene.is_some() { "Full lyrics" } else { "Lyrics" };
             more(test, label);
             choose(test, "Beta");
             test.app.position == 50.0
@@ -673,24 +673,26 @@ mod tests {
         let mut test = flood(vec2(600.0, 700.0));
         test.app.open_drawer(Drawer::Text);
         let drawn = settled(&mut test);
-        assert!(drawn.contains("Lyrics") && !drawn.contains("Text"));
+        assert!(drawn.contains("Lyrics") && !drawn.contains("Full lyrics"));
     }
 
     #[test]
     fn floods_main_view_does_not_change_with_what_its_detail_view_leaves_out() {
-        const LAST: &[(&str, &str)] = &[("volume", icons::SPEAKER_HIGH), ("queue", icons::QUEUE), ("more", MORE)];
-        const ENTRIES: [&str; 8] = ["Add to Liked Songs", "Queue", "Lyrics", "Text", "Credits", "Full-screen player", "Song", "Settings"];
+        const LAST: &[(&str, &str)] = &[("volume", icons::SPEAKER_HIGH), ("queue", icons::QUEUE), ("detail", icons::ARROWS_OUT_SIMPLE), ("more", MORE)];
+        const ENTRIES: [&str; 8] = ["Add to Liked Songs", "Queue", "Lyrics", "Full lyrics", "Credits", "Full-screen player", "Song", "Settings"];
         // The end of its row and where that is, how long the line of the volume is, and what is in the menu.
         for (width, last, slider, entries) in [
-            (480.0, "more 454", 0.0, "Add to Liked Songs, Queue"),
-            (639.0, "more 608", 0.0, "Queue"),
-            (640.0, "more 609", 0.0, "Queue"),
-            (700.0, "more 667", 0.0, "Queue"),
-            (701.0, "volume 577, queue 668", 36.0, ""),
-            (800.0, "volume 622, queue 764", 86.0, ""),
-            (899.0, "volume 718, queue 860", 86.0, ""),
-            (900.0, "volume 719, queue 861", 86.0, ""),
-            (1440.0, "volume 1242, queue 1383", 86.0, ""),
+            (480.0, "more 454", 0.0, "Add to Liked Songs, Queue, Full-screen player"),
+            (639.0, "more 608", 0.0, "Queue, Full-screen player"),
+            (640.0, "more 609", 0.0, "Queue, Full-screen player"),
+            (700.0, "more 667", 0.0, "Queue, Full-screen player"),
+            (701.0, "volume 577, more 668", 36.0, "Queue, Full-screen player"),
+            (781.0, "volume 613, more 746", 77.0, "Queue, Full-screen player"),
+            (782.0, "volume 613, queue 704, detail 746", 36.0, ""),
+            (800.0, "volume 621, queue 722, detail 764", 45.0, ""),
+            (899.0, "volume 676, queue 818, detail 860", 86.0, ""),
+            (900.0, "volume 677, queue 819, detail 861", 86.0, ""),
+            (1440.0, "volume 1200, queue 1341, detail 1383", 86.0, ""),
         ] {
             let mut test = flood(vec2(width, 600.0));
             let drawn = settled(&mut test);
@@ -881,7 +883,7 @@ mod tests {
 
     #[test]
     fn the_words_of_a_song_have_one_name_in_a_view() {
-        for (window, is_flood, name, other) in [(WINDOW, true, "Text", "Lyrics"), (vec2(899.0, 600.0), true, "Text", "Lyrics"), (vec2(640.0, 400.0), true, "Text", "Lyrics"), (vec2(480.0, 300.0), true, "Text", "Lyrics"), (WINDOW, false, "Lyrics", "Text")] {
+        for (window, is_flood, name, other) in [(WINDOW, true, "Full lyrics", "Lyrics"), (vec2(899.0, 600.0), true, "Full lyrics", "Lyrics"), (vec2(640.0, 400.0), true, "Full lyrics", "Lyrics"), (vec2(480.0, 300.0), true, "Full lyrics", "Lyrics"), (WINDOW, false, "Lyrics", "Full lyrics")] {
             let mut test = if is_flood { flood(window) } else { smallest() };
             open_detail(&mut test);
             if window.x < 900.0 || !is_flood {

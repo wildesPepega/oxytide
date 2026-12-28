@@ -2301,6 +2301,22 @@ settings
     }
 
     #[test]
+    fn detail_is_a_button() {
+        let has_it = |drawing: &Drawing| has(drawing, &|piece| matches!(&piece.options, Options::Controls { buttons, .. } if buttons.contains(&Button::Detail)));
+        let everywhere = |design: &Design| {
+            let views = [&design.main, &design.detail];
+            views.map(|view| has_it(&view.wide) || view.narrow.iter().any(|(_, narrow)| has_it(narrow)))
+        };
+        let design = accepted("[main.controls]\nbuttons = [\"play\", \"detail\"]");
+        assert_eq!(piece(&design.main.wide, "controls").options, Options::Controls { buttons: vec![Button::Play, Button::Detail], style: ControlsStyle::Round });
+        assert_eq!(everywhere(flood()), [true, false]);
+        let board = read(include_str!("../../examples/themes/board.toml")).unwrap();
+        for design in [glass().as_ref(), &board, &accepted("")] {
+            assert_eq!(everywhere(design),[false, false], "{}", design.name);
+        }
+    }
+
+    #[test]
     fn options_are_checked() {
         let controls = |line: &str| small(&format!("[main.controls]\n{line}"));
         let default = [Button::Shuffle, Button::Previous, Button::Play, Button::Next, Button::Repeat];
@@ -2308,7 +2324,7 @@ settings
         assert_eq!(
             controls("buttons = [\"play\", \"stop\"]").unwrap_err().to_string(),
             "line 11: \"stop\" is not a value of \"buttons\", use \"shuffle\", \"previous\", \"play\", \"next\", \
-             \"repeat\", \"like\", \"volume\" or \"queue\""
+             \"repeat\", \"like\", \"volume\", \"queue\" or \"detail\""
         );
         assert_eq!(
             controls("buttons = [\"play\", \"play\"]").unwrap_err().to_string(),

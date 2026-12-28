@@ -120,8 +120,8 @@ Arrangement:
   the width and 22 vh of height. Below it a thin line across the whole window shows
   how far the song is, and below that are the artist, the time and the controls.
   The time travels with the front inside the space between artist and controls.
-  The column of the controls is `clamp(200, 52vw, 415)`, so it gets narrower in a
-  small window.
+  The column of the controls is `clamp(200, 52vw, 457)`, so it gets narrower in a
+  small window. Its last button, with two arrows, opens the full-screen player.
   In a jam, a line with the number of listeners stands next to the artist and
   opens the jam panel.
 
@@ -245,9 +245,9 @@ pauses nothing until the pointer has moved. A button that comes to lie under the
 pointer still removes.
 
 **Everything else from today's full-screen player** opens in a drawer from the
-right, 360 points wide. Two buttons next to the zoom levels open it: "Text" for
-the whole text of the lyrics and "Credits". The jam panel uses the same drawer.
-The drawer exists in both views and lies above everything else.
+right, 360 points wide. Two buttons next to the zoom levels open it: "Full
+lyrics" for the whole text of the lyrics and "Credits". The jam panel uses the
+same drawer. The drawer exists in both views and lies above everything else.
 
 ### Lyrics on the timeline
 
@@ -425,7 +425,7 @@ foot foot    foot
 [main.foot]                 # a group: a drawing inside the drawing
 click = "detail"
 drag = "seek"
-columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
+columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 457)"]
 rows = ["22vh", "24", "48"]
 layout = """
 title  title  title title
@@ -465,7 +465,7 @@ controls controls controls controls
 """
 
 [detail.tabs]
-style = "drawer"            # "Text" and "Credits" open the drawer
+style = "drawer"            # "Full lyrics" and "Credits" open the drawer
 
 [detail.timeline]
 playhead = "34%"
@@ -555,11 +555,11 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | `cover` | yes | yes | The cover, in the detail view with today's transitions, reflection and foil |
 | `title`, `artist`, `time` | yes | yes | Text; `size` is a number or `"fit"` |
 | `status` | yes | yes | Quality, crossfade, jam; `show` picks the parts |
-| `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue. `style` is `round` (fields around the buttons, as in Glass) or `plain` (icons of 21 points in fields of 42, without circles) |
+| `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue, detail. The last opens the detail view and closes it. `style` is `round` (fields around the buttons, as in Glass) or `plain` (icons of 21 points in fields of 42, without circles) |
 | `seek` | yes | yes | `style` is `bar` (the classic seek bar with times) or `line` (a thin line across the window, 24 high with the time under the pointer) |
 | `lyrics` | yes | yes | `style` is `line` (the sung line in as many rows as fit, no room while nobody sings; an `auto` row asks for two at most) or `column` (today's view) |
 | `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
-| `relief`, `timeline`, `levels` | | yes | As described above. Each at most once in a drawing, and a drawing with a `timeline` needs `levels`. In a view with `levels` the first button of `tabs` reads "Text". |
+| `relief`, `timeline`, `levels` | | yes | As described above. Each at most once in a drawing, and a drawing with a `timeline` needs `levels`. In a view with `levels` the first button of `tabs` reads "Full lyrics". |
 | `tabs` | | yes | Lyrics text and credits. `style` is `switch` (as today, for a `lyrics` column beside it) or `drawer` |
 | `close` | | yes | Closes the detail view |
 
@@ -596,8 +596,8 @@ A theme may leave elements out. Their functions stay reachable:
   has a `timeline` and a `relief` with room for a cover and its button, otherwise
   the drawer. Without the covers of the relief no song could be removed.
 - No `close`: the button is drawn in the top right corner.
-- No `tabs`: "Text" and "Credits" are in the "…" menu of `controls` and open the
-  drawer.
+- No `tabs`: "Full lyrics" and "Credits" are in the "…" menu of `controls` and open
+  the drawer.
 - No `queue` and no `status`: the jam panel opens from the settings menu, in the
   drawer.
 - No `nav`: the settings menu has an entry "Playlists" that opens the wall. In a

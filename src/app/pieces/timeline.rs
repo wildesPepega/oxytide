@@ -1345,7 +1345,7 @@ pub mod tests {
         answer(&mut test, 2, Lyrics { plain: "Only words".into(), ..Lyrics::default() });
         let drawn = frames(&mut test, 30);
         let places = drawn.texts("Lyrics");
-        assert_eq!((places.len(), drawn.texts("Text").len()), (1, 1), "the tab has another name");
+        assert_eq!((places.len(), drawn.texts("Full lyrics").len()), (1, 1), "the tab has another name");
         test.click(places[0].center());
         assert_eq!(level(&test), Level::Song);
         // egui says nothing about what was just clicked

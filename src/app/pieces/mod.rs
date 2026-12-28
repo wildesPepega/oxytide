@@ -1153,10 +1153,10 @@ mod tests {
     fn the_icons_of_flood_end_where_the_cover_does() {
         for window in [WINDOW, vec2(1800.0, 640.0), vec2(960.0, 600.0)] {
             let mut test = flood(window);
-            let last = only(&test.frame(vec![]), crate::ui::icons::QUEUE);
+            let last = only(&test.frame(vec![]), crate::ui::icons::ARROWS_OUT_SIMPLE);
             let cover = place(&test, "cover");
-            // The drawing in the icon ends 2 points before the icon.
-            assert!((last.right() - cover.right()).abs() < 2.5, "{last:?}, {cover:?}");
+            // The drawing in the icon ends 3 points before the icon.
+            assert!((last.right() - cover.right()).abs() < 3.5, "{last:?}, {cover:?}");
         }
     }
 

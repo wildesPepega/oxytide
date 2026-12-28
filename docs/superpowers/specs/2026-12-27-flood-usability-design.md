@@ -347,7 +347,7 @@ The title keeps its click, its right click and its drag in every size.
   the "…" menu. In a `controls` of the detail view the arrows point inwards
   and the button closes the view.
 - Tooltip: "Full-screen player (F)", in the detail view "Minimize (Esc)".
-- It does what the key F does.
+- It does what the key F does, and like the key it does nothing without a song.
 
 Only Flood gets it, as the last button of `[main.controls]`, right of the
 queue. The column of the controls grows by the width of one button, from
@@ -356,8 +356,10 @@ long as before.
 
 In a row that is too narrow, buttons go into the "…" menu from the end. This
 one is the last, so it goes first, and stands there as "Full-screen player".
-At 1440 points of width all nine fit. The free spots of the lower part open
-the player in any case.
+All nine fit from 782 points of width. Below that the "…" button takes the room
+of one, so the queue goes with it. Before, eight buttons fit from 701 points.
+In a detail view the entry is called "Minimize". The free spots of the lower
+part open the player in any case.
 
 A theme without the button gets no new entry in its "…" menu. That menu lists
 the buttons a theme left out. This one is not counted among them, because the

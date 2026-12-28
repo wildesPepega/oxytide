@@ -669,7 +669,7 @@ fn only_the_level_that_is_not_there_may_be_faint() {
         let faint = Color32::from_rgb(128, 118, 143);
         for clipped in &mut drawn.shapes {
             if let Shape::Text(text) = &mut clipped.shape {
-                if ["Lyrics", "Queue", "Text"].contains(&text.galley.text()) {
+                if ["Lyrics", "Queue", "Full lyrics"].contains(&text.galley.text()) {
                     text.override_text_color = Some(faint);
                 }
                 if text.galley.text() == "Lyrics" && moved > 0.0 {
@@ -679,7 +679,7 @@ fn only_the_level_that_is_not_there_may_be_faint() {
             }
         }
         let found = unreadable_as_painted(&test, &drawn);
-        ["Lyrics", "Queue", "Text"].map(|name| found.iter().any(|text| text.starts_with(&format!("{name:?}"))))
+        ["Lyrics", "Queue", "Full lyrics"].map(|name| found.iter().any(|text| text.starts_with(&format!("{name:?}"))))
     };
     assert_eq!(faint(false, 0.0), [false, true, true], "without timed lyrics");
     assert_eq!(faint(true, 0.0), [true, true, true], "with them");

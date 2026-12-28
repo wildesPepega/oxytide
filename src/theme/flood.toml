@@ -63,7 +63,7 @@ valign = "start"
 [main.foot]
 click = "detail"
 drag = "seek"
-columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
+columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 457)"]
 rows = ["22vh", "24", "48"]
 rows_scrolled = ["6vh", "24", "48"]
 column_gap = "16"
@@ -98,7 +98,7 @@ follow = "flood"
 style = "plain"
 align = "end"
 valign = "center"
-buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue"]
+buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue", "detail"]
 
 [[main.narrow]]
 below = 900
