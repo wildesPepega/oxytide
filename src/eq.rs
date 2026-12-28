@@ -452,6 +452,20 @@ impl Filter {
     }
 }
 
+/// A second-order Butterworth low-pass.
+pub struct LowPass(Filter);
+
+impl LowPass {
+    pub fn new(freq: f32, sample_rate: u32) -> Self {
+        let band = Band { kind: FilterKind::HighCut, freq, q: std::f32::consts::FRAC_1_SQRT_2, ..Band::default() };
+        Self(Filter::new(Coeffs::design(&band, f64::from(sample_rate))))
+    }
+
+    pub fn process(&mut self, x: f64) -> f64 {
+        self.0.process(x)
+    }
+}
+
 // ------------------------------------------------------------- shared state
 
 /// What the output callback needs of the settings, designed for one sample rate: plain values

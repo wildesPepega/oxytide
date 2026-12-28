@@ -63,7 +63,7 @@ impl App {
     }
 
     fn take_waveform(&mut self) {
-        if let Some(Arrived { song, envelope, onsets, with_onsets }) = self.waveforms.take(self.offline) {
+        if let Some(Arrived { song, envelope, onsets, with_onsets, .. }) = self.waveforms.take(self.offline) {
             if self.uses_lrclib(song) {
                 if self.envelopes.has_whole(song) || with_onsets && onsets.is_none() {
                     self.waveforms.note_loaded_again(song);

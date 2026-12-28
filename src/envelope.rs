@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 
 use crate::audio::{self, Halt};
+use crate::eq::LowPass;
 use crate::manifest::Source;
 use crate::model::StreamInfo;
 use crate::net::PREPARED_FOR;
@@ -27,6 +28,8 @@ const LOUDER: usize = 100;
 /// So many values share one sum of eight bytes. With 16 it takes twice the memory, with 64 a frame of the queue
 /// level costs more.
 const BLOCK: usize = 32;
+/// Below so many Hz it is bass.
+const BASS: f32 = 150.0;
 pub const SONGS: usize = 200;
 pub const BYTES: usize = 8 * 1024 * 1024;
 
@@ -252,6 +255,11 @@ impl Envelope {
         Some(envelope)
     }
 
+    /// `PER_SECOND` of them a second, see [`value`].
+    pub fn values(&self) -> &[u8] {
+        &self.values
+    }
+
     pub fn is_whole(&self) -> bool {
         self.loaded > 0
     }
@@ -317,8 +325,40 @@ impl Collector {
     }
 }
 
+/// The loudness of what lies below `BASS` Hz.
+#[derive(Default)]
+pub struct BassCollector {
+    meter: Option<Meter>,
+    low: Option<(u32, LowPass)>,
+    /// What the meter gets: both channels alike.
+    stereo: Vec<f32>,
+}
+
+impl BassCollector {
+    pub fn push(&mut self, rate: u32, stereo: &[f32]) {
+        if stereo.is_empty() {
+            return;
+        }
+        if self.low.as_ref().is_none_or(|(of, _)| *of != rate) {
+            self.low = Some((rate, LowPass::new(BASS, Meter::usable(rate) as u32)));
+        }
+        let Some((_, low)) = &mut self.low else { return };
+        self.stereo.clear();
+        self.stereo.extend(stereo.as_chunks::<2>().0.iter().flat_map(|&[left, right]| {
+            let sample = 0.5 * f64::from(left) + 0.5 * f64::from(right);
+            [low.process(if sample.is_finite() { sample } else { 0.0 }) as f32; 2]
+        }));
+        audio::measure(&mut self.meter, rate, 0.0, &self.stereo);
+    }
+
+    /// `PER_SECOND` values a second, see [`value`].
+    pub fn finish(self) -> Vec<u8> {
+        self.meter.and_then(|mut meter| meter.take()).map(|(_, values)| values).unwrap_or_default()
+    }
+}
+
 pub enum Loaded {
-    Done { song: u64, envelope: Envelope, onsets: Option<onsets::Curve> },
+    Done { song: u64, envelope: Envelope, onsets: Option<onsets::Curve>, bass: Vec<u8> },
     /// `is_lost`: the connection broke off, which says nothing about the song.
     Failed { song: u64, is_lost: bool },
 }
@@ -330,12 +370,16 @@ pub struct Arrived {
     pub onsets: Option<onsets::Curve>,
     /// They were asked for. They can be missing all the same.
     pub with_onsets: bool,
+    /// The loudness below 150 Hz, `PER_SECOND` values a second. Empty unless onsets were asked for.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the shape of a song is made from it"))]
+    pub bass: Vec<u8>,
 }
 
 /// What the loader's thread hands over.
 struct Whole {
     envelope: Envelope,
     onsets: Option<onsets::Curve>,
+    bass: Vec<u8>,
 }
 
 /// Loads the loudness of one song at a time, on a thread of its own.
@@ -404,7 +448,7 @@ impl Loader {
         let run = self.run.as_ref()?;
         let song = run.song;
         let loaded = match run.result.try_recv() {
-            Ok(Ok(Whole { envelope, onsets })) => Loaded::Done { song, envelope, onsets },
+            Ok(Ok(Whole { envelope, onsets, bass })) => Loaded::Done { song, envelope, onsets, bass },
             Ok(Err(is_lost)) => Loaded::Failed { song, is_lost },
             // the thread never began, or it panicked
             Err(TryRecvError::Disconnected) => Loaded::Failed { song, is_lost: false },
@@ -426,15 +470,16 @@ fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, with_onsets: b
         bail!("a song of {seconds} s is not loaded");
     }
     let mut collector = Collector::default();
-    let mut onsets = with_onsets.then(onsets::Collector::new);
+    let mut onsets = with_onsets.then(|| (onsets::Collector::new(), BassCollector::default()));
     let mut worked = Duration::ZERO;
     let mut due = PER_SECOND;
     audio::read_all(source, codec, seconds, halt, &mut |piece| {
         reads.store(true, Ordering::Relaxed);
         let began = Instant::now();
         collector.push(piece.rate, piece.stereo);
-        if let Some(onsets) = &mut onsets {
+        if let Some((onsets, bass)) = &mut onsets {
             onsets.push(piece.rate, piece.stereo);
+            bass.push(piece.rate, piece.stereo);
         }
         worked += piece.worked + began.elapsed();
         if collector.finished() >= due || worked >= SPELL {
@@ -446,7 +491,8 @@ fn whole_song(source: &Source, codec: Option<&str>, seconds: f64, with_onsets: b
     })?;
     let came = collector.finished() as f64 / PER_SECOND as f64;
     let envelope = collector.finish(seconds).ok_or_else(|| anyhow!("{came} s came instead of {seconds} s"))?;
-    Ok(Whole { envelope, onsets: onsets.and_then(onsets::Collector::finish) })
+    let (onsets, bass) = onsets.map(|(onsets, bass)| (onsets.finish(), bass.finish())).unwrap_or_default();
+    Ok(Whole { envelope, onsets, bass })
 }
 
 /// With this rest, `worked` was `WORK_SHARE` of the time.
@@ -660,12 +706,12 @@ impl Waveforms {
     /// What was loaded since the last call.
     pub fn take(&mut self, is_offline: bool) -> Option<Arrived> {
         match self.loader.take()? {
-            Loaded::Done { song, envelope, onsets } => {
+            Loaded::Done { song, envelope, onsets, bass } => {
                 self.address = None;
                 if !self.is_local {
                     self.refusals = 0;
                 }
-                Some(Arrived { song, envelope, onsets, with_onsets: self.with_onsets })
+                Some(Arrived { song, envelope, onsets, with_onsets: self.with_onsets, bass })
             }
             Loaded::Failed { song, is_lost } => {
                 self.address = None;
@@ -1385,6 +1431,38 @@ mod tests {
     }
 
     #[test]
+    fn the_bass_comes_with_the_onsets_and_only_then() {
+        let source = served(audio::test_wav(44_100, 3.0));
+        let Loaded::Done { envelope, bass, .. } = load_asking(source.clone(), 3.0, true) else { panic!("it failed") };
+        assert_eq!(bass.len(), envelope.values.len());
+        assert!(matches!(load(source, 3.0), Loaded::Done { bass, .. } if bass.is_empty()));
+    }
+
+    #[test]
+    fn the_bass_is_what_lies_below_150_hz() {
+        let level = |rate: u32, hz: f64| {
+            let tone = (0..rate).flat_map(|i| [0.5 * (std::f64::consts::TAU * hz * f64::from(i) / f64::from(rate)).sin() as f32; 2]);
+            let mut bass = BassCollector::default();
+            tone.collect::<Vec<_>>().chunks(1000).for_each(|packet| bass.push(rate, packet));
+            let bass = Envelope::whole(bass.finish()).expect("values");
+            assert_eq!(bass.values.len(), 100);
+            20.0 * (bass.level(0.2, 1.0).expect("a level") / (0.5 / 2_f32.sqrt())).log10()
+        };
+        for rate in [22_050, 44_100, 96_000] {
+            for (hz, wanted) in [(50.0, -0.05), (150.0, -3.0), (600.0, -24.1), (2400.0, -48.2)] {
+                let is = level(rate, hz);
+                assert!((is - wanted).abs() < 1.0, "{hz} Hz at {rate}: {is} dB and not {wanted}");
+            }
+        }
+        let mut bass = BassCollector::default();
+        bass.push(44_100, &[f32::NAN, 0.5, f32::INFINITY, 0.5]);
+        bass.push(0, &[0.5; 8]);
+        bass.push(44_100, &[f32::NAN, 0.5, f32::INFINITY, 0.5]);
+        bass.push(44_100, &[0.5; 2 * 44_100]);
+        assert_eq!(bass.finish().last(), Some(&value(0.5)));
+    }
+
+    #[test]
     fn a_song_that_is_given_up_fails_also_when_its_onsets_are_asked_for() {
         let loaded = load_asking(served(audio::test_wav(44_100, 3.0)), 10.0, true);
         assert!(matches!(loaded, Loaded::Failed { song: 7, is_lost: false }));
@@ -1403,7 +1481,7 @@ mod tests {
                 assert!(Instant::now() < deadline && waveforms.loads().is_some());
                 std::thread::sleep(Duration::from_millis(2));
             };
-            assert_eq!((arrived.song, arrived.onsets.is_some()), (5, with_onsets));
+            assert_eq!((arrived.song, arrived.onsets.is_some(), arrived.bass.len()), (5, with_onsets, if with_onsets { 100 } else { 0 }));
         }
     }
 
