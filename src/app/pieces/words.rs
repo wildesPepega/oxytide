@@ -6,6 +6,8 @@ use crate::app::App;
 use crate::lrclib::Ask;
 use crate::model::{Lyrics, Track};
 use crate::net::Cmd;
+use crate::theme::parts::Element;
+use crate::theme::read::has;
 use crate::words::{Shown, Tidal};
 
 /// What needs the lyrics of a song.
@@ -74,10 +76,16 @@ impl App {
     fn is_open(&self, reader: Reader) -> bool {
         let is_shown = match reader {
             Reader::Main => true,
-            Reader::Detail => self.shows_detail(),
+            Reader::Detail => self.shows_detail() || self.has_lyrics_below(),
             Reader::Drawer => false,
         };
         is_shown || self.drawer == Some(Drawer::Text)
+    }
+
+    /// Whether the main view shows them too when the detail view closes.
+    fn has_lyrics_below(&self) -> bool {
+        let width = self.egui_ctx.as_ref().map_or(0.0, |ctx| ctx.screen_rect().width());
+        has(self.design.main.drawing(width), &|piece| piece.element == Element::Lyrics)
     }
 
     /// Whether lyrics could be seen in the last frame.
@@ -876,6 +884,37 @@ mod tests {
         test.app.now_open = false;
         (0..3).for_each(|_| drop(test.frame(vec![])));
         assert_eq!(test.app.waveforms.loads(), None);
+    }
+
+    #[test]
+    fn nothing_is_loaded_while_other_things_cover_the_lyrics() {
+        let [(_, mut credits), _, (_, mut wall), _] = places();
+        credits.app.now_tab = crate::app::NowTab::Credits;
+        wall.app.open_wall(crate::app::WallKind::Playlists);
+        (0..200).for_each(|_| drop(wall.frame(vec![])));
+        assert_eq!(wall.app.wall.t, 1.0);
+        for (what, mut test) in [("the credits", credits), ("the wall", wall)] {
+            (0..20).for_each(|_| drop(pass(&mut test, 1.0)));
+            assert_eq!(streams(&mut test), 0, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_load_goes_on_when_the_view_below_shows_the_lyrics_too() {
+        let [.., (_, flood), (_, board)] = places();
+        for mut test in [flood, board] {
+            test.step = 1.0 / 60.0;
+            test.app.now_open = true;
+            (0..60).for_each(|_| drop(test.frame(vec![])));
+            pass(&mut test, 2.1);
+            answer(&mut test, 2, &crate::audio::test_silent_server(None).0);
+            assert_eq!(test.app.waveforms.loads(), Some(2));
+            test.app.now_open = false;
+            for frame in 0..60 {
+                test.frame(vec![]);
+                assert_eq!(test.app.waveforms.loads(), Some(2), "frame {frame}");
+            }
+        }
     }
 
     /// `needed` is of the song before in the first frame of a new one.

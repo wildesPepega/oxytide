@@ -542,7 +542,7 @@ impl App {
 
         section(ui, "Timeline", |ui| {
             let mut is_on = self.cfg.whole_waveform;
-            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded. The lyrics from LRCLIB load both in any case. Only in designs with a timeline.";
+            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words. Only in designs with a timeline.";
             if switch_row(ui, &mut is_on, "Waveform of the whole song", help) {
                 self.cfg.whole_waveform = is_on;
                 self.touch();

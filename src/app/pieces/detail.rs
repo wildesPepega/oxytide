@@ -113,6 +113,7 @@ impl App {
         self.load_track_info();
         match tab {
             NowTab::Lyrics => {
+                self.need_lyrics();
                 if let Some(t) = self.lyrics_panel(ui) {
                     self.seek(t);
                 }
@@ -127,7 +128,6 @@ impl App {
     /// Asks for the lyrics and credits of a song that has not been shown yet.
     pub(super) fn load_track_info(&mut self) {
         let id = self.current.as_ref().map(|t| t.id);
-        self.lyrics_needed = id.map(|id| (id, if self.draws_detail() { Reader::Detail } else { Reader::Main }));
         if self.info_for != id {
             self.info_for = id;
             self.tidal_lyrics = None;
@@ -139,6 +139,12 @@ impl App {
                 self.net.send(Cmd::LoadTrackInfo { track_id });
             }
         }
+    }
+
+    /// They can be seen in this frame, or in a moment on another level.
+    pub(super) fn need_lyrics(&mut self) {
+        let reader = if self.draws_detail() { Reader::Detail } else { Reader::Main };
+        self.lyrics_needed = self.current.as_ref().map(|song| (song.id, reader));
     }
 
     /// Lyrics with the currently sung line highlighted; returns a clicked line's time.
@@ -170,7 +176,7 @@ impl App {
         }
         let time = self.lyric_time();
         self.lyrics_view.depth = self.cfg.lyric_depth;
-        self.lyrics_view.show(ui, time, self.playing && !self.finished)
+        self.lyrics_view.show(ui, time, self.runs())
     }
 
     /// Whether the song has any with a time that can be.
@@ -195,7 +201,7 @@ impl App {
         }
         let time = self.lyric_time();
         let next = self.lyrics_view.follow(time);
-        if let Some(wait) = next.filter(|_| self.playing && !self.finished) {
+        if let Some(wait) = next.filter(|_| self.runs()) {
             ui::repaint_in(ctx, Duration::from_secs_f64(wait));
         }
     }
@@ -239,7 +245,7 @@ impl App {
             ui.painter().galley(pos, galley, look().text);
             return;
         };
-        let soft = galley.rows.first().map_or(0.0, |row| row.height() * 0.4);
+        let soft = galley.rows.first().map_or(0.0, |row| row.height() * 0.2);
         paint_sung(ui.painter(), pos, &galley, &fronts(&galley, letters), soft, [look().text, look().text.gamma_multiply(UNSUNG)]);
     }
 
@@ -934,6 +940,31 @@ pub mod tests {
             assert!(lit > last && ((lit - left) / (right - left) - share).abs() < 0.12, "{lit} of {left} to {right} at {time}");
             assert!(pieces.windows(2).all(|pair| (pair[0].1 - pair[1].0).abs() < 0.6 && pair[0].2 >= pair[1].2), "{pieces:?}");
             last = lit;
+        }
+    }
+
+    #[test]
+    fn a_word_is_drawn_all_the_time_only_while_the_song_runs() {
+        let mut column = glass();
+        column.app.now_open = true;
+        for mut test in [sung(), column] {
+            test.frame(vec![]);
+            // other things move while a song loads
+            let mut wait = |has_words: bool, is_loading: bool| {
+                let word_times = if has_words { vec![vec![(20.0, 21.0), (30.0, 31.0)]] } else { Vec::new() };
+                test.app.lyrics = Some(Lyrics { word_times, plain: String::new(), synced: vec![(20.0, "Alphabet Beta".into())] });
+                test.app.lyrics_rev += 1;
+                (test.app.playing, test.app.loading) = (true, is_loading.then_some(2));
+                let frames = (0..60).map(|_| {
+                    test.app.position = 20.3;
+                    test.app.heard.put(20.3);
+                    test.frame(vec![]).repaint
+                });
+                frames.last().unwrap()
+            };
+            let [lines_run, words_run, lines_wait, words_wait] = [(false, false), (true, false), (false, true), (true, true)].map(|(words, loads)| wait(words, loads));
+            assert!(words_run.is_zero() && !lines_run.is_zero(), "{words_run:?} {lines_run:?}");
+            assert!(words_wait == lines_wait && !words_wait.is_zero(), "{words_wait:?} {lines_wait:?}");
         }
     }
 

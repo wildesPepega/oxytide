@@ -170,7 +170,9 @@ impl Line {
             let letters = word.chars().count() as f32;
             let part = part_sung(word, times, time);
             if part > 0.0 {
-                sung = before + letters * part;
+                // from where the word before ended, so that the light does not jump over the space
+                let start = f32::max(before - 1.0, 0.0);
+                sung = egui::lerp(start..=before + letters, part);
             }
             before += letters + 1.0;
         }
@@ -202,7 +204,7 @@ pub fn fronts(galley: &Galley, letters: f32) -> Vec<f32> {
     galley.rows.iter().map(front).collect()
 }
 
-/// Paints text that is `lit` up to a front in each of its rows and `dim` beyond, with an edge as wide as `soft`.
+/// Paints text that is `lit` up to a front in each of its rows and `dim` beyond, which fades out over `soft` points.
 pub fn paint_sung(painter: &Painter, pos: Pos2, galley: &Arc<Galley>, fronts: &[f32], soft: f32, [lit, dim]: [Color32; 2]) {
     let last = galley.rows.len().saturating_sub(1);
     for (i, (row, front)) in galley.rows.iter().zip(fronts).enumerate() {
@@ -219,7 +221,7 @@ pub fn paint_sung(painter: &Painter, pos: Pos2, galley: &Arc<Galley>, fronts: &[
             part(f32::NEG_INFINITY, f32::INFINITY, if *front > 0.0 { lit } else { dim });
             continue;
         }
-        let edge = Rangef::new(pos.x + front - soft / 2.0, pos.x + front + soft / 2.0);
+        let edge = Rangef::new(pos.x + front, pos.x + front + soft);
         let at = |step: usize| egui::lerp(edge.min..=edge.max, step as f32 / STEPS as f32);
         part(f32::NEG_INFINITY, edge.min, lit);
         for step in 0..STEPS {
@@ -477,7 +479,7 @@ impl View {
                 let front = match part {
                     0.0 => f32::NEG_INFINITY,
                     1.0 => f32::INFINITY,
-                    part => galley.size().x * part,
+                    part => egui::lerp(-SOFT..=galley.size().x, part),
                 };
                 paint_sung(&painter, pos, &galley, &[front], SOFT, colors);
             }
@@ -827,7 +829,7 @@ mod tests {
     fn letters_light_up_while_their_word_is_sung() {
         let lines = build(&timed(&[(1.0, "so it goes")], &[&[(1.0, 1.2), (2.0, 9.0), (9.0, 9.0)]]), 20.0);
         let sung = |time| lines[0].letters_sung(time).unwrap();
-        for (time, wanted) in [(0.0, 0.0), (1.0, 0.0), (1.1, 1.0), (1.2, 2.0), (1.9, 2.0), (2.17, 4.0), (5.0, 5.0), (9.05, 8.0), (9.1, 10.0), (19.0, 10.0)] {
+        for (time, wanted) in [(0.0, 0.0), (1.0, 0.0), (1.1, 1.0), (1.2, 2.0), (1.9, 2.0), (2.17, 3.5), (5.0, 5.0), (9.05, 7.5), (9.1, 10.0), (19.0, 10.0)] {
             assert!((sung(time) - wanted).abs() < 1e-3, "{} at {time}", sung(time));
         }
         assert_eq!(lines_at(&[1.0])[0].letters_sung(5.0), None);

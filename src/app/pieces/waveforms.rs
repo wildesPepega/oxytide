@@ -101,7 +101,7 @@ impl App {
     /// for it, and may it need onsets.
     fn waveform_songs(&self) -> impl Iterator<Item = (&Track, bool)> {
         let ahead = self.songs_ahead().take(AHEAD);
-        let in_row = self.songs_in_row().filter(|song| self.shows_waveforms() && self.downloads.is_saved(song.id));
+        let in_row = self.songs_in_row().filter(|song| self.downloads.is_saved(song.id));
         self.current.iter().chain(ahead).map(|song| (song, true)).chain(in_row.map(|song| (song, false)))
     }
 
@@ -1190,7 +1190,7 @@ pub mod tests {
             test.window.y = 3000.0;
             let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
             assert!(drawn.contains("about 3 MB each"));
-            assert!(drawn.contains("With Data saver, only downloaded songs are loaded. The lyrics from LRCLIB load both in any case."));
+            assert!(drawn.contains("With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words."));
             let row = drawn.texts("Waveform of the whole song")[0].center();
             test.click(row);
             assert!(!test.app.cfg.whole_waveform);

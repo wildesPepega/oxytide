@@ -5,7 +5,8 @@ Design, 2026-12-27. It builds on `2026-12-23-design-themes-design.md`, sections
 
 Since 2026-12-28 words are shown wherever lyrics are, see "Words in every design"
 at the end. It replaces decisions 3 and 9 and what this text says about designs
-without a timeline.
+without a timeline, about *Waveform of the whole song* and about the words of the
+setting.
 
 ## What and why
 
@@ -400,6 +401,9 @@ lyrics, Glass included.
   next song are loaded for the check without a timeline too, by the same rules:
   two seconds after the start, only while playback has what it needs, only while
   the window can be seen. A song that has its verdict is not loaded again.
+  Lyrics behind Flood's wall of covers or behind the Credits do not count as
+  open: nothing is loaded or asked for them. Cost if wrong: after the wall is
+  closed, the words come some seconds later than they could.
 - ***Waveform of the whole song*** no longer decides about the words. The switch
   for LRCLIB says what it loads, as with *Data saver*. Cost if wrong: one
   condition.
