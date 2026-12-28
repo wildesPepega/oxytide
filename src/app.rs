@@ -5289,7 +5289,13 @@ impl App {
                 let p = ui.painter();
                 let round = l.round(14.0);
                 p.rect_filled(rect, round, fade(l.panel_solid, if l.duo.is_some() { 255.0 } else { 240.0 }));
-                p.rect_stroke(rect, round, egui::Stroke::new(l.border, fade(l.text, 26.0)), egui::StrokeKind::Inside);
+                let edge = if l.border > 0.0 {
+                    egui::Stroke::new(l.border, fade(l.text, 26.0))
+                } else {
+                    // the box has the colour of the ground; the edge keeps its own opacity and only fades
+                    egui::Stroke::new(1.5_f32, l.menu_edge.gamma_multiply(alpha))
+                };
+                p.rect_stroke(rect, round, edge, egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
             });

@@ -206,7 +206,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use eframe::egui::{vec2, Event, Modifiers, MouseWheelUnit, Rect, Shape};
+    use eframe::egui::{vec2, Event, Modifiers, MouseWheelUnit, Rect, Shape, StrokeKind};
 
     use super::super::test_app::{song, Drawn, TestApp};
     use super::super::theme_folder::Themes;
@@ -214,6 +214,7 @@ mod tests {
     use super::*;
     use crate::config::Motion;
     use crate::flood_gl::State;
+    use crate::theme::color;
     use crate::theme::files::tests::Folder;
     use crate::theme::popup_look;
     use crate::theme::read::{read, Colors, Design, FLOOD_TEXT, GLASS_TEXT};
@@ -942,6 +943,58 @@ mod tests {
                 assert!(is_whole, "{case}");
             }
         }
+    }
+
+    /// The box of the message and its edge: the two rectangles painted before the text, after what lies below.
+    fn box_of_message(test: &mut TestApp) -> [egui::epaint::RectShape; 2] {
+        let drawn = test.frame(vec![]);
+        let message = toast(test);
+        let is_message = |clipped: &egui::epaint::ClippedShape| matches!(&clipped.shape, Shape::Text(text) if text.galley.text() == message);
+        let at = drawn.shapes.iter().position(is_message).expect("the message is not on the screen");
+        let mut rects = drawn.shapes[..at].iter().rev().filter_map(|clipped| match &clipped.shape {
+            Shape::Rect(rect) => Some(rect.clone()),
+            _ => None,
+        });
+        let (edge, fill) = (rects.next().unwrap(), rects.next().unwrap());
+        assert_eq!(edge.rect, fill.rect);
+        [fill, edge]
+    }
+
+    fn with_message(theme: &str) -> TestApp {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.cfg.theme = theme.to_owned();
+        test.wait_for_fonts();
+        test.app.toast("Copied to x.toml".to_owned());
+        two_frames(&mut test);
+        // it has come all the way up
+        age(&mut test, 1.0);
+        test
+    }
+
+    #[test]
+    fn a_message_has_an_edge_where_the_design_has_no_borders() {
+        let mut test = with_message(FLOOD);
+        let [fill, edge] = box_of_message(&mut test);
+        assert_eq!(look().border, 0.0);
+        assert_eq!((edge.stroke.width, edge.stroke_kind), (1.5, StrokeKind::Inside));
+        // inside the box, so it shows wherever the flood stands
+        let duo = look().duo.unwrap();
+        let seen = fill.fill.blend(edge.stroke.color);
+        for ground in [duo.dark, duo.light] {
+            assert!(color::contrast(seen, ground) > 1.5, "{seen:?} on {ground:?}");
+        }
+        age(&mut test, 2.3);
+        let [_, leaving] = box_of_message(&mut test);
+        assert!(leaving.stroke.color.a() < edge.stroke.color.a(), "it goes with the message");
+    }
+
+    #[test]
+    fn a_message_in_glass_has_the_edge_it_had() {
+        let mut test = with_message(GLASS);
+        let [_, edge] = box_of_message(&mut test);
+        let l = look();
+        assert_eq!((edge.stroke.width, edge.stroke.color), (l.border, color::with_alpha(l.text, 26)));
+        assert_eq!(edge.stroke_kind, StrokeKind::Inside);
     }
 
     #[test]
