@@ -618,7 +618,7 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 
 - It starts two seconds after a song, so skipping through songs loads nothing. It also waits until the music itself is loaded well ahead, and stops as soon as the music needs the connection. A song whose file has already arrived is finished all the same.
 - Until the waveform is there, the part you have not heard is a thin line, or on *Queue* a plain block. It stays that way for songs longer than 20 minutes, and if TIDAL refuses the request.
-- Downloaded songs are read from disk. Offline, only those have a waveform ahead of the music.
+- Downloaded songs are read from disk. Offline, only those have a waveform ahead of the music. The same goes for *Data saver* as the streaming quality, unless *Lyrics from LRCLIB, word by word* is on, because the words need the waveform.
 - Each song is drawn by its own loudness, so a quiet song uses the height as well as a loud one.
 - Oxytide keeps the waveforms of up to 200 songs until you quit.
 

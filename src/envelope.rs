@@ -679,6 +679,12 @@ impl Waveforms {
         self.loader.stop();
     }
 
+    pub fn stop_fetching(&mut self) {
+        if !self.is_local && !self.loader.has_arrived() {
+            self.stop();
+        }
+    }
+
     /// Playback needs the connection. If it `ran_short`, that counts against the song. A load that has its file
     /// takes nothing from it any more and goes on.
     pub fn give_way(&mut self, ran_short: bool) {
