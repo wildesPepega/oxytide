@@ -1,7 +1,5 @@
 # Mix, Automatic Transitions: Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** A third choice next to *Gapless* and *Crossfade*, *Mix*, that picks the place, the length
 and the kind of the transition from the two songs.
 
@@ -16,18 +14,18 @@ new one takes over.
 **Spec:** `docs/superpowers/specs/2026-12-28-mix-design.md`, approved by the user. It is the authority;
 this plan is an argument for how to get there. Only its first pull request is built here.
 
-## Tasks, models and order
+## Tasks and order
 
-| Task | What | Model, effort | Needs |
-|------|------|---------------|-------|
-| 1 | Shared types, tempo and key of a track | sonnet, high | |
-| 2 | `beat.rs`: the shape of a song | opus, high | 1 |
-| 3 | `transition.rs`: which transition, and where | opus, high | 1, 2 |
-| 4 | Stretching in the decoder thread | opus, high | 1 |
-| 5 | The mixer plays a `Mix` | opus, high | 1 |
-| 6 | The engine plans, hands over and seeks | opus, high | 4, 5 |
-| 7 | The app: analysis, planning, setting, texts | opus, high | 3, 6 |
-| 8 | 50 songs, test version, measurements | team lead | 7 |
+| Task | What | Needs |
+|------|------|-------|
+| 1 | Shared types, tempo and key of a track | |
+| 2 | `beat.rs`: the shape of a song | 1 |
+| 3 | `transition.rs`: which transition, and where | 1, 2 |
+| 4 | Stretching in the decoder thread | 1 |
+| 5 | The mixer plays a `Mix` | 1 |
+| 6 | The engine plans, hands over and seeks | 4, 5 |
+| 7 | The app: analysis, planning, setting, texts | 3, 6 |
+| 8 | 50 songs, test version, measurements | 7 |
 
 Two worktrees after task 1: 2 and 3 in the first, 4, 5 and 6 in the second. They touch different
 files, except `transition.rs`, which only task 3 changes after task 1. Both meet before task 7.
@@ -47,7 +45,8 @@ files, except `transition.rs`, which only task 3 changes after task 1. Both meet
 - Tests use generated sounds. No music goes into the repository. No task contacts TIDAL or uses the
   user's account; the two ignored live tests are run by the team lead.
 - Code comments: none by default. English everywhere. No attribution to any tool.
-- Every task ends with `~/.cache/scratch/suite.sh <worktree>`, all green, the output read.
+- Every task ends with the whole suite, the check without default features and clippy, all green, the
+  output read.
 - **Commits:** signed, one per task, subject as named. The signing key is locked while the user is
   away. Then a task ends with `git add -A && git write-tree`, and its report names the tree. Reviews
   read `git diff <tree before> <tree after>`. The team lead turns the trees into signed commits later.
@@ -604,5 +603,5 @@ AudioEv::Started { /* as before; with a mix, `start` is where the new song is at
 - [ ] CPU of the app while a song plays, during an overlap and with *Gapless*, against the commit before.
 - [ ] A test version for the user with a private copy of the settings, and a list of ten pairs from the 50:
   two for each kind. The user listens. What they dislike is changed before the pull request.
-- [ ] Final review of the whole branch by a fresh agent (opus, xhigh), findings fixed in one pass.
+- [ ] Final review of the whole branch by somebody who has not built it, findings fixed in one pass.
 - [ ] Signed commits, pull request. Merging only when the user says so.

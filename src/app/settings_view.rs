@@ -226,7 +226,7 @@ impl App {
                 TransitionMode::Crossfade => (1, "The last seconds of a song fade into the next one.", Some("How long the two songs overlap.")),
                 TransitionMode::Mix => (
                     2,
-                    "Songs change like in a DJ set: on the beat where the tempo allows it. Quiet endings may be cut short, and both songs play at one sample rate.",
+                    "Songs change like in a DJ set: on the beat where the tempo allows it. Quiet endings may be cut short, and both songs play at one sample rate. To find the beat, Oxytide loads a small version of the current and the next song (about 3 MB each). With Data saver, only downloaded songs are mixed and the others crossfade.",
                     Some("How long two songs overlap where Mix finds no beat."),
                 ),
             };
@@ -549,7 +549,7 @@ impl App {
 
         section(ui, "Timeline", |ui| {
             let mut is_on = self.cfg.whole_waveform;
-            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words. Only in designs with a timeline.";
+            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words, and with Mix between songs to find the beat. Only in designs with a timeline.";
             if switch_row(ui, &mut is_on, "Waveform of the whole song", help) {
                 self.cfg.whole_waveform = is_on;
                 self.touch();

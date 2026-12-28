@@ -133,7 +133,6 @@ impl Mixing {
         }
     }
 
-    /// How fast the current song runs at `place`.
     pub fn speed(&self, place: f64) -> f64 {
         self.came_in.map_or(1.0, |mix| mix.tempo.at(mix.tempo.heard(place - mix.enter)))
     }
@@ -200,7 +199,6 @@ impl Mixing {
 }
 
 impl App {
-    /// How the preloaded song follows.
     fn follow(&self) -> Follow {
         if self.cfg.transition().mode != TransitionMode::Mix {
             return Follow::AsSet;
@@ -466,7 +464,6 @@ impl App {
     }
 }
 
-/// The next song of the same album.
 fn follows_on_album(old: &Track, new: &Track) -> bool {
     let album = |song: &Track| song.album.as_ref().map(|album| album.id).filter(|id| *id != 0);
     let is_next = old.track_number.zip(new.track_number).is_some_and(|(old, new)| new == old + 1);
@@ -1386,7 +1383,7 @@ mod tests {
                 (test.app.settings_open, test.app.settings_tab) = (true, crate::app::SettingsTab::Playback);
                 test.frame(vec![]);
                 for (label, mode, help) in [
-                    ("Mix", TransitionMode::Mix, "Songs change like in a DJ set: on the beat where the tempo allows it. Quiet endings may be cut short, and both songs play at one sample rate."),
+                    ("Mix", TransitionMode::Mix, "Songs change like in a DJ set: on the beat where the tempo allows it. Quiet endings may be cut short, and both songs play at one sample rate. To find the beat, Oxytide loads a small version of the current and the next song (about 3 MB each). With Data saver, only downloaded songs are mixed and the others crossfade."),
                     ("Crossfade", TransitionMode::Crossfade, "The last seconds of a song fade into the next one."),
                     ("Gapless", TransitionMode::Off, "The next song starts without a pause as soon as the current one ends."),
                 ] {

@@ -614,7 +614,7 @@ With *Motion* set to *Calm* in the settings, the front is straight, the blocks o
 
 *Cover moves with the music* in the settings lays the cover of a `relief` flat for good, as in a pause. The covers beside it, the timeline and the lyrics go on as before. The switch is there only if the theme has a `relief`.
 
-The timeline shows the waveform of the whole song, also of songs you have never heard. For that, Oxytide loads the current song and the next one a second time in the lowest quality, about 3 MB each, measures how loud they are and throws the audio away. This happens in any view with a `timeline`, but only while you can see it:
+The timeline shows the waveform of the whole song, also of songs you have never heard. For that, Oxytide loads the current song and the next one a second time in the lowest quality, about 3 MB each, measures how loud they are and throws the audio away. This happens in any view with a `timeline`, but only while you can see it. (With *Mix* between songs it always happens, because Mix needs the beat of both songs.)
 
 - It starts two seconds after a song, so skipping through songs loads nothing. It also waits until the music itself is loaded well ahead, and stops as soon as the music needs the connection. A song whose file has already arrived is finished all the same.
 - Until the waveform is there, the part you have not heard is a thin line, or on *Queue* a plain block. It stays that way for songs longer than 20 minutes, and if TIDAL refuses the request.
@@ -622,7 +622,7 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 - Each song is drawn by its own loudness, so a quiet song uses the height as well as a loud one.
 - Oxytide keeps the waveforms of up to 200 songs until you quit.
 
-*Settings → Appearance → Waveform of the whole song* switches the loading off, unless *Lyrics from LRCLIB, word by word* is on. The waveform then builds up while the song plays.
+*Settings → Appearance → Waveform of the whole song* switches the loading off, unless *Lyrics from LRCLIB, word by word* or *Mix* between songs is on. The waveform then builds up while the song plays.
 
 #### Lyrics word by word
 

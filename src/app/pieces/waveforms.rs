@@ -7,6 +7,7 @@ use crate::model::{StreamInfo, Track};
 use crate::nav::Nav;
 use crate::net::Cmd;
 use crate::timeline::Level;
+use crate::transition::TransitionMode;
 
 /// The song whose waveform is next.
 struct Turn {
@@ -26,7 +27,9 @@ impl App {
         self.envelopes.set_playing(current);
         self.waveforms.follow(current.filter(|_| self.loading.is_none()));
         let arrived = self.waveforms.take_arrived();
-        if !self.is_waveform_needed() && !self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.lacks_shape(song.id)) {
+        let is_mix = self.cfg.transition().mode == TransitionMode::Mix;
+        let lacks_shapes = is_mix && self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.lacks_shape(song.id));
+        if !lacks_shapes && !self.is_waveform_needed() {
             self.waveforms.stop();
             return;
         }
@@ -1204,7 +1207,7 @@ pub mod tests {
             test.window.y = 3000.0;
             let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
             assert!(drawn.contains("about 3 MB each"));
-            assert!(drawn.contains("With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words."));
+            assert!(drawn.contains("With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words, and with Mix between songs to find the beat."));
             let row = drawn.texts("Waveform of the whole song")[0].center();
             test.click(row);
             assert!(!test.app.cfg.whole_waveform);

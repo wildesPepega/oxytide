@@ -144,7 +144,6 @@ impl Slot {
         self.ring.slots() >= 2
     }
 
-    /// The next frame, if there is one.
     fn pull(&mut self) -> Option<[f32; 2]> {
         if !self.has_frame() {
             return None;
