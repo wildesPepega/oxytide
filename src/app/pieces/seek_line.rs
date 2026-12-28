@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::model::format_duration;
 use crate::theme::layout::{Cell, Placed, What};
 use crate::theme::look;
-use crate::theme::parts::{Options, SeekStyle};
+use crate::theme::parts::{Options, Piece, SeekStyle};
 use crate::ui;
 
 pub(super) const ROOM: f32 = 24.0;
@@ -42,12 +42,20 @@ pub struct LateLine {
     color: Color32,
 }
 
+fn is_line(piece: &Piece) -> bool {
+    piece.options == Options::Seek { style: SeekStyle::Line }
+}
+
+pub(super) fn has_line(placed: &[Placed]) -> bool {
+    placed.iter().any(|placed| matches!(&placed.cell.what, What::Piece(piece) if is_line(piece)))
+}
+
 /// Whether a seek line in `cell` lies at the height of another one of these `cells`.
 pub(super) fn crosses_a_neighbour(cell: &Cell, cells: &[Cell], placed: &[Placed]) -> bool {
     fn any_line(cell: &Cell, test: &dyn Fn(&Cell) -> bool) -> bool {
         match &cell.what {
             What::Group(inner, _) => inner.cells.iter().any(|cell| any_line(cell, test)),
-            What::Piece(piece) => piece.options == Options::Seek { style: SeekStyle::Line } && test(cell),
+            What::Piece(piece) => is_line(piece) && test(cell),
         }
     }
     any_line(cell, &|line| {
@@ -145,6 +153,7 @@ mod tests {
     use eframe::egui::{vec2, Event, Key, Modifiers, PointerButton, Shape, TouchDeviceId, TouchId, TouchPhase};
 
     use super::super::player::tests::{button, let_go, move_to, press, seeks, watched_flood, TENTH};
+    use super::super::shrink::tests::{listed, scroll};
     use super::super::tests::{flood, place, themed, WINDOW};
     use super::*;
     use crate::app::test_app::{song, Drawn, TestApp};
@@ -515,6 +524,51 @@ mod tests {
         test.frame(vec![touch(TouchPhase::End), button(pos, PointerButton::Primary, false), Event::PointerGone]);
         frames(&mut test, 2);
         assert_eq!((seeks(&asked), test.app.scrubbing), (vec![], false));
+    }
+
+    /// How many texts are underlined in the cell `name` with the pointer on its text, after the pointer's look
+    /// was checked.
+    fn underlined(test: &mut TestApp, name: &str) -> usize {
+        let pointer = place(test, name).left_center() + vec2(12.0, 0.0);
+        let drawn = point(test, pointer);
+        // It may have moved.
+        let cell = place(test, name);
+        assert_eq!(drawn.cursor, CursorIcon::PointingHand, "{name}");
+        let is_in_it = |points: &[Pos2; 2]| points[0].y == points[1].y && points[1].x - points[0].x > 12.0 && points.iter().all(|end| cell.expand(1.0).contains(*end));
+        drawn.shapes.iter().filter(|clipped| matches!(&clipped.shape, Shape::LineSegment { points, .. } if is_in_it(points))).count()
+    }
+
+    #[test]
+    fn a_fitted_title_is_not_underlined_where_there_is_a_line() {
+        for window in [WINDOW, vec2(860.0, 640.0)] {
+            let mut test = listed(window, 40);
+            assert_eq!([underlined(&mut test, "title"), underlined(&mut test, "artist")], [0, 1], "{window:?}");
+            let large = place(&test, "title").height();
+            scroll(&mut test, 100.0);
+            assert_eq!(underlined(&mut test, "title"), 0, "{window:?}, on the way");
+            let height = place(&test, "title").height();
+            assert!(height < large && height > large / 2.0, "{height} of {large}");
+            frames(&mut test, 64);
+            assert!(place(&test, "title").height() < large / 2.0);
+            assert_eq!(underlined(&mut test, "title"), 0, "{window:?}, small");
+            let title = place(&test, "title").left_center() + vec2(12.0, 0.0);
+            test.click(title);
+            assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("Album 2"));
+        }
+    }
+
+    #[test]
+    fn other_titles_are_underlined_as_before() {
+        for (size, style, expected) in [("\"fit\"", "line", 0), ("\"fit\"", "bar", 1), ("40", "line", 1), ("40", "bar", 1)] {
+            let mut test = themed(&format!(
+                "columns = [\"1fr\", \"1fr\"]\nrows = [\"1fr\", \"44\", \"60\", \"80\", \"24\"]\nlayout = \"\"\"\ncontent content\nsettings settings\ncontrols controls\ntitle title\nfoot foot\n\"\"\"\n\
+                 [main.title]\nsize = {size}\n[main.foot]\nlayout = \"seek\"\n[main.seek]\nstyle = \"{style}\""
+            ));
+            assert_eq!(underlined(&mut test, "title"), expected, "{size}, {style}");
+        }
+        let mut glass = TestApp::new(WINDOW);
+        glass.frame(vec![]);
+        assert_eq!(underlined(&mut glass, "title"), 1);
     }
 
     #[test]

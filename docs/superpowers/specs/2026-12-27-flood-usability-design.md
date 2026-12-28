@@ -123,6 +123,8 @@ away from the edges of the window.
   is the arrow to both sides. Over a free spot it stays the hand, because a
   click there opens something. Over the title and the artists it stays the
   hand too.
+- In a drawing with a line, a title with `size = "fit"` is not underlined under
+  the pointer, because that would look like a second seek line.
 - Arrow keys seek as before. The line does not take the keyboard focus.
 - In a jam the line follows the same rule as the classic bar: who may seek
   there may seek here.

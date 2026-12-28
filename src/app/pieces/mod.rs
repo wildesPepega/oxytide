@@ -531,15 +531,16 @@ impl App {
                         self.cover3d.mirrored = mirror(around.ground, self.cover_ends).strength;
                     }
                     let opens = around.click == Some(Click::Detail) && around.hovered;
+                    let has_seek_line = seek_line::has_line(around.placed);
                     if matches!(piece.element, Element::Title | Element::Artist | Element::Status) {
                         self.song_links_now.push(rect);
                     }
                     with_look(element_look(piece.style.color, around.ground_at(rect)), || {
                         ui::use_look(&mut child);
                         if let Some((smaller, (room, _, transform))) = smaller.as_ref().zip(place) {
-                            shrink::transformed(&mut child, transform, |ui| self.draw_piece(ui, &cell.name, &smaller.piece, room, opens));
+                            shrink::transformed(&mut child, transform, |ui| self.draw_piece(ui, &cell.name, &smaller.piece, room, opens, has_seek_line));
                         } else {
-                            self.draw_piece(&mut child, &cell.name, piece, rect, opens);
+                            self.draw_piece(&mut child, &cell.name, piece, rect, opens, has_seek_line);
                         }
                     });
                 }
@@ -573,7 +574,7 @@ impl App {
     }
 
     /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
-    fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool) {
+    fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool, has_seek_line: bool) {
         match (&piece.element, &piece.options) {
             (Element::Content, Options::Content(rows)) => {
                 self.name_size = piece.style.size.map(|_| points(piece));
@@ -588,7 +589,7 @@ impl App {
             (Element::Relief, _) => self.piece_relief(ui, piece, cell),
             (Element::Timeline, _) => self.piece_timeline(ui),
             (Element::Levels, _) => self.piece_levels(ui),
-            (Element::Title, _) => self.piece_title(ui, piece),
+            (Element::Title, _) => self.piece_title(ui, piece, has_seek_line),
             (Element::Artist, _) => self.piece_artist(ui, piece),
             (Element::Time, _) => {
                 let room = inside(cell, &piece.style.padding, ui.ctx().screen_rect().size());

@@ -100,10 +100,12 @@ impl App {
         self.styled(ui, self.title(), piece, None)
     }
 
-    pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece) {
+    pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece, has_seek_line: bool) {
         let title = self.title_text(ui, piece);
         let track = self.current.as_ref().filter(|_| self.pointed.is_none());
-        let (link, album) = title_link(ui, title, track);
+        // The line below so large a title would look like a second seek line.
+        let underlines = !(has_seek_line && is_fitted(piece));
+        let (link, album) = title_link(ui, title, track, underlines);
         self.wants.extend(album.map(Want::Album));
         self.song_menu(&link);
     }

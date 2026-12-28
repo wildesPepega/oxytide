@@ -6371,14 +6371,14 @@ fn underline(ui: &egui::Ui, rect: egui::Rect) {
 }
 
 /// A song's title as a link to its album; also returns the album when it was clicked.
-fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>) -> (egui::Response, Option<Album>) {
+fn title_link(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, track: Option<&Track>, underlines: bool) -> (egui::Response, Option<Album>) {
     let label = egui::Label::new(title).truncate();
     let Some(album) = track.and_then(album_of) else {
         return (ui.add(label), None);
     };
     let resp = ui.add(label.sense(egui::Sense::click()));
     pointer_on_hover(&resp);
-    if resp.hovered() {
+    if underlines && resp.hovered() {
         underline(ui, resp.rect);
     }
     let clicked = resp.clicked();
@@ -8701,7 +8701,7 @@ mod tests {
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0))), events, ..Default::default() };
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track)).1);
+                        opened = opened.take().or(title_link(ui, RichText::new(&track.title).size(15.0), Some(track), true).1);
                     });
                 });
             }
