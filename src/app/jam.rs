@@ -374,7 +374,7 @@ impl App {
     }
 
     /// The entry at a place of the window's queue (which is the room's).
-    fn jam_entry_at(&self, idx: usize) -> Option<EntryId> {
+    pub(super) fn jam_entry_at(&self, idx: usize) -> Option<EntryId> {
         self.jam.as_ref()?.room.queue.get(idx).map(|e| e.id)
     }
 
@@ -737,7 +737,7 @@ impl App {
         }
     }
 
-    fn jam_room(&mut self, room: Arc<Room>, clock: ClockView) {
+    pub(super) fn jam_room(&mut self, room: Arc<Room>, clock: ClockView) {
         let Some(state) = &mut self.jam else { return };
         state.room = room;
         state.clock = clock;

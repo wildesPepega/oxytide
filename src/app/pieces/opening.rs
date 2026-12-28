@@ -1096,6 +1096,17 @@ mod tests {
     }
 
     #[test]
+    fn the_queue_button_turns_a_closing_view_back_to_the_queue_level() {
+        let mut test = open();
+        halfway(&mut test, 0.5);
+        assert!(test.app.stage.opening.keeps_detail(), "it still closes");
+        test.app.carry_out(super::super::Want::Queue);
+        to_the_end(&mut test);
+        frames(&mut test, 60);
+        assert!(test.app.now_open && test.app.is_on_queue_level());
+    }
+
+    #[test]
     fn another_page_ends_an_opening_that_is_turned_back() {
         type Choose = fn(&mut TestApp);
         let choices: [(&str, Choose, bool); 4] = [

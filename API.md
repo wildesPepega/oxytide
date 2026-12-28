@@ -213,7 +213,7 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 | `seek` | both | | The seek bar with its times, 20 high |
 | `lyrics` | both | `style` | The lyrics |
 | `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, plus its `padding`, and takes no room in an `auto` column while it is closed. |
-| `relief` | detail | | The cover as a field of blocks that move with the music. A click on it plays or pauses. See [Relief and timeline](#relief-and-timeline). |
+| `relief` | detail | | The cover as a field of blocks that move with the music. A click on it plays or pauses. On *Queue* it is a row of covers that plays and removes the songs of the queue. See [Relief and timeline](#relief-and-timeline). |
 | `timeline` | detail | `playhead` | The waveforms of the songs in the queue on one time axis, with the lyrics. A click or a drag seeks. It needs `levels` in the same drawing. |
 | `levels` | detail | | The switch between *Queue*, *Song* and *Lyrics* for the zoom of the `timeline`, 38 high. It suits an `auto` column. |
 | `tabs` | detail | `style` | The switch between lyrics and credits. In a view with `levels`, the lyrics are called *Text*. |
@@ -486,7 +486,7 @@ a "timeline" needs "levels" in the same drawing
 "playhead" must be a share of the width from "20%" to "50%", such as "34%"
 ```
 
-The `relief`'s cover takes clicks, and the `timeline` takes clicks, drags and the wheel. `click` and `drag` of a group around them do nothing there.
+The `relief`'s cover takes clicks, and on *Queue* its row of covers takes clicks, drags and a sideways wheel across the whole width of the window. The `timeline` takes clicks, drags and the wheel. `click` and `drag` of a group around them do nothing there.
 
 #### Where the relief stands
 
@@ -496,7 +496,7 @@ So give a `relief` the whole width, with other elements only above and below. In
 
 The cover stays below the top of its area. In a window that is too low for it, it moves down, gets smaller and its blocks rise less.
 
-The relief is made from the still cover. Animated covers stand still in a view with a relief, unless a `cover` with `effects` or a background made from the cover shows them. A card or driver without OpenGL 3.3 or OpenGL ES 3.0 shows the flat cover instead.
+The relief is made from the still cover. Animated covers stand still in a view with a relief, unless a `cover` with `effects` or a background made from the cover shows them. A card or driver without OpenGL 3.3 or OpenGL ES 3.0 shows the flat cover instead, and flat covers on *Queue*.
 
 #### The timeline
 
@@ -504,6 +504,7 @@ The relief is made from the still cover. Animated covers stand still in a view w
 - The playhead, the time beside it and the titles on *Queue* can reach up to 24 points above and below the area.
 - Where only padding lies left or right of it, the timeline draws to the window's edge. A `background` on the timeline, or on a group around it, ends it there.
 - On *Queue* the row of songs starts and ends at least 3.2 % of the window's width from its edges. Padding that is already there counts towards that.
+- *Clear* stands at the right end of that row, above the waveform. When no song is to come, "No more tracks in the queue." stands behind the current song, or in place of *Clear* if there is no room.
 - Titles that do not fit are cut with "…". A title with room for fewer than three letters is left out.
 - With `recipe = "duo"` the current song is `light` and the others are `mid`. With `"glass"` they are `accent` and `text_dim`.
 
@@ -522,10 +523,13 @@ The timeline has three zoom levels:
 | *Lyrics* | A few seconds, with the lyrics in the waveform | Stays at 34 % of the width |
 
 - The view opens on *Lyrics* if the song has timed lyrics, otherwise on *Song*. This is decided again at each new song until you pick a level, which then stays while the view is open. Without timed lyrics *Lyrics* is greyed out.
-- The mouse wheel over the timeline zooms between the levels, and turning it up zooms in. With Ctrl, Shift or Alt held, or turned sideways, it does nothing.
+- The mouse wheel over the timeline zooms between the levels, and turning it up zooms in. With Ctrl or Alt held it does nothing. Turned sideways, or with Shift held, it moves the row on *Queue*.
 - A click on the waveform jumps there. A click on another song plays it from that place. In a jam, the jump is for everyone.
 - Dragging goes through the queue, and the music jumps when you let go. On *Song* and *Lyrics* you pull the waveform along under the playhead. On *Queue* the playhead follows the mouse. Esc during a drag gives it up.
-- A click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
+- On *Queue* a click on a cover plays its song, and a click on the current one pauses. Pointing at another cover shows the title, the artist, in a jam who added the song, and a button that removes it. A double-click plays the song too. The covers close up after a removal, so a click at the same place can remove the next song, but plays or pauses nothing until the pointer has moved. *Clear* removes every song to come.
+- Dragging the covers on *Queue* moves the row, as far as the 150th song to come. It stays there for four seconds after the pointer last moved over the view, then glides back.
+- The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. *Queue* in the "…" menu does the same. From the keyboard both open the queue in the drawer, where Tab reaches every song.
+- On *Song* and *Lyrics* a click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
 - The keys are the same as everywhere. Esc or F closes the view, and no key picks a level.
 - *Settings* in the "…" menu leads to the settings, Home, *Playlists* and *Search*. In windows narrower than 900 points, *Text* and *Credits* are in that menu too, and below 640 the artist is left out.
 - To open the view, click the player at the bottom or the cover, press F, or pick *Full-screen player* in the "…" menu. The close button, Esc and F close it, also while it is still opening.
@@ -571,7 +575,8 @@ It does not:
 
 - light up single words in the lyrics column or in the *Text* drawer. They show lines.
 - load the waveforms of songs further back in the queue than the next one. On *Queue* they are plain blocks, unless you have heard or downloaded them.
-- move the row on *Queue*. Only the cover of the current song takes a click.
+- change the order of the songs on *Queue*.
+- remove a song on *Queue* from the keyboard. Tab, Enter and Space play the songs in view and press *Clear*.
 - play animated covers.
 
 ### What a design leaves out
@@ -583,7 +588,7 @@ A design does not need a place for everything. The functions that it leaves out,
 | `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
 | `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. |
 | `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home and *Playlists* unless the view has a `home`, and to *Search* unless it has a `search`. |
-| `queue` | The queue button opens a drawer, also for the jam. |
+| `queue` | If the detail view has a `timeline` and a `relief` with room for the covers of *Queue* in that window, the queue button opens it on *Queue*. The covers need about 22 points of the relief's own area around the height where they stand, and a timeline at least 180 wide and 16 high. Otherwise, without a song, or pressed from the keyboard, it opens a drawer. The jam always opens in the drawer. |
 | `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
 | `levels`, if it has no room | The mouse wheel over the `timeline` |
 | `close` | A tile in the top right corner |

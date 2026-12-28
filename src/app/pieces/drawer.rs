@@ -294,6 +294,19 @@ mod tests {
         Some(pos2(scene.area.left() + test.app.stage.view.x_of(time, &scene.now, scene.zooms), scene.area.center().y))
     }
 
+    /// The cover of this song on the queue level, if that is what stands in for the queue.
+    fn on_queue_level(test: &mut TestApp, id: u64) -> Option<Pos2> {
+        if !test.app.now_open {
+            return None;
+        }
+        assert_eq!(test.app.drawer, None);
+        test.step = 1.0 / 60.0;
+        for _ in 0..400 {
+            test.frame(vec![]);
+        }
+        test.app.stage.drawn.iter().find(|(own, _)| *own == id).map(|(_, cover)| cover.center)
+    }
+
     /// What it is, and how the app gets there. The answer is whether it did.
     type Function = (&'static str, fn(&mut TestApp) -> bool);
 
@@ -427,18 +440,26 @@ mod tests {
         }),
         ("a song in the queue", |test| {
             more(test, "Queue");
-            choose(test, "Song 4");
+            match on_queue_level(test, 4) {
+                Some(cover) => test.click(cover),
+                None => choose(test, "Song 4"),
+            };
             test.app.queue_index == 3
         }),
         ("a song less in the queue", |test| {
-            let row = only(&more(test, "Queue"), "Song 3").center();
-            test.frame(vec![Event::PointerMoved(row)]);
-            choose(test, icons::X);
+            let drawn = more(test, "Queue");
+            let song = on_queue_level(test, 3).unwrap_or_else(|| only(&drawn, "Song 3").center());
+            test.frame(vec![Event::PointerMoved(song)]);
+            let button = *settled(test).texts(icons::X).last().unwrap();
+            test.click(button.center());
             test.app.queue.iter().all(|track| track.id != 3) && test.app.queue.len() == 3
         }),
         ("an empty queue", |test| {
             more(test, "Queue");
-            choose(test, "Clear");
+            on_queue_level(test, 2);
+            let clear = *settled(test).texts("Clear").last().unwrap();
+            test.click(clear.center());
+            settled(test);
             test.app.upcoming().is_empty()
         }),
         ("like", |test| {

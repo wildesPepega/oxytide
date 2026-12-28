@@ -349,9 +349,11 @@ impl App {
                     self.volume_slider(ui, slider_w, true);
                 }
                 Button::Queue => {
-                    let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) } else { self.queue_open };
-                    if flat_button(ui, Icon::Queue, is_open).on_hover_text("Queue").clicked() {
-                        self.wants.push(Want::Queue);
+                    let is_level = || self.has_queue_level() && self.is_on_queue_level();
+                    let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) || is_level() } else { self.queue_open };
+                    let resp = flat_button(ui, Icon::Queue, is_open).on_hover_text("Queue");
+                    if resp.clicked() {
+                        self.wants.push(self.queue_want(&resp));
                     }
                 }
             }

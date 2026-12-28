@@ -17,9 +17,6 @@ use crate::theme::{look, window_ground};
 use crate::timeline::TOUCHABLE_FAR;
 use crate::ui;
 
-/// Songs in the row that are narrower than this have no cover, in points.
-const SMALLEST: f32 = 2.0;
-
 fn has_relief(view: &View, width: f32) -> bool {
     has(view.drawing(width), &|piece| piece.element == Element::Relief)
 }
@@ -87,8 +84,14 @@ impl App {
         self.load_cover(Rect::from_center_size(risen.center, Vec2::splat(risen.size)));
         let picture = self.relief_picture(&ctx, &track);
         let rung = self.stage.ladder.rung().filter(|_| self.stage.painter.state() != State::Failed);
-        let (Some(picture), Some(rung)) = (picture, rung) else {
+        let is_row = scene.far > TOUCHABLE_FAR;
+        let Some(rung) = rung.filter(|_| is_row || picture.is_some()) else {
             self.stage.lie_flat(&track, goal);
+            if is_row {
+                let covers = self.queue_covers(ui, &scene, None);
+                Self::paint_flat(ui, &covers);
+                return self.paint_remover(ui);
+            }
             self.piece_cover(ui, piece, false, false);
             return self.click_relief(ui, ui.max_rect(), track.id);
         };
@@ -112,7 +115,10 @@ impl App {
         }
 
         (scene.focus, scene.mouse) = (self.stage.focus, self.stage.mouse);
-        let covers = self.place_covers(ui, &scene, rung, (&track, picture));
+        let covers = match picture.filter(|_| !is_row) {
+            Some(picture) => self.place_covers(ui, &scene, rung, (&track, picture)),
+            None => self.queue_covers(ui, &scene, Some(rung)),
+        };
         let middle = Pos2::new(screen.center().x, risen.center.y);
         let half = covers.iter().fold(Vec2::splat(1.0), |half, (cover, _)| {
             let bounds = cover.bounds();
@@ -121,6 +127,9 @@ impl App {
         let (rings, bands) = (relief::rings(&self.pulse, goal.amount), relief::bands(&self.pulse, goal.amount));
         self.stage.painter.paint(ui.painter(), Rect::from_center_size(middle, half * 2.0), Frame { covers, rings, bands, rung, time, opacity: ui.opacity() });
         self.stage.is_painted = true;
+        if is_row {
+            self.paint_remover(ui);
+        }
     }
 
     /// All that can be seen, the `current` one last and with its click.
@@ -128,21 +137,14 @@ impl App {
         let mut covers = Vec::new();
         #[cfg(test)]
         self.stage.drawn.clear();
-        // A song on its way out has no place in the row.
-        let is_row = scene.far > TOUCHABLE_FAR;
         for away in self.stage.places() {
             let song = if away == 0 {
                 Some(current.0)
-            } else if is_row {
-                self.neighbour(away)
             } else {
                 self.stage.passing(away).or_else(|| self.neighbour(away).filter(|song| !self.stage.is_passing(song.id)))
             };
             let Some(song) = song.cloned() else { continue };
             let on_axis = self.stage.on_axis(away, song.id);
-            if is_row && on_axis.is_none_or(|(_, width)| width < SMALLEST) {
-                continue;
-            }
             let cover = relief::cover(scene, away as f32, self.stage.risen(away, song.id), on_axis, rung);
             if away == 0 {
                 self.click_relief(ui, cover.body(), song.id);
@@ -161,6 +163,7 @@ impl App {
 
     /// Once a frame, whatever has been drawn: the detail view may have been closed.
     pub(in crate::app) fn tidy_stage(&mut self, ctx: &egui::Context) {
+        self.stage.opens_on.take_if(|_| !self.now_open);
         self.tidy_waves(Some(ctx.cumulative_pass_nr()));
         if !std::mem::take(&mut self.stage.is_painted) {
             self.stage.painter.free(&ctx.layer_painter(LayerId::background()));
@@ -187,12 +190,12 @@ impl App {
         self.song_at(self.heard_place()?.checked_add_signed(away as isize)?).map(|(_, song)| song)
     }
 
-    fn loaded_cover(&self, track: &Track) -> Option<String> {
+    pub(super) fn loaded_cover(&self, track: &Track) -> Option<String> {
         [750, COVER_NOW].into_iter().filter_map(|size| track.cover_url(size)).find(|url| self.textures.contains_key(url))
     }
 
     /// One colour for a song that has no cover, `None` for one that is not loaded.
-    fn relief_picture(&mut self, ctx: &egui::Context, track: &Track) -> Option<TextureId> {
+    pub(super) fn relief_picture(&mut self, ctx: &egui::Context, track: &Track) -> Option<TextureId> {
         if track.cover_url(COVER_NOW).is_some() {
             return self.textures.get(&self.loaded_cover(track)?).map(egui::TextureHandle::id);
         }

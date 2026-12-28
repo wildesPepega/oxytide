@@ -366,6 +366,33 @@ impl Cover {
         self.bounds_up_to(block_height(0.5, 0.5, 0.5))
     }
 
+    /// Whether it is seen there, with blocks as high as in [`Self::body`].
+    pub fn contains(&self, at: Pos2) -> bool {
+        let top = block_height(0.5, 0.5, 0.5) * self.rise;
+        let corner = |x: f32, y: f32, z: f32| self.center + self.project([x, y, z]);
+        let around = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let floor = around.map(|(x, y)| corner(x, y, 0.0));
+        let roof = around.map(|(x, y)| corner(x, y, top));
+        let is_in = |face: [Pos2; 4]| {
+            let sides = [0, 1, 2, 3].map(|i| {
+                let (along, to) = (face[(i + 1) % 4] - face[i], at - face[i]);
+                along.x * to.y - along.y * to.x
+            });
+            sides.iter().all(|side| *side > 0.0) || sides.iter().all(|side| *side < 0.0)
+        };
+        let wall = |i: usize| [floor[i], floor[(i + 1) % 4], roof[(i + 1) % 4], roof[i]];
+        is_in(floor) || is_in(roof) || (0..4).any(|i| is_in(wall(i)))
+    }
+
+    /// Where a place on the cover is seen, which goes from -1 to 1. `y` points up.
+    pub fn place(&self, x: f32, y: f32) -> Pos2 {
+        self.center + self.project([x, y, 0.0])
+    }
+
+    pub fn laid_flat(self) -> Self {
+        Self { tilt: 0.0, pitch: 0.0, yaw: 0.0, rise: 0.0, ..self }
+    }
+
     fn bounds_up_to(&self, height: f32) -> Rect {
         let top = height * self.rise;
         let mut bounds = Rect::NOTHING;
@@ -602,6 +629,30 @@ mod tests {
         assert_eq!((short.center, short.blocks), (Pos2::new(900.0, 0.45 * 900.0), 2));
         assert!((short.size - 92.0).abs() < 1e-3 && (short.pitch - 0.85 * 0.84).abs() < 1e-6);
         assert!((cover(&queue, 3.0, 0.0, Some((900.0, 700.0)), Rung::Fine).size - 306.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_cover_is_where_it_is_seen() {
+        let queue = Scene { far: 1.0, closeness: 0.0, ..scene(1440.0, 900.0) };
+        for rise in [0.0, 1.0] {
+            let cover = cover(&queue, 0.0, rise, Some((700.0, 200.0)), Rung::Fine);
+            for (x, y) in [(0.0, 0.0), (0.98, 0.98), (-0.98, 0.98), (0.98, -0.98), (-0.98, -0.98)] {
+                assert!(cover.contains(cover.place(x, y)), "{x}, {y}, risen {rise}");
+            }
+            for (x, y) in [(1.03, 0.0), (0.0, -1.03), (-1.03, 0.0)] {
+                assert!(!cover.contains(cover.place(x, y)) || rise > 0.0, "{x}, {y}");
+            }
+            let body = cover.body();
+            assert!([body.left_top(), body.right_top(), body.left_bottom(), body.right_bottom()].iter().all(|corner| !cover.contains(*corner)));
+            assert_eq!(cover.contains(pos_above(&cover)), rise > 0.0, "its blocks are part of it");
+        }
+        let flat = cover(&queue, 0.0, 1.0, Some((700.0, 200.0)), Rung::Fine).laid_flat();
+        assert!((flat.body().width() - flat.size).abs() < 1e-3 && flat.contains(flat.body().right_top() + Vec2::new(-1.0, 1.0)));
+    }
+
+    /// A little higher than the highest corner of its floor.
+    fn pos_above(cover: &Cover) -> Pos2 {
+        cover.place(1.0, 1.0) - Vec2::new(0.0, 5.0)
     }
 
     #[test]
