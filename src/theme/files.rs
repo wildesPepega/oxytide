@@ -13,7 +13,7 @@ use crate::fsx;
 
 pub const MAX_FILES: usize = 100;
 /// Letters in a name.
-const MAX_NAME: usize = 40;
+pub(super) const MAX_NAME: usize = 40;
 const TOO_LARGE: &str = "the file is larger than 64 KB";
 /// A file's id has no colon, so the two never clash.
 pub const GLASS: &str = "builtin:glass";

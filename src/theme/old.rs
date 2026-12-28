@@ -33,6 +33,8 @@ struct Raw {
     colors: RawColors,
 }
 
+pub(super) const MAX_BYTES: usize = 16 * 1024;
+
 /// A checked theme file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CustomTheme {
@@ -73,7 +75,7 @@ pub(super) fn clip(text: &str, max: usize) -> String {
 }
 
 pub fn parse(id: &str, text: &str) -> Result<CustomTheme, Problem> {
-    if text.len() > 16 * 1024 {
+    if text.len() > MAX_BYTES {
         return Err(Problem::of_file("the file is too big"));
     }
     let reader = Reader::new(text);

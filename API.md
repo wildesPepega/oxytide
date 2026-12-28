@@ -7,6 +7,16 @@ Everything you need to make **themes** for Oxytide and to read what it plays fro
 
 Example themes to copy from are in [`examples/themes/`](examples/themes/).
 
+| File | Kind | What it shows |
+|------|------|---------------|
+| [`board.toml`](examples/themes/board.toml) | Whole design | Fixed colours on light paper, square corners, a large title, a sung line, and drawings for both views and for narrow windows |
+| [`sidecar.toml`](examples/themes/sidecar.toml) | Whole design | The colours of Glass in another arrangement, with the player stacked in a column and a bar that only narrow windows have |
+| [`songbook.toml`](examples/themes/songbook.toml) | Whole design | A light theme that follows the cover, with the lyrics beside the page and the playhead of the timeline in the middle |
+| [`marquee.toml`](examples/themes/marquee.toml) | Whole design | The large type of Flood without a flood, for where Flood looks like Glass, and a detail view with one sung line |
+| [`midnight.toml`](examples/themes/midnight.toml) | Colour theme | An accent, a tint for the glass and a background in cool blue |
+| [`sunset.toml`](examples/themes/sunset.toml) | Colour theme | The same three in warm orange and rose |
+| [`cover-with-blue-fallback.toml`](examples/themes/cover-with-blue-fallback.toml) | Colour theme | `follow_cover`: the colours of the song, and blue when there is nothing to follow |
+
 ---
 
 ## Themes
@@ -97,7 +107,7 @@ layout = "search settings"
 
 It has no `[detail]`, so its full-screen player is the one from Glass, in the colours of this theme. [`examples/themes/board.toml`](examples/themes/board.toml) is a longer example that draws both views.
 
-`name` is required. If `[colors]`, `[fonts]`, `[shape]`, `[main]` or `[detail]` is missing, that whole section comes from Glass. A `[main]` or `[detail]` that is there needs a `layout`. Everything else has a default.
+`name` is required. If `[colors]`, `[shape]`, `[main]` or `[detail]` is missing, that whole section comes from Glass, whichever look Oxytide starts with. To build on Flood, pick Flood and press *Copy this theme*. A missing `[fonts]` is the default font, a missing `[motion]` is `amount = 1`. A `[main]` or `[detail]` that is there needs a `layout`. Everything else has a default.
 
 | Key | What it is |
 |-----|------------|
@@ -112,6 +122,13 @@ It has no `[detail]`, so its full-screen player is the one from Glass, in the co
 | `main` | The main view |
 | `detail` | The detail view, which is the full-screen player |
 
+A `[motion]` section like this one makes the front and the blocks move half as much as in Flood:
+
+```toml
+[motion]
+amount = 0.5
+```
+
 ### The drawing
 
 `layout` is a drawing of the view. Each line is a row and each word is a cell:
@@ -121,6 +138,7 @@ player player player
 page   queue  nav
 ```
 
+- Every row has the same number of cells.
 - A name in neighbouring cells makes one larger area, which has to be a rectangle. A `.` is an empty cell.
 - `columns` and `rows` have one size for each column and row. Without them, all get the same share of the room.
 - A name from the table of [elements](#elements) draws that element. Its options go into a section with its name, such as `[main.title]`.
@@ -162,6 +180,8 @@ A length is a number of points, `vw`, `vh` or `%`. Columns and rows can have all
 | `"auto"` | As large as what is in it |
 | `"auto(cover-large)"` | As large as this one element or group of the same drawing, whatever else is there |
 | `"clamp(280, 42%, 560)"` | The smallest, the wanted and the largest length |
+
+A number can have decimals, such as `12.5` or `"2.5vh"`. It cannot be negative, and the number before `fr` has to be above 0. `clamp()` takes three lengths, the smallest first, then the wanted one, then the largest. Their units can differ. If the first and the last have the same unit, the first cannot be the larger one. With different units they can cross in some window, and then the smallest counts.
 
 `auto` is useful for text, and for things that come and go. An `auto` column with nothing in it takes no room, and neither does the gap beside it. That is how a closed queue disappears. Three rules are easy to miss:
 
@@ -249,7 +269,7 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 
 While the wall of playlists or mixes is open, `title` shows the name of what is under the mouse, and `artist` its number of songs. TIDAL gives no number for a mix, so `artist` shows its description instead, the text below the mix on Home.
 
-The options and their values:
+The options and their values. A list can have each word only once.
 
 | Element | Option | Values | If left out |
 |---------|--------|--------|-------------|
@@ -310,6 +330,13 @@ These keys are only for elements:
 | `gap` | The room between the columns and rows of `[main]` and `[detail]`, from 0 to 64 | `12` |
 | `border` | The width of the lines around cards and controls, from 0 to 8 | `1` |
 
+```toml
+[shape]
+radius = 4
+gap = 8
+border = 1
+```
+
 A view that your file leaves out comes from Glass with the corners, gaps and borders that Glass gives its cards. `radius = 0` therefore leaves the cards and the large cover in the full-screen player round until your file has its own `[detail]`.
 
 ### Colours
@@ -334,6 +361,16 @@ It takes these colours, written with `#`:
 For a light theme, make `dark` the lighter one. It stays a light theme when its colours come from the cover. With `"cover"`, the three colours in the file are used for grey covers, when nothing plays, and when *Match the interface to the cover* is off in the settings.
 
 Each role below can be set in `[colors]` too, either with `#` or as `dark`, `mid` or `light` with an opacity. Each default comes from the three colours and never from another role: after `accent = "mid"`, `accent_dim` is still made from `light`.
+
+```toml
+[colors]
+source = "fixed"          # the cover changes nothing
+recipe = "duo"
+dark = "#14161a"
+mid = "#c08a4e"
+light = "#ece6da"
+accent = "mid"
+```
 
 | Role | What it is for | Default with `duo` |
 |------|----------------|--------------------|
@@ -381,7 +418,7 @@ With `glass`, this happens on every ground that has a colour of your own: one wr
 ```toml
 [fonts]
 text = { family = "Inter-Regular.ttf" }
-strong = { family = "Onest", weight = 700 }
+strong = { family = "Onest", weight = 600 }
 display = { family = "Default" }
 ```
 
@@ -393,7 +430,9 @@ Oxytide comes with two fonts: `"Unbounded"` in the weight 700, and `"Onest"` in 
 | `strong` | Bold text, such as the title of the song |
 | `display` | Headings, and the large title in Glass |
 | `family` | `"Default"`, `"Unbounded"`, `"Onest"`, or the name of a `.ttf` or `.otf` file in the themes folder, without a path. Required for each font. |
-| `weight` | From 1 to 1000, `400` if left out. For the fonts that come with Oxytide, it picks the closest weight there is. It does nothing for a file, so use one file per weight. A variable font is drawn in its default weight. |
+| `weight` | From 1 to 1000, `400` if left out. For the fonts that come with Oxytide, it picks the closest weight there is. It does nothing for `"Default"`, which has one weight, or for a file, so use one file per weight. A variable font is drawn in its default weight. |
+
+`400` is the default for `strong` and `display` too, so `strong = { family = "Onest" }` is not bold. Write the weight, such as `weight = 600`.
 
 A file has to be in the themes folder. A link that leads out of it is refused, so that a theme cannot make Oxytide read other files.
 
@@ -638,7 +677,8 @@ A file with a mistake is listed below the theme picker with the line and the rea
 
 - Mistakes in the TOML, wrong values, and names that are neither an element nor a group
 - Sections and lists that are nested more than 16 levels deep
-- A `format` other than `2`, or no `name`
+- A `format` other than `2`, or no `name`. `format = 3` or higher gives `"format = 3" needs a newer version of Oxytide`.
+- A word that is twice in `buttons` or in a `show`
 - An element in a view that it is not for, or a second `content`, `relief`, `timeline` or `levels`
 - A `timeline` in a drawing without `levels`
 - A group four deep, a ninth narrow drawing, or two narrow drawings with the same `below`
@@ -646,7 +686,7 @@ A file with a mistake is listed below the theme picker with the line and the rea
 - A `[main]` without `content`, without `controls` that have `play`, or without a way to the settings, which is `settings` or a `nav` that shows `"settings"`. This goes for each narrow drawing as well.
 - One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window. This goes for the rows of `rows_scrolled` as well.
 - `rows_scrolled` without `rows`, with another number of entries, or with a changed row that has `fr`, `auto` or `%` in one of the lists
-- More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points or `fr`, or 10,000 `vw`, `vh` or `%`
+- More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points, 100,000 `fr`, or 10,000 `vw`, `vh` or `%`
 - `background = "flood"` in `[detail]`, or without `recipe = "duo"`
 
 **Only a warning:**
@@ -669,6 +709,18 @@ home.activation.oxytideFonts = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
   run install -Dm644 ${./Inter-Regular.ttf} "${config.xdg.configHome}/oxytide/themes/Inter-Regular.ttf"
 '';
 ```
+
+### Before you share a design
+
+A design that looks right in your window can be too tight in another. Try these:
+
+- The smallest window. Make the window as small as it goes, which is 960 × 600, and press Ctrl + Plus until the interface size is 200 %. The settings stop at 150 %. Your design now has 480 × 300 points. Ctrl + 0 goes back to 100 %.
+- A song with a long title.
+- The queue open.
+- The detail view, in a large window and in the smallest one.
+- *Settings → Appearance*. There should be no warnings below the theme picker.
+
+If the design names font files, send them along with the `.toml` file. They go into the same themes folder.
 
 ---
 

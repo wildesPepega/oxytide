@@ -868,11 +868,13 @@ mod tests {
 
     use eframe::egui::{pos2, vec2, Rect, Vec2};
 
-    use super::super::layout::{arrange, Align, Cell, Length, Size, What};
-    use super::super::old;
+    use super::super::files::{MAX_FILES, MAX_NAME};
+    use super::super::layout::{arrange, Align, Cell, Length, Size, What, MAX_TRACKS, MOST_FR, MOST_POINTS, MOST_SHARE};
+    use super::super::reader::MAX_NESTING;
+    use super::super::{fonts, old};
     use super::super::parts::{
         Button, Click, ColorName, ControlsStyle, Drag, Element, Follow, Font, LyricsStyle, NavPart, NavStyle, Note, Options, Piece, Role, Rows, SeekStyle, Style, TabsStyle, TextSize,
-        DEFAULT_SHOW,
+        DEFAULT_BUTTONS, DEFAULT_NOTES, DEFAULT_SHOW, NAME_SIZE, PLAYHEAD_SHARES, TEXT_SIZE,
     };
     use super::*;
 
@@ -2602,9 +2604,94 @@ settings
     }
 
     #[test]
+    fn the_documentation_states_every_limit() {
+        let spelled = |number: usize| {
+            let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+            words.get(number).map_or_else(|| number.to_string(), |word| (*word).to_owned())
+        };
+        let range = |range: RangeInclusive<f32>| format!("from {} to {}", range.start(), range.end());
+        let grouped = |number: f32| {
+            let number = number as u32;
+            if number < 1000 { number.to_string() } else { format!("{},{:03}", number / 1000, number % 1000) }
+        };
+        let [least, most] = [*PLAYHEAD_SHARES.start(), *PLAYHEAD_SHARES.end()].map(|share| (share * 100.0).round());
+
+        let drawing = "### The drawing";
+        let shape = "### Shape";
+        let keys = "### Keys for every element and group";
+        let elements = "### Elements";
+        let problems = "### Problems and limits";
+        // The chapter, a part of the line that is about it, and what that line has to say.
+        let limits = [
+            ("### Where it goes", "theme's id", format!("up to {MAX_NAME} small letters")),
+            (drawing, "Groups", format!("Groups can be {} deep", spelled(MAX_DEPTH))),
+            ("### Small windows", "narrow", format!("A view can have {} of them", spelled(MAX_NARROW))),
+            ("### Large text", "pairs", format!("{} different pairs of font and size above {LARGE_TEXT} points", spelled(MAX_LARGE_SIZES))),
+            (shape, "| `radius`", range(RADIUS)),
+            (shape, "| `gap`", range(GAP)),
+            (shape, "| `border`", range(BORDER)),
+            (keys, "| `radius`", range(RADIUS)),
+            (keys, "| `border`", range(BORDER)),
+            (keys, "| `size`", format!("{} points", range(TEXT_SIZE))),
+            (elements, "| `content` | `size`", format!("{} points", range(NAME_SIZE))),
+            (elements, "| `timeline` | `playhead`", format!("from `\"{least}%\"` to `\"{most}%\"`")),
+            ("### Fonts", "| `weight`", format!("From {} to {}", FONT_WEIGHT.start(), FONT_WEIGHT.end())),
+            ("### Fonts", "cannot be used", format!("files over {} MB", fonts::MAX_BYTES / (1024 * 1024))),
+            (problems, "nested", format!("more than {MAX_NESTING} levels deep")),
+            (problems, "drawing", format!("More than {MAX_TRACKS} columns or rows")),
+            (problems, "drawing", format!("more than {MAX_CELLS} elements or {MAX_CELLS} groups")),
+            (problems, "size above", format!("{} points", grouped(MOST_POINTS))),
+            (problems, "size above", format!("{} `fr`", grouped(MOST_FR))),
+            (problems, "size above", format!("{} `vw`", grouped(MOST_SHARE))),
+            (problems, "**Files:**", format!("a design can be {} KB", MAX_BYTES / 1024)),
+            (problems, "**Files:**", format!("a colour theme {} KB", old::MAX_BYTES / 1024)),
+            (problems, "**Files:**", format!("the first {MAX_FILES} by name")),
+        ];
+        let is_said = |(heading, about, said): &&(&str, &str, String)| {
+            chapter(heading).lines().any(|line| line.contains(about) && line.contains(said.as_str()))
+        };
+        let missing: Vec<_> = limits.iter().filter(|limit| !is_said(limit)).collect();
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    #[test]
+    fn the_documentation_states_the_default_lists() {
+        fn listed<T: Word + PartialEq>(values: &[T]) -> String {
+            let word = |value: &T| T::WORDS.iter().find(|(_, other)| other == value).map(|(word, _)| format!("\"{word}\""));
+            format!("`[{}]`", values.iter().filter_map(word).collect::<Vec<_>>().join(", "))
+        }
+        let defaults = [
+            ("| `controls` | `buttons` |", listed(&DEFAULT_BUTTONS)),
+            ("| `status` | `show` |", listed(&DEFAULT_NOTES)),
+            ("| `nav` | `show` |", listed(&DEFAULT_SHOW)),
+        ];
+        let is_said = |(row, default): &&(&str, String)| {
+            chapter("### Elements").lines().any(|line| line.starts_with(row) && line.ends_with(&format!("| {default} |")))
+        };
+        let missing: Vec<_> = defaults.iter().filter(|default| !is_said(default)).collect();
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    fn documented_toml() -> impl Iterator<Item = &'static str> {
+        DOCUMENTATION.split("\n```toml\n").skip(1).map(|rest| rest.split("\n```").next().unwrap_or(rest))
+    }
+
+    #[test]
+    fn sections_in_the_documentation_stand_alone() {
+        let kinds = ["[colors]", "[fonts]", "[shape]", "[motion]"];
+        let mut found = BTreeSet::new();
+        for block in documented_toml() {
+            let Some(kind) = kinds.into_iter().find(|kind| block.lines().next() == Some(*kind)) else { continue };
+            found.insert(kind);
+            let design = read(&format!("format = 2\nname = \"x\"\n{block}\n")).unwrap_or_else(|problem| panic!("{problem}\n{block}"));
+            assert_eq!(warnings(&design), Vec::<String>::new(), "{block}");
+        }
+        assert_eq!(found, BTreeSet::from(kinds), "a block of each kind");
+    }
+
+    #[test]
     fn the_examples_in_the_documentation_have_no_problems_and_no_warnings() {
-        let blocks = DOCUMENTATION.split("\n```toml\n").skip(1).map(|rest| rest.split("\n```").next().unwrap_or(rest));
-        let complete: Vec<&str> = blocks.filter(|text| text.lines().any(|line| line.starts_with("name = "))).collect();
+        let complete: Vec<&str> = documented_toml().filter(|text| text.lines().any(|line| line.starts_with("name = "))).collect();
         let formats: Vec<bool> = complete.iter().map(|text| text.starts_with("format = 2\n")).collect();
         assert_eq!(formats, [true, true, false], "a whole design, one with a flood and a colour theme");
         for text in complete {
