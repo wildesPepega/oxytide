@@ -73,6 +73,25 @@ impl Painter {
         shared.state = State::Failed;
     }
 
+    /// Makes the shaders, with the window's context current. A frame that is arranged for the flood would come before
+    /// the paint callback finds out that there are none.
+    pub fn prepare(&self, gl: &glow::Context) {
+        let mut shared = lock(&self.0);
+        if shared.state != State::Untried {
+            return;
+        }
+        let _ = check(gl);
+        let made = shared.gpu(gl).map(drop);
+        // SAFETY: the caller has made the context current.
+        unsafe { let_go(gl) };
+        // Whether it can be drawn is only known when it was.
+        let Err(why) = made.and(check(gl)) else { return };
+        if let Some(gpu) = shared.learn(Err(why)) {
+            // SAFETY: as above.
+            unsafe { gpu.delete(gl) };
+        }
+    }
+
     /// Saves what the next flood finds and what it leaves behind, as `before.rgba` and `after.rgba`, and the
     /// page below a moving wall as `page.rgba`.
     #[cfg(debug_assertions)]
@@ -709,13 +728,15 @@ void main() {
 ";
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::cell::Cell;
+    use std::ffi::{c_void, CStr};
     use std::num::NonZeroU32;
 
     use super::*;
 
     /// Something is in the graphics card, for a window of this size.
-    pub fn gpu() -> Gpu {
+    pub(super) fn gpu() -> Gpu {
         let name = NonZeroU32::MIN;
         Gpu {
             made: Vec::new(),
@@ -728,6 +749,96 @@ mod tests {
             page: None,
             edges: glow::NativeTexture(name),
         }
+    }
+
+    /// As much of OpenGL as [`Gpu::new`] needs. What it was asked to do is in [`ASKED`].
+    pub fn driver(version: &'static CStr, compiles: bool) -> glow::Context {
+        ASKED.set(Asked { version, compiles, compiled: 0, programs: 0, bound: [0; 4] });
+        // SAFETY: each function has the signature of the one it stands for, and glow does not call one that is missing.
+        unsafe { glow::Context::from_loader_function(stand_in) }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Asked {
+        version: &'static CStr,
+        compiles: bool,
+        pub compiled: u32,
+        /// Made and not deleted.
+        pub programs: i32,
+        /// The program, the vertices, the buffer and the texture.
+        pub bound: [u32; 4],
+    }
+
+    thread_local! {
+        pub static ASKED: Cell<Asked> = const { Cell::new(Asked { version: c"", compiles: true, compiled: 0, programs: 0, bound: [0; 4] }) };
+    }
+
+    fn note(change: impl FnOnce(&mut Asked)) {
+        let mut asked = ASKED.get();
+        change(&mut asked);
+        ASKED.set(asked);
+    }
+
+    fn stand_in(name: &str) -> *const c_void {
+        extern "system" fn get_string(_: u32) -> *const u8 { ASKED.get().version.as_ptr().cast() }
+        unsafe extern "system" fn get_integer(_: u32, to: *mut i32) { unsafe { *to = 0 } }
+        extern "system" fn get_error() -> u32 { glow::NO_ERROR }
+        extern "system" fn create_program() -> u32 { note(|asked| asked.programs += 1); 1 }
+        extern "system" fn delete_program(_: u32) { note(|asked| asked.programs -= 1) }
+        extern "system" fn create_shader(_: u32) -> u32 { 1 }
+        extern "system" fn shader_source(_: u32, _: i32, _: *const *const u8, _: *const i32) {}
+        extern "system" fn compile_shader(_: u32) { note(|asked| asked.compiled += 1) }
+        unsafe extern "system" fn get_shader(_: u32, what: u32, to: *mut i32) {
+            unsafe { *to = i32::from(what == glow::COMPILE_STATUS && ASKED.get().compiles) }
+        }
+        unsafe extern "system" fn get_program(_: u32, _: u32, to: *mut i32) { unsafe { *to = 1 } }
+        extern "system" fn with_shader(_: u32, _: u32) {}
+        extern "system" fn on_one(_: u32) {}
+        extern "system" fn no_place(_: u32, _: *const u8) -> i32 { -1 }
+        unsafe extern "system" fn generate(_: i32, to: *mut u32) { unsafe { *to = 1 } }
+        extern "system" fn use_program(program: u32) { note(|asked| asked.bound[0] = program) }
+        extern "system" fn bind_vertices(vertices: u32) { note(|asked| asked.bound[1] = vertices) }
+        extern "system" fn bind_buffer(_: u32, buffer: u32) { note(|asked| asked.bound[2] = buffer) }
+        extern "system" fn bind_texture(_: u32, texture: u32) { note(|asked| asked.bound[3] = texture) }
+        extern "system" fn attribute(_: u32, _: i32, _: u32, _: u8, _: i32, _: *const c_void) {}
+        extern "system" fn texture_parameter(_: u32, _: u32, _: i32) {}
+        extern "system" fn texture_image(_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32, _: u32, _: *const c_void) {}
+        match name {
+            "glGetString" => get_string as *const c_void,
+            "glGetIntegerv" => get_integer as *const c_void,
+            "glGetError" => get_error as *const c_void,
+            "glCreateProgram" => create_program as *const c_void,
+            "glDeleteProgram" => delete_program as *const c_void,
+            "glCreateShader" => create_shader as *const c_void,
+            "glShaderSource" => shader_source as *const c_void,
+            "glCompileShader" => compile_shader as *const c_void,
+            "glGetShaderiv" => get_shader as *const c_void,
+            "glGetProgramiv" => get_program as *const c_void,
+            "glAttachShader" | "glDetachShader" => with_shader as *const c_void,
+            "glDeleteShader" | "glLinkProgram" | "glActiveTexture" | "glEnableVertexAttribArray" => on_one as *const c_void,
+            "glGetUniformLocation" => no_place as *const c_void,
+            "glGenVertexArrays" | "glGenBuffers" | "glGenTextures" => generate as *const c_void,
+            "glUseProgram" => use_program as *const c_void,
+            "glBindVertexArray" => bind_vertices as *const c_void,
+            "glBindBuffer" => bind_buffer as *const c_void,
+            "glBindTexture" => bind_texture as *const c_void,
+            "glVertexAttribPointer" => attribute as *const c_void,
+            "glTexParameteri" => texture_parameter as *const c_void,
+            "glTexImage2D" => texture_image as *const c_void,
+            _ => std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn what_is_made_before_the_first_frame_is_what_draws() {
+        let gl = driver(c"3.3", true);
+        let painter = Painter::default();
+        painter.prepare(&gl);
+        assert_eq!(painter.state(), State::Untried, "nothing was drawn yet");
+        assert_eq!((ASKED.get().compiled, ASKED.get().bound), (6, [0; 4]));
+        lock(&painter.0).gpu(&gl).map(drop).unwrap();
+        painter.prepare(&gl);
+        assert_eq!((ASKED.get().compiled, ASKED.get().programs), (6, 3), "not a second time");
     }
 
     fn shared(state: State) -> Shared {

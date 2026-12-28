@@ -3179,7 +3179,7 @@ impl App {
             if crate::relief::is_software(&renderer) {
                 self.stage.ladder.stay_plain(&renderer);
             }
-            self.meet_driver(eframe::glow::HasContext::version(&**gl));
+            self.meet_driver(gl);
         }
         #[cfg(target_os = "linux")]
         {

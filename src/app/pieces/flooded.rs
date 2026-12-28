@@ -10,7 +10,7 @@ use crate::flood::Shore;
 use crate::flood::{edge_at, mesh, Edge, Flood, Hole, Now, Side, Tide};
 use crate::flood_gl::{Frame, Painter, State, SOFT};
 use crate::theme::color::Duo;
-use crate::theme::file_look;
+use crate::theme::{file_look, files};
 use crate::theme::read::Background;
 use crate::ui;
 
@@ -63,10 +63,12 @@ impl App {
         background == Background::Flood && self.flooded.painter.state() != State::Failed
     }
 
-    /// Asked before the first frame: the paint callback would find out after a frame that is arranged for the flood.
-    pub(in crate::app) fn meet_driver(&mut self, version: &eframe::glow::Version) {
-        if let Err(why) = crate::cover3d::header_of(version) {
+    /// Before the first frame of a window, with its context current.
+    pub(in crate::app) fn meet_driver(&mut self, gl: &eframe::glow::Context) {
+        if let Err(why) = crate::cover3d::shader_header(gl) {
             self.flooded.painter.give_up(why);
+        } else if !self.cfg.winamp.enabled && self.themes.design(files::chosen(&self.cfg.theme)).main.background == Background::Flood {
+            self.flooded.painter.prepare(gl);
         }
     }
 

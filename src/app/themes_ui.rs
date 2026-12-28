@@ -226,6 +226,7 @@ mod tests {
     use super::super::{SettingsTab, NEW_LOOK, OPENED};
     use super::*;
     use crate::config::Motion;
+    use crate::flood_gl::tests::{driver, ASKED};
     use crate::flood_gl::State;
     use crate::theme::color;
     use crate::theme::files::tests::Folder;
@@ -430,20 +431,46 @@ mod tests {
 
     #[test]
     fn an_old_driver_is_glass_from_the_first_frame() {
-        let driver = |major, minor, is_embedded| eframe::glow::Version { major, minor, is_embedded, revision: None, vendor_info: String::new() };
         let cases = [
-            (driver(2, 1, false), glass()),
-            (driver(3, 2, false), glass()),
-            (driver(2, 0, true), glass()),
-            (driver(3, 3, false), flood()),
-            (driver(3, 0, true), flood()),
+            (c"2.1", glass()),
+            (c"3.2", glass()),
+            (c"OpenGL ES 2.0", glass()),
+            (c"3.3", flood()),
+            (c"OpenGL ES 3.0", flood()),
         ];
-        for (driver, design) in cases {
+        for (version, design) in cases {
             let mut test = TestApp::new(vec2(1440.0, 900.0));
             test.app.cfg.theme.clear();
-            test.app.meet_driver(&driver);
+            test.app.meet_driver(&driver(version, true));
             test.frame(vec![]);
-            assert!(Arc::ptr_eq(&test.app.design, design), "{driver:?}");
+            assert!(Arc::ptr_eq(&test.app.design, design), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn shaders_that_fail_are_glass_from_the_first_frame() {
+        for chosen in ["", FLOOD] {
+            let mut test = TestApp::new(vec2(1440.0, 900.0));
+            test.app.cfg.theme = chosen.to_owned();
+            for window in ["the first window", "the next one"] {
+                test.app.flooded = Default::default();
+                test.app.meet_driver(&driver(c"3.3", false));
+                assert_eq!((ASKED.get().compiled, ASKED.get().programs, ASKED.get().bound), (1, 0, [0; 4]), "{window}");
+                test.frame(vec![]);
+                assert!(Arc::ptr_eq(&test.app.design, glass()), "{chosen:?}, {window}");
+            }
+        }
+    }
+
+    #[test]
+    fn shaders_are_made_early_only_for_a_theme_with_a_flood() {
+        let own_flood = FLOOD_TEXT.replace("\"Flood\"", "\"Own\"");
+        for (chosen, is_winamp, compiled) in [("", false, 6), (FLOOD, false, 6), ("own-flood", false, 6), (GLASS, false, 0), ("own", false, 0), ("gone", false, 0), ("", true, 0)] {
+            let (mut test, _folder) = settings("early-shaders", &[("own.toml", OWN), ("own-flood.toml", own_flood.as_str())], chosen);
+            test.app.cfg.winamp.enabled = is_winamp;
+            test.app.flooded = Default::default();
+            test.app.meet_driver(&driver(c"3.3", true));
+            assert_eq!(ASKED.get().compiled, compiled, "{chosen:?}, WinAMP: {is_winamp}");
         }
     }
 
