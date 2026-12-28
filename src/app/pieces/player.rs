@@ -24,11 +24,11 @@ const SPEAKER_GAP: f32 = 6.0;
 
 /// The mouse button went down on an area with `drag = "seek"`.
 pub struct SeekDrag {
-    area: egui::Id,
+    pub(super) area: egui::Id,
     /// Where, from the left.
     grabbed: f32,
     /// The place in the song when the mouse began to move.
-    from: Option<f64>,
+    pub(super) from: Option<f64>,
 }
 
 /// Where a drag begins in the song.

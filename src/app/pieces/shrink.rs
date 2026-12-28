@@ -222,7 +222,7 @@ impl App {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use eframe::egui::{pos2, vec2, Context, Event, Modifiers, MouseWheelUnit, Pos2, RawInput, Rect, Vec2, ViewportId};
+    use eframe::egui::{pos2, vec2, Context, Event, Key, Modifiers, MouseWheelUnit, Pos2, RawInput, Rect, Vec2, ViewportId};
 
     use super::super::player::tests::{after_drag, seeks, watched_flood, TENTH};
     use super::super::tests::{flood, glass, only, place, themed, WINDOW};
@@ -329,6 +329,39 @@ pub(super) mod tests {
         test.step = 1.0 / 64.0;
         frames(&mut test, 10);
         test
+    }
+
+    #[test]
+    fn typing_goes_on_in_a_search_field_that_comes_back() {
+        const DESIGN: &str = "columns = [\"1fr\", \"60\"]\nrows = [\"1fr\", \"auto\", \"60\"]\nlayout = \"\"\"\ncontent content\nside side\ncontrols settings\n\"\"\"\n\
+            [main.side]\nrows = [\"120\", \"44\"]\nrows_scrolled = [\"0\", \"0\"]\nlayout = \"\"\"\ntitle\nsearch\n\"\"\"";
+        // The frames between two letters: the field comes back at another letter each time.
+        for pause in [1, 4, 8, 30] {
+            let mut test = listed_in(themed(DESIGN), 60);
+            let typed = |test: &mut TestApp, letters: &str| {
+                for letter in letters.chars() {
+                    test.frame(vec![Event::Text(letter.into())]);
+                    frames(test, pause);
+                }
+            };
+            let ctrl_f = Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+            // It leaves the cursor of the theme's field after the second letter.
+            test.frame(vec![ctrl_f.clone()]);
+            frames(&mut test, 3);
+            typed(&mut test, "ab");
+            test.app.search_query.clear();
+            test.ctx.memory_mut(|memory| memory.stop_text_input());
+            test.app.go_home();
+            test.open_songs(60);
+            frames(&mut test, 30);
+            scroll(&mut test, 200.0);
+            frames(&mut test, 60);
+            assert!(!test.app.rects.has_search, "it has shrunk away");
+            test.frame(vec![ctrl_f]);
+            frames(&mut test, 2);
+            typed(&mut test, "neon orchard");
+            assert_eq!((test.app.search_query.as_str(), test.app.rects.has_search), ("neon orchard", true), "{pause}");
+        }
     }
 
     /// In one frame. egui spreads larger steps than these over several.

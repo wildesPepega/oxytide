@@ -20,6 +20,7 @@ use crate::ui::icons;
 
 const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 const DESIGNS_WITH_WALL: usize = 50;
+const DESIGNS_SCROLLED: usize = 25;
 const SIZES: &[&str] = &[
     "0", "0.4", "7.5", "44", "190", "3000", "99999", "0.001fr", "1fr", "1fr", "99999fr", "auto", "auto", "30vh", "9999vw", "50%",
     "300%", "clamp(40, 50%, 10vw)", "clamp(90vw, 5, 3vh)", "clamp(0, 300%, 620)",
@@ -391,6 +392,82 @@ fn in_every_odd_design_the_wall_opens_plays_and_closes() {
         }
     }
     assert_eq!(accepted, DESIGNS_WITH_WALL);
+}
+
+/// The same design with lines to seek on and groups that get smaller. `None` if it has no such group.
+fn shrinking(random: &mut Random, text: &str) -> Option<String> {
+    const LOW: &[&str] = &["0", "0", "0.001", "7.5", "44", "3vh", "clamp(0, 5vw, 60)", "190"];
+    let (mut out, mut section, mut has_group) = (String::new(), "", false);
+    for line in text.lines() {
+        if line.starts_with('[') {
+            section = line;
+        }
+        out += &format!("{line}\n");
+        if line.starts_with("[main.seek") || line.starts_with("[detail.seek") {
+            out += "style = \"line\"\n";
+        }
+        let rows = line.strip_prefix("rows = [\"").and_then(|rows| rows.strip_suffix("\"]"));
+        if let Some(rows) = rows.filter(|_| section.starts_with("[main.group")) {
+            // No list is long enough for what a row of 99999 points would give up.
+            let is_fixed = |size: &str| !["fr", "auto", "%", "9999"].iter().any(|word| size.contains(word));
+            let rows: Vec<&str> = rows.split("\", \"").map(|size| if is_fixed(size) && !random.one_in(4) { random.pick(LOW) } else { size }).collect();
+            out += &format!("rows_scrolled = {rows:?}\n");
+            has_group = true;
+        }
+    }
+    has_group.then_some(out)
+}
+
+#[test]
+fn odd_designs_can_be_scrolled_and_dragged() {
+    let mut random = Random(SEED);
+    let (mut accepted, mut smaller, mut drags) = (0, 0, 0);
+    for number in 0..1000 {
+        if accepted == DESIGNS_SCROLLED {
+            break;
+        }
+        let Some((text, _)) = random.design(number, &mut BTreeSet::new()) else { continue };
+        let Some(text) = shrinking(&mut random, &text) else { continue };
+        let design = match read(&text) {
+            Ok(design) => design,
+            Err(problem) => {
+                let problem = problem.to_string();
+                assert!(problem.contains(" points, ") || problem.contains("size 0"), "{problem} in\n{text}");
+                continue;
+            }
+        };
+        accepted += 1;
+        for window in [WINDOWS[0], vec2(650.0, 500.0), vec2(300.0, 200.0), vec2(1.0, 1.0)] {
+            let mut test = TestApp::new(window);
+            test.pick(design.clone());
+            test.step = 1.0 / 32.0;
+            test.open_songs(400);
+            (0..15).for_each(|_| check(&test.frame(vec![]), &text));
+            let at_rest = test.app.rects.places.clone();
+            let page = test.app.rects.needed[0].unwrap_or_else(|| panic!("{window:?}: no page in\n{text}"));
+            test.frame(vec![Event::PointerMoved(page.intersect(test.ctx.screen_rect()).center())]);
+            let turn = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -5.0), modifiers: Modifiers::NONE };
+            check(&test.frame(vec![turn; 60]), &text);
+            (0..15).for_each(|_| check(&test.frame(vec![]), &text));
+            smaller += usize::from(test.app.rects.places != at_rest);
+            if window.x > 600.0 {
+                let [page, play] = test.app.rects.needed;
+                assert!(page.is_some_and(|page| page.height() > 100.0) && play.is_some_and(|play| play.height() > 28.0), "{window:?}: {page:?}, {play:?} in\n{text}");
+            }
+            let line = test.app.seek_line.as_ref().map(|line| pos2(window.x / 2.0, line.y));
+            let from = line.unwrap_or(pos2(random.below(1 + window.x as usize) as f32, random.below(1 + window.y as usize) as f32));
+            let to = from + vec2(90.0, 3.0);
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            for events in [vec![Event::PointerMoved(from)], vec![button(from, true)], vec![Event::PointerMoved(to)], vec![]] {
+                check(&test.frame(events), &text);
+            }
+            drags += usize::from(test.app.scrubbing);
+            check(&test.frame(vec![button(to, false)]), &text);
+        }
+    }
+    assert_eq!(accepted, DESIGNS_SCROLLED);
+    assert!(smaller > 20, "only {smaller} drawings got smaller");
+    assert!(drags > 10, "only {drags} drags moved the song");
 }
 
 #[test]

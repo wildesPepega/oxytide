@@ -73,7 +73,12 @@ impl App {
         ui.set_clip_rect(band);
         if self.can_seek() {
             let resp = ui.interact(band, Id::new(("seek line", name)), Sense::CLICK | Sense::DRAG);
-            if let Some(pointer) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+            let (is_new, is_escaped) = ui.input(|i| (i.pointer.primary_pressed(), i.key_pressed(egui::Key::Escape)));
+            if is_escaped {
+                self.seek_drag.take_if(|drag| drag.from.is_none());
+            }
+            let is_held = is_new || self.seek_drag.as_ref().is_some_and(|drag| drag.area == resp.id);
+            if let Some(pointer) = resp.interact_pointer_pos().filter(|_| is_held && resp.clicked()) {
                 self.scrub = time_at(pointer.x, band, self.duration);
                 self.seek_to_scrub();
             }
@@ -198,7 +203,6 @@ mod tests {
     fn the_row_of_the_line_is_24_high() {
         let test = flood(WINDOW);
         assert_eq!([place(&test, "seek").height(), place(&test, "title").height()], [24.0, 198.0]);
-        // with a title of 25vh and no line it ended at 613
         assert_eq!(place(&test, "content").bottom(), 616.0);
     }
 
@@ -502,6 +506,25 @@ mod tests {
         frames(&mut test, 2);
         let_go(&mut test, at);
         assert_eq!(seeks(&asked), [0.0; 0]);
+    }
+
+    #[test]
+    fn escape_takes_back_a_press_on_the_line() {
+        for by in [vec2(0.0, 0.0), vec2(3.0, 0.0), vec2(280.0, -400.0)] {
+            for held in [1, 15] {
+                let (mut test, asked) = calm();
+                let at = pos2(720.0, y(&test));
+                press(&mut test, at);
+                test.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+                move_to(&mut test, at + by);
+                frames(&mut test, held);
+                let_go(&mut test, at + by);
+                frames(&mut test, 2);
+                assert_eq!((seeks(&asked), test.app.scrubbing), (vec![], false), "{by:?}, held for {held}");
+                test.click(at);
+                assert_eq!(seeks(&asked), [100.0], "the next click");
+            }
+        }
     }
 
     #[test]
