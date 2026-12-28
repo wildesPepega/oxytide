@@ -780,7 +780,7 @@ impl App {
         let pad = egui::Margin { left: reach(page.left() - cell.left()), right: reach(cell.right() - page.right()), top: 0, bottom: 0 };
         let mut ui = ui.new_child(UiBuilder::new().max_rect(page + pad));
         let list = self.open_playlist.as_ref().filter(|_| self.view == Page::Playlists).map(|open| open.uuid.clone());
-        let id = Id::new(("main_scroll", self.view as u8));
+        let id = self.page_id();
         let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
         if let Some(offset) = self.refresh.take_scroll(list.as_deref()).or_else(|| self.shrink.end_of(id, page.height())) {
             area = area.vertical_scroll_offset(offset);
