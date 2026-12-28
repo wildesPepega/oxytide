@@ -554,9 +554,9 @@ The timeline has three zoom levels:
 - The mouse wheel over the timeline zooms between the levels, and turning it up zooms in. With Ctrl or Alt held it does nothing. Turned sideways, or with Shift held, it moves the row on *Queue*.
 - A click on the waveform jumps there. A click on another song plays it from that place. In a jam, the jump is for everyone.
 - Dragging goes through the queue, and the music jumps when you let go. On *Song* and *Lyrics* you pull the waveform along under the playhead. On *Queue* the playhead follows the mouse. Esc during a drag gives it up.
-- On *Queue* a click on a cover plays its song, and a click on the current one pauses. Pointing at another cover shows the title, the artist, in a jam who added the song, and a button that removes it. *Clear* removes every song to come.
+- On *Queue* a click on a cover plays its song, and a click on the current one pauses. Pointing at another cover shows the title, the artist, in a jam who added the song, and a button that removes it. A double-click plays the song too. The covers close up after a removal, so a click at the same place can remove the next song, but plays or pauses nothing until the pointer has moved. *Clear* removes every song to come.
 - Dragging the covers on *Queue* moves the row, as far as the 150th song to come. It stays there for four seconds after the pointer last moved over the view, then glides back.
-- The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. From the keyboard it opens the queue in the drawer, where Tab reaches every song.
+- The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. *Queue* in the "…" menu does the same. From the keyboard both open the queue in the drawer, where Tab reaches every song.
 - On *Song* and *Lyrics* a click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
 - The keys are the same as everywhere. Esc or F closes the view, and no key picks a level.
 - *Settings* in the "…" menu leads to the settings, Home, *Playlists* and *Search*. In windows narrower than 900 points, *Text* and *Credits* are in that menu too, and below 640 the artist is left out.
@@ -616,7 +616,7 @@ A design does not need a place for everything. The functions that it leaves out,
 | `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
 | `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. |
 | `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home and *Playlists* unless the view has a `home`, and to *Search* unless it has a `search`. |
-| `queue` | If the detail view has a `timeline` and a `relief` at that window width, the queue button opens it on *Queue*. Otherwise, without a song, or pressed from the keyboard, it opens a drawer. The jam always opens in the drawer. |
+| `queue` | If the detail view has a `timeline` and a `relief` with room for the covers of *Queue* in that window, the queue button opens it on *Queue*. The covers need about 22 points of the relief's own area around the height where they stand, and a timeline at least 180 wide and 16 high. Otherwise, without a song, or pressed from the keyboard, it opens a drawer. The jam always opens in the drawer. |
 | `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
 | `levels`, if it has no room | The mouse wheel over the `timeline` |
 | `close` | A tile in the top right corner |

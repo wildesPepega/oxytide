@@ -5,6 +5,7 @@ use eframe::egui::{self, pos2, vec2, Button as Entry, Rect, RichText, Ui, UiBuil
 
 use super::header::top_tile;
 use super::player::{gap, side};
+use super::queue_level::has_room_for_row;
 use super::{beside, content_rect, detail, family, points, text_nav, Drawer, Want};
 use crate::app::{track_menu, App, TrackCtx};
 use crate::config::RepeatMode;
@@ -40,6 +41,8 @@ pub struct Missing {
     /// And nothing in the main view leads to that page.
     pub search_entry: bool,
     pub queue: bool,
+    /// The detail view has room for the queue level, which then takes its place.
+    pub queue_has_level: bool,
     /// Home or the playlists.
     pub nav: bool,
     /// The main view may have them, but a detail view that has neither them nor the settings covers it.
@@ -146,7 +149,9 @@ impl App {
     pub(super) fn arrange_with_menu<'d>(&mut self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
         self.rects.extras = Extras::None;
         let placed = self.arranged(ui, drawing);
-        self.rects.missing = self.find_missing(ui, drawing, &placed);
+        // the menu does not change it
+        let mut queue_has_level = None;
+        self.rects.missing = self.find_missing(ui, drawing, &placed, &mut queue_has_level);
         if !self.rects.missing.needs_menu() {
             return placed;
         }
@@ -159,7 +164,7 @@ impl App {
             self.rects.extras = Extras::In(name.to_owned());
             let placed = self.arranged(ui, drawing);
             if self.rows(ui, &placed).any(|(of, row)| of == name && row.has_menu) {
-                self.rects.missing = self.find_missing(ui, drawing, &placed);
+                self.rects.missing = self.find_missing(ui, drawing, &placed, &mut queue_has_level);
                 return placed;
             }
         }
@@ -177,7 +182,8 @@ impl App {
         })
     }
 
-    fn find_missing(&mut self, ui: &Ui, drawing: &Drawing, placed: &[Placed]) -> Missing {
+    /// `queue_has_level`: the answer from before in this frame.
+    fn find_missing(&mut self, ui: &Ui, drawing: &Drawing, placed: &[Placed], queue_has_level: &mut Option<bool>) -> Missing {
         let window = ui.ctx().screen_rect().size();
         let in_detail = self.draws_detail();
         let design = self.design.clone();
@@ -203,6 +209,15 @@ impl App {
             queue = has_room(&opened, LEAST_QUEUE, &element(Element::Queue));
             self.queue_open = false;
         }
+        // from the outline in both views, or the answer could change while one gives way to the other
+        let names_row = || [Element::Relief, Element::Timeline].iter().all(|own| has(detail_view, &element(*own)));
+        let queue_has_level = !queue
+            && *queue_has_level.get_or_insert_with(|| {
+                names_row() && {
+                    let own = in_detail.then(|| self.outline(ui, detail_view));
+                    has_room_for_row(own.as_deref().unwrap_or(in_detail_view), window)
+                }
+            });
         let covers = has_room(in_main, LEAST_NAV, &|piece| matches!(piece.options, Options::Nav { style: NavStyle::Covers, .. }));
         let words_have = |part: NavPart| {
             in_main.iter().any(|Placed { cell, rect }| match &cell.what {
@@ -241,6 +256,7 @@ impl App {
             search,
             search_entry: search && !words_have(NavPart::Search),
             queue: !queue,
+            queue_has_level,
             nav: !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists)),
             is_home_covered: is_covered(Element::Home),
             is_search_covered: is_covered(Element::Search),
@@ -400,7 +416,13 @@ impl App {
             Button::Shuffle => (icons::SHUFFLE, super::player::shuffle_tip(self.shuffle_on()), Want::Shuffle),
             Button::Previous => (icons::SKIP_BACK, "Previous", Want::Previous),
             Button::Next => (icons::SKIP_FORWARD, "Next", Want::Next),
-            Button::Queue => (icons::QUEUE, "Queue", Want::Queue),
+            Button::Queue => {
+                let resp = entry_response(ui, true, icons::QUEUE, "Queue");
+                if resp.clicked() {
+                    self.wants.push(self.queue_want(&resp));
+                }
+                return;
+            }
             Button::Play => (icons::PLAY, "Play / Pause", Want::Play),
         };
         if entry(ui, true, icon, label) {
@@ -496,11 +518,15 @@ pub fn menu_scroll(height: f32) -> egui::ScrollArea {
 
 /// An entry of the menu. The answer is whether it was clicked, and then the menu closes.
 fn entry(ui: &mut Ui, enabled: bool, icon: &str, label: &str) -> bool {
-    let clicked = ui.add_enabled(enabled, Entry::new(RichText::new(format!("{icon}  {label}")))).clicked();
-    if clicked {
+    entry_response(ui, enabled, icon, label).clicked()
+}
+
+fn entry_response(ui: &mut Ui, enabled: bool, icon: &str, label: &str) -> egui::Response {
+    let resp = ui.add_enabled(enabled, Entry::new(RichText::new(format!("{icon}  {label}"))));
+    if resp.clicked() {
         ui.close_menu();
     }
-    clicked
+    resp
 }
 
 /// The first element that passes the `test` and has at least this much room.

@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Event, FontFamily, FontId, Id, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Sense,
-    TextureId, Vec2,
+    self, pos2, vec2, Align2, Event, FontFamily, FontId, Id, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rangef, Rect, Response,
+    Sense, TextureId, Vec2,
 };
 
+use super::drawer::Drawer;
 use super::stage::Scene;
 use super::timeline::{lay_out, pressed_at, Inks, BESIDE_PLAYHEAD, HALF, NOTCH, REACH, TIME};
 use super::Want;
@@ -14,9 +15,9 @@ use crate::app::{App, COVER_NOW};
 use crate::jam::room::EntryId;
 use crate::model::Track;
 use crate::relief::{self, Cover, Rung};
+use crate::theme::layout::{inside, Placed, What};
 use crate::theme::look;
 use crate::theme::parts::Element;
-use crate::theme::read::has;
 use crate::timeline::{Axis, Level, Span, Wish, TOUCHABLE_FAR};
 use crate::ui::{self, icons};
 
@@ -27,6 +28,13 @@ const MOST_COVERS: usize = 12;
 /// The side of the button on a cover, and how much of what is seen of the cover it takes at most.
 const REMOVE: f32 = 22.0;
 const MOST_OF_COVER: f32 = 0.3;
+/// About as many as fit into the window, and how wide they have to be for their covers to be hit.
+const SONGS_IN_VIEW: f32 = 9.0;
+const LEAST_SONG: f32 = 20.0;
+/// Below this the waveform cannot be told from a line.
+const LEAST_TIMELINE: f32 = 16.0;
+/// In seconds. Desktops allow 0.4 to 0.5, egui only 0.3.
+const DOUBLE_CLICK: f64 = 0.5;
 const TEXT: f32 = 14.0;
 const NOTHING_LEFT: &str = "No more tracks in the queue.";
 
@@ -72,6 +80,36 @@ fn target_at(row: &[Shown], at: Pos2) -> Option<Target> {
     let remover = row.iter().find(|shown| shown.remover.is_some_and(|rect| rect.contains(at)));
     let remover = remover.map(|shown| Target { removes: true, ..shown.target });
     remover.or_else(|| row.iter().rfind(|shown| shown.cover.contains(at)).map(|shown| shown.target))
+}
+
+/// Where the button is that removes the song. `seen` is the part of the cover that takes the mouse.
+fn remover_on(cover: &Cover, seen: Rect) -> Option<Rect> {
+    // in whole points, as every size of an icon is a font of its own
+    let side = REMOVE.min(MOST_OF_COVER * seen.width()).min(seen.height()).floor();
+    if side < 1.0 {
+        return None;
+    }
+    let room = seen.shrink(side / 2.0);
+    Some(Rect::from_center_size(cover.place(0.7, 0.7).min(room.max).max(room.min), Vec2::splat(side)))
+}
+
+/// Whether the row on the queue level can do what the queue does: whether a cover of usual width has its button.
+pub(super) fn has_room_for_row(placed: &[Placed], window: Vec2) -> bool {
+    let area = |element| {
+        placed.iter().find_map(|Placed { cell, rect }| match &cell.what {
+            What::Piece(piece) if piece.element == element => Some(inside(*rect, &piece.style.padding, window)),
+            _ => None,
+        })
+    };
+    let (Some(relief), Some(timeline)) = (area(Element::Relief), area(Element::Timeline)) else { return false };
+    let width = timeline.width() / SONGS_IN_VIEW;
+    if width < LEAST_SONG || timeline.height() < LEAST_TIMELINE {
+        return false;
+    }
+    let scene = relief::Scene { window, area: relief.y_range(), focus: 0.0, closeness: 0.0, far: 1.0, mouse: Vec2::ZERO, time: 0.0 };
+    let body = relief::cover(&scene, 0.0, 0.0, Some((window.x / 2.0, width)), Rung::Plain).body();
+    let seen = body.y_range().intersection(relief.y_range()).intersection(Rangef::new(0.0, window.y));
+    seen.span() >= REMOVE.min(body.height() / 2.0)
 }
 
 /// Where the pointer is with this event. `None` when the button is let go, as that ends a drag.
@@ -215,36 +253,45 @@ impl App {
             let id = Id::new(("queue cover", target.id, target.index, target.entry));
             places.push((ui.interact(cover.body(), id, Sense::click()), target));
         }
-        if let Some((place, (resp, _))) = pointed.zip(places.last().cloned()) {
-            let remover = self.touch_pointed(ui, &mut row[place], &songs[place], resp);
-            places.extend(remover.map(|resp| (resp, Target { removes: true, ..row[place].target })));
+        // Enter plays the one with the focus, wherever the pointer rests
+        let focused = places.iter().find(|(resp, _)| resp.has_focus() && self.stage.press.is_none()).cloned();
+        if let Some((place, (resp, target))) = pointed.zip(places.last().cloned()) {
+            let remover = self.touch_pointed(ui, ground.rect, &mut row[place], &resp);
+            places.extend(remover.map(|resp| (resp, Target { removes: true, ..target })));
+            if resp.hovered() && focused.is_none() {
+                resp.on_hover_text(self.song_hint(&songs[place], target.index));
+            }
+        }
+        if let Some((resp, target)) = focused {
+            let song = row.iter().position(|shown| shown.target == target).map(|place| &songs[place]);
+            song.into_iter().for_each(|song| resp.show_tooltip_text(self.song_hint(song, target.index)));
         }
         let last = std::mem::replace(&mut self.stage.row, row);
         self.take_press(ui, ground, &last, &places);
     }
 
-    /// Returns the button to remove the song, if it can be removed.
-    fn touch_pointed(&self, ui: &egui::Ui, shown: &mut Shown, song: &Track, resp: Response) -> Option<Response> {
+    /// `ground`: where the row takes the mouse. Returns the button to remove the song, if it can be removed.
+    fn touch_pointed(&self, ui: &egui::Ui, ground: Rect, shown: &mut Shown, resp: &Response) -> Option<Response> {
         let Target { index, is_current, .. } = shown.target;
         let is_pointed = self.stage.press.is_some() || ui::is_pointed_at(ui, resp.rect);
         // the queue never drops the song that it is at, which in a jam can be a later one than the one that is heard
         let remover = (is_pointed && !is_current && index != self.queue_index).then(|| {
-            let seen = resp.rect.intersect(ui.ctx().screen_rect());
-            let side = REMOVE.min(MOST_OF_COVER * seen.width()).max(0.0);
-            let center = seen.shrink(side / 2.0).clamp(shown.cover.place(0.7, 0.7));
-            let rect = Rect::from_center_size(center, Vec2::splat(side));
+            // elsewhere no click counts
+            let rect = remover_on(&shown.cover, resp.rect.intersect(ground))?;
             shown.remover = Some(rect);
-            ui.interact(rect, resp.id.with("remove"), Sense::click())
+            Some(ui.interact(rect, resp.id.with("remove"), Sense::click()))
         });
-        remover.iter().chain([&resp]).for_each(ui::pointer_on_hover);
-        if resp.hovered() {
-            let mut text = format!("{} · {}", song.title, song.artist_name());
-            if let Some(name) = self.jam_added_by(index) {
-                text += &format!("\nadded by {name}");
-            }
-            resp.on_hover_text(text);
-        }
+        let remover = remover.flatten();
+        remover.iter().chain([resp]).for_each(ui::pointer_on_hover);
         remover
+    }
+
+    fn song_hint(&self, song: &Track, index: usize) -> String {
+        let mut text = format!("{} · {}", song.title, song.artist_name());
+        if let Some(name) = self.jam_added_by(index) {
+            text += &format!("\nadded by {name}");
+        }
+        text
     }
 
     /// After the covers were drawn.
@@ -266,16 +313,58 @@ impl App {
             let songs = if self.in_jam() { Vec::new() } else { self.queue.iter().map(|song| song.id).collect() };
             self.stage.press = is_on_row.then(|| Press { at, pointer: at.x, is_drag: false, on: target_at(last, at), songs });
         }
+        self.forget_removal(ui);
         let Some((resp, target)) = places.iter().find(|(resp, _)| resp.clicked()) else { return };
         let target = if resp.clicked_by(PointerButton::Primary) {
-            let Some(Press { on, songs, is_drag: false, .. }) = self.stage.press.take() else { return };
+            let Some(Press { at, on, songs, is_drag: false, .. }) = self.stage.press.take() else { return };
+            let time = ui.input(|input| input.time);
+            if self.is_double_click(ui, at, time) {
+                self.stage.started = Some((at, time));
+                return;
+            }
             // songs may have been added at the end
             let is_same_queue = songs.len() <= self.queue.len() && songs.iter().zip(&self.queue).all(|(id, song)| *id == song.id);
-            on.filter(|on| is_same_queue && places.iter().any(|(_, target)| target == on))
+            let on = on.filter(|on| is_same_queue && places.iter().any(|(_, target)| target == on));
+            let on = on.filter(|on| on.removes || self.stage.removed_at.is_none());
+            self.stage.started = on.filter(|on| !on.removes && !on.is_current).map(|_| (at, time));
+            if on.is_some_and(|on| on.removes) {
+                self.stage.removed_at = Some(at);
+            }
+            on
         } else {
             Some(*target)
         };
         self.wants.extend(target.and_then(|target| self.want_of(target)));
+    }
+
+    /// Whether a click started a song just before, there. By now another cover may have come to lie under it.
+    fn is_double_click(&self, ui: &egui::Ui, at: Pos2, time: f64) -> bool {
+        let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
+        self.stage.started.is_some_and(|(place, then)| time - then < DOUBLE_CLICK && at.distance(place) <= slack)
+    }
+
+    /// The covers close up after a removal, so the next click there is not meant for what lies there then.
+    fn forget_removal(&mut self, ui: &egui::Ui) {
+        let Some(place) = self.stage.removed_at else { return };
+        let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
+        let is_gone = ui.input(|input| {
+            let moved = input.events.iter().any(|event| match event {
+                Event::PointerMoved(at) | Event::PointerButton { pos: at, .. } => at.distance(place) > slack,
+                Event::PointerGone => true,
+                _ => false,
+            });
+            moved || input.pointer.latest_pos().is_none_or(|at| at.distance(place) > slack)
+        });
+        if is_gone {
+            self.stage.removed_at = None;
+        }
+    }
+
+    /// What a click on the queue's button or its entry in a menu asks for.
+    pub(super) fn queue_want(&self, resp: &Response) -> Want {
+        // Tab reaches every song in the drawer, on the level only those in view
+        let by_keyboard = !resp.clicked_by(PointerButton::Primary);
+        if by_keyboard && self.has_queue_level() { Want::Open(Drawer::Queue) } else { Want::Queue }
     }
 
     fn want_of(&self, Target { index, id, entry, is_current, removes }: Target) -> Option<Want> {
@@ -304,13 +393,9 @@ impl App {
         }
     }
 
-    /// Whether the queue level stands in for a queue that the main view leaves out. Without a relief it has no
-    /// covers, which do what the queue does.
+    /// Whether the queue level stands in for a queue that the main view leaves out.
     pub(super) fn has_queue_level(&self) -> bool {
-        let Some(ctx) = &self.egui_ctx else { return false };
-        let drawing = self.design.detail.drawing(ctx.screen_rect().width());
-        let has = |element| has(drawing, &|piece| piece.element == element);
-        self.rects.missing.queue && self.current.is_some() && has(Element::Timeline) && has(Element::Relief)
+        self.rects.missing.queue && self.rects.missing.queue_has_level && self.current.is_some()
     }
 
     pub(super) fn is_on_queue_level(&self) -> bool {
@@ -1415,6 +1500,324 @@ mod tests {
             assert_eq!((test.app.drawer, test.app.now_open), (is_flood.then_some(Drawer::Queue), now_open));
             assert_ne!(test.app.queue_open, is_flood);
         }
+    }
+
+    const WITHOUT_QUEUE: &str = "columns = [\"1fr\"]\nrows = [\"1fr\", \"88\", \"44\"]\nlayout = \"\"\"\ncontent\ncontrols\nsettings\n\"\"\"";
+    const WINDOWS: [Vec2; 5] = [WINDOW, vec2(960.0, 600.0), vec2(900.0, 600.0), vec2(480.0, 300.0), vec2(300.0, 200.0)];
+
+    /// Themes whose relief is low, narrow, at the bottom or has no room at all.
+    fn cramped() -> Vec<String> {
+        let mut details = Vec::new();
+        for low in ["0", "1", "5", "12", "21", "30", "60", "120"] {
+            for (rows, order) in [
+                (format!("\"60\", \"1fr\", \"27vh\", \"{low}\""), "levels\ntitle\ntimeline\nrelief"),
+                (format!("\"60\", \"{low}\", \"1fr\", \"27vh\""), "levels\nrelief\ntitle\ntimeline"),
+            ] {
+                details.push(format!("padding = 0\ncolumns = [\"1fr\"]\nrows = [{rows}]\nrow_gap = 0\nlayout = \"\"\"\n{order}\n\"\"\""));
+            }
+        }
+        for narrow in ["1", "20", "90", "200"] {
+            for order in ["levels title\nrelief title\ntimeline title", "levels levels\nrelief relief\ntimeline title"] {
+                details.push(format!("padding = 0\ncolumns = [\"{narrow}\", \"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\"]\nlayout = \"\"\"\n{order}\n\"\"\""));
+            }
+        }
+        details.push("rows = [\"60\", \"1fr\", \"700\", \"60\"]\nlayout = \"\"\"\nlevels\nrelief\ntimeline\ncontrols\n\"\"\"".into());
+        details
+    }
+
+    fn without_queue(detail: &str, window: Vec2) -> TestApp {
+        let mut test = TestApp::new(window);
+        test.pick(read(&format!("format = 2\nname = \"Test\"\n[main]\n{WITHOUT_QUEUE}\n[detail]\n{detail}")).unwrap_or_else(|problem| panic!("{problem}: {detail}")));
+        test.app.stage.painter.set_state(State::Works);
+        test.app.queue = (1..=6).map(song).collect();
+        test.step = 1.0 / 60.0;
+        frames(&mut test, 5);
+        test
+    }
+
+    #[test]
+    fn a_cramped_relief_never_crashes() {
+        let mut found = 0;
+        for (window, detail) in WINDOWS.into_iter().flat_map(|window| cramped().into_iter().map(move |detail| (window, detail))) {
+            let mut test = without_queue(&detail, window);
+            test.app.now_open = true;
+            frames(&mut test, 2);
+            test.app.stage.view.wish(Wish::Level(Level::Queue));
+            frames(&mut test, 150);
+            for (_, body) in bodies(&test) {
+                for share in [0.02, 0.1, 0.3, 0.5, 0.7, 0.9] {
+                    let at = body.lerp_inside(vec2(0.5, share));
+                    test.frame(vec![Event::PointerMoved(at)]);
+                    test.frame(vec![]);
+                    for remover in test.app.stage.row.iter().filter_map(|shown| shown.remover) {
+                        found += 1;
+                        let seen = Rect::from_min_size(Pos2::ZERO, window).expand(0.01);
+                        // a click counts only in the area of the relief
+                        let seen = seen.intersect(Rect::everything_below(place(&test, "relief").top() - 0.01)).intersect(Rect::everything_above(place(&test, "relief").bottom() + 0.01));
+                        assert!(remover.is_positive() && seen.contains_rect(remover), "{remover} in {window}: {detail}");
+                    }
+                }
+            }
+        }
+        assert!(found > 100, "{found}");
+    }
+
+    #[test]
+    fn the_level_stands_in_only_if_a_cover_can_be_used() {
+        let mut levels = 0;
+        for (window, detail) in WINDOWS.into_iter().flat_map(|window| cramped().into_iter().map(move |detail| (window, detail))) {
+            let mut test = without_queue(&detail, window);
+            test.app.carry_out(Want::Queue);
+            frames(&mut test, 300);
+            if test.app.drawer == Some(Drawer::Queue) {
+                assert!(!test.app.now_open);
+                continue;
+            }
+            levels += 1;
+            assert_eq!(level(&test), Some(Level::Queue), "{window}: {detail}");
+            let removed = bodies(&test).into_iter().any(|(_, body)| {
+                (1..20).any(|share| {
+                    test.frame(vec![Event::PointerMoved(body.lerp_inside(vec2(0.5, share as f32 / 20.0)))]);
+                    test.frame(vec![]);
+                    let Some(remover) = test.app.stage.row.iter().find_map(|shown| shown.remover) else { return false };
+                    test.click(remover.center());
+                    queue(&test).len() == 5
+                })
+            });
+            assert!(removed, "no song can be removed in {window}: {detail}");
+        }
+        assert!(levels > 10, "{levels}");
+        for detail in [cramped().pop().unwrap(), VIEW.replace("27vh", "8")] {
+            let mut test = without_queue(&detail, vec2(900.0, 600.0));
+            test.app.carry_out(Want::Queue);
+            assert_eq!(test.app.drawer, Some(Drawer::Queue), "{detail}");
+        }
+    }
+
+    #[test]
+    fn floods_relief_has_room_in_every_window() {
+        for window in [vec2(300.0, 300.0), vec2(400.0, 300.0), vec2(480.0, 300.0), vec2(640.0, 400.0), vec2(899.0, 600.0), vec2(960.0, 600.0), WINDOW, vec2(2560.0, 1440.0)] {
+            let mut test = flood(window);
+            assert!(test.app.has_queue_level(), "{window}");
+            test.app.now_open = true;
+            rest(&mut test);
+            assert!(test.app.has_queue_level(), "{window}");
+        }
+    }
+
+    #[test]
+    fn whether_there_is_room_changes_once_on_the_way() {
+        let detail = "columns = [\"1fr\"]\nrows = [\"auto\", \"1fr\", \"300\", \"60\"]\nlayout = \"\"\"\nhead\nrelief\ntimeline\ncontrols\n\"\"\"\n[detail.head]\ncolumns = [\"1fr\", \"auto\"]\nrows = [\"auto\"]\nlayout = \"title levels\"\n";
+        for size in [20.0, 47.0, 61.5, 83.0] {
+            turns_once(&format!("{detail}[detail.title]\nfont = \"display\"\nsize = {size}\n"), |step| vec2(900.0, 400.0 + step));
+        }
+        // here the width of the title decides, which is only estimated while the view is closed
+        let detail = "columns = [\"auto\", \"1fr\"]\nrows = [\"60\", \"1fr\", \"27vh\", \"60\"]\nlayout = \"\"\"\nlevels levels\nrelief relief\ntitle timeline\ncontrols controls\n\"\"\"\n";
+        for size in [20.0, 33.0, 47.0] {
+            turns_once(&format!("{detail}[detail.title]\nfont = \"display\"\nsize = {size}\n"), |step| vec2(200.0 + step, 900.0));
+        }
+    }
+
+    fn turns_once(detail: &str, window: impl Fn(f32) -> Vec2) {
+        let mut test = without_queue(detail, window(0.0));
+        let mut answers = Vec::new();
+        for step in 0..400 {
+            test.window = window(step as f32);
+            test.frame(vec![]);
+            answers.push(test.app.has_queue_level());
+        }
+        let turns: Vec<usize> = (1..answers.len()).filter(|at| answers[*at] != answers[at - 1]).collect();
+        assert!(!answers[0] && turns.len() == 1, "{turns:?}, first {}", answers[0]);
+        for step in turns[0].saturating_sub(3)..=turns[0] + 3 {
+            let mut test = without_queue(detail, window(step as f32));
+            let before = test.app.has_queue_level();
+            for now_open in [true, false] {
+                test.app.now_open = now_open;
+                for frame in 0..90 {
+                    test.frame(vec![]);
+                    assert_eq!(test.app.has_queue_level(), before, "{step}, open: {now_open}, frame {frame}");
+                }
+            }
+        }
+    }
+
+    /// "Queue" in the "…" menu, where the button has no room.
+    #[test]
+    fn the_queue_in_the_menu_obeys_the_keyboard_too() {
+        use eframe::egui::Key;
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let go_to = |test: &mut TestApp, at: Pos2| {
+            let found = (0..200).any(|_| {
+                test.frame(vec![key(Key::Tab)]);
+                test.frame(vec![]);
+                let focus = test.ctx.memory(|memory| memory.focused());
+                focus.and_then(|id| test.ctx.read_response(id)).is_some_and(|resp| resp.rect.contains(at) && resp.rect.height() < 60.0)
+            });
+            assert!(found, "Tab does not reach {at}");
+            test.frame(vec![key(Key::Enter)]);
+            frames(test, 5);
+        };
+        for by_keyboard in [true, false] {
+            let mut test = flood(vec2(480.0, 300.0));
+            test.step = 1.0 / 60.0;
+            let more = rest(&mut test).texts(icons::DOTS_THREE).last().unwrap().center();
+            if by_keyboard { go_to(&mut test, more) } else { drop(test.click(more)) }
+            let entry = frames(&mut test, 5).containing(icons::QUEUE).last().unwrap().center();
+            if by_keyboard { go_to(&mut test, entry) } else { drop(test.click(entry)) }
+            assert_eq!((test.app.drawer, test.app.now_open), (by_keyboard.then_some(Drawer::Queue), !by_keyboard));
+        }
+    }
+
+    fn uneven_queue() -> TestApp {
+        let mut test = queue_of(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        for (song, length) in test.app.queue.iter_mut().zip([200, 200, 90, 400, 150, 320, 60, 240, 500, 100, 180, 300]) {
+            song.duration = length;
+        }
+        frames(&mut test, 400);
+        test
+    }
+
+    #[test]
+    fn a_double_click_on_a_cover_plays_it() {
+        for place in [0, 2, 3, 4, 5, 6] {
+            for clicks in [2, 3] {
+                for waits in [0, 1, 5, 12, 17, 25] {
+                    let mut test = uneven_queue();
+                    let (id, body) = bodies(&test)[place];
+                    let at = body.center();
+                    for _ in 0..clicks {
+                        test.frame(button(at, true));
+                        test.frame(button(at + vec2(2.0, 0.0), false));
+                        frames(&mut test, waits + 1);
+                    }
+                    assert_eq!((plays(&test), queue(&test).len()), ((id as usize - 1, id, true), 12), "{clicks} clicks, {waits} frames between");
+                    frames(&mut test, 400);
+                    let current = test.app.stage.drawn.iter().find(|(own, _)| *own == id).unwrap().1.body().center();
+                    test.click(current);
+                    assert!(!test.app.playing, "a later click pauses");
+                    test.click(current);
+                    assert!(test.app.playing, "it is no double-click after a pause");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_click_at_the_same_place_pauses() {
+        let mut test = queue_of(&[1, 2, 3, 4]);
+        let at = on_cover(&test, 0);
+        test.click(at);
+        assert_eq!(plays(&test), (0, 1, true));
+        frames(&mut test, 33);
+        test.click(at);
+        assert_eq!(plays(&test), (0, 1, false));
+    }
+
+    #[test]
+    fn a_removal_is_forgotten_when_the_view_opens_again() {
+        let mut test = queue_of(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let x = remover(&mut test, 3);
+        test.click(x);
+        assert_eq!(test.app.stage.removed_at, Some(x));
+        test.app.now_open = false;
+        frames(&mut test, 60);
+        test.app.now_open = true;
+        frames(&mut test, 60);
+        assert_eq!(test.app.stage.removed_at, None);
+    }
+
+    #[test]
+    fn a_quick_click_elsewhere_still_counts() {
+        let mut test = queue_of(&[1, 2, 3, 4]);
+        let (first, second) = (on_cover(&test, 2), on_cover(&test, 3));
+        test.frame(button(first, true));
+        test.frame(button(first, false));
+        assert_eq!(plays(&test).1, 3);
+        test.frame(button(second, true));
+        test.frame(button(second, false));
+        assert_eq!(plays(&test).1, 4);
+    }
+
+    #[test]
+    fn a_click_after_a_removal_only_removes() {
+        for place in 2..7 {
+            for waits in [0, 1, 10, 30, 120] {
+                let mut test = uneven_queue();
+                let x = remover(&mut test, place);
+                for _ in 0..4 {
+                    test.frame(button(x, true));
+                    test.frame(button(x + vec2(1.0, 1.0), false));
+                    frames(&mut test, waits + 1);
+                }
+                assert!((8..12).contains(&queue(&test).len()));
+                assert_eq!(plays(&test), (1, 2, true), "at {place}, {waits} frames between");
+                // from another place it plays again
+                frames(&mut test, 400);
+                let (id, body) = bodies(&test)[3];
+                test.click(body.center());
+                assert_eq!((plays(&test).1, plays(&test).2), (id, true));
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_that_comes_to_lie_under_the_pointer_still_removes() {
+        let mut test = queue_of(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let x = remover(&mut test, 3);
+        for left in [11, 10, 9] {
+            test.frame(button(x, true));
+            test.frame(button(x, false));
+            frames(&mut test, 400);
+            assert_eq!((queue(&test).len(), plays(&test)), (left, (1, 2, true)));
+        }
+    }
+
+    #[test]
+    fn a_cover_with_the_focus_says_which_song_it_is() {
+        use eframe::egui::Key;
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let mut test = queue_of(&[1, 2, 3, 4]);
+        test.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        let mut said = Vec::new();
+        for _ in 0..40 {
+            test.frame(vec![key(Key::Tab)]);
+            let drawn = frames(&mut test, 3);
+            let hints: Vec<u64> = (1..=4).filter(|id| drawn.contains(&format!("Song {id} · Artist {}", 10 + id)) || drawn.contains(&format!("Song {id} · Artist {id}"))).collect();
+            assert!(hints.len() < 2, "{hints:?}");
+            if let Some(id) = hints.first().filter(|id| !said.contains(*id)) {
+                said.push(*id);
+                test.frame(vec![key(Key::Enter)]);
+                let current = plays(&test).1;
+                assert_eq!(current, *id);
+                frames(&mut test, 200);
+            }
+        }
+        said.sort_unstable();
+        assert_eq!(said, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_hint_names_what_enter_plays_and_not_what_the_pointer_rests_on() {
+        use eframe::egui::Key;
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let hints = |drawn: &Drawn| (1..=4).filter(|id| drawn.contains(&format!("Song {id} · "))).collect::<Vec<u64>>();
+        let mut test = queue_of(&[1, 2, 3, 4]);
+        let place = bodies(&test).iter().position(|(id, _)| *id == 2).unwrap();
+        let at = on_cover(&test, place);
+        test.frame(vec![Event::PointerMoved(at)]);
+        assert_eq!(hints(&frames(&mut test, 90)), [2]);
+        let third = eframe::egui::Id::new(("queue cover", 3_u64, 2_usize, None::<crate::jam::room::EntryId>));
+        let found = (0..60).any(|_| {
+            test.frame(vec![key(Key::Tab)]);
+            test.frame(vec![]);
+            test.ctx.memory(|memory| memory.focused()) == Some(third)
+        });
+        assert!(found);
+        assert_eq!(hints(&frames(&mut test, 60)), [3]);
+        test.frame(vec![Event::PointerMoved(at + vec2(3.0, 0.0))]);
+        assert_eq!(hints(&frames(&mut test, 90)), [3], "Enter still plays it");
+        test.frame(vec![key(Key::Enter)]);
+        assert_eq!(plays(&test).1, 3);
     }
 
     #[test]

@@ -232,7 +232,11 @@ the drawer, because on the level Tab reaches only the songs in view.
 A click acts on the song that the mouse button went down on, or on nothing: if
 the queue has changed before it was let go, other than by songs added at the
 end, or if the pointer has moved away in between, nothing happens. In a jam the
-entry of the room decides.
+entry of the room decides. A double-click on a cover plays its song and does not
+pause it: for half a second, another click at the place of the one that started
+the song does nothing. After a removal the covers close up, so a click plays or
+pauses nothing until the pointer has moved. A button that comes to lie under the
+pointer still removes.
 
 **Everything else from today's full-screen player** opens in a drawer from the
 right, 360 points wide. Two buttons next to the zoom levels open it: "Text" for
@@ -583,8 +587,8 @@ A theme may leave elements out. Their functions stay reachable:
 
 - No `search`: the search page has the field at its top, and Ctrl + F opens it.
 - No `queue`: the queue button opens the detail view on the queue level if that
-  has a `timeline` and a `relief`, otherwise the drawer. Without the covers of
-  the relief no song could be removed.
+  has a `timeline` and a `relief` with room for a cover and its button, otherwise
+  the drawer. Without the covers of the relief no song could be removed.
 - No `close`: the button is drawn in the top right corner.
 - No `tabs`: "Text" and "Credits" are in the "…" menu of `controls` and open the
   drawer.

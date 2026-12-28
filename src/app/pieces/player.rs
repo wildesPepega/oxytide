@@ -358,13 +358,11 @@ impl App {
                     self.volume_slider(ui, slider_w, true);
                 }
                 Button::Queue => {
-                    let has_level = self.has_queue_level();
-                    let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) || has_level && self.is_on_queue_level() } else { self.queue_open };
+                    let is_level = || self.has_queue_level() && self.is_on_queue_level();
+                    let is_open = if self.rects.missing.queue { self.drawer == Some(Drawer::Queue) || is_level() } else { self.queue_open };
                     let resp = flat_button(ui, Icon::Queue, is_open).on_hover_text("Queue");
                     if resp.clicked() {
-                        // Tab reaches every song in the drawer, on the level only those in view
-                        let by_keyboard = !resp.clicked_by(egui::PointerButton::Primary);
-                        self.wants.push(if has_level && by_keyboard { Want::Open(Drawer::Queue) } else { Want::Queue });
+                        self.wants.push(self.queue_want(&resp));
                     }
                 }
             }

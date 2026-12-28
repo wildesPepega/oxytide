@@ -115,7 +115,10 @@ impl App {
         }
 
         (scene.focus, scene.mouse) = (self.stage.focus, self.stage.mouse);
-        let covers = if is_row { self.queue_covers(ui, &scene, Some(rung)) } else { self.place_covers(ui, &scene, rung, (&track, picture)) };
+        let covers = match picture.filter(|_| !is_row) {
+            Some(picture) => self.place_covers(ui, &scene, rung, (&track, picture)),
+            None => self.queue_covers(ui, &scene, Some(rung)),
+        };
         let middle = Pos2::new(screen.center().x, risen.center.y);
         let half = covers.iter().fold(Vec2::splat(1.0), |half, (cover, _)| {
             let bounds = cover.bounds();
@@ -130,7 +133,7 @@ impl App {
     }
 
     /// All that can be seen, the `current` one last and with its click.
-    fn place_covers(&mut self, ui: &egui::Ui, scene: &Scene, rung: Rung, current: (&Track, Option<TextureId>)) -> Vec<(Cover, TextureId)> {
+    fn place_covers(&mut self, ui: &egui::Ui, scene: &Scene, rung: Rung, current: (&Track, TextureId)) -> Vec<(Cover, TextureId)> {
         let mut covers = Vec::new();
         #[cfg(test)]
         self.stage.drawn.clear();
@@ -145,7 +148,7 @@ impl App {
             let cover = relief::cover(scene, away as f32, self.stage.risen(away, song.id), on_axis, rung);
             if away == 0 {
                 self.click_relief(ui, cover.body(), song.id);
-                covers.extend(current.1.map(|picture| (cover, picture)));
+                covers.push((cover, current.1));
             } else {
                 if let Some(url) = song.cover_url(COVER_NOW).filter(|_| self.loaded_cover(&song).is_none()) {
                     self.request_cover(&url);
