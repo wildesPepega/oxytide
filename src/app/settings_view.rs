@@ -624,7 +624,7 @@ impl App {
 
         section(ui, "Lyrics", |ui| {
             let mut is_on = self.cfg.word_lyrics;
-            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
+            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
             if switch_row(ui, &mut is_on, "Lyrics from LRCLIB, word by word", help) {
                 self.switch_lrclib(is_on);
             }
@@ -713,8 +713,8 @@ impl App {
     // ------------------------------------------------------------------- discord
 
     fn scrobbling_page(&mut self, ui: &mut Ui) {
-        use crate::scrobble::{ScrobbleCmd, Service};
-        page_header(ui, "Scrobbling", "Keep a record of what you listen to on Last.fm or ListenBrainz. Nothing is sent until you connect an account, and Oxytide keeps no history of its own.");
+        use crate::scrobble::{ListenHost, ScrobbleCmd, Service};
+        page_header(ui, "Scrobbling", "Keep a record of what you listen to on Last.fm, ListenBrainz or tidalwave. Nothing is sent until you connect an account, and Oxytide keeps no history of its own.");
         let failed = |service: Service, note_of: &Option<(Service, String)>| note_of.as_ref().filter(|(s, _)| *s == service).map(|(_, why)| why.clone());
         let mut accounts_changed = false;
 
@@ -753,9 +753,37 @@ impl App {
             }
         });
 
-        section(ui, "ListenBrainz", |ui| {
+        section(ui, "ListenBrainz and tidalwave", |ui| {
+            let host = self.cfg.listenbrainz_host;
             if self.cfg.listenbrainz_token.is_empty() {
-                row_below(ui, "User token", "Find it on listenbrainz.org: Settings, then User token.", |ui| {
+                const HOSTS: [(ListenHost, &str); 3] = [(ListenHost::ListenBrainz, "ListenBrainz"), (ListenHost::Tidalwave, "tidalwave"), (ListenHost::Other, "Another server")];
+                let chosen = HOSTS.iter().position(|(of, _)| *of == host);
+                let help = "tidalwave is a listening tracker for TIDAL that you can host yourself. Another server has to take listens the way ListenBrainz does.";
+                let picked = row_below(ui, "Send to", help, |ui| ui::segmented(ui, egui::Id::new("listen_host"), &HOSTS.map(|(_, l)| l), chosen));
+                if let Some(i) = picked.filter(|i| HOSTS[*i].0 != host) {
+                    self.cfg.listenbrainz_host = HOSTS[i].0;
+                    self.scrobble_note = None;
+                    self.touch();
+                }
+                let address = match host {
+                    ListenHost::ListenBrainz => None,
+                    ListenHost::Tidalwave => Some(("Leave it empty for tidalwave.paul.wtf, or enter the address of your own tidalwave.", "tidalwave.paul.wtf")),
+                    ListenHost::Other => Some(("The server gets your token and your listens.", "https://")),
+                };
+                if let Some((help, hint)) = address {
+                    divider(ui);
+                    row_below(ui, "Address", help, |ui| {
+                        let width = (ui.available_width() - 140.0).clamp(160.0, 420.0);
+                        ui::glass_input(ui, egui::Id::new("listenbrainz_server"), &mut self.listenbrainz_server_input, hint, width, 1, 14.5);
+                    });
+                }
+                divider(ui);
+                let help = match host {
+                    ListenHost::ListenBrainz => "Find it on listenbrainz.org: Settings, then User token.",
+                    ListenHost::Tidalwave => "Create one in tidalwave, on the page Scrobbling.",
+                    ListenHost::Other => "The server's own pages say where to find it.",
+                };
+                row_below(ui, "Token", help, |ui| {
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - 140.0).clamp(160.0, 420.0);
                         let field = ui::glass_secret(ui, egui::Id::new("listenbrainz_token"), &mut self.listenbrainz_input, "Paste your token", width);
@@ -766,13 +794,18 @@ impl App {
                         if ready && (clicked || entered) {
                             self.scrobble_note = None;
                             self.listenbrainz_checking = true;
-                            self.scrobbler.send(ScrobbleCmd::LinkListenBrainz(self.listenbrainz_input.trim().to_string()));
+                            let (token, server) = (self.listenbrainz_input.trim().to_string(), self.listenbrainz_server_input.clone());
+                            self.scrobbler.send(ScrobbleCmd::LinkListenBrainz { token, host: self.cfg.listenbrainz_host, server });
                         }
                     });
                 });
             } else {
                 let title = format!("Connected as {}", self.cfg.listenbrainz_user);
-                if row(ui, &title, "The songs you listen to appear on your ListenBrainz profile.", |ui| action_button(ui, icons::LINK_BREAK, "Disconnect", false)).clicked() {
+                let help = match host {
+                    ListenHost::ListenBrainz => "The songs you listen to appear on your ListenBrainz profile.".into(),
+                    ListenHost::Tidalwave | ListenHost::Other => format!("The songs you listen to go to {}.", self.cfg.listenbrainz_server.trim_end_matches("/listenbrainz")),
+                };
+                if row(ui, &title, &help, |ui| action_button(ui, icons::LINK_BREAK, "Disconnect", false)).clicked() {
                     self.cfg.listenbrainz_user.clear();
                     self.cfg.listenbrainz_token.clear();
                     accounts_changed = true;
@@ -961,7 +994,7 @@ impl App {
             }
             divider(ui);
             let mut api = self.cfg.overlay_api;
-            if switch_row(ui, &mut api, "API", "JSON with what plays, the next song, the cover and the progress, for scripts and widgets.") {
+            if switch_row(ui, &mut api, "API", "JSON with what plays, the next song, the cover, the progress and the lyrics, for scripts and widgets.") {
                 self.cfg.overlay_api = api;
                 self.touch();
             }

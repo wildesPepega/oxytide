@@ -1,6 +1,5 @@
 //! Which waveforms are loaded ahead of the music, and when.
 
-use crate::app::sight::Sight;
 use crate::app::App;
 use crate::config::{RepeatMode, StreamQuality};
 use crate::envelope::{Arrived, AHEAD, LONGEST};
@@ -80,17 +79,21 @@ impl App {
     }
 
     fn is_waveform_needed(&self) -> bool {
-        let is_seen = self.egui_ctx.is_some() && !self.window_hidden && self.sight != Sight::Hidden && self.winamp.is_none();
-        let is_needed = is_seen && (self.shows_waveforms() || self.cfg.word_lyrics && self.reads_lyrics());
+        let reads_lyrics = self.is_asked_for_lyrics() || self.is_drawn() && self.reads_lyrics();
+        let is_needed = self.shows_waveforms() || self.cfg.word_lyrics && reads_lyrics;
         // nobody would answer there
         #[cfg(debug_assertions)]
         let is_needed = is_needed && !crate::demo::is_silent();
         is_needed
     }
 
+    fn is_drawn(&self) -> bool {
+        self.egui_ctx.is_some() && self.is_seen() && self.winamp.is_none()
+    }
+
     /// On a timeline. Elsewhere only the check of LRCLIB's words needs them.
     fn shows_waveforms(&self) -> bool {
-        self.cfg.whole_waveform && self.shows_detail() && self.stage.scene.is_some()
+        self.is_drawn() && self.cfg.whole_waveform && self.shows_detail() && self.stage.scene.is_some()
     }
 
     fn may_fetch_waveforms(&self) -> bool {

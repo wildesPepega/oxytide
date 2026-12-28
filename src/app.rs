@@ -31,7 +31,7 @@ use eframe::egui::{self, Color32, RichText, TextureHandle};
 
 use crate::audio::{Audio, AudioCmd, AudioEv, OutputDevice};
 use crate::config::{RepeatMode, Settings};
-use crate::system::{NowPlaying, SysEvent, System};
+use crate::system::{Controls, NowPlaying, SysEvent, System};
 use crate::update::{self, Release, UpdateEv, Updater};
 use crate::discord::{Discord, DiscordCmd};
 use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
@@ -144,6 +144,11 @@ const JAM_UNAVAILABLE: &str = "This song isn't available for you, the others kee
 /// So many seconds have to be heard after a break before the same song is loaded again for another one.
 const FURTHER: f64 = 10.0;
 
+/// The page of a song on the web.
+fn song_page(track: &Track) -> String {
+    track.url.clone().unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", track.id))
+}
+
 /// A track as the overlay API describes it.
 fn overlay_brief(t: &Track) -> crate::overlay::Brief {
     crate::overlay::Brief {
@@ -154,7 +159,7 @@ fn overlay_brief(t: &Track) -> crate::overlay::Brief {
         album: t.album_title(),
         cover: t.cover_url(COVER_NOW).unwrap_or_default(),
         duration: f64::from(t.duration),
-        url: t.url.clone().unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", t.id)),
+        url: song_page(t),
     }
 }
 
@@ -309,6 +314,8 @@ pub struct App {
     /// The `ListenBrainz` token being typed, and whether it is being checked.
     listenbrainz_input: String,
     listenbrainz_checking: bool,
+    /// The address of another server for it, as typed.
+    listenbrainz_server_input: String,
     /// Why linking a scrobbling service failed last.
     scrobble_note: Option<(crate::scrobble::Service, String)>,
     album_asked: HashSet<u64>,
@@ -695,6 +702,7 @@ impl App {
         let Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes } = parts;
         Self {
             playlists_loading: user.is_some(),
+            listenbrainz_server_input: Some(cfg.listenbrainz_server.clone()).filter(|server| server != crate::scrobble::TIDALWAVE).unwrap_or_default(),
             cfg,
             net,
             audio,
@@ -2141,10 +2149,7 @@ impl App {
             info: self.presence_info(track, meta),
             art_url: track.cover_url(COVER_NOW).unwrap_or_default(),
             artist_url: self.artist_picture(track).unwrap_or_default(),
-            url: track
-                .url
-                .clone()
-                .unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", track.id)),
+            url: song_page(track),
         });
     }
 
@@ -3029,7 +3034,8 @@ impl App {
             now: overlay_brief(t),
             next: self.peek_next().and_then(|(i, _)| self.queue.get(i)).map(overlay_brief),
         });
-        self.overlay.set(song, self.playing && !self.finished, self.position);
+        let place = self.heard_position();
+        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at));
     }
 
     fn start_update_install(&mut self) {
@@ -3067,6 +3073,10 @@ impl App {
                         self.seek(pos.clamp(0.0, (self.duration - 0.5).max(0.0)));
                     }
                 }
+                SysEvent::SetVolume(volume) => self.set_volume(volume),
+                SysEvent::SetShuffle(on) if on != self.shuffle_on() => self.toggle_shuffle(),
+                SysEvent::SetShuffle(_) => {}
+                SysEvent::SetRepeat(mode) => self.set_repeat(mode),
                 SysEvent::Show => self.show_window(),
                 SysEvent::ToggleWindow => {
                     // an open window goes to the tray, whether it has the focus or not (a click on
@@ -3094,6 +3104,7 @@ impl App {
                     artist: t.artist_name(),
                     album: t.album_title(),
                     cover_url: t.cover_url(COVER_NOW).unwrap_or_default(),
+                    url: song_page(t),
                     duration: f64::from(t.duration),
                 });
                 self.system.set_track(now);
@@ -3102,6 +3113,7 @@ impl App {
             self.sys_sent = Some((id, playing));
             self.sys_dirty = false;
         }
+        self.system.set_controls(Controls { volume: self.cfg.volume, shuffle: self.shuffle_on(), repeat: self.repeat_mode() });
     }
 
     fn show_window(&mut self) {
@@ -3261,11 +3273,16 @@ impl App {
         self.quitting
     }
 
+    fn turn_closed(&mut self) {
+        self.frame_at = Instant::now();
+        self.tick();
+    }
+
     /// Keep playing without a window until one is wanted (`true`) or the app should end (`false`).
     pub fn run_closed(&mut self) -> bool {
         let mut waiter = crate::wake::Waiter::new();
         loop {
-            self.tick();
+            self.turn_closed();
             if self.quitting {
                 return false;
             }
@@ -3295,9 +3312,11 @@ impl App {
                     self.cfg.lastfm_session = session;
                     self.touch();
                 }
-                ScrobbleEv::ListenBrainzLinked { user, token } => {
+                ScrobbleEv::ListenBrainzLinked { user, token, host, server } => {
                     self.listenbrainz_checking = false;
                     self.listenbrainz_input.clear();
+                    self.cfg.listenbrainz_host = host;
+                    self.cfg.listenbrainz_server = server;
                     self.scrobble_note = None;
                     self.cfg.listenbrainz_user = user;
                     self.cfg.listenbrainz_token = token;
@@ -3320,7 +3339,7 @@ impl App {
                         Service::ListenBrainz => {
                             self.cfg.listenbrainz_user.clear();
                             self.cfg.listenbrainz_token.clear();
-                            "ListenBrainz"
+                            self.cfg.listenbrainz_host.name()
                         }
                     };
                     self.touch();
@@ -3355,6 +3374,7 @@ impl App {
         }
         self.load_waveforms();
         self.choose_lyrics();
+        self.tell_lyrics();
         self.maybe_save();
     }
 
@@ -4106,7 +4126,23 @@ impl App {
         }
     }
 
-    fn use_tracks(&mut self, pl: &Playlist, action: PlAction, mut tracks: Vec<Track>) {
+    fn shuffle_tracks(&mut self, mut tracks: Vec<Track>, source: Option<String>) {
+        if self.in_jam() && self.jam_room_for(tracks.len()) == 0 {
+            return;
+        }
+        if !self.shuffle_on() {
+            self.toggle_shuffle();
+        }
+        if self.in_jam() {
+            // A jam plays what is added in the order it comes in, also with shuffle on.
+            shuffle_with(&mut tracks, clock_seed());
+            self.play_tracks(tracks, 0, source);
+        } else {
+            self.play_collection_tracks(tracks, source);
+        }
+    }
+
+    fn use_tracks(&mut self, pl: &Playlist, action: PlAction, tracks: Vec<Track>) {
         if tracks.is_empty() {
             if action != PlAction::Play {
                 self.toast(format!("“{}” has no songs", pl.title));
@@ -4115,21 +4151,7 @@ impl App {
         }
         let source = Some(pl.uuid.clone());
         match action {
-            PlAction::Shuffle => {
-                if self.in_jam() && self.jam_room_for(tracks.len()) == 0 {
-                    return;
-                }
-                if !self.shuffle_on() {
-                    self.toggle_shuffle();
-                }
-                if self.in_jam() {
-                    // A jam plays what is added in the order it comes in, also with shuffle on.
-                    shuffle_with(&mut tracks, clock_seed());
-                    self.play_tracks(tracks, 0, source);
-                } else {
-                    self.play_collection_tracks(tracks, source);
-                }
-            }
+            PlAction::Shuffle => self.shuffle_tracks(tracks, source),
             PlAction::Queue => {
                 // First, because a jam may have something to say about it.
                 self.toast("Added to queue".into());
@@ -4505,6 +4527,9 @@ impl App {
                 side_by_side(ui, self.page_adapts(), |ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
+                    }
+                    if !rows.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
+                        self.shuffle_tracks(shown(), Some(open.uuid.clone()));
                     }
                     self.collection_download_button(ui, &open);
                     if self.card_state(&open.uuid).own && action_button(ui, icons::PENCIL_SIMPLE, "Edit details", false).clicked() {
@@ -4993,7 +5018,7 @@ impl App {
         if let Some(url) = &pic {
             self.request_cover(url);
         }
-        let mut play_top = false;
+        let (mut play_top, mut shuffle_top) = (false, false);
         let mut share = false;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::hover());
@@ -5004,11 +5029,14 @@ impl App {
                 ui.label(ui::strong(RichText::new("ARTIST").size(11.5).color(look().accent)));
                 ui.label(ui::display(RichText::new(&artist.name).size(self.name_size.unwrap_or(34.0))));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                side_by_side(ui, self.page_adapts(), |ui| {
                     if !page.top_tracks.is_empty()
                         && action_button(ui, icons::PLAY, "Play", true).clicked()
                     {
                         play_top = true;
+                    }
+                    if !page.top_tracks.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
+                        shuffle_top = true;
                     }
                     if action_button(ui, icons::SHARE_NETWORK, "Share", false).clicked() {
                         share = true;
@@ -5105,6 +5133,9 @@ impl App {
         self.request_all(want);
         if play_top {
             self.play_collection_tracks(page.top_tracks.clone(), Some(format!("artist:{}", artist.id)));
+        }
+        if shuffle_top {
+            self.shuffle_tracks(page.top_tracks.clone(), Some(format!("artist:{}", artist.id)));
         }
         if share {
             self.share_url(format!("https://tidal.com/artist/{}", artist.id), ShareTarget::All);
@@ -7069,6 +7100,69 @@ mod open_tests {
     }
 }
 
+#[cfg(test)]
+mod desktop_tests {
+    use eframe::egui::vec2;
+
+    use super::jam::tests::in_jam;
+    use super::test_app::TestApp;
+    use crate::config::RepeatMode;
+    use crate::jam::room::Op;
+    use crate::system::{Controls, SysEvent};
+
+    fn asks(test: &mut TestApp, event: SysEvent) {
+        test.app.system.ask(event);
+        test.frame(vec![]);
+    }
+
+    #[test]
+    fn the_desktop_sets_volume_shuffle_and_repeat() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        asks(&mut test, SysEvent::SetVolume(0.3));
+        asks(&mut test, SysEvent::SetShuffle(true));
+        asks(&mut test, SysEvent::SetRepeat(RepeatMode::One));
+        let set = Controls { volume: 0.3, shuffle: true, repeat: RepeatMode::One };
+        assert_eq!((test.app.cfg.volume, test.app.cfg.shuffle, test.app.cfg.repeat), (0.3, true, RepeatMode::One));
+        assert_eq!(test.app.system.controls(), Some(set));
+        asks(&mut test, SysEvent::SetShuffle(false));
+        assert!(!test.app.cfg.shuffle && test.app.shuffle_order.is_empty());
+    }
+
+    #[test]
+    fn shuffle_that_is_on_already_keeps_its_order() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.toggle_shuffle();
+        test.app.shuffle_order = vec![1, 3, 0, 2];
+        asks(&mut test, SysEvent::SetShuffle(true));
+        assert_eq!(test.app.shuffle_order, [1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn the_desktop_hears_of_a_change_in_the_app() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.frame(vec![]);
+        test.app.set_volume(0.7);
+        test.app.toggle_shuffle();
+        test.app.set_repeat(RepeatMode::All);
+        test.frame(vec![]);
+        assert_eq!(test.app.system.controls(), Some(Controls { volume: 0.7, shuffle: true, repeat: RepeatMode::All }));
+    }
+
+    #[test]
+    fn in_a_jam_the_desktop_asks_the_room() {
+        let (mut test, mut ops) = in_jam(3);
+        asks(&mut test, SysEvent::SetShuffle(false));
+        assert_eq!(ops().len(), 0, "the room does not shuffle already");
+        asks(&mut test, SysEvent::SetShuffle(true));
+        assert!(matches!(ops()[..], [Op::SetShuffle { on: true, .. }]));
+        asks(&mut test, SysEvent::SetRepeat(RepeatMode::All));
+        assert!(matches!(ops()[..], [Op::SetRepeat(RepeatMode::All)]));
+        assert_eq!((test.app.cfg.shuffle, test.app.cfg.repeat), (false, RepeatMode::Off));
+        let room = test.app.system.controls().unwrap();
+        assert_eq!((room.shuffle, room.repeat), (false, RepeatMode::Off), "the room has not answered yet");
+    }
+}
+
 /// Debug builds only: `OXYTIDE_SHOT=out.png` saves a screenshot of the app
 /// window after a few seconds and quits. `OXYTIDE_SHOT_SEARCH=<text>` types
 /// a search first; `OXYTIDE_SHOT_SETTINGS`, `_NOW` and `_QUEUE` open the
@@ -8695,6 +8789,43 @@ mod tests {
         evening.breaks_off(50.0);
         assert_eq!((evening.test.app.loading, evening.test.app.stream_failures), (Some(4), 0));
         assert!(!evening.asked.try_iter().any(|cmd| matches!(cmd, AudioCmd::Halt)), "it goes on loading");
+    }
+
+    #[test]
+    fn the_shuffle_button_of_a_page_plays_what_the_page_shows() {
+        let click = |test: &mut test_app::TestApp| {
+            let button = test.frame(vec![]).texts("Shuffle")[0].center();
+            test.click(button);
+        };
+        let queued = |test: &test_app::TestApp| test.app.queue.iter().map(|track| track.id).collect::<std::collections::BTreeSet<u64>>();
+
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.open_songs(12);
+        test.app.queue.clear();
+        test.app.cfg.shuffle = false;
+        click(&mut test);
+        assert_eq!((queued(&test), test.app.cfg.shuffle), ((1..=12).collect(), true));
+        assert_eq!(test.app.playing_from.as_deref(), Some("Morning"));
+
+        test.app.list_filter = test_app::song(7).title;
+        click(&mut test);
+        assert_eq!((queued(&test), test.app.cfg.shuffle), ([7].into(), true), "only the songs that are shown, and shuffle stays on");
+
+        test.app.list_filter = "no such song".into();
+        assert!(!test.frame(vec![]).contains("Shuffle"));
+    }
+
+    #[test]
+    fn the_shuffle_button_of_an_artist_plays_the_popular_songs() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        let page = ArtistPage { artist: Artist { id: 9, ..Default::default() }, top_tracks: (1..=6).map(test_app::song).collect(), done: true, ..Default::default() };
+        test.app.artist_pages.insert(9, page, 1);
+        (test.app.view, test.app.current_artist) = (View::Artist, Some(9));
+        test.app.cfg.shuffle = false;
+        let button = test.frame(vec![]).texts("Shuffle")[0].center();
+        test.click(button);
+        assert_eq!((test.app.queue.len(), test.app.cfg.shuffle), (6, true));
+        assert_eq!(test.app.playing_from.as_deref(), Some("artist:9"));
     }
 
     #[test]

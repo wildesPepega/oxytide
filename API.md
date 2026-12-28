@@ -3,7 +3,7 @@
 Everything you need to make **themes** for Oxytide and to read what it plays from other programs.
 
 - [Themes](#themes): small text files, no code. A [whole design](#whole-designs) arranges everything itself, a [colour theme](#colour-themes) takes five minutes.
-- [Overlay API](#overlay-api): what plays now and next, as JSON from a small local web server, for stream overlays and other tools.
+- [Overlay API](#overlay-api): what plays now and next, and the lyrics, as JSON from a small local web server, for stream overlays and other tools.
 
 Example themes to copy from are in [`examples/themes/`](examples/themes/).
 
@@ -628,7 +628,7 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 
 TIDAL gives a time for each line only. On *Lyrics* the whole sung line starts just right of the playhead, and elsewhere it lights up as a whole. *Settings → Appearance → Lyrics → Lyrics from LRCLIB, word by word*, off at first, asks [LRCLIB](https://lrclib.net) for a time for each word. The words then run through the playhead of a `timeline`. In both styles of `lyrics` and in the *Full lyrics* drawer they light up from left to right as they are sung:
 
-- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Full lyrics* drawer. The next song is not asked about before it plays.
+- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Full lyrics* drawer. A program that asks the [local API](#apilyrics) for lyrics counts as well. The next song is not asked about before it plays.
 - Word times are shown only if they fit the sound of the song, which Oxytide checks while it loads the waveform. For that it loads the current and the next song a second time, about 3 MB each, while lyrics are open. It does so in designs without a `timeline` too, and with *Waveform of the whole song* off. Songs over 20 minutes are not checked. Songs that do not pass keep TIDAL's lines. Some songs with good word times do not pass, and now and then one with wrong times does.
 - At an ordinary change to the next song the words are there from the start. After a jump to another song TIDAL's lines show first, and the words take their place once the waveform is loaded.
 - With the setting on a waveform takes a few seconds longer to load. If you switch it on while a song's waveform is already there, that song is loaded once more.
@@ -787,6 +787,7 @@ A file that cannot be used (a typo in a colour, a missing `accent`, …) is list
 | `/` (also `/index.html`) | overlay page | A transparent page with cover, title, artist and progress, for a browser source in OBS and similar programs. |
 | `/overlay.json` | overlay page | The same JSON as `/api/now` (the page reads it). |
 | `/api/now` | API | What plays now and next, as JSON (below). |
+| `/api/lyrics` | API | The lyrics of the current song, with the times of lines and words, as JSON ([below](#apilyrics)). |
 | `/api/cover` | API | The cover of the current song (`image/jpeg` or `image/png`), `404` when there is none. |
 
 Only `GET` and `HEAD` are answered (anything else: `405`). A part that is switched off answers `404` with `{"error":"switched off in Oxytide's settings"}`; an unknown path answers `404`.
@@ -830,6 +831,34 @@ A song is loaded:
 - `position` and `duration` are seconds; `position` keeps counting between updates while `playing` is true. `progress` is `position / duration` (0 when the length is unknown).
 - `next` is `null` when nothing follows.
 - New fields may be added; existing ones keep their meaning.
+
+### `/api/lyrics`
+
+```json
+{
+  "id": 123456789,
+  "status": "ready",
+  "source": "lrclib",
+  "offset": 0.0,
+  "text": "Hey you\n\nBye",
+  "lines": [
+    { "start": 1.0, "end": 3.0, "text": "Hey you", "words": [
+      { "start": 1.0, "end": 1.5, "text": "Hey" },
+      { "start": 1.5, "end": 2.0, "text": "you" }
+    ] },
+    { "start": 3.0, "end": 5.0, "text": "", "words": [] },
+    { "start": 5.0, "end": 215.0, "text": "Bye", "words": [] }
+  ]
+}
+```
+
+- `id` is the song, as in `/api/now`, or `null` when no song is loaded.
+- `status` is `loading`, `ready` or `none` (no lyrics, or no song).
+- `source` is `tidal` or `lrclib`, and `null` unless `status` is `ready`.
+- `start` and `end` are seconds. To find the line being sung, add `offset` to the `position` of `/api/now`. It is the shift of the lyrics that is set in Oxytide.
+- A line without `text` is a break. `words` is empty when there are no times for the words of a line. `lines` is empty when the lyrics have no times at all, and then there is only `text`.
+- For ten seconds after a request, Oxytide loads lyrics as if you had them open, even if its window is closed. The first answer is therefore often `loading`. Ask again every few seconds: this keeps the lyrics coming for the next song, and the times of the words can arrive later than the lines.
+- [Lyrics from LRCLIB](#lyrics-word-by-word) are only used if they are switched on in Oxytide. While a program asks for lyrics, the songs you play are then sent to lrclib.net.
 
 ---
 

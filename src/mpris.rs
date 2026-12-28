@@ -12,7 +12,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-use crate::system::{NowPlaying, SysEvent};
+use crate::config::RepeatMode;
+use crate::system::{Controls, NowPlaying, SysEvent};
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const BUS_NAME: &str = "org.mpris.MediaPlayer2.oxytide";
@@ -28,11 +29,20 @@ struct State {
     playing: bool,
     position: f64,
     at: Instant,
+    controls: Controls,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Changed {
+    volume: bool,
+    shuffle: bool,
+    repeat: bool,
 }
 
 impl State {
     fn new() -> Self {
-        Self { now: None, serial: 0, playing: false, position: 0.0, at: Instant::now() }
+        let controls = Controls { volume: 1.0, shuffle: false, repeat: RepeatMode::Off };
+        Self { now: None, serial: 0, playing: false, position: 0.0, at: Instant::now(), controls }
     }
 
     fn position_at(&self, now: Instant) -> f64 {
@@ -63,6 +73,11 @@ impl State {
         jump
     }
 
+    fn set_controls(&mut self, controls: Controls) -> Changed {
+        let old = std::mem::replace(&mut self.controls, controls);
+        Changed { volume: old.volume != controls.volume, shuffle: old.shuffle != controls.shuffle, repeat: old.repeat != controls.repeat }
+    }
+
     fn status(&self) -> &'static str {
         match (&self.now, self.playing) {
             (None, _) => "Stopped",
@@ -88,7 +103,7 @@ impl State {
             if now.duration > 0.0 {
                 values.push(("mpris:length", Value::from(micros(now.duration))));
             }
-            for (key, text) in [("mpris:artUrl", &now.cover_url), ("xesam:title", &now.title), ("xesam:album", &now.album)] {
+            for (key, text) in [("mpris:artUrl", &now.cover_url), ("xesam:title", &now.title), ("xesam:album", &now.album), ("xesam:url", &now.url)] {
                 if !text.is_empty() {
                     values.push((key, Value::from(text.clone())));
                 }
@@ -229,12 +244,47 @@ impl Player {
     }
     #[zbus(property)]
     fn volume(&self) -> f64 {
-        1.0
+        lock(&self.state).controls.volume.into()
+    }
+    // zbus announces a property as soon as it is set, so the setters do not wait for the app.
+    #[zbus(property)]
+    fn set_volume(&mut self, volume: f64) {
+        if volume.is_nan() {
+            return;
+        }
+        let volume = volume.clamp(0.0, 1.0) as f32;
+        lock(&self.state).controls.volume = volume;
+        (self.send)(SysEvent::SetVolume(volume));
     }
     #[zbus(property)]
-    fn set_volume(&self, volume: f64) {
-        // the volume belongs to the app's own slider
-        let _ = volume;
+    fn shuffle(&self) -> bool {
+        lock(&self.state).controls.shuffle
+    }
+    #[zbus(property)]
+    fn set_shuffle(&mut self, on: bool) {
+        lock(&self.state).controls.shuffle = on;
+        (self.send)(SysEvent::SetShuffle(on));
+    }
+    #[zbus(property)]
+    fn loop_status(&self) -> String {
+        match lock(&self.state).controls.repeat {
+            RepeatMode::Off => "None",
+            RepeatMode::One => "Track",
+            RepeatMode::All => "Playlist",
+        }
+        .into()
+    }
+    #[zbus(property)]
+    fn set_loop_status(&mut self, status: String) -> zbus::fdo::Result<()> {
+        let repeat = match status.as_str() {
+            "None" => RepeatMode::Off,
+            "Track" => RepeatMode::One,
+            "Playlist" => RepeatMode::All,
+            _ => return Err(zbus::fdo::Error::InvalidArgs(format!("no loop status: {status}"))),
+        };
+        lock(&self.state).controls.repeat = repeat;
+        (self.send)(SysEvent::SetRepeat(repeat));
+        Ok(())
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
@@ -265,6 +315,7 @@ impl Player {
 enum Update {
     Track(Option<NowPlaying>),
     Playback(bool, f64),
+    Controls(Controls),
 }
 
 /// The running MPRIS service; dropping it takes the player off the bus.
@@ -295,6 +346,10 @@ impl Mpris {
 
     pub fn set_playback(&self, playing: bool, position: f64) {
         self.update(Update::Playback(playing, position));
+    }
+
+    pub fn set_controls(&self, controls: Controls) {
+        self.update(Update::Controls(controls));
     }
 
     fn update(&self, update: Update) {
@@ -340,6 +395,19 @@ async fn serve(send: Send, mut updates: UnboundedReceiver<Update>) -> zbus::Resu
                 player.get().await.playback_status_changed(emitter).await?;
                 if jump {
                     Player::seeked(emitter, micros(at)).await?;
+                }
+            }
+            Update::Controls(controls) => {
+                let changed = lock(&state).set_controls(controls);
+                let player = player.get().await;
+                if changed.volume {
+                    player.volume_changed(emitter).await?;
+                }
+                if changed.shuffle {
+                    player.shuffle_changed(emitter).await?;
+                }
+                if changed.repeat {
+                    player.loop_status_changed(emitter).await?;
                 }
             }
         }
@@ -389,6 +457,64 @@ mod tests {
         s.set_track(None);
         assert_eq!(s.status(), "Stopped");
         assert!(s.track_id().ends_with("NoTrack"));
+    }
+
+    fn player() -> (Player, Arc<Mutex<Vec<SysEvent>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let send: Send = Arc::new(move |event| log.lock().unwrap().push(event));
+        (Player { send, state: Arc::new(Mutex::new(state())) }, sent)
+    }
+
+    #[test]
+    fn volume_shuffle_and_repeat_can_be_set() {
+        let (mut player, sent) = player();
+        player.set_volume(0.25);
+        player.set_shuffle(true);
+        player.set_loop_status("Track".into()).unwrap();
+        assert_eq!((player.volume(), player.shuffle(), player.loop_status()), (0.25, true, "Track".into()));
+        assert_eq!(*sent.lock().unwrap(), [SysEvent::SetVolume(0.25), SysEvent::SetShuffle(true), SysEvent::SetRepeat(RepeatMode::One)]);
+    }
+
+    #[test]
+    fn a_volume_out_of_range_is_brought_into_it() {
+        let (mut player, sent) = player();
+        for (asked, set) in [(-1.0, 0.0), (7.0, 1.0), (f64::INFINITY, 1.0)] {
+            player.set_volume(asked);
+            assert_eq!(player.volume(), set, "{asked}");
+        }
+        sent.lock().unwrap().clear();
+        player.set_volume(f64::NAN);
+        assert_eq!((player.volume(), sent.lock().unwrap().len()), (1.0, 0));
+    }
+
+    #[test]
+    fn every_repeat_mode_has_its_mpris_name() {
+        let (mut player, sent) = player();
+        for (name, mode) in [("None", RepeatMode::Off), ("Track", RepeatMode::One), ("Playlist", RepeatMode::All)] {
+            player.set_loop_status(name.into()).unwrap();
+            assert_eq!(player.loop_status(), name);
+            assert_eq!(sent.lock().unwrap().pop(), Some(SysEvent::SetRepeat(mode)));
+        }
+        assert!(player.set_loop_status("Sometimes".into()).is_err());
+        assert_eq!((player.loop_status(), sent.lock().unwrap().len()), ("Playlist".into(), 0));
+    }
+
+    #[test]
+    fn only_what_differs_is_announced() {
+        let mut s = state();
+        let controls = Controls { volume: 0.5, shuffle: true, repeat: RepeatMode::Off };
+        assert_eq!(s.set_controls(controls), Changed { volume: true, shuffle: true, repeat: false });
+        assert_eq!(s.set_controls(controls), Changed::default());
+        assert_eq!(s.set_controls(Controls { repeat: RepeatMode::All, ..controls }), Changed { repeat: true, ..Changed::default() });
+    }
+
+    #[test]
+    fn the_metadata_links_to_the_song() {
+        let mut s = state();
+        assert!(!s.metadata().contains_key("xesam:url"));
+        s.set_track(Some(NowPlaying { url: "https://tidal.com/browse/track/7".into(), ..Default::default() }));
+        assert_eq!(<&str>::try_from(&s.metadata()["xesam:url"]).unwrap(), "https://tidal.com/browse/track/7");
     }
 
     /// `dbus-run-session -- cargo test mpris::tests::live -- --ignored`, then look at it with `busctl`.

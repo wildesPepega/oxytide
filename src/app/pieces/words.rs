@@ -6,6 +6,7 @@ use crate::app::App;
 use crate::lrclib::Ask;
 use crate::model::{Lyrics, Track};
 use crate::net::Cmd;
+use crate::overlay::SongLyrics;
 use crate::theme::parts::Element;
 use crate::theme::read::has;
 use crate::words::{Shown, Tidal};
@@ -42,6 +43,10 @@ pub fn word_lyrics_switch(song: u64, off: &[u64], shown: Option<u64>) -> Option<
 impl App {
     /// Once in each tick, after the answers of the network.
     pub(in crate::app) fn choose_lyrics(&mut self) {
+        let is_asked_for = self.is_asked_for_lyrics();
+        if is_asked_for {
+            self.load_track_info();
+        }
         let needed = self.lyrics_needed.take();
         let current = self.current.as_ref().map(|song| song.id);
         if self.cfg.word_lyrics {
@@ -54,21 +59,40 @@ impl App {
         }
         if let Some(asked) = self.words.waits_for() {
             // `needed` is still the song before when the song has just changed
-            let may_go_on = needed.is_some_and(|(_, reader)| self.is_open(reader)) && self.may_name_to_lrclib(asked);
+            let is_read = is_asked_for || needed.is_some_and(|(_, reader)| self.is_open(reader));
+            let may_go_on = is_read && self.may_name_to_lrclib(asked);
             if !may_go_on && self.net.send(Cmd::WithdrawWordLyrics) {
                 self.words.note_withdrawn();
             }
         }
         let Some(song) = current else { return };
-        if needed.is_some_and(|(of, reader)| of == song && self.is_open(reader)) {
+        if is_asked_for || needed.is_some_and(|(of, reader)| of == song && self.is_open(reader)) {
             self.ask_lrclib(song);
         }
         let new = (self.info_for == Some(song)).then(|| self.wanted_lyrics(song)).filter(|wanted| *wanted != self.shown);
-        let clock = self.egui_ctx.as_ref().map_or(0.0, |ctx| ctx.input(|input| input.time));
-        let may_exchange = self.stage.fade.step(new.is_some(), clock);
+        let clock = self.egui_ctx.as_ref().map(|ctx| ctx.input(|input| input.time));
+        let may_exchange = clock.is_none_or(|clock| self.stage.fade.step(new.is_some(), clock));
         if let Some(wanted) = new.filter(|_| may_exchange) {
             self.show_lyrics(wanted);
         }
+    }
+
+    /// Once in each tick, after they were chosen.
+    pub(in crate::app) fn tell_lyrics(&self) {
+        let Some(song) = self.current.as_ref().filter(|_| self.is_asked_for_lyrics()) else { return };
+        self.overlay.set_lyrics(&SongLyrics {
+            song: song.id,
+            lyrics: self.lyrics.as_ref().filter(|_| self.info_for == Some(song.id)),
+            is_of_lrclib: self.song_of_lrclib().is_some(),
+            rev: self.lyrics_rev,
+            duration: song.duration.into(),
+            offset_ms: self.cfg.lyric_offset_ms,
+        });
+    }
+
+    /// By another program, which needs no window of ours.
+    pub(super) fn is_asked_for_lyrics(&self) -> bool {
+        self.overlay.wants_lyrics() && self.user.is_some()
     }
 
     /// It was drawn in the last frame, but a click in that frame may have closed it, and a drawer is still drawn
@@ -100,8 +124,12 @@ impl App {
         is_used
     }
 
+    pub(super) fn is_seen(&self) -> bool {
+        !self.window_hidden && self.sight != Sight::Hidden
+    }
+
     fn may_name_to_lrclib(&self, song: u64) -> bool {
-        self.uses_lrclib(song) && !self.offline && !self.window_hidden && self.sight != Sight::Hidden
+        self.uses_lrclib(song) && !self.offline && (self.is_seen() || self.is_asked_for_lyrics())
     }
 
     fn tidal(&self) -> Tidal {
@@ -194,7 +222,7 @@ impl App {
 mod tests {
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, Shape};
 
@@ -205,7 +233,7 @@ mod tests {
     use super::*;
     use crate::app::test_app::{Drawn, TestApp};
     use crate::app::SettingsTab;
-    use crate::audio::{test_server, AudioEv};
+    use crate::audio::{test_server, Audio, AudioEv};
     use crate::config::RepeatMode;
     use crate::lrclib::{Answer, Ask, Record, Words};
     use crate::model::Track;
@@ -1227,7 +1255,7 @@ mod tests {
     #[test]
     fn the_setting_is_the_first_of_the_lyrics_in_every_design() {
         const TITLE: &str = "Lyrics from LRCLIB, word by word";
-        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
+        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
         for mut test in [glass(), asked()] {
             test.app.cfg.word_lyrics = false;
             (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Appearance);
@@ -1295,5 +1323,148 @@ mod tests {
         assert!(test.ctx.wants_keyboard_input());
         press_w(&mut test);
         assert!(message(&test).is_empty() && test.app.cfg.word_lyrics_off.is_empty());
+    }
+
+    /// A program asks the local API for the lyrics, again and again.
+    fn pass_asked(test: &mut TestApp, seconds: f64) {
+        test.app.overlay.ask_for_lyrics(Duration::ZERO);
+        pass(test, seconds);
+    }
+
+    fn told_outside(test: &TestApp) -> (serde_json::Value, serde_json::Value) {
+        let mut answer = test.app.overlay.told_lyrics();
+        (answer["id"].take(), answer["lines"][0]["text"].take())
+    }
+
+    /// The local API is on, and song 2 of 200 seconds plays.
+    fn asked_for_the_place(port: u16) -> (TestApp, Sender<AudioEv>) {
+        let mut test = glass();
+        play(&mut test, 2);
+        let (audio, _, events) = Audio::watched();
+        (test.app.audio, test.app.cfg.overlay_api, test.app.cfg.overlay_port) = (audio, true, port);
+        (test.app.duration, test.app.loading) = (200.0, None);
+        test.frame(vec![]);
+        assert!(test.app.overlay.running(), "{:?}", test.app.overlay.error);
+        (test, events)
+    }
+
+    fn report(events: &Sender<AudioEv>, position: f64, audible_at: Instant) {
+        events.send(AudioEv::Timing { position, audible_at }).unwrap();
+        events.send(AudioEv::Progress { position, duration: 200.0 }).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_asks_for_the_place_never_sees_it_go_back() {
+        let (mut test, events) = asked_for_the_place(27236);
+        for is_closed in [false, true] {
+            let start = Instant::now();
+            let (mut last, mut asked) = (0.0, start);
+            for turn in 0..12 {
+                // the player counts whole buffers and reports late
+                if turn % 4 == 0 {
+                    let audible_at = Instant::now() + Duration::from_millis(30);
+                    report(&events, 100.0 + (audible_at - start).as_secs_f64(), audible_at);
+                }
+                if is_closed {
+                    test.app.turn_closed();
+                } else {
+                    test.frame(vec![]);
+                }
+                for wait in [0, 50] {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    let place = test.app.overlay.told_place();
+                    // the shown time catches up by running up to a fifth slower
+                    let slack = 0.005 + 0.2 * asked.elapsed().as_secs_f64();
+                    assert!(place > last - slack, "{place} after {last}, turn {turn}, closed: {is_closed}");
+                    (last, asked) = (place, Instant::now());
+                }
+            }
+            let heard = 100.0 + start.elapsed().as_secs_f64();
+            assert!((last - heard).abs() < 0.1, "{last}, {heard} is heard, closed: {is_closed}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_asks_sees_a_song_stand_while_it_loads() {
+        let (mut test, _events) = asked_for_the_place(27237);
+        (test.app.playing, test.app.loading) = (true, Some(2));
+        test.frame(vec![]);
+        let place = test.app.overlay.told_place();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(test.app.overlay.told_place(), place);
+    }
+
+    #[test]
+    fn a_program_that_asks_gets_the_lyrics_without_a_view_of_them() {
+        let asks_tidal = |test: &mut TestApp| std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::LoadTrackInfo { track_id: 2 }));
+        let ways: [Change; 3] = [("Glass", |_| ()), ("hidden", |test| test.app.window_hidden = true), ("the WinAMP look", |test| test.app.enter_winamp(&test.ctx.clone()))];
+        for (what, change) in ways {
+            let mut test = glass();
+            play(&mut test, 2);
+            change(&mut test);
+            pass(&mut test, 1.0);
+            assert!(!asks_tidal(&mut test), "{what}: nobody asked");
+            pass_asked(&mut test, 1.0);
+            assert!(asks_tidal(&mut test), "{what}");
+            tidal_answers(&mut test, 2, of_tidal());
+            assert_eq!(told_outside(&test), (2.into(), "Of TIDAL".into()), "{what}");
+        }
+        let mut test = glass();
+        play(&mut test, 2);
+        test.app.user = None;
+        pass_asked(&mut test, 1.0);
+        assert!(!asks_tidal(&mut test), "signed out");
+    }
+
+    #[test]
+    fn a_program_that_asks_gets_the_words_of_lrclib() {
+        for (what, change) in ENDS {
+            let mut test = ready();
+            change(&mut test);
+            let keeps_from_lrclib = ["the setting is off", "the song is switched off", "signed out", "offline"].contains(&what);
+            (0..5).for_each(|_| pass_asked(&mut test, 1.0));
+            assert_eq!(told(&mut test), if keeps_from_lrclib { vec![] } else { vec![Some(2)] }, "{what}");
+            if !keeps_from_lrclib {
+                lrclib_answers(&mut test, 2, with_words(true));
+                pass_asked(&mut test, 1.0);
+                assert!(has_word_times(&test) && test.app.overlay.told_lyrics()["source"] == "lrclib", "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_that_stops_asking_is_a_view_that_closes() {
+        let mut test = ready();
+        test.app.window_hidden = true;
+        pass_asked(&mut test, 1.0);
+        assert_eq!(told(&mut test), [Some(2)]);
+        test.app.overlay.ask_for_lyrics(Duration::from_secs(60));
+        pass(&mut test, 1.0);
+        assert_eq!(told(&mut test), [None]);
+    }
+
+    #[test]
+    fn songs_are_loaded_for_the_words_that_a_program_asks_for() {
+        for (place, mut test) in places() {
+            test.app.window_hidden = true;
+            (0..20).for_each(|_| pass_asked(&mut test, 1.0));
+            assert_eq!(streams(&mut test), 1, "{place}");
+        }
+        let (mut test, _) = listening();
+        test.app.window_hidden = true;
+        (0..20).for_each(|_| pass_asked(&mut test, 1.0));
+        assert_eq!(streams(&mut test), 0, "without LRCLIB there is nothing to check, and nobody sees the timeline");
+    }
+
+    #[test]
+    fn a_closed_window_does_not_hold_the_lyrics_back() {
+        let mut test = ready();
+        test.app.stage.fade.note_drawn();
+        test.frame(vec![]);
+        test.app.egui_ctx = None;
+        test.app.words.answered(2, with_words(true));
+        test.app.overlay.ask_for_lyrics(Duration::ZERO);
+        (0..3).for_each(|_| test.app.tick());
+        assert!(has_word_times(&test) && test.app.overlay.told_lyrics()["source"] == "lrclib");
     }
 }

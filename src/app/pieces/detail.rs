@@ -250,12 +250,12 @@ impl App {
     }
 
     /// Whether the place in the song moves on by itself.
-    pub(super) fn runs(&self) -> bool {
+    pub(in crate::app) fn runs(&self) -> bool {
         self.playing && !self.finished && self.loading.is_none() && !self.scrubbing
     }
 
     /// The place in the song that is heard now, the same in the whole frame.
-    pub(super) fn heard_position(&mut self) -> f64 {
+    pub(in crate::app) fn heard_position(&mut self) -> f64 {
         if let Some(place) = self.sought_place() {
             self.heard.put(place);
             return place;
