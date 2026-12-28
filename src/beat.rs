@@ -424,11 +424,16 @@ mod tests {
     use std::f64::consts::TAU;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{bail, Result};
 
     use super::*;
-    use crate::envelope::{BassCollector, Collector};
+    use crate::envelope::{BassCollector, Collector, Loaded, Loader};
+    use crate::model::Track;
     use crate::onsets;
+    use crate::tidal::TidalClient;
+    use crate::transition::{key_of, mix, Kind, Mix, Side};
 
     const RATE: u32 = 22_050;
 
@@ -905,5 +910,428 @@ mod tests {
         let right = all(songs.len(), |i| measure(&songs[i])).into_iter().filter(|&is_right| is_right).count();
         assert_eq!(right, songs.len(), "so many are right");
         assert!(right > 0, "no songs");
+    }
+
+    /// A song from TIDAL and what the app would know about it.
+    struct Analysed {
+        track: Track,
+        shape: Option<Shape>,
+        /// Beats a minute.
+        without_hint: Option<f64>,
+        loading: Duration,
+        shaping: Duration,
+    }
+
+    const COLUMNS: &str = "id\ttitle\ttidal_tempo\ttempo\ttempo_without_hint\tfirst\thead\ttail\tsound_from\tloud_from\tloud_to\tseconds\tkey\tloading_ms\tshape_ms";
+
+    impl Analysed {
+        async fn new(client: &mut TidalClient, id: u64) -> Result<Self> {
+            let track = client.track(id).await?;
+            let stream = client.envelope_info(id).await?;
+            let mut loader = Loader::default();
+            let began = Instant::now();
+            loader.load(id, stream.source, stream.codec, f64::from(track.duration), true);
+            let loaded = loop {
+                if let Some(loaded) = loader.take() {
+                    break loaded;
+                }
+                if began.elapsed() > Duration::from_secs(300) {
+                    bail!(NotLoaded("it did not arrive within 5 minutes"));
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            };
+            let loading = began.elapsed();
+            let (envelope, onsets, bass) = match loaded {
+                Loaded::Done { envelope, onsets: Some(onsets), bass, .. } => (envelope, onsets, bass),
+                Loaded::Done { .. } => bail!("it has no onsets"),
+                Loaded::Failed { is_lost: true, .. } => bail!(NotLoaded("the connection was lost while it loaded")),
+                Loaded::Failed { .. } => bail!(NotLoaded("the loader failed, RUST_LOG=oxytide::envelope=warn says why")),
+            };
+            let began = Instant::now();
+            let shape = Shape::of(&envelope, &onsets, &bass, track.bpm);
+            let shaping = began.elapsed();
+            let without_hint = Shape::of(&envelope, &onsets, &bass, None).and_then(|shape| shape.grid).map(|grid| 60.0 / grid.beat);
+            Ok(Self { track, shape, without_hint, loading, shaping })
+        }
+
+        fn title(&self) -> String {
+            self.track.title.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+
+        /// In the order of `COLUMNS`. Empty where nothing is known.
+        fn row(&self) -> String {
+            let number = |value: Option<f64>, digits: usize| value.map(|value| format!("{value:.digits$}")).unwrap_or_default();
+            let (shape, grid) = (self.shape, self.shape.and_then(|shape| shape.grid));
+            let key = [&self.track.key, &self.track.key_scale].into_iter().flatten().flat_map(|part| part.split_whitespace()).collect::<Vec<_>>();
+            let ms = |time: Duration| number(Some(time.as_secs_f64() * 1000.0), 1);
+            [
+                self.track.id.to_string(),
+                self.title(),
+                number(self.track.bpm.map(f64::from), 2),
+                number(grid.map(|grid| 60.0 / grid.beat), 3),
+                number(self.without_hint, 3),
+                number(grid.map(|grid| grid.first), 3),
+                number(grid.map(|grid| grid.head.into()), 2),
+                number(grid.map(|grid| grid.tail.into()), 2),
+                number(shape.map(|shape| shape.sound_from), 3),
+                number(shape.map(|shape| shape.loud_from), 3),
+                number(shape.map(|shape| shape.loud_to), 3),
+                number(shape.map(|shape| shape.seconds), 2),
+                key.join(" "),
+                ms(self.loading),
+                ms(self.shaping),
+            ]
+            .join("\t")
+        }
+
+        /// Without lyrics, so nobody sings. `None` if one of the two has no shape.
+        fn mix_into(&self, new: &Self, fallback: f32) -> Option<Mix> {
+            let [old, new] = [self, new].map(|song| {
+                let key = key_of(song.track.key.as_deref(), song.track.key_scale.as_deref());
+                song.shape.as_ref().map(|shape| Side { shape, key, sung: &[] })
+            });
+            Some(mix(old?, new?, fallback))
+        }
+    }
+
+    /// In small letters, without what is in brackets and without anything but letters and digits. A name that has nothing
+    /// else keeps what is in its brackets, or all of it.
+    fn bare(name: &str) -> String {
+        let mut depth = 0_usize;
+        let is_outside = |letter: &char| {
+            match letter {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                _ => return depth == 0,
+            }
+            false
+        };
+        let name = name.trim().to_lowercase();
+        let letters = |name: &str| name.chars().filter(|letter| letter.is_alphanumeric()).collect::<String>();
+        let outside = letters(&name.chars().filter(is_outside).collect::<String>());
+        [outside, letters(&name)].into_iter().find(|name| !name.is_empty()).unwrap_or(name)
+    }
+
+    /// The first one with this title that is by this artist, alone or with others.
+    fn first_match<'a>(tracks: &'a [Track], artist: &str, title: &str) -> Option<&'a Track> {
+        let (artist, title) = (bare(artist), bare(title));
+        tracks.iter().find(|track| {
+            let is_by = bare(&track.artist_name()) == artist || track.artist_list().iter().any(|one| bare(&one.name) == artist);
+            is_by && bare(&track.title) == title
+        })
+    }
+
+    /// The loader does not hand on why, which can be a refusal by the server that has the audio.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct NotLoaded(&'static str);
+
+    /// How many songs or searches in a row TIDAL has refused or the loader has failed on. After two nothing more is
+    /// asked for.
+    #[derive(Default)]
+    struct Failures(u8);
+
+    impl Failures {
+        fn are_enough(&self) -> bool {
+            self.0 >= 2
+        }
+
+        fn note(&mut self, error: Option<&anyhow::Error>) {
+            use crate::tidal::{is_session_expired, plays_elsewhere, refusal};
+            // the client names the status of a 401, and of a 403 about one song, only in the text
+            let has_status = |e: &anyhow::Error| e.chain().any(|e| ["HTTP 401", "HTTP 403", "HTTP 429"].iter().any(|status| e.to_string().starts_with(status)));
+            match error.filter(|e| e.is::<NotLoaded>() || refusal(e).is_some() || is_session_expired(e) || plays_elsewhere(e) || has_status(e)) {
+                Some(e) => {
+                    self.0 += 1;
+                    if self.are_enough() {
+                        println!("STOPPED: two in a row were refused or did not load. The last one: {}", crate::http::describe(e).replace('\n', " "));
+                    }
+                }
+                None => self.0 = 0,
+            }
+        }
+    }
+
+    /// The ids of the songs in `list`, each a line with artist, tab and title.
+    async fn find(client: &mut TidalClient, list: &str, pause: Duration, failures: &mut Failures) -> Vec<String> {
+        let mut ids = Vec::new();
+        for line in list.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if failures.are_enough() {
+                break;
+            }
+            let Some((artist, title)) = line.split_once('\t') else {
+                println!("NOT FOUND {line}: no tab between artist and title");
+                continue;
+            };
+            let results = client.search(&format!("{artist} {title}")).await;
+            failures.note(results.as_ref().err());
+            match results {
+                Ok(results) => match first_match(&results.tracks, artist, title) {
+                    Some(track) => {
+                        println!("found {} {} - {}", track.id, track.artist_name(), track.title);
+                        ids.push(track.id.to_string());
+                    }
+                    None => println!("NOT FOUND {artist} - {title}: none of {} tracks matches", results.tracks.len()),
+                },
+                Err(e) => println!("NOT FOUND {artist} - {title}: {}", crate::http::describe(&e).replace('\n', " ")),
+            }
+            tokio::time::sleep(pause).await;
+        }
+        ids
+    }
+
+    /// One song after the other. `each` gets every song that could be loaded, as soon as it is there.
+    async fn analyse(client: &mut TidalClient, ids: &str, pause: Duration, failures: &mut Failures, mut each: impl FnMut(&Analysed)) -> Vec<Analysed> {
+        let mut known = std::collections::HashSet::new();
+        let ids: Vec<&str> = ids.split(',').map(str::trim).filter(|id| !id.is_empty() && known.insert(*id)).collect();
+        let mut songs = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            if failures.are_enough() {
+                break;
+            }
+            if i > 0 {
+                tokio::time::sleep(pause).await;
+            }
+            let song = match id.parse() {
+                Ok(id) => {
+                    let song = Analysed::new(client, id).await;
+                    failures.note(song.as_ref().err());
+                    song
+                }
+                Err(_) => Err(anyhow::anyhow!("this is no track id")),
+            };
+            let place = format!("{}/{} {id}", i + 1, ids.len());
+            match song {
+                Ok(song) => {
+                    let grid = song.shape.and_then(|shape| shape.grid);
+                    let found = grid.map_or("no grid".into(), |grid| format!("{:.2} head {:.2} tail {:.2}", 60.0 / grid.beat, grid.head, grid.tail));
+                    println!("{place} {}: {found}, loaded in {:.0?}", song.title(), song.loading);
+                    each(&song);
+                    songs.push(song);
+                }
+                Err(e) => println!("{place} FAILED: {}", crate::http::describe(&e).replace('\n', " ")),
+            }
+        }
+        songs
+    }
+
+    /// What every song gets with the one after it, and what all of them would get with each other.
+    fn summary(songs: &[Analysed], fallback: f32) -> Vec<String> {
+        let mut lines: Vec<String> = songs
+            .windows(2)
+            .map(|pair| {
+                let titles = format!("{} -> {}", pair[0].title(), pair[1].title());
+                match pair[0].mix_into(&pair[1], fallback) {
+                    Some(Mix { kind, leave, enter, length, tempo, .. }) => {
+                        format!("{titles}: {kind:?} leave {leave:.2} enter {enter:.2} length {length:.2} speed {:.4}", tempo.speed)
+                    }
+                    None => format!("{titles}: one of them has no shape"),
+                }
+            })
+            .collect();
+
+        let pairs = (0..songs.len()).flat_map(|old| (0..songs.len()).filter(move |&new| new != old).map(move |new| (old, new)));
+        let kinds: Vec<Option<Kind>> = pairs.map(|(old, new)| songs[old].mix_into(&songs[new], fallback).map(|mix| mix.kind)).collect();
+        let count = |wanted: Option<Kind>| kinds.iter().filter(|&&kind| kind == wanted).count();
+        let counts = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade].map(|kind| format!("{kind:?} {}", count(Some(kind))));
+        lines.push(format!("{} ordered pairs: {}, without a shape {}", kinds.len(), counts.join(", "), count(None)));
+
+        let has_beat = |song: &Analysed| song.shape.and_then(|shape| shape.grid).map_or([false; 2], |grid| [grid.head, grid.tail].map(|share| share >= HAS_BEAT));
+        let beats: Vec<[bool; 2]> = songs.iter().map(has_beat).collect();
+        let songs_with = |is_wanted: fn(&[bool; 2]) -> bool| beats.iter().filter(|ends| is_wanted(ends)).count();
+        let (head, tail) = (songs_with(|ends| ends[0]), songs_with(|ends| ends[1]));
+        let (both, none) = (songs_with(|ends| ends[0] && ends[1]), songs_with(|ends| !ends[0] && !ends[1]));
+        lines.push(format!("{} songs, with a beat: at the head {head}, at the tail {tail}, at both {both} (counted in head and tail too), at none {none}", songs.len()));
+        lines
+    }
+
+    fn analysed(id: u64, title: &str, bpm: f64, [head, tail]: [f32; 2]) -> Analysed {
+        let grid = Grid { beat: 60.0 / bpm, first: 0.5, head, tail };
+        let shape = Shape { seconds: 240.0, sound_from: 0.02, loud_from: 0.5, loud_to: 0.5 + 440.0 * grid.beat, grid: Some(grid) };
+        let track = Track { id, title: title.into(), bpm: Some(120.0), key: Some("FSharp".into()), key_scale: Some("MINOR".into()), ..Track::default() };
+        Analysed { track, shape: Some(shape), without_hint: Some(60.0), loading: Duration::from_micros(812_340), shaping: Duration::from_micros(5_060) }
+    }
+
+    #[test]
+    fn a_song_makes_a_line_of_the_table() {
+        let song = analysed(7, "A\tsong\nof two", 120.0, [2.345, 0.0]);
+        assert_eq!(song.row(), "7\tA song of two\t120.00\t120.000\t60.000\t0.500\t2.35\t0.00\t0.020\t0.500\t220.500\t240.00\tFSharp MINOR\t812.3\t5.1");
+        let track = Track { id: 8, title: "Noise".into(), ..Track::default() };
+        let unknown = Analysed { track, shape: None, without_hint: None, ..song };
+        assert_eq!(unknown.row(), "8\tNoise\t\t\t\t\t\t\t\t\t\t\t\t812.3\t5.1");
+        for row in [unknown.row(), analysed(7, "A", 120.0, [2.0; 2]).row()] {
+            assert_eq!(row.split('\t').count(), COLUMNS.split('\t').count());
+        }
+    }
+
+    #[test]
+    fn every_ordered_pair_is_counted_once() {
+        let mut songs = vec![
+            analysed(1, "Steady", 120.0, [3.0; 2]),
+            analysed(2, "Steady too", 120.0, [3.0; 2]),
+            analysed(3, "Only its head", 120.0, [3.0, 0.0]),
+            analysed(4, "Only its tail", 120.0, [0.0, 3.0]),
+        ];
+        songs.push(Analysed { shape: Some(Shape { grid: None, ..songs[0].shape.unwrap() }), ..analysed(5, "No beat", 120.0, [0.0; 2]) });
+        let lines = summary(&songs, 6.0);
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].starts_with("Steady -> Steady too: Blend leave ") && lines[0].ends_with(" length 16.00 speed 1.0000"), "{}", lines[0]);
+        assert_eq!(lines[2], "Only its head -> Only its tail: Crossfade leave 214.50 enter 0.02 length 6.00 speed 1.0000");
+        // out of 1, 2 and 4 into 1, 2 and 3 there is a blend, out of 3 and 5 no beat to go by
+        assert_eq!(lines[4], "20 ordered pairs: Blend 7, Rise 0, Drop 0, Echo 5, Crossfade 8, without a shape 0");
+        assert_eq!(lines[5], "5 songs, with a beat: at the head 3, at the tail 3, at both 2 (counted in head and tail too), at none 1");
+
+        songs[4].shape = None;
+        let lines = summary(&songs, 6.0);
+        assert_eq!(lines[3], "Only its tail -> No beat: one of them has no shape");
+        assert_eq!(lines[4], "20 ordered pairs: Blend 7, Rise 0, Drop 0, Echo 2, Crossfade 3, without a shape 8");
+    }
+
+    #[test]
+    fn songs_that_cannot_be_loaded_do_not_end_the_run() {
+        use crate::tidal::test_server::{client, playback_info, serve};
+        let (samples, _) = song(&[Part { beats: 111.0, ..LOUD }], 111.0, RATE, 7);
+        let mut wav = crate::audio::test_wav(RATE, 60.0);
+        for (frame, sample) in wav[44..].as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+            let [low, high] = ((sample * 32_767.0) as i16).to_le_bytes();
+            *frame = [low, high, low, high];
+        }
+        let (file, _) = crate::audio::test_server(std::sync::Arc::new(wav), true);
+        let (address, seen) = serve(move |line| match line {
+            _ if line.contains("/tracks/2") => (404, "{}".into()),
+            _ if line.contains("/playbackinfopostpaywall") => (200, playback_info(&file, "NONE")),
+            // the file is shorter than TIDAL says
+            _ if line.contains("/tracks/3") => (200, r#"{"id": 3, "title": "Cut", "duration": 200}"#.into()),
+            _ => (200, r#"{"id": 1, "title": "Whole", "duration": 60, "bpm": 111, "key": "C", "keyScale": "MAJOR"}"#.into()),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut rows = Vec::new();
+        let songs = runtime.block_on(analyse(&mut client(&address), "2, x, 3, 1, 1,2", Duration::ZERO, &mut Failures::default(), |song| rows.push(song.row())));
+        assert_eq!(songs.iter().map(|song| song.track.id).collect::<Vec<_>>(), [1]);
+        assert!(rows.len() == 1 && rows[0].starts_with("1\tWhole\t111.00\t"), "{rows:?}");
+        assert!(songs[0].shape.and_then(|shape| shape.grid).is_some_and(|grid| grid.head >= STEADY && grid.tail >= STEADY));
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|line| line.starts_with("GET ")), "{seen:?}");
+        assert_eq!(seen.iter().filter(|line| line.contains("audioquality=LOW")).count(), 2, "{seen:?}");
+    }
+
+    #[test]
+    fn a_song_is_found_by_its_artist_and_title() {
+        let track = |id: u64, artists: &[&str], title: &str| {
+            let artists: Vec<_> = artists.iter().map(|name| serde_json::json!({ "id": id, "name": name })).collect();
+            serde_json::from_value::<Track>(serde_json::json!({ "id": id, "title": title, "artists": artists })).unwrap()
+        };
+        let tracks = [
+            track(1, &["Somebody Else"], "Night Drive"),
+            track(2, &["The Made-Ups"], "Night Drive Home"),
+            track(3, &["Guest", "The Made-Ups"], "Night Drive (feat. Guest) [Live]"),
+            track(4, &["The Made-Ups"], "Night Drive"),
+            track(5, &["Salt", "Sand"], "Don't Stop!"),
+            track(6, &["Élan"], "(Intro)"),
+            track(7, &["Élan"], "?"),
+        ];
+        for (artist, title, wanted) in [
+            ("the made ups", "NIGHT DRIVE", Some(3)),
+            ("The Made-Ups (Band)", "Night-Drive (Radio Edit)", Some(3)),
+            ("Somebody Else", "Night Drive", Some(1)),
+            ("Salt & Sand", "Dont stop", Some(5)),
+            ("Sand", "Don\u{2019}t Stop", Some(5)),
+            ("élan", "Intro", Some(6)),
+            ("Élan", "?", Some(7)),
+            ("Élan", "!", None),
+            ("Élan", "Outro", None),
+            ("The Made", "Night Drive", None),
+            ("The Made-Ups", "Night", None),
+        ] {
+            assert_eq!(first_match(&tracks, artist, title).map(|track| track.id), wanted, "{artist} - {title}");
+        }
+    }
+
+    #[test]
+    fn names_that_are_not_found_do_not_end_the_search() {
+        use crate::tidal::test_server::{client, serve};
+        let (address, seen) = serve(|line| match line {
+            _ if line.contains("Broken") => (404, "{}".into()),
+            _ => (200, r#"{"tracks": {"items": [{"id": 9, "title": "Other"}, {"id": 7, "title": "Song (Live)", "artists": [{"id": 1, "name": "Band"}]}]}}"#.into()),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let list = "Broken\tSong\r\nno tab\n\nBand\tMissing\nBand\tSong\n";
+        let (pause, began) = (Duration::from_millis(20), Instant::now());
+        assert_eq!(runtime.block_on(find(&mut client(&address), list, pause, &mut Failures::default())), ["7"]);
+        assert!(began.elapsed() >= 3 * pause, "one after each search");
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() == 3 && seen.iter().all(|line| line.starts_with("GET /v2/search?")), "{seen:?}");
+    }
+
+    #[test]
+    fn two_refusals_in_a_row_end_the_run() {
+        use crate::tidal::test_server::{client, playback_info, serve};
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (status, body) in [(401, "{}"), (403, "{}"), (403, r#"{"subStatus": 4005}"#), (429, "{}")] {
+            let (address, seen) = serve(move |line| if line.contains("missing") || line.contains("/tracks/9") { (404, "{}".into()) } else { (status, body.into()) });
+            let asked = |what: &str| seen.lock().unwrap().iter().filter(|line| line.contains(what)).count();
+            let mut client = client(&address);
+            // without it a 401 is not followed by a renewal and a second try
+            client.set_tokens(&crate::tidal::Tokens::default());
+
+            let mut failures = Failures::default();
+            runtime.block_on(analyse(&mut client, "1,9,2,3,4", Duration::ZERO, &mut failures, |_| {}));
+            assert!(failures.are_enough(), "{status}");
+            assert_eq!(["/1?", "/9?", "/2?", "/3?", "/4?"].map(asked), [1, 1, 1, 1, 0], "{status}");
+
+            let mut failures = Failures::default();
+            let found = runtime.block_on(find(&mut client, "a\tb\na\tmissing\na\tb\na\tb\na\tb", Duration::ZERO, &mut failures));
+            runtime.block_on(analyse(&mut client, "5", Duration::ZERO, &mut failures, |_| {}));
+            assert!(found.is_empty() && failures.are_enough(), "{status}");
+            assert_eq!(["/search?", "/5?"].map(asked), [4, 0], "{status}");
+        }
+
+        // the server that has the audio refuses
+        let (audio, fetched) = serve(|_| (429, String::new()));
+        let (address, seen) = serve(move |line| match line {
+            _ if line.contains("/playbackinfopostpaywall") => (200, playback_info(&format!("{audio}/song"), "NONE")),
+            _ => (200, r#"{"id": 1, "title": "Song", "duration": 60}"#.into()),
+        });
+        let mut failures = Failures::default();
+        runtime.block_on(analyse(&mut client(&address), "1,2,3,4", Duration::ZERO, &mut failures, |_| {}));
+        assert!(failures.are_enough());
+        // two requests for each of two songs
+        assert_eq!((seen.lock().unwrap().len(), fetched.lock().unwrap().len()), (4, 2));
+    }
+
+    /// What the app would make of songs from TIDAL, one after the other. `OXYTIDE_OUT` is a file for the table:
+    /// `OXYTIDE_TRACKS=1,2,3 OXYTIDE_OUT=/tmp/shapes.tsv cargo test live_shapes -- --ignored --nocapture`
+    /// `OXYTIDE_FIND` is a file with songs to search for, each a line with artist, tab and title. With both, the ids
+    /// come first.
+    #[test]
+    #[ignore = "needs the network and a TIDAL sign-in"]
+    fn live_shapes() {
+        use std::io::Write;
+        let _ = env_logger::builder().is_test(true).try_init();
+        let (ids, list) = (std::env::var("OXYTIDE_TRACKS").ok(), std::env::var_os("OXYTIDE_FIND"));
+        assert!(ids.is_some() || list.is_some(), "needs OXYTIDE_TRACKS (track ids, comma separated) or OXYTIDE_FIND (a file, each line artist, tab, title)");
+        let list = list.map(|path| std::fs::read_to_string(path).expect("OXYTIDE_FIND: a file")).unwrap_or_default();
+        let path = std::env::var_os("OXYTIDE_OUT").expect("OXYTIDE_OUT: a file for the table, outside the repository");
+        let mut table = std::fs::File::create(path).expect("OXYTIDE_OUT: a file");
+        let mut write = |line: &str| writeln!(table, "{line}").expect("a line of the table");
+        write(COLUMNS);
+        let cfg = crate::config::Settings::load();
+        let tokens = crate::tidal::Tokens { access_token: cfg.access_token.clone(), refresh_token: cfg.refresh_token.clone(), user_id: cfg.user_id, ..Default::default() };
+        let mut client = TidalClient::new(cfg.country_code.clone()).unwrap();
+        client.set_tokens(&tokens);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let pause = Duration::from_millis(500);
+        let mut failures = Failures::default();
+        let songs = runtime.block_on(async {
+            let mut ids: Vec<String> = ids.into_iter().collect();
+            ids.extend(find(&mut client, &list, pause, &mut failures).await);
+            analyse(&mut client, &ids.join(","), pause, &mut failures, |song| write(&song.row())).await
+        });
+        println!("Lyrics are left out: with them the app may choose another place or an Echo.");
+        for line in summary(&songs, cfg.crossfade_secs) {
+            println!("{line}");
+        }
+        assert!(!failures.are_enough(), "it stopped early, see above");
+        assert!(!songs.is_empty(), "no song could be loaded");
     }
 }
