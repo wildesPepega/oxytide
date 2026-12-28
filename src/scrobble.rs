@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// Last.fm's address for desktop apps.
@@ -16,6 +17,9 @@ const LASTFM_API: &str = "https://ws.audioscrobbler.com/2.0/";
 /// Where the listener allows Oxytide to scrobble.
 const LASTFM_AUTH: &str = "https://www.last.fm/api/auth/";
 const LISTENBRAINZ_API: &str = "https://api.listenbrainz.org";
+/// Where a tidalwave takes listens, below its own address.
+const TIDALWAVE_PATH: &str = "/listenbrainz";
+pub const TIDALWAVE: &str = "https://tidalwave.paul.wtf/listenbrainz";
 /// The key Oxytide has at Last.fm, given at build time; without it, Last.fm is not offered.
 const LASTFM_KEY: Option<&str> = option_env!("OXYTIDE_LASTFM_KEY");
 const LASTFM_SECRET: Option<&str> = option_env!("OXYTIDE_LASTFM_SECRET");
@@ -63,11 +67,56 @@ impl Song {
 pub struct Accounts {
     pub lastfm_session: String,
     pub listenbrainz_token: String,
+    /// The base address of another server, empty for listenbrainz.org.
+    pub listenbrainz_server: String,
 }
 
 impl Accounts {
     pub fn any(&self) -> bool {
         !self.lastfm_session.is_empty() || !self.listenbrainz_token.is_empty()
+    }
+}
+
+/// Who takes the listens that are sent the way `ListenBrainz` wants them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListenHost {
+    #[default]
+    ListenBrainz,
+    Tidalwave,
+    Other,
+}
+
+impl ListenHost {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ListenBrainz => "ListenBrainz",
+            Self::Tidalwave => "tidalwave",
+            Self::Other => "The server",
+        }
+    }
+
+    /// The base address for a typed one (empty: listenbrainz.org), or why there is none.
+    fn base(self, typed: &str) -> Result<String, String> {
+        let typed = typed.trim();
+        match self {
+            Self::ListenBrainz => return Ok(String::new()),
+            Self::Tidalwave if typed.is_empty() => return Ok(TIDALWAVE.into()),
+            Self::Other if typed.is_empty() => return Err("The address of the server is missing.".into()),
+            Self::Tidalwave | Self::Other => {}
+        }
+        let refused = || format!("{typed} is not the address of a server.");
+        let address = if typed.contains("://") { typed.into() } else { format!("https://{typed}") };
+        let url = reqwest::Url::parse(&address).map_err(|_| refused())?;
+        let is_plain = url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none();
+        if !matches!(url.scheme(), "http" | "https") || !is_plain {
+            return Err(refused());
+        }
+        let mut base = url.as_str().trim_end_matches('/');
+        for end in ["/submit-listens", "/validate-token", "/1"] {
+            base = base.strip_suffix(end).unwrap_or(base);
+        }
+        let path = if self == Self::Tidalwave && !base.ends_with(TIDALWAVE_PATH) { TIDALWAVE_PATH } else { "" };
+        Ok(format!("{base}{path}"))
     }
 }
 
@@ -85,15 +134,15 @@ pub enum ScrobbleCmd {
     /// Ask Last.fm for access (a page opens in the browser).
     LinkLastfm,
     CancelLastfm,
-    /// Check a `ListenBrainz` token and connect with it.
-    LinkListenBrainz(String),
+    /// Check a token of `host` and connect with it. The server is as typed.
+    LinkListenBrainz { token: String, host: ListenHost, server: String },
 }
 
 pub enum ScrobbleEv {
     /// Open this page: there the listener allows access. The worker waits for it.
     LastfmOpen(String),
     LastfmLinked { user: String, session: String },
-    ListenBrainzLinked { user: String, token: String },
+    ListenBrainzLinked { user: String, token: String, host: ListenHost, server: String },
     /// Linking did not work (the reason, for the screen).
     LinkFailed(Service, String),
     /// The service no longer accepts the stored sign-in.
@@ -288,7 +337,7 @@ impl Worker {
             }
             ScrobbleCmd::LinkLastfm => self.start_link(),
             ScrobbleCmd::CancelLastfm => self.link = None,
-            ScrobbleCmd::LinkListenBrainz(token) => self.link_listenbrainz(token.trim()),
+            ScrobbleCmd::LinkListenBrainz { token, host, server } => self.link_listenbrainz(token.trim(), host, &server),
         }
     }
 
@@ -464,25 +513,36 @@ impl Worker {
         }
     }
 
+    fn listenbrainz_url(&self, server: &str, path: &str) -> String {
+        format!("{}/1/{path}", if server.is_empty() { &self.listenbrainz_api } else { server })
+    }
+
     fn listenbrainz_submit(&self, song: &Song, started: Option<u64>) -> Result<(), Failure> {
         let http = self.http.as_ref().ok_or_else(|| Failure::Later("no HTTP client".into()))?;
-        let url = format!("{}/1/submit-listens", self.listenbrainz_api);
+        let url = self.listenbrainz_url(&self.accounts.listenbrainz_server, "submit-listens");
         Self::listenbrainz(http.post(url).json(&listen_json(song, started)), &self.accounts.listenbrainz_token).map(|_| ())
     }
 
-    fn link_listenbrainz(&mut self, token: &str) {
+    fn link_listenbrainz(&mut self, token: &str, host: ListenHost, typed: &str) {
+        let server = match host.base(typed) {
+            Ok(server) => server,
+            Err(why) => return self.emit(ScrobbleEv::LinkFailed(Service::ListenBrainz, why)),
+        };
         let Some(http) = self.http.as_ref() else {
             self.emit(ScrobbleEv::LinkFailed(Service::ListenBrainz, "No connection.".into()));
             return;
         };
-        let url = format!("{}/1/validate-token", self.listenbrainz_api);
+        let url = self.listenbrainz_url(&server, "validate-token");
         match Self::listenbrainz(http.get(url), token) {
             Ok(value) if value.get("valid").and_then(Value::as_bool) == Some(true) => {
                 let user = value.get("user_name").and_then(Value::as_str).unwrap_or_default().to_string();
                 self.accounts.listenbrainz_token = token.to_string();
-                self.emit(ScrobbleEv::ListenBrainzLinked { user, token: token.to_string() });
+                self.accounts.listenbrainz_server.clone_from(&server);
+                self.emit(ScrobbleEv::ListenBrainzLinked { user, token: token.to_string(), host, server });
             }
-            Ok(_) | Err(Failure::SignedOut) => self.emit(ScrobbleEv::LinkFailed(Service::ListenBrainz, "ListenBrainz does not know this token.".into())),
+            Ok(_) | Err(Failure::SignedOut) => {
+                self.emit(ScrobbleEv::LinkFailed(Service::ListenBrainz, format!("{} does not know this token.", host.name())));
+            }
             Err(e) => self.emit(ScrobbleEv::LinkFailed(Service::ListenBrainz, reason(&e))),
         }
     }
@@ -679,7 +739,7 @@ mod tests {
     fn listens_wait_while_listenbrainz_is_down_and_go_out_in_order() {
         let (address, handle) = server(vec![(503, "{}"), (200, r#"{"status":"ok"}"#), (200, r#"{"status":"ok"}"#)]);
         let (events, _rx) = mpsc::sync_channel(16);
-        let accounts = Accounts { lastfm_session: String::new(), listenbrainz_token: "tok".into() };
+        let accounts = Accounts { listenbrainz_token: "tok".into(), ..Accounts::default() };
         let mut w = Worker::new(accounts, events, "http://127.0.0.1:9", &address);
         let mut first = song();
         first.title = "First".into();
@@ -701,7 +761,7 @@ mod tests {
     fn a_rejected_token_signs_out() {
         let (address, handle) = server(vec![(401, r#"{"code":401,"error":"Invalid authorization token."}"#)]);
         let (events, rx) = mpsc::sync_channel(16);
-        let accounts = Accounts { lastfm_session: String::new(), listenbrainz_token: "old".into() };
+        let accounts = Accounts { listenbrainz_token: "old".into(), ..Accounts::default() };
         let mut w = Worker::new(accounts, events, "http://127.0.0.1:9", &address);
         w.handle(ScrobbleCmd::Scrobble { song: song(), started: 5 });
         assert!(w.waiting.is_empty());
@@ -718,11 +778,82 @@ mod tests {
         ]);
         let (events, rx) = mpsc::sync_channel(16);
         let mut w = Worker::new(Accounts::default(), events, "http://127.0.0.1:9", &address);
-        w.handle(ScrobbleCmd::LinkListenBrainz(" good ".into()));
-        assert!(matches!(rx.try_recv(), Ok(ScrobbleEv::ListenBrainzLinked { user, token }) if user == "alex" && token == "good"));
-        w.handle(ScrobbleCmd::LinkListenBrainz("bad".into()));
+        w.handle(ScrobbleCmd::LinkListenBrainz { token: " good ".into(), host: ListenHost::ListenBrainz, server: String::new() });
+        assert!(matches!(rx.try_recv(), Ok(ScrobbleEv::ListenBrainzLinked { user, token, server, .. }) if user == "alex" && token == "good" && server.is_empty()));
+        w.handle(ScrobbleCmd::LinkListenBrainz { token: "bad".into(), host: ListenHost::ListenBrainz, server: String::new() });
         assert!(matches!(rx.try_recv(), Ok(ScrobbleEv::LinkFailed(Service::ListenBrainz, _))));
         let seen = handle.join().unwrap();
         assert!(seen[0].starts_with("GET /1/validate-token"));
+    }
+
+    fn links(w: &mut Worker, rx: &Receiver<ScrobbleEv>, host: ListenHost, server: &str) -> Result<String, String> {
+        w.handle(ScrobbleCmd::LinkListenBrainz { token: " mine ".into(), host, server: server.into() });
+        match rx.try_recv() {
+            Ok(ScrobbleEv::ListenBrainzLinked { user, token, host: linked, server }) => {
+                assert_eq!((user.as_str(), token.as_str(), linked), ("alex", "mine", host));
+                Ok(server)
+            }
+            Ok(ScrobbleEv::LinkFailed(Service::ListenBrainz, why)) => Err(why),
+            _ => panic!("neither linked nor failed"),
+        }
+    }
+
+    #[test]
+    fn another_server_gets_the_token_and_the_listens() {
+        for (host, typed) in [(ListenHost::Tidalwave, ""), (ListenHost::Other, "/listenbrainz/1/ ")] {
+            let (address, handle) = server(vec![(200, r#"{"valid":true,"user_name":"alex"}"#), (200, r#"{"status":"ok"}"#)]);
+            let (events, rx) = mpsc::sync_channel(16);
+            let mut w = Worker::new(Accounts::default(), events, "http://127.0.0.1:9", "http://127.0.0.1:9");
+            assert_eq!(links(&mut w, &rx, host, &format!(" {address}{typed}")), Ok(format!("{address}/listenbrainz")));
+            w.handle(ScrobbleCmd::Scrobble { song: song(), started: 5 });
+            assert!(w.waiting.is_empty());
+            let seen = handle.join().unwrap();
+            assert!(seen[0].starts_with("GET /listenbrainz/1/validate-token"), "{}", seen[0]);
+            assert!(seen[1].starts_with("POST /listenbrainz/1/submit-listens"), "{}", seen[1]);
+        }
+    }
+
+    #[test]
+    fn a_token_goes_nowhere_when_the_address_is_none() {
+        let (events, rx) = mpsc::sync_channel(16);
+        let mut w = Worker::new(Accounts::default(), events, "http://127.0.0.1:9", "http://127.0.0.1:9");
+        assert!(links(&mut w, &rx, ListenHost::Other, "ftp://example.com").unwrap_err().contains("ftp://example.com"));
+        assert_eq!(links(&mut w, &rx, ListenHost::Other, " "), Err("The address of the server is missing.".into()));
+        assert!(w.accounts.listenbrainz_token.is_empty());
+    }
+
+    #[test]
+    fn who_does_not_know_a_token_is_named() {
+        for (host, name) in [(ListenHost::ListenBrainz, "ListenBrainz"), (ListenHost::Tidalwave, "tidalwave"), (ListenHost::Other, "The server")] {
+            let (address, handle) = server(vec![(200, r#"{"valid":false}"#)]);
+            let (events, rx) = mpsc::sync_channel(16);
+            let mut w = Worker::new(Accounts::default(), events, "http://127.0.0.1:9", &address);
+            assert_eq!(links(&mut w, &rx, host, &address), Err(format!("{name} does not know this token.")));
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_server_can_be_typed_in_many_ways() {
+        use ListenHost::{ListenBrainz, Other, Tidalwave};
+        for (host, typed, base) in [
+            (ListenBrainz, "", ""),
+            (ListenBrainz, "left over", ""),
+            (Tidalwave, " ", TIDALWAVE),
+            (Tidalwave, "https://tidalwave.paul.wtf", TIDALWAVE),
+            (Tidalwave, "waves.example.com/", "https://waves.example.com/listenbrainz"),
+            (Tidalwave, "https://waves.example.com/listenbrainz/", "https://waves.example.com/listenbrainz"),
+            (Other, "example.com/lb", "https://example.com/lb"),
+            (Other, "https://example.com/", "https://example.com"),
+            (Other, "https://example.com/lb/1", "https://example.com/lb"),
+            (Other, "https://example.com/lb/1/validate-token", "https://example.com/lb"),
+            (Other, "http://192.168.1.5:8000/apis/listenbrainz/", "http://192.168.1.5:8000/apis/listenbrainz"),
+            (Other, "localhost:8000", "https://localhost:8000"),
+        ] {
+            assert_eq!(host.base(typed).as_deref(), Ok(base), "{host:?} {typed:?}");
+        }
+        for typed in ["ftp://example.com", "https://", "https://user:pass@example.com", "two words"] {
+            assert!(Other.base(typed).is_err() && Tidalwave.base(typed).is_err(), "{typed:?}");
+        }
     }
 }

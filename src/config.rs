@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::eq::EqSettings;
 use crate::model::Track;
+use crate::scrobble::ListenHost;
 use crate::transition::{Transition, TransitionMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +79,10 @@ pub struct Settings {
     /// Scrobbling to `ListenBrainz`: the account name and its user token (a secret; empty: off).
     pub listenbrainz_user: String,
     pub listenbrainz_token: String,
+    /// Who gets the listens instead, and the base address of that server (empty: listenbrainz.org).
+    #[serde(deserialize_with = "or_default")]
+    pub listenbrainz_host: ListenHost,
+    pub listenbrainz_server: String,
     /// The Winamp look.
     pub winamp: WinampSettings,
     /// How the next cover takes over in the full-screen player.
@@ -274,6 +279,8 @@ impl Default for Settings {
             lastfm_session: String::new(),
             listenbrainz_user: String::new(),
             listenbrainz_token: String::new(),
+            listenbrainz_host: ListenHost::ListenBrainz,
+            listenbrainz_server: String::new(),
             winamp: WinampSettings::default(),
             cover_effect: crate::cover3d::CoverEffect::default(),
             overlay: false,
@@ -327,7 +334,11 @@ impl Settings {
 
     /// The scrobbling accounts that are connected.
     pub fn scrobble_accounts(&self) -> crate::scrobble::Accounts {
-        crate::scrobble::Accounts { lastfm_session: self.lastfm_session.clone(), listenbrainz_token: self.listenbrainz_token.clone() }
+        crate::scrobble::Accounts {
+            lastfm_session: self.lastfm_session.clone(),
+            listenbrainz_token: self.listenbrainz_token.clone(),
+            listenbrainz_server: self.listenbrainz_server.clone(),
+        }
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -491,6 +502,14 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"refresh_token": "r", "jam_server": "jam.example.org"}"#).unwrap();
         assert!(!s.jam_direct);
         assert!(!Settings::default().jam_direct);
+    }
+
+    #[test]
+    fn a_listen_host_nobody_knows_costs_nothing_else() {
+        let settings: Settings = serde_json::from_str(r#"{"listenbrainz_host": "Elsewhere", "refresh_token": "r"}"#).unwrap();
+        assert_eq!((settings.listenbrainz_host, settings.refresh_token.as_str()), (ListenHost::ListenBrainz, "r"));
+        let tidalwave: Settings = serde_json::from_str(r#"{"listenbrainz_host": "Tidalwave"}"#).unwrap();
+        assert_eq!(tidalwave.listenbrainz_host, ListenHost::Tidalwave);
     }
 
     #[test]
