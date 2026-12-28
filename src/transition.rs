@@ -24,14 +24,12 @@ pub struct Transition {
 // ------------------------------------------------------------------- mix
 
 /// Up to six points (place in the overlap 0‥1, value), with straight lines between them.
-#[cfg_attr(not(test), expect(dead_code, reason = "the mixer follows it"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Curve {
     points: [(f32, f32); 6],
     count: u8,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the mixer follows it"))]
 impl Curve {
     pub const fn flat(value: f32) -> Self {
         let mut points = [(0.0, 0.0); 6];
@@ -40,6 +38,7 @@ impl Curve {
     }
 
     /// The first six points; places are put in order, what is not a number becomes 0.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the choice of a transition makes it"))]
     pub fn new(points: &[(f32, f32)]) -> Self {
         let number = |x: f32| if x.is_finite() { x } else { 0.0 };
         let mut curve = Self { points: [(0.0, 0.0); 6], count: 0 };
@@ -63,7 +62,6 @@ impl Curve {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the mixer follows it"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Voice {
     /// Factor, 0‥2.
@@ -74,8 +72,8 @@ pub struct Voice {
     pub filter: Curve,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the mixer follows it"))]
 impl Voice {
+    #[cfg_attr(not(test), expect(dead_code, reason = "the choice of a transition makes it"))]
     pub const PLAIN: Self = Self { volume: Curve::flat(1.0), bass: Curve::flat(1.0), filter: Curve::flat(0.0) };
 }
 

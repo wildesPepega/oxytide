@@ -16,6 +16,7 @@ mod output;
 mod server;
 mod stream;
 mod stretch;
+mod voice;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -674,6 +675,8 @@ impl Engine {
         self.collect(ev);
         for e in events {
             match e {
+                // nothing plans an overlap yet
+                MixEv::Entered { .. } | MixEv::Unused(_) => {}
                 MixEv::Done(slot) => {
                     // the mixer is done with it: its decoder can go
                     self.fading.retain(|d| d.id != slot.id);

@@ -12,7 +12,7 @@ mod settings_view;
 mod sight;
 mod silence;
 #[cfg(test)]
-mod test_app;
+pub(crate) mod test_app;
 mod theme_folder;
 mod theme_fonts;
 mod themes_ui;

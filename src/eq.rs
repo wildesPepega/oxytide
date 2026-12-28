@@ -312,7 +312,7 @@ pub fn presets() -> &'static [Preset] {
 
 /// Normalised biquad coefficients (`a0 == 1`).
 #[derive(Clone, Copy, Debug)]
-struct Coeffs {
+pub struct Coeffs {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -322,6 +322,12 @@ struct Coeffs {
 
 impl Coeffs {
     const IDENTITY: Coeffs = Coeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+
+    /// A second-order Butterworth low-pass (`HighCut`) or high-pass (`LowCut`).
+    pub fn butterworth(kind: FilterKind, freq: f32, sample_rate: u32) -> Self {
+        let band = Band { kind, freq, q: std::f32::consts::FRAC_1_SQRT_2, ..Band::default() };
+        Self::design(&band, f64::from(sample_rate))
+    }
 
     /// RBJ audio-EQ-cookbook design.
     fn design(band: &Band, sample_rate: f64) -> Self {
@@ -412,7 +418,7 @@ impl Coeffs {
 
 /// One biquad with ramped coefficients (transposed direct form II).
 #[derive(Clone, Copy)]
-struct Filter {
+pub struct Filter {
     c: Coeffs,
     step: [f64; 5],
     z1: f64,
@@ -420,11 +426,11 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(c: Coeffs) -> Self {
+    pub fn new(c: Coeffs) -> Self {
         Self { c, step: [0.0; 5], z1: 0.0, z2: 0.0 }
     }
 
-    fn retarget(&mut self, target: Coeffs, frames: f64) {
+    pub fn retarget(&mut self, target: Coeffs, frames: f64) {
         self.step = [
             (target.b0 - self.c.b0) / frames,
             (target.b1 - self.c.b1) / frames,
@@ -435,7 +441,7 @@ impl Filter {
     }
 
     #[inline]
-    fn advance(&mut self) {
+    pub fn advance(&mut self) {
         self.c.b0 += self.step[0];
         self.c.b1 += self.step[1];
         self.c.b2 += self.step[2];
@@ -444,11 +450,24 @@ impl Filter {
     }
 
     #[inline]
-    fn process(&mut self, x: f64) -> f64 {
+    pub fn process(&mut self, x: f64) -> f64 {
         let y = self.c.b0 * x + self.z1;
         self.z1 = self.c.b1 * x - self.c.a1 * y + self.z2;
         self.z2 = self.c.b2 * x - self.c.a2 * y;
         y
+    }
+}
+
+/// A second-order Butterworth low-pass.
+pub struct LowPass(Filter);
+
+impl LowPass {
+    pub fn new(freq: f32, sample_rate: u32) -> Self {
+        Self(Filter::new(Coeffs::butterworth(FilterKind::HighCut, freq, sample_rate)))
+    }
+
+    pub fn process(&mut self, x: f64) -> f64 {
+        self.0.process(x)
     }
 }
 
@@ -858,6 +877,8 @@ pub struct EqChain {
     /// Where the ramp goes: it ends exactly there.
     goal: Target,
     limiter_active: bool,
+    /// The limiter also works with the equalizer switched off.
+    is_limited: bool,
     limiter: Limiter,
     analyzer: Analyzer,
     meter_peak: f32,
@@ -887,6 +908,7 @@ impl EqChain {
             ramp_left: 0,
             goal: target,
             limiter_active: target.enabled,
+            is_limited: false,
             limiter: Limiter::new(rate, 2),
             analyzer: Analyzer::new(rate),
             meter_peak: 0.0,
@@ -920,6 +942,11 @@ impl EqChain {
 
     pub fn sample_rate(&self) -> f32 {
         self.analyzer.sample_rate
+    }
+
+    /// Keeps what comes now below full scale, whatever the equalizer's settings are.
+    pub fn limit(&mut self, is_on: bool) {
+        self.is_limited = is_on;
     }
 
     /// A buffer begins with output frame `index`, which is heard `heard_at` seconds after
@@ -967,7 +994,7 @@ impl EqChain {
         frame[0] *= self.sides[0];
         frame[1] *= self.sides[1];
         // the limiter delays the frame by a couple of milliseconds
-        self.limiter.process(frame, self.limiter_active);
+        self.limiter.process(frame, self.limiter_active || self.is_limited);
 
         let mut peak = 0.0_f32;
         for s in frame.iter_mut() {
@@ -1103,6 +1130,26 @@ mod tests {
             worst = worst.max(frame[0].abs()).max(frame[1].abs());
         }
         assert!(worst <= LIMIT_CEILING + 1e-3, "worst {worst}");
+    }
+
+    #[test]
+    fn the_limiter_can_be_switched_at_any_time_without_a_jump() {
+        let shared = EqShared::new(EqSettings { enabled: false, ..EqSettings::default() });
+        let mut chain = EqChain::new(shared, 48_000);
+        // from full gain to that for twice the full scale, within the time it looks ahead
+        let steepest = (1.0 - LIMIT_CEILING / 2.0) / chain.limiter.n as f32;
+        let mut lowest = 1.0f32;
+        for i in 0..200_000 {
+            // on in the middle of the song, off and at once on again, then off for good
+            chain.limit((1000..3000).contains(&i) || (3010..9000).contains(&i));
+            let gain = chain.limiter.gain;
+            chain.process(&mut [2.0; 2], i);
+            let step = (chain.limiter.gain - gain).abs();
+            assert!(step <= steepest * 1.01, "{step} at {i}");
+            lowest = lowest.min(chain.limiter.gain);
+        }
+        assert!((lowest - LIMIT_CEILING / 2.0).abs() < 1e-3, "{lowest}");
+        assert_eq!(chain.limiter.gain.to_bits(), 1.0f32.to_bits());
     }
 
     #[test]

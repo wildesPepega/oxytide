@@ -166,6 +166,11 @@ impl Status {
         self.supply.get().map(Supply::ahead)
     }
 
+    #[cfg(test)]
+    pub fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+
     pub fn failed(&self) -> Option<Failure> {
         self.failed.lock().ok()?.clone()
     }
