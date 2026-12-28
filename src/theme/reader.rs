@@ -47,7 +47,7 @@ impl fmt::Display for Problem {
 
 /// Sections and lists inside each other. Everything that walks through a file afterwards goes one step down
 /// its stack for each.
-const MAX_NESTING: usize = 16;
+pub(super) const MAX_NESTING: usize = 16;
 
 /// The sections of a file, and the first mistake in its TOML.
 pub fn parse(text: &str) -> Read<(DeTable<'_>, Option<toml::de::Error>)> {

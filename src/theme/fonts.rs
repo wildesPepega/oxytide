@@ -17,7 +17,7 @@ use crate::ui;
 
 pub use font_file::WIDEST;
 
-const MAX_BYTES: u64 = 5 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// How the names of their fonts begin for egui.
 const OF_A_THEME: &str = "theme/";
 

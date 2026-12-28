@@ -1,0 +1,156 @@
+format = 2
+name = "Sidecar"
+author = "oxytide"
+description = "The song in a column on the left, the page beside it."
+
+[colors]
+source = "cover"
+recipe = "glass"
+
+[shape]
+radius = 10
+gap = 10
+border = 1
+
+[main]
+background = "fluid"
+padding = 10
+columns = ["clamp(240, 24vw, 340)", "1fr", "auto"]
+rows = ["1fr"]
+layout = "side page queue"
+
+[main.side]
+background = "panel"
+columns = ["1fr"]
+rows = ["clamp(240, 24vw, 340)", "auto", "auto", "auto", "20", "42", "1fr"]
+row_gap = 6
+layout = """
+cover
+title
+artist
+status
+seek
+controls
+nav
+"""
+
+[main.title]
+size = 19
+padding = [8, 16, 0, 16]
+
+[main.artist]
+size = 14
+padding = [0, 16]
+
+[main.status]
+show = ["quality", "crossfade", "jam"]
+color = "accent"
+padding = [0, 16]
+
+[main.seek]
+padding = [0, 16]
+
+[main.controls]
+align = "center"
+buttons = ["previous", "play", "next", "queue", "like", "shuffle", "repeat", "volume"]
+
+[main.nav]
+style = "text"
+show = ["home", "playlists", "mixes", "library"]
+padding = [8, 16, 12, 16]
+
+[main.page]
+background = "panel"
+columns = ["1fr", "44"]
+column_gap = 8
+rows = ["44", "1fr"]
+row_gap = 8
+padding = [12, 20]
+layout = """
+search  settings
+content content
+"""
+
+# The moving background can be brighter than a blurred cover. With a colour of its own, a part makes its smaller
+# texts light enough for that.
+[main.content]
+color = "#f0f2fa"
+
+[main.queue]
+background = "panel"
+padding = [12, 10]
+
+[[main.narrow]]
+below = 760
+columns = ["1fr", "auto"]
+rows = ["1fr", "64"]
+layout = """
+page page
+bar  bar
+"""
+
+[main.bar]
+background = "panel"
+click = "detail"
+padding = [8, 12]
+columns = ["48", "clamp(116, 30%, 240)", "1fr"]
+column_gap = 12
+rows = ["1fr"]
+layout = "cover-small title-small controls-small"
+
+[main.cover-small]
+radius = 6
+
+[main.controls-small]
+align = "end"
+buttons = ["previous", "play", "next", "queue", "like", "shuffle", "repeat", "volume"]
+
+[detail]
+background = "fluid"
+padding = 16
+columns = ["clamp(260, 36%, 520)", "1fr", "auto"]
+column_gap = 24
+rows = ["38", "1fr", "auto", "auto", "20", "42"]
+row_gap = 8
+layout = """
+close    tabs     tabs
+cover    lyrics   queue
+title    lyrics   queue
+artist   lyrics   queue
+seek     seek     seek
+controls controls controls
+"""
+
+[detail.tabs]
+align = "end"
+
+[detail.cover]
+effects = true
+
+[detail.title]
+font = "display"
+size = 26
+
+[detail.artist]
+size = 16
+
+[detail.queue]
+background = "panel"
+padding = [12, 10]
+
+[detail.controls]
+color = "#f0f2fa"
+align = "center"
+buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue"]
+
+[[detail.narrow]]
+below = 760
+columns = ["1fr", "auto"]
+rows = ["38", "1fr", "auto", "20", "42"]
+layout = """
+close    tabs
+lyrics   lyrics
+title    title
+seek     seek
+controls controls
+"""

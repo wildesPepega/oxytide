@@ -477,6 +477,8 @@ pub struct App {
     drawer: Option<pieces::Drawer>,
     /// What the drawer shows, also while it slides out.
     drawer_content: Option<pieces::Drawer>,
+    /// The queue button that opened the drawer, until the pointer leaves it or the wheel turns.
+    drawer_button: Option<egui::Rect>,
     /// The song that the menu of the title was opened for.
     menu_song: Option<Track>,
     wall: pieces::Wall,
@@ -822,6 +824,7 @@ impl App {
             queue_open: false,
             drawer: None,
             drawer_content: None,
+            drawer_button: None,
             menu_song: None,
             wall: pieces::Wall::default(),
             search_wanted: false,
@@ -3523,7 +3526,7 @@ impl App {
                                 }
                             }
                             if in_jam {
-                                let label = if self.rects.missing.queue { "Open the jam" } else { "Jam" };
+                                let label = if self.queue_is_in_drawer() { "Open the jam" } else { "Jam" };
                                 open_jam = menu_item(ui, icons::USERS_THREE, label).clicked();
                             } else if connecting {
                                 ui.add_enabled_ui(false, |ui| menu_item(ui, icons::USERS_THREE, "Connecting to the jam…"));
