@@ -3032,7 +3032,8 @@ impl App {
             now: overlay_brief(t),
             next: self.peek_next().and_then(|(i, _)| self.queue.get(i)).map(overlay_brief),
         });
-        self.overlay.set(song, self.playing && !self.finished, self.position);
+        let place = self.heard_position();
+        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at));
     }
 
     fn start_update_install(&mut self) {
@@ -3270,11 +3271,16 @@ impl App {
         self.quitting
     }
 
+    fn turn_closed(&mut self) {
+        self.frame_at = Instant::now();
+        self.tick();
+    }
+
     /// Keep playing without a window until one is wanted (`true`) or the app should end (`false`).
     pub fn run_closed(&mut self) -> bool {
         let mut waiter = crate::wake::Waiter::new();
         loop {
-            self.tick();
+            self.turn_closed();
             if self.quitting {
                 return false;
             }

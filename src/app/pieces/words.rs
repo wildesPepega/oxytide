@@ -222,7 +222,7 @@ impl App {
 mod tests {
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, Shape};
 
@@ -233,7 +233,7 @@ mod tests {
     use super::*;
     use crate::app::test_app::{Drawn, TestApp};
     use crate::app::SettingsTab;
-    use crate::audio::{test_server, AudioEv};
+    use crate::audio::{test_server, Audio, AudioEv};
     use crate::config::RepeatMode;
     use crate::lrclib::{Answer, Ask, Record, Words};
     use crate::model::Track;
@@ -1334,6 +1334,64 @@ mod tests {
     fn told_outside(test: &TestApp) -> (serde_json::Value, serde_json::Value) {
         let mut answer = test.app.overlay.told_lyrics();
         (answer["id"].take(), answer["lines"][0]["text"].take())
+    }
+
+    /// The local API is on, and song 2 of 200 seconds plays.
+    fn asked_for_the_place(port: u16) -> (TestApp, Sender<AudioEv>) {
+        let mut test = glass();
+        play(&mut test, 2);
+        let (audio, _, events) = Audio::watched();
+        (test.app.audio, test.app.cfg.overlay_api, test.app.cfg.overlay_port) = (audio, true, port);
+        (test.app.duration, test.app.loading) = (200.0, None);
+        test.frame(vec![]);
+        assert!(test.app.overlay.running(), "{:?}", test.app.overlay.error);
+        (test, events)
+    }
+
+    fn report(events: &Sender<AudioEv>, position: f64, audible_at: Instant) {
+        events.send(AudioEv::Timing { position, audible_at }).unwrap();
+        events.send(AudioEv::Progress { position, duration: 200.0 }).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_asks_for_the_place_never_sees_it_go_back() {
+        let (mut test, events) = asked_for_the_place(27236);
+        for is_closed in [false, true] {
+            let start = Instant::now();
+            let (mut last, mut asked) = (0.0, start);
+            for turn in 0..12 {
+                // the player counts whole buffers and reports late
+                if turn % 4 == 0 {
+                    let audible_at = Instant::now() + Duration::from_millis(30);
+                    report(&events, 100.0 + (audible_at - start).as_secs_f64(), audible_at);
+                }
+                if is_closed {
+                    test.app.turn_closed();
+                } else {
+                    test.frame(vec![]);
+                }
+                for wait in [0, 50] {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    let place = test.app.overlay.told_place();
+                    // the shown time catches up by running up to a fifth slower
+                    let slack = 0.005 + 0.2 * asked.elapsed().as_secs_f64();
+                    assert!(place > last - slack, "{place} after {last}, turn {turn}, closed: {is_closed}");
+                    (last, asked) = (place, Instant::now());
+                }
+            }
+            let heard = 100.0 + start.elapsed().as_secs_f64();
+            assert!((last - heard).abs() < 0.1, "{last}, {heard} is heard, closed: {is_closed}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_asks_sees_a_song_stand_while_it_loads() {
+        let (mut test, _events) = asked_for_the_place(27237);
+        (test.app.playing, test.app.loading) = (true, Some(2));
+        test.frame(vec![]);
+        let place = test.app.overlay.told_place();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(test.app.overlay.told_place(), place);
     }
 
     #[test]
