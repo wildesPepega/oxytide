@@ -42,7 +42,7 @@ foot foot    foot
 
 [main.nav]
 style = "text"
-show = ["home", "search", "playlists", "settings", "library"]
+show = ["home", "search", "playlists", "mixes", "settings", "library"]
 
 [main.content]
 rows = "covers"

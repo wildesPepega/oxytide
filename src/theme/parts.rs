@@ -75,10 +75,14 @@ words!(
         Home = "home",
         Search = "search",
         Playlists = "playlists",
+        Mixes = "mixes",
         Settings = "settings",
         Library = "library",
     }
 );
+
+/// What a text `nav` shows when its section has no `show`.
+pub const DEFAULT_SHOW: [NavPart; 5] = [NavPart::Home, NavPart::Search, NavPart::Playlists, NavPart::Settings, NavPart::Library];
 
 words!(
     /// Fields around the buttons, or only icons.
@@ -211,7 +215,7 @@ pub enum Options {
     Content(Rows),
     Nav {
         style: NavStyle,
-        /// All of them with [`NavStyle::Covers`].
+        /// Always [`DEFAULT_SHOW`] with [`NavStyle::Covers`].
         show: Vec<NavPart>,
     },
     Time {
@@ -365,7 +369,7 @@ impl<'a> Reader<'a> {
             Element::Nav => {
                 let style = section.get("style").map_or(Ok(NavStyle::Covers), |entry| self.word(entry))?;
                 let show = section.get("show").map(|entry| Ok((entry, self.words(entry)?))).transpose()?;
-                let all = || NavPart::WORDS.iter().map(|(_, part)| *part).collect();
+                let all = || DEFAULT_SHOW.to_vec();
                 let show = match show {
                     Some((entry, _)) if style == NavStyle::Covers => {
                         self.warn(entry.key_at, format!("\"show\" does nothing in {path} without style = \"text\""));

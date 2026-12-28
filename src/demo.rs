@@ -222,7 +222,7 @@ fn own_playlists() -> Vec<Playlist> {
     all
 }
 
-fn home_sections() -> Vec<(String, Vec<Playlist>)> {
+pub fn home_sections() -> Vec<(String, Vec<Playlist>)> {
     let mixes = (1..=5)
         .map(|n| {
             let mut p = playlist(&format!("mix:demo{n}"), &format!("Daily Mix {n}"), ["Neon Orchard, Velvet Static and more", "Kite Harbor, Glass Meridian and more", "Night Bloom, Echo Valley and more", "Cobalt Parade, Saffron Drive and more", "Fresh finds picked for you"][n - 1], 50, "Mix", 20 + n as u64);

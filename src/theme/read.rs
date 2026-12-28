@@ -872,6 +872,7 @@ mod tests {
     use super::super::old;
     use super::super::parts::{
         Button, Click, ColorName, ControlsStyle, Drag, Element, Follow, Font, LyricsStyle, NavPart, NavStyle, Note, Options, Piece, Role, Rows, SeekStyle, Style, TabsStyle, TextSize,
+        DEFAULT_SHOW,
     };
     use super::*;
 
@@ -1579,12 +1580,31 @@ settings
     fn a_file_without_the_new_words_is_as_before() {
         let design = read(&format!("{}[main.time]\nsize = 12", SMALL.replace("settings\n", "nav\ntime\n"))).unwrap();
         let main = &design.main.wide;
-        let show: Vec<NavPart> = NavPart::WORDS.iter().map(|(_, part)| *part).collect();
-        assert_eq!(piece(main, "nav").options, Options::Nav { style: NavStyle::Covers, show });
+        assert_eq!(piece(main, "nav").options, Options::Nav { style: NavStyle::Covers, show: DEFAULT_SHOW.into() });
         assert_eq!(piece(main, "time").options, Options::Time { follows_flood: false });
         assert_eq!(piece(main, "content").style.size, None);
         assert!(matches!(piece(main, "controls").options, Options::Controls { style: ControlsStyle::Round, .. }));
         assert_eq!([design.motion, glass().motion, accepted("[motion]").motion, accepted("[motion]\namount = 0").motion], [1.0, 1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_text_nav_without_show_has_no_mixes() {
+        let design = read(&with_nav("style = \"text\"")).unwrap();
+        assert_eq!(piece(&design.main.wide, "nav").options, Options::Nav { style: NavStyle::Text, show: DEFAULT_SHOW.into() });
+        let design = read(&with_nav("show = [\"mixes\"]")).unwrap();
+        assert_eq!(piece(&design.main.wide, "nav").options, Options::Nav { style: NavStyle::Covers, show: DEFAULT_SHOW.into() });
+    }
+
+    #[test]
+    fn mixes_is_a_word_of_show() {
+        let design = read(&with_nav("style = \"text\"\nshow = [\"mixes\", \"settings\"]")).unwrap();
+        let show = vec![NavPart::Mixes, NavPart::Settings];
+        assert_eq!(piece(&design.main.wide, "nav").options, Options::Nav { style: NavStyle::Text, show });
+        let problem = refused(&with_nav("style = \"text\"\nshow = [\"mix\"]"));
+        assert_eq!(problem, "line 12: \"mix\" is not a value of \"show\", use \"home\", \"search\", \"playlists\", \"mixes\", \"settings\" or \"library\"");
+        let of_flood = &flood().main.wide;
+        let show = vec![NavPart::Home, NavPart::Search, NavPart::Playlists, NavPart::Mixes, NavPart::Settings, NavPart::Library];
+        assert_eq!(piece(of_flood, "nav").options, Options::Nav { style: NavStyle::Text, show });
     }
 
     #[test]
@@ -1713,7 +1733,7 @@ settings
             (with_nav("style = \"words\""), "line 11: \"words\" is not a value of \"style\", use \"covers\" or \"text\""),
             (
                 with_nav("style = \"text\"\nshow = [\"queue\"]"),
-                "line 12: \"queue\" is not a value of \"show\", use \"home\", \"search\", \"playlists\", \"settings\" or \"library\"",
+                "line 12: \"queue\" is not a value of \"show\", use \"home\", \"search\", \"playlists\", \"mixes\", \"settings\" or \"library\"",
             ),
             (with_nav("style = \"text\"\nshow = [\"home\", \"home\"]"), "line 12: \"home\" is in \"show\" twice"),
             (with_nav("style = \"text\"\nshow = \"home\""), "line 12: \"show\" must be a list"),

@@ -10,7 +10,7 @@ use eframe::egui::{pos2, vec2, Color32, Event, Id, Mesh, PointerButton, Pos2, Re
 use super::super::test_app::{song, Drawn, TestApp};
 use super::super::{DeviceCode, Dialog, ImportItem, ImportState, NowTab, SettingsTab, View as Page, LIKED_UUID};
 use super::tests::flood;
-use super::Drawer;
+use super::{Drawer, WallKind};
 use crate::config::RepeatMode;
 use crate::jam::seal::SenderId;
 use crate::model::{ActivityMonth, ArtistPage, CreditGroup, ImportTrack, Lyrics, Rewind, SearchResults};
@@ -490,7 +490,7 @@ const FLOODED: &[Scene] = &[
 fn on_the_wall(test: &mut TestApp) {
     test.open_songs(3);
     test.app.playing_from = Some("Evening".into());
-    test.app.open_wall();
+    test.app.open_wall(WallKind::Playlists);
     settle(test);
 }
 

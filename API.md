@@ -246,7 +246,7 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 
 `[main]` also needs `nav` or `settings`, because one of them has to lead to the settings. A `nav` whose `show` has no `"settings"` does not count.
 
-While the wall of playlists is open, `title` and `artist` show the name and the number of songs of the playlist under the mouse.
+While the wall of playlists or mixes is open, `title` and `artist` show the name and the number of songs of what is under the mouse.
 
 The options and their values:
 
@@ -255,7 +255,7 @@ The options and their values:
 | `content` | `rows` | `"text"`: song rows as in Glass. `"covers"`: lower rows with smaller covers. | `"text"` |
 | `content` | `size` | The size of the page's name, from 1 to 64 points. With a `size`, the pages also adapt when their area is narrow. | 25 points |
 | `nav` | `style` | `"covers"`: the library with its covers. `"text"`: words, without covers or icons. | `"covers"` |
-| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library as a wall of covers over the page, with the `cover` and `lyrics` beside it if they fit under it whole; `"library"` is the names of its playlists, as many as there is room for; the rest scroll. Only for `style = "text"`. | All of them in this order |
+| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"mixes"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library as a wall of covers over the page, with the `cover` and `lyrics` beside it if they fit under it whole. `"mixes"` opens the same wall with the mixes of Home. `"library"` is the names of the playlists, as many as there is room for; the rest scroll. Only for `style = "text"`. | `["home", "search", "playlists", "settings", "library"]` |
 | `time` | `follow` | `"flood"`: the time moves with the front of [the flood](#the-flood), inside its area | It stays in its place |
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
@@ -559,7 +559,7 @@ The timeline has three zoom levels:
 - The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. *Queue* in the "…" menu does the same. From the keyboard both open the queue in the drawer, where Tab reaches every song.
 - On *Song* and *Lyrics* a click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
 - The keys are the same as everywhere. Esc or F closes the view, and no key picks a level.
-- *Settings* in the "…" menu leads to the settings, Home, *Playlists* and *Search*. In windows narrower than 900 points, *Text* and *Credits* are in that menu too, and below 640 the artist is left out.
+- *Settings* in the "…" menu leads to the settings, Home, *Playlists*, *Mixes* and *Search*. In windows narrower than 900 points, *Text* and *Credits* are in that menu too, and below 640 the artist is left out.
 - To open the view, click the player at the bottom or the cover, press F, or pick *Full-screen player* in the "…" menu. The close button, Esc and F close it, also while it is still opening.
 
 With *Motion* set to *Calm* in the settings, the front is straight, the blocks of the relief stay low and do not sway, and the waveform does not jump with the beat. The cover still turns with the mouse, the timeline still runs, and the view still opens from the front.
@@ -614,8 +614,8 @@ A design does not need a place for everything. The functions that it leaves out,
 | Not in the drawing | Where it is |
 |--------------------|-------------|
 | `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
-| `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. |
-| `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home and *Playlists* unless the view has a `home`, and to *Search* unless it has a `search`. |
+| `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. *Mixes* is below it if another drawing of `[main]` has `"mixes"` in a `show`. A design without that word has no such entry, and Home lists the mixes in every design. |
+| `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home, *Playlists* and, where the design offers it, *Mixes* unless the view has a `home`, and to *Search* unless it has a `search`. |
 | `queue` | If the detail view has a `timeline` and a `relief` with room for the covers of *Queue* in that window, the queue button opens it on *Queue*. The covers need about 22 points of the relief's own area around the height where they stand, and a timeline at least 180 wide and 16 high. Otherwise, without a song, or pressed from the keyboard, it opens a drawer. The jam always opens in the drawer. |
 | `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
 | `levels`, if it has no room | The mouse wheel over the `timeline` |
@@ -627,7 +627,7 @@ A design does not need a place for everything. The functions that it leaves out,
 
 The "…" button is part of `controls`. If it has no room there, its entries are in the settings menu, or under a "…" tile in the top right corner if the view has no `settings`.
 
-Two keys work in every theme: Ctrl + , opens the settings, and F opens or closes the detail view while a song is loaded. Esc closes one thing per press: first a menu or dialog, then the drawer, then the detail view, then the wall of playlists.
+Two keys work in every theme: Ctrl + , opens the settings, and F opens or closes the detail view while a song is loaded. Esc closes one thing per press: first a menu or dialog, then the drawer, then the detail view, then the wall of playlists or mixes.
 
 ### Problems and limits
 

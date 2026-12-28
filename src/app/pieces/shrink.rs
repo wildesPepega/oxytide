@@ -203,6 +203,7 @@ pub(super) mod tests {
 
     use super::super::player::tests::{after_drag, seeks, watched_flood, TENTH};
     use super::super::tests::{flood, glass, only, place, themed, WINDOW};
+    use super::super::WallKind;
     use super::{Scrolled, Shrink};
     use crate::app::test_app::{Drawn, TestApp};
     use crate::config::Motion;
@@ -542,7 +543,7 @@ pub(super) mod tests {
         frames(&mut test, 64);
         assert_eq!((title(&test), offset(&test)), (SMALL, 100.0), "Home");
 
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         frames(&mut test, 64);
         assert_eq!(title(&test), REST, "a wall at its top over a scrolled page");
         let pointer = place(&test, "wall").center();
@@ -574,7 +575,7 @@ pub(super) mod tests {
         let mut test = flood(WINDOW);
         test.app.playlists = lists(60);
         test.step = 1.0 / 64.0;
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         frames(&mut test, 80);
         let pointer = place(&test, "wall").center();
         wheel(&mut test, pointer, 100.0);
@@ -584,6 +585,69 @@ pub(super) mod tests {
         frames(&mut test, 20);
         assert!(test.app.wall.t > 0.0);
         assert_eq!(title(&test), REST);
+    }
+
+    /// Flood with `count` mixes, their wall, and 60 playlists.
+    fn with_walls(count: usize) -> TestApp {
+        let mut test = flood(WINDOW);
+        test.app.playlists = lists(60);
+        let mixes = lists(count).into_iter().map(|mix| Playlist { uuid: format!("mix:{}", mix.uuid), ..mix });
+        test.app.home = vec![("Mixes for you".into(), mixes.collect())];
+        test.step = 1.0 / 64.0;
+        test.app.open_wall(WallKind::Mixes);
+        frames(&mut test, 80);
+        test
+    }
+
+    #[test]
+    fn the_title_follows_the_wall_that_is_shown() {
+        let mut test = with_walls(60);
+        let pointer = place(&test, "wall").center();
+        let show = |test: &mut TestApp, kind: Option<WallKind>, wanted: (f32, f32), what: &str| {
+            match kind {
+                Some(kind) => test.app.open_wall(kind),
+                None => test.app.close_wall(),
+            }
+            frames(test, 64);
+            assert_eq!((title(test), offset(test)), wanted, "{what}");
+        };
+        wheel(&mut test, pointer, 100.0);
+        show(&mut test, Some(WallKind::Mixes), (SMALL, 100.0), "scrolled mixes");
+        show(&mut test, Some(WallKind::Playlists), (REST, 0.0), "playlists at their top");
+        show(&mut test, Some(WallKind::Mixes), (SMALL, 100.0), "back to the mixes");
+        show(&mut test, None, (REST, 0.0), "the page below them");
+        show(&mut test, Some(WallKind::Playlists), (REST, 0.0), "the other wall");
+        wheel(&mut test, pointer, 10.0);
+        show(&mut test, Some(WallKind::Playlists), (REST, 10.0), "not far enough");
+        show(&mut test, Some(WallKind::Mixes), (SMALL, 100.0), "the mixes again");
+        show(&mut test, Some(WallKind::Playlists), (SMALL, 10.0), "in between it stays what it is");
+        wheel(&mut test, pointer, -10.0);
+        show(&mut test, Some(WallKind::Playlists), (REST, 0.0), "at the top it does not");
+    }
+
+    #[test]
+    fn a_short_wall_after_a_scrolled_one_keeps_the_large_title() {
+        let mut checked = 0;
+        for count in 5..40 {
+            let mut test = with_walls(count);
+            let pointer = place(&test, "wall").center();
+            wheel(&mut test, pointer, 100_000.0);
+            frames(&mut test, 64);
+            if title(&test) != REST || offset(&test) < 1.0 {
+                continue;
+            }
+            let before = offset(&test);
+            test.app.open_wall(WallKind::Playlists);
+            frames(&mut test, 64);
+            wheel(&mut test, pointer, 100.0);
+            frames(&mut test, 64);
+            assert_eq!(title(&test), SMALL);
+            test.app.open_wall(WallKind::Mixes);
+            frames(&mut test, 64);
+            assert_eq!(title(&test), REST, "{count} mixes, scrolled by {before} at most");
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 
     #[test]

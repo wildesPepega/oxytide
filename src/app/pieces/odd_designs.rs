@@ -6,7 +6,7 @@ use eframe::egui::{pos2, vec2, Event, Modifiers, MouseWheelUnit, PointerButton, 
 
 use super::font_texture::TEXTURE_LIMIT;
 use super::page_room::tests::{changes, Change};
-use super::{Drawer, Wall};
+use super::{Drawer, Wall, WallKind};
 use crate::app::settings_view::SCALES;
 use crate::app::test_app::{Drawn, TestApp};
 use crate::app::PlAction;
@@ -368,7 +368,7 @@ fn in_every_odd_design_the_wall_opens_plays_and_closes() {
             test.app.playlists = vec![Playlist { uuid: "own".into(), title: "Qq".into(), ..Default::default() }];
             let settle = |test: &mut TestApp| (0..15).for_each(|_| check(&test.frame(vec![]), &text));
             settle(&mut test);
-            test.app.open_wall();
+            test.app.open_wall(WallKind::Playlists);
             settle(&mut test);
             assert!(test.app.wall.t == 1.0 && test.app.rects.places.iter().any(|(name, _)| name == "wall"), "{window:?}: no wall in\n{text}");
             let play = play_on_wall(&mut test, "Qq").unwrap_or_else(|| panic!("{window:?}: nothing to play in\n{text}"));

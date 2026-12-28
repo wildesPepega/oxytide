@@ -11,10 +11,11 @@ use eframe::egui::{
 
 use super::{place_of, points, SCROLL_BAR_REACH};
 use crate::app::{
-    overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, PlAction, Textures, View, LIKED_UUID,
-    SEARCH_HINTS,
+    overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, HomeLoad, PlAction, Textures, View,
+    LIKED_UUID, SEARCH_HINTS,
 };
 use crate::model::Playlist;
+use crate::net::Cmd;
 use crate::theme::layout::{inside, Cell, Drawing, Placed, What};
 use crate::theme::parts::{ColorName, ColorRef, Element, Piece, Role};
 use crate::theme::read::cell_has;
@@ -39,9 +40,17 @@ const REST_SECONDS: f64 = 0.1;
 /// What two edges can differ by and still be the same one.
 const HAIR: f32 = 0.5;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub(in crate::app) enum WallKind {
+    #[default]
+    Playlists,
+    Mixes,
+}
+
 #[derive(Default)]
 pub struct Wall {
     pub is_open: bool,
+    pub kind: WallKind,
     /// How far it has come, at an even speed: 0 is closed, 1 is open.
     pub t: f32,
     /// It began to move while the detail view had the copy of the page, so it does not flow.
@@ -197,12 +206,20 @@ impl HeadButton {
 }
 
 impl App {
-    pub fn open_wall(&mut self) {
+    pub(in crate::app) fn open_wall(&mut self, kind: WallKind) {
         self.show_view();
         // It would go to its results.
         self.search_pending = None;
+        if self.wall.kind != kind {
+            self.wall.kind = kind;
+            (self.pointed, self.wall.aimed, self.wall.focused) = Default::default();
+        }
         self.wall.is_open = true;
         self.move_wall();
+    }
+
+    pub(super) fn shows_wall(&self, kind: WallKind) -> bool {
+        self.wall.is_open && self.wall.kind == kind
     }
 
     pub fn close_wall(&mut self) {
@@ -333,12 +350,18 @@ impl App {
     /// Answers where it ends.
     fn wall_head(&mut self, ui: &mut Ui, room: Rect, taken: &[Rect]) -> f32 {
         let title = |app: &Self, size: Option<f32>| {
-            let text = app.heading("Playlists");
+            let text = app.heading(match app.wall.kind {
+                WallKind::Playlists => "Playlists",
+                WallKind::Mixes => "Mixes",
+            });
             WidgetText::from(size.map_or(text.clone(), |size| text.size(size))).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Heading)
         };
         let (large, low) = (title(self, None), title(self, Some(LOW_TITLE)));
-        let mut others = vec![HeadButton::Create, HeadButton::Import];
-        others.extend(self.downloads.signed_in().then_some(HeadButton::OnlyDownloads));
+        let mut others = Vec::new();
+        if self.wall.kind == WallKind::Playlists {
+            others.extend([HeadButton::Create, HeadButton::Import]);
+            others.extend(self.downloads.signed_in().then_some(HeadButton::OnlyDownloads));
+        }
 
         let mut row = room.with_max_y(room.top() + large.size().y.max(ui::PLAIN_BUTTON));
         let strip = row;
@@ -420,8 +443,13 @@ impl App {
 
     /// `reach` is how far the scroll bar can lie out to the right.
     fn wall_tiles(&mut self, ui: &mut Ui, room: Rect, reach: f32) {
-        let only_downloads = self.library_downloads && self.downloads.signed_in();
-        let all = if only_downloads { self.downloaded_playlists(0..usize::MAX) } else { self.known_playlists(0..usize::MAX) };
+        let kind = self.wall.kind;
+        let only_downloads = kind == WallKind::Playlists && self.library_downloads && self.downloads.signed_in();
+        let all = match kind {
+            WallKind::Mixes => self.mixes().into_iter().cloned().collect(),
+            WallKind::Playlists if only_downloads => self.downloaded_playlists(0..usize::MAX),
+            WallKind::Playlists => self.known_playlists(0..usize::MAX),
+        };
         let (per_row, side) = tiles(room.width(), ui.ctx().screen_rect().height());
         let fonts = [FontId::proportional(NAME), FontId::new(NAME, ui::strong_family())];
         let name_height = ui.fonts(|all| fonts.map(|font| all.row_height(&font))).into_iter().fold(0.0, f32::max);
@@ -429,12 +457,12 @@ impl App {
         let rows = all.len().div_ceil(per_row);
         let open = self.open_playlist.as_ref().filter(|_| self.view == View::Playlists).map(|open| open.uuid.as_str());
         let takes_clicks = self.wall.has_pointer;
-        let (mut chosen, mut want) = (None, Vec::new());
+        let (mut chosen, mut want, mut asks_again) = (None, Vec::new(), false);
         let (mut hovered, mut with_menu, mut now_focused) = (None, None, None);
 
         let mut ui = ui.new_child(UiBuilder::new().max_rect(room.with_max_x(room.right() + reach)));
-        // The way back to where one was is another one with the filter.
-        let scroll_id = Id::new(("tiles", only_downloads));
+        // Each of the walls has its own way back to where one was, and so has the filter.
+        let scroll_id = Id::new(("tiles", kind, only_downloads));
         let mut area = ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).animated(false);
         if let Some(offset) = self.shrink.end_of(scroll_id, room.height()) {
             area = area.vertical_scroll_offset(offset);
@@ -488,7 +516,11 @@ impl App {
                     }
                 }
             }
-            self.wall_note(ui, only_downloads, all.is_empty());
+            match kind {
+                WallKind::Playlists => self.wall_note(ui, only_downloads, all.is_empty()),
+                WallKind::Mixes if all.is_empty() => asks_again = self.mixes_note(ui),
+                WallKind::Mixes => {}
+            }
         });
         if self.wall.is_open {
             self.shrink.report(ui.ctx(), scroll_id, &shown);
@@ -498,6 +530,10 @@ impl App {
         self.aim_at(ui.ctx(), with_menu.or(hovered));
         if let Some((playlist, action)) = chosen {
             self.apply_pl_action(playlist, action);
+        }
+        if asks_again {
+            self.home_load = HomeLoad::Waiting;
+            self.net.send(Cmd::LoadHome);
         }
     }
 
@@ -521,6 +557,28 @@ impl App {
             }
             ui.label(RichText::new(note).color(look().text_dim));
         });
+    }
+
+    /// Why there are no mixes. Answers whether to ask for them again.
+    fn mixes_note(&self, ui: &mut Ui) -> bool {
+        let note = match self.home_load {
+            HomeLoad::Waiting => "Loading mixes…",
+            HomeLoad::Failed if self.offline => "Mixes need a connection.",
+            HomeLoad::Failed => "The mixes could not be loaded.",
+            HomeLoad::Done => "No mixes yet. TIDAL makes them from what you listen to.",
+        };
+        ui.horizontal_wrapped(|ui| {
+            if self.home_load == HomeLoad::Waiting {
+                ui::spinner(ui);
+            }
+            ui.label(RichText::new(note).color(look().text_dim));
+        });
+        if self.home_load != HomeLoad::Failed || self.offline {
+            return false;
+        }
+        ui.add_space(BUTTON_GAP);
+        let sense = if self.wall.has_pointer { Sense::click() } else { Sense::hover() };
+        ui::action_button_with(ui, sense, icons::ARROW_CLOCKWISE, "Try again", false).clicked()
     }
 }
 
@@ -605,13 +663,15 @@ mod tests {
     use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, Id, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, StrokeKind, TextureOptions, Vec2};
 
     use super::super::tests::{flood, only, place, themed, WINDOW};
+    use super::super::text_nav::tests as in_nav;
     use super::super::Drawer;
-    use super::{tiles, wall_area, Wall};
+    use super::{tiles, wall_area, Wall, WallKind};
     use crate::config::Motion;
     use crate::flood::{Hole, Shore, Side, EDGE_POINTS};
     use crate::flood_gl::State;
     use crate::app::test_app::{song, Drawn, TestApp};
-    use crate::app::{Dialog, Loc, PlAction, TrackAction, View as Page, LIKED_UUID, SEARCH_HINTS};
+    use crate::app::{Dialog, HomeLoad, Loc, PlAction, TrackAction, View as Page, LIKED_UUID, SEARCH_HINTS};
+    use crate::demo::home_sections;
     use crate::download::store::Collection;
     use crate::model::Playlist;
     use crate::net::{Cmd, Ev};
@@ -642,7 +702,7 @@ mod tests {
     }
 
     fn opened(mut test: TestApp) -> TestApp {
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         settled(&mut test);
         assert_eq!(test.app.wall.t, 1.0);
         test
@@ -975,7 +1035,7 @@ mod tests {
         let mut test = flood(WINDOW);
         test.app.search_query = "neon".into();
         test.app.search_pending = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         settled(&mut test);
         assert!(test.app.wall.is_open);
     }
@@ -1117,7 +1177,7 @@ mod tests {
             test.app.playlists = lists(60);
             settled(&mut test);
             let page = place(&test, "content");
-            test.app.open_wall();
+            test.app.open_wall(WallKind::Playlists);
             if opens {
                 test.step = 0.01;
                 test.frame(vec![]);
@@ -1158,7 +1218,7 @@ mod tests {
         };
         assert!(reloads(&mut test));
         test.step = 0.01;
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         test.frame(vec![]);
         assert!(!reloads(&mut test) && test.app.wall.t < 1.0);
     }
@@ -1169,7 +1229,7 @@ mod tests {
         test.open_songs(40);
         let before = only(&settled(&mut test), "Song 3").top();
         let at = place(&test, "content").center();
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         test.step = 0.005;
         test.frame(vec![Event::PointerMoved(at)]);
         test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -200.0), modifiers: Modifiers::NONE }]);
@@ -1405,7 +1465,7 @@ mod tests {
                 if closes {
                     test = opened(test);
                 }
-                for _ in 0..60 {
+                for _ in 0..80 {
                     if on_page(&test) {
                         break;
                     }
@@ -1415,7 +1475,7 @@ mod tests {
                 if closes {
                     test.app.close_wall();
                 } else {
-                    test.app.open_wall();
+                    test.app.open_wall(WallKind::Playlists);
                 }
                 test.step = if flows { 0.05 } else { 0.02 };
                 for _ in 0..5 {
@@ -1536,7 +1596,7 @@ mod tests {
     /// Moves the wall in small steps until it has come this far.
     fn halfway(test: &mut TestApp, t: f32) -> Drawn {
         test.step = 0.01;
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         for _ in 0..200 {
             let drawn = test.frame(vec![]);
             if test.app.wall.t >= t {
@@ -1562,7 +1622,7 @@ mod tests {
         for step in [0.01, 0.033, 0.066] {
             test.step = step;
             for opens in [true, false] {
-                if opens { test.app.open_wall() } else { test.app.close_wall() }
+                if opens { test.app.open_wall(WallKind::Playlists) } else { test.app.close_wall() }
                 let goal = if opens { 1.0 } else { 0.0 };
                 let mut seconds = 0.0;
                 while test.app.wall.t != goal {
@@ -1578,7 +1638,7 @@ mod tests {
         for _ in 0..3 {
             for opens in [false, true] {
                 let before = test.app.wall.t;
-                if opens { test.app.open_wall() } else { test.app.close_wall() }
+                if opens { test.app.open_wall(WallKind::Playlists) } else { test.app.close_wall() }
                 test.frame(vec![]);
                 let step = test.app.wall.t - before;
                 assert!(step.abs() < 0.02 && (step > 0.0) == opens, "{step} at {before}");
@@ -1633,7 +1693,7 @@ mod tests {
             assert!(of_page.iter().any(is_cover) && of_page.iter().all(|hole| !of_wall.contains(hole)), "{of_page:?}");
         }
         test.step = 0.1;
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         still(&mut test, true);
     }
 
@@ -1688,7 +1748,7 @@ mod tests {
         for mut test in [board(WINDOW), without_shaders] {
             settled(&mut test);
             test.step = 0.02;
-            test.app.open_wall();
+            test.app.open_wall(WallKind::Playlists);
             for _ in 0..6 {
                 assert_eq!(callbacks(&test.frame(vec![])), []);
             }
@@ -1903,7 +1963,7 @@ mod tests {
         test.app.playing = false;
         settled(&mut test);
         test.step = 0.02;
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         let mut before = 0.0;
         for frame in 1..=14 {
             let drawn = test.frame(vec![]);
@@ -1922,7 +1982,7 @@ mod tests {
         }
         let middle = test.app.wall.t;
         assert!(middle > 0.2 && middle < 0.8);
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         test.frame(vec![]);
         assert!(test.app.wall.t > middle && test.app.wall.t < middle + 0.2, "it turns around where it is");
     }
@@ -2010,7 +2070,7 @@ mod tests {
         for window in [WINDOW, vec2(480.0, 300.0)] {
             test.window = window;
             test.app.wall = Wall::default();
-            test.app.open_wall();
+            test.app.open_wall(WallKind::Playlists);
             let drawn = settled(&mut test);
             let (more, close) = (only(&drawn, icons::DOTS_THREE), only(&drawn, icons::X));
             assert!(!more.expand(10.0).intersects(close), "{more:?}, {close:?}");
@@ -2020,15 +2080,226 @@ mod tests {
     }
 
     #[test]
-    fn only_playlists_is_heavier_in_the_nav_while_the_wall_is_open() {
-        let mut test = opened(flood(WINDOW));
-        let nav = place(&test, "nav");
-        let drawn = test.frame(vec![]);
-        let heavy: Vec<String> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
-            Shape::Text(text) if nav.contains(text.pos) && text.galley.job.sections[0].format.font_id.family == crate::ui::strong_family() => Some(text.galley.text().to_owned()),
+    fn only_the_open_wall_is_heavier_in_the_nav() {
+        for (kind, name) in [(WallKind::Playlists, "Playlists"), (WallKind::Mixes, "Mixes")] {
+            let mut test = with_mixes(WINDOW);
+            test.app.open_wall(kind);
+            let drawn = settled(&mut test);
+            let nav = place(&test, "nav");
+            let heavy: Vec<String> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if nav.contains(text.pos) && text.galley.job.sections[0].format.font_id.family == crate::ui::strong_family() => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+            assert_eq!(heavy, [name]);
+        }
+    }
+
+    const MIXES: [&str; 5] = ["Daily Mix 1", "Daily Mix 2", "Daily Mix 3", "Daily Mix 4", "Daily Mix 5"];
+
+    fn with_mixes(window: Vec2) -> TestApp {
+        let mut test = flood(window);
+        test.app.home = home_sections();
+        test
+    }
+
+    fn with_open_mixes(mut test: TestApp) -> TestApp {
+        in_nav::choose(&mut test, "Mixes");
+        settled(&mut test);
+        assert_eq!((test.app.wall.t, test.app.wall.kind), (1.0, WallKind::Mixes));
+        test
+    }
+
+    fn walls_texts(test: &TestApp, drawn: &Drawn) -> Vec<String> {
+        let wall = place(test, "wall");
+        let is_there = |text: &Rect| wall.contains(text.center());
+        let texts = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if is_there(&text.visual_bounding_rect()) => Some(text.galley.text().to_owned()),
             _ => None,
-        }).collect();
-        assert_eq!(heavy, ["Playlists"]);
+        });
+        texts.filter(|text| text.chars().any(char::is_alphanumeric)).collect()
+    }
+
+    #[test]
+    fn the_wall_of_mixes_shows_the_mixes() {
+        let mut test = with_mixes(WINDOW);
+        test.app.downloads.sign_in(1);
+        // The filter of the library has no say here.
+        test.app.library_downloads = true;
+        let mut test = with_open_mixes(test);
+        let drawn = settled(&mut test);
+        assert_eq!(walls_texts(&test, &drawn), [&["Mixes", "Close"], &MIXES[..]].concat());
+    }
+
+    #[test]
+    fn every_section_of_mixes_counts_and_each_mix_once() {
+        let mut test = with_mixes(WINDOW);
+        let mix = |id: &str| Playlist { uuid: format!("mix:{id}"), title: format!("Mix {id}"), ..Default::default() };
+        let album = Playlist { uuid: "album:1".into(), title: "An album".into(), ..Default::default() };
+        test.app.home = vec![("a".into(), vec![mix("b"), mix("a")]), ("b".into(), vec![album]), ("c".into(), vec![]), ("d".into(), vec![mix("a"), mix("c")])];
+        assert_eq!(test.app.mixes().iter().map(|mix| mix.title.as_str()).collect::<Vec<_>>(), ["Mix b", "Mix a", "Mix c"]);
+    }
+
+    #[test]
+    fn the_other_entry_changes_the_wall_without_closing_it() {
+        let mut test = opened(with_mixes(WINDOW));
+        let tile = cover_of(&mut test, "Evening").center();
+        test.frame(vec![Event::PointerMoved(tile)]);
+        settled(&mut test);
+        assert!(test.app.pointed.is_some());
+        in_nav::choose(&mut test, "Mixes");
+        let state = |test: &TestApp| (test.app.wall.is_open, test.app.wall.t, test.app.wall.kind);
+        assert_eq!(state(&test), (true, 1.0, WallKind::Mixes));
+        in_nav::choose(&mut test, "Playlists");
+        assert_eq!(state(&test), (true, 1.0, WallKind::Playlists));
+        in_nav::choose(&mut test, "Mixes");
+        in_nav::choose(&mut test, "Mixes");
+        assert!(!test.app.wall.is_open);
+
+        let mut test = with_mixes(WINDOW);
+        halfway(&mut test, 0.5);
+        let t = test.app.wall.t;
+        test.app.open_wall(WallKind::Mixes);
+        assert_eq!((test.app.wall.t, test.app.wall.fades), (t, false), "it flows on from where it is");
+        test.app.close_wall();
+        test.app.open_wall(WallKind::Playlists);
+        assert_eq!(state(&test), (true, t, WallKind::Playlists), "a closing wall turns around");
+    }
+
+    #[test]
+    fn another_wall_forgets_what_was_aimed_at() {
+        let mut test = opened(with_mixes(WINDOW));
+        let tile = cover_of(&mut test, "Evening").center();
+        test.frame(vec![Event::PointerMoved(tile)]);
+        presses(&mut test, Modifiers::NONE, "Evening");
+        let state = |test: &TestApp| [test.app.pointed.is_some(), test.app.wall.aimed.0.is_some(), test.app.wall.focused.is_some()];
+        assert_eq!(state(&test), [true; 3]);
+        test.app.open_wall(WallKind::Playlists);
+        assert_eq!(state(&test), [true; 3], "it is the same wall");
+        test.app.open_wall(WallKind::Mixes);
+        assert_eq!(state(&test), [false; 3]);
+    }
+
+    #[test]
+    fn each_wall_keeps_its_scroll() {
+        let mut test = with_mixes(WINDOW);
+        test.app.playlists = lists(60);
+        let mut test = opened(test);
+        let first = cover_of(&mut test, "List 1").top();
+        let at = place(&test, "wall").center();
+        turn_wheel(&mut test, at, 300.0);
+        let scrolled = cover_of(&mut test, "List 20").top();
+        in_nav::choose(&mut test, "Mixes");
+        assert_eq!(cover_of(&mut test, "Daily Mix 1").top(), first);
+        in_nav::choose(&mut test, "Playlists");
+        assert_eq!(cover_of(&mut test, "List 20").top(), scrolled);
+        turn_wheel(&mut test, at, -300.0);
+        assert_eq!(cover_of(&mut test, "List 1").top(), first);
+    }
+
+    #[test]
+    fn the_filter_of_the_library_does_not_move_the_mixes() {
+        let mut test = flood(WINDOW);
+        test.app.downloads.sign_in(1);
+        let mixes = lists(60).into_iter().map(|mix| Playlist { uuid: format!("mix:{}", mix.uuid), ..mix });
+        test.app.home = vec![("Mixes for you".into(), mixes.collect())];
+        let mut test = with_open_mixes(test);
+        let at = place(&test, "wall").center();
+        turn_wheel(&mut test, at, 300.0);
+        let scrolled = cover_of(&mut test, "List 20").top();
+        test.app.library_downloads = true;
+        assert_eq!(cover_of(&mut test, "List 20").top(), scrolled);
+    }
+
+    #[test]
+    fn a_mix_opens_from_the_wall() {
+        let mut test = with_open_mixes(with_mixes(WINDOW));
+        let cover = cover_of(&mut test, "Daily Mix 2");
+        test.click(play_button(cover));
+        assert!(matches!(&test.app.pending[..], [(mix, PlAction::Play)] if mix.uuid == "mix:demo2") && test.app.wall.is_open);
+        let menu = test.press(cover.center(), PointerButton::Secondary);
+        assert!(menu.contains("Open") && !menu.contains("Edit details") && !menu.contains("Delete"));
+        test.frame(vec![escape()]);
+        settled(&mut test);
+        test.click(cover.left_top() + Vec2::splat(20.0));
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("mix:demo2"));
+        assert!(!test.app.wall.is_open);
+    }
+
+    const NOTES: [&str; 4] = ["Loading mixes…", "Mixes need a connection.", "The mixes could not be loaded.", "No mixes yet. TIDAL makes them from what you listen to."];
+
+    #[test]
+    fn the_wall_of_mixes_says_why_it_is_empty() {
+        for (load, offline, wanted) in [
+            (HomeLoad::Waiting, false, 0),
+            (HomeLoad::Waiting, true, 0),
+            (HomeLoad::Failed, true, 1),
+            (HomeLoad::Failed, false, 2),
+            (HomeLoad::Done, false, 3),
+            (HomeLoad::Done, true, 3),
+        ] {
+            let mut test = with_open_mixes(flood(WINDOW));
+            (test.app.home_load, test.app.offline) = (load, offline);
+            test.app.offline_probe = std::time::Instant::now() + std::time::Duration::from_secs(600);
+            let drawn = settled(&mut test);
+            assert_eq!(NOTES.map(|note| drawn.contains(note)), std::array::from_fn(|i| i == wanted), "{load:?}, offline: {offline}");
+            assert_eq!(drawn.contains("Try again"), wanted == 2, "{load:?}, offline: {offline}");
+        }
+    }
+
+    #[test]
+    fn try_again_asks_once() {
+        let mut test = with_open_mixes(flood(WINDOW));
+        test.events.send(Ev::HomeFailed).unwrap();
+        let drawn = settled(&mut test);
+        assert_eq!(test.app.home_load, HomeLoad::Failed);
+        asked(&mut test);
+        test.click(on_wall(&test, &drawn, "Try again").center());
+        settled(&mut test);
+        assert_eq!(asked(&mut test).iter().filter(|cmd| matches!(cmd, Cmd::LoadHome)).count(), 1);
+        assert_eq!(test.app.home_load, HomeLoad::Waiting);
+
+        test.events.send(Ev::Home(home_sections())).unwrap();
+        let drawn = settled(&mut test);
+        assert_eq!(test.app.home_load, HomeLoad::Done);
+        on_wall(&test, &drawn, "Daily Mix 1");
+        test.app.logout();
+        assert_eq!(test.app.home_load, HomeLoad::Waiting);
+        test.events.send(Ev::HomeFailed).unwrap();
+        settled(&mut test);
+        assert_eq!(test.app.home_load, HomeLoad::Waiting, "an answer after the sign-out belongs to nobody");
+    }
+
+    #[test]
+    fn known_mixes_are_shown_whatever_the_state() {
+        for load in [HomeLoad::Waiting, HomeLoad::Failed] {
+            let mut test = with_open_mixes(with_mixes(WINDOW));
+            (test.app.home_load, test.app.offline) = (load, true);
+            let drawn = settled(&mut test);
+            assert_eq!(walls_texts(&test, &drawn), [&["Mixes", "Close"], &MIXES[..]].concat(), "{load:?}");
+        }
+    }
+
+    #[test]
+    fn the_wall_of_mixes_fits_in_every_window() {
+        for window in [WINDOW, vec2(960.0, 600.0), vec2(640.0, 400.0), vec2(480.0, 300.0), vec2(150.0, 300.0)] {
+            for load in [HomeLoad::Failed, HomeLoad::Done] {
+                let mut test = flood(window);
+                test.app.home_load = load;
+                test.app.open_wall(WallKind::Mixes);
+                let drawn = settled(&mut test);
+                let wall = place(&test, "wall");
+                let close = drawn.texts(icons::X).into_iter().find(|close| wall.contains_rect(*close)).unwrap_or_else(|| panic!("{window:?}: nothing closes it"));
+                test.click(close.center());
+                assert!(!test.app.wall.is_open, "{window:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tab_reaches_every_mix() {
+        let mut test = with_open_mixes(with_mixes(WINDOW));
+        let names = presses(&mut test, Modifiers::NONE, "Daily Mix 5");
+        assert!(MIXES.iter().all(|mix| names.iter().any(|name| name == mix)), "{names:?}");
     }
 
     #[test]

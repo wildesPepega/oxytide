@@ -243,7 +243,7 @@ mod tests {
 
     use eframe::egui::{vec2, Color32, Event, FontFamily, FontId, Shape};
 
-    use super::super::pieces::Drawer;
+    use super::super::pieces::{Drawer, WallKind};
     use super::super::test_app::{song, Drawn, TestApp};
     use super::super::SettingsTab;
     use super::*;
@@ -515,7 +515,7 @@ size = 40
                     test.app.drawer = None;
                     let list = |n: usize| Playlist { uuid: format!("p{n}"), title: words((round as usize * 40 + n) * 3 + 2, 40), ..Default::default() };
                     test.app.playlists = (0..40).map(list).collect();
-                    test.app.open_wall();
+                    test.app.open_wall(WallKind::Playlists);
                     look(&mut test, "the wall");
                     let name = test.app.playlists[0].title.clone();
                     let at = test.frame(vec![]).texts(&name)[0].center();

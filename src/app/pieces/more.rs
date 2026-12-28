@@ -45,6 +45,8 @@ pub struct Missing {
     pub queue_has_level: bool,
     /// Home or the playlists.
     pub nav: bool,
+    /// Only if a drawing of the main view has the entry for their wall.
+    pub mixes: bool,
     /// The main view may have them, but a detail view that has neither them nor the settings covers it.
     pub is_home_covered: bool,
     pub is_search_covered: bool,
@@ -232,6 +234,10 @@ impl App {
         let settings_in_nav = !settings && nav_has(NavPart::Settings);
         let settings_menu = !settings && (in_detail || !settings_in_nav);
         let is_covered = |own: Element| in_detail && settings_menu && !has_room(placed, LEAST, &element(own));
+        let mut main_drawings = design.main.narrow.iter().map(|(_, narrow)| narrow).chain([&design.main.wide]);
+        let offers_mixes = main_drawings.any(|drawing| has(drawing, &|piece| piece.leads_to(NavPart::Mixes)));
+        let nav = !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists));
+        let is_home_covered = is_covered(Element::Home);
 
         let tabs = self.tabs_size(ui) * vec2(LEAST_TABS, 0.5);
         let tabs = |style: TabsStyle| has_room(in_detail_view, tabs, &|piece| piece.options == Options::Tabs(style));
@@ -257,8 +263,9 @@ impl App {
             search_entry: search && !words_have(NavPart::Search),
             queue: !queue,
             queue_has_level,
-            nav: !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists)),
-            is_home_covered: is_covered(Element::Home),
+            nav,
+            mixes: offers_mixes && (!words_have(NavPart::Mixes) || nav || is_home_covered),
+            is_home_covered,
             is_search_covered: is_covered(Element::Search),
             settings: !settings,
             settings_in_nav,

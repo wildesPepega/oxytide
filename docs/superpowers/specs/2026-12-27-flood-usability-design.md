@@ -219,8 +219,8 @@ before. The wall of mixes is something a theme offers by naming `"mixes"`.
 
 If a theme names it in one drawing but the drawing that is shown has no such
 entry, "Mixes" is in the settings menu, below "Playlists". The same holds
-while the wall covers the list. In Flood this is the case below 900 points of
-width, where the list goes. A theme that names `"mixes"` nowhere has no such
+while the detail view covers the list. In Flood the list goes below 640 points
+of width. A theme that names `"mixes"` nowhere has no such
 menu entry, so the menus of Glass and Board do not change.
 
 ## 3. A title that makes room

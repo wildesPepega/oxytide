@@ -49,7 +49,7 @@ use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 #[cfg(test)]
 pub use pieces::covers_of_a_glide;
 use elsewhere::By;
-use pieces::{beside, HEADER_HEIGHT};
+use pieces::{beside, WallKind, HEADER_HEIGHT};
 use sight::Sight;
 
 const COVER_ROW: u32 = 160;
@@ -103,6 +103,15 @@ enum SearchTab {
     Albums,
     Artists,
     Playlists,
+}
+
+/// How the last request for the page Home went. What is known of it stays, whatever this says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum HomeLoad {
+    #[default]
+    Waiting,
+    Done,
+    Failed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -328,6 +337,7 @@ pub struct App {
     artist_all_tracks: bool,
     link_rx: std::sync::mpsc::Receiver<String>,
     home: Vec<(String, Vec<Playlist>)>,
+    home_load: HomeLoad,
     radio_for: Option<u64>,
     /// The open list shows only the songs with these words, in this order.
     list_filter: String,
@@ -722,6 +732,7 @@ impl App {
             artist_all_tracks: false,
             link_rx,
             home: Vec::new(),
+            home_load: HomeLoad::default(),
             radio_for: None,
             list_filter: String::new(),
             list_sort: ListSort::Original,
@@ -1066,7 +1077,7 @@ impl App {
                     self.request_collection(LIKED_UUID);
                 }
                 // after a sign-out, lists that were still under way belong to nobody
-                Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Deleted { .. } if self.user.is_none() => {}
+                Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Deleted { .. } | Ev::HomeFailed if self.user.is_none() => {}
                 Ev::Playlists(_, asked) if self.is_outdated(refresh::PLAYLISTS, asked) => {
                     self.refresh.arrived(refresh::PLAYLISTS, asked);
                     self.ask_again_for_playlists();
@@ -1156,7 +1167,9 @@ impl App {
                 Ev::Info(message) => self.toast(message),
                 Ev::Home(sections) => {
                     self.home = sections;
+                    self.home_load = HomeLoad::Done;
                 }
+                Ev::HomeFailed => self.home_load = HomeLoad::Failed,
                 Ev::Radio { track_id, tracks } if self.in_jam() => {
                     if self.radio_for == Some(track_id) {
                         self.jam_radio(tracks);
@@ -3384,6 +3397,7 @@ impl App {
         self.net.send(Cmd::Logout);
         crate::cache::clear();
         self.home.clear();
+        self.home_load = HomeLoad::Waiting;
         self.liked_ids.clear();
         self.liked_count = None;
         self.refresh = refresh::Refresh::new(Instant::now());
@@ -3452,7 +3466,7 @@ impl App {
         let mut open_winamp = false;
         let mut logout = false;
         let (mut open_jam, mut start_jam, mut join_jam) = (false, false, false);
-        let (mut go_home, mut open_library, mut search) = (false, false, false);
+        let (mut go_home, mut wall, mut search) = (false, None, false);
         let has_extras = self.extras_in_settings();
         let (in_jam, connecting) = (self.in_jam(), self.jam_connecting());
         let button = self.rects.profile_menu_button.unwrap_or_else(|| self.settings_place(ctx));
@@ -3484,7 +3498,10 @@ impl App {
                             let missing = &self.rects.missing;
                             if missing.nav || missing.is_home_covered {
                                 go_home = menu_item(ui, icons::HOUSE, "Home").clicked();
-                                open_library = menu_item(ui, icons::PLAYLIST, "Playlists").clicked();
+                                wall = menu_item(ui, icons::PLAYLIST, "Playlists").clicked().then_some(WallKind::Playlists);
+                            }
+                            if missing.mixes && menu_item(ui, icons::STACK, "Mixes").clicked() {
+                                wall = Some(WallKind::Mixes);
                             }
                             if missing.search_entry || missing.is_search_covered {
                                 search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
@@ -3539,9 +3556,9 @@ impl App {
         if go_home {
             self.profile_menu_open = false;
             self.go_home();
-        } else if open_library {
+        } else if let Some(kind) = wall {
             self.profile_menu_open = false;
-            self.open_wall();
+            self.open_wall(kind);
         } else if search {
             self.profile_menu_open = false;
             self.focus_search(ctx);
@@ -3929,7 +3946,7 @@ impl App {
             .home
             .iter()
             .cloned()
-            .partition(|(_, list)| list.first().is_some_and(|p| p.uuid.starts_with("mix:")));
+            .partition(|(_, list)| is_mix_section(list));
         sections.extend(mixes);
         sections.push(mine);
         sections.extend(rest);
@@ -3979,6 +3996,13 @@ impl App {
         if let Some((pl, action)) = act {
             self.apply_pl_action(pl, action);
         }
+    }
+
+    /// The mixes of Home, in its order, each once.
+    fn mixes(&self) -> Vec<&Playlist> {
+        let sections = self.home.iter().filter(|(_, list)| is_mix_section(list));
+        let mut known = HashSet::new();
+        sections.flat_map(|(_, list)| list).filter(|mix| known.insert(&mix.uuid)).collect()
     }
 
     fn all_playlists(&self) -> Vec<Playlist> {
@@ -6494,6 +6518,10 @@ fn album_kind(album: &Album) -> &'static str {
         Some("SINGLE") => "Single",
         _ => "Album",
     }
+}
+
+fn is_mix_section(playlists: &[Playlist]) -> bool {
+    playlists.first().is_some_and(|first| first.uuid.starts_with("mix:"))
 }
 
 fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {

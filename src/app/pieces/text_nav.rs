@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use eframe::egui::{self, pos2, vec2, FontId, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2};
 
-use super::Want;
+use super::{Want, WallKind};
 use crate::app::{allocate_for, playlist_menu, App, PlAction, View};
 use crate::theme::parts::NavPart;
 use crate::theme::{look, popup_look, with_look};
@@ -53,8 +53,13 @@ impl App {
                         }
                     }
                     NavPart::Playlists => {
-                        if entry(ui, "Playlists", self.wall.is_open).clicked() {
-                            self.wants.push(Want::Wall);
+                        if entry(ui, "Playlists", self.shows_wall(WallKind::Playlists)).clicked() {
+                            self.wants.push(Want::Wall(WallKind::Playlists));
+                        }
+                    }
+                    NavPart::Mixes => {
+                        if entry(ui, "Mixes", self.shows_wall(WallKind::Mixes)).clicked() {
+                            self.wants.push(Want::Wall(WallKind::Mixes));
                         }
                     }
                     NavPart::Settings => {
@@ -144,13 +149,14 @@ fn entry_at(ui: &Ui, (row, response): (Rect, Response), label: &str, is_shown: b
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use eframe::egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
     use super::super::tests::{flood, place, themed, WINDOW};
     use crate::app::test_app::{Drawn, TestApp};
     use crate::app::View as Page;
     use crate::model::Playlist;
+    use crate::theme::parts::NavPart;
     use crate::update::Release;
 
     fn with_playlists(window: eframe::egui::Vec2, count: usize) -> TestApp {
@@ -169,7 +175,7 @@ mod tests {
 
     /// The text that is exactly `label` in the `nav`.
     #[track_caller]
-    fn entry(test: &mut TestApp, label: &str) -> Rect {
+    pub fn entry(test: &mut TestApp, label: &str) -> Rect {
         let drawn = settled(test);
         // Texts lie on whole pixels.
         let nav = place(test, "nav").expand(1.0);
@@ -180,10 +186,18 @@ mod tests {
     }
 
     #[track_caller]
-    fn choose(test: &mut TestApp, label: &str) -> Drawn {
+    pub fn choose(test: &mut TestApp, label: &str) -> Drawn {
         let at = entry(test, label).center();
         test.click(at);
         settled(test)
+    }
+
+    #[test]
+    fn mixes_stands_below_playlists() {
+        let mut test = with_playlists(WINDOW, 12);
+        let [home, playlists, mixes, settings] = ["Home", "Playlists", "Mixes", "Settings"].map(|label| entry(&mut test, label).top());
+        assert_eq!([playlists, mixes, settings].map(|top| top - home), [72.0, 108.0, 144.0]);
+        assert_eq!(super::room_for(&[NavPart::Home, NavPart::Mixes, NavPart::Settings], NavPart::Settings).unwrap().y, 108.0);
     }
 
     #[test]

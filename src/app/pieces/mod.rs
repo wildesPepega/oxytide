@@ -65,6 +65,7 @@ pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
 pub use wall::{Pointed, Wall};
+pub(super) use wall::WallKind;
 pub use words::{word_lyrics_switch, Reader};
 use player::Grab;
 use wall::Covered;
@@ -122,7 +123,7 @@ pub enum Want {
     Detail,
     Jam,
     Open(Drawer),
-    Wall,
+    Wall(WallKind),
     Settings,
     Track(Box<(Track, TrackAction)>),
     Artist(Artist),
@@ -750,8 +751,8 @@ impl App {
             Want::Detail => self.now_open = !self.now_open,
             Want::Jam => self.open_jam(),
             Want::Open(what) => self.open_drawer(what),
-            Want::Wall if self.wall.is_open => self.close_wall(),
-            Want::Wall => self.open_wall(),
+            Want::Wall(kind) if self.shows_wall(kind) => self.close_wall(),
+            Want::Wall(kind) => self.open_wall(kind),
             Want::Settings => {
                 self.profile_menu_open = true;
                 self.profile_menu_button = None;

@@ -357,7 +357,7 @@ mod tests {
     use super::super::font_texture::TEXTURE_LIMIT;
     use super::super::shrink::tests::{frames, listed, scroll};
     use super::super::tests::{only, themed, WINDOW};
-    use super::super::Drawer;
+    use super::super::{Drawer, WallKind};
     use super::{LargeText, TRIED};
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{App, View};
@@ -753,7 +753,7 @@ mod tests {
                 (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
                 test.app.playlists = vec![Playlist { uuid: "own".into(), title: name.into(), number_of_tracks: Some(3), ..Default::default() }];
                 say(&mut test, TITLES[0]);
-                test.app.open_wall();
+                test.app.open_wall(WallKind::Playlists);
                 let mut at = None;
                 for n in 0..40 {
                     let drawn = test.frame(at.filter(|_| n == 20).map(Event::PointerMoved).into_iter().collect());
