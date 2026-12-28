@@ -192,7 +192,9 @@ impl App {
             let instead = if self.theme_id() == FLOOD { "Flood looks like Glass here" } else { "this theme goes without it here" };
             (format!("The graphics driver cannot draw the flood, so {instead}."), l.warn)
         });
-        let lines: Vec<_> = flood.into_iter().chain(warnings).chain(more).chain(problems).collect();
+        let id = self.theme_id();
+        let gone = self.themes.lacks(id).then(|| (about_file(id, files::NO_FILE), l.danger));
+        let lines: Vec<_> = flood.into_iter().chain(gone).chain(warnings).chain(more).chain(problems).collect();
         if lines.is_empty() {
             return;
         }
@@ -379,6 +381,41 @@ mod tests {
         assert!(test.frame(vec![]).contains("own.toml: line 4: \"gap\""));
         assert_eq!(marked(&mut test), ["Glass"]);
         assert_eq!(test.app.cfg.theme, "own");
+    }
+
+    #[test]
+    fn a_chosen_file_that_is_gone_is_named() {
+        const GONE: &str = "own.toml: there is no such file";
+        let (mut test, folder) = settings::<&str>("gone-chosen", &[], "own");
+        assert!(Arc::ptr_eq(&test.app.design, glass()));
+        assert!(test.frame(vec![]).contains(GONE));
+        assert_eq!((marked(&mut test), test.app.cfg.theme.as_str()), (vec!["Glass"], "own"));
+
+        fs::write(folder.0.join("own.toml"), OWN).unwrap();
+        let page = test.after_seconds(3);
+        assert!(!page.contains(GONE) && test.app.design.shape.gap == 20.0, "it is back");
+        fs::remove_file(folder.0.join("own.toml")).unwrap();
+        test.after_seconds(3);
+        assert!(!click(&mut test, "Reload").contains(GONE), "it is still in use");
+
+        for chosen in ["", FLOOD, GLASS] {
+            let (mut test, _folder) = settings::<&str>("gone-built-in", &[], chosen);
+            assert!(!test.frame(vec![]).contains("there is no such file"), "{chosen:?}");
+        }
+    }
+
+    #[test]
+    fn no_file_is_called_gone_before_the_folder_has_answered() {
+        let (mut test, folder) = settings("gone-early", &[("own.toml", OWN)], GLASS);
+        for i in 0..99 {
+            fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
+        }
+        test.app.cfg.theme = "own".into();
+        test.app.themes = Themes::load_from(folder.0.clone(), "own", Duration::ZERO);
+        assert!(test.app.themes.is_waiting() && test.app.themes.found.is_empty());
+        let answers = test.app.themes.go_silent();
+        assert!(!test.frame(vec![]).contains("there is no such file"));
+        drop(answers);
     }
 
     #[test]

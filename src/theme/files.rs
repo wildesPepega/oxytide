@@ -14,6 +14,7 @@ use crate::fsx;
 pub const MAX_FILES: usize = 100;
 /// Letters in a name.
 pub(super) const MAX_NAME: usize = 40;
+pub const NO_FILE: &str = "there is no such file";
 const TOO_LARGE: &str = "the file is larger than 64 KB";
 /// A file's id has no colon, so the two never clash.
 pub const GLASS: &str = "builtin:glass";
@@ -228,7 +229,7 @@ impl Watch {
     /// Another search has not found it. If it comes back, that is to be reported, even with its old time.
     pub fn is_gone(&mut self) {
         self.file.seen = None;
-        self.problem = Some("there is no such file".to_owned());
+        self.problem = Some(NO_FILE.to_owned());
     }
 
     /// From now on, a version is another one if it differs from `known`.

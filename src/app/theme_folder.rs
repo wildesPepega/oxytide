@@ -190,6 +190,10 @@ impl Themes {
         usable
     }
 
+    pub fn lacks(&self, id: &str) -> bool {
+        !self.is_starting && files::is_valid(id) && self.own() != Some(id) && !self.found.iter().any(|(other, _)| other == id)
+    }
+
     pub fn problems(&self) -> impl Iterator<Item = (&str, &str)> {
         self.found.iter().filter_map(|(id, found)| match found {
             Found::Design(_) => None,
