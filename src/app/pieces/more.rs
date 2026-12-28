@@ -188,6 +188,8 @@ impl App {
         let in_detail = self.draws_detail();
         let design = self.design.clone();
         let [main, detail_view] = [&design.main, &design.detail].map(|view| view.drawing(ui.max_rect().width()));
+        let shrunk = self.main_shrunk(main, window);
+        let main = shrunk.as_ref().unwrap_or(main);
         let mut outline = self.outline(ui, if in_detail { main } else { detail_view });
         let made = if in_detail { self.with_room_for_page(ui, main, &outline, false) } else { None };
         if let Some(made) = &made {

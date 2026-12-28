@@ -14,10 +14,15 @@ file is the newer one. It covers five changes that came out of using Flood:
 ## What stays as it is
 
 Glass, Board, the colour themes and every theme file that exists today look and
-behave as before. There is one exception, and it is wanted: where a theme
-already says `drag = "seek"`, a drag that starts on the title, on an artist or
-on the note of a jam now seeks. Before, it did nothing. Board is the only
-shipped theme besides Flood that has such an area.
+behave as before, with three exceptions that are wanted:
+
+- Where a theme already says `drag = "seek"`, a drag that starts on the title, on
+  an artist or on the note of a jam now seeks. Before, it did nothing. Board is
+  the only shipped theme besides Flood that has such an area.
+- Each page keeps its own place. Before, Home, playlists and albums shared one, so
+  a list could open in its middle because the one before was scrolled.
+- When the window gets higher while a page is at its end, the last row stays at
+  the lower edge at once and not one frame later.
 
 Everything new in the theme format is something a file has to ask for. A file
 that does not ask gets nothing new: no entry, no line, no button, no changed
@@ -249,6 +254,8 @@ Rules:
   `"rows_scrolled" changes row 1, which needs a size in points, "vw" or "vh" in both lists`.
 - A row never grows by it. Where the scrolled size is the larger one at the
   size of the window, the row keeps its own.
+- A row can shrink to 0. The gap beside its group stays, or the page would get
+  more room than the rows give up, and a list could jump back from its end.
 - The checks that the page and the play button have room also run with the
   scrolled rows. A problem that only shows there is reported with the same
   words, at the entry of `rows_scrolled`.
@@ -282,8 +289,12 @@ of playlists on the left, the queue and drawers do not count.
 - It becomes large again when the area is less than 1 point from its top.
 - In between it stays what it is. So nothing flickers at a threshold, and a
   list that rests 10 points below its top does not change anything.
-- A page that changes starts at its top and has the large title. A page that
+- Each page keeps its own place, in every design: Home, each playlist, album,
+  artist, import and year, and each search with each of its tabs. One that is
+  opened for the first time starts at its top and has the large title. One that
   comes back where it was scrolled gets the small one.
+- A list that is loaded anew keeps its place. One that has to be loaded from the
+  network again when it comes back starts at its top.
 
 Short lists: the title only becomes small if the area could still be scrolled
 by at least 24 points afterwards. If the list would fit once the title is

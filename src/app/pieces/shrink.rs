@@ -9,7 +9,7 @@ use eframe::egui::{self, Id, Rect, Ui, Vec2};
 
 use super::{aligned, is_fit, with_a_hair};
 use crate::app::sight::Sight;
-use crate::app::App;
+use crate::app::{App, View};
 use crate::theme::layout::{inside, Drawing, Length, Placed, What};
 use crate::theme::parts::Piece;
 use crate::ui;
@@ -114,6 +114,26 @@ impl Shrink {
     }
 }
 
+impl App {
+    /// Of the page's scroll area. Each page has one of its own, so that it keeps its place.
+    pub(super) fn page_id(&self) -> Id {
+        let what = match self.view {
+            View::Search => Id::new((&self.last_query, self.search_tab as u8)),
+            View::Playlists => Id::new(self.open_playlist.as_ref().map(|open| &open.uuid)),
+            View::Artist => Id::new(self.current_artist),
+            View::Import => Id::new(self.import_job),
+            View::Rewind => Id::new(self.rewind.as_ref().map(|rewind| rewind.year)),
+        };
+        Id::new(("main_scroll", self.view as u8, what))
+    }
+
+    /// `main` as it is now, if the page has made its rows lower.
+    pub(super) fn main_shrunk(&self, main: &Drawing, window: Vec2) -> Option<Drawing> {
+        let share = eased(self.shrink.t);
+        (share > 0.0).then(|| main.scrolled(share, window))
+    }
+}
+
 /// Slow at both ends.
 fn eased(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
@@ -142,9 +162,12 @@ pub(super) fn transformed(ui: &mut Ui, transform: TSTransform, add: impl FnOnce(
     ui.set_clip_rect(clip);
     let end = next_shape();
     ctx.graphics_mut(|all| all.entry(layer).transform_range(first_shape, end, transform));
+    // egui takes a widget that moves out of its old place for a second one with the same id.
+    let warns = ctx.options_mut(|options| std::mem::replace(&mut options.warn_on_id_clash, false));
     for widget in widgets(first_widget) {
         ui.interact(transform * widget.rect, widget.id, widget.sense);
     }
+    ctx.options_mut(|options| options.warn_on_id_clash = warns);
 }
 
 impl App {
@@ -204,9 +227,11 @@ pub(super) mod tests {
     use super::super::player::tests::{after_drag, seeks, watched_flood, TENTH};
     use super::super::tests::{flood, glass, only, place, themed, WINDOW};
     use super::{Scrolled, Shrink};
+    use crate::app::pieces::{Drawer, Want};
     use crate::app::test_app::{Drawn, TestApp};
+    use crate::app::{SearchTab, View};
     use crate::config::Motion;
-    use crate::model::{Playlist, Track};
+    use crate::model::{Artist, Playlist, Rewind, Track};
     use crate::relief_gl::State;
     use crate::theme::files::FLOOD;
     use crate::theme::read::read;
@@ -360,7 +385,7 @@ pub(super) mod tests {
         frames(&mut test, 64);
         assert_eq!((title(&test), offset(&test)), (SMALL, 100.0));
         let now = place(&test, "content");
-        assert_eq!((now.top(), now.bottom()), (page.top(), page.bottom() + 144.0));
+        assert_eq!((now.top(), now.bottom()), (page.top(), page.bottom() + REST - SMALL));
         assert!(size(&test) < large, "{} and {large}", size(&test));
         scroll(&mut test, -100.0);
         frames(&mut test, 64);
@@ -550,7 +575,7 @@ pub(super) mod tests {
         let wall = place(&test, "wall");
         frames(&mut test, 64);
         assert_eq!((title(&test), offset(&test)), (SMALL, 100.0), "the wall");
-        assert_eq!((place(&test, "wall").top(), place(&test, "wall").bottom()), (wall.top(), wall.bottom() + 144.0));
+        assert_eq!((place(&test, "wall").top(), place(&test, "wall").bottom()), (wall.top(), wall.bottom() + REST - SMALL));
 
         wheel(&mut test, pointer, -100_000.0);
         frames(&mut test, 64);
@@ -588,11 +613,135 @@ pub(super) mod tests {
 
     #[test]
     fn a_new_page_starts_large() {
-        let mut test = small(WINDOW, 40);
-        assert_eq!(title(&test), SMALL);
-        test.app.open_playlist_from(&Playlist { uuid: "Evening".into(), title: "Evening".into(), ..Default::default() });
+        let songs_of = |test: &mut TestApp, name: &str| {
+            test.open_songs(40);
+            test.app.open_playlist.as_mut().unwrap().uuid = name.into();
+        };
+        let seen = |test: &mut TestApp| {
+            frames(test, 64);
+            (title(test), offset(test))
+        };
+        let mut test = flood(WINDOW);
+        test.app.playlists = lists(60);
+        test.step = 1.0 / 64.0;
+        songs_of(&mut test, "Morning");
+        assert_eq!(seen(&mut test), (REST, 0.0));
+        scroll(&mut test, 100.0);
+        assert_eq!(seen(&mut test), (SMALL, 100.0));
+
+        songs_of(&mut test, "Evening");
+        assert_eq!(seen(&mut test), (REST, 0.0), "another list whose songs are there at once");
+        scroll(&mut test, 200.0);
+        assert_eq!(seen(&mut test), (SMALL, 200.0));
+
+        test.app.go_home();
+        assert_eq!(seen(&mut test), (REST, 0.0), "Home");
+        scroll(&mut test, 60.0);
+        assert_eq!(seen(&mut test), (SMALL, 60.0));
+
+        songs_of(&mut test, "Morning");
+        assert_eq!(seen(&mut test), (SMALL, 100.0), "back in the first list");
+        test.app.go_home();
+        assert_eq!(seen(&mut test), (SMALL, 60.0), "back at Home");
+    }
+
+    #[test]
+    fn every_kind_of_page_has_a_place_of_its_own() {
+        let mut test = glass();
+        let mut ids = vec![test.app.page_id()];
+        let mut is_new = |test: &TestApp, what: &str| {
+            let id = test.app.page_id();
+            assert!(!ids.contains(&id), "{what}");
+            ids.push(id);
+        };
+        test.open_songs(3);
+        is_new(&test, "a list");
+        test.app.open_playlist = None;
+        test.app.view = View::Artist;
+        for artist in [1, 2] {
+            test.app.current_artist = Some(artist);
+            is_new(&test, "an artist");
+        }
+        test.app.view = View::Search;
+        for (query, tab) in [("one", SearchTab::All), ("two", SearchTab::All), ("two", SearchTab::Tracks)] {
+            (test.app.last_query, test.app.search_tab) = (query.into(), tab);
+            is_new(&test, "a search");
+        }
+        test.app.view = View::Import;
+        for job in [1, 2] {
+            test.app.import_job = job;
+            is_new(&test, "an import");
+        }
+        test.app.view = View::Rewind;
+        for year in [2025, 2026] {
+            test.app.rewind = Some(Rewind { year, ..Default::default() });
+            is_new(&test, "a year");
+        }
+    }
+
+    /// `auto` rows that are empty take their gap with them, and the page would get it.
+    #[test]
+    fn a_list_stays_at_its_end_when_a_group_shrinks_to_nothing() {
+        for gap in [24, 40, 64] {
+            for height in [900.0, 915.0, 930.0, 945.0] {
+                for songs in 1..=16 {
+                    let test = themed(&format!(
+                        "columns = [\"1fr\", 60]\nrows = [\"1fr\", \"auto\", 48]\nrow_gap = {gap}\nlayout = \"\"\"\ncontent content\nnames names\ncontrols settings\n\"\"\"\n\
+                         [main.names]\nrows = [\"20vh\"]\nrows_scrolled = [0]\nlayout = \"title\"\n"
+                    ));
+                    let mut test = listed_in(test, songs);
+                    test.window = vec2(1440.0, height);
+                    frames(&mut test, 10);
+                    let case = format!("gap {gap}, {height} high, {songs} songs");
+                    for _ in 0..2 {
+                        scroll(&mut test, 10_000.0);
+                        frames(&mut test, 40);
+                        let (_, all, offset) = test.app.shrink.area.unwrap();
+                        let below = all - offset - place(&test, "content").height();
+                        assert!(below <= 1.0, "{case}: {below} below the page");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_press_opens_a_queue_whose_group_is_gone() {
+        let test = themed(
+            "columns = [\"1fr\", 60, \"auto\"]\nrows = [\"1fr\", 48]\nlayout = \"\"\"\ncontent content side\ncontrols settings side\n\"\"\"\n\
+             [main.side]\nrows = [\"60vh\"]\nrows_scrolled = [0]\nlayout = \"queue\"",
+        );
+        let mut test = listed_in(test, 40);
+        test.app.carry_out(Want::Queue);
         frames(&mut test, 64);
-        assert_eq!(title(&test), REST);
+        assert_eq!((test.app.queue_open, test.app.drawer), (true, None), "at the top it has room");
+        test.app.carry_out(Want::Queue);
+        scroll(&mut test, 100.0);
+        frames(&mut test, 64);
+        assert!(!test.app.queue_open);
+        test.app.carry_out(Want::Queue);
+        assert_eq!((test.app.queue_open, test.app.drawer), (false, Some(Drawer::Queue)));
+    }
+
+    #[test]
+    fn egui_finds_no_id_twice_while_two_artists_glide() {
+        for align in ["start", "center", "end"] {
+            let test = themed(&format!(
+                "columns = [\"1fr\", 60]\nrows = [\"1fr\", \"auto\", 48]\nlayout = \"\"\"\ncontent content\nnames names\ncontrols settings\n\"\"\"\n\
+                 [main.names]\nrows = [\"20vh\"]\nrows_scrolled = [\"30\"]\nlayout = \"artist\"\n[main.artist]\nsize = \"fit\"\nalign = \"{align}\""
+            ));
+            let mut test = listed_in(test, 40);
+            let artists = [7, 8].map(|id| Artist { id, name: format!("Artist {id}"), picture: None });
+            test.app.current.as_mut().unwrap().artists = Some(artists.into());
+            frames(&mut test, 10);
+            for by in [100.0, -100.0] {
+                scroll(&mut test, by);
+                for frame in 0..20 {
+                    assert!(!test.frame(vec![]).contains("widget ID"), "{align}, {by}, {frame}");
+                    assert!(test.ctx.options(|options| options.warn_on_id_clash));
+                }
+            }
+        }
     }
 
     #[test]

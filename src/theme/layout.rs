@@ -12,6 +12,9 @@ const MOST_POINTS: f32 = 100_000.0;
 const MOST_FR: f32 = 100_000.0;
 /// Of `vw`, `vh` and `%`: a hundred windows.
 const MOST_SHARE: f32 = 10_000.0;
+/// The least height of a scrolled row, which nobody sees. An `auto` track around a group without any height would
+/// go away together with its gap, and the page would get more room than [`Drawing::gives_up`] says.
+const LEAST_SCROLLED: f32 = 0.01;
 
 /// A name with its columns and rows.
 pub type Area = (String, Range<usize>, Range<usize>);
@@ -163,7 +166,7 @@ fn given_up(rest: &Size, scrolled: &Size, window: Vec2) -> Option<(f32, f32)> {
     }
     // Rows that change depend on the window alone.
     let height = rest.fixed(0.0, window)?;
-    Some((height, (height - scrolled.fixed(0.0, window)?).max(0.0)))
+    Some((height, (height - scrolled.fixed(0.0, window)?.max(LEAST_SCROLLED)).max(0.0)))
 }
 
 impl Cell {
@@ -680,6 +683,19 @@ mod tests {
         let both = with_foot(&["100", "140"], &["140", "100"], "a\nb", &[]);
         assert_rows(&both.scrolled(1.0, WINDOW), &[100.0, 100.0]);
         assert_eq!(rows_of(&both.fully_scrolled(), "foot"), [Size::Fixed(Length::Points(100.0)), Size::Fixed(Length::Points(100.0))]);
+    }
+
+    #[test]
+    fn a_group_that_shrinks_to_nothing_keeps_its_gap() {
+        let mut view = with_foot(&["100", "0"], &["0", "20"], "a\nb", &[]);
+        view.row_gap = Length::Points(40.0);
+        let page = |view: &Drawing| {
+            let placed = arrange(view, window(1440.0, 900.0), WINDOW, &mut |_, _| Vec2::ZERO);
+            placed.iter().find(|placed| placed.cell.name == "page").unwrap().rect.height()
+        };
+        assert_eq!(page(&view), 760.0);
+        assert!((page(&view.scrolled(1.0, WINDOW)) - 860.0).abs() < 0.1);
+        assert!((view.gives_up(WINDOW) - 100.0).abs() < 0.1);
     }
 
     #[test]

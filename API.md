@@ -184,6 +184,7 @@ rows_scrolled = ["6vh",  "24", "48"]
 - `rows_scrolled` has as many entries as `rows`, and `rows` has to be in the same section.
 - A row that changes needs a size in points, `vw` or `vh` in both lists, or a `clamp` of such sizes. The entry of a row that stays as it is can be anything, but it has to be the same in both lists.
 - A row never gets higher. Where the scrolled size is the larger one, the row keeps its own.
+- With `0` a row goes away. The gap beside the group stays, even if all of its rows are gone.
 - The page and the play button need [enough room](#problems-and-limits) in the scrolled rows too.
 - Put the group below the page. Then only the lower edge of the page moves, and the list stays where it is. A group above the page would push the list up and down. Oxytide does not check this.
 - `rows_scrolled` is not a reserved word, so a group can have that name.
