@@ -11,8 +11,9 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+use super::voice::{ramp, Echo, Part, Place, Side};
 use crate::eq::{EqChain, EqShared};
-use crate::transition::equal_power;
+use crate::transition::{equal_power, Voice};
 
 /// The moment output times are counted from (see [`OutClock`]); set before any stream starts.
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -112,11 +113,15 @@ pub struct Slot {
     /// Loudness normalisation factor of the track (1 = as mastered).
     pub level: f32,
     fade: Fade,
+    /// While it sounds together with another song.
+    part: Option<Part>,
+    /// How far it is closed, in frames of the short ramp at its beginning or end; 0 is open.
+    closed: u64,
 }
 
 impl Slot {
     pub fn new(id: u64, ring: rtrb::Consumer<f32>, played: Arc<AtomicU64>, finished: Arc<crate::audio::decode::Status>, level: f32) -> Self {
-        Self { id, ring, played, finished, level, fade: Fade::None }
+        Self { id, ring, played, finished, level, fade: Fade::None, part: None, closed: 0 }
     }
 
     fn gain(&mut self) -> f32 {
@@ -135,6 +140,29 @@ impl Slot {
         matches!(self.fade, Fade::Out { at, len } if at >= len)
     }
 
+    fn has_frame(&self) -> bool {
+        self.ring.slots() >= 2
+    }
+
+    /// The next frame, if there is one.
+    fn pull(&mut self) -> Option<[f32; 2]> {
+        if !self.has_frame() {
+            return None;
+        }
+        let g = self.gain() * self.level;
+        Some([self.ring.pop().unwrap_or(0.0) * g, self.ring.pop().unwrap_or(0.0) * g])
+    }
+
+    /// Closes or opens by one frame of the short ramp; the factor for this frame.
+    fn edge(&mut self, closes: bool, ramp: u64) -> f32 {
+        self.closed = if closes { (self.closed + 1).min(ramp) } else { self.closed.saturating_sub(1) };
+        1.0 - self.closed as f32 / ramp as f32
+    }
+
+    fn is(&self, side: Side) -> bool {
+        self.part.as_ref().is_some_and(|part| part.side == side)
+    }
+
     /// Everything decoded has been heard.
     fn drained(&self) -> bool {
         self.ring.is_empty() && self.finished.finished()
@@ -148,6 +176,28 @@ enum Fade {
     Out { at: u32, len: u32 },
 }
 
+/// Two songs over each other. All lengths are in output frames.
+#[derive(Clone, Copy)]
+pub struct Overlap {
+    /// Frame of the current deck at which the queued one comes in; at once if it is over already.
+    pub at: u64,
+    /// How long both sound. Less than 5 ms is a cut, in which the curves say nothing.
+    pub frames: u32,
+    /// After this many the queued deck becomes the current one, at the latest at the end.
+    pub takeover: u32,
+    pub old: Voice,
+    pub new: Voice,
+    /// The last so many frames of the old song are played three times more, the first time at this level.
+    pub repeat: Option<(u32, f32)>,
+}
+
+impl Overlap {
+    /// The old song would end with a click.
+    fn ends_loud(&self) -> bool {
+        self.frames == 0 || self.old.volume.at(1.0) != 0.0
+    }
+}
+
 pub enum MixCmd {
     /// Play this deck now, instead of the current one (a queued deck stays).
     Start(Slot),
@@ -157,6 +207,15 @@ pub enum MixCmd {
     Unqueue,
     /// Once the current deck has played `at` frames, fade into the queued one over `frames`.
     Crossfade { at: u64, frames: u32 },
+    /// Once the current deck has played `at` frames, the queued one sounds with it. If none is queued
+    /// by then, the plan is dropped. Takes the place of a planned crossfade, and the other way round.
+    Overlap(Overlap),
+    /// Room for the repeats: two seconds of stereo. Sent once for each output.
+    Room(Box<[f32]>),
+    /// The song that has come in becomes the current one now and not at its planned place. Its curves go on.
+    TakeOver,
+    /// Take out the song that has come in; the current one goes on at its own full sound within 5 ms.
+    Dismiss,
     /// Stay paused until output frame `at` (see [`OutClock`]), then play: a start on an exact
     /// frame. A `Pause` takes it back.
     ResumeAt(u64),
@@ -167,17 +226,30 @@ pub enum MixCmd {
     Level { id: u64, level: f32 },
 }
 
+#[expect(clippy::large_enum_variant, reason = "a box would have to be made in the callback")]
 pub enum MixEv {
-    /// The queued deck took over (at the end of the current one, or by a crossfade).
+    /// The queued deck has begun to sound; the current one stays the current one.
+    Entered { id: u64 },
+    /// The queued deck took over (at the end of the current one, by a crossfade, or within an overlap).
     Switched { id: u64, fade: bool },
     /// The current deck has ended and nothing followed.
     Ended { id: u64 },
     /// A deck the mixer no longer needs, to be dropped outside the callback.
     Done(Slot),
+    /// Room the mixer has no use for, likewise.
+    Unused(#[cfg_attr(not(test), expect(dead_code, reason = "it is only dropped"))] Box<[f32]>),
 }
 
 /// Fade-out and fade-in on pause and play, so neither clicks.
 const PAUSE_RAMP: f32 = 1.0 / 480.0;
+
+/// An overlap that has begun.
+struct Running {
+    overlap: Overlap,
+    place: Place,
+    /// The song that had come in is taken out again: it is the one that fades, and nothing takes over.
+    is_off: bool,
+}
 
 struct Mixer {
     cmds: rtrb::Consumer<MixCmd>,
@@ -185,9 +257,16 @@ struct Mixer {
     current: Option<Slot>,
     queued: Option<Slot>,
     fading: Option<Slot>,
+    /// The queued deck in an overlap, until it takes over.
+    entering: Option<Slot>,
     /// Decks to hand back once there is room in the event ring.
     spare: [Option<Slot>; 4],
     crossfade: Option<(u64, u32)>,
+    planned: Option<Overlap>,
+    running: Option<Running>,
+    echo: Echo,
+    /// Frames of the short ramps in an overlap.
+    ramp: u64,
     paused: bool,
     pause_gain: f32,
     volume: Arc<AtomicU32>,
@@ -210,8 +289,13 @@ impl Mixer {
             current: None,
             queued: None,
             fading: None,
+            entering: None,
             spare: [None, None, None, None],
             crossfade: None,
+            planned: None,
+            running: None,
+            echo: Echo::default(),
+            ramp: ramp(eq.sample_rate() as u32),
             paused: false,
             pause_gain: 0.0,
             volume,
@@ -271,16 +355,14 @@ impl Mixer {
             match cmd {
                 MixCmd::Start(slot) => {
                     self.publish();
-                    self.crossfade = None;
+                    self.running = None;
+                    self.unplan();
                     // a deck put in during a pause is not heard (nor moved on) by the pause's ramp:
                     // a planned start begins it exactly where it was put
                     if self.paused {
                         self.pause_gain = 0.0;
                     }
-                    if let Some(old) = self.current.replace(slot) {
-                        self.retire(old);
-                    }
-                    if let Some(old) = self.fading.take() {
+                    for old in [self.current.replace(slot), self.entering.take(), self.fading.take()].into_iter().flatten() {
                         self.retire(old);
                     }
                 }
@@ -290,16 +372,50 @@ impl Mixer {
                     }
                 }
                 MixCmd::Unqueue => {
-                    self.crossfade = None;
+                    self.unplan();
                     if let Some(old) = self.queued.take() {
                         self.retire(old);
                     }
                 }
-                MixCmd::Crossfade { at, frames } => self.crossfade = Some((at, frames)),
+                // until the takeover a plan can only be a late one for the song that is leaving
+                MixCmd::Crossfade { .. } | MixCmd::Overlap(_) if self.entering.is_some() => {}
+                MixCmd::Crossfade { at, frames } => {
+                    self.unplan();
+                    self.crossfade = Some((at, frames));
+                }
+                MixCmd::Overlap(overlap) => {
+                    self.crossfade = None;
+                    let frames = if u64::from(overlap.frames) < self.ramp { 0 } else { overlap.frames };
+                    self.planned = Some(Overlap { frames, ..overlap });
+                }
+                MixCmd::Room(room) => {
+                    if let Some(unused) = self.echo.furnish(room) {
+                        if let Err(rtrb::PushError::Full(ev)) = self.events.push(MixEv::Unused(unused)) {
+                            // as in `retire`
+                            std::mem::forget(ev);
+                        }
+                    }
+                }
+                MixCmd::TakeOver => {
+                    if self.entering.is_some() {
+                        self.hand_over();
+                    }
+                }
+                MixCmd::Dismiss => {
+                    if let (Some(run), Some(entering)) = (&mut self.running, self.entering.take()) {
+                        run.is_off = true;
+                        self.fading = Some(entering);
+                        self.echo.forget();
+                        if let Some(part) = self.current.as_mut().and_then(|cur| cur.part.as_mut()) {
+                            part.leave(self.ramp);
+                        }
+                    }
+                }
                 MixCmd::Clear => {
                     self.publish();
-                    self.crossfade = None;
-                    for slot in [self.current.take(), self.queued.take(), self.fading.take()].into_iter().flatten() {
+                    self.running = None;
+                    self.unplan();
+                    for slot in [self.current.take(), self.queued.take(), self.entering.take(), self.fading.take()].into_iter().flatten() {
                         self.retire(slot);
                     }
                 }
@@ -312,7 +428,7 @@ impl Mixer {
                     self.resume_at = Some(at);
                 }
                 MixCmd::Level { id, level } => {
-                    for slot in [&mut self.current, &mut self.queued, &mut self.fading].into_iter().flatten() {
+                    for slot in [&mut self.current, &mut self.queued, &mut self.entering, &mut self.fading].into_iter().flatten() {
                         if slot.id == id {
                             slot.level = level;
                         }
@@ -320,6 +436,143 @@ impl Mixer {
                 }
             }
         }
+    }
+
+    /// Forgets what was planned for the current deck.
+    fn unplan(&mut self) {
+        self.crossfade = None;
+        self.planned = None;
+        if self.running.is_none() {
+            self.echo.forget();
+        }
+    }
+
+    /// Begins, hands over and ends an overlap, whatever is due before the next frame.
+    fn overlap_turns(&mut self) {
+        if self.running.is_none() && self.fading.is_none() {
+            let plan = self.planned.filter(|plan| self.current.as_ref().is_some_and(|cur| self.heard(cur) >= plan.at));
+            if let Some(plan) = plan {
+                self.planned = None;
+                self.enter(plan);
+            }
+        }
+        let Some(Running { overlap, place, is_off }) = &self.running else { return };
+        let (place, ends_loud, is_off) = (*place, overlap.ends_loud(), *is_off);
+        let is_due = place.at >= u64::from(overlap.takeover) || self.current.as_ref().is_none_or(Slot::drained);
+        if is_due && self.entering.is_some() {
+            self.hand_over();
+        }
+        let is_through = is_off || place.at >= place.frames;
+        let is_gone = |old: &Slot| if is_off { old.closed >= place.ramp || !old.has_frame() } else { old.drained() || (is_through && (!ends_loud || old.closed >= place.ramp)) };
+        if self.fading.as_ref().is_some_and(is_gone) {
+            if let Some(old) = self.fading.take() {
+                self.retire(old);
+            }
+        }
+        if let Some(cur) = &mut self.current {
+            if cur.part.as_ref().is_some_and(|part| part.is_over(place)) {
+                cur.part = None;
+            }
+        }
+        let is_quiet = is_off || (is_through && self.echo.play(self.running.as_ref().and_then(|run| run.overlap.repeat), place.at - place.frames, place.ramp).is_none());
+        let is_plain = self.fading.is_none() && self.entering.is_none() && self.current.as_ref().is_none_or(|cur| cur.part.is_none());
+        if is_quiet && is_plain {
+            self.running = None;
+            self.echo.forget();
+        }
+    }
+
+    fn enter(&mut self, plan: Overlap) {
+        let Some(mut next) = self.queued.take() else {
+            self.echo.forget();
+            return;
+        };
+        let rate = self.eq.sample_rate() as u32;
+        let place = Place { at: 0, frames: u64::from(plan.frames), ramp: self.ramp };
+        let part = Part::new(Side::New, plan.new, place, rate);
+        next.closed = if part.begins_loud() { place.ramp } else { 0 };
+        next.part = Some(part);
+        if let Some(cur) = &mut self.current {
+            cur.part = Some(Part::new(Side::Old, plan.old, place, rate));
+        }
+        self.emit(MixEv::Entered { id: next.id });
+        self.entering = Some(next);
+        let takeover = plan.takeover.min(plan.frames);
+        self.running = Some(Running { overlap: Overlap { takeover, ..plan }, place, is_off: false });
+    }
+
+    /// The song that has come in becomes the current one.
+    fn hand_over(&mut self) {
+        self.publish();
+        let Some(next) = self.entering.take() else { return };
+        let id = next.id;
+        self.fading = self.current.replace(next);
+        self.emit(MixEv::Switched { id, fade: true });
+    }
+
+    fn heard(&self, cur: &Slot) -> u64 {
+        cur.played.load(Ordering::Relaxed) + self.taken
+    }
+
+    fn overlapped(&mut self) -> [f32; 2] {
+        let Some(Running { overlap, place, is_off }) = &mut self.running else { return [0.0; 2] };
+        let left = place.frames.saturating_sub(place.at);
+        let repeated = if left == 0 && !*is_off { self.echo.play(overlap.repeat, place.at - place.frames, place.ramp) } else { None };
+        // While all of them wait for the network, so do the curves. A deck whose stream broke off never says
+        // that it is finished, so it does not count once nothing else is left.
+        let sounds = [&self.current, &self.entering, &self.fading].into_iter().flatten().any(Slot::has_frame);
+        if !sounds && repeated.is_none() && self.current.is_some() {
+            return [0.0; 2];
+        }
+        let mut mix = repeated.unwrap_or_default();
+        let mut last = [0.0; 2];
+        for (slot, is_current) in [(&mut self.current, true), (&mut self.entering, false), (&mut self.fading, false)] {
+            let Some(slot) = slot else { continue };
+            let is_old = slot.is(Side::Old);
+            let frame = slot.pull();
+            let closes = if *is_off { !is_current } else { is_old && left <= place.ramp && overlap.ends_loud() };
+            let gain = if is_old || frame.is_some() { slot.edge(closes, place.ramp) } else { 0.0 };
+            let Some(mut frame) = frame else { continue };
+            if is_current {
+                self.taken += 1;
+            } else {
+                slot.played.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(part) = &mut slot.part {
+                frame = part.process(frame, *place);
+            }
+            if is_old {
+                last = frame;
+            }
+            mix[0] += frame[0] * gain;
+            mix[1] += frame[1] * gain;
+        }
+        if !*is_off {
+            self.echo.keep(overlap.repeat, left, last);
+        }
+        place.at += 1;
+        mix
+    }
+
+    /// What a planned overlap asks of the current deck's next frame before it begins: the end of a song that
+    /// is cut off, and what will be repeated of it.
+    fn lead_up(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let will_begin = self.queued.is_some() && self.fading.is_none();
+        let Some(cur) = &mut self.current else { return frame };
+        let mut closes = false;
+        if let Some(plan) = &self.planned {
+            let heard = cur.played.load(Ordering::Relaxed) + self.taken;
+            let left = plan.at.saturating_add(u64::from(plan.frames)).saturating_sub(heard);
+            if heard < plan.at {
+                self.echo.keep(plan.repeat, left, frame);
+            } else {
+                // a crossfade still holds it up, and what was kept is no longer the end of the song
+                self.echo.forget();
+            }
+            closes = will_begin && left <= self.ramp && plan.ends_loud();
+        }
+        let gain = cur.edge(closes, self.ramp);
+        frame.map(|sample| sample * gain)
     }
 
     /// The queued deck takes over.
@@ -353,26 +606,26 @@ impl Mixer {
             self.resume_at = None;
             self.paused = false;
         }
-        let mut mix = [0.0f32; 2];
         let target = if self.paused || !self.gate.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
         if self.pause_gain != target {
             self.pause_gain = if self.pause_gain < target { (self.pause_gain + PAUSE_RAMP).min(target) } else { (self.pause_gain - PAUSE_RAMP).max(target) };
         }
         if self.pause_gain == 0.0 && target == 0.0 {
             // paused: nothing is taken from the decks
-            return mix;
+            return [0.0; 2];
         }
+        self.overlap_turns();
         // a planned crossfade begins on its exact frame
-        if let (Some((at, frames)), Some(cur)) = (self.crossfade, &self.current) {
-            if cur.played.load(Ordering::Relaxed) + self.taken >= at && self.queued.is_some() {
-                self.crossfade = None;
+        if let (Some((at, frames)), Some(cur), None) = (self.crossfade, &self.current, &self.running) {
+            if self.heard(cur) >= at && self.queued.is_some() {
+                self.unplan();
                 self.switch(frames);
             }
         }
         // the current deck ran out: the queued one follows without a gap
         if self.current.as_ref().is_some_and(Slot::drained) {
             if self.queued.is_some() {
-                self.crossfade = None;
+                self.unplan();
                 self.switch(0);
             } else if let Some(cur) = self.current.take() {
                 self.publish_slot(&cur);
@@ -380,18 +633,31 @@ impl Mixer {
                 self.retire(cur);
             }
         }
+        self.eq.limit(self.running.is_some());
+        let mut mix = if self.running.is_some() { self.overlapped() } else { self.one_after_the_other() };
+        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed)) * self.pause_gain;
+        mix[0] *= volume;
+        mix[1] *= volume;
+        self.eq.process(&mut mix, i);
+        mix
+    }
+
+    /// The next frame of the current deck, and of one that is crossfaded out.
+    fn one_after_the_other(&mut self) -> [f32; 2] {
+        let mut mix = [0.0f32; 2];
         if let Some(cur) = &mut self.current {
-            if cur.ring.slots() >= 2 {
-                let g = cur.gain() * cur.level;
-                mix[0] += cur.ring.pop().unwrap_or(0.0) * g;
-                mix[1] += cur.ring.pop().unwrap_or(0.0) * g;
+            if let Some(frame) = cur.pull() {
+                let frame = self.lead_up(frame);
+                mix[0] += frame[0];
+                mix[1] += frame[1];
                 self.taken += 1;
             }
         }
         if let Some(old) = &mut self.fading {
             if !old.faded_out() {
                 // also without anything to play: a deck whose stream broke off never says that it is finished
-                let g = old.gain() * old.level;
+                // it was already closing if a cut had been planned
+                let g = old.gain() * old.level * old.edge(false, self.ramp);
                 if old.ring.slots() >= 2 {
                     mix[0] += old.ring.pop().unwrap_or(0.0) * g;
                     mix[1] += old.ring.pop().unwrap_or(0.0) * g;
@@ -404,10 +670,6 @@ impl Mixer {
                 }
             }
         }
-        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed)) * self.pause_gain;
-        mix[0] *= volume;
-        mix[1] *= volume;
-        self.eq.process(&mut mix, i);
         mix
     }
 
@@ -432,6 +694,7 @@ pub struct Output {
     /// The device disappeared or its callback stopped making progress.
     pub broken: Arc<AtomicBool>,
     pub clock: Arc<OutClock>,
+    is_furnished: bool,
 }
 
 impl Output {
@@ -477,7 +740,7 @@ impl Output {
         }?;
         stream.play().context("starting the output stream")?;
         log::info!("audio output opened: {config:?}, {format}");
-        Ok(Self { _stream: Some(stream), rate, format, cmds: cmd_tx, events: ev_rx, volume, gate, broken, clock })
+        Ok(Self { _stream: Some(stream), rate, format, cmds: cmd_tx, events: ev_rx, volume, gate, broken, clock, is_furnished: false })
     }
 
     #[cfg(test)]
@@ -488,8 +751,17 @@ impl Output {
         let clock = Arc::new(OutClock::default());
         let eq = EqShared::new(crate::eq::EqSettings::default());
         let mixer = Mixer::new(cmd_rx, ev_tx, volume.clone(), gate.clone(), EqChain::new(eq, rate), clock.clone());
-        let output = Self { _stream: None, rate, format: cpal::SampleFormat::F32, cmds, events, volume, gate, broken: Arc::default(), clock };
+        let output = Self { _stream: None, rate, format: cpal::SampleFormat::F32, cmds, events, volume, gate, broken: Arc::default(), clock, is_furnished: false };
         (output, Listener(mixer))
+    }
+
+    /// Gives the mixer its room for repeats, if it has none yet.
+    pub fn furnish(&mut self) {
+        if !self.is_furnished {
+            self.is_furnished = true;
+            // no zeros: those come from the system without memory behind them, which the callback would then wait for
+            self.send(MixCmd::Room(vec![1.0; self.rate as usize * 4].into()));
+        }
     }
 
     pub fn send(&mut self, cmd: MixCmd) {
@@ -508,8 +780,12 @@ pub struct Listener(Mixer);
 impl Listener {
     /// The next `frames` frames; how many of them were not silent.
     pub fn hear(&mut self, frames: usize) -> usize {
+        self.listen(frames).into_iter().filter(|frame| *frame != [0.0; 2]).count()
+    }
+
+    pub fn listen(&mut self, frames: usize) -> Vec<[f32; 2]> {
         self.0.commands();
-        let heard = (0..frames).filter(|_| self.0.frame() != [0.0; 2]).count();
+        let heard = (0..frames).map(|_| self.0.frame()).collect();
         self.0.publish();
         heard
     }
@@ -650,6 +926,7 @@ fn output_keeps_consuming_frames() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transition::{Curve, Kind};
 
     /// A mixer without a device, with a deck of `frames` frames of full-scale samples.
     fn mixer(frames: usize) -> (Mixer, rtrb::Producer<MixCmd>, Arc<OutClock>) {
@@ -987,5 +1264,868 @@ mod tests {
             calls.get()
         });
         assert_eq!((n, snap), (2, second), "read again, both from the same callback");
+    }
+
+    // ------------------------------------------------------------- overlaps
+
+    const RATE: u32 = 48_000;
+    /// What the limiter holds back.
+    const DELAY: usize = 95;
+    const AT: u64 = 5000;
+    const LONG: u32 = 24_000;
+
+    fn tone(hz: f32, level: f32) -> impl Fn(usize) -> f32 {
+        move |frame| (f64::from(hz) * frame as f64 / f64::from(RATE) * std::f64::consts::TAU).sin() as f32 * level
+    }
+
+    fn noise(level: f32) -> impl Fn(usize) -> f32 {
+        move |frame| ((frame.wrapping_mul(7919) % 2001) as f32 / 1000.0 - 1.0) * level
+    }
+
+    /// A deck whose song ends after its `frames`.
+    fn song(id: u64, frames: usize, sample: impl Fn(usize) -> f32) -> Slot {
+        let slot = deck(id, frames, sample);
+        slot.finished.finish();
+        slot
+    }
+
+    fn plan(kind: Kind, frames: u32) -> Overlap {
+        let (curve, plain) = (Curve::new, Voice::PLAIN);
+        let (old, new, takeover, repeat) = match kind {
+            Kind::Blend => (
+                Voice { volume: curve(&[(0.0, 1.0), (0.5, 1.0), (0.65, 0.891), (0.8, 0.588), (0.9, 0.309), (1.0, 0.0)]), bass: curve(&[(0.0, 1.0), (0.48, 1.0), (0.52, 0.0), (1.0, 0.0)]), ..plain },
+                Voice { volume: curve(&[(0.0, 0.0), (0.1, 0.309), (0.2, 0.588), (0.35, 0.891), (0.5, 1.0), (1.0, 1.0)]), bass: curve(&[(0.0, 0.0), (0.48, 0.0), (0.52, 1.0), (1.0, 1.0)]), ..plain },
+                0.5,
+                None,
+            ),
+            Kind::Rise => (
+                Voice { volume: curve(&[(0.0, 1.0), (1.0, 0.75)]), filter: curve(&[(0.0, 0.0), (1.0, 1.0)]), ..plain },
+                Voice {
+                    volume: curve(&[(0.0, 0.0), (0.2, 0.426), (0.4, 0.771), (0.55, 0.935), (0.714, 1.0), (1.0, 1.0)]),
+                    filter: curve(&[(0.0, -1.0), (0.95, 0.0), (1.0, 0.0)]),
+                    ..plain
+                },
+                0.6,
+                None,
+            ),
+            Kind::Drop => (
+                Voice { volume: curve(&[(0.0, 1.0), (1.0, 0.55)]), filter: curve(&[(0.0, 0.0), (0.5, 0.0), (1.0, 0.73)]), ..plain },
+                Voice { volume: curve(&[(0.0, 0.0), (0.25, 1.6), (1.0, 1.6)]), bass: Curve::flat(0.0), ..plain },
+                1.0,
+                Some((3000, 0.3)),
+            ),
+            Kind::Echo => (plain, plain, 0.0, Some((3000, 0.6))),
+            Kind::Crossfade => {
+                let places = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+                (Voice { volume: curve(&places.map(|p| (p, equal_power(p).0))), ..plain }, Voice { volume: curve(&places.map(|p| (p, equal_power(p).1))), ..plain }, 0.5, None)
+            }
+        };
+        let frames = if kind == Kind::Echo { 0 } else { frames };
+        Overlap { at: AT, frames, takeover: (frames as f32 * takeover) as u32, old, new, repeat }
+    }
+
+    const KINDS: [Kind; 5] = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade];
+
+    /// A mixer that plays, and what it has told.
+    struct Stage {
+        mixer: Mixer,
+        cmds: rtrb::Producer<MixCmd>,
+        events: rtrb::Consumer<MixEv>,
+        eq: Arc<EqShared>,
+        heard: Vec<[f32; 2]>,
+        /// The left channel without the silence of a pause, during which the limiter holds back what came before.
+        flow: Vec<f32>,
+        /// The frame before which each event was there, and the event.
+        told: Vec<(usize, String)>,
+        done: Vec<u64>,
+    }
+
+    impl Stage {
+        fn empty(rate: u32, is_equalized: bool) -> Self {
+            let mut settings = crate::eq::EqSettings::default();
+            settings.apply_gains(&[6.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 3.0, 4.5, 5.5]);
+            settings.enabled = is_equalized;
+            let eq = EqShared::new(settings);
+            let (cmds, rx) = rtrb::RingBuffer::new(64);
+            let (tx, events) = rtrb::RingBuffer::new(64);
+            let mut mixer = Mixer::new(rx, tx, Arc::new(AtomicU32::new(1.0f32.to_bits())), Arc::new(AtomicBool::new(true)), EqChain::new(eq.clone(), rate), Arc::default());
+            mixer.pause_gain = 1.0;
+            Self { mixer, cmds, events, eq, heard: Vec::new(), flow: Vec::new(), told: Vec::new(), done: Vec::new() }
+        }
+
+        /// Deck 1 plays, deck 2 is queued, the overlap is planned.
+        fn new(old: Slot, new: Slot, overlap: Overlap) -> Self {
+            let mut stage = Self::empty(RATE, false);
+            stage.send(MixCmd::Room(vec![0.0; RATE as usize * 4].into()));
+            stage.send(MixCmd::Start(old));
+            stage.send(MixCmd::Queue(new));
+            stage.send(MixCmd::Overlap(overlap));
+            stage
+        }
+
+        fn send(&mut self, cmd: MixCmd) {
+            assert!(self.cmds.push(cmd).is_ok());
+        }
+
+        /// One callback.
+        fn play(&mut self, frames: usize) {
+            self.mixer.commands();
+            for _ in 0..frames {
+                let frame = self.mixer.frame();
+                self.heard.push(frame);
+                if self.mixer.pause_gain > 0.0 {
+                    self.flow.push(frame[0]);
+                }
+            }
+            self.mixer.publish();
+            while let Ok(event) = self.events.pop() {
+                let told = match event {
+                    MixEv::Entered { id } => format!("entered {id}"),
+                    MixEv::Switched { id, fade } => format!("switched {id} {fade}"),
+                    MixEv::Ended { id } => format!("ended {id}"),
+                    MixEv::Unused(room) => format!("unused {}", room.len()),
+                    MixEv::Done(slot) => {
+                        self.done.push(slot.id);
+                        continue;
+                    }
+                };
+                self.told.push((self.heard.len(), told));
+            }
+        }
+
+        fn play_all(&mut self, frames: usize, buffer: usize) {
+            (0..frames.div_ceil(buffer)).for_each(|_| self.play(buffer));
+        }
+
+        /// The left channel without what the limiter holds back.
+        fn left(&self) -> Vec<f32> {
+            self.heard[DELAY..].iter().map(|frame| frame[0]).collect()
+        }
+
+        fn told(&self) -> Vec<&str> {
+            self.told.iter().map(|(_, event)| &event[..]).collect()
+        }
+
+        fn is_idle(&self) -> bool {
+            let m = &self.mixer;
+            m.running.is_none() && m.entering.is_none() && m.fading.is_none() && m.current.as_ref().is_none_or(|cur| cur.part.is_none() && cur.closed == 0)
+        }
+    }
+
+    /// Two notes, the second much weaker, so that the steps of both together stay near those of the first.
+    fn notes() -> (Slot, Slot) {
+        (song(1, 60_000, tone(220.0, 0.5)), song(2, 90_000, tone(110.0, 0.25)))
+    }
+
+    fn largest_step(sound: &[f32]) -> f32 {
+        sound.windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn songs_without_an_overlap_are_played_bit_for_bit() {
+        for (is_equalized, fade, buffer) in [false, true].into_iter().flat_map(|on| [None, Some(0), Some(1), Some(4000)].map(|fade| (on, fade))).flat_map(|(on, fade)| [1, 64, 441, 1024].map(|buffer| (on, fade, buffer))) {
+            let mut stage = Stage::empty(RATE, is_equalized);
+            let mut second = song(2, 9000, noise(0.95));
+            second.level = 0.8;
+            stage.mixer.volume.store(0.37f32.to_bits(), Ordering::Relaxed);
+            stage.send(MixCmd::Room(vec![0.0; 96_000].into()));
+            stage.send(MixCmd::Start(song(1, 9000, tone(440.0, 0.9))));
+            stage.send(MixCmd::Queue(second));
+            if let Some(frames) = fade {
+                stage.send(MixCmd::Crossfade { at: AT, frames });
+            }
+            stage.play_all(20_000, buffer);
+            let (first, second) = (tone(440.0, 0.9), noise(0.95));
+            let (begin, len) = fade.map_or((9000, 0), |frames| (AT as usize, frames as usize));
+            let mut chain = EqChain::new(stage.eq.clone(), RATE);
+            for (i, heard) in stage.heard.iter().enumerate() {
+                let mut mix = 0.0f32;
+                if i < begin {
+                    mix += first(i) * (1.0 * 1.0);
+                } else {
+                    let (out, inn) = if len == 0 { (0.0, 1.0) } else { equal_power((i - begin).min(len) as f32 / len as f32) };
+                    if i - begin < 9000 {
+                        mix += second(i - begin) * (inn * 0.8);
+                    }
+                    if i - begin < len && i < 9000 {
+                        mix += first(i) * (out * 1.0);
+                    }
+                }
+                let mut frame = [mix * 0.37; 2];
+                chain.process(&mut frame, i as u64);
+                assert_eq!(heard.map(f32::to_bits), frame.map(f32::to_bits), "frame {i}, equalizer {is_equalized}, fade {fade:?}, buffer {buffer}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_sum_of_two_songs_follows_the_curves() {
+        let overlap = plan(Kind::Blend, LONG);
+        let mut stage = Stage::new(song(1, 60_000, |_| 0.3), song(2, 60_000, |_| 0.4), overlap);
+        stage.play_all(40_000, 512);
+        for (i, sample) in stage.left().into_iter().enumerate().take(39_000) {
+            let expected = match (i as u64).checked_sub(AT) {
+                None => 0.3,
+                Some(place) if place >= u64::from(LONG) => 0.4,
+                Some(place) => {
+                    let place = place as f32 / LONG as f32;
+                    // all of a signal that never changes is bass
+                    0.3 * overlap.old.volume.at(place) * overlap.old.bass.at(place) + 0.4 * overlap.new.volume.at(place) * overlap.new.bass.at(place)
+                }
+            };
+            assert!((sample - expected).abs() < 0.004, "{sample}, not {expected} at frame {i}");
+        }
+    }
+
+    /// How much a voice takes away from a tone, in dB.
+    fn loss(hz: f32, voice: Voice) -> f32 {
+        let mut part = Part::new(Side::New, voice, Place { at: 0, frames: 48_000, ramp: 240 }, RATE);
+        let tone = tone(hz, 0.5);
+        let power = |from: &dyn Fn(usize) -> f32| (24_000..48_000).map(|i| f64::from(from(i)).powi(2)).sum::<f64>();
+        let out: Vec<f32> = (0..48_000).map(|i| part.process([tone(i); 2], Place { at: i as u64, frames: 48_000, ramp: 240 })[0]).collect();
+        (power(&tone) / power(&|i| out[i])).log10() as f32 * 10.0
+    }
+
+    #[test]
+    fn bass_and_filter_take_away_what_they_say() {
+        let filter = |x| Voice { filter: Curve::flat(x), ..Voice::PLAIN };
+        let bassless = Voice { bass: Curve::flat(0.0), ..Voice::PLAIN };
+        let losses = [loss(60.0, bassless), loss(150.0, bassless), loss(2000.0, bassless)];
+        assert!(losses[0] >= 20.0 && (losses[1] - 6.0).abs() < 0.5 && losses[2].abs() < 0.5, "{losses:?}");
+        let losses = [loss(60.0, filter(1.0)), loss(8000.0, filter(1.0)), loss(8000.0, filter(-1.0)), loss(60.0, filter(-1.0))];
+        assert!(losses[0] >= 24.0 && losses[1] < 0.5 && losses[2] >= 24.0 && losses[3] < 0.5, "{losses:?}");
+    }
+
+    #[test]
+    fn an_open_voice_changes_no_bit() {
+        let mut part = Part::new(Side::Old, Voice::PLAIN, Place { at: 0, frames: 9000, ramp: 240 }, RATE);
+        let noise = noise(1.0);
+        for i in 0..10_000 {
+            let frame = [noise(i), -0.0];
+            assert_eq!(part.process(frame, Place { at: i as u64, frames: 9000, ramp: 240 }).map(f32::to_bits), frame.map(f32::to_bits), "frame {i}");
+        }
+    }
+
+    #[test]
+    fn the_takeover_falls_on_its_frame_and_each_deck_counts_its_own() {
+        for buffer in [1, 64, 441, 1024] {
+            let (old, new) = notes();
+            let played = [old.played.clone(), new.played.clone()];
+            let mut stage = Stage::new(old, new, plan(Kind::Rise, 10_001));
+            let end = AT + 10_001;
+            while stage.heard.len() < 30_000 {
+                stage.play(buffer);
+                let heard = stage.heard.len() as u64;
+                let counted = [0, 1].map(|i| played[i].load(Ordering::Relaxed));
+                assert_eq!(counted, [heard.min(end), heard.saturating_sub(AT)], "after {heard} frames, buffer {buffer}");
+            }
+            // an event is there after the callback with its frame
+            let after = |frame: u64| (frame as usize / buffer + 1) * buffer;
+            let takeover = u64::from(plan(Kind::Rise, 10_001).takeover);
+            assert_eq!(stage.told, [(after(AT), "entered 2".to_owned()), (after(AT + takeover), "switched 2 true".to_owned())]);
+            assert_eq!(stage.done, [1]);
+            assert!(stage.is_idle());
+        }
+    }
+
+    #[test]
+    fn a_cut_leaves_nothing_out_and_nothing_silent() {
+        let overlap = Overlap { repeat: None, ..plan(Kind::Echo, 0) };
+        let mut stage = Stage::new(song(1, 60_000, |_| 0.5), song(2, 60_000, |_| -0.25), overlap);
+        stage.play_all(20_000, 64);
+        let (sound, at) = (stage.left(), AT as usize);
+        for (i, sample) in sound.iter().enumerate().take(at + 1000) {
+            let expected = if i < at {
+                0.5 * ((at - 1 - i) as f32 / 240.0).min(1.0)
+            } else {
+                -0.25 * ((i + 1 - at) as f32 / 240.0).min(1.0)
+            };
+            assert!((sample - expected).abs() < 1e-6, "{sample}, not {expected} at frame {i}");
+        }
+        assert_eq!(stage.told(), ["entered 2", "switched 2 true"]);
+        assert_eq!(stage.told[0].0, stage.told[1].0);
+        assert_eq!(stage.done, [1]);
+    }
+
+    #[test]
+    fn the_end_rings_out_three_times() {
+        // the piece before the cut says where in it one is
+        let piece = |frame: usize| 0.1 + (frame % 3000) as f32 / 5000.0;
+        let mut stage = Stage::new(song(1, 60_000, move |i| piece(i + 1000)), song(2, 60_000, |_| 0.0), plan(Kind::Echo, 0));
+        stage.play_all(30_000, 441);
+        let sound = stage.left();
+        for (i, sample) in sound[AT as usize..].iter().enumerate().take(20_000) {
+            let (round, at) = (i / 3000, i % 3000);
+            let level = [0.6, 0.3, 0.15].get(round).copied().unwrap_or(0.0);
+            let edge = (at.min(2999 - at) as f32 / 240.0).min(1.0);
+            assert!((sample - piece(at) * level * edge).abs() < 1e-3, "{sample} at frame {at} of repeat {round}");
+        }
+        assert!(sound[AT as usize + 9000..].iter().all(|sample| *sample == 0.0));
+        assert!(stage.is_idle());
+    }
+
+    #[test]
+    fn no_transition_clicks() {
+        for kind in KINDS {
+            for name in ["notes", "noise"] {
+                let songs = || if name == "notes" { notes() } else { (song(1, 60_000, noise(0.4)), song(2, 90_000, noise(0.3))) };
+                let loudest: Vec<f32> = if name == "notes" { (0..9000).map(tone(220.0, 0.5)).collect() } else { (0..9000).map(noise(0.4)).collect() };
+                let limit = largest_step(&loudest);
+                for pause in [None, Some(7000), Some(15_000)] {
+                    let (old, new) = songs();
+                    let mut stage = Stage::new(old, new, plan(kind, LONG));
+                    while stage.heard.len() < 60_000 {
+                        if pause.is_some_and(|at| stage.heard.len() / 100 == at / 100) {
+                            stage.send(MixCmd::Pause(true));
+                        }
+                        if pause.is_some_and(|at| stage.heard.len() / 100 == at / 100 + 20) {
+                            stage.send(MixCmd::Pause(false));
+                        }
+                        stage.play(100);
+                    }
+                    let step = largest_step(&stage.flow);
+                    assert!(step <= limit * 1.5, "{kind:?}, {name}, pause {pause:?}: {} times the sources' largest", step / limit);
+                    assert!(stage.is_idle() && stage.done == [1], "{kind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_in_a_curve_does_not_click() {
+        let jump = |from, to| Curve::new(&[(0.0, from), (0.5, from), (0.5, to), (1.0, to)]);
+        for old in [
+            Voice { volume: jump(1.0, 0.0), ..Voice::PLAIN },
+            Voice { volume: jump(0.0, 1.0), ..Voice::PLAIN },
+            Voice { bass: jump(1.0, 0.0), ..Voice::PLAIN },
+            Voice { filter: jump(1.0, -1.0), ..Voice::PLAIN },
+            Voice { filter: jump(-1.0, 1.0), ..Voice::PLAIN },
+        ] {
+            let overlap = Overlap { old, new: Voice { volume: Curve::flat(0.0), ..Voice::PLAIN }, ..plan(Kind::Blend, 9000) };
+            let mut stage = Stage::new(song(1, 60_000, tone(100.0, 0.5)), song(2, 60_000, |_| 0.0), overlap);
+            stage.play_all(20_000, 64);
+            let step = largest_step(&stage.flow);
+            // the largest step of the tone, and its whole level within 32 frames
+            assert!(step < 0.0066 + 0.5 / 32.0, "{step}: {old:?}");
+        }
+    }
+
+    #[test]
+    fn curves_end_with_the_overlap_however_long_it_is() {
+        let fall = Voice { volume: Curve::new(&[(0.0, 1.0), (1.0, 0.0)]), ..Voice::PLAIN };
+        for frames in [250, 1000, 1023] {
+            let overlap = Overlap { old: fall, new: Voice { volume: Curve::flat(0.0), ..Voice::PLAIN }, repeat: None, ..plan(Kind::Blend, frames) };
+            let mut stage = Stage::new(song(1, 60_000, |_| 0.5), song(2, 60_000, |_| 0.0), overlap);
+            stage.play_all(9000, 64);
+            let end = AT as usize + frames as usize;
+            let step = largest_step(&stage.left()[..end + 10]);
+            assert!(step < 0.5 / frames as f32 * 1.01, "{step} with {frames} frames");
+            assert!((stage.left()[end - 1] - 0.5 / frames as f32).abs() < 1e-5, "{frames} frames");
+        }
+    }
+
+    #[test]
+    fn two_loud_songs_stay_below_full_scale() {
+        for kind in KINDS {
+            let mut stage = Stage::new(song(1, 60_000, noise(1.0)), song(2, 250_000, noise(1.0)), plan(kind, LONG));
+            // a little more than the limiter's release after the overlap
+            stage.play_all(200_000, 441);
+            let sound = stage.left();
+            let end = AT as usize + if kind == Kind::Echo { 9000 } else { LONG as usize };
+            // where the limiter already takes the peaks back
+            assert!(sound[AT as usize + DELAY..end].iter().all(|sample| sample.abs() < 0.99), "{kind:?}");
+            assert!(sound.iter().all(|sample| sample.abs() <= 1.0), "{kind:?}");
+            let (old, new) = (noise(1.0), noise(1.0));
+            let is_same = |i: usize, sample: f32| sound[i].to_bits() == sample.to_bits();
+            // a cut fades out before its frame, and the limiter begins as much earlier as it looks ahead
+            assert!((0..AT as usize - 240 - DELAY).all(|i| is_same(i, old(i))), "{kind:?}");
+            assert!((190_000..199_000).all(|i| is_same(i, new(i - AT as usize))), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_ends_early_is_followed_at_once() {
+        for kind in [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Crossfade] {
+            let mut stage = Stage::new(song(1, 6000, tone(220.0, 0.5)), notes().1, plan(kind, LONG));
+            stage.play_all(60_000, 1);
+            assert_eq!(stage.told, [(AT as usize + 1, "entered 2".to_owned()), (6001, "switched 2 true".to_owned())], "{kind:?}");
+            assert_eq!(stage.done, [1]);
+            assert!(stage.is_idle());
+        }
+    }
+
+    #[test]
+    fn a_new_song_shorter_than_the_overlap_ends_in_it() {
+        for (kind, third) in KINDS.into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+            let mut stage = Stage::new(notes().0, song(2, 1000, tone(110.0, 0.2)), plan(kind, LONG));
+            stage.play(AT as usize + 10);
+            if third {
+                stage.send(MixCmd::Queue(song(3, 40_000, tone(110.0, 0.2))));
+            }
+            stage.play_all(40_000, 64);
+            let last = if third { "switched 3 false" } else { "ended 2" };
+            assert_eq!(stage.told(), ["entered 2", "switched 2 true", last], "{kind:?}");
+            stage.done.sort_unstable();
+            assert_eq!(stage.done, [1, 2]);
+            assert!(stage.is_idle(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_deck_comes_back_once_whenever_the_mix_is_broken_off() {
+        for kind in KINDS {
+            // among them the first and the last frames of the overlap, of the takeover and of the repeats
+            let takeover = AT as usize + plan(kind, 2400).takeover as usize;
+            let end = AT as usize + plan(kind, 2400).frames as usize;
+            for at in [AT as usize - 100, takeover - 1, takeover, takeover + 1, end - 1, end, end + 1, end + 100, end + 3000, end + 8999, end + 9000, end + 9001, 5001, 6000] {
+                for is_start in [false, true] {
+                    let mut stage = Stage::new(notes().0, notes().1, plan(kind, 2400));
+                    stage.play(at);
+                    let mut expected = vec![1, 2];
+                    if is_start {
+                        stage.send(MixCmd::Start(song(3, 90_000, |_| 0.0)));
+                        // one that has not come in yet stays queued
+                        if stage.told.is_empty() {
+                            expected.pop();
+                        }
+                    } else {
+                        stage.send(MixCmd::Clear);
+                    }
+                    stage.play(1);
+                    assert!(stage.is_idle(), "{kind:?} at {at}");
+                    stage.play(3000);
+                    assert!(stage.heard[at + 1 + DELAY..].iter().all(|frame| *frame == [0.0; 2]), "{kind:?} at {at}: something is left");
+                    stage.done.sort_unstable();
+                    assert_eq!(stage.done, expected, "{kind:?} at {at}, start {is_start}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pause_stops_curves_and_repeats() {
+        for kind in KINDS {
+            let whole = {
+                let mut stage = Stage::new(notes().0, notes().1, plan(kind, LONG));
+                stage.play_all(50_000, 100);
+                stage
+            };
+            for at in [5100, 5300, 8000, 11_000, 17_000, 29_000, 31_000] {
+                let mut stage = Stage::new(notes().0, notes().1, plan(kind, LONG));
+                stage.play_all(at, 100);
+                stage.send(MixCmd::Pause(true));
+                stage.play_all(20_000, 100);
+                stage.send(MixCmd::Pause(false));
+                stage.play_all(50_000, 100);
+                // the ramps of the pause aside, the same sound: 480 frames down, 480 up
+                let after = at + 2 * 480 + DELAY + 2;
+                assert!(stage.flow[after..48_000].iter().zip(&whole.flow[after..]).all(|(a, b)| (a - b).abs() < 1e-6), "{kind:?}, pause at {at}");
+                assert_eq!(stage.told(), whole.told());
+            }
+        }
+    }
+
+    #[test]
+    fn what_comes_too_late_or_makes_no_sense_does_no_harm() {
+        let mut late = Stage::new(notes().0, notes().1, Overlap { at: 0, ..plan(Kind::Rise, 9000) });
+        late.play_all(20_000, 64);
+        assert_eq!(late.told[0], (64, "entered 2".to_owned()));
+        for (frames, takeover) in [(0, 0), (1, 0), (239, 0), (240, 240), (9000, 9000)] {
+            // a place that is over: at once, with the curves from their beginning, and no click
+            let mut stage = Stage::new(notes().0, notes().1, Overlap { at: u64::MAX, ..plan(Kind::Rise, frames) });
+            stage.play(3000);
+            stage.send(MixCmd::Overlap(Overlap { at: 20, takeover: u32::MAX, ..plan(Kind::Rise, frames) }));
+            stage.play_all(20_000, 1);
+            assert_eq!(stage.told, [(3001, "entered 2".to_owned()), (3001 + takeover, "switched 2 true".to_owned())]);
+            assert!(largest_step(&stage.flow) < 0.0144 * 1.5, "{frames} frames: {}", largest_step(&stage.flow));
+            assert!(stage.is_idle() && stage.done == [1]);
+        }
+
+        // nothing is queued: the plan is gone, and a song that comes later follows as it would
+        let mut stage = Stage::new(song(1, 9000, tone(220.0, 0.5)), notes().1, plan(Kind::Blend, 3000));
+        stage.send(MixCmd::Unqueue);
+        stage.send(MixCmd::Overlap(plan(Kind::Blend, 3000)));
+        stage.play(6000);
+        stage.send(MixCmd::Queue(notes().1));
+        stage.play_all(9000, 64);
+        assert_eq!(stage.told(), ["switched 2 false"]);
+
+        let odd = [f32::NAN, f32::INFINITY, -1e30, 1e30, 0.0];
+        for (value, every) in odd.into_iter().flat_map(|value| [0, 1, 700, u32::MAX].map(|every| (value, every))) {
+            let voice = Voice { volume: Curve::new(&[(0.0, value), (1.0, value)]), bass: Curve::flat(value), filter: Curve::flat(value) };
+            let overlap = Overlap { old: voice, new: voice, repeat: Some((every, value)), ..plan(Kind::Drop, 3000) };
+            let mut stage = Stage::new(notes().0, notes().1, overlap);
+            stage.play_all(20_000, 441);
+            assert!(stage.heard.iter().flatten().all(|sample| sample.abs() <= 1.0), "{value}, {every}");
+            assert_eq!(stage.told(), ["entered 2", "switched 2 true"]);
+        }
+    }
+
+    #[test]
+    fn a_running_overlap_goes_on_whatever_is_planned() {
+        let run = |disturbed: bool| {
+            let mut stage = Stage::new(notes().0, notes().1, plan(Kind::Blend, 9000));
+            stage.play(7000);
+            if disturbed {
+                stage.send(MixCmd::Unqueue);
+                stage.send(MixCmd::Overlap(plan(Kind::Echo, 0)));
+                stage.send(MixCmd::Crossfade { at: 0, frames: 100 });
+                stage.send(MixCmd::Queue(song(3, 40_000, |_| 0.0)));
+            }
+            stage.play_all(20_000, 64);
+            (stage.heard.clone(), stage.told.clone(), stage.done.clone())
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn a_plan_can_be_taken_back_until_it_begins() {
+        // also when the end of the old song is already fading
+        for at in [100, AT as usize - 100] {
+            for cmd in [MixCmd::Unqueue, MixCmd::Crossfade { at: u64::MAX, frames: 0 }] {
+                let mut stage = Stage::new(notes().0, notes().1, plan(Kind::Echo, 0));
+                stage.play(at);
+                stage.send(cmd);
+                stage.play_all(9000, 64);
+                assert!(stage.told.is_empty());
+                assert!(largest_step(&stage.flow) < 0.0144 * 1.5);
+                let old = tone(220.0, 0.5);
+                assert!((6000..8000).all(|i| stage.left()[i].to_bits() == old(i).to_bits()), "at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_that_becomes_a_crossfade_while_it_closes_does_not_click() {
+        for before in [239, 120, 10, 1] {
+            let mut stage = Stage::new(notes().0, notes().1, plan(Kind::Echo, 0));
+            stage.play(AT as usize - before);
+            assert!(stage.mixer.current.as_ref().unwrap().closed > 0);
+            stage.send(MixCmd::Crossfade { at: 0, frames: 4000 });
+            stage.play_all(9000, 64);
+            assert_eq!(stage.told(), ["switched 2 true"]);
+            let step = largest_step(&stage.flow);
+            assert!(step <= 0.0144 * 1.5, "{before} frames before the cut: {step}");
+            assert!(stage.is_idle() && stage.done == [1]);
+        }
+    }
+
+    #[test]
+    fn a_cut_that_had_to_wait_repeats_nothing() {
+        let mut stage = Stage::empty(RATE, false);
+        stage.send(MixCmd::Room(vec![0.0; RATE as usize * 4].into()));
+        stage.send(MixCmd::Start(notes().0));
+        stage.send(MixCmd::Queue(song(2, 60_000, tone(110.0, 0.25))));
+        stage.send(MixCmd::Crossfade { at: AT, frames: 10_000 });
+        stage.play(AT as usize + 1);
+        // due while song 1 still fades out
+        stage.send(MixCmd::Queue(song(3, 60_000, |_| 0.0)));
+        stage.send(MixCmd::Overlap(Overlap { at: 3000, ..plan(Kind::Echo, 0) }));
+        stage.play_all(30_000, 1);
+        assert_eq!(stage.told(), ["switched 2 true", "entered 3", "switched 3 true"]);
+        let cut = stage.told[2].0;
+        assert!(cut.abs_diff(AT as usize + 10_000) <= 2, "{cut}");
+        assert!(stage.left()[cut + 240..].iter().all(|sample| *sample == 0.0));
+        assert!(largest_step(&stage.flow) <= 0.0144 * 1.5);
+        assert!(stage.is_idle());
+    }
+
+    #[test]
+    fn four_songs_follow_each_other() {
+        let mut stage = Stage::new(notes().0, song(2, 60_000, tone(110.0, 0.25)), plan(Kind::Blend, 9000));
+        let mut told = Vec::new();
+        for (id, kind) in [(2, Kind::Blend), (3, Kind::Drop), (4, Kind::Echo)] {
+            if id > 2 {
+                // planned while the song before is still ringing out
+                stage.send(MixCmd::Queue(song(id, 60_000, tone(110.0, 0.25))));
+                stage.send(MixCmd::Overlap(Overlap { at: 20_000, ..plan(kind, 9000) }));
+            }
+            while !stage.told().contains(&&format!("switched {id} true")[..]) {
+                stage.play(64);
+                assert!(stage.heard.len() < 200_000, "{:?}", stage.told);
+            }
+            told.extend([format!("entered {id}"), format!("switched {id} true")]);
+        }
+        stage.play_all(20_000, 64);
+        assert_eq!(stage.told(), told);
+        assert_eq!(stage.done, [1, 2, 3]);
+        assert!(stage.is_idle());
+    }
+
+    /// A deck that has `there` frames for now, and what feeds it.
+    fn slow(id: u64, there: usize) -> (Slot, rtrb::Producer<f32>) {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(200_000);
+        feed(&mut producer, there);
+        (Slot::new(id, consumer, Arc::default(), Arc::default(), 1.0), producer)
+    }
+
+    fn feed(ring: &mut rtrb::Producer<f32>, frames: usize) {
+        (0..frames * 2).for_each(|_| assert!(ring.push(0.25).is_ok()));
+    }
+
+    #[test]
+    fn a_slow_network_holds_the_curves_only_while_nothing_sounds() {
+        let (old, mut more_old) = slow(1, 6000);
+        let (new, mut more_new) = slow(2, 1000);
+        let mut stage = Stage::new(old, new, plan(Kind::Blend, 9000));
+        let place = |stage: &Stage| stage.mixer.running.as_ref().map(|run| run.place.at);
+        stage.play(20_000);
+        assert_eq!(place(&stage), Some(1000), "both are dry");
+        feed(&mut more_new, 500);
+        stage.play(5000);
+        assert_eq!(place(&stage), Some(1500), "one goes on");
+        feed(&mut more_old, 9000);
+        stage.play(2999);
+        assert_eq!(stage.told(), ["entered 2"]);
+        stage.play(2);
+        assert_eq!(stage.told(), ["entered 2", "switched 2 true"]);
+        feed(&mut more_new, 20_000);
+        stage.play(9000);
+        assert_eq!(stage.done, [1]);
+        assert!(stage.is_idle());
+    }
+
+    #[test]
+    fn a_stream_that_broke_off_keeps_no_deck() {
+        // the old one gives nothing more and never says that it is finished, the new one ends within the overlap
+        let mut stage = Stage::new(slow(1, 6000).0, song(2, 7000, |_| 0.2), plan(Kind::Rise, 9000));
+        stage.play_all(30_000, 64);
+        assert_eq!(stage.told(), ["entered 2", "switched 2 true", "ended 2"]);
+        stage.done.sort_unstable();
+        assert_eq!(stage.done, [1, 2]);
+        assert!(stage.is_idle());
+    }
+
+    #[test]
+    fn a_song_that_has_come_in_can_take_over_at_once() {
+        for kind in [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Crossfade] {
+            let run = |asks: bool| {
+                let mut stage = Stage::new(slow(1, 6500).0, notes().1, plan(kind, 9000));
+                stage.play(7000);
+                if asks {
+                    stage.send(MixCmd::TakeOver);
+                }
+                stage.play_all(30_000, 1);
+                stage
+            };
+            let (stage, undisturbed) = (run(true), run(false));
+            assert_eq!(stage.told, [(7000, "entered 2".to_owned()), (7001, "switched 2 true".to_owned())], "{kind:?}");
+            assert!(stage.heard == undisturbed.heard, "{kind:?}: the curves go on");
+            assert_eq!(stage.done, [1]);
+            assert!(stage.is_idle());
+        }
+        // nothing has come in, or it has taken over already
+        for at in [100, 20_000] {
+            let mut stage = Stage::new(notes().0, notes().1, plan(Kind::Blend, 9000));
+            stage.play(at);
+            let told = stage.told.len();
+            stage.send(MixCmd::TakeOver);
+            stage.play(10);
+            assert_eq!(stage.told.len(), told, "at {at}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_has_come_in_can_be_taken_out() {
+        let songs = || (song(1, 40_000, tone(220.0, 0.5)), song(2, 90_000, tone(110.0, 0.25)));
+        for kind in [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Crossfade] {
+            let takeover = AT as usize + plan(kind, LONG).takeover as usize;
+            let end = AT as usize + LONG as usize;
+            for at in [AT as usize + 1, 5100, 9000, takeover - 1, end - 100].into_iter().filter(|at| *at < takeover) {
+                let (old, new) = songs();
+                let played = new.played.clone();
+                let mut stage = Stage::new(old, new, plan(kind, LONG));
+                stage.play(at);
+                stage.send(MixCmd::Dismiss);
+                stage.play(240);
+                stage.send(MixCmd::Queue(song(3, 1000, tone(110.0, 0.25))));
+                stage.play_all(45_000 - at, 64);
+                assert_eq!(stage.told(), ["entered 2", "switched 3 false", "ended 3"], "{kind:?} at {at}");
+                assert_eq!(stage.done, [2, 1, 3]);
+                assert!((at as u64 + 240 - AT).abs_diff(played.load(Ordering::Relaxed)) <= 1, "{kind:?} at {at}: it is silent and rests");
+                let (sound, old) = (stage.left(), tone(220.0, 0.5));
+                assert!((at + 241..40_000).all(|i| sound[i].to_bits() == old(i).to_bits()), "{kind:?} at {at}: its own full sound");
+                let step = largest_step(&stage.flow[..40_000]);
+                assert!(step <= 0.0144 * 1.5, "{kind:?} at {at}: {step}");
+                assert!(stage.is_idle());
+            }
+        }
+    }
+
+    #[test]
+    fn taking_a_song_out_stands_every_moment() {
+        // nothing has come in, or it has taken over already
+        for (at, current) in [(100, 1), (20_000, 2)] {
+            let mut stage = Stage::new(notes().0, notes().1, plan(Kind::Blend, 9000));
+            stage.play(at);
+            stage.send(MixCmd::Dismiss);
+            stage.play(1000);
+            assert_eq!(stage.mixer.current.as_ref().unwrap().id, current);
+            assert_eq!(stage.mixer.queued.is_some(), at == 100);
+        }
+        // its stream gave nothing more
+        let mut stage = Stage::new(notes().0, slow(2, 1000).0, plan(Kind::Blend, 9000));
+        stage.play(7000);
+        stage.send(MixCmd::Dismiss);
+        stage.play(1);
+        assert_eq!(stage.done, [2]);
+        stage.play(300);
+        assert!(stage.is_idle());
+        // the current one ends while it is taken out
+        for next in [false, true] {
+            let mut stage = Stage::new(song(1, 6000, tone(220.0, 0.5)), notes().1, plan(Kind::Blend, 9000));
+            stage.play(5900);
+            stage.send(MixCmd::Dismiss);
+            if next {
+                stage.send(MixCmd::Queue(song(3, 1000, |_| 0.2)));
+            }
+            stage.play_all(3000, 64);
+            assert_eq!(stage.told()[1..], if next { vec!["switched 3 false", "ended 3"] } else { vec!["ended 1"] });
+            stage.done.sort_unstable();
+            assert_eq!(stage.done, if next { vec![1, 2, 3] } else { vec![1, 2] });
+            if next {
+                // the last frames of the one that is taken out are under it
+                assert!(stage.left()[6000..6999].iter().all(|sample| (sample - 0.2).abs() < 0.15) && stage.left()[6200..6999].iter().all(|sample| *sample == 0.2));
+            }
+            assert!(stage.is_idle());
+        }
+        // a pause in between: the rest of it is heard after that
+        let mut stage = Stage::new(notes().0, notes().1, plan(Kind::Rise, 9000));
+        stage.play(8000);
+        stage.send(MixCmd::Pause(true));
+        stage.play(1000);
+        stage.send(MixCmd::Dismiss);
+        stage.play(1000);
+        stage.send(MixCmd::Pause(false));
+        stage.play(1000);
+        assert!(largest_step(&stage.flow) <= 0.0144 * 1.5, "{}", largest_step(&stage.flow));
+        assert!(stage.is_idle() && stage.done == [2]);
+    }
+
+    #[test]
+    fn a_second_room_comes_back() {
+        let mut stage = Stage::new(notes().0, notes().1, plan(Kind::Echo, 0));
+        stage.send(MixCmd::Room(vec![0.0; 10].into()));
+        stage.play(10);
+        assert_eq!(stage.told(), ["unused 10"]);
+    }
+
+    #[test]
+    fn an_output_gets_its_room_once_and_written_to() {
+        let (mut output, mut listener) = Output::to_a_listener(RATE);
+        output.furnish();
+        output.furnish();
+        let rooms: Vec<_> = std::iter::from_fn(|| listener.0.cmds.pop().ok()).filter_map(|cmd| if let MixCmd::Room(room) = cmd { Some(room) } else { None }).collect();
+        assert_eq!(rooms.iter().map(|room| room.len()).collect::<Vec<_>>(), [RATE as usize * 4], "two seconds of stereo");
+        // from the system zeros come without memory behind them
+        assert!(rooms[0].iter().all(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn no_order_of_commands_loses_a_deck() {
+        let mut seed = 1u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        for _ in 0..60 {
+            let mut stage = Stage::empty(RATE, false);
+            stage.send(MixCmd::Room(vec![0.0; 3000].into()));
+            let mut sent = 0;
+            for _ in 0..150 {
+                let cmd = match random(11) {
+                    kind @ 0..=2 => {
+                        sent += 1;
+                        let slot = deck(sent, 1 + random(3000) as usize, |_| 0.5);
+                        if random(4) > 0 {
+                            slot.finished.finish();
+                        }
+                        if kind == 0 { MixCmd::Start(slot) } else { MixCmd::Queue(slot) }
+                    }
+                    3 | 4 => {
+                        let frames = [0, 1, 100, 240, 2000][random(5) as usize];
+                        MixCmd::Overlap(Overlap { at: random(2500), takeover: random(2500) as u32, ..plan(KINDS[random(5) as usize], frames) })
+                    }
+                    5 => MixCmd::Crossfade { at: random(2500), frames: random(1000) as u32 },
+                    6 => MixCmd::Unqueue,
+                    7 => MixCmd::Pause(random(3) == 0),
+                    8 => MixCmd::TakeOver,
+                    9 => MixCmd::Dismiss,
+                    _ if random(4) == 0 => MixCmd::Clear,
+                    _ => MixCmd::Level { id: sent, level: 0.5 },
+                };
+                stage.send(cmd);
+                stage.play(random(900) as usize);
+            }
+            assert!(stage.heard.iter().flatten().all(|sample| sample.abs() <= 1.0));
+            stage.send(MixCmd::Clear);
+            stage.play(1);
+            stage.done.sort_unstable();
+            assert_eq!(stage.done, (1..=sent).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn the_callback_neither_allocates_nor_frees() {
+        use crate::app::test_app::{allocations, freed};
+        for kind in KINDS {
+            for (breaks_off, then) in [(false, None), (true, None), (false, Some(MixCmd::TakeOver)), (false, Some(MixCmd::Dismiss))] {
+                let mut then = then;
+                let mut stage = Stage::new(notes().0, notes().1, plan(kind, 9000));
+                stage.send(MixCmd::Room(vec![0.0; 10].into()));
+                let mut third = Some(notes().0);
+                let before = (allocations(), freed());
+                for callback in 0..30 {
+                    let snap = stage.mixer.begin(1 + callback, 0, 1024);
+                    if breaks_off && callback == 10 {
+                        let _ = stage.cmds.push(MixCmd::Start(third.take().unwrap()));
+                    }
+                    if let Some(cmd) = then.take_if(|_| callback == 6) {
+                        let _ = stage.cmds.push(cmd);
+                    }
+                    if breaks_off && callback == 20 {
+                        let _ = stage.cmds.push(MixCmd::Clear);
+                    }
+                    stage.mixer.commands();
+                    for _ in 0..1024 {
+                        std::hint::black_box(stage.mixer.frame());
+                    }
+                    stage.mixer.publish();
+                    stage.mixer.end(snap);
+                }
+                assert_eq!((allocations(), freed()), before, "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "measures, in a release build: --nocapture"]
+    fn how_long_a_callback_takes() {
+        const FRAMES: usize = 1024;
+        let rate = 192_000;
+        for is_equalized in [false, true] {
+            for kind in [None, Some(Kind::Rise), Some(Kind::Drop)] {
+                let mut stage = Stage::empty(rate, is_equalized);
+                stage.send(MixCmd::Start(song(1, 400_000, noise(0.9))));
+                if let Some(kind) = kind {
+                    stage.send(MixCmd::Room(vec![0.0; rate as usize * 4].into()));
+                    stage.send(MixCmd::Queue(song(2, 400_000, noise(0.8))));
+                    stage.send(MixCmd::Overlap(Overlap { at: 0, repeat: Some((90_000, 0.3)), ..plan(kind, 300_000) }));
+                }
+                let mut times: Vec<f64> = (0..280)
+                    .map(|_| {
+                        stage.mixer.commands();
+                        let began = Instant::now();
+                        for _ in 0..FRAMES {
+                            std::hint::black_box(stage.mixer.frame());
+                        }
+                        began.elapsed().as_secs_f64() * 1e6
+                    })
+                    .collect();
+                times.sort_by(f64::total_cmp);
+                let whole = FRAMES as f64 / f64::from(rate) * 1e6;
+                println!("equalizer {is_equalized}, {kind:?}: median {:.0} us, slowest {:.0} us of {whole:.0}", times[140], times[279]);
+            }
+        }
     }
 }

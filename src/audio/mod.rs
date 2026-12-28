@@ -11,10 +11,14 @@
 //! avoided. Songs that follow without a crossfade at another rate get the output opened again.
 
 mod decode;
+#[cfg(test)]
+mod mix_tests;
 mod output;
 #[cfg(target_os = "linux")]
 mod server;
 mod stream;
+mod stretch;
+mod voice;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,7 +31,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use crate::eq::EqShared;
 use crate::manifest::Source;
 use crate::model::Track;
-use crate::transition::{self, Transition};
+use crate::transition::{self, Follow, Kind, Mix, Tempo, Transition, TransitionMode};
 #[cfg(test)]
 pub use decode::decode_some;
 pub use decode::{measure, read_all, Halt};
@@ -46,7 +50,7 @@ pub use decode::tests::{burst as test_burst, burst_in_fragments as test_burst_in
 pub use stream::tests::{break_off as test_broken_server, hush as test_silent_server, serve as test_server, NOBODY as TEST_NOBODY};
 use decode::Feed;
 pub use output::epoch;
-use output::{ClockSnap, MixCmd, MixEv, Output, Slot};
+use output::{ClockSnap, MixCmd, MixEv, Output, Overlap, Slot};
 use stream::{FED, HUNGRY};
 
 /// How loud a song is mastered (from TIDAL), for volume normalization.
@@ -112,7 +116,11 @@ pub enum AudioCmd {
         track: Box<Track>,
         quality: String,
         loudness: Option<Loudness>,
+        follow: Follow,
     },
+    /// The same next song with another transition. Does nothing if another song waits.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the app sends it once it has chosen another one"))]
+    Refollow { track_id: u64, follow: Follow },
     /// Make songs or albums about equally loud (`ReplayGain`), or play them as mastered.
     SetNormalize(Normalize),
     ClearPreload,
@@ -138,11 +146,11 @@ pub enum AudioEv {
         quality: String,
         /// The engine moved on to the preloaded track by itself.
         auto: bool,
-        /// Length of the crossfade into this track in seconds (0: a cut).
+        /// Length of the crossfade or the mix into this track in seconds (0: a cut).
         fade: f32,
         /// Whether it is playing (not paused) right now: what the engine really did.
         playing: bool,
-        /// Where in the song it began (0 unless a song is picked up again).
+        /// Where in the song it began (0 unless a song is picked up again), or was when it took over in a mix.
         start: f64,
         /// The stream: its codec, sample rate, channels, bits per sample (lossless only) and loudness.
         codec: Option<String>,
@@ -172,6 +180,11 @@ pub enum AudioEv {
     /// `ran_short`: one of them had been ahead and no longer is. A stream that has only begun, as after every
     /// seek, says nothing about the connection.
     Fed { is_fed: bool, ran_short: bool },
+    /// The next song has begun to sound under the current one, which stays the current one.
+    Entered {
+        #[cfg_attr(not(test), expect(dead_code, reason = "the app shows what comes in"))]
+        track_id: u64,
+    },
     /// The next track could not be prepared.
     PreloadFailed { track_id: u64 },
     /// The song is over.
@@ -282,6 +295,12 @@ struct Deck {
     held: Option<Slot>,
     /// Its stream was far enough ahead for others to load something too.
     was_ahead: bool,
+    /// How it follows the song before it.
+    follow: Follow,
+    /// How long the crossfade takes with which it came in (s).
+    fade: f32,
+    /// How fast it runs from `begin` on.
+    tempo: Tempo,
 }
 
 impl Deck {
@@ -295,11 +314,42 @@ impl Deck {
 
     fn position(&self, rate: u32) -> f64 {
         let start = self.feed.status.ready().map_or(self.begin, |r| r.start);
-        start + self.played.load(Ordering::Relaxed) as f64 / f64::from(rate)
+        start + self.tempo.passed(self.played.load(Ordering::Relaxed) as f64 / f64::from(rate))
+    }
+
+    /// Whether its last sound is less than [`JUMP`] away. The length a song says it has can be wrong.
+    fn runs_out(&self, rate: u32) -> bool {
+        let status = &self.feed.status;
+        status.finished() && status.written().saturating_sub(self.played.load(Ordering::Relaxed)) as f64 <= JUMP * f64::from(rate)
+    }
+
+    /// Where it was when it took over from the song before by itself.
+    fn taken_over_at(&self, rate: u32) -> f64 {
+        let (Follow::Mix(mix), Some(ready)) = (self.follow, self.feed.status.ready()) else { return 0.0 };
+        let planned = ready.start + self.tempo.passed(mix.length * f64::from(mix.takeover.min(1.0)));
+        // the engine hears of it a moment later, and it comes sooner if the song before ends
+        self.position(rate).min(planned)
     }
 
     fn duration(&self) -> f64 {
         self.feed.status.ready().map_or(f64::from(self.req.track.duration), |r| r.duration)
+    }
+}
+
+/// A song that is begun or sought less than this before a mix goes on without it (s).
+const JUMP: f64 = 1.0;
+/// From so long before a transition on it stays as it is (s).
+const SETTLED: f64 = 3.0;
+/// A beat where a mix does not say how long it is: at 120 a minute (s).
+const BEAT: f64 = 0.5;
+/// So long before its frame the mixer has to know of a mix to be on time: two of its longest buffers (s).
+const NOTICE: f64 = 0.1;
+
+/// Where a song begins that follows so, and how fast it runs.
+fn beginning(follow: &Follow) -> (f64, Tempo) {
+    match follow {
+        Follow::Mix(mix) => (mix.enter, mix.tempo),
+        Follow::AsSet | Follow::Gapless => (0.0, Tempo::SAME),
     }
 }
 
@@ -360,8 +410,12 @@ struct Engine {
     next: Option<Deck>,
     /// Decks that fade out after a crossfade, until the mixer is done with them.
     fading: Vec<Deck>,
-    /// The crossfade into the next deck was sent to the mixer.
+    /// The crossfade or the mix into the next deck was sent to the mixer.
     planned: bool,
+    /// The next deck sounds already, under the current one.
+    entered: bool,
+    /// Next decks that were taken back while the mixer may just have begun with them, until it hands them back.
+    let_go: Vec<Deck>,
     paused: bool,
     next_id: u64,
     last_progress: Instant,
@@ -395,6 +449,8 @@ impl Engine {
             next: None,
             fading: Vec::new(),
             planned: false,
+            entered: false,
+            let_go: Vec::new(),
             paused: false,
             next_id: 0,
             last_progress: Instant::now(),
@@ -434,6 +490,7 @@ impl Engine {
                 log::info!("audio output opened again, for {rate} Hz");
                 self.output = None;
                 self.fading.clear();
+                self.let_go.clear();
             }
         }
         self.ensure_output(rate)
@@ -454,45 +511,148 @@ impl Engine {
         }
     }
 
-    /// A new deck for `req`, beginning `start_at` seconds in, and its slot for the mixer. With
+    /// A new deck for `req`, beginning `start_at` seconds in at `tempo`, and its slot for the mixer. With
     /// `rate` it decodes at that rate; without, the engine picks it once the stream is known.
-    fn deck(&mut self, req: Request, start_at: f64, rate: Option<u32>) -> (Deck, Slot) {
+    fn deck(&mut self, req: Request, start_at: f64, tempo: Tempo, rate: Option<u32>) -> (Deck, Slot) {
         self.next_id += 1;
         let id = self.next_id;
         let ring_rate = self.output.as_ref().map_or(0, |o| o.rate).max(RING_RATE);
         let (producer, consumer) = rtrb::RingBuffer::new(ring_rate as usize * 2);
         let out_rate = Arc::new(AtomicU32::new(rate.unwrap_or(0)));
-        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), out_rate.clone(), producer);
+        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), tempo, out_rate.clone(), producer);
         let played = Arc::new(AtomicU64::new(0));
         let slot = Slot::new(id, consumer, played.clone(), feed.status.clone(), self.level(req.loudness));
-        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None, was_ahead: false };
+        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None, was_ahead: false, follow: Follow::AsSet, fade: 0.0, tempo };
         (deck, slot)
     }
 
     /// Play `req` (it starts once its stream is known, see `settle`).
     fn load(&mut self, req: Request, play: bool, start_at: f64) {
         self.clear();
-        let (mut deck, slot) = self.deck(req, start_at.max(0.0), None);
+        let (mut deck, slot) = self.deck(req, start_at.max(0.0), Tempo::SAME, None);
         deck.announce = Some((false, 0.0, play));
         deck.held = Some(slot);
         self.paused = !play;
         self.cur = Some(deck);
     }
 
-    fn preload(&mut self, req: Request) {
-        self.unqueue();
-        let (mut deck, slot) = self.deck(req, 0.0, None);
+    /// In the overlap the song that has come in stays the next one.
+    fn preload(&mut self, req: Request, follow: Follow) {
+        if !self.entered {
+            self.unqueue();
+            self.prepare(req, follow);
+        }
+    }
+
+    fn prepare(&mut self, req: Request, follow: Follow) {
+        let follow = self.possible(follow, f64::from(req.track.duration));
+        let (start_at, tempo) = beginning(&follow);
+        let (mut deck, slot) = self.deck(req, start_at, tempo, None);
+        deck.follow = follow;
         deck.held = Some(slot);
         self.next = Some(deck);
+    }
+
+    /// The next song again, to follow in another way.
+    fn again(&mut self, follow: Follow) {
+        let Some(next) = &self.next else { return };
+        let possible = self.possible(follow, next.duration());
+        let is_undecided = next.out_rate.load(Ordering::Acquire) == 0;
+        if is_undecided && (next.begin, next.tempo) == (0.0, Tempo::SAME) && beginning(&possible) == (0.0, Tempo::SAME) {
+            // over a slow network it may have come far already
+            if let Some(next) = &mut self.next {
+                next.follow = possible;
+            }
+            return;
+        }
+        let req = next.req.clone();
+        self.unqueue();
+        self.prepare(req, follow);
+    }
+
+    fn refollow(&mut self, track_id: u64, follow: Follow) {
+        let Some(next) = self.next.as_ref().filter(|next| next.req.track.id == track_id && !self.entered) else { return };
+        let (Some(cur), was) = (&self.cur, next.follow) else { return };
+        if self.possible(follow, next.duration()) == was {
+            return;
+        }
+        let place = self.place(cur);
+        if [was, follow].iter().any(|follow| self.leaves_at(cur, follow) - place < SETTLED) {
+            return;
+        }
+        self.again(follow);
+    }
+
+    /// Where the current song is.
+    fn place(&self, cur: &Deck) -> f64 {
+        self.output.as_ref().map_or(cur.begin, |out| cur.position(out.rate))
+    }
+
+    fn leaves_at(&self, cur: &Deck, follow: &Follow) -> f64 {
+        match follow {
+            Follow::Mix(mix) => mix.leave,
+            Follow::Gapless => cur.duration(),
+            Follow::AsSet => transition::plan(self.transition, cur.duration()).start_at,
+        }
+    }
+
+    /// What the app asks for counts only with `Mix`, and a mix that cannot be is none.
+    fn possible(&self, follow: Follow, duration: f64) -> Follow {
+        match follow {
+            _ if self.transition.mode != TransitionMode::Mix => Follow::AsSet,
+            Follow::Mix(mix) if !self.fits(&mix, duration) => Follow::Gapless,
+            follow => follow,
+        }
+    }
+
+    /// Whether the current song can go over into one of `duration` seconds in this way.
+    fn fits(&self, mix: &Mix, duration: f64) -> bool {
+        let Some(cur) = &self.cur else { return false };
+        // the mixer begins no mix before the last mix, with its repeats, or the last crossfade is over
+        let lasts = match cur.follow {
+            Follow::Mix(last) => last.length + last.repeat.map_or(0.0, |repeat| repeat.every.max(0.0) * voice::REPEATS as f64),
+            _ => f64::from(cur.fade),
+        };
+        let alone_from = cur.begin + cur.tempo.passed(lasts);
+        // some lengths are only known in whole seconds
+        let is_in = |song: f64, from: f64, lasts: f64| from < song && from + lasts <= song + 1.0;
+        let is_sound = [mix.leave, mix.length, mix.enter, f64::from(mix.takeover)].iter().all(|number| number.is_finite() && *number >= 0.0);
+        is_sound
+            && is_in(cur.duration(), mix.leave, mix.length)
+            && is_in(duration, mix.enter, mix.tempo.passed(mix.length))
+            && alone_from.max(cur.begin + JUMP) < mix.leave
+            && self.place(cur) - mix.leave <= self.patience(mix)
+    }
+
+    /// How long after its place a mix may still begin (s).
+    fn patience(&self, mix: &Mix) -> f64 {
+        // beats that are to lie on each other clash if one song comes in at any other moment
+        if matches!(mix.kind, Kind::Blend | Kind::Rise) && !self.planned {
+            return -NOTICE;
+        }
+        mix.repeat.map(|repeat| repeat.every).filter(|every| (0.0..=2.0).contains(every)).unwrap_or(BEAT)
     }
 
     fn unqueue(&mut self) {
         if let Some(next) = self.next.take() {
             if next.held.is_none() {
                 self.send(MixCmd::Unqueue);
+                if self.transition.mode == TransitionMode::Mix || matches!(next.follow, Follow::Mix(_)) {
+                    self.let_go.push(next);
+                }
             }
         }
         self.planned = false;
+    }
+
+    /// The mixer had begun with a deck before it heard that it was taken back: it is the next one after all.
+    fn recall(&mut self, id: u64) {
+        if let Some(at) = self.let_go.iter().position(|deck| deck.id == id) {
+            let deck = self.let_go.remove(at);
+            self.unqueue();
+            self.next = Some(deck);
+            self.planned = true;
+        }
     }
 
     /// Stop every deck (the device stays open).
@@ -504,6 +664,8 @@ impl Engine {
         self.next = None;
         self.fading.clear();
         self.planned = false;
+        self.entered = false;
+        self.let_go.clear();
     }
 
     fn release_output(&mut self) {
@@ -519,7 +681,9 @@ impl Engine {
         let started = cur.announce.is_none();
         // a deck the mixer has keeps the output's rate; one still waiting gets its rate like any
         let rate = if cur.held.is_none() { self.output.as_ref().map(|o| o.rate) } else { None };
-        let (mut deck, slot) = self.deck(cur.req.clone(), pos.max(0.0), rate);
+        let from = self.place(&cur);
+        let runs_out = rate.is_some_and(|rate| cur.runs_out(rate));
+        let (mut deck, slot) = self.deck(cur.req.clone(), pos.max(0.0), Tempo::SAME, rate);
         // a seek before the track was announced still announces it
         deck.announce = cur.announce;
         if !started {
@@ -533,6 +697,14 @@ impl Engine {
         self.fading.clear();
         self.cur = Some(deck);
         self.planned = false;
+        let has_entered = std::mem::take(&mut self.entered);
+        match self.next.as_ref().map(|next| (next.follow, next.held.is_none())) {
+            Some((Follow::Mix(mix), _)) if has_entered || pos + JUMP >= mix.leave => self.again(Follow::Gapless),
+            // the mixer may just have begun with it, and then it is gone
+            Some((follow, true)) if runs_out || from + JUMP >= self.leaves_at(&cur, &follow) => self.again(follow),
+            _ => {}
+        }
+        self.let_go.clear();
         ev.send(AudioEv::Progress { position: pos, duration: cur.duration() });
     }
 
@@ -560,7 +732,7 @@ impl Engine {
         if decided > 0 && decided != rate {
             // decoded for a rate the device did not take: again from where it began, at its rate
             let Some(old) = self.cur.take() else { return };
-            let (mut deck, slot) = self.deck(old.req.clone(), old.begin, Some(rate));
+            let (mut deck, slot) = self.deck(old.req.clone(), old.begin, old.tempo, Some(rate));
             deck.announce = old.announce;
             self.cur = Some(deck);
             self.send(MixCmd::Pause(paused));
@@ -632,9 +804,10 @@ impl Engine {
         };
         let wanted = self.rates.for_song(song_rate, &self.device_name);
         let want = self.expected(wanted).unwrap_or(out_rate);
-        // a crossfade mixes both songs, so they share the rate; without one the output is opened
-        // again for the next song once the current one has ended
-        let rate = if self.transition.mode == transition::TransitionMode::Off { want } else { out_rate };
+        // a crossfade or a mix has both songs in it, so they share the rate; without one the output is
+        // opened again for the next song once the current one has ended
+        let is_alone = self.transition.mode == TransitionMode::Off || self.next.as_ref().is_some_and(|next| next.follow == Follow::Gapless);
+        let rate = if is_alone { want } else { out_rate };
         let Some(slot) = self.next.as_mut().and_then(|n| {
             n.out_rate.store(rate, Ordering::Release);
             if rate == out_rate { n.held.take() } else { None }
@@ -673,13 +846,28 @@ impl Engine {
         self.collect(ev);
         for e in events {
             match e {
+                MixEv::Unused(_) => {}
+                MixEv::Entered { id } => {
+                    self.recall(id);
+                    if let Some(next) = self.next.as_ref().filter(|next| next.id == id) {
+                        self.entered = true;
+                        ev.send(AudioEv::Entered { track_id: next.req.track.id });
+                    }
+                }
                 MixEv::Done(slot) => {
                     // the mixer is done with it: its decoder can go
                     self.fading.retain(|d| d.id != slot.id);
+                    self.let_go.retain(|d| d.id != slot.id);
                 }
                 MixEv::Switched { id, fade } => {
-                    if self.next.as_ref().is_some_and(|n| n.id == id) {
-                        let fade_secs = if fade { transition::plan(self.transition, self.cur.as_ref().map_or(0.0, Deck::duration)).fade } else { 0.0 };
+                    self.recall(id);
+                    if let Some(follow) = self.next.as_ref().filter(|n| n.id == id).map(|n| n.follow) {
+                        let is_mix = matches!(follow, Follow::Mix(_));
+                        let fade_secs = match follow {
+                            _ if !fade => 0.0,
+                            Follow::Mix(mix) => mix.length as f32,
+                            _ => transition::plan(self.transition, self.cur.as_ref().map_or(0.0, Deck::duration)).fade,
+                        };
                         if let Some(old) = self.cur.take() {
                             if fade {
                                 self.fading.push(old);
@@ -687,14 +875,23 @@ impl Engine {
                         }
                         let mut next = self.next.take();
                         if let Some(n) = &mut next {
-                            n.announce = Some((true, fade_secs, true));
+                            n.announce = Some((true, fade_secs, !(is_mix && self.paused)));
+                            n.fade = fade_secs;
                         }
                         self.cur = next;
                         self.planned = false;
+                        self.entered = false;
+                        if self.transition.mode == TransitionMode::Mix {
+                            // a plan does not say for which song it is: one for the last song may still be on its way
+                            self.send(MixCmd::Crossfade { at: u64::MAX, frames: 0 });
+                        }
                     }
                 }
                 MixEv::Ended { id } => {
                     if self.cur.as_ref().is_some_and(|c| c.id == id) {
+                        if self.next.as_ref().is_some_and(|next| next.held.is_some() && matches!(next.follow, Follow::Mix(_))) {
+                            self.again(Follow::Gapless);
+                        }
                         match self.next.take() {
                             // the next song was not given to the mixer (another rate, or not
                             // known yet): it starts as the current one, see `settle`
@@ -719,8 +916,20 @@ impl Engine {
     fn play_on(&mut self, ev: &Events) {
         // the next deck failed before it was needed
         if let Some(failed) = self.next.as_ref().filter(|n| n.feed.status.failed().is_some()).map(|n| n.req.track.id) {
-            self.unqueue();
+            if std::mem::take(&mut self.entered) {
+                self.send(MixCmd::Dismiss);
+                self.planned = false;
+                self.let_go.extend(self.next.take());
+            } else {
+                self.unqueue();
+            }
             ev.send(AudioEv::PreloadFailed { track_id: failed });
+        }
+        if let Some((Follow::Mix(mix), duration)) = self.next.as_ref().filter(|_| !self.entered).map(|next| (next.follow, next.duration())) {
+            // it is too late for it, or a song turned out to be shorter
+            if !self.fits(&mix, duration) {
+                self.again(Follow::Gapless);
+            }
         }
         self.settle(ev);
         let Some(cur) = &mut self.cur else { return };
@@ -728,8 +937,17 @@ impl Engine {
         let announced = cur.announce.is_none();
         let failed = cur.feed.status.failed();
         // what has arrived of a song that has begun is still to be heard
-        let has_rest = announced && (self.paused || cur.played.load(Ordering::Relaxed) < cur.feed.status.written());
+        let has_rest = if announced {
+            self.paused || cur.played.load(Ordering::Relaxed) < cur.feed.status.written()
+        } else {
+            // after a mix it has been heard already, so it is told first
+            matches!(cur.follow, Follow::Mix(_))
+        };
         if let Some(failure) = failed.clone().filter(|_| !has_rest) {
+            if self.entered {
+                self.send(MixCmd::TakeOver);
+                return;
+            }
             // the next song, taken over by the engine itself (see `MixEv::Ended`)
             let followed = matches!(cur.announce, Some((true, ..)));
             let at = self.output.as_ref().map_or(cur.begin, |out| cur.position(out.rate));
@@ -763,7 +981,7 @@ impl Engine {
                 auto,
                 fade,
                 playing,
-                start: if auto { 0.0 } else { ready.start },
+                start: if auto { cur.taken_over_at(rate) } else { ready.start },
                 codec: cur.req.codec.clone(),
                 rate: ready.rate,
                 channels: ready.channels,
@@ -775,15 +993,26 @@ impl Engine {
             });
         }
 
-        // a crossfade is planned once both ends are known (and the next deck is in the mixer)
-        if !self.planned && self.transition.mode != transition::TransitionMode::Off {
-            if let (Some(ready), Some(_)) = (cur.feed.status.ready(), self.next.as_ref().filter(|n| n.held.is_none())) {
-                let plan = transition::plan(self.transition, ready.duration);
-                if plan.fade > 0.0 {
-                    let at = ((plan.start_at - ready.start).max(0.0) * f64::from(rate)) as u64;
-                    let frames = (f64::from(plan.fade) * f64::from(rate)) as u32;
-                    self.planned = true;
-                    self.send(MixCmd::Crossfade { at, frames });
+        // a crossfade or a mix is planned once both ends are known (and the next deck is in the mixer)
+        if !self.planned && self.transition.mode != TransitionMode::Off {
+            if let (Some(ready), Some(next)) = (cur.feed.status.ready(), self.next.as_ref().filter(|n| n.held.is_none())) {
+                let heard = |place: f64| cur.tempo.heard((place - ready.start).max(0.0)) * f64::from(rate);
+                match next.follow {
+                    Follow::AsSet => {
+                        let plan = transition::plan(self.transition, ready.duration);
+                        if plan.fade > 0.0 {
+                            let at = heard(plan.start_at) as u64;
+                            let frames = (f64::from(plan.fade) * f64::from(rate)) as u32;
+                            self.planned = true;
+                            self.send(MixCmd::Crossfade { at, frames });
+                        }
+                    }
+                    Follow::Mix(mix) => {
+                        let at = heard(mix.leave).round() as u64;
+                        self.planned = true;
+                        self.send_mix(&mix, at, rate);
+                    }
+                    Follow::Gapless => {}
                 }
             }
         }
@@ -824,6 +1053,16 @@ impl Engine {
                 }
             }
         }
+    }
+
+    fn send_mix(&mut self, mix: &Mix, at: u64, rate: u32) {
+        let frames = |seconds: f64| (seconds * f64::from(rate)).round() as u32;
+        let repeat = mix.repeat.map(|repeat| (frames(repeat.every), repeat.level));
+        if let Some(out) = self.output.as_mut().filter(|_| repeat.is_some()) {
+            out.furnish();
+        }
+        let takeover = frames(mix.length * f64::from(mix.takeover.min(1.0)));
+        self.send(MixCmd::Overlap(Overlap { at, frames: frames(mix.length), takeover, old: mix.old, new: mix.new, repeat }));
     }
 
     /// Pass on what the decoders have measured. Before anything that can drop a deck: it goes with the deck.
@@ -876,7 +1115,8 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
     engine.collect(ev);
     match cmd {
         AudioCmd::Load { source, codec, track, play, quality, start_at, loudness } => engine.load(Request { source, codec, track, quality, loudness }, play, start_at),
-        AudioCmd::Preload { source, codec, track, quality, loudness } => engine.preload(Request { source, codec, track, quality, loudness }),
+        AudioCmd::Preload { source, codec, track, quality, loudness, follow } => engine.preload(Request { source, codec, track, quality, loudness }, follow),
+        AudioCmd::Refollow { track_id, follow } => engine.refollow(track_id, follow),
         AudioCmd::SetNormalize(mode) => {
             engine.normalize = mode;
             let normalize = engine.normalize;
@@ -893,13 +1133,24 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
                 engine.send(MixCmd::Level { id, level });
             }
         }
+        AudioCmd::ClearPreload if engine.entered => {}
         AudioCmd::ClearPreload => engine.unqueue(),
         AudioCmd::SetTransition(t) => {
             engine.transition = t;
-            if engine.planned {
+            let follow = engine.next.as_ref().map(|next| next.follow);
+            if engine.entered {
+                // it plays on
+            } else if matches!(follow, Some(Follow::Mix(_))) {
+                if t.mode != TransitionMode::Mix {
+                    engine.again(Follow::AsSet);
+                }
+            } else if engine.planned {
                 // a crossfade already planned is taken back; the next tick plans the new one
                 engine.send(MixCmd::Crossfade { at: u64::MAX, frames: 0 });
                 engine.planned = false;
+            }
+            if let Some(next) = engine.next.as_mut().filter(|next| next.follow == Follow::Gapless && t.mode != TransitionMode::Mix) {
+                next.follow = Follow::AsSet;
             }
         }
         AudioCmd::Pause => {
@@ -1156,10 +1407,10 @@ mod envelope_tests {
         let mut engine = engine();
         let [first, second, third] = [1.0, 2.0, 3.0].map(|secs| test_server(Arc::new(test_wav(44_100, secs)), true).0);
         engine.load(request(2, &second), true, 0.0);
-        let (mut fading, slot) = engine.deck(request(1, &first), 0.0, None);
+        let (mut fading, slot) = engine.deck(request(1, &first), 0.0, Tempo::SAME, None);
         fading.held = Some(slot);
         engine.fading.push(fading);
-        engine.preload(request(3, &third));
+        engine.preload(request(3, &third), Follow::AsSet);
         for deck in engine.fading.iter_mut().chain(&mut engine.cur).chain(&mut engine.next) {
             hear(deck);
         }
@@ -1183,12 +1434,12 @@ mod envelope_tests {
         assert_eq!(told(&events), [(7, 0.0, 500)]);
 
         hear(engine.cur.as_mut().unwrap());
-        engine.preload(request(8, &url));
+        engine.preload(request(8, &url), Follow::AsSet);
         hear(engine.next.as_mut().unwrap());
         handle(AudioCmd::ClearPreload, &mut engine, &tx);
         assert_eq!(told(&events), [(7, 2.0, 300), (8, 0.0, 500)]);
 
-        engine.preload(request(9, &url));
+        engine.preload(request(9, &url), Follow::AsSet);
         hear(engine.next.as_mut().unwrap());
         handle(AudioCmd::Stop, &mut engine, &tx);
         assert_eq!(told(&events), [(9, 0.0, 500)]);
@@ -1260,7 +1511,7 @@ mod envelope_tests {
         assert_eq!(next(&mut engine), [(false, false)], "a seek");
         assert_eq!(next(&mut engine), [(true, false)]);
         let (silent, ..) = test_silent_server(None);
-        engine.preload(request(8, &silent));
+        engine.preload(request(8, &silent), Follow::AsSet);
         assert_eq!(next(&mut engine), [(false, false)], "the next song");
         // the first jump in a stream that is being opened
         let opens = engine.next.as_mut().unwrap();
@@ -1298,7 +1549,7 @@ mod envelope_tests {
         handle(AudioCmd::Halt, &mut engine, &tx);
         assert_eq!(answers(&mut engine), [true]);
         assert!(answers(&mut engine).is_empty());
-        engine.preload(request(8, &silent));
+        engine.preload(request(8, &silent), Follow::AsSet);
         assert_eq!(answers(&mut engine), [false]);
         handle(AudioCmd::ClearPreload, &mut engine, &tx);
         assert_eq!(answers(&mut engine), [true]);
@@ -1547,7 +1798,7 @@ mod broken_stream_tests {
                     begins = begins.map(|begins| begins + length - f64::from(fade));
                     length = duration;
                     if let Some(next) = songs.next() {
-                        player.engine.preload(next);
+                        player.engine.preload(next, Follow::AsSet);
                     }
                 }
             }
@@ -1589,7 +1840,7 @@ mod broken_stream_tests {
     #[test]
     fn the_next_song_does_not_begin_by_itself_when_one_breaks_off() {
         let mut player = Player::a_second_in();
-        player.engine.preload(request(8, &good(5.0)));
+        player.engine.preload(request(8, &good(5.0)), Follow::AsSet);
         player.until("the mixer has it", |player| player.engine.next.as_ref().is_some_and(|next| next.held.is_none()));
         player.until_it_gives_up();
         assert_eq!(player.hear_on().0, ["lost at 3.0"]);
@@ -1656,7 +1907,7 @@ mod broken_stream_tests {
         }
         let mut player = Player::a_second_in();
         handle(AudioCmd::Pause, &mut player.engine, &player.tx);
-        player.engine.preload(request(8, TEST_NOBODY));
+        player.engine.preload(request(8, TEST_NOBODY), Follow::AsSet);
         assert_eq!(player.until_told(), ["no 8"]);
         assert!(player.engine.cur.is_some());
     }
@@ -1665,7 +1916,7 @@ mod broken_stream_tests {
     fn a_song_was_not_broken_off_by_the_one_that_follows() {
         let mut player = Player::new();
         player.engine.load(request(7, &good(1.0)), true, 0.0);
-        player.engine.preload(request(8, TEST_NOBODY));
+        player.engine.preload(request(8, TEST_NOBODY), Follow::AsSet);
         assert_eq!(player.until_told(), ["started 7"]);
         assert_eq!(player.hear_on().0, ["lost", "ended"]);
         player.stays_quiet();
@@ -1679,7 +1930,7 @@ mod broken_stream_tests {
         // half a second of it is left when the fade begins
         let url = test_broken_server(wav.len(), wav[..RATE as usize * 4 / 2 * 17].to_vec());
         player.engine.load(request(7, &url), true, 0.0);
-        player.engine.preload(request(8, &good(5.0)));
+        player.engine.preload(request(8, &good(5.0)), Follow::AsSet);
         assert_eq!(player.until_told(), ["started 7"]);
         player.until("the mixer has the next one", |player| player.engine.next.as_ref().is_some_and(|next| next.held.is_none()));
         assert_eq!(player.hear_on().0, ["started 8"]);
