@@ -88,11 +88,19 @@ pub struct Tempo {
 impl Tempo {
     pub const SAME: Self = Self { speed: 1.0, hold: 0.0, glide: 0.0 };
 
+    /// Speeds are kept between 0.5 and 2; what is not a number changes nothing.
+    pub fn limited(self) -> Self {
+        let speed = if self.speed.is_nan() { 1.0 } else { self.speed.clamp(0.5, 2.0) };
+        // `max` takes the other one for what is not a number
+        Self { speed, hold: self.hold.max(0.0), glide: self.glide.max(0.0) }
+    }
+
     pub fn at(&self, heard: f64) -> f64 {
-        if heard <= self.hold {
-            self.speed
-        } else if heard < self.hold + self.glide {
-            self.speed + (1.0 - self.speed) * (heard - self.hold) / self.glide
+        let Self { speed, hold, glide } = self.limited();
+        if heard <= hold {
+            speed
+        } else if heard < hold + glide {
+            speed + (1.0 - speed) * (heard - hold) / glide
         } else {
             1.0
         }
@@ -100,15 +108,31 @@ impl Tempo {
 
     /// Seconds of the song that have passed after `heard` seconds.
     pub fn passed(&self, heard: f64) -> f64 {
-        let held = self.speed * self.hold;
-        let end = self.hold + self.glide;
-        if heard <= self.hold {
-            self.speed * heard
+        let Self { speed, hold, glide } = self.limited();
+        let held = speed * hold;
+        let end = hold + glide;
+        if heard <= hold {
+            speed * heard
         } else if heard < end {
-            let gliding = heard - self.hold;
-            held + gliding * (self.speed + self.at(heard)) / 2.0
+            held + (heard - hold) * (speed + self.at(heard)) / 2.0
         } else {
-            held + self.glide * (self.speed + 1.0) / 2.0 + (heard - end)
+            held + glide * (speed + 1.0) / 2.0 + (heard - end)
+        }
+    }
+
+    /// The other way round: the seconds that are heard until `passed` seconds of the song have passed.
+    pub fn heard(&self, passed: f64) -> f64 {
+        let Self { speed, hold, glide } = self.limited();
+        let held = speed * hold;
+        let glided = glide * (speed + 1.0) / 2.0;
+        if passed <= held {
+            passed / speed
+        } else if passed < held + glided {
+            let rest = passed - held;
+            // the root in this form, as the usual one divides by zero at a speed of 1
+            hold + 2.0 * rest / (speed + (speed * speed + 2.0 * (1.0 - speed) / glide * rest).sqrt())
+        } else {
+            hold + glide + (passed - (held + glided))
         }
     }
 }
@@ -123,14 +147,12 @@ pub enum Kind {
     Crossfade,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the mixer plays it"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Repeat {
     pub every: f64,
     pub level: f32,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the engine plays it"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mix {
     pub kind: Kind,
@@ -149,7 +171,6 @@ pub struct Mix {
 }
 
 /// What the engine does at the end of the current song.
-#[cfg_attr(not(test), expect(dead_code, reason = "the app sends it with the next song"))]
 #[expect(clippy::large_enum_variant, reason = "Copy, because the output callback must not free it")]
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Follow {
@@ -157,6 +178,7 @@ pub enum Follow {
     #[default]
     AsSet,
     Gapless,
+    #[cfg_attr(not(test), expect(dead_code, reason = "the app chooses it"))]
     Mix(Mix),
 }
 
@@ -284,6 +306,43 @@ mod tests {
             assert!((tempo.passed(seam) - (0.92 * hold + glide * 0.96)).abs() < 1e-12, "{tempo:?}");
         }
         assert_eq!(Tempo::SAME.at(0.0), 1.0);
+    }
+
+    #[test]
+    fn a_place_in_a_song_is_heard_when_it_has_passed() {
+        for speed in [0.5, 0.92, 0.999_999, 1.0, 1.000_001, 1.08, 2.0] {
+            for (hold, glide) in [(0.0, 0.0), (0.0, 8.0), (5.0, 0.0), (15.9, 17.3), (1e9, 3.0), (2.0, 1e9), (f64::INFINITY, 0.0), (3.0, f64::INFINITY)] {
+                let tempo = Tempo { speed, hold, glide };
+                for heard in [0.0, 0.3, hold / 2.0, hold + glide / 3.0, hold + glide * 0.999, hold + glide + 40.0].into_iter().filter(|heard| heard.is_finite()) {
+                    let back = tempo.heard(tempo.passed(heard));
+                    assert!((back - heard).abs() <= 1e-9 * heard.max(1.0), "{tempo:?}: {back}, not {heard}");
+                }
+                for seam in [hold, hold + glide].into_iter().filter(|seam| seam.is_finite()) {
+                    let place = tempo.passed(seam);
+                    let [before, at, after] = [place - 1e-7, place, place + 1e-7].map(|place| tempo.heard(place));
+                    assert!((at - seam).abs() <= 1e-12 * seam.max(1.0), "{tempo:?}: {at}, not {seam}");
+                    assert!(before <= at && at <= after && after - before < 1e-6 * seam.max(1.0), "{tempo:?}: {before} {at} {after}");
+                }
+            }
+        }
+        for place in [0.0, 1.0 / 3.0, 7.1, 1e5] {
+            assert_eq!(Tempo::SAME.heard(place).to_bits(), f64::to_bits(place), "songs without a mix are counted as before");
+        }
+    }
+
+    #[test]
+    fn an_odd_tempo_is_the_one_it_is_limited_to() {
+        let (nan, endless) = (f64::NAN, f64::INFINITY);
+        for (speed, limited) in [(9.0, 2.0), (0.01, 0.5), (-1.0, 0.5), (endless, 2.0), (nan, 1.0), (1.08, 1.08)] {
+            let (odd, sensible) = (Tempo { speed, hold: 3.0, glide: 4.0 }, Tempo { speed: limited, hold: 3.0, glide: 4.0 });
+            assert_eq!(odd.limited(), sensible);
+            for x in [0.0, 2.0, 3.0, 5.0, 7.0, 9.0] {
+                assert_eq!([odd.at(x), odd.passed(x), odd.heard(x)], [sensible.at(x), sensible.passed(x), sensible.heard(x)], "{speed} at {x}");
+            }
+        }
+        for length in [nan, -5.0] {
+            assert_eq!(Tempo { speed: 1.1, hold: length, glide: length }.limited(), Tempo { speed: 1.1, hold: 0.0, glide: 0.0 });
+        }
     }
 
     #[test]

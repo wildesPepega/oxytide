@@ -38,11 +38,8 @@ pub struct Stretch {
 }
 
 impl Stretch {
-    /// Speeds are kept between 0.5 and 2.
     pub fn new(rate: u32, tempo: Tempo) -> Self {
-        let speed = if tempo.speed.is_nan() { 1.0 } else { tempo.speed.clamp(0.5, 2.0) };
-        // `max` takes the other one for what is not a number
-        let tempo = Tempo { speed, hold: tempo.hold.max(0.0), glide: tempo.glide.max(0.0) };
+        let tempo = tempo.limited();
         let rate = f64::from(rate.max(1));
         let frames = |seconds: f64| (seconds * rate).round() as usize;
         let step = frames(STEP).max(1);
@@ -61,7 +58,7 @@ impl Stretch {
             next: 0,
             last: ((end * rate).ceil() as usize / step).saturating_sub(1).max(1),
             ahead: ((tempo.passed(end) - end) * rate).round() as isize,
-            is_untouched: speed == 1.0 || end == 0.0,
+            is_untouched: tempo.speed == 1.0 || end == 0.0,
         }
     }
 

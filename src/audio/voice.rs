@@ -17,7 +17,7 @@ const FILTER_IN: f64 = 0.05;
 const FILTER_RAMPS: u64 = 4;
 /// Added before a filter: in silence its state would shrink to numbers a processor is slow with.
 const HUSH: f64 = 1e-25;
-const REPEATS: u64 = 3;
+pub const REPEATS: u64 = 3;
 
 /// Frames of the short ramp where a sound begins or ends.
 pub fn ramp(rate: u32) -> u64 {
@@ -39,7 +39,6 @@ pub struct Place {
     pub ramp: u64,
 }
 
-/// One deck's part in it.
 pub struct Part {
     pub side: Side,
     voice: Voice,
@@ -47,6 +46,8 @@ pub struct Part {
     goal: Values,
     /// Frames until the curves are read again.
     left: u64,
+    /// Frames until it is left out, and how many there were.
+    leaves: Option<(u64, u64)>,
     rate: u32,
     bass: [Filter; 2],
     high: [Filter; 2],
@@ -89,6 +90,7 @@ impl Part {
             now,
             goal: now,
             left: 0,
+            leaves: None,
             rate,
             bass: filters(FilterKind::LowCut, BASS),
             high: filters(FilterKind::LowCut, now.high_pass()),
@@ -103,7 +105,12 @@ impl Part {
 
     /// The overlap is over for it: from here on it would leave every sample as it is.
     pub fn is_over(&self, place: Place) -> bool {
-        self.side == Side::New && place.at >= place.frames + place.ramp && self.left == 0 && self.now == Values::PLAIN
+        matches!(self.leaves, Some((0, _))) || self.side == Side::New && place.at >= place.frames + place.ramp && self.left == 0 && self.now == Values::PLAIN
+    }
+
+    /// The deck goes back to its own sound within the short ramp, whatever the curves say.
+    pub fn leave(&mut self, ramp: u64) {
+        self.leaves = Some((ramp, ramp));
     }
 
     pub fn process(&mut self, frame: [f32; 2], place: Place) -> [f32; 2] {
@@ -129,6 +136,11 @@ impl Part {
             *sample = (x * volume) as f32;
         }
         self.glide();
+        if let Some((left, of)) = &mut self.leaves {
+            *left = left.saturating_sub(1);
+            let share = *left as f32 / *of as f32;
+            out = [0, 1].map(|channel| frame[channel] + (out[channel] - frame[channel]) * share);
+        }
         out
     }
 
