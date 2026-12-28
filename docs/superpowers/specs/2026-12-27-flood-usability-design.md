@@ -237,11 +237,16 @@ A group in `[main]` can say how high its rows are while the page is scrolled:
 ```toml
 [main.foot]
 rows          = ["22vh", "24", "48"]
-rows_scrolled = ["6vh",  "24", "48"]
+rows_scrolled = ["7vh",  "24", "48"]
 ```
 
-At 1440 × 900 the title row goes from 198 to 54 points. The page gets 144
-points, which is about three rows of a list. At 860 × 640 it gets 102 points.
+At 1440 × 900 the title row goes from 198 to 63 points. The page gets 135
+points, which is about three rows of a list. At 860 × 640 it gets 96 points.
+
+The title has a padding of 1vh at its top, so that a row of the list that is cut
+off does not end right above the small letters. With 6vh and no padding the
+letters are as large and the page gets 9 points more, but only about 7 points lie
+between the two.
 
 Rules:
 

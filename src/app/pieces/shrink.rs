@@ -238,8 +238,8 @@ pub(super) mod tests {
     use crate::ui;
 
     const REST: f32 = 198.0;
-    const HALF: f32 = 126.0;
-    const SMALL: f32 = 54.0;
+    const HALF: f32 = 130.5;
+    const SMALL: f32 = 63.0;
 
     fn at(offset: f32, most: f32) -> Option<Scrolled> {
         Some(Scrolled { offset, most })
@@ -745,6 +745,16 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn no_row_is_cut_off_right_above_the_small_title() {
+        for (window, least) in [(WINDOW, 15.0), (vec2(860.0, 640.0), 9.0)] {
+            let mut test = small(window, 40);
+            let drawn = test.frame(vec![]);
+            let gap = text(&test, &drawn, "Song 2").top() - place(&test, "content").bottom();
+            assert!(gap >= least, "{gap} at {window:?}");
+        }
+    }
+
+    #[test]
     fn the_small_title_keeps_its_click_and_its_drag() {
         let (test, asked) = watched_flood();
         let mut test = listed_in(test, 40);
@@ -811,7 +821,7 @@ pub(super) mod tests {
         assert!((title(&test) - 140.8).abs() < 0.01, "{}", title(&test));
         scroll(&mut test, 100.0);
         frames(&mut test, 64);
-        assert!((title(&test) - 38.4).abs() < 0.01, "{}", title(&test));
+        assert!((title(&test) - 44.8).abs() < 0.01, "{}", title(&test));
     }
 
     /// From one frame to the next, nothing about the title jumps: not where the scaled text takes over, nor where
@@ -830,7 +840,7 @@ pub(super) mod tests {
                 let row = place(&test, "title");
                 assert!(now.height() <= row.height() + 0.5, "{name}, {by}, {frame}: {now:?} in {row:?}");
                 assert!((now.left() - before.left()).abs() < 3.0, "{name}, {by}, {frame}: {now:?} after {before:?}");
-                // 144 points in 16 frames, 1.5 times as fast in the middle, and one step of 4 in the size.
+                // 135 points in 16 frames, 1.5 times as fast in the middle, and one step of 4 in the size.
                 assert!((now.height() - before.height()).abs() < 20.0, "{name}, {by}, {frame}: {now:?} after {before:?}");
                 before = now;
             }

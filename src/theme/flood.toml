@@ -65,7 +65,7 @@ click = "detail"
 drag = "seek"
 columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
 rows = ["22vh", "24", "48"]
-rows_scrolled = ["6vh", "24", "48"]
+rows_scrolled = ["7vh", "24", "48"]
 column_gap = "16"
 layout = """
 title  title  title title
@@ -76,6 +76,8 @@ artist status time  controls
 [main.title]
 font = "display"
 size = "fit"
+# Keeps a list that is cut off away from the letters.
+padding = ["1vh", "0", "0", "0"]
 
 [main.seek]
 style = "line"
