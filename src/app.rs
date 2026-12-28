@@ -3120,6 +3120,8 @@ impl App {
     fn hide_window(&mut self) {
         self.window_hidden = true;
         self.hidden_at = Instant::now();
+        // or the time in the tray counts as time it was read in
+        self.toast.take_if(|(message, _)| message == NEW_LOOK);
         let Some(ctx) = &self.egui_ctx else { return };
         if KEEP_HIDDEN_WINDOW {
             // a hidden app comes back with its window through the Dock, Spotlight and the Finder
@@ -3215,8 +3217,6 @@ impl App {
         self.egui_ctx = None;
         // its textures belong to this window; it comes back with the next one
         self.winamp = None;
-        // or the time in the tray counts as time it was read in
-        self.toast.take_if(|(message, _)| message == NEW_LOOK);
         self.textures.clear();
         self.blur_tex.clear();
         self.requested.clear();
@@ -5247,7 +5247,8 @@ impl App {
         let age = at.elapsed().as_secs_f32();
         let life = toast_life(message);
         if age > life {
-            if message == NEW_LOOK {
+            // `tell_new_look` had the sight of the frame before
+            if message == NEW_LOOK && self.sight != Sight::Hidden {
                 self.cfg.flood_noted = true;
                 self.touch();
             }
@@ -5421,7 +5422,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.follow_chosen_theme(ctx);
-        self.tell_new_look();
+        self.tell_new_look(ctx);
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
             self.tidy_flood(ctx);

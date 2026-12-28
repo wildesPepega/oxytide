@@ -17,6 +17,9 @@ use crate::theme::read::{flood, glass, Background};
 /// How many lines there can be about broken files and about the theme in use.
 const MOST_LINES: usize = 100;
 
+/// Seconds. A frame comes every 500 ms at the latest, and after a longer pause nobody knows what was to be seen.
+const NOTE_PAUSE: f32 = 2.0;
+
 impl App {
     /// The theme in use, also where the settings name none.
     pub(crate) fn theme_id(&self) -> &str {
@@ -100,13 +103,14 @@ impl App {
     }
 
     /// Puts the note up while it is owed and no other message is shown.
-    pub(super) fn tell_new_look(&mut self) {
+    pub(super) fn tell_new_look(&mut self, ctx: &egui::Context) {
         let is_up = self.toast.as_ref().is_some_and(|(message, _)| message == NEW_LOOK);
+        let was_away = ctx.input(|input| input.unstable_dt) > NOTE_PAUSE;
         if !self.owes_new_look() {
             if is_up {
                 self.toast = None;
             }
-        } else if self.toast.is_none() {
+        } else if self.toast.is_none() || is_up && was_away {
             self.toast(NEW_LOOK.to_owned());
         }
     }
@@ -873,15 +877,67 @@ mod tests {
         let mut test = updated(vec2(1440.0, 900.0));
         two_frames(&mut test);
         age(&mut test, 2.0);
-        test.reopen(|test| {
-            if let Some((_, at)) = &mut test.app.toast {
-                *at -= Duration::from_secs(3600);
-            }
-        });
+        // without the window here, so that no system is asked to hide one
+        test.app.egui_ctx = None;
+        test.app.hide_window();
+        assert_eq!(toast(&test), "", "it is not read in the tray");
+        test.reopen(|_| {});
         test.app.flooded.painter.set_state(State::Works);
         two_frames(&mut test);
         assert_eq!((toast(&test), test.app.cfg.flood_noted), (NEW_LOOK, false));
-        assert!(test.app.toast.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(5)));
+        assert!(age_of_message(&test) < 1.0);
+    }
+
+    fn age_of_message(test: &TestApp) -> f32 {
+        test.app.toast.as_ref().expect("there is no message").1.elapsed().as_secs_f32()
+    }
+
+    #[test]
+    fn the_note_is_not_read_while_no_frame_is_drawn() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        two_frames(&mut test);
+        // hidden and back again, and not one frame in between
+        test.app.window_hidden = true;
+        age(&mut test, 60.0);
+        test.app.window_hidden = false;
+        test.step = 3600.0;
+        test.frame(vec![]);
+        test.step = 0.1;
+        test.frame(vec![]);
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), (NEW_LOOK, false));
+        assert!(age_of_message(&test) < 1.0);
+
+        // a shorter absence gives it its whole time again, too
+        age(&mut test, 5.0);
+        test.step = 30.0;
+        test.frame(vec![]);
+        assert!(age_of_message(&test) < 1.0);
+    }
+
+    #[test]
+    fn the_note_is_not_read_when_its_time_ends_behind_another_window() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        two_frames(&mut test);
+        age(&mut test, 13.0);
+        // known first in the frame in which the time has run out
+        test.app.is_covered = Some(true);
+        test.frame(vec![]);
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), ("", false));
+    }
+
+    #[test]
+    fn the_note_ends_in_a_window_where_nothing_moves() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        test.app.playing = false;
+        test.step = 0.5;
+        two_frames(&mut test);
+        for _ in 0..25 {
+            if let Some((_, at)) = &mut test.app.toast {
+                *at -= Duration::from_millis(500);
+            }
+            test.frame(vec![]);
+        }
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), ("", true));
     }
 
     #[test]
