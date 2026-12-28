@@ -1,4 +1,9 @@
-//! Transitions between tracks: gapless playback or a fixed-length crossfade.
+//! Transitions between tracks: gapless playback, a fixed-length crossfade, or a mix made for the two songs.
+
+mod mix;
+
+#[expect(unused_imports, reason = "the app asks for the transition between its songs")]
+pub use mix::{key_of, mix, sung, Side};
 
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +46,8 @@ impl Curve {
 
     /// The first six points; places are put in order, what is not a number becomes 0.
     pub fn new(points: &[(f32, f32)]) -> Self {
-        let number = |x: f32| if x.is_finite() { x } else { 0.0 };
+        // `total_cmp` sorts -0.0 before 0.0, and adding 0.0 makes them one
+        let number = |x: f32| if x.is_finite() { x + 0.0 } else { 0.0 };
         let mut curve = Self { points: [(0.0, 0.0); 6], count: 0 };
         for (slot, &(place, value)) in curve.points.iter_mut().zip(points) {
             *slot = (number(place), number(value));
@@ -257,6 +263,8 @@ mod tests {
         assert_eq!([jump.at(0.499), jump.at(0.5), jump.at(0.501)], [0.0, 1.0, 1.0]);
         let at_the_start = Curve::new(&[(0.0, 1.0), (0.0, 0.0)]);
         assert_eq!([at_the_start.at(-0.1), at_the_start.at(0.0)], [1.0, 0.0]);
+        let negative_zero = Curve::new(&[(0.0, 1.0), (-0.0, 0.0)]);
+        assert_eq!([negative_zero.at(-0.1), negative_zero.at(0.0)], [1.0, 0.0]);
     }
 
     #[test]
@@ -307,8 +315,8 @@ mod tests {
                 tempo: Tempo::SAME,
             };
             let follow = Follow::Mix(mix);
-            assert_eq!(follow, follow);
             assert_ne!(follow, Follow::Gapless);
+            assert_ne!(follow, Follow::Mix(Mix { enter: 5.0, ..mix }));
         }
         assert_eq!(Follow::default(), Follow::AsSet);
     }

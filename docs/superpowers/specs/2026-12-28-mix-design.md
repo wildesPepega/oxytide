@@ -8,8 +8,8 @@ editor for transitions of one's own.
 Oxytide plays songs without a gap or fades one into the next over a fixed time.
 The fade knows nothing about the songs. It starts so many seconds before the end
 of the file, where many songs have already faded out, and into an intro that is
-quiet as well. For two songs of the user the six seconds
-of the fade are about 16 dB quieter than the song before.
+quiet as well. For two songs of the user the six seconds of the fade are about
+16 dB quieter than the song before.
 
 Mix picks the place, the length and the kind of the transition from the two
 songs. Spotify has something similar for playlists of one's own, with a
@@ -36,7 +36,7 @@ A transition is one of these:
 |---|---|---|
 | Blend | The beats lie on each other. Volume crosses slowly, the bass changes hands on one beat in the middle. | Tempo fits, keys fit |
 | Rise | The beats lie on each other. The old song loses its low end, the new one opens up. | Tempo fits, keys do not or are unknown |
-| Drop | The intro of the new song runs under the end of the old one. The old one stops on the beat with which the new one gets loud. | Tempo does not fit, the new song has a quiet intro of 3 to 20 s |
+| Drop | The intro of the new song runs under the end of the old one. The old one stops on the beat with which the new one gets loud. | Tempo does not fit, the new song has a beat at its beginning and a quiet intro of 3 to 20 s |
 | Echo | The old song stops on a beat and rings out, the new one starts. | Tempo does not fit, the old song has a steady beat at its end |
 | Crossfade | A crossfade of the length set for it, but before the old song has faded out. | No steady beat |
 
@@ -45,7 +45,8 @@ bars are 32 beats, the phrase that transitions of real DJ sets are counted in.
 
 Mix never leaves out more than 30 s at the end of a song or 20 s at the
 beginning. It keeps out of the singing: two voices do not overlap, and no line
-is cut off, as far as TIDAL's or LRCLIB's lyrics say when lines are sung.
+is cut off, as far as TIDAL's or LRCLIB's lyrics say when lines are sung. The
+crossfade is the last way out and does not look at the singing.
 
 There is no transition, and the next song follows without a gap:
 
@@ -120,7 +121,7 @@ Throwaway probe, 21 free songs with known tempo, then two songs of the user.
 The numbers come from few songs. Before the first pull request opens, 50 of the
 user's most played songs go through the analysis in the app, and the user
 listens to a selection. A wrong beat is worse than no beat: when in doubt,
-the choice falls to Drop or the crossfade.
+the choice falls to Echo or the crossfade.
 
 ## What others do
 

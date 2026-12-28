@@ -307,7 +307,8 @@ pub fn sung(lines: &[Line]) -> Vec<(f64, f64)>;
 1. No grid at the end of the old song (`tail < HAS_BEAT`): **Crossfade**.
 2. Both steady (`old.tail` and `new.head` ≥ `STEADY`) and tempo within 8 %, the new song's own, half or
    double: **Blend** if both keys are known and fit, else **Rise**.
-3. The new song's loud part begins 3 to 20 s after `sound_from`: **Drop**.
+3. The new song has a beat at its beginning (`head >= HAS_BEAT`), and its loud part begins 3 to 20 s after
+   `sound_from`: **Drop**.
 4. Else **Echo**.
 
 Keys fit if equal, relative (A minor and C major) or a fifth apart with the same scale.
