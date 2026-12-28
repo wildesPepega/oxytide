@@ -35,6 +35,8 @@ impl App {
         let t = ctx.animate_bool_with_time_and_easing(Id::new("drawer"), self.drawer.is_some(), SECONDS, egui::emath::easing::cubic_in_out);
         // Sliding out, it still shows what it did.
         self.drawer_content = self.drawer.or(self.drawer_content.filter(|what| t > 0.0 && has_content(what)));
+        let (pointer, scrolls) = ctx.input(|input| (input.pointer.latest_pos(), input.raw_scroll_delta != egui::Vec2::ZERO));
+        self.drawer_button = self.drawer_button.filter(|button| self.drawer.is_some() && !scrolls && pointer.is_none_or(|at| button.contains(at)));
         let Some(what) = self.drawer_content else { return };
 
         let is_open = self.drawer.is_some();
@@ -57,7 +59,10 @@ impl App {
             if is_open {
                 ui.interact(panel, ui.id().with("panel"), all);
             }
-            with_look(popup_look(), || self.drawer_panel(ui, panel, what)) || beside
+            let close = with_look(popup_look(), || self.drawer_panel(ui, panel, what));
+            // Or a second press on the button would hit what covers it, which can be the one that removes a song.
+            let again = self.drawer_button.is_some_and(|button| ui.interact(button, ui.id().with("button"), Sense::click()).clicked());
+            close || beside || again
         });
         if close.inner && is_open {
             self.drawer = None;
@@ -115,7 +120,7 @@ mod tests {
     use crate::model::{CreditGroup, Lyrics, SearchResults};
     use crate::net::Ev;
     use crate::theme::parts::{NavPart, Note};
-    use crate::theme::read::{has, read};
+    use crate::theme::read::{has, read, Design};
     use crate::theme::test_fonts::{largest, sized_boxes};
     use crate::transition::TransitionMode;
     use crate::ui::icons;
@@ -125,6 +130,8 @@ mod tests {
     const SMALLEST: &str = include_str!("../../theme/testdata/smallest.toml");
     const MORE: &str = icons::DOTS_THREE;
     const ALL_BUTTONS: &str = "[\"previous\", \"play\", \"next\", \"shuffle\", \"repeat\", \"like\", \"queue\", \"volume\"]";
+
+    const WINDOWS: [Vec2; 5] = [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(640.0, 400.0), vec2(480.0, 300.0)];
 
     fn with(design: &str, window: Vec2) -> TestApp {
         let mut test = TestApp::new(window);
@@ -643,7 +650,7 @@ mod tests {
 
     #[test]
     fn nothing_is_lost_in_flood() {
-        for window in [WINDOW, vec2(960.0, 600.0), vec2(700.0, 500.0), vec2(640.0, 400.0), vec2(480.0, 300.0)] {
+        for window in WINDOWS {
             assert_eq!(missed(|| flood(window)), [""; 0], "{window:?}");
             let mut test = flood(window);
             open_detail(&mut test);
@@ -1124,7 +1131,7 @@ mod tests {
             );
             test.app.now_open = detail;
             more(&mut test, "Queue");
-            assert_eq!((test.app.queue_open, test.app.drawer), (true, None), "{detail}");
+            assert_eq!((test.app.queue_open, test.app.drawer), if detail { (false, Some(Drawer::Queue)) } else { (true, None) }, "{detail}");
         }
     }
 
@@ -1598,7 +1605,7 @@ mod tests {
     #[test]
     fn the_queue_opens_in_the_main_view_if_that_has_room_for_it() {
         // The view, the window's height, and whether the queue has a place there.
-        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, true), (false, 200.0, false), (true, 200.0, false)] {
+        for (detail, height, has_place) in [(false, 900.0, true), (true, 900.0, false), (false, 200.0, false), (true, 200.0, false)] {
             let mut test = with(BOARD, vec2(1440.0, height));
             test.app.now_open = detail;
             choose(&mut test, icons::QUEUE);
@@ -1606,12 +1613,181 @@ mod tests {
         }
     }
 
+    /// [`BOARD`] with a queue in its detail view, but only in wide windows.
+    fn with_queue_in_wide_detail() -> String {
+        let layout = "head      cover\ntitle     cover\nfacts     cover\nlyrics    cover\ntransport transport\n";
+        let columns = "columns = [\"1fr\", \"clamp(200, 42%, 76vh)\"]";
+        let with_queue = layout.replace(" cover", " cover queue").replace("transport transport", "transport transport transport");
+        let narrow = format!("[[detail.narrow]]\nbelow = 900\n{columns}\nlayout = \"\"\"\n{layout}\"\"\"\n\n[detail.head]");
+        let (main, detail) = BOARD.split_once("[detail]").unwrap();
+        assert!(detail.contains(layout) && detail.contains(columns));
+        let detail = detail.replacen(layout, &with_queue, 1).replacen(columns, "columns = [\"1fr\", \"clamp(200, 42%, 76vh)\", \"auto\"]", 1);
+        format!("{main}[detail]{}", detail.replacen("[detail.head]", &narrow, 1))
+    }
+
     #[test]
-    fn the_queue_button_of_glass_does_what_it_did() {
+    fn the_queue_opens_where_the_detail_view_can_show_it() {
+        let in_wide = with_queue_in_wide_detail();
+        for (design, window, was_open) in [BOARD, &in_wide].into_iter().flat_map(|design| WINDOWS.into_iter().flat_map(move |window| [(design, window, false), (design, window, true)])) {
+            let has_place = design != BOARD && window.x >= 900.0;
+            let opened = |test: &TestApp| (test.app.queue_open, test.app.drawer);
+            let shown = || {
+                let mut test = with(design, window);
+                (test.app.now_open, test.app.queue_open) = (true, was_open);
+                settled(&mut test);
+                test
+            };
+            let what = format!("{window:?}, has a place: {has_place}, was open: {was_open}");
+
+            let mut test = shown();
+            more(&mut test, "Queue");
+            assert_eq!(opened(&test), if has_place { (!was_open, None) } else { (was_open, Some(Drawer::Queue)) }, "{what}");
+            if !has_place {
+                assert_eq!(settled(&mut test).texts("Next up").len(), 1, "{what}");
+                test.click(pos2(30.0, window.y - 30.0));
+                assert_eq!(opened(&test), (was_open, None), "{what}, a second press");
+            }
+
+            let mut test = shown();
+            test.app.join_silent_jam();
+            settings_menu(&mut test, if has_place { "Jam" } else { "Open the jam" });
+            assert_eq!(opened(&test), if has_place { (true, None) } else { (was_open, Some(Drawer::Jam)) }, "{what}");
+            assert!(test.app.jam_tab, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_queue_that_only_the_detail_view_has_opens_there() {
+        let with_both = with_queue_in_wide_detail();
+        let design = format!("{}[detail]{}", SMALLEST.split_once("[detail]").unwrap().0, with_both.split_once("[detail]").unwrap().1);
+        for (in_detail, was_open) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut test = with(&design, WINDOW);
+            (test.app.now_open, test.app.queue_open) = (in_detail, was_open);
+            settled(&mut test);
+            more(&mut test, "Queue");
+            assert_eq!((test.app.queue_open, test.app.drawer), if in_detail { (!was_open, None) } else { (was_open, Some(Drawer::Queue)) });
+            let is_shown = !in_detail || !was_open;
+            assert_eq!(settled(&mut test).texts("Next up").len(), usize::from(is_shown), "{in_detail}, {was_open}");
+        }
+    }
+
+    #[test]
+    fn after_a_scroll_a_click_in_the_drawer_is_for_the_song() {
+        for scrolls in [false, true] {
+            let mut test = with(BOARD, vec2(560.0, 600.0));
+            test.app.queue = (1..=40).map(song).collect();
+            test.app.now_open = true;
+            settled(&mut test);
+            let button = in_element(&mut test, "controls", icons::QUEUE).unwrap();
+            test.click(button);
+            settled(&mut test);
+            assert_eq!(test.app.drawer, Some(Drawer::Queue));
+            let before = test.app.queue_index;
+            if scrolls {
+                test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -200.0), modifiers: Modifiers::NONE }]);
+                settled(&mut test);
+            }
+            test.click(button);
+            settled(&mut test);
+            assert_eq!((test.app.drawer.is_some(), test.app.queue_index != before), (scrolls, scrolls));
+            assert_eq!(test.app.queue.len(), 40);
+        }
+    }
+
+    /// As a touch screen does it: there is no pointer before and after.
+    fn tap(test: &mut TestApp, at: Pos2) {
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        test.frame(vec![Event::PointerMoved(at), button(true)]);
+        test.frame(vec![button(false), Event::PointerGone]);
+        settled(test);
+    }
+
+    #[test]
+    fn a_second_tap_on_the_queue_button_closes_the_drawer_too() {
         let mut test = glass();
+        test.app.queue = (1..=40).map(song).collect();
         test.app.now_open = true;
-        choose(&mut test, icons::QUEUE);
-        assert_eq!((test.app.queue_open, test.app.drawer), (true, None));
+        let button = settled(&mut test).texts(icons::QUEUE).last().unwrap().center();
+        let playing = test.app.queue_index;
+        for drawer in [Some(Drawer::Queue), None, Some(Drawer::Queue)] {
+            tap(&mut test, button);
+            assert_eq!((test.app.drawer, test.app.queue.len(), test.app.queue_index), (drawer, 40, playing));
+        }
+        let other = only(&settled(&mut test), "Song 6").center();
+        tap(&mut test, other);
+        assert_eq!((test.app.drawer, test.app.queue.len(), test.app.queue_index), (Some(Drawer::Queue), 40, 5));
+    }
+
+    #[test]
+    fn a_second_press_on_the_queue_button_closes_the_drawer() {
+        let mut test = with(BOARD, WINDOW);
+        test.app.now_open = true;
+        settled(&mut test);
+        let button = in_element(&mut test, "controls", icons::QUEUE).unwrap();
+        for drawer in [Some(Drawer::Queue), None, Some(Drawer::Queue)] {
+            test.click(button);
+            settled(&mut test);
+            assert_eq!((test.app.queue_open, test.app.drawer, test.app.now_open), (false, drawer, true));
+        }
+    }
+
+    #[test]
+    fn the_queue_opens_in_the_view_that_comes() {
+        for opens in [true, false] {
+            let mut test = with(BOARD, WINDOW);
+            test.app.now_open = !opens;
+            settled(&mut test);
+            test.app.now_open = opens;
+            for want in [super::super::Want::Queue, super::super::Want::Jam] {
+                (test.app.queue_open, test.app.drawer) = (false, None);
+                test.app.wants.push(want);
+                test.app.carry_out_wants();
+                assert_eq!((test.app.queue_open, test.app.drawer.is_some()), (!opens, opens));
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_opens_the_queue_where_the_detail_view_can_show_it() {
+        let mut test = with(BOARD, WINDOW);
+        test.app.now_open = true;
+        settled(&mut test);
+        let button = in_element(&mut test, "controls", icons::QUEUE).unwrap();
+        let is_there = (0..100).any(|_| {
+            key(&mut test, Key::Tab, Modifiers::NONE);
+            let focus = test.ctx.memory(|memory| memory.focused());
+            focus.and_then(|id| test.ctx.read_response(id)).is_some_and(|resp| resp.rect.contains(button) && resp.rect.width() < 60.0)
+        });
+        assert!(is_there);
+        key(&mut test, Key::Enter, Modifiers::NONE);
+        assert_eq!((test.app.queue_open, test.app.drawer), (false, Some(Drawer::Queue)));
+    }
+
+    #[test]
+    fn the_queue_of_glass_opens_in_the_main_view_and_in_a_drawer_over_the_detail_view() {
+        let of_format_1 = crate::theme::old::parse("midnight", include_str!("../../../examples/themes/midnight.toml")).unwrap();
+        for design in [Design::clone(crate::theme::read::glass()), Design::with_old_colors(of_format_1)] {
+            for was_open in [false, true] {
+                let mut test = TestApp::new(WINDOW);
+                test.pick(design.clone());
+                test.app.queue = (1..=40).map(song).collect();
+                test.app.queue_open = was_open;
+                for is_open in [!was_open, was_open] {
+                    choose(&mut test, icons::QUEUE);
+                    assert_eq!((test.app.queue_open, test.app.drawer), (is_open, None));
+                }
+                test.app.now_open = true;
+                let button = settled(&mut test).texts(icons::QUEUE).last().unwrap().center();
+                let playing = test.app.queue_index;
+                // The drawer covers the button with a song.
+                for drawer in [Some(Drawer::Queue), None, Some(Drawer::Queue)] {
+                    test.click(button);
+                    settled(&mut test);
+                    assert_eq!((test.app.queue.len(), test.app.queue_index), (40, playing));
+                    assert_eq!((test.app.queue_open, test.app.drawer, test.app.now_open), (was_open, drawer, true));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1649,7 +1825,7 @@ mod tests {
             assert_eq!((test.app.drawer, test.app.now_open), (Some(Drawer::Text), in_detail));
 
             let test = shown("rows = [\"40\", \"1fr\", \"60\"]\nlayout = \"\"\"\ntabs\nlyrics\ncontrols\n\"\"\"");
-            assert_eq!(test.app.rects.missing.of_the_views(), [false; 5], "{in_detail}");
+            assert_eq!(test.app.rects.missing.of_the_views(), [false, false, false, true, false, false], "{in_detail}, only the queue");
         }
     }
 
