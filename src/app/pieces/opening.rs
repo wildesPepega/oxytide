@@ -562,6 +562,24 @@ mod tests {
     }
 
     #[test]
+    fn the_seek_line_does_not_see_a_pointer_on_the_picture_over_it() {
+        let mut test = open();
+        let pointer = pos2(60.0, 821.0);
+        test.frame(vec![Event::PointerMoved(pointer)]);
+        press_f(&mut test);
+        let mut seen = [0, 0];
+        for _ in 0..120 {
+            let is_covered = test.app.stage.opening.covers(pointer);
+            if let Some(line) = &test.app.seek_line {
+                seen[usize::from(is_covered)] += 1;
+                assert_eq!((line.handle.is_some(), line.mark.is_some()), (!is_covered, !is_covered), "after {seen:?} frames");
+            }
+            test.frame(vec![]);
+        }
+        assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+    }
+
+    #[test]
     fn the_keyboard_sets_off_nothing_that_is_covered() {
         let mut test = open();
         halfway(&mut test, 0.6);

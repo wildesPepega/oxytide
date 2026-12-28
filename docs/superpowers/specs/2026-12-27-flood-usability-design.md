@@ -109,7 +109,8 @@ away from the edges of the window.
 ### Clicks, drags and cursors
 
 - A click on the line jumps to that place when the button is let go. It does
-  not open the full-screen player.
+  not open the full-screen player. It jumps however long the button was held.
+- A right click on the line opens the menu of the song, as beside it.
 - A click on a free spot beside the line still does what the area says. In
   Flood it opens the full-screen player.
 - A drag that starts on the line takes the place under the pointer: the handle
