@@ -358,10 +358,13 @@ long as before.
 
 In a row that is too narrow, buttons go into the "…" menu from the end. This
 one is the last, so it goes first, and stands there as "Full-screen player".
-All nine fit from 782 points of width. Below that the "…" button takes the room
-of one, so the queue goes with it. Before, eight buttons fit from 701 points.
-In a detail view the entry is called "Minimize". The free spots of the lower
-part open the player in any case.
+In a detail view the entry is called "Minimize".
+
+The button must not cost another one its place. Where a click on an area opens
+the full-screen player anyway, as in Flood, and the others fit without it, it
+is left out and there is no "…" for it. So all nine show from 782 points of
+width, the eight others from 701 points as before, and below that the "…" menu
+has this one too. Without such an area it always goes into the menu.
 
 A theme without the button gets no new entry in its "…" menu. That menu lists
 the buttons a theme left out. This one is not counted among them, because the

@@ -290,12 +290,12 @@ impl App {
         }
         let (area, window) = (ui.max_rect(), ui.ctx().screen_rect().size());
         let wall = |placed: &[Placed]| Covered::find(area, window, drawing, placed).map(|wall| (wall.area, wall.inside));
-        let of_song = (std::mem::take(&mut self.rects.missing), std::mem::take(&mut self.rects.extras));
+        let of_song = (std::mem::take(&mut self.rects.missing), std::mem::take(&mut self.rects.extras), self.rects.area_opens_detail);
         let named = self.arrange_with_menu(ui, drawing);
         if wall(&named) == wall(&placed) {
             return named;
         }
-        (self.rects.missing, self.rects.extras) = of_song;
+        (self.rects.missing, self.rects.extras, self.rects.area_opens_detail) = of_song;
         placed
     }
 

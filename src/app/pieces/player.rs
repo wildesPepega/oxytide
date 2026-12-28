@@ -1251,28 +1251,104 @@ pub(super) mod tests {
         assert!(!frames(&mut test, 1).contains(icons::DOTS_THREE));
     }
 
+    /// Where the icons of the `controls` are.
+    fn icons_in_controls(test: &mut TestApp) -> Vec<(&'static str, Option<Rect>)> {
+        let drawn = frames(test, 5);
+        let row = place(test, "controls");
+        let all = [
+            icons::SHUFFLE, icons::SKIP_BACK, icons::PAUSE, icons::SKIP_FORWARD, icons::REPEAT, icons::HEART, icons::SPEAKER_HIGH, icons::QUEUE, icons::DOTS_THREE, GROW,
+        ];
+        all.map(|icon| (icon, drawn.texts(icon).into_iter().find(|at| row.contains(at.center())))).to_vec()
+    }
+
     #[test]
-    fn the_button_goes_into_the_menu_first() {
-        let mut width = 1440.0;
-        loop {
-            let mut test = flood(vec2(width, 900.0));
-            let drawn = frames(&mut test, 5);
-            let row = place(&test, "controls");
-            let is_there = |icon: &str| drawn.texts(icon).iter().any(|at| row.contains(at.center()));
-            if !is_there(icons::DOTS_THREE) {
-                assert!(is_there(GROW), "{width}");
-                width -= 20.0;
-                continue;
+    fn the_button_costs_no_other_button_its_place() {
+        let text = include_str!("../../theme/flood.toml");
+        let without = text.replace(", \"detail\"]", "]");
+        assert_ne!(text, without);
+        for width in (640..=900).step_by(20).chain([700, 701, 781, 782]) {
+            let [with, without] = [text, &without].map(|text| {
+                let mut test = TestApp::new(vec2(width as f32, 900.0));
+                test.pick(read(text).unwrap());
+                test.wait_for_fonts();
+                icons_in_controls(&mut test)
+            });
+            let [names, others] = [&with, &without].map(|all| all[..9].iter().map(|(icon, at)| (*icon, at.is_some())).collect::<Vec<_>>());
+            assert_eq!(names, others, "{width}");
+            assert_eq!(with[9].1.is_some(), width >= 782, "{width}");
+            if width < 782 {
+                assert_eq!(with, without, "{width}");
             }
-            assert!(!is_there(GROW) && is_there(icons::SPEAKER_HIGH), "{width}");
+        }
+    }
+
+    #[test]
+    fn the_button_is_in_a_menu_that_is_there_anyway() {
+        let mut test = flood(vec2(700.0, 900.0));
+        let more = in_controls(&mut test, icons::DOTS_THREE).center();
+        test.click(more);
+        let menu = frames(&mut test, 5);
+        let entry = menu.containing("Full-screen player");
+        assert_eq!(entry.len(), 1);
+        test.click(entry[0].center());
+        assert!(test.app.now_open);
+    }
+
+    #[test]
+    fn beside_a_menu_for_something_else_the_button_is_in_it() {
+        for buttons in ["\"play\", \"next\", \"detail\"", "\"play\", \"detail\", \"next\""] {
+            // All three would fit, but not with the "…" for the buttons that the theme lacks.
+            let mut test = themed(&format!(
+                "columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n\
+                 [main.bar]\nclick = \"detail\"\ncolumns = [\"1fr\", \"126\"]\nrows = [\"1fr\"]\nlayout = \"title controls\"\n\
+                 [main.controls]\nstyle = \"plain\"\nbuttons = [{buttons}]"
+            ));
+            let there = icons_in_controls(&mut test);
+            let is_there = |icon: &str| there.iter().any(|(own, at)| *own == icon && at.is_some());
+            assert_eq!([icons::SKIP_FORWARD, GROW, icons::DOTS_THREE].map(is_there), [true, false, true], "{buttons}");
             let more = in_controls(&mut test, icons::DOTS_THREE).center();
             test.click(more);
-            let menu = frames(&mut test, 5);
-            let entry = menu.containing("Full-screen player");
-            assert_eq!(entry.len(), 1, "{width}");
-            test.click(entry[0].center());
-            assert!(test.app.now_open, "{width}");
-            break;
+            assert_eq!(frames(&mut test, 5).containing("Full-screen player").len(), 1, "{buttons}");
+        }
+    }
+
+    #[test]
+    fn a_row_without_the_button_is_as_wide_as_if_it_had_none() {
+        let [with, without] = [", \"detail\"", ""].map(|detail| {
+            let mut test = themed(&format!(
+                "columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\ncontrols-rest\nbar\nsettings\n\"\"\"\n\
+                 [main.bar]\nclick = \"detail\"\ncolumns = [\"1fr\", \"110\"]\nrows = [\"1fr\"]\nlayout = \"title side\"\n\
+                 [main.side]\ncolumns = [\"auto\", \"1fr\"]\nrows = [\"1fr\"]\nlayout = \"controls .\"\n\
+                 [main.controls]\nbuttons = [\"play\", \"like\"{detail}]\n\
+                 [main.controls-rest]\nclick = \"none\"\nbuttons = [\"shuffle\", \"previous\", \"play\", \"next\", \"repeat\", \"like\", \"volume\", \"queue\"]"
+            ));
+            (icons_in_controls(&mut test), place(&test, "controls"))
+        });
+        assert_eq!(with, without);
+        assert!(with.0.iter().any(|(icon, at)| *icon == icons::HEART && at.is_some()));
+    }
+
+    #[test]
+    fn only_a_click_on_an_area_makes_the_button_unnecessary() {
+        for (click, is_left_out) in [("detail", true), ("none", false), ("play", false)] {
+            for buttons in ["\"play\", \"next\", \"detail\"", "\"play\", \"detail\", \"next\""] {
+                // The other row has what this one lacks, so that nothing else needs the menu.
+                let mut test = themed(&format!(
+                    "columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\ncontrols-rest\nbar\nsettings\n\"\"\"\n\
+                     [main.bar]\nclick = \"{click}\"\ncolumns = [\"1fr\", \"84\"]\nrows = [\"1fr\"]\nlayout = \"title controls\"\n\
+                     [main.controls]\nstyle = \"plain\"\nbuttons = [{buttons}]\n\
+                     [main.controls-rest]\nclick = \"none\"\nbuttons = [\"shuffle\", \"previous\", \"play\", \"next\", \"repeat\", \"like\", \"volume\", \"queue\"]"
+                ));
+                let there = icons_in_controls(&mut test);
+                let is_there = |icon: &str| there.iter().any(|(own, at)| *own == icon && at.is_some());
+                let expected = [true, is_left_out, false, !is_left_out];
+                assert_eq!([icons::PAUSE, icons::SKIP_FORWARD, GROW, icons::DOTS_THREE].map(is_there), expected, "{click}, {buttons}");
+                if !is_left_out {
+                    let more = in_controls(&mut test, icons::DOTS_THREE).center();
+                    test.click(more);
+                    assert_eq!(frames(&mut test, 5).containing("Full-screen player").len(), 1, "{click}, {buttons}");
+                }
+            }
         }
     }
 

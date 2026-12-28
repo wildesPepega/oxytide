@@ -97,6 +97,8 @@ pub struct PieceRects {
     /// The view has a search field of its own, with enough room.
     has_search: bool,
     extras: Extras,
+    /// So the button for it can be left out where that spares the other ones a "…" menu.
+    area_opens_detail: bool,
     /// A "…" menu is open.
     pub menu_open: bool,
     /// The page and the play button, inside their padding.

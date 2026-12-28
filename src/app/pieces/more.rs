@@ -123,6 +123,10 @@ pub struct ButtonRow {
 }
 
 impl ButtonRow {
+    fn lacks_room_with_detail(&self) -> bool {
+        !self.hidden.is_empty() && self.shown.iter().chain(&self.hidden).any(|button| *button == Button::Detail)
+    }
+
     /// The room before "…".
     pub fn menu_gap(&self) -> f32 {
         self.shown.last().map_or(0.0, |last| gap(self.style, *last, Button::Queue))
@@ -137,6 +141,13 @@ impl App {
             self.row_width(ui, row) + slider <= room + HAIR
         };
         let mut row = ButtonRow { shown: buttons.to_vec(), hidden: Vec::new(), has_menu: has_extras, style };
+        if self.rects.area_opens_detail && !fits(&row) {
+            let (hidden, shown) = buttons.iter().partition(|button| **button == Button::Detail);
+            let others = ButtonRow { shown, hidden, has_menu: has_extras, style };
+            if fits(&others) {
+                return others;
+            }
+        }
         while !fits(&row) {
             let Some(last) = row.shown.iter().rposition(|button| *button != Button::Play) else {
                 row.has_menu = false;
@@ -151,7 +162,13 @@ impl App {
     /// Draws as many elements as it takes to find `controls` with room for what is left out.
     pub(super) fn arrange_with_menu<'d>(&mut self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
         self.rects.extras = Extras::None;
-        let placed = self.arranged(ui, drawing);
+        self.rects.area_opens_detail = false;
+        let mut placed = self.arranged(ui, drawing);
+        let lacks_room = self.rows(ui, &placed).any(|(_, row)| row.lacks_room_with_detail());
+        self.rects.area_opens_detail = !self.draws_detail() && opens_detail(drawing, &placed, None);
+        if self.rects.area_opens_detail && lacks_room {
+            placed = self.arranged(ui, drawing);
+        }
         // the menu does not change it
         let mut queue_has_level = None;
         self.rects.missing = self.find_missing(ui, drawing, &placed, &mut queue_has_level);
@@ -290,10 +307,10 @@ impl App {
     }
 
     pub(super) fn estimating<R>(&mut self, look: impl FnOnce(&mut Self) -> R) -> R {
-        // The name in it is one of another view.
-        let extras = std::mem::take(&mut self.rects.extras);
+        // They are about another view.
+        let of_view = (std::mem::take(&mut self.rects.extras), std::mem::take(&mut self.rects.area_opens_detail));
         let answer = look(self);
-        self.rects.extras = extras;
+        (self.rects.extras, self.rects.area_opens_detail) = of_view;
         answer
     }
 

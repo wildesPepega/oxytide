@@ -260,7 +260,7 @@ The options and their values:
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
 | `status` | `show` | A list of `"quality"`, `"rate"`, `"crossfade"` and `"jam"`, in the order you want. `"rate"` is the sample rate of the song, and after an arrow the one Oxytide converts it to, if it does. | `["crossfade", "jam"]` |
-| `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"`, `"queue"` and `"detail"`, in the order you want. `"detail"` opens the full-screen player, and closes it in `[detail]`. Without room for all of them, the last ones go into the "…" menu. | `["shuffle", "previous", "play", "next", "repeat"]` |
+| `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"`, `"queue"` and `"detail"`, in the order you want. `"detail"` opens the full-screen player, and closes it in `[detail]`. Without room for all of them, the last ones go into the "…" menu. `"detail"` is left out instead if all others fit without it and a click on an area with `click = "detail"` opens the full-screen player. | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
 | `seek` | `style` | `"bar"`: the bar with its two times. `"line"`: a thin line across the whole window, see [The flood](#the-flood). | `"bar"` |
 | `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
@@ -560,7 +560,7 @@ The timeline has three zoom levels:
 - On *Song* and *Lyrics* a click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
 - The keys are the same as everywhere. Esc or F closes the view, and no key picks a level.
 - *Settings* in the "…" menu leads to the settings, Home, *Playlists*, *Mixes* and *Search*. In windows narrower than 900 points, *Full lyrics* and *Credits* are in that menu too, and below 640 the artist is left out.
-- To open the view, click the button with the two arrows, the player at the bottom or the cover, or press F. In windows narrower than 782 points the button is *Full-screen player* in the "…" menu. The close button, Esc and F close it, also while it is still opening.
+- To open the view, click the button with the two arrows, the player at the bottom or the cover, or press F. Windows narrower than 782 points have no room for the button. Below 701 points there is a "…" menu, and it has *Full-screen player* in it. The close button, Esc and F close it, also while it is still opening.
 
 With *Motion* set to *Calm* in the settings, the front is straight, the blocks of the relief stay low and do not sway, and the waveform does not jump with the beat. The cover still turns with the mouse, the timeline still runs, and the view still opens from the front.
 
@@ -621,7 +621,7 @@ A design does not need a place for everything. The functions that it leaves out,
 | `levels`, if it has no room | The mouse wheel over the `timeline` |
 | `close` | A tile in the top right corner |
 | `seek` | A `timeline` seeks too. The left and right arrow keys move 10 seconds. Dragging works in areas with `drag = "seek"`. |
-| A button of `controls` | In the "…" menu. `"detail"` is there only if nothing else opens the detail view, or if it is in `buttons` and has no room. |
+| A button of `controls` | In the "…" menu. `"detail"` is there only if nothing else opens the detail view, or if it is in `buttons` and has no room in a row with that menu. |
 | Anything that opens the detail view | *Full-screen player* in the "…" menu, or the key F |
 | The song with its menu | *Song* in the "…" menu |
 
