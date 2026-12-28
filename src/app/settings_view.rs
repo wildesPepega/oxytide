@@ -221,10 +221,10 @@ impl App {
         section(ui, "Between songs", |ui| {
             let before = (self.cfg.transition, self.cfg.crossfade_secs);
             let modes = [(TransitionMode::Off, "Gapless"), (TransitionMode::Crossfade, "Crossfade")];
-            let chosen = modes.iter().position(|(m, _)| *m == self.cfg.transition).unwrap_or(0);
+            let chosen = usize::from(self.cfg.transition != TransitionMode::Off);
             let help = match self.cfg.transition {
                 TransitionMode::Off => "The next song starts without a pause as soon as the current one ends.",
-                TransitionMode::Crossfade => "The last seconds of a song fade into the next one.",
+                TransitionMode::Crossfade | TransitionMode::Mix => "The last seconds of a song fade into the next one.",
             };
             if let Some(i) = row_below(ui, "Transition", help, |ui| ui::segmented(ui, egui::Id::new("transition"), &modes.map(|(_, l)| l), chosen)) {
                 self.cfg.transition = modes[i].0;

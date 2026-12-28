@@ -159,6 +159,9 @@ fn catalog() -> &'static Catalog {
                             image_id: None,
                             explicit: Some(track_id.is_multiple_of(7)),
                             url: None,
+                            bpm: None,
+                            key: None,
+                            key_scale: None,
                         }
                     })
                     .collect();

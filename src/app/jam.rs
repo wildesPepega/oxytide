@@ -324,6 +324,10 @@ impl App {
                 state.counter += 1;
                 // the stream address is the own account's business
                 t.url = None;
+                // a jam has no transitions, and its wire format stays as it is
+                t.bpm = None;
+                t.key = None;
+                t.key_scale = None;
                 (state.counter, t)
             })
             .collect()
@@ -1281,6 +1285,16 @@ pub(super) mod tests {
         assert_eq!((entries.len(), entries[0].0), (20, entry.1), "it plays from the first song it adds");
         let order: Vec<u64> = entries.iter().map(|(_, track)| track.id).collect();
         assert!(!order.is_sorted(), "{order:?}");
+    }
+
+    #[test]
+    fn tempo_and_key_do_not_travel_into_a_jam() {
+        let (mut test, mut ops) = in_jam(3);
+        let known = Track { bpm: Some(111.0), key: Some("D".into()), key_scale: Some("MAJOR".into()), ..song(9) };
+        test.app.jam_insert(vec![known], false);
+        let asked = ops();
+        let [Op::Add { entries, .. }] = &asked[..] else { panic!("{asked:?}") };
+        assert_eq!(serde_json::to_string(&entries[0].1).unwrap(), serde_json::to_string(&song(9)).unwrap());
     }
 
     #[test]
