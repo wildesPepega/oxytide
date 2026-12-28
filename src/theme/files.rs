@@ -349,7 +349,6 @@ fn builtin(id: &str) -> Option<&'static Arc<Design>> {
     }
 }
 
-/// The id that `id` stands for: Flood where nothing is chosen.
 pub fn chosen(id: &str) -> &str {
     if id.is_empty() { FLOOD } else { id }
 }

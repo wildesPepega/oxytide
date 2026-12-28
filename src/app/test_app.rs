@@ -91,7 +91,7 @@ pub struct TestApp {
     looked: Instant,
     /// Goes away with the app.
     _downloads: Folder,
-    /// As long, so that a font from it can be read again.
+    /// Kept as long as the app, or a font that is picked a second time would not be there.
     font_folder: Option<Folder>,
 }
 

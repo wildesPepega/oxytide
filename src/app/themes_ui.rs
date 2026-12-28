@@ -21,7 +21,6 @@ const MOST_LINES: usize = 100;
 const NOTE_PAUSE: f32 = 2.0;
 
 impl App {
-    /// The theme in use, also where the settings name none.
     pub(crate) fn theme_id(&self) -> &str {
         files::chosen(&self.cfg.theme)
     }
@@ -102,7 +101,6 @@ impl App {
             && self.flooded.painter.state() == State::Works
     }
 
-    /// Puts the note up while it is owed and no other message is shown.
     pub(super) fn tell_new_look(&mut self, ctx: &egui::Context) {
         let is_up = self.toast.as_ref().is_some_and(|(message, _)| message == NEW_LOOK);
         let was_away = ctx.input(|input| input.unstable_dt) > NOTE_PAUSE;
