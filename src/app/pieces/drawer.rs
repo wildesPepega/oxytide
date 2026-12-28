@@ -108,6 +108,7 @@ fn drawer_header(ui: &mut Ui, title: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::epaint::text::Glyph;
     use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::tests::{flood, glass, only, themed, WINDOW};
@@ -738,6 +739,34 @@ mod tests {
         };
         let lost: Vec<String> = examples().iter().flat_map(lost).collect();
         assert!(lost.is_empty(), "{}", lost.join("\n"));
+    }
+
+    #[test]
+    fn the_examples_show_the_title_of_the_song() {
+        const TITLE: &str = "Midnight Skyline";
+        for name in ["sidecar", "songbook", "marquee"] {
+            let text = examples().into_iter().find(|(file, _)| *file == format!("{name}.toml")).unwrap().1;
+            for (window, in_detail) in WINDOWS.into_iter().flat_map(|window| [(window, false), (window, true)]) {
+                // The page takes all of this one.
+                if name == "marquee" && window.x < 760.0 && !in_detail {
+                    continue;
+                }
+                let mut test = with(&text, window);
+                test.app.current.as_mut().unwrap().title = TITLE.into();
+                test.app.now_open = in_detail;
+                let drawn = settled(&mut test);
+                let title = test.app.rects.places.iter().find(|(own, _)| own.starts_with("title")).unwrap().1;
+                let letters = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    Shape::Text(shape) if shape.galley.text() == TITLE && title.contains(shape.visual_bounding_rect().center()) => {
+                        let is_seen = |glyph: &Glyph| TITLE.contains(glyph.chr) && clipped.clip_rect.contains(shape.pos + glyph.logical_rect().center().to_vec2());
+                        Some(shape.galley.rows.iter().flat_map(|row| &row.glyphs).filter(|glyph| is_seen(glyph)).count())
+                    }
+                    _ => None,
+                });
+                let letters = letters.max().unwrap_or(0);
+                assert!(letters >= 8, "{name} {window:?}, detail view: {in_detail}: {letters} letters");
+            }
+        }
     }
 
     #[test]

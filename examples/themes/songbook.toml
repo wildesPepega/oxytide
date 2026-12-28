@@ -1,0 +1,188 @@
+format = 2
+name = "Songbook"
+author = "oxytide"
+description = "Light paper in the colours of the cover, with the lyrics beside the page."
+
+[colors]
+source = "cover"
+recipe = "duo"
+# In a light theme "dark" is the paper and "light" the ink. That order also keeps the theme light with the colours
+# of a cover. The three themselves are for grey covers, for when nothing plays, and for when "Match the interface to
+# the cover" is off.
+dark = "#f4f1ea"
+mid = "#8a6f4d"
+light = "#14110d"
+accent = "mid"
+
+[fonts]
+text = { family = "Onest", weight = 400 }
+strong = { family = "Onest", weight = 600 }
+display = { family = "Onest", weight = 700 }
+
+[shape]
+radius = 4
+gap = 0
+border = 0
+
+[main]
+background = "dark"
+columns = ["auto", "1fr", "clamp(260, 32%, 460)"]
+rows = ["60", "1fr", "76"]
+layout = """
+nav top     top
+nav content lyrics
+bar bar     bar
+"""
+
+[main.nav]
+background = "card"
+padding = [12, 8]
+
+[main.top]
+padding = [8, 24]
+columns = ["1fr", "44"]
+column_gap = 8
+rows = ["1fr"]
+layout = "search settings"
+
+[main.tools]
+padding = [8, 24]
+columns = ["44", "1fr", "44"]
+column_gap = 8
+rows = ["1fr"]
+layout = "home search settings"
+
+[main.content]
+size = 30
+padding = [4, 24, 0, 24]
+
+[main.lyrics]
+style = "column"
+background = "card"
+padding = [16, 20]
+
+[main.bar]
+background = "card_hover"
+click = "detail"
+drag = "seek"
+padding = [10, 20]
+columns = ["56", "clamp(140, 22%, 320)", "1fr", "clamp(156, 26%, 420)"]
+column_gap = 16
+rows = ["1fr"]
+layout = "cover words controls seek"
+
+[main.words]
+columns = ["1fr"]
+rows = ["auto", "auto"]
+valign = "center"
+layout = """
+title
+artist
+"""
+
+[main.title]
+size = 16
+
+[main.controls]
+align = "end"
+buttons = ["previous", "play", "next", "queue", "like", "shuffle", "repeat", "volume"]
+
+[[main.narrow]]
+below = 900
+columns = ["1fr"]
+rows = ["60", "1fr", "76"]
+layout = """
+tools
+content
+bar
+"""
+
+[[main.narrow]]
+below = 640
+columns = ["1fr"]
+rows = ["60", "1fr", "64"]
+layout = """
+tools
+content
+bar-small
+"""
+
+[main.bar-small]
+background = "card_hover"
+click = "detail"
+drag = "seek"
+padding = [8, 12]
+columns = ["48", "clamp(126, 30%, 240)", "1fr"]
+column_gap = 12
+rows = ["1fr"]
+layout = "cover-small title-small controls-small"
+
+[main.controls-small]
+align = "end"
+buttons = ["previous", "play", "next", "queue", "like", "shuffle", "repeat", "volume"]
+
+[detail]
+background = "dark"
+padding = ["4vh", "5vw", "14", "5vw"]
+columns = ["auto", "1fr", "auto", "auto"]
+column_gap = 16
+rows = ["72", "1fr", "22vh", "46"]
+row_gap = 8
+layout = """
+cover    names    levels   close
+lyrics   lyrics   lyrics   lyrics
+timeline timeline timeline timeline
+controls controls controls controls
+"""
+
+[detail.names]
+columns = ["1fr"]
+rows = ["auto", "auto"]
+valign = "center"
+layout = """
+title
+artist
+"""
+
+[detail.title]
+font = "display"
+size = 26
+
+[detail.artist]
+size = 16
+
+[detail.lyrics]
+style = "column"
+padding = [0, "8vw"]
+
+[detail.timeline]
+playhead = "50%"
+
+[detail.controls]
+align = "center"
+buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue"]
+
+[[detail.narrow]]
+below = 640
+columns = ["1fr", "auto", "auto"]
+rows = ["40", "1fr", "20vh", "46"]
+layout = """
+names-small levels   close
+lyrics-2    lyrics-2 lyrics-2
+timeline    timeline timeline
+controls    controls controls
+"""
+
+[detail.lyrics-2]
+style = "column"
+
+[detail.names-small]
+columns = ["1fr"]
+rows = ["auto", "auto"]
+layout = """
+title-small
+artist-small
+"""
+
+[detail.title-small]
+size = 16
