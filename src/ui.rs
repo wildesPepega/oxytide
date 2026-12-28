@@ -706,6 +706,8 @@ pub enum Icon {
     Repeat(bool),
     Queue,
     More,
+    Grow,
+    Shrink,
 }
 
 impl Icon {
@@ -718,6 +720,8 @@ impl Icon {
             Self::Repeat(false) => icons::REPEAT,
             Self::Queue => icons::QUEUE,
             Self::More => icons::DOTS_THREE,
+            Self::Grow => icons::ARROWS_OUT_SIMPLE,
+            Self::Shrink => icons::ARROWS_IN_SIMPLE,
         }
     }
 }

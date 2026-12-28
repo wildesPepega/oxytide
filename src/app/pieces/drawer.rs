@@ -106,14 +106,16 @@ mod tests {
     use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, Order, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::tests::{flood, glass, only, themed, WINDOW};
+    use super::super::WallKind;
     use super::Drawer;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{Dialog, NowTab, View as Page};
     use crate::config::RepeatMode;
+    use crate::demo::home_sections;
     use crate::model::{CreditGroup, Lyrics, SearchResults};
     use crate::net::Ev;
-    use crate::theme::parts::Note;
-    use crate::theme::read::read;
+    use crate::theme::parts::{NavPart, Note};
+    use crate::theme::read::{has, read};
     use crate::theme::test_fonts::{largest, sized_boxes};
     use crate::transition::TransitionMode;
     use crate::ui::icons;
@@ -341,6 +343,21 @@ mod tests {
                 && test.app.drawer.is_none()
                 && on_page(test, "Evening")
         }),
+        ("the mixes", |test| {
+            test.app.home = home_sections();
+            let design = test.app.design.clone();
+            let mut drawings = design.main.narrow.iter().map(|(_, narrow)| narrow).chain([&design.main.wide]);
+            // Without the entry, Home has them.
+            if !drawings.any(|drawing| has(drawing, &|piece| piece.leads_to(NavPart::Mixes))) {
+                settings_menu(test, "Home");
+                return on_page(test, "Daily Mix 1");
+            }
+            settings_menu(test, "Mixes");
+            for _ in 0..2 {
+                settled(test);
+            }
+            test.app.wall.is_open && test.app.wall.kind == WallKind::Mixes && on_page(test, "Daily Mix 1")
+        }),
         ("a new playlist", |test| {
             settings_menu(test, "Playlists");
             choose(test, icons::PLUS);
@@ -421,14 +438,14 @@ mod tests {
         }),
         ("lyrics", |test| {
             open_detail(test);
-            let label = if test.app.stage.scene.is_some() { "Text" } else { "Lyrics" };
+            let label = if test.app.stage.scene.is_some() { "Full lyrics" } else { "Lyrics" };
             more(test, label);
             can_read(test, "Beta")
         }),
         ("a line of the lyrics", |test| {
             open_detail(test);
             test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (50.0, "Beta".into())] });
-            let label = if test.app.stage.scene.is_some() { "Text" } else { "Lyrics" };
+            let label = if test.app.stage.scene.is_some() { "Full lyrics" } else { "Lyrics" };
             more(test, label);
             choose(test, "Beta");
             test.app.position == 50.0
@@ -656,24 +673,26 @@ mod tests {
         let mut test = flood(vec2(600.0, 700.0));
         test.app.open_drawer(Drawer::Text);
         let drawn = settled(&mut test);
-        assert!(drawn.contains("Lyrics") && !drawn.contains("Text"));
+        assert!(drawn.contains("Lyrics") && !drawn.contains("Full lyrics"));
     }
 
     #[test]
     fn floods_main_view_does_not_change_with_what_its_detail_view_leaves_out() {
-        const LAST: &[(&str, &str)] = &[("volume", icons::SPEAKER_HIGH), ("queue", icons::QUEUE), ("more", MORE)];
-        const ENTRIES: [&str; 8] = ["Add to Liked Songs", "Queue", "Lyrics", "Text", "Credits", "Full-screen player", "Song", "Settings"];
+        const LAST: &[(&str, &str)] = &[("volume", icons::SPEAKER_HIGH), ("queue", icons::QUEUE), ("detail", icons::ARROWS_OUT_SIMPLE), ("more", MORE)];
+        const ENTRIES: [&str; 8] = ["Add to Liked Songs", "Queue", "Lyrics", "Full lyrics", "Credits", "Full-screen player", "Song", "Settings"];
         // The end of its row and where that is, how long the line of the volume is, and what is in the menu.
         for (width, last, slider, entries) in [
-            (480.0, "more 454", 0.0, "Add to Liked Songs, Queue"),
-            (639.0, "more 608", 0.0, "Queue"),
-            (640.0, "more 609", 0.0, "Queue"),
-            (700.0, "more 667", 0.0, "Queue"),
+            (480.0, "more 454", 0.0, "Add to Liked Songs, Queue, Full-screen player"),
+            (639.0, "more 608", 0.0, "Queue, Full-screen player"),
+            (640.0, "more 609", 0.0, "Queue, Full-screen player"),
+            (700.0, "more 667", 0.0, "Queue, Full-screen player"),
             (701.0, "volume 577, queue 668", 36.0, ""),
-            (800.0, "volume 622, queue 764", 86.0, ""),
-            (899.0, "volume 718, queue 860", 86.0, ""),
-            (900.0, "volume 719, queue 861", 86.0, ""),
-            (1440.0, "volume 1242, queue 1383", 86.0, ""),
+            (781.0, "volume 613, queue 746", 77.0, ""),
+            (782.0, "volume 613, queue 704, detail 746", 36.0, ""),
+            (800.0, "volume 621, queue 722, detail 764", 45.0, ""),
+            (899.0, "volume 676, queue 818, detail 860", 86.0, ""),
+            (900.0, "volume 677, queue 819, detail 861", 86.0, ""),
+            (1440.0, "volume 1200, queue 1341, detail 1383", 86.0, ""),
         ] {
             let mut test = flood(vec2(width, 600.0));
             let drawn = settled(&mut test);
@@ -864,7 +883,7 @@ mod tests {
 
     #[test]
     fn the_words_of_a_song_have_one_name_in_a_view() {
-        for (window, is_flood, name, other) in [(WINDOW, true, "Text", "Lyrics"), (vec2(899.0, 600.0), true, "Text", "Lyrics"), (vec2(640.0, 400.0), true, "Text", "Lyrics"), (vec2(480.0, 300.0), true, "Text", "Lyrics"), (WINDOW, false, "Lyrics", "Text")] {
+        for (window, is_flood, name, other) in [(WINDOW, true, "Full lyrics", "Lyrics"), (vec2(899.0, 600.0), true, "Full lyrics", "Lyrics"), (vec2(640.0, 400.0), true, "Full lyrics", "Lyrics"), (vec2(480.0, 300.0), true, "Full lyrics", "Lyrics"), (WINDOW, false, "Lyrics", "Full lyrics")] {
             let mut test = if is_flood { flood(window) } else { smallest() };
             open_detail(&mut test);
             if window.x < 900.0 || !is_flood {
@@ -894,6 +913,75 @@ mod tests {
                 let design = with_text_nav(rows, &format!("{others}\"{height}\""), &show);
                 assert_eq!(missed(|| with(&design, WINDOW)), [""; 0], "{show} in {height}");
             }
+        }
+    }
+
+    #[test]
+    fn a_text_nav_with_mixes_loses_nothing() {
+        for show in [
+            "\"mixes\", \"settings\"",
+            "\"home\", \"playlists\", \"settings\", \"mixes\"",
+            "\"home\", \"search\", \"playlists\", \"mixes\", \"settings\", \"library\"",
+        ] {
+            for height in [30, 60, 100, 150, 300] {
+                let design = with_text_nav("nav", &format!("\"{height}\""), show);
+                assert_eq!(missed(|| with(&design, WINDOW)), [""; 0], "{show} in {height}");
+            }
+        }
+    }
+
+    /// Where "Playlists" and "Mixes" are in the open settings menu.
+    fn entries_of_the_library(test: &mut TestApp) -> [Option<f32>; 2] {
+        test.app.profile_menu_open = true;
+        let drawn = settled(test);
+        let menu = only(&drawn, "Sign out").left();
+        ["Playlists", "Mixes"].map(|label| drawn.texts(label).into_iter().find(|text| (text.left() - menu).abs() < 3.0).map(|text| text.center().y))
+    }
+
+    #[test]
+    fn glass_and_board_have_no_mixes_entry() {
+        for design in [include_str!("../../theme/glass.toml"), BOARD] {
+            for width in [1440.0, 899.0, 640.0, 480.0] {
+                for in_detail in [false, true] {
+                    let mut test = with(design, vec2(width, 900.0));
+                    test.app.now_open = in_detail;
+                    assert_eq!(entries_of_the_library(&mut test)[1], None, "{width}, {in_detail}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_menu_has_the_mixes_where_no_nav_leads_to_them() {
+        for (width, in_detail, is_there) in
+            [(1440.0, false, false), (700.0, false, false), (639.0, false, true), (480.0, false, true), (1440.0, true, true), (700.0, true, true), (480.0, true, true)]
+        {
+            let mut test = flood(vec2(width, 600.0));
+            test.app.now_open = in_detail;
+            let entries = entries_of_the_library(&mut test);
+            assert_eq!(entries.map(|entry| entry.is_some()), [is_there; 2], "{width}, {in_detail}");
+            if let [Some(playlists), Some(mixes)] = entries {
+                assert!((mixes - playlists - 34.0).abs() < 2.0, "not right below at {width}: {playlists}, {mixes}");
+            }
+        }
+
+        // Where the menu has "Playlists", it has both.
+        for (show, are_there) in [("\"mixes\", \"settings\"", true), ("\"home\", \"playlists\", \"mixes\", \"settings\"", false)] {
+            let mut test = with(&with_text_nav("nav", "\"300\"", show), WINDOW);
+            assert_eq!(entries_of_the_library(&mut test).map(|entry| entry.is_some()), [are_there; 2], "{show}");
+        }
+
+        // Only the wide drawing of this one leads to them, and "Playlists" is in both.
+        let nav = |name: &str, show: &str| format!("[main.{name}]\nstyle = \"text\"\nshow = [{show}\"home\", \"playlists\", \"settings\"]\n");
+        let design = format!(
+            "format = 2\nname = \"Two\"\n[main]\nrows = [\"300\", \"1fr\", \"60\"]\nlayout = \"nav\\ncontent\\ncontrols\"\n{}{}\
+             [[main.narrow]]\nbelow = 900\nlayout = \"nav-2\\ncontent\\ncontrols\"\n",
+            nav("nav", "\"mixes\", "),
+            nav("nav-2", ""),
+        );
+        for (width, is_there) in [(1440.0, false), (700.0, true)] {
+            let mut test = with(&design, vec2(width, 900.0));
+            assert_eq!(entries_of_the_library(&mut test).map(|entry| entry.is_some()), [false, is_there], "{width}");
         }
     }
 
@@ -1293,7 +1381,7 @@ mod tests {
     fn escape_closes_a_context_menu_and_nothing_under_it() {
         let mut test = smallest();
         let on_wall = |test: &mut TestApp| {
-            test.app.open_wall();
+            test.app.open_wall(WallKind::Playlists);
             for _ in 0..4 {
                 settled(test);
             }

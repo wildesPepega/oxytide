@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, Rect, RichText, Vec2, WidgetText};
 
 use super::more::{ButtonRow, LEAST_SLIDER};
-use super::{corner, family, points, text_size, Drawer, Want};
+use super::{corner, family, points, text_size, Drawer, Want, SPILL};
 use crate::app::settings_view::khz;
 use crate::app::{artist_links, paint_cover_r, title_link, App, COVER_NOW};
 use crate::config::RepeatMode;
@@ -24,11 +24,20 @@ const SPEAKER_GAP: f32 = 6.0;
 
 /// The mouse button went down on an area with `drag = "seek"`.
 pub struct SeekDrag {
-    area: egui::Id,
+    pub(super) area: egui::Id,
     /// Where, from the left.
     grabbed: f32,
     /// The place in the song when the mouse began to move.
-    from: Option<f64>,
+    pub(super) from: Option<f64>,
+}
+
+/// Where a drag begins in the song.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Grab {
+    /// The song moves from where it is.
+    Along,
+    /// The song goes to the place under the pointer.
+    Here,
 }
 
 impl App {
@@ -91,10 +100,12 @@ impl App {
         self.styled(ui, self.title(), piece, None)
     }
 
-    pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece) {
+    pub(super) fn piece_title(&mut self, ui: &mut egui::Ui, piece: &Piece, has_seek_line: bool) {
         let title = self.title_text(ui, piece);
         let track = self.current.as_ref().filter(|_| self.pointed.is_none());
-        let (link, album) = title_link(ui, title, track);
+        // The line below so large a title would look like a second seek line.
+        let underlines = !(has_seek_line && is_fitted(piece));
+        let (link, album) = title_link(ui, title, track, underlines);
         self.wants.extend(album.map(Want::Album));
         self.song_menu(&link);
     }
@@ -356,6 +367,13 @@ impl App {
                         self.wants.push(self.queue_want(&resp));
                     }
                 }
+                Button::Detail => {
+                    let (icon, tip) = if self.draws_detail() { (Icon::Shrink, "Minimize (Esc)") } else { (Icon::Grow, "Full-screen player (F)") };
+                    let button = ui.add_enabled_ui(self.current.is_some(), |ui| flat_button(ui, icon, false)).inner;
+                    if button.on_hover_text(tip).clicked() {
+                        self.wants.push(Want::Detail);
+                    }
+                }
             }
         }
         if row.has_menu && !from_right {
@@ -409,7 +427,7 @@ impl App {
     }
 
     /// Where a drag would let the song go on, or else where it is.
-    fn shown_position(&self) -> f64 {
+    pub(super) fn shown_position(&self) -> f64 {
         if self.scrubbing { self.scrub } else { self.position }
     }
 
@@ -418,7 +436,7 @@ impl App {
         self.scrub_song = self.current.as_ref().map(|track| track.id);
     }
 
-    fn seek_to_scrub(&mut self) {
+    pub(super) fn seek_to_scrub(&mut self) {
         self.scrubbing = false;
         self.seek(self.scrub.clamp(0.0, self.duration.max(0.0)));
     }
@@ -438,23 +456,36 @@ impl App {
     }
 
     /// Dragging the whole width of the window goes through the whole song.
-    pub(super) fn drag_seek(&mut self, ui: &egui::Ui, area: &egui::Response) {
+    pub(super) fn drag_seek(&mut self, ui: &egui::Ui, area: &egui::Response, grab: Grab) {
         let (pressed, let_go, pointer) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
         let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
-        // egui would drag the area even if the mouse button went down on a button or link in it.
-        let hits_nothing_else = || ui.ctx().viewport(|view| [&view.hits.click, &view.hits.drag].iter().all(|hit| hit.is_some_and(|hit| hit.id == area.id)));
-        if pressed && self.can_seek() && hits_nothing_else() {
+        let starts = || ui.ctx().viewport(|view| starts_seek(view.hits.click.as_ref(), view.hits.drag.as_ref(), area.id, &self.song_links));
+        if pressed && self.can_seek() && starts() {
             self.seek_drag = pointer.map(|pos| SeekDrag { area: area.id, grabbed: pos.x, from: None });
+        }
+        // A long touch opens the menu.
+        if grab == Grab::Here && area.secondary_clicked() {
+            self.seek_drag = None;
         }
         let Some(drag) = self.seek_drag.as_mut().filter(|drag| drag.area == area.id) else { return };
         let moved = pointer.map_or(0.0, |pos| pos.x - drag.grabbed);
-        let starts = drag.from.is_none() && area.dragged_by(egui::PointerButton::Primary) && moved.abs() > slack;
+        let starts = drag.from.is_none() && area.dragged_by(egui::PointerButton::Primary) && (grab == Grab::Here || moved.abs() > slack);
+        let screen = ui.ctx().screen_rect();
         if starts {
-            drag.from = Some(self.position);
+            drag.from = Some(match grab {
+                Grab::Along => self.position,
+                Grab::Here => time_at(drag.grabbed, screen, self.duration),
+            });
         }
         if let Some(from) = drag.from {
-            let share = f64::from(moved / ui.ctx().screen_rect().width());
+            let share = f64::from(moved / screen.width());
             self.scrub = (from + share * self.duration).clamp(0.0, self.duration);
+        }
+        // Without a frame in between, egui sees neither a click nor a drag in a long press.
+        if grab == Grab::Here && let_go && drag.from.is_none() && !area.clicked() {
+            self.scrub = time_at(drag.grabbed + moved, screen, self.duration);
+            self.seek_drag = None;
+            return self.seek_to_scrub();
         }
         if starts {
             self.start_scrub();
@@ -493,6 +524,17 @@ impl App {
         }
         time(ui, self.duration, egui::Align::Min);
     }
+}
+
+/// The place in the song of this `x`, where the width of the window is the whole song.
+pub(super) fn time_at(x: f32, screen: Rect, duration: f64) -> f64 {
+    f64::from(x - screen.left()) / f64::from(screen.width()) * duration
+}
+
+/// Whether a press starts a seek in `area`. `click` and `drag` are egui's hits of this frame.
+fn starts_seek(click: Option<&egui::WidgetRect>, drag: Option<&egui::WidgetRect>, area: egui::Id, links: &[Rect]) -> bool {
+    let is_link = |hit: &egui::WidgetRect| links.iter().any(|link| link.expand(SPILL).contains_rect(hit.interact_rect));
+    drag.is_some_and(|hit| hit.id == area) && click.is_some_and(|hit| hit.id == area || is_link(hit))
 }
 
 /// Which size of its picture a cover of this size on the screen shows.
@@ -550,19 +592,23 @@ pub fn gap(style: ControlsStyle, left: Button, right: Button) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
+pub(super) mod tests {
+    use std::sync::mpsc::Receiver;
 
-    use super::super::tests::{glass, only, place, themed, WINDOW};
-    use super::Note;
-    use crate::app::test_app::{song, TestApp};
+    use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
+
+    use super::super::tests::{flood, glass, only, place, themed, WINDOW};
+    use super::super::Drawer;
+    use super::{starts_seek, Note};
+    use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{App, Signal};
     use crate::audio::{Audio, AudioCmd};
+    use crate::jam::room::{Entry, Play, Room};
     use crate::model::StreamInfo;
     use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::transition::TransitionMode;
-    use crate::ui::icons;
+    use crate::ui::{self, icons};
 
     /// What it is called, and how the app gets there.
     type State = (&'static str, fn(&mut App));
@@ -570,7 +616,7 @@ mod tests {
     /// In the bar of [`dragged`], where nothing else is.
     const EMPTY: Pos2 = pos2(1100.0, 840.0);
     /// A tenth of the window, and so of the song: 20 seconds.
-    const TENTH: f32 = 144.0;
+    pub const TENTH: f32 = 144.0;
 
     fn dragged(keys: &str) -> TestApp {
         themed(&format!(
@@ -584,27 +630,27 @@ mod tests {
         dragged("drag = \"seek\"\nclick = \"detail\"")
     }
 
-    fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+    pub fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
         Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
     }
 
-    fn press(test: &mut TestApp, pos: Pos2) {
+    pub fn press(test: &mut TestApp, pos: Pos2) {
         test.frame(vec![Event::PointerMoved(pos)]);
         test.frame(vec![button(pos, PointerButton::Primary, true)]);
     }
 
-    fn move_to(test: &mut TestApp, pos: Pos2) {
+    pub fn move_to(test: &mut TestApp, pos: Pos2) {
         test.frame(vec![Event::PointerMoved(pos)]);
         test.frame(vec![]);
     }
 
-    fn let_go(test: &mut TestApp, pos: Pos2) {
+    pub fn let_go(test: &mut TestApp, pos: Pos2) {
         test.frame(vec![button(pos, PointerButton::Primary, false)]);
         test.frame(vec![]);
     }
 
     /// Drags from `from` to the right and says where the song is then.
-    fn after_drag(test: &mut TestApp, from: Pos2, by: f32) -> f64 {
+    pub fn after_drag(test: &mut TestApp, from: Pos2, by: f32) -> f64 {
         press(test, from);
         move_to(test, from + vec2(by / 2.0, 0.0));
         move_to(test, from + vec2(by, 0.0));
@@ -732,8 +778,8 @@ mod tests {
 
         let drawn = seeking().frame(vec![]);
         let [play, speaker] = [icons::PAUSE, icons::SPEAKER_HIGH].map(|icon| only(&drawn, icon).center());
-        for from in [title, play, speaker] {
-            assert_eq!(after_drag(&mut seeking(), from, TENTH), 100.0, "from {from:?}");
+        for (from, there) in [(title, 120.0), (play, 100.0), (speaker, 100.0)] {
+            assert_eq!(after_drag(&mut seeking(), from, TENTH), there, "from {from:?}");
         }
 
         let mut test = seeking();
@@ -742,6 +788,158 @@ mod tests {
         assert_eq!(after_drag(&mut test, slider, 60.0), 100.0);
         assert!(test.app.cfg.volume > 0.4, "{}", test.app.cfg.volume);
         assert_eq!(after_drag(&mut test, EMPTY, TENTH), 120.0, "and beside them it is dragged");
+    }
+
+    fn hit(id: &str, rect: Rect) -> egui::WidgetRect {
+        egui::WidgetRect { id: egui::Id::new(id), layer_id: egui::LayerId::background(), rect, interact_rect: rect, sense: egui::Sense::click(), enabled: true }
+    }
+
+    #[test]
+    fn a_press_starts_a_seek_on_the_area_and_on_links_only() {
+        let link = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 50.0));
+        let area = hit("area", Rect::from_min_size(Pos2::ZERO, vec2(900.0, 300.0)));
+        let inside = hit("title", link.shrink(5.0));
+        let beside = hit("button", link.translate(vec2(150.0, 0.0)));
+        let starts = |click, drag| starts_seek(click, drag, area.id, &[link]);
+        assert!(starts(Some(&area), Some(&area)));
+        assert!(starts(Some(&inside), Some(&area)));
+        assert!(!starts(Some(&beside), Some(&area)));
+        assert!(!starts(Some(&inside), Some(&beside)));
+        assert!(!starts(Some(&area), Some(&beside)));
+        assert!(!starts(None, Some(&area)));
+        assert!(!starts(Some(&area), None));
+        assert!(!starts_seek(Some(&inside), Some(&area), area.id, &[]));
+    }
+
+    /// Flood, and what the player is asked.
+    pub fn watched_flood() -> (TestApp, Receiver<AudioCmd>) {
+        let mut test = flood(WINDOW);
+        let (audio, asked, _events) = Audio::watched();
+        test.app.audio = audio;
+        (test, asked)
+    }
+
+    pub fn seeks(asked: &Receiver<AudioCmd>) -> Vec<f64> {
+        asked.try_iter().filter_map(|cmd| if let AudioCmd::Seek(to) = cmd { Some(to.round()) } else { None }).collect()
+    }
+
+    /// The page, the list and the artist that are open on it, and whether the detail view is open.
+    fn page(test: &TestApp) -> (u8, Option<String>, Option<u64>, bool) {
+        let app = &test.app;
+        (app.view as u8, app.open_playlist.as_ref().map(|open| open.title.clone()), app.current_artist, app.now_open)
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_the_title_seeks() {
+        let (mut test, asked) = watched_flood();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        let before = page(&test);
+        press(&mut test, title);
+        move_to(&mut test, title + vec2(TENTH, 0.0));
+        assert!(test.app.scrubbing && seeks(&asked).is_empty());
+        let_go(&mut test, title + vec2(TENTH, 0.0));
+        assert_eq!((seeks(&asked), page(&test)), (vec![120.0], before));
+    }
+
+    #[test]
+    fn a_click_on_the_title_still_opens_the_album() {
+        let (mut test, asked) = watched_flood();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        test.click(title);
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.title.as_str()), Some("Album 2"));
+        assert!(seeks(&asked).is_empty() && !test.app.now_open);
+    }
+
+    #[test]
+    fn a_right_click_on_the_title_still_opens_its_menu() {
+        let (mut test, _) = watched_flood();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        test.press(title, PointerButton::Secondary);
+        assert!(test.frame(vec![]).contains("Add to queue"));
+
+        let (mut test, asked) = watched_flood();
+        test.frame(vec![Event::PointerMoved(title)]);
+        test.frame(vec![button(title, PointerButton::Secondary, true)]);
+        move_to(&mut test, title + vec2(TENTH, 0.0));
+        assert!(!test.app.scrubbing);
+        test.frame(vec![button(title + vec2(TENTH, 0.0), PointerButton::Secondary, false)]);
+        test.frame(vec![]);
+        assert_eq!((test.app.position, seeks(&asked)), (100.0, vec![]));
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_an_artist_seeks() {
+        let (mut test, asked) = watched_flood();
+        let artist = only(&test.frame(vec![]), "Artist 2").center();
+        let before = page(&test);
+        after_drag(&mut test, artist, TENTH);
+        assert_eq!((seeks(&asked), page(&test)), (vec![120.0], before));
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_the_jam_note_seeks() {
+        let mut test = flood(WINDOW);
+        test.app.join_silent_jam();
+        let mut room = Room::new();
+        room.queue.push(Entry { id: ([1; 8], 1), track: song(2), added_by: [1; 8], duration_ms: None });
+        room.play = Play::Paused { entry: ([1; 8], 1), pos: 100.0 };
+        test.app.jam.as_mut().unwrap().room = std::sync::Arc::new(room);
+        for _ in 0..5 {
+            test.frame(vec![]);
+        }
+        let drawn = test.frame(vec![]);
+        let note = drawn.containing("LISTENING")[0].center();
+        let from = test.app.position;
+        press(&mut test, note);
+        move_to(&mut test, note + vec2(TENTH, 0.0));
+        assert!(test.app.scrubbing);
+        assert_eq!(test.app.scrub.round(), (from + 20.0).round());
+        let_go(&mut test, note + vec2(TENTH, 0.0));
+        let sought = test.app.sought_place().expect("a seek");
+        assert_eq!(sought.round(), (from + 20.0).round());
+        assert_eq!((test.app.drawer, test.app.queue_open, test.app.now_open), (None, false, false));
+        test.click(note);
+        assert_eq!(test.app.drawer, Some(Drawer::Jam), "it is the note that opens the jam");
+    }
+
+    #[test]
+    fn a_slip_on_a_button_seeks_nothing() {
+        let (mut test, asked) = watched_flood();
+        // While a song loads, the app itself remembers whether it is to play.
+        (test.app.loading, test.app.autoplay) = (Some(2), true);
+        let play = only(&test.frame(vec![]), icons::PAUSE).center();
+        after_drag(&mut test, play, TENTH);
+        assert_eq!((seeks(&asked), test.app.playing, test.app.now_open), (vec![], true, false));
+        test.click(play);
+        assert!(!test.app.playing, "it is the button that was slipped off");
+    }
+
+    #[test]
+    fn a_drag_on_the_volume_changes_the_volume_only() {
+        let (mut test, asked) = watched_flood();
+        test.app.cfg.volume = 0.2;
+        let speaker = only(&test.frame(vec![]), icons::SPEAKER_LOW).center();
+        after_drag(&mut test, speaker + vec2(40.0, 0.0), 40.0);
+        assert!(seeks(&asked).is_empty());
+        assert!(test.app.cfg.volume > 0.3, "{}", test.app.cfg.volume);
+    }
+
+    #[test]
+    fn board_seeks_from_its_title_too() {
+        let mut test = TestApp::new(WINDOW);
+        test.pick(read(include_str!("../../../examples/themes/board.toml")).unwrap());
+        test.wait_for_fonts();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        let before = page(&test);
+        assert_eq!(after_drag(&mut test, title, TENTH), 120.0);
+        assert_eq!(page(&test), before);
+    }
+
+    #[test]
+    fn glass_takes_no_drag() {
+        let mut test = glass();
+        let title = only(&test.frame(vec![]), "Song 2").center();
+        assert_eq!(after_drag(&mut test, title, TENTH), 100.0);
     }
 
     #[test]
@@ -970,6 +1168,244 @@ mod tests {
             let inside = if align == "start" { cell.left() + 5.0 } else { cell.right() - 5.0 };
             test.click(pos2(inside, cell.center().y));
             assert!(test.app.shuffle_on() != shuffle || test.app.drawer.is_some(), "{align}: the button itself works");
+        }
+    }
+
+    const GROW: &str = icons::ARROWS_OUT_SIMPLE;
+    const LEAVE: &str = icons::ARROWS_IN_SIMPLE;
+
+    fn frames(test: &mut TestApp, count: usize) -> Drawn {
+        for _ in 1..count {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    /// The icon in the `controls`.
+    #[track_caller]
+    fn in_controls(test: &mut TestApp, icon: &str) -> Rect {
+        let drawn = frames(test, 5);
+        let row = place(test, "controls");
+        let found: Vec<Rect> = drawn.texts(icon).into_iter().filter(|at| row.contains(at.center())).collect();
+        assert_eq!(found.len(), 1, "{icon:?} in {row:?}");
+        found[0]
+    }
+
+    fn hint(test: &mut TestApp, at: Pos2) -> Drawn {
+        frames(test, 60);
+        test.frame(vec![Event::PointerMoved(at)]);
+        frames(test, 60)
+    }
+
+    fn line_of_the_volume(drawn: &Drawn, row: Rect) -> f32 {
+        let lines = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(line) if line.rect.height() == 4.0 && row.contains(line.rect.center()) => Some(line.rect.width()),
+            _ => None,
+        });
+        lines.fold(0.0, f32::max).round()
+    }
+
+    #[test]
+    fn flood_has_a_button_for_the_full_screen_player() {
+        let mut test = flood(WINDOW);
+        let [queue, detail] = [icons::QUEUE, GROW].map(|icon| in_controls(&mut test, icon));
+        assert!((detail.center().x - queue.center().x - 42.0).abs() <= 1.0, "{queue:?}, {detail:?}");
+        assert!((detail.center().x + ui::PLAIN_ICON / 2.0 - place(&test, "controls").right()).abs() <= 1.0, "{detail:?} is not the last");
+        assert!(hint(&mut test, detail.center()).contains("Full-screen player (F)"));
+        test.click(detail.center());
+        assert!(test.app.now_open);
+    }
+
+    #[test]
+    fn the_full_screen_button_needs_a_song() {
+        let mut test = flood(WINDOW);
+        test.app.current = None;
+        let detail = in_controls(&mut test, GROW).center();
+        test.click(detail);
+        assert!(!test.app.now_open);
+
+        let mut test = flood(vec2(700.0, 600.0));
+        test.app.current = None;
+        let more = in_controls(&mut test, icons::DOTS_THREE).center();
+        test.click(more);
+        let entry = frames(&mut test, 5).containing("Full-screen player")[0].center();
+        test.click(entry);
+        assert!(!test.app.now_open, "from the menu");
+    }
+
+    #[test]
+    fn the_volume_slider_is_as_long_as_before() {
+        for width in [900.0, 1440.0, 2560.0] {
+            let mut test = flood(vec2(width, 900.0));
+            let drawn = frames(&mut test, 5);
+            assert_eq!(line_of_the_volume(&drawn, place(&test, "controls")), 86.0, "{width}");
+        }
+    }
+
+    #[test]
+    fn all_nine_fit_at_1440() {
+        let mut test = flood(WINDOW);
+        for icon in [icons::SHUFFLE, icons::SKIP_BACK, icons::PAUSE, icons::SKIP_FORWARD, icons::REPEAT, icons::HEART, icons::SPEAKER_HIGH, icons::QUEUE, GROW] {
+            in_controls(&mut test, icon);
+        }
+        assert!(!frames(&mut test, 1).contains(icons::DOTS_THREE));
+    }
+
+    /// Where the icons of the `controls` are.
+    fn icons_in_controls(test: &mut TestApp) -> Vec<(&'static str, Option<Rect>)> {
+        let drawn = frames(test, 5);
+        let row = place(test, "controls");
+        let all = [
+            icons::SHUFFLE, icons::SKIP_BACK, icons::PAUSE, icons::SKIP_FORWARD, icons::REPEAT, icons::HEART, icons::SPEAKER_HIGH, icons::QUEUE, icons::DOTS_THREE, GROW,
+        ];
+        all.map(|icon| (icon, drawn.texts(icon).into_iter().find(|at| row.contains(at.center())))).to_vec()
+    }
+
+    #[test]
+    fn the_button_costs_no_other_button_its_place() {
+        let text = include_str!("../../theme/flood.toml");
+        let without = text.replace(", \"detail\"]", "]");
+        assert_ne!(text, without);
+        for width in (640..=900).step_by(20).chain([700, 701, 781, 782]) {
+            let [with, without] = [text, &without].map(|text| {
+                let mut test = TestApp::new(vec2(width as f32, 900.0));
+                test.pick(read(text).unwrap());
+                test.wait_for_fonts();
+                icons_in_controls(&mut test)
+            });
+            let [names, others] = [&with, &without].map(|all| all[..9].iter().map(|(icon, at)| (*icon, at.is_some())).collect::<Vec<_>>());
+            assert_eq!(names, others, "{width}");
+            assert_eq!(with[9].1.is_some(), width >= 782, "{width}");
+            if width < 782 {
+                assert_eq!(with, without, "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_button_is_in_a_menu_that_is_there_anyway() {
+        let mut test = flood(vec2(700.0, 900.0));
+        let more = in_controls(&mut test, icons::DOTS_THREE).center();
+        test.click(more);
+        let menu = frames(&mut test, 5);
+        let entry = menu.containing("Full-screen player");
+        assert_eq!(entry.len(), 1);
+        test.click(entry[0].center());
+        assert!(test.app.now_open);
+    }
+
+    #[test]
+    fn beside_a_menu_for_something_else_the_button_is_in_it() {
+        for buttons in ["\"play\", \"next\", \"detail\"", "\"play\", \"detail\", \"next\""] {
+            // All three would fit, but not with the "…" for the buttons that the theme lacks.
+            let mut test = themed(&format!(
+                "columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n\
+                 [main.bar]\nclick = \"detail\"\ncolumns = [\"1fr\", \"126\"]\nrows = [\"1fr\"]\nlayout = \"title controls\"\n\
+                 [main.controls]\nstyle = \"plain\"\nbuttons = [{buttons}]"
+            ));
+            let there = icons_in_controls(&mut test);
+            let is_there = |icon: &str| there.iter().any(|(own, at)| *own == icon && at.is_some());
+            assert_eq!([icons::SKIP_FORWARD, GROW, icons::DOTS_THREE].map(is_there), [true, false, true], "{buttons}");
+            let more = in_controls(&mut test, icons::DOTS_THREE).center();
+            test.click(more);
+            assert_eq!(frames(&mut test, 5).containing("Full-screen player").len(), 1, "{buttons}");
+        }
+    }
+
+    #[test]
+    fn a_row_without_the_button_is_as_wide_as_if_it_had_none() {
+        let [with, without] = [", \"detail\"", ""].map(|detail| {
+            let mut test = themed(&format!(
+                "columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\ncontrols-rest\nbar\nsettings\n\"\"\"\n\
+                 [main.bar]\nclick = \"detail\"\ncolumns = [\"1fr\", \"110\"]\nrows = [\"1fr\"]\nlayout = \"title side\"\n\
+                 [main.side]\ncolumns = [\"auto\", \"1fr\"]\nrows = [\"1fr\"]\nlayout = \"controls .\"\n\
+                 [main.controls]\nbuttons = [\"play\", \"like\"{detail}]\n\
+                 [main.controls-rest]\nclick = \"none\"\nbuttons = [\"shuffle\", \"previous\", \"play\", \"next\", \"repeat\", \"like\", \"volume\", \"queue\"]"
+            ));
+            (icons_in_controls(&mut test), place(&test, "controls"))
+        });
+        assert_eq!(with, without);
+        assert!(with.0.iter().any(|(icon, at)| *icon == icons::HEART && at.is_some()));
+    }
+
+    #[test]
+    fn only_a_click_on_an_area_makes_the_button_unnecessary() {
+        for (click, is_left_out) in [("detail", true), ("none", false), ("play", false)] {
+            for buttons in ["\"play\", \"next\", \"detail\"", "\"play\", \"detail\", \"next\""] {
+                // The other row has what this one lacks, so that nothing else needs the menu.
+                let mut test = themed(&format!(
+                    "columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\ncontrols-rest\nbar\nsettings\n\"\"\"\n\
+                     [main.bar]\nclick = \"{click}\"\ncolumns = [\"1fr\", \"84\"]\nrows = [\"1fr\"]\nlayout = \"title controls\"\n\
+                     [main.controls]\nstyle = \"plain\"\nbuttons = [{buttons}]\n\
+                     [main.controls-rest]\nclick = \"none\"\nbuttons = [\"shuffle\", \"previous\", \"play\", \"next\", \"repeat\", \"like\", \"volume\", \"queue\"]"
+                ));
+                let there = icons_in_controls(&mut test);
+                let is_there = |icon: &str| there.iter().any(|(own, at)| *own == icon && at.is_some());
+                let expected = [true, is_left_out, false, !is_left_out];
+                assert_eq!([icons::PAUSE, icons::SKIP_FORWARD, GROW, icons::DOTS_THREE].map(is_there), expected, "{click}, {buttons}");
+                if !is_left_out {
+                    let more = in_controls(&mut test, icons::DOTS_THREE).center();
+                    test.click(more);
+                    assert_eq!(frames(&mut test, 5).containing("Full-screen player").len(), 1, "{click}, {buttons}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_never_offers_the_full_screen_player_twice() {
+        // Nothing but the button opens the detail view, and the row has a menu for what is left out.
+        for (column, is_shown) in [("\"1fr\"", true), ("\"110\"", false)] {
+            for style in ["round", "plain"] {
+                let mut test = themed(&format!(
+                    "columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n\
+                     [main.bar]\nclick = \"none\"\ncolumns = [{column}]\nrows = [\"1fr\"]\nlayout = \"controls\"\n[main.controls]\nclick = \"none\"\nstyle = \"{style}\"\nbuttons = [\"play\", \"next\", \"repeat\", \"detail\"]"
+                ));
+                let drawn = frames(&mut test, 5);
+                let row = place(&test, "controls");
+                assert_eq!(drawn.texts(GROW).iter().filter(|at| row.contains(at.center())).count(), usize::from(is_shown), "{style}");
+                let more = in_controls(&mut test, icons::DOTS_THREE).center();
+                test.click(more);
+                let menu = frames(&mut test, 5);
+                assert_eq!(menu.containing("Full-screen player").len(), usize::from(!is_shown), "{style}, shown: {is_shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_without_the_button_gets_no_entry() {
+        let mut test = themed("columns = [\"1fr\"]\nrows = [\"1fr\", \"60\", \"44\"]\nlayout = \"\"\"\ncontent\nbar\nsettings\n\"\"\"\n[main.bar]\nclick = \"detail\"\ncolumns = [\"1fr\", \"300\"]\nrows = [\"1fr\"]\nlayout = \"title controls\"\n[main.controls]\nbuttons = [\"play\"]");
+        let more = in_controls(&mut test, icons::DOTS_THREE).center();
+        test.click(more);
+        let menu = frames(&mut test, 5);
+        assert!(menu.contains(&format!("{}  Next", icons::SKIP_FORWARD)) && menu.containing("Full-screen player").is_empty());
+    }
+
+    #[test]
+    fn a_detail_view_with_the_button_closes_itself() {
+        let design = |column: &str| {
+            format!(
+                "{}[detail]\ncolumns = [{column}]\nrows = [\"44\", \"1fr\", \"60\"]\nlayout = \"\"\"\nclose\nlyrics\ncontrols\n\"\"\"\n\
+                 [detail.controls]\nbuttons = [\"play\", \"next\", \"repeat\", \"detail\"]\n",
+                include_str!("../../theme/testdata/smallest.toml").split("[detail]").next().unwrap()
+            )
+        };
+        for (column, is_shown) in [("\"1fr\"", true), ("\"110\"", false)] {
+            let mut test = TestApp::new(WINDOW);
+            test.pick(read(&design(column)).unwrap_or_else(|problem| panic!("{problem}")));
+            test.app.now_open = true;
+            if is_shown {
+                let leave = in_controls(&mut test, LEAVE).center();
+                assert!(hint(&mut test, leave).contains("Minimize (Esc)"));
+                test.click(leave);
+            } else {
+                let more = in_controls(&mut test, icons::DOTS_THREE).center();
+                test.click(more);
+                let menu = frames(&mut test, 5);
+                assert!(menu.containing("Full-screen player").is_empty());
+                test.click(menu.containing("Minimize")[0].center());
+            }
+            assert!(!test.app.now_open, "{column}");
         }
     }
 

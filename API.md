@@ -138,6 +138,7 @@ Some elements share their state. Two `lyrics`, `tabs` or `close` always show the
 | `rows` | A list with the height of each row | `"1fr"` for each |
 | `column_gap` | The room between columns, as a length | `gap` from `[shape]` in `[main]` and `[detail]`, 0 in a group |
 | `row_gap` | The room between rows, as a length | The same |
+| `rows_scrolled` | Only for a group in `[main]`: the height of each row while the page is scrolled, see [Rows that make room](#rows-that-make-room) | The rows keep their height. |
 
 `[main]` and `[detail]` also take these:
 
@@ -169,6 +170,31 @@ A length is a number of points, `vw`, `vh` or `%`. Columns and rows can have all
 - `auto` columns get their room from left to right. With `columns = ["auto", "1fr", "auto"]`, a long title in the first column leaves almost nothing for the other two. Put the title into the `fr` column.
 
 `content`, `relief`, `timeline`, the column of `lyrics` and a `cover` without a `size` take all the room that they get. `search` and `seek` do so in width, `nav` and `queue` in height. Give their column or row `fr` or a fixed size. The same goes for a group with one of them in it, or with a text that has `size = "fit"`.
+
+### Rows that make room
+
+A group in `[main]` can have lower rows while the page is scrolled, so that a list has more room:
+
+```toml
+[main.foot]
+rows          = ["22vh", "24", "48"]
+rows_scrolled = ["6vh",  "24", "48"]
+```
+
+- `rows_scrolled` has as many entries as `rows`, and `rows` has to be in the same section.
+- A row that changes needs a size in points, `vw` or `vh` in both lists, or a `clamp` of such sizes. The entry of a row that stays as it is can be anything, but it has to be the same in both lists.
+- A row never gets higher. Where the scrolled size is the larger one, the row keeps its own.
+- With `0` a row goes away. The gap beside the group stays, even if all of its rows are gone.
+- The page and the play button need [enough room](#problems-and-limits) in the scrolled rows too.
+- Put the group below the page. Then only the lower edge of the page moves, and the list stays where it is. A group above the page would push the list up and down. Oxytide does not check this.
+- `rows_scrolled` is not a reserved word, so a group can have that name.
+
+What counts is how far the page is scrolled, or the wall of covers while that is open. Menus, the playlists in `nav` and the queue do not count.
+
+- The rows get lower when the page is scrolled by more than 24 points, and higher again when it is less than 1 point from its top. In between, nothing changes.
+- In a short list the rows keep their height. They only get lower if the page can still be scrolled by at least 24 points afterwards.
+- The change takes a quarter of a second, with Motion on Calm too. In a window that nobody sees it happens at once.
+- What stands in the rows moves with them. Text with `size = "fit"` is [scaled](#large-text) on the way.
 
 ### Small windows
 
@@ -210,18 +236,18 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 | `time` | both | `follow` | The position and the length, such as `1:12 / 3:40` |
 | `status` | both | `show` | Small notes about the song. It takes no room in an `auto` row while there is nothing to say. |
 | `controls` | both, required in main | `buttons`, `style` | The buttons for the player, 42 high |
-| `seek` | both | | The seek bar with its times, 20 high |
+| `seek` | both | `style` | The seek bar with its times, 20 high, or a thin line across the window, 24 high |
 | `lyrics` | both | `style` | The lyrics |
 | `queue` | both | | The queue, or the jam. It is 310 points wide while it is open, plus its `padding`, and takes no room in an `auto` column while it is closed. |
 | `relief` | detail | | The cover as a field of blocks that move with the music. A click on it plays or pauses. On *Queue* it is a row of covers that plays and removes the songs of the queue. See [Relief and timeline](#relief-and-timeline). |
 | `timeline` | detail | `playhead` | The waveforms of the songs in the queue on one time axis, with the lyrics. A click or a drag seeks. It needs `levels` in the same drawing. |
 | `levels` | detail | | The switch between *Queue*, *Song* and *Lyrics* for the zoom of the `timeline`, 38 high. It suits an `auto` column. |
-| `tabs` | detail | `style` | The switch between lyrics and credits. In a view with `levels`, the lyrics are called *Text*. |
+| `tabs` | detail | `style` | The switch between lyrics and credits. In a view with `levels`, the lyrics are called *Full lyrics*. |
 | `close` | detail | | The button that closes the detail view, 38 × 38 |
 
 `[main]` also needs `nav` or `settings`, because one of them has to lead to the settings. A `nav` whose `show` has no `"settings"` does not count.
 
-While the wall of playlists is open, `title` and `artist` show the name and the number of songs of the playlist under the mouse.
+While the wall of playlists or mixes is open, `title` shows the name of what is under the mouse, and `artist` its number of songs. TIDAL gives no number for a mix, so `artist` shows its description instead, the text below the mix on Home.
 
 The options and their values:
 
@@ -230,13 +256,14 @@ The options and their values:
 | `content` | `rows` | `"text"`: song rows as in Glass. `"covers"`: lower rows with smaller covers. | `"text"` |
 | `content` | `size` | The size of the page's name, from 1 to 64 points. With a `size`, the pages also adapt when their area is narrow. | 25 points |
 | `nav` | `style` | `"covers"`: the library with its covers. `"text"`: words, without covers or icons. | `"covers"` |
-| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library as a wall of covers over the page, with the `cover` and `lyrics` beside it if they fit under it whole; `"library"` is the names of its playlists, as many as there is room for; the rest scroll. Only for `style = "text"`. | All of them in this order |
+| `nav` | `show` | A list of `"home"`, `"search"`, `"playlists"`, `"mixes"`, `"settings"` and `"library"`, in the order you want. `"playlists"` opens the library as a wall of covers over the page, with the `cover` and `lyrics` beside it if they fit under it whole. `"mixes"` opens the same wall with the mixes of Home. `"library"` is the names of the playlists, as many as there is room for; the rest scroll. Only for `style = "text"`. | `["home", "search", "playlists", "settings", "library"]` |
 | `time` | `follow` | `"flood"`: the time moves with the front of [the flood](#the-flood), inside its area | It stays in its place |
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
 | `status` | `show` | A list of `"quality"`, `"rate"`, `"crossfade"` and `"jam"`, in the order you want. `"rate"` is the sample rate of the song, and after an arrow the one Oxytide converts it to, if it does. | `["crossfade", "jam"]` |
-| `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"` and `"queue"`, in the order you want | `["shuffle", "previous", "play", "next", "repeat"]` |
+| `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"`, `"queue"` and `"detail"`, in the order you want. `"detail"` opens the full-screen player, and closes it in `[detail]`. Without room for all of them, the last ones go into the "…" menu. `"detail"` is left out instead if all others fit without it and a click on an area with `click = "detail"` opens the full-screen player. | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
+| `seek` | `style` | `"bar"`: the bar with its two times. `"line"`: a thin line across the whole window, see [The flood](#the-flood). | `"bar"` |
 | `lyrics` | `style` | `"column"`: all lyrics, scrolling along. `"line"`: only the line that is sung, in as many rows as fit, and nothing while nobody sings. An `auto` row asks for two rows at most. | `"column"` |
 | `timeline` | `playhead` | Where the playhead stands on *Song* and *Lyrics*, while the waveform moves under it, as a share of the timeline's width from `"20%"` to `"50%"` | `"34%"` |
 | `tabs` | `style` | `"switch"`: changes what the `lyrics` beside it show. `"drawer"`: opens lyrics or credits in a drawer at the right edge. | `"switch"` |
@@ -255,7 +282,7 @@ The options and their values:
 | `click` | What a click on a free spot does: `"detail"` opens or closes the detail view, `"play"` plays or pauses, `"none"` does nothing | What the group around it does |
 | `drag` | `"seek"`: dragging moves through the song, and the width of the window is the whole song. `"none"`: nothing. | What the group around it does |
 
-Buttons and links always win over `click` and `drag`. In `[main]`, two things open the detail view without being told to: the outermost group around `controls`, and `cover`. A `click` on them, or on a group around them, takes the place of that.
+Buttons always win over `click` and `drag`. A link wins the click, but a drag that starts on the title, an artist or the note of a jam seeks. In `[main]`, two things open the detail view without being told to: the outermost group around `controls`, and `cover`. A `click` on them, or on a group around them, takes the place of that.
 
 These keys are only for elements:
 
@@ -272,6 +299,7 @@ These keys are only for elements:
 - A view can have two different pairs of font and size above 100 points. Every element with `"fit"` counts as one, even if it ends up smaller.
 - Graphics cards have limited room for letters. If large text needs more than there is, the largest sizes get smaller until everything fits. This mostly happens on screens with a high resolution.
 - Large text can get smaller once during a song, when its lyrics arrive. From then on it keeps its size, whichever line is sung.
+- While the rows of [`rows_scrolled`](#rows-that-make-room) move, a text with `"fit"` is laid out as large as at rest and only drawn smaller. It gets a size of its own when they stand still.
 - Sizes that round to the same number of pixels, such as `13` and `13.4` on many screens, get the same line height.
 
 ### Shape
@@ -451,6 +479,7 @@ style = "plain"
 - `amount` in `[motion]` is how far the front moves with the music. The front is always straight when *Motion* is set to *Calm* in the settings, whatever the theme says.
 - `follow = "flood"` lets the `time` move with the front inside its cell, so give it a wide one, such as a `"1fr"` column.
 - `drag = "seek"` suits a flood, because the front follows the mouse.
+- A `seek` with `style = "line"` shows the front as a place in the song. The line runs from one edge of the window to the other, whatever the padding: its area only says how high it lies, and the line is 7 points below the top of that. A click anywhere on it jumps there, and a drag takes the place under the pointer. While the pointer is over the line, or in the area around it with `drag = "seek"`, a handle marks the place in the song and a tick the time under the pointer. What stands beside the line at the same height keeps its clicks. A `title` with `size = "fit"` in the same drawing is not underlined under the mouse, because that would look like a second line. The line also works without a flood.
 - `effects` on a `cover` in `[main]` does nothing here, and animated covers stand still.
 - Covers with round corners show a thin dark line at the corners inside the flood. With `radius = 0` there is none.
 - The flood needs OpenGL 3.3 or OpenGL ES 3.0. Without it, the built-in Flood looks like Glass, and a theme of your own has `dark` as a plain ground. The theme picker says so.
@@ -512,7 +541,7 @@ In a theme with `background = "flood"` in `[main]`, a detail view with a `relief
 
 ### The detail view of Flood
 
-Flood's full-screen player opens from the front of the flood. The front opens to both sides, the new view shows between the two edges, and the front becomes the playhead of the timeline. Closing runs the same way back. The title and artist, *Text*, *Credits*, the zoom levels and the close button are at the top, the cover as a relief is below them, then the timeline, and the buttons of the player are at the bottom.
+Flood's full-screen player opens from the front of the flood. The front opens to both sides, the new view shows between the two edges, and the front becomes the playhead of the timeline. Closing runs the same way back. The title and artist, *Full lyrics*, *Credits*, the zoom levels and the close button are at the top, the cover as a relief is below them, then the timeline, and the buttons of the player are at the bottom.
 
 The timeline has three zoom levels:
 
@@ -531,8 +560,8 @@ The timeline has three zoom levels:
 - The queue button opens the view on *Queue*. Pressed again, it goes back to the level from before. *Queue* in the "…" menu does the same. From the keyboard both open the queue in the drawer, where Tab reaches every song.
 - On *Song* and *Lyrics* a click on the cover plays or pauses. A click on the title opens the album, a right click on it the song's menu, and a click on an artist their page.
 - The keys are the same as everywhere. Esc or F closes the view, and no key picks a level.
-- *Settings* in the "…" menu leads to the settings, Home, *Playlists* and *Search*. In windows narrower than 900 points, *Text* and *Credits* are in that menu too, and below 640 the artist is left out.
-- To open the view, click the player at the bottom or the cover, press F, or pick *Full-screen player* in the "…" menu. The close button, Esc and F close it, also while it is still opening.
+- *Settings* in the "…" menu leads to the settings, Home, *Playlists*, *Mixes* and *Search*. In windows narrower than 900 points, *Full lyrics* and *Credits* are in that menu too, and below 640 the artist is left out.
+- To open the view, click the button with the two arrows, the player at the bottom or the cover, or press F. Windows narrower than 782 points have no room for the button. Below 701 points there is a "…" menu, and it has *Full-screen player* in it. The close button, Esc and F close it, also while it is still opening.
 
 With *Motion* set to *Calm* in the settings, the front is straight, the blocks of the relief stay low and do not sway, and the waveform does not jump with the beat. The cover still turns with the mouse, the timeline still runs, and the view still opens from the front.
 
@@ -552,7 +581,7 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 
 TIDAL gives a time for each line only, so on *Lyrics* the whole sung line starts just right of the playhead. *Settings → Appearance → Lyrics → Lyrics from LRCLIB, word by word*, off at first, asks [LRCLIB](https://lrclib.net) for a time for each word:
 
-- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Text* drawer. The next song is not asked about before it plays.
+- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Full lyrics* drawer. The next song is not asked about before it plays.
 - Word times are shown only if they fit the sound of the song, which Oxytide checks while it loads the waveform. That takes a view with a `timeline`, *Waveform of the whole song*, and a song of at most 20 minutes. Songs that do not pass keep TIDAL's lines. Some songs with good word times do not pass, and now and then one with wrong times does.
 - At an ordinary change to the next song the words are there from the start. After a jump to another song TIDAL's lines show first and fade over to the words once the waveform is loaded.
 - With the setting on a waveform takes a few seconds longer to load. If you switch it on while a song's waveform is already there, that song is loaded once more.
@@ -573,7 +602,7 @@ What depends on your computer:
 
 It does not:
 
-- light up single words in the lyrics column or in the *Text* drawer. They show lines.
+- light up single words in the lyrics column or in the *Full lyrics* drawer. They show lines.
 - load the waveforms of songs further back in the queue than the next one. On *Queue* they are plain blocks, unless you have heard or downloaded them.
 - change the order of the songs on *Queue*.
 - remove a song on *Queue* from the keyboard. Tab, Enter and Space play the songs in view and press *Clear*.
@@ -586,20 +615,20 @@ A design does not need a place for everything. The functions that it leaves out,
 | Not in the drawing | Where it is |
 |--------------------|-------------|
 | `search` | At the top of the search page. Ctrl + F and the settings menu lead there. |
-| `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. |
-| `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home and *Playlists* unless the view has a `home`, and to *Search* unless it has a `search`. |
+| `nav` | Home and *Playlists* are in the settings menu, also if `show` leaves out `"home"` or `"playlists"`. *Playlists* opens the wall of covers over the page. *Mixes* is below it if another drawing of `[main]` has `"mixes"` in a `show`. A design without that word has no such entry, and Home lists the mixes in every design. |
+| `settings` | In `nav`. If the main view has room for neither, in the "…" menu. A detail view without `settings` has a *Settings* entry in its "…" menu, and the menu that it opens also leads to Home, *Playlists* and, where the design offers it, *Mixes* unless the view has a `home`, and to *Search* unless it has a `search`. |
 | `queue` | If the detail view has a `timeline` and a `relief` with room for the covers of *Queue* in that window, the queue button opens it on *Queue*. The covers need about 22 points of the relief's own area around the height where they stand, and a timeline at least 180 wide and 16 high. Otherwise, without a song, or pressed from the keyboard, it opens a drawer. The jam always opens in the drawer. |
-| `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Text* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
+| `tabs` | Lyrics and credits are in the "…" menu and open in a drawer. The lyrics are called *Full lyrics* where the view has `levels`. The main view has these entries too if the detail view has no `tabs` at that window width, unless it has `levels` there and `tabs` at another width. |
 | `levels`, if it has no room | The mouse wheel over the `timeline` |
 | `close` | A tile in the top right corner |
 | `seek` | A `timeline` seeks too. The left and right arrow keys move 10 seconds. Dragging works in areas with `drag = "seek"`. |
-| A button of `controls` | In the "…" menu |
+| A button of `controls` | In the "…" menu. `"detail"` is there only if nothing else opens the detail view, or if it is in `buttons` and has no room in a row with that menu. |
 | Anything that opens the detail view | *Full-screen player* in the "…" menu, or the key F |
 | The song with its menu | *Song* in the "…" menu |
 
 The "…" button is part of `controls`. If it has no room there, its entries are in the settings menu, or under a "…" tile in the top right corner if the view has no `settings`.
 
-Two keys work in every theme: Ctrl + , opens the settings, and F opens or closes the detail view while a song is loaded. Esc closes one thing per press: first a menu or dialog, then the drawer, then the detail view, then the wall of playlists.
+Two keys work in every theme: Ctrl + , opens the settings, and F opens or closes the detail view while a song is loaded. Esc closes one thing per press: first a menu or dialog, then the drawer, then the detail view, then the wall of playlists or mixes.
 
 ### Problems and limits
 
@@ -615,14 +644,15 @@ A file with a mistake is listed below the theme picker with the line and the rea
 - A group four deep, a ninth narrow drawing, or two narrow drawings with the same `below`
 - `size = "fit"` in an `auto` column or row, or a third pair of font and size above 100 points
 - A `[main]` without `content`, without `controls` that have `play`, or without a way to the settings, which is `settings` or a `nav` that shows `"settings"`. This goes for each narrow drawing as well.
-- One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window
+- One of these in a column or row of size 0, or `content` or the play button in one that is too small for it in every window. This goes for the rows of `rows_scrolled` as well.
+- `rows_scrolled` without `rows`, with another number of entries, or with a changed row that has `fr`, `auto` or `%` in one of the lists
 - More than 32 columns or rows in a drawing, more than 64 elements or 64 groups in a drawing with its groups, or a size above 100,000 points or `fr`, or 10,000 `vw`, `vh` or `%`
 - `background = "flood"` in `[detail]`, or without `recipe = "duo"`
 
 **Only a warning:**
 
 - Keys that Oxytide does not know, so a theme for a newer version can work in an older one
-- Keys that do nothing where they are, such as `radius` without a `background`
+- Keys that do nothing where they are, such as `radius` without a `background`, or `rows_scrolled` anywhere but in a group of `[main]`
 - Sections that no drawing uses
 - A design without `format = 2` at the top. Oxytide reads it as a colour theme and uses only its colours. If it has none that can be used, it is refused.
 - A group without `rows` in an `auto` row, or without `columns` in an `auto` column

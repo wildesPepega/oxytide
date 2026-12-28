@@ -355,8 +355,9 @@ mod tests {
     use eframe::egui::{vec2, Color32, Event, FontId, Galley, Modifiers, PointerButton, Rect, Shape, Vec2};
 
     use super::super::font_texture::TEXTURE_LIMIT;
-    use super::super::tests::{only, themed};
-    use super::super::Drawer;
+    use super::super::shrink::tests::{frames, listed, scroll};
+    use super::super::tests::{only, themed, WINDOW};
+    use super::super::{Drawer, WallKind};
     use super::{LargeText, TRIED};
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{App, View};
@@ -752,7 +753,7 @@ mod tests {
                 (test.texture_side, test.pixels_per_point) = (side, pixels_per_point);
                 test.app.playlists = vec![Playlist { uuid: "own".into(), title: name.into(), number_of_tracks: Some(3), ..Default::default() }];
                 say(&mut test, TITLES[0]);
-                test.app.open_wall();
+                test.app.open_wall(WallKind::Playlists);
                 let mut at = None;
                 for n in 0..40 {
                     let drawn = test.frame(at.filter(|_| n == 20).map(Event::PointerMoved).into_iter().collect());
@@ -822,6 +823,84 @@ mod tests {
                     assert_eq!(at(i), first, "\"{line}\", with {other}, {side} wide, {pixels_per_point} pixels per point");
                 }
             }
+        }
+    }
+
+    /// The size that `title` is laid out in, and the height that it has on the screen. It is in the list as well,
+    /// but never as high.
+    fn title_of(drawn: &Drawn, title: &str) -> (f32, f32) {
+        let mut found: Vec<(f32, f32)> = Vec::new();
+        for clipped in &drawn.shapes {
+            if let Shape::Text(shape) = &clipped.shape {
+                if shape.galley.text() == title {
+                    found.push((font(&shape.galley).size, shape.visual_bounding_rect().height()));
+                }
+            }
+        }
+        found.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).expect(title)
+    }
+
+    fn tried() -> usize {
+        TRIED.with_borrow_mut(std::mem::take).len()
+    }
+
+    #[test]
+    fn no_size_is_laid_out_while_the_rows_glide() {
+        // In the last one, the page takes room from the title already at rest.
+        for window in [WINDOW, vec2(860.0, 640.0), vec2(860.0, 200.0)] {
+            let mut test = listed(window, 40);
+            let size = |test: &mut TestApp| title_of(&test.frame(vec![]), "Song 2").0;
+            let large = size(&mut test);
+            scroll(&mut test, 100.0);
+            tried();
+            for frame in 1..16 {
+                assert_eq!((size(&mut test), tried()), (large, 0), "{frame} on the way down, {window:?}");
+            }
+            let small = size(&mut test);
+            assert!(small < large && tried() > 0, "{small} and {large}, {window:?}");
+            scroll(&mut test, -100.0);
+            for frame in 1..=16 {
+                assert_eq!(size(&mut test), large, "{frame} on the way up, {window:?}");
+                assert_eq!(tried() > 0, frame == 1, "{frame} on the way up, {window:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_round_trip_empties_no_texture() {
+        for pixels_per_point in [1.0, 2.0] {
+            let mut test = listed(WINDOW, 40);
+            test.pixels_per_point = pixels_per_point;
+            frames(&mut test, 10);
+            let texture = |test: &TestApp| test.ctx.fonts(|fonts| Arc::as_ptr(&fonts.texture_atlas()) as usize);
+            for trip in 0..2 {
+                let before = texture(&test);
+                for by in [100.0, -100.0] {
+                    scroll(&mut test, by);
+                    for frame in 0..20 {
+                        test.frame(vec![]);
+                        assert!(trip == 0 || texture(&test) == before, "{frame} after {by}, {pixels_per_point}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_scaled_title_ends_within_one_step_of_the_fitted_one() {
+        for title in ["Song 2", "A song with a rather long name that fills its row"] {
+            let mut test = listed(WINDOW, 40);
+            test.app.current = titled(title);
+            frames(&mut test, 4);
+            let height = |drawn: &Drawn| title_of(drawn, title).1;
+            let at_rest = height(&test.frame(vec![]));
+            scroll(&mut test, 100.0);
+            let first = height(&test.frame(vec![]));
+            let scaled = height(&frames(&mut test, 14));
+            let drawn = test.frame(vec![]);
+            let step = height(&drawn) * super::STEP / title_of(&drawn, title).0;
+            assert!((height(&drawn) - scaled).abs() < step, "{title}: {scaled} and {}, one step is {step}", height(&drawn));
+            assert!((at_rest - first).abs() < 2.0 * step, "{title}: {at_rest} and {first}");
         }
     }
 

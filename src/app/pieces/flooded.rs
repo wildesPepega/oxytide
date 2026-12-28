@@ -7,7 +7,7 @@ use eframe::egui::{self, LayerId};
 use super::App;
 #[cfg(debug_assertions)]
 use crate::flood::Shore;
-use crate::flood::{mesh, Flood, Hole, Now, Side, Tide};
+use crate::flood::{edge_at, mesh, Edge, Flood, Hole, Now, Side, Tide};
 use crate::flood_gl::{Frame, Painter, State, SOFT};
 use crate::theme::color::Duo;
 use crate::theme::file_look;
@@ -25,6 +25,8 @@ pub struct Flooded {
     pub painter: Painter,
     /// Whether the flood in this frame moves, if there is one.
     pub moves: Option<bool>,
+    /// The front in this frame, if there is a flood.
+    pub(super) edge: Option<Edge>,
     flood: Flood,
     /// Which of egui's passes drew the flood last.
     pass: Option<u64>,
@@ -69,6 +71,11 @@ impl App {
     /// A song starts, which can be the same one again.
     pub(in crate::app) fn forget_seek(&mut self) {
         self.flooded.sought = None;
+    }
+
+    /// Where the front of this frame crosses the height `y`. `None` without a flood.
+    pub(super) fn front_at(&self, screen: egui::Rect, y: f32) -> Option<f32> {
+        self.flooded.edge.as_ref().map(|edge| edge_at(edge, screen, y))
     }
 
     fn song_id(&self) -> Option<u64> {
@@ -362,11 +369,12 @@ mod tests {
         assert!(found.iter().any(is_cover), "{cover:?} in {found:?}");
         assert!(found.iter().any(|hole| hole.size() == vec2(36.0, 36.0) && (hole.center().y - row).abs() < 3.0), "{found:?}");
 
+        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -180.0), modifiers: Modifiers::NONE };
+        let pointer = place(&test, "content").center();
+        test.frame(vec![Event::PointerMoved(pointer), wheel]);
+        frames(&mut test, 10);
         // a list draws a little beyond its edge
         let content = place(&test, "content").expand(4.0);
-        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -180.0), modifiers: Modifiers::NONE };
-        test.frame(vec![Event::PointerMoved(content.center()), wheel]);
-        frames(&mut test, 10);
         let rows: Vec<Rect> = holes(&test).into_iter().filter(|hole| !is_cover(hole)).collect();
         assert!(rows.iter().all(|hole| content.contains_rect(*hole)), "{rows:?} in {content:?}");
         assert!(rows.iter().any(|hole| hole.is_positive() && hole.height() < 35.0), "none is cut off: {rows:?}");

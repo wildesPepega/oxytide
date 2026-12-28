@@ -12,6 +12,9 @@ const MOST_POINTS: f32 = 100_000.0;
 const MOST_FR: f32 = 100_000.0;
 /// Of `vw`, `vh` and `%`: a hundred windows.
 const MOST_SHARE: f32 = 10_000.0;
+/// The least height of a scrolled row, which nobody sees. An `auto` track around a group without any height would
+/// go away together with its gap, and the page would get more room than [`Drawing::gives_up`] says.
+const LEAST_SCROLLED: f32 = 0.01;
 
 /// A name with its columns and rows.
 pub type Area = (String, Range<usize>, Range<usize>);
@@ -45,6 +48,8 @@ pub enum Align {
 pub struct Drawing {
     pub columns: Vec<Size>,
     pub rows: Vec<Size>,
+    /// The rows while the page is scrolled, as many as `rows`. Only a group has them.
+    pub rows_scrolled: Option<Vec<Size>>,
     pub column_gap: Length,
     pub row_gap: Length,
     /// Top, right, bottom, left.
@@ -99,6 +104,69 @@ impl Drawing {
         let has_own_cell = |track: usize| self.cells.iter().any(|cell| *cell.tracks(is_row) == (track..track + 1));
         (0..self.tracks(is_row).len()).all(has_own_cell) && !self.cells.iter().any(|cell| cell.fills(is_row))
     }
+
+    fn groups(&self) -> impl Iterator<Item = &Drawing> {
+        self.cells.iter().filter_map(|cell| match &cell.what {
+            What::Group(inner, _) => Some(&**inner),
+            What::Piece(_) => None,
+        })
+    }
+
+    /// Whether it or a group in it has `rows_scrolled`.
+    pub fn shrinks(&self) -> bool {
+        self.rows_scrolled.is_some() || self.groups().any(Drawing::shrinks)
+    }
+
+    /// With `rows_scrolled` in place of `rows`, in every group. For the checks of the reader.
+    pub fn fully_scrolled(&self) -> Drawing {
+        self.with_rows(&|rest, scrolled| {
+            let is_larger = scrolled.most(f32::INFINITY) > rest.most(f32::INFINITY);
+            if is_larger { rest.clone() } else { scrolled.clone() }
+        })
+    }
+
+    /// With every changed row `share` of the way to its scrolled size, in points.
+    pub fn scrolled(&self, share: f32, window: Vec2) -> Drawing {
+        self.with_rows(&|rest, scrolled| match given_up(rest, scrolled, window) {
+            Some((height, less)) => Size::Fixed(Length::Points(height - share * less)),
+            None => rest.clone(),
+        })
+    }
+
+    /// The height that all groups give up when they are fully scrolled.
+    pub fn gives_up(&self, window: Vec2) -> f32 {
+        let rows = self.rows.iter().zip(self.rows_scrolled.iter().flatten());
+        let own: f32 = rows.filter_map(|(rest, scrolled)| given_up(rest, scrolled, window)).map(|(_, less)| less).sum();
+        own + self.groups().map(|group| group.gives_up(window)).sum::<f32>()
+    }
+
+    /// `row` gets the sizes of a row at rest and scrolled, in every group that has both.
+    fn with_rows(&self, row: &dyn Fn(&Size, &Size) -> Size) -> Drawing {
+        let mut drawing = self.clone();
+        drawing.change_rows(row);
+        drawing
+    }
+
+    fn change_rows(&mut self, row: &dyn Fn(&Size, &Size) -> Size) {
+        for (rest, scrolled) in self.rows.iter_mut().zip(self.rows_scrolled.iter().flatten()) {
+            *rest = row(rest, scrolled);
+        }
+        for cell in &mut self.cells {
+            if let What::Group(inner, _) = &mut cell.what {
+                inner.change_rows(row);
+            }
+        }
+    }
+}
+
+/// The height of a row at rest, and how much lower it is when scrolled. `None` for a row that does not change.
+fn given_up(rest: &Size, scrolled: &Size, window: Vec2) -> Option<(f32, f32)> {
+    if rest == scrolled {
+        return None;
+    }
+    // Rows that change depend on the window alone.
+    let height = rest.fixed(0.0, window)?;
+    Some((height, (height - scrolled.fixed(0.0, window)?.max(LEAST_SCROLLED)).max(0.0)))
 }
 
 impl Cell {
@@ -179,6 +247,16 @@ impl Size {
                 Some(wanted.min(largest).max(smallest))
             }
             Size::Fr(_) | Size::Auto | Size::AutoOf(_) => None,
+        }
+    }
+
+    /// Whether it depends on the window alone: points, `vw`, `vh`, or a `clamp` of these.
+    pub fn is_of_window(&self) -> bool {
+        let is_percent = |length: &Length| matches!(length, Length::Percent(_));
+        match self {
+            Size::Fixed(length) => !is_percent(length),
+            Size::Clamp(smallest, wanted, largest) => ![smallest, wanted, largest].into_iter().any(is_percent),
+            Size::Fr(_) | Size::Auto | Size::AutoOf(_) => false,
         }
     }
 
@@ -538,6 +616,7 @@ mod tests {
         Drawing {
             columns: sizes(columns),
             rows: sizes(rows),
+            rows_scrolled: None,
             column_gap: Length::Points(0.0),
             row_gap: Length::Points(0.0),
             padding: [Length::Points(0.0); 4],
@@ -550,6 +629,105 @@ mod tests {
 
     fn gaps(gap: f32, drawing: Drawing) -> Drawing {
         Drawing { column_gap: Length::Points(gap), row_gap: Length::Points(gap), ..drawing }
+    }
+
+    fn shrinking(rows: &[&str], drawing: Drawing) -> Drawing {
+        let rows = rows.iter().map(|size| parse_any_size(size).unwrap()).collect();
+        Drawing { rows_scrolled: Some(rows), ..drawing }
+    }
+
+    /// As in Flood, with a page above a group that shrinks.
+    fn with_foot(rows: &[&str], scrolled: &[&str], layout: &str, groups: &[(&str, Drawing)]) -> Drawing {
+        let foot = shrinking(scrolled, drawing(&["1fr"], rows, layout, groups));
+        drawing(&["1fr"], &["1fr", "auto"], "page\nfoot", &[("foot", foot)])
+    }
+
+    #[track_caller]
+    fn rows_of<'a>(drawing: &'a Drawing, name: &str) -> &'a [Size] {
+        let cell = drawing.cells.iter().find(|cell| cell.name == name).expect(name);
+        let What::Group(inner, _) = &cell.what else { panic!("{name} is no group") };
+        &inner.rows
+    }
+
+    #[track_caller]
+    fn assert_rows(drawing: &Drawing, expected: &[f32]) {
+        let found: Vec<f32> = rows_of(drawing, "foot").iter().map(|size| size.fixed(0.0, Vec2::ZERO).expect("points")).collect();
+        assert_eq!(found.len(), expected.len());
+        assert!(found.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.001), "{found:?} is not {expected:?}");
+    }
+
+    const WINDOW: Vec2 = vec2(1440.0, 900.0);
+
+    #[test]
+    fn rows_glide_between_their_two_sizes() {
+        let view = with_foot(&["22vh", "24", "48"], &["6vh", "24", "48"], "a\nb\nc", &[]);
+        assert!(view.shrinks());
+        for (share, height) in [(0.0, 198.0), (0.5, 126.0), (1.0, 54.0)] {
+            assert_rows(&view.scrolled(share, WINDOW), &[height, 24.0, 48.0]);
+        }
+        assert!((view.gives_up(WINDOW) - 144.0).abs() < 0.001);
+        assert!((view.gives_up(vec2(860.0, 640.0)) - 102.4).abs() < 0.01);
+        assert_eq!(view.scrolled(1.0, WINDOW).rows, view.rows);
+        assert_eq!(rows_of(&view.fully_scrolled(), "foot")[0], Size::Fixed(Length::Vh(6.0)));
+    }
+
+    #[test]
+    fn a_row_never_grows() {
+        let view = with_foot(&["10vh"], &["200"], "a", &[]);
+        for share in [0.0, 0.5, 1.0] {
+            assert_rows(&view.scrolled(share, WINDOW), &[90.0]);
+        }
+        assert_eq!(view.gives_up(WINDOW), 0.0);
+        assert!((view.gives_up(vec2(1440.0, 3000.0)) - 100.0).abs() < 0.001);
+        // One row becomes higher and the other lower: only the lower one counts.
+        let both = with_foot(&["100", "140"], &["140", "100"], "a\nb", &[]);
+        assert_rows(&both.scrolled(1.0, WINDOW), &[100.0, 100.0]);
+        assert_eq!(rows_of(&both.fully_scrolled(), "foot"), [Size::Fixed(Length::Points(100.0)), Size::Fixed(Length::Points(100.0))]);
+    }
+
+    #[test]
+    fn a_group_that_shrinks_to_nothing_keeps_its_gap() {
+        let mut view = with_foot(&["100", "0"], &["0", "20"], "a\nb", &[]);
+        view.row_gap = Length::Points(40.0);
+        let page = |view: &Drawing| {
+            let placed = arrange(view, window(1440.0, 900.0), WINDOW, &mut |_, _| Vec2::ZERO);
+            placed.iter().find(|placed| placed.cell.name == "page").unwrap().rect.height()
+        };
+        assert_eq!(page(&view), 760.0);
+        assert!((page(&view.scrolled(1.0, WINDOW)) - 860.0).abs() < 0.1);
+        assert!((view.gives_up(WINDOW) - 100.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_row_that_is_the_same_in_both_keeps_its_size() {
+        let view = with_foot(&["1fr", "auto", "30%", "40"], &["1fr", "auto", "30%", "10"], "a\nb\nc\nd", &[]);
+        let half = view.scrolled(0.5, WINDOW);
+        assert_eq!(rows_of(&half, "foot"), [Size::Fr(1.0), Size::Auto, Size::Fixed(Length::Percent(30.0)), Size::Fixed(Length::Points(25.0))]);
+    }
+
+    #[test]
+    fn groups_in_groups_add_up() {
+        let inner = shrinking(&["10"], drawing(&["1fr"], &["30"], "c", &[]));
+        let view = with_foot(&["22vh", "48"], &["6vh", "48"], "a\nb", &[("b", inner)]);
+        assert!((view.gives_up(WINDOW) - 164.0).abs() < 0.001);
+        let scrolled = view.scrolled(1.0, WINDOW);
+        assert_rows(&scrolled, &[54.0, 48.0]);
+        let What::Group(foot, _) = &scrolled.cells[1].what else { panic!() };
+        assert_eq!(rows_of(foot, "b"), [Size::Fixed(Length::Points(10.0))]);
+    }
+
+    #[test]
+    fn a_drawing_without_the_key_does_not_shrink() {
+        let board = super::super::read::read(include_str!("../../examples/themes/board.toml")).unwrap();
+        for design in [super::super::read::glass(), &std::sync::Arc::new(board)] {
+            for view in [&design.main, &design.detail] {
+                for drawing in view.narrow.iter().map(|(_, drawing)| drawing).chain([&view.wide]) {
+                    assert!(!drawing.shrinks());
+                    assert_eq!(drawing.gives_up(WINDOW), 0.0);
+                    assert_eq!(drawing.scrolled(1.0, WINDOW), *drawing);
+                }
+            }
+        }
     }
 
     fn padded(padding: f32, drawing: Drawing) -> Drawing {

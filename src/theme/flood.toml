@@ -42,7 +42,7 @@ foot foot    foot
 
 [main.nav]
 style = "text"
-show = ["home", "search", "playlists", "settings", "library"]
+show = ["home", "search", "playlists", "mixes", "settings", "library"]
 
 [main.content]
 rows = "covers"
@@ -63,17 +63,24 @@ valign = "start"
 [main.foot]
 click = "detail"
 drag = "seek"
-columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
-rows = ["25vh", "48"]
+columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 457)"]
+rows = ["22vh", "24", "48"]
+rows_scrolled = ["7vh", "24", "48"]
 column_gap = "16"
 layout = """
 title  title  title title
+seek   seek   seek  seek
 artist status time  controls
 """
 
 [main.title]
 font = "display"
 size = "fit"
+# Keeps a list that is cut off away from the letters.
+padding = ["1vh", "0", "0", "0"]
+
+[main.seek]
+style = "line"
 
 [main.artist]
 size = 18
@@ -93,7 +100,7 @@ follow = "flood"
 style = "plain"
 align = "end"
 valign = "center"
-buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue"]
+buttons = ["shuffle", "previous", "play", "next", "repeat", "like", "volume", "queue", "detail"]
 
 [[main.narrow]]
 below = 900

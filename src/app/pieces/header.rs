@@ -53,6 +53,15 @@ impl App {
     pub(super) fn find_search(&mut self, ctx: &egui::Context, placed: &[Placed]) {
         let field = usable_search(placed, ctx.screen_rect().size());
         self.rects.has_search = field.is_some();
+        let of_page = egui::Id::new(PAGE_FIELD);
+        if let Some(name) = field.filter(|_| ctx.memory(|m| m.has_focus(of_page))) {
+            // The rows have made room for the view's own field, and the page has none from now on.
+            let own = piece_id(name).with(FIELD);
+            if let Some(cursor) = egui::text_edit::TextEditState::load(ctx, of_page) {
+                cursor.store(ctx, own);
+            }
+            ctx.memory_mut(|m| m.request_focus(own));
+        }
         if !std::mem::take(&mut self.search_wanted) {
             return;
         }
@@ -68,7 +77,7 @@ impl App {
             return self.focus_search(ctx);
         } else {
             self.go_search();
-            egui::Id::new(PAGE_FIELD)
+            of_page
         };
         if !ctx.memory(|m| m.has_focus(id)) {
             ctx.memory_mut(|m| m.request_focus(id));

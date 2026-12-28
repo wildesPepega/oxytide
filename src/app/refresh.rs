@@ -306,7 +306,7 @@ impl Refresh {
     /// The offset that keeps the rows of the open list where they are, once after they have changed.
     pub fn take_scroll(&mut self, open: Option<&str>) -> Option<f32> {
         let shift = std::mem::take(&mut self.shift);
-        // another page is drawn: where the list was left says nothing about where it is opened again
+        // another page is drawn: the list keeps its offset, whatever its songs are when it is opened again
         self.seen.take_if(|seen| Some(seen.uuid.as_str()) != open);
         self.seen.as_ref().filter(|_| shift != 0.0).map(|seen| seen.offset + shift)
     }
@@ -1187,11 +1187,10 @@ mod tests {
     }
 
     #[test]
-    fn a_list_opened_again_is_not_scrolled_to_where_it_was_left() {
+    fn a_list_opened_again_is_where_it_was_left() {
         let mut there = There::new(80);
         let (mut test, _) = shown(&there);
-        let top = titles(&test.frame(vec![]))[0].1;
-        wheel(&mut test, -900.0);
+        let left = titles(&wheel(&mut test, -900.0));
         test.app.go_home();
         test.frame(vec![]);
         test.app.open_playlist_from(&list(LIKED_UUID, "", 0));
@@ -1203,7 +1202,9 @@ mod tests {
         test.events.send(there.liked_answer(test.app.net.sent())).unwrap();
         test.app.handle_net_events();
         test.frame(vec![]);
-        assert_eq!(titles(&test.frame(vec![]))[0], (2000, top));
+        let after = titles(&test.frame(vec![]));
+        // the song that came meanwhile moves the others down, as nobody was looking
+        assert_eq!(after[1], (left[0].0, left[1].1));
     }
 
     #[test]

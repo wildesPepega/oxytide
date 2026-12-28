@@ -31,7 +31,7 @@ impl App {
     /// In a view with levels, one of them is called "Lyrics".
     pub(super) fn tab_labels(&self, ui: &egui::Ui) -> [&'static str; 2] {
         let view = self.shown_view(&self.design).drawing(ui.ctx().screen_rect().width());
-        [if has(view,&|piece| piece.element == Element::Levels) { "Text" } else { "Lyrics" }, "Credits"]
+        [if has(view,&|piece| piece.element == Element::Levels) { "Full lyrics" } else { "Lyrics" }, "Credits"]
     }
 
     pub(super) fn tabs_size(&self, ui: &egui::Ui) -> Vec2 {
@@ -347,7 +347,7 @@ pub mod tests {
 
     use eframe::egui::{pos2, vec2, Color32, ColorImage, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, TextureOptions, Vec2};
 
-    use super::super::tests::{flood, glass, only, themed, COVER, FREE, WINDOW};
+    use super::super::tests::{flood, glass, only, place, themed, COVER, FREE, WINDOW};
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::View as Page;
     use crate::audio::{Audio, AudioEv};
@@ -507,7 +507,7 @@ pub mod tests {
         assert!(test.app.stage.scene.is_none() && !test.app.stage.is_open);
         let asked = drawn.repaint.as_secs_f32();
         assert!((asked - 0.016).abs() < 0.001, "{asked}");
-        assert!(["Lyrics", "Credits"].iter().all(|tab| drawn.contains(tab)) && !drawn.contains("Text"));
+        assert!(["Lyrics", "Credits"].iter().all(|tab| drawn.contains(tab)) && !drawn.contains("Full lyrics"));
     }
 
     #[test]
@@ -557,7 +557,7 @@ pub mod tests {
                     texts.push("Artist 2");
                 }
                 if window.x >= 900.0 {
-                    texts.extend(["Text", "Credits"]);
+                    texts.extend(["Full lyrics", "Credits"]);
                 }
                 for text in texts {
                     let (rect, clip) = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
@@ -569,6 +569,25 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_drawer_with_all_the_lyrics_is_called_full_lyrics() {
+        let drawn = open(flood(WINDOW)).frame(vec![]);
+        assert_eq!(["Full lyrics", "Credits", "Text"].map(|tab| drawn.texts(tab).len()), [1, 1, 0]);
+        let drawn = open(glass()).frame(vec![]);
+        assert!(drawn.contains("Lyrics") && !drawn.contains("Full lyrics") && !drawn.contains("Text"));
+    }
+
+    #[test]
+    fn full_lyrics_fits_beside_the_names() {
+        let mut test = flood(vec2(900.0, 600.0));
+        test.app.current.as_mut().unwrap().title = "A very long title that no window in the world has enough room for".into();
+        let mut test = open(test);
+        test.frame(vec![]);
+        let row = ["names", "tabs", "levels", "close"].map(|name| place(&test, name));
+        assert!(row[0].width() >= 200.0, "{row:?}");
+        assert!(row.windows(2).all(|two| two[0].right() <= two[1].left()) && row[3].right() <= 900.0, "{row:?}");
     }
 
     #[test]

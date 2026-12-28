@@ -19,6 +19,8 @@ mod queue;
 mod queue_level;
 mod relief;
 mod ribbon;
+mod seek_line;
+mod shrink;
 mod stage;
 mod text_nav;
 mod timeline;
@@ -40,7 +42,7 @@ use crate::flood::{Shore, Side};
 use crate::model::{Album, Artist, Track};
 use crate::theme::layout::{arrange, inside, Align, Cell, Drawing, Placed, What};
 use crate::theme::{edge_on, element_look, file_look, fill_on, look, mirror, popup_look, window_ground, with_look, Ground, Mirror};
-use crate::theme::parts::{Click, ControlsStyle, Drag, Element, Font, GroupStyle, LyricsStyle, NavStyle, Options, Piece, Rows, Style, TextSize};
+use crate::theme::parts::{Click, ControlsStyle, Drag, Element, Font, GroupStyle, LyricsStyle, NavStyle, Options, Piece, Rows, SeekStyle, Style, TextSize};
 use crate::theme::read::{cell_has, has, View};
 use crate::ui;
 
@@ -55,11 +57,17 @@ pub use queue::{close_button, title_before, CLOSE};
 pub use relief::{has_stage, has_still_cover};
 #[cfg(test)]
 pub use relief::tests::covers_of_a_glide;
+#[cfg(test)]
+pub use seek_line::Line as SeekLine;
+pub use seek_line::LateLine;
+pub use shrink::Shrink;
 pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
 pub use wall::{Pointed, Wall};
+pub(super) use wall::WallKind;
 pub use words::{word_lyrics_switch, Reader};
+use player::Grab;
 use wall::Covered;
 use library::{LIBRARY_COLLAPSED, LIBRARY_EXPANDED};
 use more::{Extras, Missing};
@@ -68,6 +76,8 @@ use more::{Extras, Missing};
 const QUEUE_WIDTH: f32 = 310.0;
 /// How far the scroll bar of the page lies out in the padding, if there is that much.
 const SCROLL_BAR_REACH: f32 = 18.0;
+/// How far what an element paints can reach out of its cell.
+const SPILL: f32 = 4.0;
 
 #[derive(Default)]
 pub struct PieceRects {
@@ -87,6 +97,8 @@ pub struct PieceRects {
     /// The view has a search field of its own, with enough room.
     has_search: bool,
     extras: Extras,
+    /// So the button for it can be left out where that spares the other ones a "…" menu.
+    area_opens_detail: bool,
     /// A "…" menu is open.
     pub menu_open: bool,
     /// The page and the play button, inside their padding.
@@ -113,7 +125,7 @@ pub enum Want {
     Detail,
     Jam,
     Open(Drawer),
-    Wall,
+    Wall(WallKind),
     Settings,
     Track(Box<(Track, TrackAction)>),
     Artist(Artist),
@@ -168,10 +180,20 @@ impl App {
     /// Draws a whole view and carries out what was clicked.
     pub(super) fn draw_view(&mut self, ui: &mut Ui, view: &View) {
         let area = ui.max_rect();
-        let drawing = view.drawing(area.width());
+        let window = ui.ctx().screen_rect().size();
+        let at_rest = view.drawing(area.width());
+        let share = self.step_shrink(ui.ctx(), at_rest, window);
+        let scrolled = (share > 0.0).then(|| at_rest.scrolled(share, window));
+        let drawing = scrolled.as_ref().unwrap_or(at_rest);
         let is_detail = self.draws_detail();
         ui.set_opacity(self.stage.opening.opacity());
         self.forget_scrub_of_another_song();
+        self.song_links = std::mem::take(&mut self.song_links_now);
+        self.seek_area = None;
+        #[cfg(test)]
+        {
+            self.seek_line = None;
+        }
         if has(drawing, &|piece| piece.options == Options::Lyrics(LyricsStyle::Line)) {
             self.time_lyrics(ui.ctx());
         }
@@ -203,6 +225,9 @@ impl App {
         if made.is_some() {
             placed = self.arrange_with_menu(ui, drawing);
         }
+        if share > 0.0 && share < 1.0 {
+            self.find_rooms_at_rest(ui, at_rest);
+        }
         self.pointed = pointed;
         let placed = self.arrange_pointed(ui, drawing, placed);
         self.step_stage(ui, drawing, &placed);
@@ -220,6 +245,7 @@ impl App {
         }
         let tide = tide.filter(|_| !is_detail);
         self.front = tide.as_ref().map(|tide| tide.front);
+        self.flooded.edge = tide.as_ref().map(|tide| tide.edge);
         if self.fit_texts(ui.ctx(), &placed) {
             self.start_texture_anew(ui.ctx(), drawing);
         }
@@ -229,7 +255,6 @@ impl App {
         self.rects.own_grounds.extend(ground.breaks_glass.then(|| ui.ctx().screen_rect()));
         let mirror = self.mirror_on(ui, drawing, &placed, ground);
         self.draws_view = true;
-        let window = ui.ctx().screen_rect().size();
         let flows = self.wall_flows(tide.is_some());
         let wall = self.step_wall(ui.ctx(), flows).then(|| Covered::find(area, window, drawing, &placed)).flatten();
         if let Some(wall) = wall.as_ref().filter(|_| self.wall.t < 1.0) {
@@ -257,6 +282,7 @@ impl App {
         let mut wheel = takes_wheel.then(|| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
         let menus: Vec<&str> = titles(drawing).into_iter().map(|(title, group)| group.unwrap_or(title)).collect();
         self.draw_cells(ui, drawing, Around { placed: &placed, hidden, below, menus: &menus, click: None, hovered: false, drag: None, card: ui.clip_rect(), ground, mirror });
+        self.finish_seek_lines(ui);
         if let Some(wheel) = wheel.take_if(|_| !is_covered) {
             ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
         }
@@ -327,6 +353,7 @@ impl App {
             let What::Piece(piece) = &cell.what else { continue };
             if is_fit(piece) {
                 let room = inside(*rect, &piece.style.padding, window).size();
+                let room = self.shrink.at_rest.get(&cell.name).copied().unwrap_or(room);
                 self.large_text.fit(ctx, &cell.name, self.widest_texts(piece), family(piece.font()), room);
                 texts.extend(self.texts(piece, self.large_text.fitted_size(&cell.name)));
                 names.insert(cell.name.as_str());
@@ -433,8 +460,11 @@ impl App {
         let downwards = Layout::top_down(egui::Align::Min);
         // The relief reaches over the rest of its view, so it is drawn first and lies below.
         let has_relief = |cell: &&Cell| cell_has(cell, &|piece| piece.element == Element::Relief);
-        let others = drawing.cells.iter().filter(|cell| !has_relief(cell));
-        for cell in drawing.cells.iter().filter(has_relief).chain(others) {
+        // A seek line takes clicks across the whole window, so what stands beside it comes later and wins. Without
+        // anything there the order stays, because Tab follows it.
+        let has_line = |cell: &&Cell| !has_relief(cell) && seek_line::crosses_a_neighbour(cell, &drawing.cells, around.placed);
+        let others = drawing.cells.iter().filter(|cell| !has_relief(cell) && !has_line(cell));
+        for cell in drawing.cells.iter().filter(has_relief).chain(drawing.cells.iter().filter(has_line)).chain(others) {
             let Some(rect) = place_of(around.placed, cell) else { continue };
             match &cell.what {
                 What::Group(inner, GroupStyle(style)) => {
@@ -452,7 +482,8 @@ impl App {
                 What::Piece(piece) if around.hidden.contains(&cell.name.as_str()) => self.load_for_hidden(ui, &cell.name, piece, rect),
                 What::Piece(piece) => {
                     let piece = &*self.sized(&cell.name, piece);
-                    let size = self.drawn_size(ui, &cell.name, piece, rect.size());
+                    let smaller = self.smaller(ui, &cell.name, piece, rect.size());
+                    let size = smaller.as_ref().map_or_else(|| self.drawn_size(ui, &cell.name, piece, rect.size()), |smaller| smaller.size);
                     if size == Vec2::ZERO {
                         continue;
                     }
@@ -474,7 +505,9 @@ impl App {
                         Element::Controls | Element::Seek => Layout::left_to_right(egui::Align::Center),
                         _ => downwards,
                     };
-                    let mut child = section(ui, &cell.name, &piece.style, fill, around.ground, rect, content, layout);
+                    let place = smaller.as_ref().map(|smaller| smaller.place(content));
+                    let laid_out = place.map_or(content, |(_, laid_out, _)| laid_out);
+                    let mut child = section(ui, &cell.name, &piece.style, fill, around.ground, rect, laid_out, layout);
                     if piece.element == Element::Settings {
                         // The rings around it when the Rewind is there reach beyond it.
                         child.set_clip_rect(ui.clip_rect());
@@ -500,9 +533,17 @@ impl App {
                         self.cover3d.mirrored = mirror(around.ground, self.cover_ends).strength;
                     }
                     let opens = around.click == Some(Click::Detail) && around.hovered;
+                    let has_seek_line = seek_line::has_line(around.placed);
+                    if matches!(piece.element, Element::Title | Element::Artist | Element::Status) {
+                        self.song_links_now.push(rect);
+                    }
                     with_look(element_look(piece.style.color, around.ground_at(rect)), || {
                         ui::use_look(&mut child);
-                        self.draw_piece(&mut child, &cell.name, piece, rect, opens);
+                        if let Some((smaller, (room, _, transform))) = smaller.as_ref().zip(place) {
+                            shrink::transformed(&mut child, transform, |ui| self.draw_piece(ui, &cell.name, &smaller.piece, room, opens, has_seek_line));
+                        } else {
+                            self.draw_piece(&mut child, &cell.name, piece, rect, opens, has_seek_line);
+                        }
                     });
                 }
             }
@@ -535,7 +576,7 @@ impl App {
     }
 
     /// `cell` is the whole area, with the padding. `opens`: the pointer is where a click opens the detail view.
-    fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool) {
+    fn draw_piece(&mut self, ui: &mut Ui, name: &str, piece: &Piece, cell: Rect, opens: bool, has_seek_line: bool) {
         match (&piece.element, &piece.options) {
             (Element::Content, Options::Content(rows)) => {
                 self.name_size = piece.style.size.map(|_| points(piece));
@@ -550,7 +591,7 @@ impl App {
             (Element::Relief, _) => self.piece_relief(ui, piece, cell),
             (Element::Timeline, _) => self.piece_timeline(ui),
             (Element::Levels, _) => self.piece_levels(ui),
-            (Element::Title, _) => self.piece_title(ui, piece),
+            (Element::Title, _) => self.piece_title(ui, piece, has_seek_line),
             (Element::Artist, _) => self.piece_artist(ui, piece),
             (Element::Time, _) => {
                 let room = inside(cell, &piece.style.padding, ui.ctx().screen_rect().size());
@@ -558,6 +599,7 @@ impl App {
             }
             (Element::Status, Options::Status(show)) => self.piece_status(ui, piece, show),
             (Element::Controls, Options::Controls { buttons, style }) => self.piece_controls(ui, name, buttons, *style),
+            (Element::Seek, Options::Seek { style: SeekStyle::Line }) => self.piece_seek_line(ui, name, cell),
             (Element::Seek, _) => self.piece_seek(ui),
             (Element::Queue, _) => self.piece_queue(ui),
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Column)) => self.piece_lyrics(ui),
@@ -598,6 +640,7 @@ impl App {
                 self.status_text(ui, piece, show).map_or(Vec2::ZERO, |(_, status)| text(status))
             }
             (Element::Controls, Options::Controls { buttons, style }) => self.controls_size(ui, name, buttons, *style, inner.x),
+            (Element::Seek, Options::Seek { style: SeekStyle::Line }) => vec2(inner.x, seek_line::ROOM),
             (Element::Seek, _) => vec2(inner.x, 20.0),
             // One endless line would otherwise take the room from everything else.
             (Element::Lyrics, Options::Lyrics(LyricsStyle::Line)) => self.sung_line_size(ui, piece, inner, 2),
@@ -635,13 +678,16 @@ impl App {
         if self.current.is_none() || !(menu || style.click.is_some() || style.drag.is_some()) {
             return around;
         }
+        if style.drag == Some(Drag::Seek) {
+            self.seek_area = Some(rect);
+        }
         let click = style.click.or(around.click);
         let drag = style.drag.or(around.drag);
         // An area takes the drags of the one around it along, or it could not keep them from it.
         let sense = if drag.is_some() { Sense::click_and_drag() } else { Sense::click() };
         let resp = ui.interact(rect, Id::new(("click", name)), sense);
         if drag == Some(Drag::Seek) {
-            self.drag_seek(ui, &resp);
+            self.drag_seek(ui, &resp, Grab::Along);
         }
         let hovered = resp.hovered() || (style.click.is_none() && around.hovered);
         let want = match click {
@@ -708,8 +754,8 @@ impl App {
             Want::Detail => self.now_open = !self.now_open,
             Want::Jam => self.open_jam(),
             Want::Open(what) => self.open_drawer(what),
-            Want::Wall if self.wall.is_open => self.close_wall(),
-            Want::Wall => self.open_wall(),
+            Want::Wall(kind) if self.shows_wall(kind) => self.close_wall(),
+            Want::Wall(kind) => self.open_wall(kind),
             Want::Settings => {
                 self.profile_menu_open = true;
                 self.profile_menu_button = None;
@@ -734,10 +780,9 @@ impl App {
         let pad = egui::Margin { left: reach(page.left() - cell.left()), right: reach(cell.right() - page.right()), top: 0, bottom: 0 };
         let mut ui = ui.new_child(UiBuilder::new().max_rect(page + pad));
         let list = self.open_playlist.as_ref().filter(|_| self.view == Page::Playlists).map(|open| open.uuid.clone());
-        let mut area = egui::ScrollArea::vertical()
-            .id_salt(("main_scroll", self.view as u8))
-            .auto_shrink([false, false]);
-        if let Some(offset) = self.refresh.take_scroll(list.as_deref()) {
+        let id = self.page_id();
+        let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
+        if let Some(offset) = self.refresh.take_scroll(list.as_deref()).or_else(|| self.shrink.end_of(id, page.height())) {
             area = area.vertical_scroll_offset(offset);
         }
         let shown = area.show(&mut ui, |ui| {
@@ -751,6 +796,7 @@ impl App {
             ui.add_space(8.0);
         });
         self.refresh.scrolled_to(list.as_deref(), shown.state.offset.y);
+        self.shrink.report(ui.ctx(), id, &shown);
     }
 }
 
@@ -770,7 +816,7 @@ fn section(ui: &Ui, name: &str, style: &Style, fill: Option<Color32>, ground: Gr
         Rect::from_x_y_ranges(rect.x_range().shrink(2.0), inner.y_range())
     } else {
         // (without a card there is no edge to keep free: only keep it on screen)
-        rect.expand(4.0)
+        rect.expand(SPILL)
     };
     // Not a child of `ui`: those are numbered in the order they come, and lose what egui
     // remembers of them when another cell comes or goes.
@@ -1110,10 +1156,10 @@ mod tests {
     fn the_icons_of_flood_end_where_the_cover_does() {
         for window in [WINDOW, vec2(1800.0, 640.0), vec2(960.0, 600.0)] {
             let mut test = flood(window);
-            let last = only(&test.frame(vec![]), crate::ui::icons::QUEUE);
+            let last = only(&test.frame(vec![]), crate::ui::icons::ARROWS_OUT_SIMPLE);
             let cover = place(&test, "cover");
-            // The drawing in the icon ends 2 points before the icon.
-            assert!((last.right() - cover.right()).abs() < 2.5, "{last:?}, {cover:?}");
+            // The drawing in the icon ends 3 points before the icon.
+            assert!((last.right() - cover.right()).abs() < 3.5, "{last:?}, {cover:?}");
         }
     }
 

@@ -105,10 +105,10 @@ side and dark on the other. Covers keep their own colours.
 
 Arrangement:
 
-- Left, 190 points: Home, Search, Playlists, Settings, then the
+- Left, 190 points: Home, Search, Playlists, Mixes, Settings, then the
   playlists of the library as plain text. They fill the room below and scroll
-  by themselves if there are more. "Playlists" opens the wall of covers
-  described below. "Settings" opens today's menu with Rewind, jam, settings,
+  by themselves if there are more. "Playlists" and "Mixes" open the wall of
+  covers described below. "Settings" opens today's menu with Rewind, jam, settings,
   WinAMP look and sign-out.
 - Middle: the current page (playlist, search, artist, home, import, Rewind).
   Song rows are 46 points high and have a square cover of 36 points, without
@@ -117,10 +117,11 @@ Arrangement:
   `clamp(100, 30vh, 30vw)`, so at most 30 vw, and the page keeps its room in a
   narrow, high window.
 - Bottom third: the song title across the window, as large as fits into 93.6 % of
-  the width and 25 vh of height. Below it the artist, the time and the controls.
+  the width and 22 vh of height. Below it a thin line across the whole window shows
+  how far the song is, and below that are the artist, the time and the controls.
   The time travels with the front inside the space between artist and controls.
-  The column of the controls is `clamp(200, 52vw, 415)`, so it gets narrower in a
-  small window.
+  The column of the controls is `clamp(200, 52vw, 457)`, so it gets narrower in a
+  small window. Its last button, with two arrows, opens the full-screen player.
   In a jam, a line with the number of listeners stands next to the artist and
   opens the jam panel.
 
@@ -136,7 +137,17 @@ begins. This takes 1.1 seconds with a crossfade too.
 
 A click on a free spot of the bottom third opens the detail view, and so does a
 click on the cover. Dragging sideways in the bottom third seeks: the full window
-width is the full song. Title and artist stay links.
+width is the full song. Title and artist stay links for a click, but a drag that
+starts on them seeks too. A click on the line jumps to that place. With the pointer
+in the bottom third, a handle shows where the front crosses the line, and a tick
+with a time shows where a click would go. The full rules are in
+`2026-12-27-flood-usability-design.md`.
+
+While the page or the wall of covers is scrolled, the row of the title is 7 vh
+high instead of 22, and the page gets the difference below its lower edge. At 900
+points that is 135, about three more songs. At the top the title is large again.
+The page does not move under the pointer, and a list too short to need the room
+keeps the large title.
 
 ### The wall of covers
 
@@ -161,6 +172,12 @@ big cover and the sung line; `nav` and the bottom third stay where they are.
 - **Right click** opens today's menu (Play, Open, Share, Edit details, Delete),
   with Shuffle, Add to queue and Download added. The playlists in `nav` have
   the same menu.
+- **Mixes.** "Mixes" opens the same wall with the mixes of Home, each once and in
+  the order of Home. Its head has only the word "Mixes" and "Close". A click on the
+  other entry changes what the open wall shows, a click on its own entry closes it.
+  Each of the two keeps its place. If no mix is known, the wall says why, and after
+  a failed request it has a button "Try again". The full rules are in
+  `2026-12-27-flood-usability-design.md`.
 
 The flood runs over the wall and swaps its colours like everywhere else. The
 covers keep theirs, even while the wall is moving.
@@ -228,9 +245,9 @@ pauses nothing until the pointer has moved. A button that comes to lie under the
 pointer still removes.
 
 **Everything else from today's full-screen player** opens in a drawer from the
-right, 360 points wide. Two buttons next to the zoom levels open it: "Text" for
-the whole text of the lyrics and "Credits". The jam panel uses the same drawer.
-The drawer exists in both views and lies above everything else.
+right, 360 points wide. Two buttons next to the zoom levels open it: "Full
+lyrics" for the whole text of the lyrics and "Credits". The jam panel uses the
+same drawer. The drawer exists in both views and lies above everything else.
 
 ### Lyrics on the timeline
 
@@ -408,16 +425,20 @@ foot foot    foot
 [main.foot]                 # a group: a drawing inside the drawing
 click = "detail"
 drag = "seek"
-columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 415)"]
-rows = ["25vh", "48"]
+columns = ["auto", "auto", "1fr", "clamp(200, 52vw, 457)"]
+rows = ["22vh", "24", "48"]
 layout = """
 title  title  title title
+seek   seek   seek  seek
 artist status time  controls
 """
 
 [main.title]
 font = "display"
 size = "fit"
+
+[main.seek]
+style = "line"              # "bar" is the classic seek bar
 
 [main.status]
 show = ["jam"]
@@ -444,7 +465,7 @@ controls controls controls controls
 """
 
 [detail.tabs]
-style = "drawer"            # "Text" and "Credits" open the drawer
+style = "drawer"            # "Full lyrics" and "Credits" open the drawer
 
 [detail.timeline]
 playhead = "34%"
@@ -470,6 +491,11 @@ playhead = "34%"
   `fr` (a share of what is left), or `clamp(280, 42%, 560)` with a smallest,
   a wanted and a largest size. A size can be at most 100,000 points, 100,000 `fr`,
   or 10,000 `vw`, `vh` or `%`. A file with a larger one is refused.
+- A group in `[main]` can have `rows_scrolled`, the heights of its rows while the
+  page is scrolled. A row that changes needs points, `vw`, `vh` or a `clamp` of
+  these in both lists, and never gets higher. The page and the play button need
+  their room in both. Elsewhere the key is a warning. The name stays free for areas.
+  All rules are in `2026-12-27-flood-usability-design.md`.
 - `auto` measures what lies in that column or row alone. An element that covers
   several is not measured. An empty group with a column of 180 therefore means
   "at least 180 wide".
@@ -500,11 +526,12 @@ playhead = "34%"
 
 Every group and every element can have `click` (`"detail"`, `"play"` or `"none"`)
 and `drag` (`"seek"` or `"none"`). They apply where nothing inside handles the
-mouse itself, such as a button or a link. If a file says nothing, two things in
-the main view have `click = "detail"`: the outermost group around `controls`, and
-`cover`. Neither gets it inside a group that already has a `click`. A theme in
-which nothing opens the detail view is allowed; the "…" menu and the key F open
-it in every theme. F is a new shortcut.
+mouse itself. A button takes both. A link takes the click, but a drag that starts
+on the title, an artist or the note of a jam seeks. If a file says nothing, two
+things in the main view have `click = "detail"`: the outermost group around
+`controls`, and `cover`. Neither gets it inside a group that already has a
+`click`. A theme in which nothing opens the detail view is allowed; the "…" menu
+and the key F open it in every theme. F is a new shortcut.
 
 Dragging the width of the window goes through the whole song. The song jumps when
 the mouse button is let go, and the time shows the new place until then. If the
@@ -523,16 +550,16 @@ has both views. If `[main]` or `[detail]` is there, it needs a `layout`. All oth
 | Name | Main | Detail | What it is |
 |------|:----:|:------:|------------|
 | `content` | required | | The current page. `size` is the size of the page's name, from 1 to 64 points and 25 if left out |
-| `nav` | yes | | Home, Search, Playlists, Settings and the library. `show` picks the parts. `style` is `text` (the names of the playlists, and "Playlists" opens the wall) or `covers` (the whole library with "New playlist" and the downloads filter, collapsible, as today) |
+| `nav` | yes | | Home, Search, Playlists, Settings and the library. `show` picks the parts and can add Mixes, which is not there without it. `style` is `text` (the names of the playlists, and "Playlists" and "Mixes" open the wall) or `covers` (the whole library with "New playlist" and the downloads filter, collapsible, as today) |
 | `home`, `search`, `settings` | yes | yes | The single buttons and the search field |
 | `cover` | yes | yes | The cover, in the detail view with today's transitions, reflection and foil |
 | `title`, `artist`, `time` | yes | yes | Text; `size` is a number or `"fit"` |
 | `status` | yes | yes | Quality, crossfade, jam; `show` picks the parts |
-| `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue. `style` is `round` (fields around the buttons, as in Glass) or `plain` (icons of 21 points in fields of 42, without circles) |
-| `seek` | yes | yes | The classic seek bar with times |
+| `controls` | required | yes | `buttons` lists them in order: shuffle, previous, play, next, repeat, like, volume, queue, detail. The last opens the detail view and closes it. `style` is `round` (fields around the buttons, as in Glass) or `plain` (icons of 21 points in fields of 42, without circles) |
+| `seek` | yes | yes | `style` is `bar` (the classic seek bar with times) or `line` (a thin line across the window, 24 high with the time under the pointer) |
 | `lyrics` | yes | yes | `style` is `line` (the sung line in as many rows as fit, no room while nobody sings; an `auto` row asks for two at most) or `column` (today's view) |
 | `queue` | yes | yes | The queue panel. In the main view it takes room only while it is open |
-| `relief`, `timeline`, `levels` | | yes | As described above. Each at most once in a drawing, and a drawing with a `timeline` needs `levels`. In a view with `levels` the first button of `tabs` reads "Text". |
+| `relief`, `timeline`, `levels` | | yes | As described above. Each at most once in a drawing, and a drawing with a `timeline` needs `levels`. In a view with `levels` the first button of `tabs` reads "Full lyrics". |
 | `tabs` | | yes | Lyrics text and credits. `style` is `switch` (as today, for a `lyrics` column beside it) or `drawer` |
 | `close` | | yes | Closes the detail view |
 
@@ -569,12 +596,14 @@ A theme may leave elements out. Their functions stay reachable:
   has a `timeline` and a `relief` with room for a cover and its button, otherwise
   the drawer. Without the covers of the relief no song could be removed.
 - No `close`: the button is drawn in the top right corner.
-- No `tabs`: "Text" and "Credits" are in the "…" menu of `controls` and open the
-  drawer.
+- No `tabs`: "Full lyrics" and "Credits" are in the "…" menu of `controls` and open
+  the drawer.
 - No `queue` and no `status`: the jam panel opens from the settings menu, in the
   drawer.
 - No `nav`: the settings menu has an entry "Playlists" that opens the wall. In a
-  theme without a `flood` background the wall fades in instead of flowing.
+  theme without a `flood` background the wall fades in instead of flowing. Below it
+  is "Mixes", but only in a theme that has `"mixes"` in the `show` of a `nav` in
+  another drawing. In every theme Home lists the mixes.
 
 An element is left out if it is not in the drawing for the present window, which
 can be a narrow one, or if its area is too small to use. `search`, `queue`,
@@ -719,6 +748,9 @@ does not use them. "Match the interface to the cover" stays and turns
   longer than a picture at 240 Hz, so it still costs one or two.
 - Lyrics without word times rest on whole pixels, where they are sharp, and glide
   between them.
+- The rows of `rows_scrolled` glide for a quarter of a second, in Calm too, and ask
+  for frames only on the way. A hidden window jumps. Fitted text is laid out in its
+  size at rest and scaled, so no frame on the way draws new letters.
 - The relief steps down by the time between frames (22 ms), so a fast screen does
   not trigger it.
 - Paused, once everything has settled: no animation. The app still wakes up twice

@@ -55,6 +55,7 @@ words!(Button {
     Like = "like",
     Volume = "volume",
     Queue = "queue",
+    Detail = "detail",
 });
 
 words!(Note { Quality = "quality", Rate = "rate", Crossfade = "crossfade", Jam = "jam" });
@@ -75,10 +76,14 @@ words!(
         Home = "home",
         Search = "search",
         Playlists = "playlists",
+        Mixes = "mixes",
         Settings = "settings",
         Library = "library",
     }
 );
+
+/// What a text `nav` shows when its section has no `show`.
+pub const DEFAULT_SHOW: [NavPart; 5] = [NavPart::Home, NavPart::Search, NavPart::Playlists, NavPart::Settings, NavPart::Library];
 
 words!(
     /// Fields around the buttons, or only icons.
@@ -86,6 +91,8 @@ words!(
 );
 
 words!(Follow { Flood = "flood" });
+
+words!(SeekStyle { Bar = "bar", Line = "line" });
 
 words!(LyricsStyle { Column = "column", Line = "line" });
 
@@ -209,12 +216,15 @@ pub enum Options {
     Content(Rows),
     Nav {
         style: NavStyle,
-        /// All of them with [`NavStyle::Covers`].
+        /// Always [`DEFAULT_SHOW`] with [`NavStyle::Covers`].
         show: Vec<NavPart>,
     },
     Time {
         /// It goes with the front of the flood.
         follows_flood: bool,
+    },
+    Seek {
+        style: SeekStyle,
     },
     Lyrics(LyricsStyle),
     Tabs(TabsStyle),
@@ -232,7 +242,7 @@ impl Element {
             Element::Status => &["show"],
             Element::Controls => &["buttons", "style"],
             Element::Nav => &["style", "show"],
-            Element::Tabs | Element::Lyrics => &["style"],
+            Element::Tabs | Element::Lyrics | Element::Seek => &["style"],
             Element::Content => &["rows", "size"],
             Element::Time => &["follow"],
             Element::Timeline => &["playhead"],
@@ -360,7 +370,7 @@ impl<'a> Reader<'a> {
             Element::Nav => {
                 let style = section.get("style").map_or(Ok(NavStyle::Covers), |entry| self.word(entry))?;
                 let show = section.get("show").map(|entry| Ok((entry, self.words(entry)?))).transpose()?;
-                let all = || NavPart::WORDS.iter().map(|(_, part)| *part).collect();
+                let all = || DEFAULT_SHOW.to_vec();
                 let show = match show {
                     Some((entry, _)) if style == NavStyle::Covers => {
                         self.warn(entry.key_at, format!("\"show\" does nothing in {path} without style = \"text\""));
@@ -388,6 +398,10 @@ impl<'a> Reader<'a> {
             }
             Element::Tabs => {
                 Ok(Options::Tabs(section.get("style").map_or(Ok(TabsStyle::Switch), |entry| self.word(entry))?))
+            }
+            Element::Seek => {
+                let style = section.get("style").map_or(Ok(SeekStyle::Bar), |entry| self.word(entry))?;
+                Ok(Options::Seek { style })
             }
             Element::Lyrics => {
                 Ok(Options::Lyrics(section.get("style").map_or(Ok(LyricsStyle::Column), |entry| self.word(entry))?))

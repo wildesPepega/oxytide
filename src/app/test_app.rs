@@ -277,6 +277,7 @@ impl TestApp {
             shapes: output.shapes,
             repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             events: output.platform_output.events,
+            cursor: output.platform_output.cursor_icon,
         }
     }
 
@@ -316,6 +317,7 @@ pub struct Drawn {
     pub repaint: Duration,
     /// What a screen reader is told.
     pub events: Vec<egui::output::OutputEvent>,
+    pub cursor: egui::CursorIcon,
 }
 
 impl Drawn {

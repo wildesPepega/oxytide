@@ -246,6 +246,7 @@ pub enum Ev {
         message: String,
     },
     Home(Vec<(String, Vec<Playlist>)>),
+    HomeFailed,
     /// A short success message for the UI toast.
     Info(String),
     Radio {
@@ -1418,7 +1419,10 @@ async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed
                 }
             });
         }
-        Err(e) => send_error(ev, &e),
+        Err(e) => {
+            send_error(ev, &e);
+            let _ = ev.send(Ev::HomeFailed);
+        }
     }
 }
 
@@ -1473,7 +1477,10 @@ async fn load_home(client: &mut TidalClient, ev: &Sender<Ev>) {
             crate::cache::write("home", &sections);
             let _ = ev.send(Ev::Home(sections));
         }
-        Err(e) => log::warn!("home failed: {}", crate::http::describe(&e)),
+        Err(e) => {
+            log::warn!("home failed: {}", crate::http::describe(&e));
+            let _ = ev.send(Ev::HomeFailed);
+        }
     }
 }
 
@@ -1654,7 +1661,7 @@ mod failure_tests {
 
 #[cfg(test)]
 mod lyrics_tests {
-    use super::{read_only, Cmd, Ev, Net, Prepared, Wanted};
+    use super::{load_user, read_only, Cmd, Ev, Net, Prepared, Wanted};
     use crate::streaming_right::StreamingRight;
     use crate::tidal::test_server::{client, serve};
 
@@ -1668,6 +1675,24 @@ mod lyrics_tests {
             let told = events.try_iter().find_map(|ev| if let Ev::Lyrics { lyrics, .. } = ev { Some(lyrics.is_some()) } else { None });
             assert_eq!(told, Some(is_answer), "{status}");
         }
+    }
+
+    #[test]
+    fn a_failed_home_is_reported() {
+        let told = |status: u16, command: Cmd| {
+            let (address, _) = serve(move |_| (status, "{}".into()));
+            let (sender, events) = std::sync::mpsc::channel();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let mut client = client(&address);
+            match command {
+                Cmd::LoadUser => runtime.block_on(load_user(&mut client, &sender, 1, &Default::default())),
+                other => runtime.block_on(read_only(client, other, sender, &Prepared::default(), &StreamingRight::none())),
+            }
+            events.try_iter().collect::<Vec<Ev>>()
+        };
+        assert!(matches!(&told(500, Cmd::LoadHome)[..], [Ev::HomeFailed]));
+        assert!(matches!(&told(200, Cmd::LoadHome)[..], [Ev::Home(sections)] if sections.is_empty()));
+        assert!(matches!(&told(500, Cmd::LoadUser)[..], [Ev::Error(_), Ev::HomeFailed]), "without a session nobody asks for Home");
     }
 
     #[test]

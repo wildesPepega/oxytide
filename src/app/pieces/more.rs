@@ -31,6 +31,7 @@ pub const LEAST_SLIDER: f32 = 50.0;
 /// Tracks add up to a hair less than asked for.
 const HAIR: f32 = 0.5;
 const TILE_GAP: f32 = 8.0;
+const GROW: &str = "Full-screen player";
 
 /// What has to be somewhere else as long as the drawings for this window stay like this. Search, queue and
 /// library belong to the main view, also while the detail view is open.
@@ -45,6 +46,8 @@ pub struct Missing {
     pub queue_has_level: bool,
     /// Home or the playlists.
     pub nav: bool,
+    /// Only if a drawing of the main view has the entry for their wall.
+    pub mixes: bool,
     /// The main view may have them, but a detail view that has neither them nor the settings covers it.
     pub is_home_covered: bool,
     pub is_search_covered: bool,
@@ -120,6 +123,10 @@ pub struct ButtonRow {
 }
 
 impl ButtonRow {
+    fn lacks_room_with_detail(&self) -> bool {
+        !self.hidden.is_empty() && self.shown.iter().chain(&self.hidden).any(|button| *button == Button::Detail)
+    }
+
     /// The room before "…".
     pub fn menu_gap(&self) -> f32 {
         self.shown.last().map_or(0.0, |last| gap(self.style, *last, Button::Queue))
@@ -134,6 +141,13 @@ impl App {
             self.row_width(ui, row) + slider <= room + HAIR
         };
         let mut row = ButtonRow { shown: buttons.to_vec(), hidden: Vec::new(), has_menu: has_extras, style };
+        if self.rects.area_opens_detail && !fits(&row) {
+            let (hidden, shown) = buttons.iter().partition(|button| **button == Button::Detail);
+            let others = ButtonRow { shown, hidden, has_menu: has_extras, style };
+            if fits(&others) {
+                return others;
+            }
+        }
         while !fits(&row) {
             let Some(last) = row.shown.iter().rposition(|button| *button != Button::Play) else {
                 row.has_menu = false;
@@ -148,7 +162,13 @@ impl App {
     /// Draws as many elements as it takes to find `controls` with room for what is left out.
     pub(super) fn arrange_with_menu<'d>(&mut self, ui: &Ui, drawing: &'d Drawing) -> Vec<Placed<'d>> {
         self.rects.extras = Extras::None;
-        let placed = self.arranged(ui, drawing);
+        self.rects.area_opens_detail = false;
+        let mut placed = self.arranged(ui, drawing);
+        let lacks_room = self.rows(ui, &placed).any(|(_, row)| row.lacks_room_with_detail());
+        self.rects.area_opens_detail = !self.draws_detail() && opens_detail(drawing, &placed, None);
+        if self.rects.area_opens_detail && lacks_room {
+            placed = self.arranged(ui, drawing);
+        }
         // the menu does not change it
         let mut queue_has_level = None;
         self.rects.missing = self.find_missing(ui, drawing, &placed, &mut queue_has_level);
@@ -188,6 +208,8 @@ impl App {
         let in_detail = self.draws_detail();
         let design = self.design.clone();
         let [main, detail_view] = [&design.main, &design.detail].map(|view| view.drawing(ui.max_rect().width()));
+        let shrunk = self.main_shrunk(main, window);
+        let main = shrunk.as_ref().unwrap_or(main);
         let mut outline = self.outline(ui, if in_detail { main } else { detail_view });
         let made = if in_detail { self.with_room_for_page(ui, main, &outline, false) } else { None };
         if let Some(made) = &made {
@@ -232,6 +254,10 @@ impl App {
         let settings_in_nav = !settings && nav_has(NavPart::Settings);
         let settings_menu = !settings && (in_detail || !settings_in_nav);
         let is_covered = |own: Element| in_detail && settings_menu && !has_room(placed, LEAST, &element(own));
+        let mut main_drawings = design.main.narrow.iter().map(|(_, narrow)| narrow).chain([&design.main.wide]);
+        let offers_mixes = main_drawings.any(|drawing| has(drawing, &|piece| piece.leads_to(NavPart::Mixes)));
+        let nav = !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists));
+        let is_home_covered = is_covered(Element::Home);
 
         let tabs = self.tabs_size(ui) * vec2(LEAST_TABS, 0.5);
         let tabs = |style: TabsStyle| has_room(in_detail_view, tabs, &|piece| piece.options == Options::Tabs(style));
@@ -250,21 +276,24 @@ impl App {
             .rows(ui, placed)
             .flat_map(|(_, row)| if row.has_menu { [row.shown, row.hidden].concat() } else { row.shown })
             .collect();
-        let buttons = Button::WORDS.iter().map(|(_, button)| *button);
+        // The way into the detail view has an entry of its own.
+        let buttons = Button::WORDS.iter().map(|(_, button)| *button).filter(|button| *button != Button::Detail);
+        let detail = in_detail || offered.contains(&Button::Detail) || opens_detail(drawing, placed, None);
         let search = !has_room(in_main, LEAST_SEARCH, &element(Element::Search));
         Missing {
             search,
             search_entry: search && !words_have(NavPart::Search),
             queue: !queue,
             queue_has_level,
-            nav: !(nav_has(NavPart::Home) && nav_has(NavPart::Playlists)),
-            is_home_covered: is_covered(Element::Home),
+            nav,
+            mixes: offers_mixes && (!words_have(NavPart::Mixes) || nav || is_home_covered),
+            is_home_covered,
             is_search_covered: is_covered(Element::Search),
             settings: !settings,
             settings_in_nav,
             close: in_detail && !has_room(placed, LEAST, &element(Element::Close)),
             text: !text,
-            detail: !in_detail && !opens_detail(drawing, placed, None),
+            detail: !detail,
             song: !song,
             settings_menu,
             buttons: buttons.filter(|button| !offered.contains(button)).collect(),
@@ -280,10 +309,10 @@ impl App {
     }
 
     pub(super) fn estimating<R>(&mut self, look: impl FnOnce(&mut Self) -> R) -> R {
-        // The name in it is one of another view.
-        let extras = std::mem::take(&mut self.rects.extras);
+        // They are about another view.
+        let of_view = (std::mem::take(&mut self.rects.extras), std::mem::take(&mut self.rects.area_opens_detail));
         let answer = look(self);
-        self.rects.extras = extras;
+        (self.rects.extras, self.rects.area_opens_detail) = of_view;
         answer
     }
 
@@ -369,7 +398,7 @@ impl App {
         let entries = [
             (text, icons::QUOTES, words, Want::Open(Drawer::Text)),
             (text, icons::IDENTIFICATION_CARD, credits, Want::Open(Drawer::Credits)),
-            (detail, icons::ARROWS_OUT_SIMPLE, "Full-screen player", Want::Detail),
+            (detail, icons::ARROWS_OUT_SIMPLE, GROW, Want::Detail),
         ];
         for (_, icon, label, want) in entries.into_iter().filter(|(is_missing, ..)| *is_missing) {
             if entry(ui, has_song, icon, label) {
@@ -424,6 +453,13 @@ impl App {
                 return;
             }
             Button::Play => (icons::PLAY, "Play / Pause", Want::Play),
+            Button::Detail => {
+                let (icon, label) = if self.draws_detail() { (icons::ARROWS_IN_SIMPLE, "Minimize") } else { (icons::ARROWS_OUT_SIMPLE, GROW) };
+                if entry(ui, self.current.is_some(), icon, label) {
+                    self.wants.push(Want::Detail);
+                }
+                return;
+            }
         };
         if entry(ui, true, icon, label) {
             self.wants.push(want);

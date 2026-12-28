@@ -279,7 +279,7 @@ mod tests {
 
     use super::super::detail::tests::{detailed, effects, load, play};
     use super::super::tests::{flood, glass, only, place, WINDOW};
-    use super::super::Drawer;
+    use super::super::{Drawer, WallKind};
     use super::*;
     use crate::app::test_app::{Drawn, TestApp};
     use crate::config::Motion;
@@ -559,6 +559,24 @@ mod tests {
         assert!(!test.app.stage.opening.covers(home));
         test.click(home);
         assert!(test.app.view == crate::app::View::Search);
+    }
+
+    #[test]
+    fn the_seek_line_does_not_see_a_pointer_on_the_picture_over_it() {
+        let mut test = open();
+        let pointer = pos2(60.0, 821.0);
+        test.frame(vec![Event::PointerMoved(pointer)]);
+        press_f(&mut test);
+        let mut seen = [0, 0];
+        for _ in 0..120 {
+            let is_covered = test.app.stage.opening.covers(pointer);
+            if let Some(line) = &test.app.seek_line {
+                seen[usize::from(is_covered)] += 1;
+                assert_eq!((line.handle.is_some(), line.mark.is_some()), (!is_covered, !is_covered), "after {seen:?} frames");
+            }
+            test.frame(vec![]);
+        }
+        assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
     }
 
     #[test]
@@ -946,7 +964,7 @@ mod tests {
     #[test]
     fn a_wall_in_motion_waits_below_the_opening() {
         let mut test = ready();
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         while test.app.wall.t < 0.4 {
             test.frame(vec![]);
         }
@@ -971,7 +989,7 @@ mod tests {
     fn a_wall_that_opens_below_the_copy_fades() {
         let mut test = open();
         halfway(&mut test, 0.6);
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         let mut before = 0.0;
         while test.app.wall.t < 1.0 {
             let drawn = test.frame(vec![]);
@@ -996,7 +1014,7 @@ mod tests {
         };
         test.app.playing = false;
         test.app.playlists = (0..20).map(|i| crate::model::Playlist { uuid: format!("list-{i}"), title: format!("List {i}"), ..Default::default() }).collect();
-        test.app.open_wall();
+        test.app.open_wall(WallKind::Playlists);
         frames(&mut test, 120);
         let tile = test.frame(vec![]).texts("List 3").into_iter().last().unwrap().center();
         test.frame(vec![Event::PointerMoved(tile)]);
@@ -1145,7 +1163,7 @@ mod tests {
         let mut test = ready();
         test.app.go_home();
         if was_open {
-            test.app.open_wall();
+            test.app.open_wall(WallKind::Playlists);
         }
         frames(&mut test, 120);
         halfway(&mut test, 0.6);
@@ -1169,7 +1187,7 @@ mod tests {
 
     #[test]
     fn the_wall_opens_at_once_from_a_turned_back_opening() {
-        moves_the_wall_at_once(false, App::open_wall);
+        moves_the_wall_at_once(false, |app| app.open_wall(WallKind::Playlists));
     }
 
     #[test]
