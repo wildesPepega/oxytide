@@ -275,7 +275,12 @@ impl Pulse {
             }
             _ => None,
         };
-        let is_beside = slip.or_else(|| bass(&edges.whole, BASS_TELLS)).unwrap_or_else(|| {
+        let heard = match are_on {
+            [true, false] => &edges.ends[0],
+            [false, true] => &edges.ends[1],
+            _ => &edges.whole,
+        };
+        let is_beside = slip.or_else(|| bass(heard, BASS_TELLS)).or_else(|| bass(&edges.whole, BASS_TELLS)).unwrap_or_else(|| {
             let first = edges.first_sound * VALUES - EARLY;
             distance(first - place - half, period) < distance(first - place, period)
         });
@@ -692,6 +697,33 @@ mod tests {
                     assert!(share == 0.0 || farthest < 0.02, "{slip} s left out: {farthest} s in {grid:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_beat_lies_on_the_bass_of_the_only_end_on_the_grid() {
+        let part = |beats: f64| Part { beats, ..LOUD };
+        for (first, second) in [(270.0, 130.0), (130.0, 270.0)] {
+            for slip in [0.42, 0.45, 0.55, 0.58] {
+                let parts = [part(first), Part { beats: 1.0 - slip, ..SILENCE }, part(second)];
+                let (_, beats) = song(&parts, 111.0, RATE, 7);
+                let grid = heard(&parts, 111.0).shape(Some(111.0)).and_then(|shape| shape.grid).expect("a grid");
+                assert!((grid.head == 0.0) != (grid.tail == 0.0), "{first} beats, {slip} left out: {grid:?}");
+                let beats = if grid.head > 0.0 { &beats[..32] } else { &beats[beats.len() - 32..] };
+                let farthest = beats.iter().map(|at| off(*at, grid.first, grid.beat)).fold(0.0, f64::max);
+                assert!(farthest < 0.02, "{first} beats, {slip} left out: {farthest} s in {grid:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_bass_at_the_only_end_on_the_grid_that_of_the_whole_song_decides() {
+        for beats in [120.0, 130.0, 140.0, 150.0] {
+            let intro = Part { beats, bass: 0.0, noise: 0.2, ..LOUD };
+            let parts = [Part { beats: 0.5, ..NOISE }, intro, Part { beats: 270.0, ..LOUD }, Part { beats: 130.0, ..NOISE }];
+            let grid = heard(&parts, 111.0).shape(Some(111.0)).and_then(|shape| shape.grid).expect("a grid");
+            assert!(grid.head >= HAS_BEAT && grid.tail == 0.0, "an intro of {beats} beats: {grid:?}");
+            assert!(off(grid.first, 0.5 * grid.beat, grid.beat) < 0.02, "an intro of {beats} beats: {grid:?}");
         }
     }
 
