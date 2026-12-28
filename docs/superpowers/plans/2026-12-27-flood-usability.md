@@ -1,9 +1,5 @@
 # Flood usability: implementation plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: use
-> superpowers:subagent-driven-development or superpowers:executing-plans to
-> work through this plan task by task. Steps use checkboxes (`- [ ]`).
-
 **Goal:** In Flood, seeking works from the whole lower part and a thin line
 shows where; "Mixes" is an entry on the left; the big title becomes small
 while a list is scrolled; a button opens the full-screen player; the drawer
