@@ -1627,6 +1627,18 @@ mod tests {
     }
 
     #[test]
+    fn only_a_load_that_costs_traffic_stops_with_data_saver() {
+        for (is_local, goes_on) in [(true, Some(5)), (false, None)] {
+            let mut waveforms = Waveforms::default();
+            let source = Source::File(audio::test_silent_server(None).0);
+            waveforms.load(5, StreamInfo { source, ..StreamInfo::default() }, 1.0, false);
+            waveforms.is_local = is_local;
+            waveforms.stop_fetching();
+            assert_eq!(waveforms.loads(), goes_on, "from disk: {is_local}");
+        }
+    }
+
+    #[test]
     fn a_waveform_from_tidal_makes_up_for_refusals() {
         let refuse = |waveforms: &mut Waveforms, song| {
             waveforms.note_asked(song);

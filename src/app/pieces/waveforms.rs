@@ -1184,7 +1184,7 @@ pub mod tests {
             test.window.y = 3000.0;
             let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
             assert!(drawn.contains("about 3 MB each"));
-            assert!(drawn.contains("With Data saver, only saved songs are loaded, unless the lyrics from LRCLIB are on."));
+            assert!(drawn.contains("With Data saver, only downloaded songs are loaded, unless the lyrics from LRCLIB are on."));
             let row = drawn.texts("Waveform of the whole song")[0].center();
             test.click(row);
             assert!(!test.app.cfg.whole_waveform);

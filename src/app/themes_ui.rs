@@ -55,7 +55,7 @@ impl App {
 
     fn take_theme_news(&mut self, news: News) {
         match news {
-            News::Read(found) => {
+            News::Read(found, _) => {
                 self.themes.found = found;
                 self.fonts.check_again();
             }
@@ -401,6 +401,31 @@ mod tests {
             let (mut test, _folder) = settings::<&str>("gone-built-in", &[], chosen);
             assert!(!test.frame(vec![]).contains("there is no such file"), "{chosen:?}");
         }
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_has_no_such_file() {
+        let (mut test, folder) = settings::<&str>("no-folder", &[], GLASS);
+        test.app.cfg.theme = "own".into();
+        test.app.themes = Themes::load_from(folder.0.join("none"), "own", Duration::from_secs(60));
+        assert!(test.frame(vec![]).contains("own.toml: there is no such file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_file_is_called_gone_in_a_folder_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut test, folder) = settings("closed-folder", &[("own.toml", OWN)], GLASS);
+        let allow = |mode| fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        // root reads it all the same
+        let is_closed = fs::read_dir(&folder.0).is_err();
+        test.app.cfg.theme = "own".into();
+        test.app.themes = Themes::load_from(folder.0.clone(), "own", Duration::from_secs(60));
+        let page = test.frame(vec![]);
+        allow(0o700);
+        assert!(!is_closed || Arc::ptr_eq(&test.app.design, glass()));
+        assert!(!page.contains("there is no such file"));
     }
 
     #[test]

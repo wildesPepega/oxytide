@@ -307,6 +307,11 @@ song in the background and keeps 100 loudness values per second of it. That is
 about 2.7 MB of traffic for a song of 3:46, and 28 KB of memory. The audio itself
 is thrown away. Downloaded songs are read from disk instead.
 
+With *Data saver* as the streaming quality, only downloaded songs get one. The
+exception is *Lyrics from LRCLIB, word by word*: the words need the waveform, so
+with that setting on it is loaded all the same. A change of either setting counts
+at once, also for a load under way.
+
 - The values stay in memory (at most 200 songs) and are never written to disk.
 - The request starts two seconds after the song, so skipping through songs does
   not load anything, and playback always has priority.
