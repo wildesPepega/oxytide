@@ -23,6 +23,12 @@ impl App {
         files::chosen(&self.cfg.theme)
     }
 
+    /// The theme whose look is on the screen: Glass where that stands in for Flood.
+    fn shown_theme_id(&self) -> &str {
+        let id = self.theme_id();
+        if id == FLOOD && self.lacks_flood() { GLASS } else { id }
+    }
+
     pub(super) fn follow_chosen_theme(&mut self, ctx: &egui::Context) {
         while let Some(news) = self.themes.news() {
             self.take_theme_news(news);
@@ -68,7 +74,7 @@ impl App {
             News::Copied { chosen, copy: Ok((id, design)) } => {
                 self.toast(format!("Copied to {id}.toml"));
                 self.themes.put(id.clone(), Found::Design(design));
-                if self.theme_id() == chosen {
+                if self.shown_theme_id() == chosen {
                     self.cfg.theme = id;
                     self.touch();
                 }
@@ -152,7 +158,8 @@ impl App {
         row_below(ui, "Theme files", &found, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui::glass_button(ui, icons::COPY, "Copy this theme").clicked() {
-                    is_taken = self.themes.copy(files::chosen(&self.cfg.theme));
+                    let shown = self.shown_theme_id().to_owned();
+                    is_taken = self.themes.copy(&shown);
                 }
                 if ui::glass_button(ui, icons::ARROW_CLOCKWISE, "Reload").clicked() {
                     is_taken = self.themes.read(files::chosen(&self.cfg.theme));
@@ -315,29 +322,49 @@ mod tests {
         }
     }
 
+    /// Clicks *Copy this theme*, with the first search for theme files still running where `is_early`.
+    fn copied(name: &str, chosen: &str, is_early: bool, shaders: State) -> (TestApp, Folder) {
+        let folder = Folder::new(name, &[("own.toml", OWN)]);
+        // Enough files that the first search is still running when the click comes.
+        for i in 0..if is_early { 99 } else { 0 } {
+            fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
+        }
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.flooded.painter.set_state(shaders);
+        test.app.cfg.theme = chosen.to_owned();
+        test.app.settings_open = true;
+        test.app.settings_tab = SettingsTab::Appearance;
+        test.frame(vec![]);
+        let patience = if is_early { Duration::ZERO } else { Duration::from_secs(60) };
+        test.app.themes = Themes::load_from(folder.0.clone(), chosen, patience);
+        let place = test.frame(vec![]).texts("Copy this theme")[0].center();
+        assert_eq!(test.app.themes.is_waiting(), is_early, "at the click");
+        test.click(place);
+        test.wait_for_themes();
+        OPENED.with_borrow_mut(std::mem::take);
+        (test, folder)
+    }
+
     #[test]
     fn a_copy_of_no_choice_is_a_copy_of_flood() {
         for is_early in [false, true] {
-            let folder = Folder::new("copy-default", &[("own.toml", OWN)]);
-            // Enough files that the first search is still running when the click comes.
-            for i in 0..if is_early { 99 } else { 0 } {
-                fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
-            }
-            let mut test = TestApp::new(vec2(1440.0, 900.0));
-            test.app.cfg.theme.clear();
-            test.app.settings_open = true;
-            test.app.settings_tab = SettingsTab::Appearance;
-            test.frame(vec![]);
-            let patience = if is_early { Duration::ZERO } else { Duration::from_secs(60) };
-            test.app.themes = Themes::load_from(folder.0.clone(), "", patience);
-            assert_eq!(test.app.themes.is_waiting(), is_early);
-            let place = test.frame(vec![]).texts("Copy this theme")[0].center();
-            test.click(place);
-            test.wait_for_themes();
+            let (test, folder) = copied("copy-default", "", is_early, State::Untried);
             assert_eq!(test.app.cfg.theme, "flood-copy", "before the folder has answered: {is_early}");
             let text = fs::read_to_string(folder.0.join("flood-copy.toml")).unwrap();
             assert_eq!(text, FLOOD_TEXT.replace("\"Flood\"", "\"Flood copy\""));
-            OPENED.with_borrow_mut(std::mem::take);
+        }
+    }
+
+    #[test]
+    fn a_copy_while_glass_stands_in_is_a_copy_of_glass() {
+        for chosen in ["", FLOOD] {
+            for is_early in [false, true] {
+                let case = format!("{chosen:?}, before the folder has answered: {is_early}");
+                let (test, folder) = copied("copy-stand-in", chosen, is_early, State::Failed);
+                assert_eq!(test.app.cfg.theme, "glass-copy", "{case}");
+                let text = fs::read_to_string(folder.0.join("glass-copy.toml")).unwrap();
+                assert_eq!(text, GLASS_TEXT.replace("\"Glass\"", "\"Glass copy\""), "{case}");
+            }
         }
     }
 

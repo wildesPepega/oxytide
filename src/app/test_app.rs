@@ -91,6 +91,8 @@ pub struct TestApp {
     looked: Instant,
     /// Goes away with the app.
     _downloads: Folder,
+    /// As long, so that a font from it can be read again.
+    font_folder: Option<Folder>,
 }
 
 impl TestApp {
@@ -162,6 +164,7 @@ impl TestApp {
             discards: false,
             looked: Instant::now() + Duration::from_secs(3600),
             _downloads: downloads,
+            font_folder: None,
         }
     }
 
@@ -218,6 +221,7 @@ impl TestApp {
         static FOLDERS: AtomicUsize = AtomicUsize::new(0);
         let folder = Folder::new(&format!("in-font-{}", FOLDERS.fetch_add(1, Ordering::Relaxed)), &[("a.ttf", font)]);
         self.app.themes.dir = folder.0.clone();
+        self.font_folder = Some(folder);
         let choice = FontChoice { family: Family::File("a.ttf".into()), ..Default::default() };
         let fonts = Fonts { text: choice.clone(), strong: choice.clone(), display: choice, versions: Vec::new() };
         // The app follows what was picked only now.

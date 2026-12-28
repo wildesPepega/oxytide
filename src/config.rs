@@ -42,7 +42,7 @@ pub struct Settings {
     pub cover_backdrop: bool,
     /// Play the looping videos that some albums have instead of their still cover.
     pub animated_covers: bool,
-    /// The theme file in use (its id); empty = the built-in look.
+    /// The theme file in use (its id); empty = none picked, which is Flood.
     pub theme: String,
     #[serde(deserialize_with = "or_default")]
     pub motion: Motion,
