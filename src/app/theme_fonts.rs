@@ -702,7 +702,7 @@ size = 100
 "#;
         let font = overlapping(1700, 50);
         let (mut test, _folder) = with_fonts("nearly", &[("a.ttf", font.clone()), ("b.ttf", font.clone()), ("c.ttf", font)], LARGE);
-        (test.texture_side, test.pixels_per_point) = (16384, 3.3);
+        (test.texture_side, test.pixels_per_point) = (16384, 3.2);
         test.wait_for_fonts();
         test.open_songs(40);
         (test.app.cfg.sidebar_expanded, test.app.queue_open) = (true, true);
