@@ -622,15 +622,15 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 - Each song is drawn by its own loudness, so a quiet song uses the height as well as a loud one.
 - Oxytide keeps the waveforms of up to 200 songs until you quit.
 
-*Settings → Appearance → Waveform of the whole song* switches the loading off. The waveform then builds up while the song plays.
+*Settings → Appearance → Waveform of the whole song* switches the loading off, unless *Lyrics from LRCLIB, word by word* is on. The waveform then builds up while the song plays.
 
 #### Lyrics word by word
 
-TIDAL gives a time for each line only, so on *Lyrics* the whole sung line starts just right of the playhead. *Settings → Appearance → Lyrics → Lyrics from LRCLIB, word by word*, off at first, asks [LRCLIB](https://lrclib.net) for a time for each word:
+TIDAL gives a time for each line only. On *Lyrics* the whole sung line starts just right of the playhead, and elsewhere it lights up as a whole. *Settings → Appearance → Lyrics → Lyrics from LRCLIB, word by word*, off at first, asks [LRCLIB](https://lrclib.net) for a time for each word. The words then run through the playhead of a `timeline`. In both styles of `lyrics` and in the *Full lyrics* drawer they light up from left to right as they are sung:
 
 - Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Full lyrics* drawer. The next song is not asked about before it plays.
-- Word times are shown only if they fit the sound of the song, which Oxytide checks while it loads the waveform. That takes a view with a `timeline`, *Waveform of the whole song*, and a song of at most 20 minutes. Songs that do not pass keep TIDAL's lines. Some songs with good word times do not pass, and now and then one with wrong times does.
-- At an ordinary change to the next song the words are there from the start. After a jump to another song TIDAL's lines show first and fade over to the words once the waveform is loaded.
+- Word times are shown only if they fit the sound of the song, which Oxytide checks while it loads the waveform. For that it loads the current and the next song a second time, about 3 MB each, while lyrics are open. It does so in designs without a `timeline` too, and with *Waveform of the whole song* off. Songs over 20 minutes are not checked. Songs that do not pass keep TIDAL's lines. Some songs with good word times do not pass, and now and then one with wrong times does.
+- At an ordinary change to the next song the words are there from the start. After a jump to another song TIDAL's lines show first, and the words take their place once the waveform is loaded.
 - With the setting on a waveform takes a few seconds longer to load. If you switch it on while a song's waveform is already there, that song is loaded once more.
 - W, or *Hide LRCLIB lyrics for this song* in the song's menu, brings back TIDAL's lines for one song. Oxytide remembers that.
 - Where TIDAL has no lyrics, LRCLIB's lines or text are shown, in every design.
@@ -649,7 +649,6 @@ What depends on your computer:
 
 It does not:
 
-- light up single words in the lyrics column or in the *Full lyrics* drawer. They show lines.
 - load the waveforms of songs further back in the queue than the next one. On *Queue* they are plain blocks, unless you have heard or downloaded them.
 - change the order of the songs on *Queue*.
 - remove a song on *Queue* from the keyboard. Tab, Enter and Space play the songs in view and press *Clear*.

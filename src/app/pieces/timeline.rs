@@ -154,6 +154,7 @@ impl App {
             return;
         }
         self.load_track_info();
+        self.need_lyrics();
         self.set_timed_lines();
         let window = ui.ctx().screen_rect().size();
         let area = if let Some(scene) = &self.stage.scene {

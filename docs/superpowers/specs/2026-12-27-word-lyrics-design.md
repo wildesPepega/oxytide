@@ -3,6 +3,11 @@
 Design, 2026-12-27. It builds on `2026-12-23-design-themes-design.md`, sections
 "Lyrics on the timeline", "The waveform of a whole song" and "Motion and CPU".
 
+Since 2026-12-28 words are shown wherever lyrics are, see "Words in every design"
+at the end. It replaces decisions 3 and 9 and what this text says about designs
+without a timeline, about *Waveform of the whole song* and about the words of the
+setting.
+
 ## What and why
 
 TIDAL times whole lines. The timeline of the detail view can already show words
@@ -375,3 +380,31 @@ To try with your own songs, in Flood with the setting on:
 
 Names of private functions and fields, the icon of the menu entry, and the
 wording of log lines.
+
+## Words in every design
+
+Added 2026-12-28 at the user's request: word by word in every place that shows
+lyrics, Glass included.
+
+- **Where.** The lyrics column (Glass and theme files), the single sung line
+  (the main view of Flood, Board) and the *Full lyrics* drawer. The timeline
+  stays as it is.
+- **Look.** The sung line starts at 55 % of its brightness, which is still more
+  than the lines around it have. Each word fills from left to right with a soft
+  edge as it is sung, and the glow of the column comes with it. A line without
+  word times lights up as a whole, as before.
+- **How fast a word fills.** From its start to the start of the next word, but
+  in at most 0.2 s plus 0.07 s per letter. LRCLIB gives no end of a word, so a
+  word before a rest would creep. Only the start is a time from LRCLIB. Cost if
+  wrong: two numbers.
+- **Loading.** While the setting is on and lyrics are open, the current and the
+  next song are loaded for the check without a timeline too, by the same rules:
+  two seconds after the start, only while playback has what it needs, only while
+  the window can be seen. A song that has its verdict is not loaded again.
+  Lyrics behind Flood's wall of covers or behind the Credits do not count as
+  open: nothing is loaded or asked for them. Cost if wrong: after the wall is
+  closed, the words come some seconds later than they could.
+- ***Waveform of the whole song*** no longer decides about the words. The switch
+  for LRCLIB says what it loads, as with *Data saver*. Cost if wrong: one
+  condition.
+- **Who notices.** Only people with the setting on. It stays off by default.

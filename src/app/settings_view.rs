@@ -542,7 +542,7 @@ impl App {
 
         section(ui, "Timeline", |ui| {
             let mut is_on = self.cfg.whole_waveform;
-            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded, unless the lyrics from LRCLIB are on. Only in designs with a timeline.";
+            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words. Only in designs with a timeline.";
             if switch_row(ui, &mut is_on, "Waveform of the whole song", help) {
                 self.cfg.whole_waveform = is_on;
                 self.touch();
@@ -624,12 +624,9 @@ impl App {
 
         section(ui, "Lyrics", |ui| {
             let mut is_on = self.cfg.word_lyrics;
-            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\", and loads the small version of each song with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
+            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
             if switch_row(ui, &mut is_on, "Lyrics from LRCLIB, word by word", help) {
                 self.switch_lrclib(is_on);
-            }
-            if self.cfg.word_lyrics && !self.cfg.whole_waveform {
-                note(ui, "“Waveform of the whole song” is off, so words are not shown one by one.");
             }
             divider(ui);
             if self.design.has_lyrics_column() {

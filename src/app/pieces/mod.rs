@@ -481,6 +481,10 @@ impl App {
                 }
                 What::Piece(piece) if around.hidden.contains(&cell.name.as_str()) => self.load_for_hidden(ui, &cell.name, piece, rect),
                 What::Piece(piece) => {
+                    // also while nobody sings and it takes no room
+                    if piece.options == Options::Lyrics(LyricsStyle::Line) {
+                        self.need_lyrics();
+                    }
                     let piece = &*self.sized(&cell.name, piece);
                     let smaller = self.smaller(ui, &cell.name, piece, rect.size());
                     let size = smaller.as_ref().map_or_else(|| self.drawn_size(ui, &cell.name, piece, rect.size()), |smaller| smaller.size);

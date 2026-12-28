@@ -1,11 +1,12 @@
 //! Synced lyrics: the line that is sung is bright from the moment it begins, the
 //! rest fades with the distance and the whole column glides instead of jumping.
-//! TIDAL times whole lines, and so does this view.
+//! Where the words have times, the line lights up word by word instead.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, FontId, Pos2, Rect};
+use eframe::egui::{self, Color32, FontId, Galley, Painter, Pos2, Rangef, Rect};
 
 use crate::theme::color;
 use crate::theme::look;
@@ -142,6 +143,94 @@ pub fn active_line(lines: &[Line], time: f64) -> Option<usize> {
     lines.partition_point(|l| l.start <= time).checked_sub(1)
 }
 
+// --------------------------------------------------------------------- word by word
+
+/// How bright a word of the sung line is before it is sung.
+pub const UNSUNG: f32 = 0.55;
+/// Steps of the soft edge between what was sung and what comes.
+const STEPS: usize = 6;
+
+/// Seconds in which a word lights up. A source without the end of a word gives it all the time up to the next
+/// one, so a word before a rest would creep.
+fn sweep(word: &str, (start, end): (f64, f64)) -> f64 {
+    let most = 0.2 + 0.07 * word.chars().count() as f64;
+    (end - start).min(most).max(0.1)
+}
+
+/// How much of a word has been sung, from 0 to 1.
+fn part_sung(word: &str, times: (f64, f64), time: f64) -> f32 {
+    ((time - times.0) / sweep(word, times)).clamp(0.0, 1.0) as f32
+}
+
+impl Line {
+    /// How many letters of the line have been sung, with one space between two words. `None` without times.
+    pub fn letters_sung(&self, time: f64) -> Option<f32> {
+        let (mut before, mut sung) = (0.0, 0.0);
+        for (word, &times) in self.words.iter().zip(self.sung.as_ref()?) {
+            let letters = word.chars().count() as f32;
+            let part = part_sung(word, times, time);
+            if part > 0.0 {
+                // from where the word before ended, so that the light does not jump over the space
+                let start = f32::max(before - 1.0, 0.0);
+                sung = egui::lerp(start..=before + letters, part);
+            }
+            before += letters + 1.0;
+        }
+        Some(sung)
+    }
+
+    /// Seconds until the line looks different: none while a word lights up.
+    fn next_word(&self, time: f64) -> Option<f64> {
+        let words = self.words.iter().zip(self.sung.as_ref()?);
+        let waits = words.filter(|(word, times)| time < times.0 + sweep(word, **times)).map(|(_, times)| (times.0 - time).max(0.0));
+        waits.min_by(f64::total_cmp)
+    }
+}
+
+/// Where the light ends in each row of `galley`, from its left, after so many letters.
+pub fn fronts(galley: &Galley, letters: f32) -> Vec<f32> {
+    let mut before = 0.0;
+    let front = |row: &egui::epaint::text::Row| {
+        let (count, here) = (row.glyphs.len() as f32, letters - before);
+        before += count;
+        if here <= 0.0 {
+            return f32::NEG_INFINITY;
+        }
+        match row.glyphs.get(here as usize) {
+            Some(glyph) => glyph.pos.x + glyph.advance_width * here.fract(),
+            None => f32::INFINITY,
+        }
+    };
+    galley.rows.iter().map(front).collect()
+}
+
+/// Paints text that is `lit` up to a front in each of its rows and `dim` beyond, which fades out over `soft` points.
+pub fn paint_sung(painter: &Painter, pos: Pos2, galley: &Arc<Galley>, fronts: &[f32], soft: f32, [lit, dim]: [Color32; 2]) {
+    let last = galley.rows.len().saturating_sub(1);
+    for (i, (row, front)) in galley.rows.iter().zip(fronts).enumerate() {
+        // letters reach beyond their row
+        let top = if i == 0 { f32::NEG_INFINITY } else { pos.y + row.rect.top() };
+        let bottom = if i == last { f32::INFINITY } else { pos.y + row.rect.bottom() };
+        let part = |from: f32, to: f32, color: Color32| {
+            let clip = painter.clip_rect().intersect(Rect::from_x_y_ranges(from..=to, top..=bottom));
+            if clip.is_positive() && color.a() > 0 {
+                painter.with_clip_rect(clip).galley_with_override_text_color(pos, Arc::clone(galley), color);
+            }
+        };
+        if !front.is_finite() {
+            part(f32::NEG_INFINITY, f32::INFINITY, if *front > 0.0 { lit } else { dim });
+            continue;
+        }
+        let edge = Rangef::new(pos.x + front, pos.x + front + soft);
+        let at = |step: usize| egui::lerp(edge.min..=edge.max, step as f32 / STEPS as f32);
+        part(f32::NEG_INFINITY, edge.min, lit);
+        for step in 0..STEPS {
+            part(at(step), at(step + 1), lit.lerp_to_gamma(dim, (step as f32 + 0.5) / STEPS as f32));
+        }
+        part(edge.max, f32::INFINITY, dim);
+    }
+}
+
 // ---------------------------------------------------------------------------- view
 
 const FONT_SIZE: f32 = 32.0;
@@ -151,6 +240,8 @@ const LINE_GAP: f32 = 26.0;
 const TEXT_INSET: f32 = 36.0;
 /// The glow around the sung line: rings of faint copies (distance in points, opacity).
 const GLOW: [(f32, f32); 2] = [(1.3, 0.016), (3.6, 0.007)];
+/// Width of the edge between what was sung of a word and what was not.
+const SOFT: f32 = 14.0;
 /// The column begins to move this many seconds before the next line is sung.
 const LEAD: f64 = 0.25;
 /// Seconds after the last manual scroll before the column follows the song again.
@@ -177,8 +268,9 @@ pub struct View {
     pub lines: Vec<Line>,
     /// Each letter in them once.
     pub letters: String,
-    /// The line that is sung in this frame, for the view with one line.
+    /// The line that is sung in this frame, for the view with one line, and how many of its letters were.
     pub sung: Option<usize>,
+    pub letters_sung: Option<f32>,
     layout: Vec<LineLayout>,
     layout_width: f32,
     /// Content coordinate shown at the top of the column.
@@ -195,7 +287,7 @@ impl View {
             self.started = false;
         }
         self.rev = rev;
-        self.sung = None;
+        (self.sung, self.letters_sung) = (None, None);
         self.lines = build(lyrics, duration);
         let words = self.lines.iter().flat_map(|line| &line.words);
         self.letters = words.flat_map(|word| word.chars()).chain([' ']).collect::<BTreeSet<char>>().into_iter().collect();
@@ -245,12 +337,22 @@ impl View {
 
     /// How long the column looks the same while the song plays on.
     fn next_change(&self, time: f64) -> Duration {
-        let is_break = active_line(&self.lines, time).is_some_and(|i| self.lines[i].words.is_empty());
-        if is_break {
+        let sung = active_line(&self.lines, time).map(|i| &self.lines[i]);
+        if sung.is_some_and(|line| line.words.is_empty()) {
             return Duration::ZERO;
         }
         let next = self.lines.iter().flat_map(|line| [line.start - LEAD, line.start]).filter(|at| *at > time).fold(f64::INFINITY, f64::min);
-        Duration::try_from_secs_f64(next - time).unwrap_or(ui::IDLE_REPAINT)
+        let next = sung.and_then(|line| line.next_word(time)).unwrap_or(f64::INFINITY).min(next - time);
+        Duration::try_from_secs_f64(next).unwrap_or(ui::IDLE_REPAINT)
+    }
+
+    /// Says which line is sung at `time`, and in how many seconds that or its light changes.
+    pub fn follow(&mut self, time: f64) -> Option<f64> {
+        self.sung = active_line(&self.lines, time);
+        let line = self.sung.map(|i| &self.lines[i]);
+        self.letters_sung = line.and_then(|line| line.letters_sung(time));
+        let next_line = self.lines.iter().find(|line| line.start > time).map(|line| line.start - time);
+        line.and_then(|line| line.next_word(time)).into_iter().chain(next_line).min_by(f64::total_cmp)
     }
 
     /// Draw the column into the space that is left; returns the time of a clicked line.
@@ -347,7 +449,7 @@ impl View {
                 continue;
             }
 
-            for (w, b) in line.words.iter().zip(&lay.words) {
+            for (n, (w, b)) in line.words.iter().zip(&lay.words).enumerate() {
                 let pos = Pos2::new(inner.left() + b.x, y0 + b.y);
                 let dim = with_alpha_f(look().text, base);
                 if !is_active {
@@ -364,14 +466,22 @@ impl View {
                     }
                     continue;
                 }
-                // the sung line is bright from its first moment, with a faint glow around it
-                for (radius, alpha) in GLOW {
+                // the sung line is bright from its first moment, or each word once it is sung, with a faint glow around it
+                let part = line.sung.as_ref().map_or(1.0, |times| part_sung(w, times[n], time));
+                for (radius, alpha) in GLOW.map(|(radius, alpha)| (radius, alpha * part)) {
                     for k in 0..8 {
                         let a = k as f32 * std::f32::consts::FRAC_PI_4;
                         painter.text(pos + egui::vec2(a.cos(), a.sin()) * radius, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(look().text, alpha * edge));
                     }
                 }
-                painter.text(pos, egui::Align2::LEFT_TOP, w, font.clone(), with_alpha_f(look().text, edge));
+                let colors = [1.0, UNSUNG].map(|bright| with_alpha_f(look().text, bright * edge));
+                let galley = painter.layout_no_wrap(w.clone(), font.clone(), colors[0]);
+                let front = match part {
+                    0.0 => f32::NEG_INFINITY,
+                    1.0 => f32::INFINITY,
+                    part => egui::lerp(-SOFT..=galley.size().x, part),
+                };
+                paint_sung(&painter, pos, &galley, &[front], SOFT, colors);
             }
         }
         if playing {
@@ -713,6 +823,27 @@ mod tests {
     fn no_times_are_made_up_for_words() {
         let lines = build(&timed(&[(1.0, "so it"), (2.0, ""), (3.0, "goes on")], &[]), 100.0);
         assert!(lines.iter().all(|line| line.sung.is_none()), "{lines:?}");
+    }
+
+    #[test]
+    fn letters_light_up_while_their_word_is_sung() {
+        let lines = build(&timed(&[(1.0, "so it goes")], &[&[(1.0, 1.2), (2.0, 9.0), (9.0, 9.0)]]), 20.0);
+        let sung = |time| lines[0].letters_sung(time).unwrap();
+        for (time, wanted) in [(0.0, 0.0), (1.0, 0.0), (1.1, 1.0), (1.2, 2.0), (1.9, 2.0), (2.17, 3.5), (5.0, 5.0), (9.05, 7.5), (9.1, 10.0), (19.0, 10.0)] {
+            assert!((sung(time) - wanted).abs() < 1e-3, "{} at {time}", sung(time));
+        }
+        assert_eq!(lines_at(&[1.0])[0].letters_sung(5.0), None);
+    }
+
+    #[test]
+    fn a_line_is_drawn_all_the_time_only_while_a_word_lights_up() {
+        let mut view = View { lines: build(&timed(&[(1.0, "so it"), (5.0, "on")], &[&[(1.5, 1.6), (3.0, 5.0)], &[(5.0, 6.0)]]), 20.0), ..View::default() };
+        for (time, wanted) in [(1.0, 0.5), (1.55, 0.0), (2.0, 1.0), (3.1, 0.0), (4.0, 0.75), (5.1, 0.0)] {
+            assert!((view.next_change(time).as_secs_f64() - wanted).abs() < 1e-6, "{:?} from {time}", view.next_change(time));
+        }
+        assert!((view.follow(0.4).unwrap() - 0.6).abs() < 1e-9 && view.sung.is_none());
+        assert!((view.follow(4.0).unwrap() - 1.0).abs() < 1e-9 && view.sung == Some(0) && view.letters_sung == Some(5.0));
+        assert_eq!(view.follow(7.0), None);
     }
 
     #[test]
