@@ -91,6 +91,8 @@ pub struct TestApp {
     looked: Instant,
     /// Goes away with the app.
     _downloads: Folder,
+    /// Kept as long as the app, or a font that is picked a second time would not be there.
+    font_folder: Option<Folder>,
 }
 
 impl TestApp {
@@ -115,7 +117,9 @@ impl TestApp {
 
     /// Signed in, with two playlists, in the middle of the second of four songs.
     pub fn new(window: Vec2) -> Self {
-        let cfg = Settings { check_updates: false, discord: false, media_keys: false, ..Settings::default() };
+        // Most tests are about Glass.
+        let theme = crate::theme::files::GLASS.into();
+        let cfg = Settings { check_updates: false, discord: false, media_keys: false, theme, ..Settings::default() };
         let (net, commands, events) = Net::silent();
         static APPS: AtomicUsize = AtomicUsize::new(0);
         let name = format!("oxytide-downloads-{}-{}", std::process::id(), APPS.fetch_add(1, Ordering::Relaxed));
@@ -160,6 +164,7 @@ impl TestApp {
             discards: false,
             looked: Instant::now() + Duration::from_secs(3600),
             _downloads: downloads,
+            font_folder: None,
         }
     }
 
@@ -216,6 +221,7 @@ impl TestApp {
         static FOLDERS: AtomicUsize = AtomicUsize::new(0);
         let folder = Folder::new(&format!("in-font-{}", FOLDERS.fetch_add(1, Ordering::Relaxed)), &[("a.ttf", font)]);
         self.app.themes.dir = folder.0.clone();
+        self.font_folder = Some(folder);
         let choice = FontChoice { family: Family::File("a.ttf".into()), ..Default::default() };
         let fonts = Fonts { text: choice.clone(), strong: choice.clone(), display: choice, versions: Vec::new() };
         // The app follows what was picked only now.

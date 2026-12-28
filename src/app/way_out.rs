@@ -5,7 +5,9 @@ use eframe::egui::{pos2, vec2, Event, Id, Modifiers, MouseWheelUnit, Pos2, Rect,
 
 use super::test_app::{Drawn, TestApp};
 use super::{jam, Dialog, SettingsTab};
-use crate::theme::files::GLASS;
+use crate::theme::files::{FLOOD, GLASS};
+use crate::theme::fonts::are_of_a_theme;
+use crate::theme::read::Design;
 use crate::theme::test_fonts::largest;
 use crate::ui::icons;
 
@@ -76,17 +78,36 @@ fn every_page_of_the_settings_and_the_picker_can_be_reached() {
         (SettingsTab::Appearance, icons::PALETTE),
     ];
     everywhere(|test, place| {
+        let has_large_font = test.app.cfg.theme != GLASS;
+        if !has_large_font {
+            test.app.cfg.theme.clear();
+            test.wait_for_fonts();
+        }
+        // the picked design that brings the large font
+        let large = has_large_font.then(|| Design::clone(&test.app.design));
         test.app.settings_open = true;
         settled(test);
-        let [pages, page] = sides(test);
+        let [pages, _] = sides(test);
         for (tab, icon) in PAGES {
             let icon = reach(test, pages.center(), pages, icon, place);
             test.click(icon);
             assert!(test.app.settings_tab == tab, "{place}: {icon:?}");
         }
-        let glass = reach(test, page.center(), page, "Glass", place);
-        test.click(glass);
-        assert_eq!(test.app.cfg.theme, GLASS, "{place}");
+        for (name, id) in [("Glass", GLASS), ("Flood", FLOOD)] {
+            // The large font comes with a picked theme and goes with the next click in the list.
+            if let Some(design) = &large {
+                test.pick(design.clone());
+                test.wait_for_fonts();
+            }
+            settled(test);
+            let page = sides(test)[1];
+            let pill = reach(test, page.center(), page, name, place);
+            if has_large_font {
+                assert!(are_of_a_theme(&test.ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone())), "{place}: the large font is gone");
+            }
+            test.click(pill);
+            assert_eq!(test.app.cfg.theme, id, "{place}");
+        }
     });
 }
 

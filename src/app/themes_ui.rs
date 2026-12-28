@@ -1,13 +1,15 @@
 //! The theme files in the interface: which one is in use, and the picker in
 //! *Settings → Appearance → Theme*.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{self, RichText};
 
 use super::settings_kit::{divider, row_below};
 use super::theme_folder::News;
-use super::{ellipsize, icons, open_url, pill, ui, App};
+use super::{ellipsize, icons, open_url, pill, ui, App, Sight, NEW_LOOK};
+use crate::flood_gl::State;
 use crate::theme::files::{self, Found, FLOOD, GLASS, MAX_FILES};
 use crate::theme::look;
 use crate::theme::read::{flood, glass, Background};
@@ -15,30 +17,45 @@ use crate::theme::read::{flood, glass, Background};
 /// How many lines there can be about broken files and about the theme in use.
 const MOST_LINES: usize = 100;
 
+/// Seconds. A frame comes every 500 ms at the latest, and after a longer pause nobody knows what was to be seen.
+const NOTE_PAUSE: f32 = 2.0;
+
 impl App {
+    pub(crate) fn theme_id(&self) -> &str {
+        files::chosen(&self.cfg.theme)
+    }
+
+    /// The theme whose look is on the screen: Glass where that stands in for Flood.
+    fn shown_theme_id(&self) -> &str {
+        let id = self.theme_id();
+        if id == FLOOD && self.lacks_flood() { GLASS } else { id }
+    }
+
     pub(super) fn follow_chosen_theme(&mut self, ctx: &egui::Context) {
         while let Some(news) = self.themes.news() {
             self.take_theme_news(news);
         }
-        self.design = self.themes.design(&self.cfg.theme);
-        if self.cfg.theme == FLOOD && self.lacks_flood() {
+        // not `theme_id()`: `themes` is changed while the id is borrowed
+        let id = files::chosen(&self.cfg.theme);
+        self.design = self.themes.design(id);
+        if id == FLOOD && self.lacks_flood() {
             self.design = glass().clone();
         }
         let is_visible = !self.window_hidden && ctx.input(|input| input.viewport().minimized) != Some(true);
         if is_visible {
-            self.themes.watch(&self.cfg.theme, Instant::now());
+            self.themes.watch(id, Instant::now());
         }
     }
 
     /// The theme in use has a flood, and the graphics driver cannot draw it.
     fn lacks_flood(&self) -> bool {
-        let wants_it = self.cfg.theme == FLOOD || self.design.main.background == Background::Flood;
+        let wants_it = self.theme_id() == FLOOD || self.design.main.background == Background::Flood;
         wants_it && !self.has_flood(Background::Flood)
     }
 
     fn take_theme_news(&mut self, news: News) {
         match news {
-            News::Read(found) => {
+            News::Read(found, _) => {
                 self.themes.found = found;
                 self.fonts.check_again();
             }
@@ -47,7 +64,7 @@ impl App {
                 let found = match version {
                     Ok(design) => Found::Design(design),
                     Err(problem) => {
-                        if id == self.cfg.theme {
+                        if id == self.theme_id() {
                             let place = if problem.line == 0 { ":" } else { "," };
                             self.toast(format!("{id}.toml{place} {problem}"));
                         }
@@ -59,7 +76,7 @@ impl App {
             News::Copied { chosen, copy: Ok((id, design)) } => {
                 self.toast(format!("Copied to {id}.toml"));
                 self.themes.put(id.clone(), Found::Design(design));
-                if self.cfg.theme == chosen {
+                if self.shown_theme_id() == chosen {
                     self.cfg.theme = id;
                     self.touch();
                 }
@@ -71,22 +88,47 @@ impl App {
         }
     }
 
+    /// Whether somebody from before now sees Flood and has not been told where Glass is.
+    fn owes_new_look(&self) -> bool {
+        !self.cfg.flood_noted
+            && self.cfg.theme.is_empty()
+            && self.user.is_some()
+            // the look of WinAMP scrolls messages in its title
+            && !self.cfg.winamp.enabled
+            && !self.window_hidden
+            && self.sight != Sight::Hidden
+            && Arc::ptr_eq(&self.design, flood())
+            && self.flooded.painter.state() == State::Works
+    }
+
+    pub(super) fn tell_new_look(&mut self, ctx: &egui::Context) {
+        let is_up = self.toast.as_ref().is_some_and(|(message, _)| message == NEW_LOOK);
+        let was_away = ctx.input(|input| input.unstable_dt) > NOTE_PAUSE;
+        if !self.owes_new_look() {
+            if is_up {
+                self.toast = None;
+            }
+        } else if self.toast.is_none() || is_up && was_away {
+            self.toast(NEW_LOOK.to_owned());
+        }
+    }
+
     /// The rows of *Settings → Appearance → Theme*.
     pub(super) fn theme_settings(&mut self, ui: &mut egui::Ui) {
         let mut choose: Option<String> = None;
-        let help = "The look of the whole app. Glass and Flood are built in and follow the cover; a theme file brings its own look \
+        let help = "The look of the whole app. Flood and Glass are built in and follow the cover; a theme file brings its own look \
                     (see API.md to make one).";
         row_below(ui, "Theme", help, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 let own = self.themes.own();
-                let has_flood = self.cfg.theme == FLOOD;
-                if pill(ui, "Glass", own.is_none() && !has_flood, 90.0).on_hover_text("Built in").clicked() {
-                    choose = Some(GLASS.to_owned());
-                }
+                let has_flood = self.theme_id() == FLOOD;
                 let about = format!("{}\nBuilt in", flood().description);
                 if pill(ui, &flood().name, has_flood, 90.0).on_hover_text(about).clicked() {
                     choose = Some(FLOOD.to_owned());
+                }
+                if pill(ui, "Glass", own.is_none() && !has_flood, 90.0).on_hover_text("Built in").clicked() {
+                    choose = Some(GLASS.to_owned());
                 }
                 for (id, theme) in self.themes.usable() {
                     let width = 28.0 + theme.name.chars().count() as f32 * 8.0;
@@ -102,6 +144,8 @@ impl App {
         });
         if let Some(id) = choose {
             self.cfg.theme = id;
+            // whoever picks here knows where the looks are
+            self.cfg.flood_noted = true;
             self.touch();
         }
         divider(ui);
@@ -116,10 +160,11 @@ impl App {
         row_below(ui, "Theme files", &found, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui::glass_button(ui, icons::COPY, "Copy this theme").clicked() {
-                    is_taken = self.themes.copy(&self.cfg.theme);
+                    let shown = self.shown_theme_id().to_owned();
+                    is_taken = self.themes.copy(&shown);
                 }
                 if ui::glass_button(ui, icons::ARROW_CLOCKWISE, "Reload").clicked() {
-                    is_taken = self.themes.read(&self.cfg.theme);
+                    is_taken = self.themes.read(files::chosen(&self.cfg.theme));
                 }
                 if ui::glass_button(ui, icons::FOLDER_OPEN, "Open folder").clicked() {
                     is_taken = self.themes.create_folder();
@@ -142,10 +187,12 @@ impl App {
         let problems = self.themes.problems().map(|(id, why)| (about_file(id, why), l.danger));
         let more = (hidden > 0).then(|| (format!("… and {hidden} more"), l.warn));
         let flood = self.lacks_flood().then(|| {
-            let instead = if self.cfg.theme == FLOOD { "Flood looks like Glass here" } else { "this theme goes without it here" };
+            let instead = if self.theme_id() == FLOOD { "Flood looks like Glass here" } else { "this theme goes without it here" };
             (format!("The graphics driver cannot draw the flood, so {instead}."), l.warn)
         });
-        let lines: Vec<_> = flood.into_iter().chain(warnings).chain(more).chain(problems).collect();
+        let id = self.theme_id();
+        let gone = self.themes.lacks(id).then(|| (about_file(id, files::NO_FILE), l.danger));
+        let lines: Vec<_> = flood.into_iter().chain(gone).chain(warnings).chain(more).chain(problems).collect();
         if lines.is_empty() {
             return;
         }
@@ -170,13 +217,16 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use eframe::egui::{vec2, Event, Modifiers, MouseWheelUnit, Rect, Shape};
+    use eframe::egui::{vec2, Event, Modifiers, MouseWheelUnit, Rect, Shape, StrokeKind};
 
-    use super::super::test_app::{Drawn, TestApp};
+    use super::super::test_app::{song, Drawn, TestApp};
     use super::super::theme_folder::Themes;
-    use super::super::{SettingsTab, OPENED};
+    use super::super::{SettingsTab, NEW_LOOK, OPENED};
     use super::*;
     use crate::config::Motion;
+    use crate::flood_gl::tests::{driver, ASKED};
+    use crate::flood_gl::State;
+    use crate::theme::color;
     use crate::theme::files::tests::Folder;
     use crate::theme::popup_look;
     use crate::theme::read::{read, Colors, Design, FLOOD_TEXT, GLASS_TEXT};
@@ -210,9 +260,20 @@ mod tests {
         test.app.toast.as_ref().map_or("", |(text, _)| text)
     }
 
+    /// Which built-in pills carry the mark, a pill in the accent colour behind the name.
+    fn marked(test: &mut TestApp) -> Vec<&'static str> {
+        let drawn = test.frame(vec![]);
+        let accent = popup_look().accent;
+        let is_marked = |name: &&str| {
+            let name = drawn.texts(name)[0];
+            drawn.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Rect(pill) if pill.fill == accent && pill.rect.height() == 24.0 && pill.rect.contains_rect(name)))
+        };
+        ["Flood", "Glass"].into_iter().filter(is_marked).collect()
+    }
+
     #[test]
     fn motion_can_be_set_whatever_the_theme_is() {
-        for theme in ["", FLOOD] {
+        for theme in [GLASS, FLOOD] {
             let (mut test, _folder) = settings::<&str>("motion", &[], theme);
             assert!(test.frame(vec![]).contains("MOTION"), "{theme}");
             assert_eq!(test.app.cfg.motion, Motion::Full);
@@ -245,17 +306,194 @@ mod tests {
     }
 
     #[test]
-    fn no_choice_and_glass_are_two_things() {
+    fn no_choice_is_flood_and_stays_no_choice() {
+        let mut early = TestApp::new(vec2(1440.0, 900.0));
+        early.app.cfg.theme.clear();
+        let _asked = early.app.themes.go_silent();
+        early.frame(vec![]);
+        assert!(Arc::ptr_eq(&early.app.design, flood()), "nothing has to be read for it");
+
         let (mut test, _folder) = settings("no-choice", &[("own.toml", OWN)], "");
+        assert!(Arc::ptr_eq(&test.app.design, flood()));
+        assert_eq!(marked(&mut test), ["Flood"]);
         test.after_seconds(3);
         assert_eq!(test.app.cfg.theme, "", "nobody has chosen anything");
-        assert!(Arc::ptr_eq(&test.app.design, glass()));
         click(&mut test, "Glass");
         assert_eq!(test.app.cfg.theme, "builtin:glass");
         assert!(Arc::ptr_eq(&test.app.design, glass()));
         for theme in ["", "builtin:glass", "sunset", "my-own_2"] {
             let saved = serde_json::to_string(&crate::config::Settings { theme: theme.into(), ..Default::default() }).unwrap();
             assert_eq!(serde_json::from_str::<crate::config::Settings>(&saved).unwrap().theme, theme);
+        }
+    }
+
+    /// Clicks *Copy this theme*, with the first search for theme files still running where `is_early`.
+    fn copied(name: &str, chosen: &str, is_early: bool, shaders: State) -> (TestApp, Folder) {
+        let folder = Folder::new(name, &[("own.toml", OWN)]);
+        // Enough files that the first search is still running when the click comes.
+        for i in 0..if is_early { 99 } else { 0 } {
+            fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
+        }
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.flooded.painter.set_state(shaders);
+        test.app.cfg.theme = chosen.to_owned();
+        test.app.settings_open = true;
+        test.app.settings_tab = SettingsTab::Appearance;
+        test.frame(vec![]);
+        let patience = if is_early { Duration::ZERO } else { Duration::from_secs(60) };
+        test.app.themes = Themes::load_from(folder.0.clone(), chosen, patience);
+        let place = test.frame(vec![]).texts("Copy this theme")[0].center();
+        assert_eq!(test.app.themes.is_waiting(), is_early, "at the click");
+        test.click(place);
+        test.wait_for_themes();
+        OPENED.with_borrow_mut(std::mem::take);
+        (test, folder)
+    }
+
+    #[test]
+    fn a_copy_of_no_choice_is_a_copy_of_flood() {
+        for is_early in [false, true] {
+            let (test, folder) = copied("copy-default", "", is_early, State::Untried);
+            assert_eq!(test.app.cfg.theme, "flood-copy", "before the folder has answered: {is_early}");
+            let text = fs::read_to_string(folder.0.join("flood-copy.toml")).unwrap();
+            assert_eq!(text, FLOOD_TEXT.replace("\"Flood\"", "\"Flood copy\""));
+        }
+    }
+
+    #[test]
+    fn a_copy_while_glass_stands_in_is_a_copy_of_glass() {
+        for chosen in ["", FLOOD] {
+            for is_early in [false, true] {
+                let case = format!("{chosen:?}, before the folder has answered: {is_early}");
+                let (test, folder) = copied("copy-stand-in", chosen, is_early, State::Failed);
+                assert_eq!(test.app.cfg.theme, "glass-copy", "{case}");
+                let text = fs::read_to_string(folder.0.join("glass-copy.toml")).unwrap();
+                assert_eq!(text, GLASS_TEXT.replace("\"Glass\"", "\"Glass copy\""), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_chosen_file_is_glass_not_the_default() {
+        let (mut test, _folder) = settings("broken-chosen", &[("own.toml", OWN.replace("gap = 20", "gap = 99"))], "own");
+        assert!(Arc::ptr_eq(&test.app.design, glass()));
+        assert!(test.frame(vec![]).contains("own.toml: line 4: \"gap\""));
+        assert_eq!(marked(&mut test), ["Glass"]);
+        assert_eq!(test.app.cfg.theme, "own");
+    }
+
+    #[test]
+    fn a_chosen_file_that_is_gone_is_named() {
+        const GONE: &str = "own.toml: there is no such file";
+        let (mut test, folder) = settings::<&str>("gone-chosen", &[], "own");
+        assert!(Arc::ptr_eq(&test.app.design, glass()));
+        assert!(test.frame(vec![]).contains(GONE));
+        assert_eq!((marked(&mut test), test.app.cfg.theme.as_str()), (vec!["Glass"], "own"));
+
+        fs::write(folder.0.join("own.toml"), OWN).unwrap();
+        let page = test.after_seconds(3);
+        assert!(!page.contains(GONE) && test.app.design.shape.gap == 20.0, "it is back");
+        fs::remove_file(folder.0.join("own.toml")).unwrap();
+        test.after_seconds(3);
+        assert!(!click(&mut test, "Reload").contains(GONE), "it is still in use");
+
+        for chosen in ["", FLOOD, GLASS] {
+            let (mut test, _folder) = settings::<&str>("gone-built-in", &[], chosen);
+            assert!(!test.frame(vec![]).contains("there is no such file"), "{chosen:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_has_no_such_file() {
+        let (mut test, folder) = settings::<&str>("no-folder", &[], GLASS);
+        test.app.cfg.theme = "own".into();
+        test.app.themes = Themes::load_from(folder.0.join("none"), "own", Duration::from_secs(60));
+        assert!(test.frame(vec![]).contains("own.toml: there is no such file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_file_is_called_gone_in_a_folder_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut test, folder) = settings("closed-folder", &[("own.toml", OWN)], GLASS);
+        let allow = |mode| fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        // root reads it all the same
+        let is_closed = fs::read_dir(&folder.0).is_err();
+        test.app.cfg.theme = "own".into();
+        test.app.themes = Themes::load_from(folder.0.clone(), "own", Duration::from_secs(60));
+        let page = test.frame(vec![]);
+        allow(0o700);
+        assert!(!is_closed || Arc::ptr_eq(&test.app.design, glass()));
+        assert!(!page.contains("there is no such file"));
+    }
+
+    #[test]
+    fn no_file_is_called_gone_before_the_folder_has_answered() {
+        let (mut test, folder) = settings("gone-early", &[("own.toml", OWN)], GLASS);
+        for i in 0..99 {
+            fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
+        }
+        test.app.cfg.theme = "own".into();
+        test.app.themes = Themes::load_from(folder.0.clone(), "own", Duration::ZERO);
+        assert!(test.app.themes.is_waiting() && test.app.themes.found.is_empty());
+        let answers = test.app.themes.go_silent();
+        assert!(!test.frame(vec![]).contains("there is no such file"));
+        drop(answers);
+    }
+
+    #[test]
+    fn without_shaders_no_choice_is_glass() {
+        let (mut test, _folder) = settings::<&str>("no-shaders", &[], "");
+        test.app.flooded.painter.set_state(State::Failed);
+        test.frame(vec![]);
+        assert!(Arc::ptr_eq(&test.app.design, glass()));
+        assert!(test.frame(vec![]).contains("The graphics driver cannot draw the flood, so Flood looks like Glass here."));
+        assert_eq!(test.app.cfg.theme, "");
+    }
+
+    #[test]
+    fn an_old_driver_is_glass_from_the_first_frame() {
+        let cases = [
+            (c"2.1", glass()),
+            (c"3.2", glass()),
+            (c"OpenGL ES 2.0", glass()),
+            (c"3.3", flood()),
+            (c"OpenGL ES 3.0", flood()),
+        ];
+        for (version, design) in cases {
+            let mut test = TestApp::new(vec2(1440.0, 900.0));
+            test.app.cfg.theme.clear();
+            test.app.meet_driver(&driver(version, true));
+            test.frame(vec![]);
+            assert!(Arc::ptr_eq(&test.app.design, design), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn shaders_that_fail_are_glass_from_the_first_frame() {
+        for chosen in ["", FLOOD] {
+            let mut test = TestApp::new(vec2(1440.0, 900.0));
+            test.app.cfg.theme = chosen.to_owned();
+            for window in ["the first window", "the next one"] {
+                test.app.flooded = Default::default();
+                test.app.meet_driver(&driver(c"3.3", false));
+                assert_eq!((ASKED.get().compiled, ASKED.get().programs, ASKED.get().bound), (1, 0, [0; 4]), "{window}");
+                test.frame(vec![]);
+                assert!(Arc::ptr_eq(&test.app.design, glass()), "{chosen:?}, {window}");
+            }
+        }
+    }
+
+    #[test]
+    fn shaders_are_made_early_only_for_a_theme_with_a_flood() {
+        let own_flood = FLOOD_TEXT.replace("\"Flood\"", "\"Own\"");
+        for (chosen, is_winamp, compiled) in [("", false, 6), (FLOOD, false, 6), ("own-flood", false, 6), (GLASS, false, 0), ("own", false, 0), ("gone", false, 0), ("", true, 0)] {
+            let (mut test, _folder) = settings("early-shaders", &[("own.toml", OWN), ("own-flood.toml", own_flood.as_str())], chosen);
+            test.app.cfg.winamp.enabled = is_winamp;
+            test.app.flooded = Default::default();
+            test.app.meet_driver(&driver(c"3.3", true));
+            assert_eq!(ASKED.get().compiled, compiled, "{chosen:?}, WinAMP: {is_winamp}");
         }
     }
 
@@ -419,7 +657,7 @@ mod tests {
 
     #[test]
     fn a_copy_is_picked_and_its_folder_opened() {
-        let (mut test, folder) = settings("copy-glass", &[("own.toml", OWN)], "");
+        let (mut test, folder) = settings("copy-glass", &[("own.toml", OWN)], GLASS);
         let dir = folder.0.join("new/themes");
         test.app.themes.dir = dir.clone();
         click(&mut test, "Copy this theme");
@@ -449,20 +687,10 @@ mod tests {
 
     #[test]
     fn flood_can_be_picked_and_copied() {
-        // The mark is a pill in the accent colour behind the name.
-        fn marked(test: &mut TestApp) -> Vec<&'static str> {
-            let drawn = test.frame(vec![]);
-            let accent = popup_look().accent;
-            let is_marked = |name: &&str| {
-                let name = drawn.texts(name)[0];
-                drawn.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Rect(pill) if pill.fill == accent && pill.rect.height() == 24.0 && pill.rect.contains_rect(name)))
-            };
-            ["Glass", "Flood"].into_iter().filter(is_marked).collect()
-        }
-        let (mut test, folder) = settings("copy-flood", &[("own.toml", OWN)], "");
+        let (mut test, folder) = settings("copy-flood", &[("own.toml", OWN)], GLASS);
         assert_eq!(marked(&mut test), ["Glass"]);
         let page = click(&mut test, "Flood");
-        assert!(page.texts("Flood")[0].left() > page.texts("Glass")[0].right() && page.texts("No library")[0].left() > page.texts("Flood")[0].right());
+        assert!(page.texts("Glass")[0].left() > page.texts("Flood")[0].right() && page.texts("No library")[0].left() > page.texts("Glass")[0].right());
         assert_eq!(test.app.cfg.theme, FLOOD);
         assert!(Arc::ptr_eq(&test.app.design, flood()));
         test.after_seconds(2);
@@ -633,6 +861,312 @@ mod tests {
         assert!(is_own(&test) && !test.frame(vec![]).contains("a.ttf: "));
     }
 
+    /// Signed in on a settings file from before, where the flood is drawn.
+    fn updated(window: egui::Vec2) -> TestApp {
+        let mut test = TestApp::new(window);
+        test.app.cfg.theme.clear();
+        test.app.cfg.flood_noted = false;
+        test.app.flooded.painter.set_state(State::Works);
+        test
+    }
+
+    fn two_frames(test: &mut TestApp) -> Drawn {
+        test.frame(vec![]);
+        test.frame(vec![])
+    }
+
+    /// As if the message had been there that much longer.
+    fn age(test: &mut TestApp, seconds: f32) {
+        test.app.toast.as_mut().expect("there is no message").1 -= Duration::from_secs_f32(seconds);
+    }
+
+    #[test]
+    fn an_updated_user_reads_the_note_once() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        test.app.playing = false;
+        let before = serde_json::to_value(&test.app.cfg).unwrap();
+        assert!(two_frames(&mut test).contains("New look: Flood."));
+        assert_eq!(toast(&test), NEW_LOOK);
+        age(&mut test, 11.5);
+        test.frame(vec![]);
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), (NEW_LOOK, false), "it has not had its time");
+        age(&mut test, 1.0);
+        test.app.dirty = false;
+        test.frame(vec![]);
+        assert!(test.app.cfg.flood_noted && test.app.dirty);
+        for _ in 0..20 {
+            test.frame(vec![]);
+            assert_eq!(toast(&test), "");
+        }
+        let mut after = serde_json::to_value(&test.app.cfg).unwrap();
+        after["flood_noted"] = false.into();
+        assert_eq!(after, before, "nothing else is written");
+    }
+
+    #[test]
+    fn the_note_waits_behind_sign_in_and_winamp() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        let user = test.app.user.take();
+        two_frames(&mut test);
+        assert_eq!(toast(&test), "", "on the login page");
+        test.app.user = user;
+        two_frames(&mut test);
+        assert_eq!(toast(&test), NEW_LOOK);
+
+        let user = test.app.user.take();
+        test.frame(vec![]);
+        assert_eq!(toast(&test), "", "signed out while it was up");
+        test.app.user = user;
+        two_frames(&mut test);
+        assert_eq!(toast(&test), NEW_LOOK);
+
+        test.app.cfg.winamp.enabled = true;
+        two_frames(&mut test);
+        assert!(test.app.winamp.is_some());
+        assert_ne!(toast(&test), NEW_LOOK, "the look of WinAMP would scroll it in its title");
+        assert!(!test.app.cfg.flood_noted);
+        test.app.cfg.winamp.enabled = false;
+        let ctx = test.ctx.clone();
+        test.app.leave_winamp(&ctx, false);
+        test.app.toast = None;
+        two_frames(&mut test);
+        assert_eq!(toast(&test), NEW_LOOK);
+    }
+
+    #[test]
+    fn the_note_is_not_read_in_a_hidden_window() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        test.app.window_hidden = true;
+        two_frames(&mut test);
+        assert_eq!(toast(&test), "");
+        test.app.window_hidden = false;
+        two_frames(&mut test);
+        assert_eq!(toast(&test), NEW_LOOK);
+        test.app.window_hidden = true;
+        two_frames(&mut test);
+        assert_eq!(toast(&test), "", "it waits");
+        test.app.window_hidden = false;
+        // on another workspace, or behind another window
+        test.app.is_covered = Some(true);
+        two_frames(&mut test);
+        assert_eq!(toast(&test), "", "nobody can see the window");
+        test.app.is_covered = None;
+        two_frames(&mut test);
+        // Its time runs out in the first frame that knows that nobody can see it.
+        age(&mut test, 13.0);
+        test.app.window_hidden = true;
+        test.frame(vec![]);
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), ("", false));
+    }
+
+    #[test]
+    fn the_note_starts_anew_after_the_tray() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        two_frames(&mut test);
+        age(&mut test, 2.0);
+        // without the window here, so that no system is asked to hide one
+        test.app.egui_ctx = None;
+        test.app.hide_window();
+        assert_eq!(toast(&test), "", "it is not read in the tray");
+        test.reopen(|_| {});
+        test.app.flooded.painter.set_state(State::Works);
+        two_frames(&mut test);
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), (NEW_LOOK, false));
+        assert!(age_of_message(&test) < 1.0);
+    }
+
+    fn age_of_message(test: &TestApp) -> f32 {
+        test.app.toast.as_ref().expect("there is no message").1.elapsed().as_secs_f32()
+    }
+
+    #[test]
+    fn the_note_is_not_read_while_no_frame_is_drawn() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        two_frames(&mut test);
+        // hidden and back again, and not one frame in between
+        test.app.window_hidden = true;
+        age(&mut test, 60.0);
+        test.app.window_hidden = false;
+        test.step = 3600.0;
+        test.frame(vec![]);
+        test.step = 0.1;
+        test.frame(vec![]);
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), (NEW_LOOK, false));
+        assert!(age_of_message(&test) < 1.0);
+
+        // a shorter absence gives it its whole time again, too
+        age(&mut test, 5.0);
+        test.step = 30.0;
+        test.frame(vec![]);
+        assert!(age_of_message(&test) < 1.0);
+    }
+
+    #[test]
+    fn the_note_is_not_read_when_its_time_ends_behind_another_window() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        two_frames(&mut test);
+        age(&mut test, 13.0);
+        // known first in the frame in which the time has run out
+        test.app.is_covered = Some(true);
+        test.frame(vec![]);
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), ("", false));
+    }
+
+    #[test]
+    fn the_note_ends_in_a_window_where_nothing_moves() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        test.app.playing = false;
+        test.step = 0.5;
+        two_frames(&mut test);
+        for _ in 0..25 {
+            if let Some((_, at)) = &mut test.app.toast {
+                *at -= Duration::from_millis(500);
+            }
+            test.frame(vec![]);
+        }
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), ("", true));
+    }
+
+    #[test]
+    fn the_note_comes_back_after_another_message() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        two_frames(&mut test);
+        test.app.toast("Copied to x.toml".to_owned());
+        test.frame(vec![]);
+        assert_eq!(toast(&test), "Copied to x.toml");
+        age(&mut test, 4.0);
+        two_frames(&mut test);
+        assert_eq!((toast(&test), test.app.cfg.flood_noted), (NEW_LOOK, false));
+    }
+
+    #[test]
+    fn the_note_stands_while_a_song_waits_for_the_connection() {
+        let mut test = updated(vec2(1440.0, 900.0));
+        test.app.current = Some(song(1));
+        test.app.playing = true;
+        test.app.loading = Some(1);
+        two_frames(&mut test);
+        age(&mut test, 6.0);
+        test.app.silence.rewind(Duration::from_secs(4));
+        test.frame(vec![]);
+        assert_eq!(toast(&test), NEW_LOOK);
+    }
+
+    #[test]
+    fn no_note_where_glass_is_shown() {
+        type SetUp = fn(&mut TestApp);
+        let cases: [(&str, SetUp); 6] = [
+            ("the shaders fail", |test| test.app.flooded.painter.set_state(State::Failed)),
+            ("nothing is known about the shaders", |test| test.app.flooded.painter.set_state(State::Untried)),
+            ("Glass was picked", |test| test.app.cfg.theme = GLASS.to_owned()),
+            ("Flood was picked before the update", |test| test.app.cfg.theme = FLOOD.to_owned()),
+            ("a theme file was picked", |test| test.pick(read(OWN).unwrap())),
+            ("a new user", |test| test.app.cfg.flood_noted = crate::config::Settings::default().flood_noted),
+        ];
+        for (what, set_up) in cases {
+            let mut test = updated(vec2(1440.0, 900.0));
+            set_up(&mut test);
+            let was_noted = test.app.cfg.flood_noted;
+            two_frames(&mut test);
+            assert_eq!((toast(&test), test.app.cfg.flood_noted), ("", was_noted), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_pick_in_the_list_settles_the_note() {
+        for name in ["Flood", "Glass"] {
+            let mut test = updated(vec2(1440.0, 900.0));
+            test.app.settings_open = true;
+            test.app.settings_tab = SettingsTab::Appearance;
+            two_frames(&mut test);
+            assert_eq!(toast(&test), NEW_LOOK);
+            let place = test.frame(vec![]).texts(name)[0].center();
+            test.click(place);
+            test.frame(vec![]);
+            assert_eq!((toast(&test), test.app.cfg.flood_noted), ("", true), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_note_fits_the_smallest_window() {
+        // 960 × 600 at 200 % are 480 × 300 points.
+        for (window, scale) in [(vec2(480.0, 300.0), 1.0), (vec2(480.0, 300.0), 2.0), (vec2(1440.0, 900.0), 1.0)] {
+            for is_detail in [false, true] {
+                let mut test = updated(window);
+                test.ctx.set_zoom_factor(scale);
+                test.app.cfg.ui_scale = scale;
+                test.app.now_open = is_detail;
+                test.wait_for_fonts();
+                for _ in 0..8 {
+                    test.frame(vec![]);
+                }
+                // it has come all the way up
+                age(&mut test, 1.0);
+                let drawn = two_frames(&mut test);
+                let case = format!("{window:?}, {scale}, detail view: {is_detail}");
+                assert_eq!(test.app.draws_detail(), is_detail, "{case}");
+                let note = drawn.containing("New look")[0];
+                let controls = test.app.rects.controls.expect("there are no controls");
+                let all = Rect::from_min_size(Default::default(), window);
+                assert!(all.contains_rect(note) && note.bottom() <= controls.top(), "{case}: {note:?}, {controls:?}");
+                let is_whole = drawn.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Text(text) if text.galley.text() == NEW_LOOK && !text.galley.elided));
+                assert!(is_whole, "{case}");
+            }
+        }
+    }
+
+    /// The box of the message and its edge: the two rectangles painted before the text, after what lies below.
+    fn box_of_message(test: &mut TestApp) -> [egui::epaint::RectShape; 2] {
+        let drawn = test.frame(vec![]);
+        let message = toast(test);
+        let is_message = |clipped: &egui::epaint::ClippedShape| matches!(&clipped.shape, Shape::Text(text) if text.galley.text() == message);
+        let at = drawn.shapes.iter().position(is_message).expect("the message is not on the screen");
+        let mut rects = drawn.shapes[..at].iter().rev().filter_map(|clipped| match &clipped.shape {
+            Shape::Rect(rect) => Some(rect.clone()),
+            _ => None,
+        });
+        let (edge, fill) = (rects.next().unwrap(), rects.next().unwrap());
+        assert_eq!(edge.rect, fill.rect);
+        [fill, edge]
+    }
+
+    fn with_message(theme: &str) -> TestApp {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.cfg.theme = theme.to_owned();
+        test.wait_for_fonts();
+        test.app.toast("Copied to x.toml".to_owned());
+        two_frames(&mut test);
+        // it has come all the way up
+        age(&mut test, 1.0);
+        test
+    }
+
+    #[test]
+    fn a_message_has_an_edge_where_the_design_has_no_borders() {
+        let mut test = with_message(FLOOD);
+        let [fill, edge] = box_of_message(&mut test);
+        assert_eq!(look().border, 0.0);
+        assert_eq!((edge.stroke.width, edge.stroke_kind), (1.5, StrokeKind::Inside));
+        // inside the box, so it shows wherever the flood stands
+        let duo = look().duo.unwrap();
+        let seen = fill.fill.blend(edge.stroke.color);
+        for ground in [duo.dark, duo.light] {
+            assert!(color::contrast(seen, ground) > 1.5, "{seen:?} on {ground:?}");
+        }
+        age(&mut test, 2.3);
+        let [_, leaving] = box_of_message(&mut test);
+        assert!(leaving.stroke.color.a() < edge.stroke.color.a(), "it goes with the message");
+    }
+
+    #[test]
+    fn a_message_in_glass_has_the_edge_it_had() {
+        let mut test = with_message(GLASS);
+        let [_, edge] = box_of_message(&mut test);
+        let l = look();
+        assert_eq!((edge.stroke.width, edge.stroke.color), (l.border, color::with_alpha(l.text, 26)));
+        assert_eq!(edge.stroke_kind, StrokeKind::Inside);
+    }
+
     #[test]
     fn settings_that_do_nothing_are_hidden() {
         const COVER: [&str; 2] = ["Cover backdrop", "Fluid gradient"];
@@ -643,15 +1177,27 @@ mod tests {
         };
         let plain = |more: &str| format!("format = 2\nname = \"x\"\n{}{}", view("main", "#102030", ""), view("detail", "#102030", more));
         let narrow = "[[detail.narrow]]\nbelow = 600\nlayout = \"cover lyrics\"\n[detail.lyrics]\nstyle = \"column\"\n";
+        let (without_detail, detail) = FLOOD_TEXT.split_at(FLOOD_TEXT.find("[detail]").unwrap());
+        let on = |ground: &str| format!("{without_detail}{}", detail.replacen("background = \"dark\"", &format!("background = \"{ground}\""), 1));
+        let effects = "[[detail.narrow]]\nbelow = 500\ncolumns = [\"1fr\", \"1fr\"]\nrows = [\"1fr\"]\nlayout = \"relief cover\"\n[detail.cover]\neffects = true\n";
         let cases = [
-            ("Glass", GLASS_TEXT.to_owned(), [true; 3]),
-            ("nothing", plain(""), [false; 3]),
-            ("a cover behind the detail view", plain("").replacen("[detail]\nbackground = \"#102030\"", "[detail]\nbackground = \"cover\"", 1), [true, false, false]),
-            ("a fluid ground", plain("").replacen("#102030", "fluid", 1), [false; 3]),
-            ("effects", plain("[detail.cover]\neffects = true\n"), [false, true, false]),
-            ("a sung line", plain("").replace("cover\n", "cover\nlyrics\n") + "[detail.lyrics]\nstyle = \"line\"\n", [false; 3]),
-            ("a column in small windows", plain(narrow), [false, false, true]),
-            ("a relief", plain("").replace("cover\n", "relief\n"), [false; 3]),
+            ("Glass", GLASS_TEXT.to_owned(), [true; 4]),
+            ("Flood", FLOOD_TEXT.to_owned(), [false; 4]),
+            ("Flood with the detail view of Glass", without_detail.to_owned(), [true; 4]),
+            ("Flood with the cover behind the relief", on("cover"), [true, false, false, true]),
+            ("Flood with a fluid ground behind the relief", on("fluid"), [false, false, false, true]),
+            ("the same in colours of its own", on("fluid").replace("source = \"cover\"", "source = \"fixed\""), [false; 4]),
+            ("Flood with effects in small windows", FLOOD_TEXT.to_owned() + effects, [false, true, false, true]),
+            ("nothing", plain(""), [false, false, false, true]),
+            ("a cover behind the detail view", plain("").replacen("[detail]\nbackground = \"#102030\"", "[detail]\nbackground = \"cover\"", 1), [true, false, false, true]),
+            ("a fluid ground", plain("").replacen("#102030", "fluid", 1), [false, false, false, true]),
+            ("effects", plain("[detail.cover]\neffects = true\n"), [false, true, false, true]),
+            ("a sung line", plain("").replace("cover\n", "cover\nlyrics\n") + "[detail.lyrics]\nstyle = \"line\"\n", [false, false, false, true]),
+            ("a column in small windows", plain(narrow), [false, false, true, true]),
+            ("a relief", plain("").replace("cover\n", "relief\n"), [false, false, false, true]),
+            ("Glass on a plain ground", GLASS_TEXT.replace("background = \"cover\"", "background = \"#102030\""), [false, true, true, true]),
+            ("Glass without cover effects", GLASS_TEXT.replace("effects = true", "effects = false"), [true, false, true, true]),
+            ("Glass without a lyrics column", GLASS_TEXT.replace("style = \"column\"", "style = \"line\""), [true, true, false, true]),
         ];
         for (what, text, expected) in cases {
             let mut test = TestApp::new(vec2(1440.0, 4000.0));
@@ -665,18 +1211,73 @@ mod tests {
                 assert!(shown == 0 || shown == labels.len(), "{what}: {shown} of {labels:?}");
                 shown > 0
             };
-            assert_eq!([shows(&COVER), shows(&EFFECTS), shows(&["Depth blur"])], expected, "{what}");
-            assert_eq!(shows(&[RELIEF]), what == "a relief", "{what}");
+            let [of_cover, of_effects, of_depth, of_video] = expected;
+            let has_video = of_video && cfg!(feature = "animated-covers");
+            assert_eq!([shows(&COVER), shows(&EFFECTS), shows(&["Depth blur"]), shows(&["Animated covers"])], [of_cover, of_effects, of_depth, has_video], "{what}");
+            assert_eq!(shows(&[RELIEF]), text.contains("relief"), "{what}");
+            assert_eq!(page.contains(WHERE_GLASS_IS), expected != [true; 4], "{what}");
             for stays in ["Match the interface to the cover", "Timing", "Interface size"] {
                 assert!(shows(&[stays]), "{what}: {stays}");
             }
         }
     }
 
+    const WHERE_GLASS_IS: &str = "Backdrop, animated covers, cover effects and depth blur are settings of Glass and of themes built like it. What this theme does not use is hidden here and stays as you set it.";
+
+    /// The Appearance page with this theme, in a window that holds all of it.
+    fn appearance_with(theme: &str) -> TestApp {
+        let mut test = TestApp::new(vec2(1440.0, 4000.0));
+        test.app.cfg.theme = theme.to_owned();
+        test.app.settings_open = true;
+        test.app.settings_tab = SettingsTab::Appearance;
+        test.frame(vec![]);
+        test
+    }
+
+    #[test]
+    fn the_settings_say_where_the_rows_of_glass_are() {
+        const ROWS: &[&str] = &["Cover backdrop", "Reflection", "Depth blur", #[cfg(feature = "animated-covers")] "Animated covers"];
+        for (theme, has_rows) in [(FLOOD, false), ("", false), (GLASS, true)] {
+            let mut test = appearance_with(theme);
+            let page = appearance(&mut test);
+            assert!(ROWS.iter().all(|row| page.contains(*row) == has_rows), "{theme:?}: {page:?}");
+            assert_eq!(page.contains(WHERE_GLASS_IS), !has_rows, "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_of_glass_outlast_flood() {
+        let mut test = appearance_with(GLASS);
+        let cfg = &mut test.app.cfg;
+        cfg.cover_backdrop = !cfg.cover_backdrop;
+        cfg.fluid_backdrop = !cfg.fluid_backdrop;
+        cfg.cover_relief = !cfg.cover_relief;
+        cfg.animated_covers = !cfg.animated_covers;
+        cfg.cover_reflection = !cfg.cover_reflection;
+        cfg.cover_holo = !cfg.cover_holo;
+        cfg.lyric_depth = !cfg.lyric_depth;
+        cfg.cover_effect = crate::cover3d::CoverEffect::ALL.into_iter().find(|effect| *effect != cfg.cover_effect).unwrap();
+        let before = serde_json::to_value(&test.app.cfg).unwrap();
+        for (name, theme) in [("Flood", FLOOD), ("Glass", GLASS)] {
+            let place = test.frame(vec![]).texts(name)[0].center();
+            test.click(place);
+            assert_eq!(test.app.cfg.theme, theme);
+            appearance(&mut test);
+            let up = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, 10_000.0), modifiers: Modifiers::NONE };
+            test.frame(vec![Event::PointerMoved(Rect::from_min_size(Default::default(), test.window).center()), up]);
+            for _ in 0..30 {
+                test.frame(vec![]);
+            }
+        }
+        let mut after = serde_json::to_value(&test.app.cfg).unwrap();
+        after["theme"] = before["theme"].clone();
+        assert_eq!(after, before);
+    }
+
     /// What the whole page says, by scrolling through it.
     fn appearance(test: &mut TestApp) -> std::collections::BTreeSet<String> {
-        const ALL: [&str; 10] = [
-            "Cover moves with the music",
+        const ALL: [&str; 11] = [
+            "Cover moves with the music", "Animated covers",
             "Cover backdrop", "Fluid gradient", "Reflection", "Holo foil", "Transition when the song changes", "Depth blur",
             "Match the interface to the cover", "Timing", "Interface size",
         ];
@@ -684,6 +1285,7 @@ mod tests {
         for _ in 0..30 {
             let drawn = test.frame(vec![]);
             found.extend(ALL.iter().filter(|text| !drawn.texts(text).is_empty()).map(|text| (*text).to_owned()));
+            found.extend(drawn.contains(WHERE_GLASS_IS).then(|| WHERE_GLASS_IS.to_owned()));
             let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -200.0), modifiers: Modifiers::NONE };
             test.frame(vec![Event::PointerMoved(Rect::from_min_size(Default::default(), test.window).center()), wheel]);
         }

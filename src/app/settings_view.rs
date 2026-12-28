@@ -520,7 +520,14 @@ impl App {
 
     fn appearance_page(&mut self, ui: &mut Ui) {
         page_header(ui, "Appearance", "Colours, covers and lyrics.");
-        section(ui, "Theme", |ui| self.theme_settings(ui));
+        section(ui, "Theme", |ui| {
+            self.theme_settings(ui);
+            let design = &self.design;
+            if !(design.shows_blurred_cover() && self.can_show_video() && design.has_cover_effects() && design.has_lyrics_column()) {
+                divider(ui);
+                note(ui, "Backdrop, animated covers, cover effects and depth blur are settings of Glass and of themes built like it. What this theme does not use is hidden here and stays as you set it.");
+            }
+        });
 
         section(ui, "Motion", |ui| {
             const MOTIONS: [(Motion, &str); 2] = [(Motion::Full, "Full"), (Motion::Calm, "Calm")];
@@ -535,7 +542,7 @@ impl App {
 
         section(ui, "Timeline", |ui| {
             let mut is_on = self.cfg.whole_waveform;
-            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. Only in designs with a timeline.";
+            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded, unless the lyrics from LRCLIB are on. Only in designs with a timeline.";
             if switch_row(ui, &mut is_on, "Waveform of the whole song", help) {
                 self.cfg.whole_waveform = is_on;
                 self.touch();
@@ -588,7 +595,7 @@ impl App {
         section(ui, "Colours", |ui| {
             let mut v = self.cfg.theme_from_cover;
             if switch_row(ui, &mut v, "Match the interface to the cover",
-                "Accent colour, panels and menus take the colours of the playing cover. Grey, very dark or very bright covers fall back to the default look.") {
+                "Accent colour, panels and menus take the colours of the playing cover. Grey, very dark or very bright covers fall back to the theme's own colours.") {
                 self.cfg.theme_from_cover = v;
                 self.touch();
             }
@@ -610,13 +617,14 @@ impl App {
         });
 
         let (has_relief, has_effects) = (self.design.has_relief(), self.design.has_cover_effects());
-        if cfg!(feature = "animated-covers") || has_relief || has_effects {
-            section(ui, "Cover", |ui| self.cover_settings(ui, has_relief, has_effects));
+        let has_video = cfg!(feature = "animated-covers") && self.can_show_video();
+        if has_relief || has_video || has_effects {
+            section(ui, "Cover", |ui| self.cover_settings(ui, has_relief, has_video, has_effects));
         }
 
         section(ui, "Lyrics", |ui| {
             let mut is_on = self.cfg.word_lyrics;
-            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\". Where TIDAL has no lyrics, LRCLIB's are shown.";
+            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\", and loads the small version of each song with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
             if switch_row(ui, &mut is_on, "Lyrics from LRCLIB, word by word", help) {
                 self.switch_lrclib(is_on);
             }
@@ -655,18 +663,18 @@ impl App {
         });
     }
 
-    fn cover_settings(&mut self, ui: &mut Ui, has_relief: bool, has_effects: bool) {
+    fn cover_settings(&mut self, ui: &mut Ui, has_relief: bool, has_video: bool, has_effects: bool) {
         if has_relief {
             let mut v = self.cfg.cover_relief;
             if switch_row(ui, &mut v, "Cover moves with the music", "In the full-screen player the cover rises in blocks that follow the music. Turned off, it stays flat.") {
                 self.cfg.cover_relief = v;
                 self.touch();
             }
-            if cfg!(feature = "animated-covers") || has_effects {
+            if has_video || has_effects {
                 divider(ui);
             }
         }
-        if cfg!(feature = "animated-covers") {
+        if has_video {
             let mut v = self.cfg.animated_covers;
             if switch_row(ui, &mut v, "Animated covers", "Some albums have a looping video. It plays in the full-screen player and moves the backdrop along.") {
                 self.cfg.animated_covers = v;

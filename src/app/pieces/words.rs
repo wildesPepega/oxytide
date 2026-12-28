@@ -1102,7 +1102,7 @@ mod tests {
     #[test]
     fn the_setting_is_the_first_of_the_lyrics_in_every_design() {
         const TITLE: &str = "Lyrics from LRCLIB, word by word";
-        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\". Where TIDAL has no lyrics, LRCLIB's are shown.";
+        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window) to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words are then shown one by one where LRCLIB times them and they fit the sound of the song. That needs a design with a timeline and \"Waveform of the whole song\", and loads the small version of each song with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
         const NOTE: &str = "“Waveform of the whole song” is off, so words are not shown one by one.";
         for mut test in [glass(), asked()] {
             test.app.cfg.word_lyrics = false;

@@ -43,6 +43,14 @@ pub enum Colors {
     Duo { from_cover: bool, fixed: Duo, roles: Roles },
 }
 
+impl Colors {
+    pub fn follows_cover(&self) -> bool {
+        match self {
+            Self::Glass { from_cover, .. } | Self::Duo { from_cover, .. } => *from_cover,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct View {
     pub background: Background,
@@ -94,7 +102,11 @@ impl Design {
 impl View {
     /// In any window.
     fn has(&self, test: &dyn Fn(&Piece) -> bool) -> bool {
-        std::iter::once(&self.wide).chain(self.narrow.iter().map(|(_, drawing)| drawing)).any(|drawing| has(drawing, test))
+        self.drawings().any(|drawing| has(drawing, test))
+    }
+
+    pub fn drawings(&self) -> impl Iterator<Item = &Drawing> {
+        std::iter::once(&self.wide).chain(self.narrow.iter().map(|(_, drawing)| drawing))
     }
 
     pub fn drawing(&self, width: f32) -> &Drawing {

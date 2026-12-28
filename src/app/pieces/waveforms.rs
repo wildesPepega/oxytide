@@ -2,7 +2,7 @@
 
 use crate::app::sight::Sight;
 use crate::app::App;
-use crate::config::RepeatMode;
+use crate::config::{RepeatMode, StreamQuality};
 use crate::envelope::{Arrived, AHEAD, LONGEST};
 use crate::model::{StreamInfo, Track};
 use crate::nav::Nav;
@@ -33,6 +33,9 @@ impl App {
         }
         if self.waveforms.loads().is_some_and(|id| !self.wants_waveform(id)) {
             self.waveforms.stop();
+        }
+        if !self.may_fetch_waveforms() {
+            self.waveforms.stop_fetching();
         }
         if let Some((id, info)) = arrived.filter(|(id, _)| self.wants_waveform(*id)) {
             self.waveforms.keep_address(id, info);
@@ -85,6 +88,10 @@ impl App {
         is_shown
     }
 
+    fn may_fetch_waveforms(&self) -> bool {
+        self.cfg.stream_quality != StreamQuality::Low || self.cfg.word_lyrics
+    }
+
     /// In the order in which they are loaded, each with whether it plays now or next. Only then may TIDAL be asked
     /// for it, and may it need onsets.
     fn waveform_songs(&self) -> impl Iterator<Item = (&Track, bool)> {
@@ -129,7 +136,8 @@ impl App {
         if !self.waveforms.is_settled() {
             return None;
         }
-        let may_ask_now = self.waveforms.may_ask() && !self.offline && !self.is_elsewhere;
+        let may_fetch = self.may_fetch_waveforms();
+        let may_ask_now = may_fetch && self.waveforms.may_ask() && !self.offline && !self.is_elsewhere;
         for (song, plays_soon) in self.waveform_songs() {
             let seconds = f64::from(song.duration);
             let with_onsets = plays_soon && self.uses_lrclib(song.id) && self.words.wants_onsets(song.id);
@@ -137,7 +145,7 @@ impl App {
             if is_complete || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
                 continue;
             }
-            let stream = self.downloads.local(song.id).or_else(|| self.waveforms.address(song.id));
+            let stream = self.downloads.local(song.id).or_else(|| self.waveforms.address(song.id).filter(|_| may_fetch));
             if stream.is_some() || plays_soon && may_ask_now && !self.waveforms.is_refused(song.id) {
                 // one request at a time
                 let can_begin = stream.is_some() || !self.waveforms.is_asked();
@@ -163,7 +171,7 @@ pub mod tests {
     use crate::app::test_app::{allocations, song, Drawn, TestApp};
     use crate::app::SettingsTab;
     use crate::audio::{test_server, test_silent_server, test_wav, Audio, AudioEv, TEST_NOBODY};
-    use crate::config::RepeatMode;
+    use crate::config::{RepeatMode, StreamQuality};
     use crate::envelope::{Envelope, GIVE_WAY, LONGEST, REFUSED};
     use crate::manifest::Source;
     use crate::model::{StreamInfo, Track};
@@ -441,7 +449,7 @@ pub mod tests {
 
     #[test]
     fn nothing_is_loaded_in_glass() {
-        ends_loading(|test| test.app.cfg.theme = String::new());
+        ends_loading(|test| test.app.cfg.theme = crate::theme::files::GLASS.into());
     }
 
     #[test]
@@ -469,6 +477,62 @@ pub mod tests {
         test.app.cfg.whole_waveform = true;
         test.frame(vec![]);
         assert_eq!(test.app.waveforms.loads(), Some(2), "it is on again");
+    }
+
+    #[test]
+    fn data_saver_fetches_no_waveform() {
+        ends_loading(|test| test.app.cfg.stream_quality = StreamQuality::Low);
+        // the quality changes while TIDAL is asked, and back
+        let (mut test, _) = settled();
+        assert_eq!(asked(&mut test), [2]);
+        test.app.cfg.stream_quality = StreamQuality::Low;
+        answer(&mut test, 2, &test_silent_server(None).0);
+        pass(&mut test, 10.0);
+        assert_eq!(test.app.waveforms.loads(), None);
+        test.app.cfg.stream_quality = StreamQuality::High;
+        test.frame(vec![]);
+        assert_eq!(test.app.waveforms.loads(), Some(2));
+        assert!(asked(&mut test).is_empty(), "the answer is still good");
+    }
+
+    #[test]
+    fn data_saver_leaves_saved_songs_their_waveform() {
+        let (mut test, _) = listening();
+        test.app.cfg.stream_quality = StreamQuality::Low;
+        test.app.downloads.save(&short(3), &wav());
+        pass(&mut test, 2.1);
+        assert_eq!(test.app.waveforms.loads(), Some(3));
+        until_idle(&mut test);
+        pass(&mut test, 10.0);
+        assert!(asked(&mut test).is_empty());
+        assert_eq!(known(&test), [3]);
+    }
+
+    #[test]
+    fn words_from_lrclib_need_the_waveform_with_data_saver_too() {
+        let (mut test, _) = listening();
+        (test.app.cfg.stream_quality, test.app.cfg.word_lyrics) = (StreamQuality::Low, true);
+        pass(&mut test, 2.1);
+        endless(&mut test, 2);
+        test.app.cfg.word_lyrics = false;
+        test.frame(vec![]);
+        assert_eq!(test.app.waveforms.loads(), None);
+    }
+
+    #[test]
+    fn a_waveform_that_has_arrived_is_finished_with_data_saver() {
+        let (mut test, _) = settled();
+        assert_eq!(asked(&mut test), [2]);
+        answer(&mut test, 2, &served().0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !test.app.waveforms.has_arrived() {
+            assert!(Instant::now() < deadline, "it does not arrive");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        test.app.cfg.stream_quality = StreamQuality::Low;
+        test.frame(vec![]);
+        until_idle(&mut test);
+        assert_eq!(known(&test), [2]);
     }
 
     #[test]
@@ -1120,6 +1184,7 @@ pub mod tests {
             test.window.y = 3000.0;
             let drawn = (0..20).map(|_| test.frame(vec![])).last().unwrap();
             assert!(drawn.contains("about 3 MB each"));
+            assert!(drawn.contains("With Data saver, only downloaded songs are loaded, unless the lyrics from LRCLIB are on."));
             let row = drawn.texts("Waveform of the whole song")[0].center();
             test.click(row);
             assert!(!test.app.cfg.whole_waveform);

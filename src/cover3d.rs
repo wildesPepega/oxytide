@@ -1416,7 +1416,10 @@ const SPARKS: i32 = 260;
 
 /// What every shader begins with in this version of OpenGL.
 pub fn shader_header(gl: &glow::Context) -> Result<&'static str, String> {
-    let version = gl.version();
+    header_of(gl.version())
+}
+
+pub fn header_of(version: &glow::Version) -> Result<&'static str, String> {
     if version.is_embedded {
         if version.major < 3 {
             return Err(format!("OpenGL ES {}.{} is too old (3.0 needed)", version.major, version.minor));

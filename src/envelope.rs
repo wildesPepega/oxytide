@@ -679,6 +679,12 @@ impl Waveforms {
         self.loader.stop();
     }
 
+    pub fn stop_fetching(&mut self) {
+        if !self.is_local && !self.loader.has_arrived() {
+            self.stop();
+        }
+    }
+
     /// Playback needs the connection. If it `ran_short`, that counts against the song. A load that has its file
     /// takes nothing from it any more and goes on.
     pub fn give_way(&mut self, ran_short: bool) {
@@ -1617,6 +1623,18 @@ mod tests {
                 // left alone, the download would be patient for five seconds
                 assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()));
             }
+        }
+    }
+
+    #[test]
+    fn only_a_load_that_costs_traffic_stops_with_data_saver() {
+        for (is_local, goes_on) in [(true, Some(5)), (false, None)] {
+            let mut waveforms = Waveforms::default();
+            let source = Source::File(audio::test_silent_server(None).0);
+            waveforms.load(5, StreamInfo { source, ..StreamInfo::default() }, 1.0, false);
+            waveforms.is_local = is_local;
+            waveforms.stop_fetching();
+            assert_eq!(waveforms.loads(), goes_on, "from disk: {is_local}");
         }
     }
 

@@ -54,7 +54,7 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, CLOSE};
-pub use relief::{has_stage, has_still_cover};
+pub use relief::has_stage;
 #[cfg(test)]
 pub use relief::tests::covers_of_a_glide;
 #[cfg(test)]
@@ -1749,7 +1749,7 @@ mod tests {
         test.frame(vec![]);
         assert!(Arc::ptr_eq(&chosen, &test.app.design));
 
-        test.app.cfg.theme.clear();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         assert_eq!(accent(&mut test), own);
         assert_eq!(test.app.design, *crate::theme::read::glass());
     }

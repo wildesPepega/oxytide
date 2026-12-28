@@ -14,6 +14,7 @@ use crate::fsx;
 pub const MAX_FILES: usize = 100;
 /// Letters in a name.
 pub(super) const MAX_NAME: usize = 40;
+pub const NO_FILE: &str = "there is no such file";
 const TOO_LARGE: &str = "the file is larger than 64 KB";
 /// A file's id has no colon, so the two never clash.
 pub const GLASS: &str = "builtin:glass";
@@ -228,7 +229,7 @@ impl Watch {
     /// Another search has not found it. If it comes back, that is to be reported, even with its old time.
     pub fn is_gone(&mut self) {
         self.file.seen = None;
-        self.problem = Some("there is no such file".to_owned());
+        self.problem = Some(NO_FILE.to_owned());
     }
 
     /// From now on, a version is another one if it differs from `known`.
@@ -348,8 +349,13 @@ fn builtin(id: &str) -> Option<&'static Arc<Design>> {
     }
 }
 
-/// The design with this id, or the default.
+pub fn chosen(id: &str) -> &str {
+    if id.is_empty() { FLOOD } else { id }
+}
+
+/// The design of the theme with this id. Glass where it cannot be had.
 pub fn choose(id: &str, found: &[(String, Found)]) -> Arc<Design> {
+    let id = chosen(id);
     let own = found.iter().find_map(|(other, found)| match found {
         Found::Design(design) if other == id => Some(design),
         _ => None,
@@ -544,10 +550,11 @@ pub mod tests {
     }
 
     #[test]
-    fn no_choice_an_unknown_one_and_glass_give_glass() {
+    fn no_choice_gives_flood_and_an_unknown_one_glass() {
         let own = Arc::new(read(NEW).unwrap());
         let found = [("own".to_owned(), Found::Design(own.clone())), ("bad".to_owned(), Found::Problem("why".into()))];
-        for id in ["", "gone", "bad", GLASS] {
+        assert!(Arc::ptr_eq(&choose("", &[]), flood()));
+        for id in ["gone", "bad", GLASS] {
             assert!(Arc::ptr_eq(&choose(id, &found), glass()), "{id}");
         }
         assert!(Arc::ptr_eq(&choose("own", &found), &own));

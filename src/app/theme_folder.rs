@@ -1,6 +1,7 @@
 //! The themes folder while the app runs. All that happens in it after the start happens on one thread of its
 //! own: the folder can lie on a network that does not answer.
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
@@ -22,7 +23,8 @@ enum Job {
 }
 
 pub enum News {
-    Read(Vec<(String, Found)>),
+    /// With the id of the chosen theme if it has no file. One that cannot be seen may still be there.
+    Read(Vec<(String, Found)>, Option<String>),
     /// There is another version of the theme with this id.
     Looked(Option<(String, Result<Arc<Design>, Problem>)>),
     /// `chosen` was the choice when it was asked for.
@@ -41,6 +43,8 @@ pub struct Themes {
     looked: Option<Instant>,
     /// The first search has not ended. Clicks are carried out after it.
     is_starting: bool,
+    /// The theme that had no file when the folder was read last.
+    gone: Option<String>,
     is_looking: bool,
     /// With something that was clicked.
     is_busy: bool,
@@ -48,7 +52,7 @@ pub struct Themes {
 
 impl Themes {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, found: Vec::new(), own: None, worker: None, watched: None, looked: None, is_starting: false, is_looking: false, is_busy: false }
+        Self { dir, found: Vec::new(), own: None, worker: None, watched: None, looked: None, is_starting: false, gone: None, is_looking: false, is_busy: false }
     }
 
     /// With all that is in the folder, if it answers soon.
@@ -60,7 +64,7 @@ impl Themes {
         let mut themes = Self::new(dir);
         themes.is_starting = themes.send(Job::Read { dir: themes.dir.clone(), chosen: chosen.to_owned() });
         match themes.worker.as_ref().map(|(_, news)| news.recv_timeout(patience)) {
-            Some(Ok(News::Read(found))) => (themes.found, themes.is_starting) = (found, false),
+            Some(Ok(News::Read(found, gone))) => (themes.found, themes.gone, themes.is_starting) = (found, gone, false),
             Some(Err(RecvTimeoutError::Timeout)) => log::warn!("the themes folder does not answer"),
             _ => {}
         }
@@ -116,9 +120,12 @@ impl Themes {
                 return None;
             }
         };
+        if let News::Read(_, gone) = &news {
+            self.gone.clone_from(gone);
+        }
         match news {
             News::Looked(_) => self.is_looking = false,
-            News::Read(_) if self.is_starting => self.is_starting = false,
+            News::Read(..) if self.is_starting => self.is_starting = false,
             _ => self.is_busy = false,
         }
         Some(news)
@@ -190,6 +197,10 @@ impl Themes {
         usable
     }
 
+    pub fn lacks(&self, id: &str) -> bool {
+        self.gone.as_deref() == Some(id) && self.own() != Some(id) && !self.found.iter().any(|(other, _)| other == id)
+    }
+
     pub fn problems(&self) -> impl Iterator<Item = (&str, &str)> {
         self.found.iter().filter_map(|(id, found)| match found {
             Found::Design(_) => None,
@@ -219,7 +230,7 @@ fn work_on(job: Job, watch: &mut Option<Watch>) -> Option<News> {
             if files::is_valid(&chosen) && files::path_of(&dir, &chosen).is_file() {
                 if let Err(at) = found.binary_search_by(|(id, _)| id.cmp(&chosen)) {
                     let theme = find(&dir, &chosen);
-                    found.insert(at, (chosen, theme));
+                    found.insert(at, (chosen.clone(), theme));
                 }
             }
             if let Some(watch) = watch.as_mut().filter(|watch| watch.dir() == dir) {
@@ -228,7 +239,8 @@ fn work_on(job: Job, watch: &mut Option<Watch>) -> Option<News> {
                     None => watch.is_gone(),
                 }
             }
-            News::Read(found)
+            let is_gone = files::is_valid(&chosen) && files::path_of(&dir, &chosen).metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound);
+            News::Read(found, is_gone.then_some(chosen))
         }
         Job::Watch { dir, id, known } => {
             *watch = Some(Watch::new(&dir, &id, known.as_ref()));
@@ -314,10 +326,10 @@ mod tests {
             fs::write(folder.0.join(format!("t{i:02}.toml")), GLASS_TEXT).unwrap();
         }
         let mut test = TestApp::new(vec2(960.0, 600.0));
-        test.app.themes = Themes::load_from(folder.0.clone(), "", Duration::ZERO);
+        test.app.themes = Themes::load_from(folder.0.clone(), GLASS, Duration::ZERO);
         assert!(test.app.themes.is_waiting() && test.app.themes.found.is_empty());
-        assert!(test.app.themes.copy(""), "nobody has clicked before");
-        assert!(!test.app.themes.read(""), "one is enough");
+        assert!(test.app.themes.copy(GLASS), "nobody has clicked before");
+        assert!(!test.app.themes.read(GLASS), "one is enough");
         test.wait_for_themes();
         assert_eq!((test.app.cfg.theme.as_str(), test.app.themes.found.len()), ("glass-copy", 101));
         OPENED.with_borrow_mut(std::mem::take);
@@ -337,7 +349,7 @@ mod tests {
                 assert_eq!(themes.usable().len(), 1);
                 assert!(if round == 0 { themes.read("deep") } else { themes.copy("deep") });
                 match themes.worker.as_ref().unwrap().1.recv_timeout(Duration::from_secs(60)).unwrap() {
-                    News::Read(found) => themes.found = found,
+                    News::Read(found, _) => themes.found = found,
                     News::Copied { copy, .. } => assert!(copy.is_ok(), "the built-in design is in use"),
                     _ => panic!("nobody asked for this"),
                 }

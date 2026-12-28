@@ -821,7 +821,7 @@ mod tests {
         let ends: [(&str, End); 4] = [
             ("no song", |test| test.app.current = None),
             ("signed out", |test| test.app.logout()),
-            ("Glass", |test| test.app.cfg.theme = String::new()),
+            ("Glass", |test| test.app.cfg.theme = crate::theme::files::GLASS.into()),
             ("the look of WinAMP", |test| test.app.cfg.winamp.enabled = true),
         ];
         for (name, end) in ends {

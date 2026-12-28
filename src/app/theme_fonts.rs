@@ -348,7 +348,7 @@ size = 40
             assert!(test.ctx.fonts(|fonts| fonts.has_glyphs(&font, icons::PLAY) && fonts.has_glyphs(&font, "✔é")), "{font:?}");
         }
 
-        test.app.cfg.theme.clear();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         test.wait_for_fonts();
         assert!(!has_own(&test) && letter_width(&test, &FontFamily::Proportional, 'A') == today[0]);
         assert_eq!(settings(&test), (true, 2));
@@ -386,7 +386,7 @@ size = 40
         test.frame(vec![]);
         assert!(!has_own(&test) && problems(&mut test).contains("do not fit into the font texture"));
         (test.texture_side, test.pixels_per_point) = (8192, 1.0);
-        test.app.cfg.theme.clear();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         test.wait_for_fonts();
         assert_eq!((own(&test), settings(&test), widths(&test)), (vec![], (true, 2), today));
     }
@@ -805,7 +805,7 @@ size = 100
         assert_eq!(side(&test), (4096, 4096));
         test.texture_side = 16384;
         test.frame(vec![]);
-        test.app.cfg.theme.clear();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         test.wait_for_fonts();
         assert_eq!(side(&test), (16384, 16384));
     }
@@ -832,7 +832,7 @@ size = 100
         // Today's fonts need no check, so they do not wait for one.
         let (_send, files) = channel();
         test.app.fonts.check = Some((slow, files));
-        test.app.cfg.theme.clear();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         test.frame(vec![]);
         test.frame(vec![]);
         assert!(!has_own(&test));
@@ -960,7 +960,7 @@ size = 100
         test.wait_for_fonts();
         assert!(!has_own(&test));
         (test.texture_side, test.pixels_per_point) = (8192, 2.0);
-        test.app.cfg.theme.clear();
+        test.app.cfg.theme = crate::theme::files::GLASS.into();
         for _ in 0..3 {
             test.frame(vec![]);
             assert!(!has_own(&test));

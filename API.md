@@ -24,7 +24,7 @@ Example themes to copy from are in [`examples/themes/`](examples/themes/).
 A theme is one `.toml` file. It cannot run anything, reach the network or read files outside the themes folder. There are two kinds:
 
 - A [whole design](#whole-designs) says `format = 2`. It decides where everything goes, and with which colours, fonts and corners.
-- A [colour theme](#colour-themes) has no `format`. It changes a few colours and keeps the arrangement of Glass, the built-in look.
+- A [colour theme](#colour-themes) has no `format`. It changes a few colours and keeps the arrangement of Glass, one of the two built-in looks.
 
 ### Where it goes
 
@@ -36,11 +36,19 @@ A theme is one `.toml` file. It cannot run anything, reach the network or read f
 
 The file name without `.toml` is the theme's id. It can have up to 40 small letters, digits, `-` and `_`.
 
+### Which look is shown
+
+- If you have not picked a theme, Oxytide shows Flood.
+- Flood needs OpenGL 3.3 or OpenGL ES 3.0. Without it, Flood looks like Glass, and the theme picker says so.
+- If the file of the theme you picked is gone or cannot be used when Oxytide starts, you see Glass until the file is right again.
+
 ### Your first change
 
-1. Open *Settings → Appearance* and press *Copy this theme*. Oxytide writes a copy of the theme in use into the themes folder, picks it and opens the folder. If you were using Glass, the file is `glass-copy.toml`.
-2. Open the file in a text editor, find `radius = 16` under `[shape]` and make it `radius = 0`.
-3. Save. Within about two seconds, the cards and buttons in Oxytide have square corners.
+1. Open *Settings → Appearance* and press *Copy this theme*. Oxytide writes a copy of the theme in use into the themes folder, picks it and opens the folder. If you have not picked a theme, the file is `flood-copy.toml`.
+2. Open the file in a text editor, find `radius = 0` under `[shape]` and make it `radius = 12`.
+3. Save. Within about two seconds, the buttons in Oxytide have round corners.
+
+If you use Glass, or Flood looks like Glass on your computer, the file is `glass-copy.toml`. It says `radius = 16`, and `radius = 0` makes the corners square.
 
 Oxytide looks at the theme in use, and at its fonts, once a second while its window is visible. If a change cannot be used, the last good design stays and a message names the line and the reason. The theme picker shows both until the file is right again. After a restart there is no last good design, so Oxytide shows Glass until then.
 
@@ -610,7 +618,7 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 
 - It starts two seconds after a song, so skipping through songs loads nothing. It also waits until the music itself is loaded well ahead, and stops as soon as the music needs the connection. A song whose file has already arrived is finished all the same.
 - Until the waveform is there, the part you have not heard is a thin line, or on *Queue* a plain block. It stays that way for songs longer than 20 minutes, and if TIDAL refuses the request.
-- Downloaded songs are read from disk. Offline, only those have a waveform ahead of the music.
+- Downloaded songs are read from disk. Offline, only those have a waveform ahead of the music. The same goes for *Data saver* as the streaming quality, unless *Lyrics from LRCLIB, word by word* is on, because the words need the waveform.
 - Each song is drawn by its own loudness, so a quiet song uses the height as well as a loud one.
 - Oxytide keeps the waveforms of up to 200 songs until you quit.
 
@@ -746,7 +754,7 @@ light = 0.0                       # optional: 0 dark ... 1 bright backdrop
 | Key | Meaning | If left out |
 |-----|---------|-------------|
 | `name` | Name in the picker (max. 40 characters). | The theme is refused. |
-| `follow_cover` | `true`: the colours follow the cover of the playing song like the built-in look does; the colours below are used when there is nothing to follow (nothing playing, grey cover). `false`: always these colours, and no blurred cover behind the app. | `false` |
+| `follow_cover` | `true`: the colours follow the cover of the playing song like Glass does; the colours below are used when there is nothing to follow (nothing playing, grey cover). `false`: always these colours, and no blurred cover behind the app. | `false` |
 | `colors.accent` | The accent colour. | The theme is refused. |
 | `colors.panel` | Tint of the glass panels. | A very dark version of the accent's hue. |
 | `colors.wallpaper` | The colours of the soft background (and of the "Liked Songs" tile). With one colour all three spots use it, with two the second is used twice. | Derived from the accent. |

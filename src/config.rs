@@ -42,7 +42,7 @@ pub struct Settings {
     pub cover_backdrop: bool,
     /// Play the looping videos that some albums have instead of their still cover.
     pub animated_covers: bool,
-    /// The theme file in use (its id); empty = the built-in look.
+    /// The theme file in use (its id); empty = none picked, which is Flood.
     pub theme: String,
     #[serde(deserialize_with = "or_default")]
     pub motion: Motion,
@@ -120,6 +120,9 @@ pub struct Settings {
     pub downloads_paused: bool,
     /// Told once that there is no tray icon on this desktop.
     pub no_tray_noted: bool,
+    /// Told once that Flood is the new look. A file from before the key says false.
+    #[serde(default)]
+    pub flood_noted: bool,
     /// The last year whose Rewind was opened (the settings button points to it until then).
     pub rewind_seen: i32,
 
@@ -296,6 +299,7 @@ impl Default for Settings {
             download_min_free_gb: 2.0,
             downloads_paused: false,
             no_tray_noted: false,
+            flood_noted: true,
             rewind_seen: 0,
             eq: EqSettings::default(),
             recent_searches: Vec::new(),
@@ -546,6 +550,27 @@ mod tests {
         assert_eq!((settings.word_lyrics_off.len(), settings.word_lyrics_off[0]), (5000, 3));
         settings.set_word_lyrics(5001, true);
         assert_eq!((settings.word_lyrics_off.len(), settings.word_lyrics_off.last()), (4999, Some(&1)));
+    }
+
+    #[test]
+    fn only_a_file_from_before_owes_the_note() {
+        let before: Settings = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
+        assert!(!before.flood_noted);
+        let new = Settings::default();
+        assert!(new.flood_noted);
+        assert!(serde_json::from_str::<Settings>(&serde_json::to_string(&new).unwrap()).unwrap().flood_noted);
+
+        let dir = std::env::temp_dir().join(format!("oxytide-noted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        assert!(Settings::load_from(&path).flood_noted, "no file: a new user");
+        // A file that cannot be read or understood gives the settings of a new user.
+        for broken in [&b"\xff"[..], b"{\"volume\": oops"] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(Settings::load_from(&path).flood_noted);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

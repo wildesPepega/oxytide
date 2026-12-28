@@ -134,7 +134,7 @@ fn a_theme_with_a_duo_starts_in_its_own_colours() {
 #[test]
 fn glass_looks_the_same_after_a_duo() {
     let mut test = with_cover(duo(PAPER, Background::Cover), BLUES);
-    test.app.cfg.theme.clear();
+    test.app.cfg.theme = crate::theme::files::GLASS.into();
     settle(&mut test);
     let after = (look(), test.ctx.style().visuals.clone());
     let mut fresh = with_cover(Design::clone(glass()), BLUES);

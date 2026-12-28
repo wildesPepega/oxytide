@@ -2943,7 +2943,7 @@ impl App {
         match &mut self.toast {
             // it neither ages while it holds nor stays for the rest of its life afterwards
             Some((text, at)) if text == WAITING => *at = if is_silent { (*at).max(ago(1.0)) } else { (*at).min(ago(TOAST_LIFE - TOAST_GOES)) },
-            Some((_, at)) if at.elapsed().as_secs_f32() <= TOAST_LIFE => {}
+            Some((text, at)) if at.elapsed().as_secs_f32() <= toast_life(text) => {}
             _ if is_silent => self.toast(WAITING.into()),
             _ => {}
         }
@@ -3123,6 +3123,8 @@ impl App {
     fn hide_window(&mut self) {
         self.window_hidden = true;
         self.hidden_at = Instant::now();
+        // or the time in the tray counts as time it was read in
+        self.toast.take_if(|(message, _)| message == NEW_LOOK);
         let Some(ctx) = &self.egui_ctx else { return };
         if KEEP_HIDDEN_WINDOW {
             // a hidden app comes back with its window through the Dock, Spotlight and the Finder
@@ -3177,6 +3179,7 @@ impl App {
             if crate::relief::is_software(&renderer) {
                 self.stage.ladder.stay_plain(&renderer);
             }
+            self.meet_driver(gl);
         }
         #[cfg(target_os = "linux")]
         {
@@ -5245,7 +5248,13 @@ impl App {
             return;
         };
         let age = at.elapsed().as_secs_f32();
-        if age > TOAST_LIFE {
+        let life = toast_life(message);
+        if age > life {
+            // `tell_new_look` had the sight of the frame before
+            if message == NEW_LOOK && self.sight != Sight::Hidden {
+                self.cfg.flood_noted = true;
+                self.touch();
+            }
             self.toast = None;
             return;
         }
@@ -5254,7 +5263,7 @@ impl App {
             t * t * (3.0 - 2.0 * t)
         };
         let appear = smooth(age / TOAST_COMES);
-        let goes_in = TOAST_LIFE - TOAST_GOES - age;
+        let goes_in = life - TOAST_GOES - age;
         let alpha = appear * (1.0 - smooth(-goes_in / TOAST_GOES));
         let (icon, tone) = toast_kind(message);
         let fade = |c: Color32, a: f32| color::with_alpha(c, (a * alpha).clamp(0.0, 255.0) as u8);
@@ -5284,7 +5293,13 @@ impl App {
                 let p = ui.painter();
                 let round = l.round(14.0);
                 p.rect_filled(rect, round, fade(l.panel_solid, if l.duo.is_some() { 255.0 } else { 240.0 }));
-                p.rect_stroke(rect, round, egui::Stroke::new(l.border, fade(l.text, 26.0)), egui::StrokeKind::Inside);
+                let edge = if l.border > 0.0 {
+                    egui::Stroke::new(l.border, fade(l.text, 26.0))
+                } else {
+                    // the box has the colour of the ground; the edge keeps its own opacity and only fades
+                    egui::Stroke::new(1.5_f32, l.menu_edge.gamma_multiply(alpha))
+                };
+                p.rect_stroke(rect, round, edge, egui::StrokeKind::Inside);
                 ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
                 p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
             });
@@ -5298,6 +5313,13 @@ const TOAST_LIFE: f32 = 3.6;
 const TOAST_COMES: f32 = 0.25;
 const TOAST_GOES: f32 = 0.4;
 const WAITING: &str = "Waiting for the connection…";
+pub(crate) const NEW_LOOK: &str = "New look: Flood. The one from before, Glass, is in Settings → Appearance → Theme.";
+/// Two sentences with a path to remember take longer than other messages.
+const NOTE_LIFE: f32 = 12.0;
+
+fn toast_life(message: &str) -> f32 {
+    if message == NEW_LOOK { NOTE_LIFE } else { TOAST_LIFE }
+}
 
 /// Icon and colour of a notification, judged by what it says.
 fn toast_kind(message: &str) -> (&'static str, Color32) {
@@ -5403,6 +5425,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.follow_chosen_theme(ctx);
+        self.tell_new_look(ctx);
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
             self.tidy_flood(ctx);
@@ -5505,7 +5528,7 @@ impl App {
         let design = self.design.clone();
         // a theme file sets the colours itself (and with `from_cover` still follows the cover)
         let mut duo = None;
-        let (from_cover, target, target_theme) = match &design.colors {
+        let (target, target_theme) = match &design.colors {
             Colors::Duo { from_cover, fixed, roles } => {
                 let cover = palette.filter(|_| *from_cover && self.cfg.theme_from_cover);
                 let own = match self.own_duo {
@@ -5514,7 +5537,7 @@ impl App {
                 };
                 self.own_duo = Some((*fixed, cover, own));
                 duo = Some((own, roles));
-                (*from_cover, own.wallpaper(), theme::Song::default())
+                (own.wallpaper(), theme::Song::default())
             }
             Colors::Glass { from_cover, fixed: Some(c) } => {
                 let cover = if *from_cover { palette } else { None };
@@ -5526,10 +5549,9 @@ impl App {
                     }
                     None => c.theme(),
                 };
-                (*from_cover, cover.unwrap_or(c.wallpaper), theme)
+                (cover.unwrap_or(c.wallpaper), theme)
             }
-            Colors::Glass { from_cover, fixed: None } => (
-                *from_cover,
+            Colors::Glass { fixed: None, .. } => (
                 if self.cfg.cover_backdrop { palette.unwrap_or(color::DEFAULT_PALETTE) } else { color::DEFAULT_PALETTE },
                 match palette {
                     Some(p) if self.cfg.theme_from_cover => color::theme_for(p),
@@ -5538,7 +5560,7 @@ impl App {
             ),
         };
         // a theme with fixed colours has no blurred cover behind it
-        let use_cover_backdrop = self.cfg.cover_backdrop && from_cover;
+        let use_cover_backdrop = self.cfg.cover_backdrop && design.colors.follows_cover();
         let song = self.current.as_ref().map(|track| track.id);
         // a cover that never comes must not hold up the glides of the next songs
         self.awaits_colors &= self.drawn_song.is_none() || self.drawn_song == song;
@@ -5596,7 +5618,7 @@ impl App {
         self.ensure_wallpaper();
         // animated cover: its pictures also move the backdrop a little
         let width = ctx.screen_rect().width();
-        let shows_video = |view: &theme::read::View| !self.has_flood(view.background) && !pieces::has_still_cover(view, width, use_cover_backdrop);
+        let shows_video = |view: &theme::read::View| self.shows_video(view, view.drawing(width), use_cover_backdrop);
         let (is_shown, is_ever_shown) = (shows_video(view), shows_video(&design.main) || shows_video(&design.detail));
         let video = self
             .current
