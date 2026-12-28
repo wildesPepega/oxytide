@@ -2609,6 +2609,10 @@ settings
             let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
             words.get(number).map_or_else(|| number.to_string(), |word| (*word).to_owned())
         };
+        let ordinal = |number: usize| {
+            let words = ["zeroth", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
+            words.get(number).map_or_else(|| format!("{number}th"), |word| (*word).to_owned())
+        };
         let range = |range: RangeInclusive<f32>| format!("from {} to {}", range.start(), range.end());
         let grouped = |number: f32| {
             let number = number as u32;
@@ -2638,6 +2642,9 @@ settings
             ("### Fonts", "| `weight`", format!("From {} to {}", FONT_WEIGHT.start(), FONT_WEIGHT.end())),
             ("### Fonts", "cannot be used", format!("files over {} MB", fonts::MAX_BYTES / (1024 * 1024))),
             (problems, "nested", format!("more than {MAX_NESTING} levels deep")),
+            (problems, "narrow", format!("A group {} deep", spelled(MAX_DEPTH + 1))),
+            (problems, "narrow", format!("a {} narrow drawing", ordinal(MAX_NARROW + 1))),
+            (problems, "pair", format!("a {} pair of font and size above {LARGE_TEXT} points", ordinal(MAX_LARGE_SIZES + 1))),
             (problems, "drawing", format!("More than {MAX_TRACKS} columns or rows")),
             (problems, "drawing", format!("more than {MAX_CELLS} elements or {MAX_CELLS} groups")),
             (problems, "size above", format!("{} points", grouped(MOST_POINTS))),
@@ -2648,7 +2655,9 @@ settings
             (problems, "**Files:**", format!("the first {MAX_FILES} by name")),
         ];
         let is_said = |(heading, about, said): &&(&str, &str, String)| {
-            chapter(heading).lines().any(|line| line.contains(about) && line.contains(said.as_str()))
+            // "from 0 to 6" is not said by "from 0 to 64".
+            let ends_there = |line: &str| line.match_indices(said).any(|(at, _)| !line[at + said.len()..].starts_with(|c: char| c.is_ascii_digit()));
+            chapter(heading).lines().any(|line| line.contains(about) && ends_there(line))
         };
         let missing: Vec<_> = limits.iter().filter(|limit| !is_said(limit)).collect();
         assert!(missing.is_empty(), "{missing:#?}");

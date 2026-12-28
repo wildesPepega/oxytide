@@ -9,10 +9,10 @@ Example themes to copy from are in [`examples/themes/`](examples/themes/).
 
 | File | Kind | What it shows |
 |------|------|---------------|
-| [`board.toml`](examples/themes/board.toml) | Whole design | Fixed colours on light paper, square corners, a large title, a sung line, and drawings for both views and for narrow windows |
-| [`sidecar.toml`](examples/themes/sidecar.toml) | Whole design | The colours of Glass in another arrangement, with the player stacked in a column and a bar that only narrow windows have |
+| [`board.toml`](examples/themes/board.toml) | Whole design | Fixed colours on light paper, square corners, a large title, only the line of the lyrics that is being sung, and drawings for both views and for narrow windows |
+| [`sidecar.toml`](examples/themes/sidecar.toml) | Whole design | The colours of Glass, the built-in look of dark glass over the cover, in another arrangement, with the player stacked in a column and a bar that only narrow windows have |
 | [`songbook.toml`](examples/themes/songbook.toml) | Whole design | A light theme that follows the cover, with the lyrics beside the page and the playhead of the timeline in the middle |
-| [`marquee.toml`](examples/themes/marquee.toml) | Whole design | The large type of Flood without a flood, for where Flood looks like Glass, and a detail view with one sung line |
+| [`marquee.toml`](examples/themes/marquee.toml) | Whole design | The large type of Flood, the built-in look where a colour floods the window as the song plays, without that flood. It is for graphics drivers that cannot draw Flood. The full-screen player shows only the line being sung. |
 | [`midnight.toml`](examples/themes/midnight.toml) | Colour theme | An accent, a tint for the glass and a background in cool blue |
 | [`sunset.toml`](examples/themes/sunset.toml) | Colour theme | The same three in warm orange and rose |
 | [`cover-with-blue-fallback.toml`](examples/themes/cover-with-blue-fallback.toml) | Colour theme | `follow_cover`: the colours of the song, and blue when there is nothing to follow |
@@ -107,7 +107,7 @@ layout = "search settings"
 
 It has no `[detail]`, so its full-screen player is the one from Glass, in the colours of this theme. [`examples/themes/board.toml`](examples/themes/board.toml) is a longer example that draws both views.
 
-`name` is required. If `[colors]`, `[shape]`, `[main]` or `[detail]` is missing, that whole section comes from Glass, whichever look Oxytide starts with. To build on Flood, pick Flood and press *Copy this theme*. A missing `[fonts]` is the default font, a missing `[motion]` is `amount = 1`. A `[main]` or `[detail]` that is there needs a `layout`. Everything else has a default.
+`name` is required. If `[colors]`, `[shape]`, `[main]` or `[detail]` is missing, that whole section comes from Glass. To build on Flood, pick Flood and press *Copy this theme*. A missing `[fonts]` is the default font, a missing `[motion]` is `amount = 1`. A `[main]` or `[detail]` that is there needs a `layout`. Everything else has a default.
 
 | Key | What it is |
 |-----|------------|
@@ -122,7 +122,7 @@ It has no `[detail]`, so its full-screen player is the one from Glass, in the co
 | `main` | The main view |
 | `detail` | The detail view, which is the full-screen player |
 
-A `[motion]` section like this one makes the front and the blocks move half as much as in Flood:
+A `[motion]` section like this one halves how far the front of the flood, the blocks of the relief and the waveform of the timeline move with the music:
 
 ```toml
 [motion]
@@ -430,7 +430,7 @@ Oxytide comes with two fonts: `"Unbounded"` in the weight 700, and `"Onest"` in 
 | `strong` | Bold text, such as the title of the song |
 | `display` | Headings, and the large title in Glass |
 | `family` | `"Default"`, `"Unbounded"`, `"Onest"`, or the name of a `.ttf` or `.otf` file in the themes folder, without a path. Required for each font. |
-| `weight` | From 1 to 1000, `400` if left out. For the fonts that come with Oxytide, it picks the closest weight there is. It does nothing for `"Default"`, which has one weight, or for a file, so use one file per weight. A variable font is drawn in its default weight. |
+| `weight` | From 1 to 1000, `400` if left out. For the fonts that come with Oxytide, it picks the closest weight there is. It does nothing for `"Default"`, which has one weight. It does nothing for a file either, so use one file per weight. A variable font is drawn in its default weight. |
 
 `400` is the default for `strong` and `display` too, so `strong = { family = "Onest" }` is not bold. Write the weight, such as `weight = 600`.
 
@@ -677,7 +677,7 @@ A file with a mistake is listed below the theme picker with the line and the rea
 
 - Mistakes in the TOML, wrong values, and names that are neither an element nor a group
 - Sections and lists that are nested more than 16 levels deep
-- A `format` other than `2`, or no `name`. `format = 3` or higher gives `"format = 3" needs a newer version of Oxytide`.
+- A `format` other than `2`, or no `name`. A higher number gives a message such as `"format = 3" needs a newer version of Oxytide`.
 - A word that is twice in `buttons` or in a `show`
 - An element in a view that it is not for, or a second `content`, `relief`, `timeline` or `levels`
 - A `timeline` in a drawing without `levels`
@@ -714,7 +714,7 @@ home.activation.oxytideFonts = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
 
 A design that looks right in your window can be too tight in another. Try these:
 
-- The smallest window. Make the window as small as it goes, which is 960 × 600, and press Ctrl + Plus until the interface size is 200 %. The settings stop at 150 %. Your design now has 480 × 300 points. Ctrl + 0 goes back to 100 %.
+- The smallest window. Make the window as small as it goes, which is 960 × 600, and press Ctrl + Plus until nothing grows any more. That is an interface size of 200 %, although the settings page only shows up to 150 %. Your design now has 480 × 300 points. Ctrl + 0 goes back to 100 %.
 - A song with a long title.
 - The queue open.
 - The detail view, in a large window and in the smallest one.
