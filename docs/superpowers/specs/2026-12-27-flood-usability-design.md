@@ -187,6 +187,9 @@ gives up.
   out because a mix changes from day to day.
 - A tile does what the card of the same mix does on Home: a click opens it,
   the button on it plays it, the right mouse button opens its menu.
+- With the pointer on a tile, the title shows the name of the mix. TIDAL gives
+  no number of songs for it, so the artists' place shows its description, as
+  Home does.
 
 The entry of the wall that is open is heavier, and only that one. While the
 wall of mixes is open, "Playlists" is as light as "Home".

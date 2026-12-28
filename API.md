@@ -246,7 +246,7 @@ If `controls` gets too narrow, its last buttons move into a "…" menu.
 
 `[main]` also needs `nav` or `settings`, because one of them has to lead to the settings. A `nav` whose `show` has no `"settings"` does not count.
 
-While the wall of playlists or mixes is open, `title` and `artist` show the name and the number of songs of what is under the mouse.
+While the wall of playlists or mixes is open, `title` shows the name of what is under the mouse, and `artist` its number of songs. TIDAL gives no number for a mix, so `artist` shows its description instead, the text below the mix on Home.
 
 The options and their values:
 

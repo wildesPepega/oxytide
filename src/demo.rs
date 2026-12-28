@@ -225,7 +225,8 @@ fn own_playlists() -> Vec<Playlist> {
 pub fn home_sections() -> Vec<(String, Vec<Playlist>)> {
     let mixes = (1..=5)
         .map(|n| {
-            let mut p = playlist(&format!("mix:demo{n}"), &format!("Daily Mix {n}"), ["Neon Orchard, Velvet Static and more", "Kite Harbor, Glass Meridian and more", "Night Bloom, Echo Valley and more", "Cobalt Parade, Saffron Drive and more", "Fresh finds picked for you"][n - 1], 50, "Mix", 20 + n as u64);
+            let mut p = playlist(&format!("mix:demo{n}"), &format!("Daily Mix {n}"), ["Neon Orchard, Velvet Static and more", "Kite Harbor, Glass Meridian and more", "Night Bloom, Echo Valley and more", "Cobalt Parade, Saffron Drive and more", "Fresh finds picked for you"][n - 1], 0, "Mix", 20 + n as u64);
+            p.number_of_tracks = None;
             p.creator = Some(PlaylistCreator { id: None, name: Some("Made for you".into()) });
             p
         })
@@ -251,7 +252,7 @@ pub fn tracks_for(uuid: &str) -> Vec<Track> {
     }
     let count = match uuid {
         "liked" => 36,
-        _ => own_playlists().iter().chain(home_sections().iter().flat_map(|(_, l)| l.iter())).find(|p| p.uuid == uuid).map_or(20, |p| p.track_count().min(30) as usize),
+        _ => own_playlists().iter().chain(home_sections().iter().flat_map(|(_, l)| l.iter())).find(|p| p.uuid == uuid).map_or(20, |p| p.known_track_count().unwrap_or(30).min(30) as usize),
     };
     pick_tracks(uuid, count)
 }
@@ -281,7 +282,7 @@ fn search(query: &str) -> SearchResults {
         .collect();
     let albums: Vec<Album> = cat.albums.iter().filter(|a| a.title.to_lowercase().contains(&q) || a.artist_names().to_lowercase().contains(&q)).take(8).cloned().collect();
     let artists: Vec<Artist> = cat.artists.iter().filter(|a| a.name.to_lowercase().contains(&q)).take(6).cloned().collect();
-    let playlists: Vec<Playlist> = own_playlists().into_iter().chain(home_sections().into_iter().flat_map(|(_, l)| l)).filter(|p| p.title.to_lowercase().contains(&q)).take(6).collect();
+    let playlists: Vec<Playlist> = own_playlists().into_iter().chain(home_sections().into_iter().flat_map(|(_, l)| l)).filter(|p| !p.uuid.starts_with("mix:") && p.title.to_lowercase().contains(&q)).take(6).collect();
     SearchResults { tracks, albums, artists, playlists }
 }
 
@@ -636,6 +637,17 @@ pub fn cover_art(url: &str, size: u32) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixes_are_like_those_of_tidal() {
+        let sections = home_sections();
+        let mixes: Vec<&Playlist> = sections.iter().flat_map(|(_, list)| list).filter(|list| list.uuid.starts_with("mix:")).collect();
+        assert_eq!(mixes.len(), 5);
+        assert!(mixes.iter().all(|mix| mix.known_track_count().is_none() && mix.description.is_some()));
+        assert_eq!(tracks_for("mix:demo1").len(), 30);
+        assert!(search("Daily Mix").playlists.is_empty());
+        assert!(!search("Indie Chill").playlists.is_empty());
+    }
 
     #[test]
     fn the_catalog_is_consistent() {

@@ -67,7 +67,7 @@ pub struct Wall {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Pointed {
     pub title: String,
-    /// How many songs it has, or nothing.
+    /// How many songs it has, what TIDAL says about a mix, or nothing.
     pub note: String,
 }
 
@@ -76,6 +76,7 @@ impl Pointed {
         let note = match playlist.known_track_count() {
             Some(1) => "1 song".to_owned(),
             Some(count) => format!("{count} songs"),
+            None if playlist.uuid.starts_with("mix:") => playlist.description.clone().unwrap_or_default(),
             None => String::new(),
         };
         Self { title: playlist.title.clone(), note }
@@ -531,9 +532,8 @@ impl App {
         if let Some((playlist, action)) = chosen {
             self.apply_pl_action(playlist, action);
         }
-        if asks_again {
+        if asks_again && self.net.send(Cmd::LoadHome) {
             self.home_load = HomeLoad::Waiting;
-            self.net.send(Cmd::LoadHome);
         }
     }
 
@@ -2267,6 +2267,36 @@ mod tests {
         test.events.send(Ev::HomeFailed).unwrap();
         settled(&mut test);
         assert_eq!(test.app.home_load, HomeLoad::Waiting, "an answer after the sign-out belongs to nobody");
+    }
+
+    #[test]
+    fn try_again_stays_if_nobody_takes_the_request() {
+        let mut test = with_open_mixes(flood(WINDOW));
+        test.events.send(Ev::HomeFailed).unwrap();
+        settled(&mut test);
+        while test.app.net.send(Cmd::LoadFavorites) {}
+        for (is_full, expected) in [(true, (0, HomeLoad::Failed)), (false, (1, HomeLoad::Waiting))] {
+            let drawn = settled(&mut test);
+            let again = on_wall(&test, &drawn, "Try again").center();
+            test.click(again);
+            let asked = asked(&mut test).iter().filter(|cmd| matches!(cmd, Cmd::LoadHome)).count();
+            assert_eq!((asked, test.app.home_load), expected, "full: {is_full}");
+        }
+    }
+
+    #[test]
+    fn a_pointed_mix_shows_what_home_says_about_it() {
+        let list = |uuid: &str, count, description: Option<&str>| Playlist { uuid: uuid.into(), title: uuid.into(), number_of_tracks: count, description: description.map(str::to_owned), ..Default::default() };
+        let artists = Some("Neon Orchard and more");
+        for (uuid, count, description, note) in [
+            ("mix:1", None, artists, "Neon Orchard and more"), ("mix:1", None, None, ""), ("mix:1", Some(7), artists, "7 songs"),
+            ("own", None, artists, ""), ("own", Some(7), artists, "7 songs"),
+        ] {
+            assert_eq!(super::Pointed::new(&list(uuid, count, description)).note, note, "{uuid}, {count:?}, {description:?}");
+        }
+        let mut test = with_open_mixes(with_mixes(WINDOW));
+        let drawn = point_at(&mut test, "Daily Mix 2");
+        assert_eq!(["title", "artist"].map(|name| texts_in(&test, &drawn, name)), [["Daily Mix 2"], ["Kite Harbor, Glass Meridian and more"]]);
     }
 
     #[test]
