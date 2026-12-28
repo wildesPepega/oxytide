@@ -2940,7 +2940,7 @@ impl App {
         match &mut self.toast {
             // it neither ages while it holds nor stays for the rest of its life afterwards
             Some((text, at)) if text == WAITING => *at = if is_silent { (*at).max(ago(1.0)) } else { (*at).min(ago(TOAST_LIFE - TOAST_GOES)) },
-            Some((_, at)) if at.elapsed().as_secs_f32() <= TOAST_LIFE => {}
+            Some((text, at)) if at.elapsed().as_secs_f32() <= toast_life(text) => {}
             _ if is_silent => self.toast(WAITING.into()),
             _ => {}
         }
@@ -3215,6 +3215,8 @@ impl App {
         self.egui_ctx = None;
         // its textures belong to this window; it comes back with the next one
         self.winamp = None;
+        // or the time in the tray counts as time it was read in
+        self.toast.take_if(|(message, _)| message == NEW_LOOK);
         self.textures.clear();
         self.blur_tex.clear();
         self.requested.clear();
@@ -5243,7 +5245,12 @@ impl App {
             return;
         };
         let age = at.elapsed().as_secs_f32();
-        if age > TOAST_LIFE {
+        let life = toast_life(message);
+        if age > life {
+            if message == NEW_LOOK {
+                self.cfg.flood_noted = true;
+                self.touch();
+            }
             self.toast = None;
             return;
         }
@@ -5252,7 +5259,7 @@ impl App {
             t * t * (3.0 - 2.0 * t)
         };
         let appear = smooth(age / TOAST_COMES);
-        let goes_in = TOAST_LIFE - TOAST_GOES - age;
+        let goes_in = life - TOAST_GOES - age;
         let alpha = appear * (1.0 - smooth(-goes_in / TOAST_GOES));
         let (icon, tone) = toast_kind(message);
         let fade = |c: Color32, a: f32| color::with_alpha(c, (a * alpha).clamp(0.0, 255.0) as u8);
@@ -5296,6 +5303,13 @@ const TOAST_LIFE: f32 = 3.6;
 const TOAST_COMES: f32 = 0.25;
 const TOAST_GOES: f32 = 0.4;
 const WAITING: &str = "Waiting for the connection…";
+pub(crate) const NEW_LOOK: &str = "New look: Flood. The one from before, Glass, is in Settings → Appearance → Theme.";
+/// Two sentences with a path to remember take longer than other messages.
+const NOTE_LIFE: f32 = 12.0;
+
+fn toast_life(message: &str) -> f32 {
+    if message == NEW_LOOK { NOTE_LIFE } else { TOAST_LIFE }
+}
 
 /// Icon and colour of a notification, judged by what it says.
 fn toast_kind(message: &str) -> (&'static str, Color32) {
@@ -5401,6 +5415,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.follow_chosen_theme(ctx);
+        self.tell_new_look();
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
             self.tidy_flood(ctx);
