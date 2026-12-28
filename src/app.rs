@@ -314,6 +314,8 @@ pub struct App {
     /// The `ListenBrainz` token being typed, and whether it is being checked.
     listenbrainz_input: String,
     listenbrainz_checking: bool,
+    /// The address of another server for it, as typed.
+    listenbrainz_server_input: String,
     /// Why linking a scrobbling service failed last.
     scrobble_note: Option<(crate::scrobble::Service, String)>,
     album_asked: HashSet<u64>,
@@ -700,6 +702,7 @@ impl App {
         let Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes } = parts;
         Self {
             playlists_loading: user.is_some(),
+            listenbrainz_server_input: Some(cfg.listenbrainz_server.clone()).filter(|server| server != crate::scrobble::TIDALWAVE).unwrap_or_default(),
             cfg,
             net,
             audio,
@@ -3301,9 +3304,11 @@ impl App {
                     self.cfg.lastfm_session = session;
                     self.touch();
                 }
-                ScrobbleEv::ListenBrainzLinked { user, token } => {
+                ScrobbleEv::ListenBrainzLinked { user, token, host, server } => {
                     self.listenbrainz_checking = false;
                     self.listenbrainz_input.clear();
+                    self.cfg.listenbrainz_host = host;
+                    self.cfg.listenbrainz_server = server;
                     self.scrobble_note = None;
                     self.cfg.listenbrainz_user = user;
                     self.cfg.listenbrainz_token = token;
@@ -3326,7 +3331,7 @@ impl App {
                         Service::ListenBrainz => {
                             self.cfg.listenbrainz_user.clear();
                             self.cfg.listenbrainz_token.clear();
-                            "ListenBrainz"
+                            self.cfg.listenbrainz_host.name()
                         }
                     };
                     self.touch();
