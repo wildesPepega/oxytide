@@ -39,10 +39,19 @@ How songs are picked:
 How a removal is taken back:
 
 - **Chosen: put the songs back in.** TIDAL is told of the removal at once and
-  gets the songs again on "Undo". TIDAL then dates them as added today.
-- **Hold the removal back until the message is gone.** The date would stay, but
-  every list that arrives meanwhile would have to be corrected, and a crash
-  would lose the removal.
+  gets the songs again on "Undo", with the dates they had.
+- **Hold the removal back until the message is gone.** Every list that arrives
+  meanwhile would have to be corrected, and a crash would lose the removal.
+
+How TIDAL is told which song is meant:
+
+- **Chosen: the id of the entry, through the v2 API.** Every entry of a playlist
+  has one, and it stays the same when the song is moved. A change cannot hit
+  another song, whatever happened to the list meanwhile.
+- **The place in the list, through the v1 API, as until now.** In a test with a
+  real account TIDAL showed an old list for more than 20 seconds after some
+  changes and accepted the next one all the same. A move worked out from that
+  list moved another song.
 
 ## Adding to a playlist
 
@@ -64,6 +73,8 @@ skips those that are already there. The message counts what TIDAL took:
 | one song, already there | Already in “X” |
 | all of several | Added 12 tracks to “X” |
 | some | Added 9 tracks to “X”, 3 were already in it |
+| some no longer on TIDAL | Added 8 tracks to “X”, 3 were already in it, 1 is no longer on TIDAL |
+| one song, no longer on TIDAL | It is no longer on TIDAL |
 | none of several | All 12 tracks are already in “X” |
 | TIDAL stopped half way | Added only 50 of 120 tracks to “X”: *reason* |
 
@@ -94,8 +105,9 @@ Actions use the order the songs are shown in. Picked songs stay picked when the
 filter hides them, so that songs can be collected with several filters. The bar
 then says "3 selected, 1 not shown".
 
-A song is known by its id and by which copy of it in the list it is. When the
-list changes, songs that are gone leave the selection.
+A song is known by the id of its entry, so two copies of it are two songs. When
+the list changes, songs that are gone leave the selection. Lists without such
+ids (albums, mixes, liked songs) use the id of the song and which copy it is.
 
 The menu of a row stays the menu of that one song.
 
@@ -116,8 +128,8 @@ there. Without such a message, Ctrl+Z belongs to the queue as today.
   button away until it is confirmed itself.
 - Songs return to where they were: before the song that followed them, or at
   the end if that one is gone too.
-- Each place in the list costs two requests. If the removed songs came from
-  more than 50 separate places, the message has no button.
+- Each place in the list costs a request. If the removed songs came from more
+  than 50 separate places, the message has no button.
 - What has its own copy of the list follows: downloads, the cache and the open
   page. Transitions made by hand belong to pairs of songs and stay.
 
@@ -134,9 +146,8 @@ keyboard and for long lists.
 Both need the list in its own order. With a filter, a sorting, a selection or no
 connection there is no handle, no dragging and no menu entry.
 
-The page shows the new order at once. TIDAL is told which song moves and which
-one it goes before, not two numbers, because a playlist can contain videos that
-Oxytide does not show.
+The page shows the new order at once. TIDAL is told which entry moves and which
+one it goes before.
 
 ## Length
 
@@ -151,8 +162,10 @@ their own, where they run one after the other in the order they were made. A
 long album no longer holds up the next song. A sign-out drops what still waits.
 
 After a change the playlist is read again, unless another change of it is
-already waiting. If TIDAL refuses, the message gives the reason and the page
-returns to what TIDAL has.
+already waiting. TIDAL can still show the old list then. For a while after an
+own change the page therefore keeps the order the app knows, unless the list
+names an entry the app has never seen. If TIDAL refuses, the message gives the
+reason and the page returns to what TIDAL has.
 
 Offline, all of this answers "You're offline: playlists can't be changed now".
 
@@ -160,9 +173,8 @@ Offline, all of this answers "You're offline: playlists can't be changed now".
 
 - Tests with the server that stands in for TIDAL, for each request and for each
   way it can fail.
-- Before the pull request: one run against the real TIDAL with a playlist made
-  for it and deleted afterwards. It checks what the stand-in only assumes: how
-  the target of a move is counted, what TIDAL answers for songs it skips, and
-  removing several songs with one request.
+- Before the pull request: a run against the real TIDAL with a playlist made for
+  it and deleted afterwards. It makes many changes in quick succession and
+  compares each with what TIDAL then has.
 - Pictures in Flood, Glass and Board, in small and large windows.
 - The CPU use of a page at rest, with and without a selection, against `main`.

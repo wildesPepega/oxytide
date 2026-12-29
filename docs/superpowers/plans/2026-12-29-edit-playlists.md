@@ -6,7 +6,7 @@
 own playlists can be reordered, and removing and moving can be undone.
 
 **Architecture:** `src/tidal.rs` gets one function per kind of change, each
-working on the raw entries of a playlist. `src/net.rs` runs them in a line of
+naming the entries of a playlist by their ids. `src/net.rs` runs them in a line of
 their own. `src/app/playlist_edit.rs` holds what the app does with them,
 including the undo, `src/app/selection.rs` the selection and its bar, and
 `src/app/playlist_drag.rs` the dragging. Code that the list of the queue already
@@ -55,8 +55,7 @@ One after the other, in this order.
 
 1. The same song twice in a playlist: selecting, removing, moving and putting
    back have to hit the right copy.
-2. Videos and entries TIDAL no longer has: they are in the raw list but not on
-   the page, so a place on the page is not a place at TIDAL.
+2. TIDAL still shows the old list after a change, for seconds or longer.
 3. The list changes on another device between the change and its undo, or while
    a song is dragged or selected.
 4. Several changes in quick succession, a sign-out in the middle, a refusal
@@ -78,48 +77,51 @@ One after the other, in this order.
 **Interfaces, produced:**
 
 ```rust
-/// A song of a playlist: the `nth` time it is in there, from 0. Only entries shown as songs count.
-struct Entry { track_id: u64, nth: usize }
+type ItemId = Arc<str>;
+/// Without an `item_id`, which the liked songs do not have, it stands for the song wherever it is.
+struct Entry { track_id: u64, item_id: Option<ItemId> }
+struct Song { id: u64, is_video: bool }
+struct RemovedSong { entry: Entry, is_video: bool, date_added: Option<String> }
 /// Songs that go back in together. `None`: to the end.
-struct PutBack { before: Option<Entry>, track_ids: Vec<u64> }
+struct PutBack { before: Option<Entry>, songs: Vec<RemovedSong> }
 
-Cmd::AddToPlaylist { uuid, title, track_ids: Vec<u64> }
-Cmd::RemoveFromPlaylist { uuid, title, entries: Vec<Entry> }
-Cmd::MoveInPlaylist { uuid, title, entry: Entry, before: Option<Entry> }
-Cmd::PutBack { uuid, title, runs: Vec<PutBack> }
+Cmd::AddToPlaylist { uuid, title, songs: Vec<Song> }
+Cmd::ImportCreate { title, songs: Vec<Song> }
+Cmd::RemoveFromPlaylist { uuid, title, entries: Vec<Entry>, order: Vec<ItemId> }
+Cmd::MoveInPlaylist { uuid, title, entries: Vec<Entry>, before: Option<Entry>, order: Vec<ItemId> }
+Cmd::PutBack { uuid, title, runs: Vec<PutBack>, order: Vec<ItemId> }
 Cmd::UncacheSongs { uuid, entries: Vec<Entry> }   // was UncacheSong
 
-Ev::Removed { uuid, title, entries: Vec<Entry> }
-Ev::Moved { uuid, title }
-
-TidalClient::add_tracks(&mut self, uuid, track_ids: &[u64], done: &mut Added) -> Result<()>
-TidalClient::remove_entries(&mut self, uuid, entries: &[Entry]) -> Result<usize>
-TidalClient::move_entry(&mut self, uuid, entry: Entry, before: Option<Entry>) -> Result<bool>
-TidalClient::put_back(&mut self, uuid, runs: &[PutBack]) -> Result<()>
-struct Added { sent: usize, taken: usize }
+Ev::Removed { uuid, title, entries: Vec<Entry>, number }
+Ev::Moved { uuid, title, number }
+Ev::PutBack { uuid, ids: Vec<(ItemId, ItemId)>, number }   // old and new
+Ev::Settled { uuid }
 ```
 
-All `nth` count in the list as it was before the command.
+`order` holds the ids of the page as it was before the change.
 
 **Decisions:**
-- `add_tracks` serves new and existing playlists. For every chunk of 50 it
-  reads `playlist_state` and uses the count as `toIndex`, with `onDupes=SKIP`.
-  `taken` counts `addedItemIds`; an answer without that field counts as taken
-  whole. `add_to_playlist` goes.
-- The raw list is read in pages of 100 into `Vec<Option<u64>>`, `None` for what
-  is not shown as a song. Pure functions turn entries into places in it.
-- `remove_entries` sends `DELETE …/items/{i,j,k}` with up to 50 places, the
-  highest first. Before the next chunk it reads the state again. If the count
-  is not the one it left behind, it stops with an error.
-- `move_entry` sends `POST …/items/{i}` with `toIndex`, the place the song has
-  afterwards.
-- `put_back` works from the last run to the first, so that `nth` of the runs
-  still to come stays right, with `onDupes=ADD`. A `before` that is gone means
-  the end.
+- Changes go to `/v2/playlists/{uuid}/relationships/items`: POST for up to 50
+  songs, DELETE for up to 50 entries, PATCH for up to 20. An entry is named by
+  its id, which v1 gives as `itemUuid`.
+- TIDAL answers which songs it skipped because they were there already and which
+  it no longer has. Both are counted for the message.
+- Videos are sent as videos, or TIDAL does not find them.
+- `put_back` sends the dates the songs had. TIDAL gives them new ids; the client
+  remembers old id and new id until sign-out, so that a change made with an old
+  one still hits the song.
+- `src/own_changes.rs` remembers per playlist the orders from before the own
+  changes and the one after the last of them. A list with one of the earlier
+  orders is old and is shown in the current one. Any other list counts as it
+  is. This lasts ten minutes after the last change; then the list is looked at
+  once more. Ids that were removed never come back.
+- If songs that were just added are missing in a list, it is read again every
+  250 ms for at most 5 s.
 - The line is one task with an unbounded channel. `AddToPlaylist`,
   `RemoveFromPlaylist`, `MoveInPlaylist`, `PutBack`, `EditPlaylist`,
   `DeletePlaylist` and `CreatePlaylist` run there. Each is dropped if its number
-  is below `signed_out` when its turn comes.
+  is below `signed_out` when its turn comes. A panic in one of them is told, and
+  the next one runs.
 - After a change the songs and the list of playlists are read again and sent
   with the number of the command. This is left out if another change of the same
   playlist waits in the line.
@@ -128,28 +130,18 @@ All `nth` count in the list as it was before the command.
 - The worker of the demo mode answers all of them, so that they can be tried
   there.
 
-- [ ] **Step 1: Failing tests.** In `tidal.rs`, for the pure functions and with
-  `test_server`:
-  - `places_count_only_songs`: raw `[1, video, 2, 1, gone, 3]`; the second `1`
-    is at 3, a third one is nowhere.
-  - `songs_go_to_the_end_in_chunks`: 120 songs into a playlist of 7: `toIndex`
-    7, 57, 107.
-  - `skipped_songs_are_counted`: `sent == 12`, `taken == 9`, and the next chunk
-    starts at the real end.
-  - `several_songs_are_removed_from_the_back`: 60 entries, two requests, the
-    highest places first.
-  - `a_list_that_changed_stops_a_removal`.
-  - `a_song_moves_before_another`: a table over the raw list above, up, down,
-    to the end, past a video, before its own copy.
-  - `songs_return_to_where_they_were`: three runs with two copies of a song,
-    and one whose `before` is gone. Removing and putting back gives the same
-    raw list.
+- [ ] **Step 1: Failing tests** for the requests, with a stand-in server that
+  has the limits of TIDAL and can go on showing an old list: songs in parts,
+  songs that are there or gone, the same song three times, a block of 45 moved
+  in order, runs put back next to each other, a video, and quick changes in a
+  row compared with a model.
 - [ ] **Step 2: Failing tests** in `net.rs`:
   - `a_song_starts_while_an_album_is_added`: as the test that exists for
     `ImportCreate`.
   - `changes_of_playlists_keep_their_order`.
   - `a_sign_out_drops_the_changes_that_wait`.
   - `the_playlist_is_read_once_after_three_changes`.
+  - `a_change_that_breaks_does_not_keep_back_the_others`.
   - `each_message_of_adding`: the table of the spec, row by row.
 - [ ] **Step 3:** Run them. Expected: they fail.
 - [ ] **Step 4:** Implement, with the callers changed so that the app behaves
@@ -173,20 +165,20 @@ All `nth` count in the list as it was before the command.
 
 ```rust
 enum Into { New(String), Existing { uuid: String, title: String } }
-enum Songs { These(Vec<u64>), Of(Playlist) }
+enum Songs { These(Vec<Song>), Of(Playlist) }
 Dialog::NewWith { text: String, songs: Songs }      // also takes the place of SaveQueue's sending
 TrackAction::AddToNewPlaylist
 PlAction::{AddTo(Into), AddToNew}
 fn add_to_playlist_menu(ui, playlists: &[Playlist], without: Option<&str>) -> Option<Chosen>
 enum Chosen { New, Existing { uuid: String, title: String } }
-App::add_songs(&mut self, track_ids: Vec<u64>, into: Into)
+App::add_songs(&mut self, songs: Vec<Song>, into: Into)
 fn total_length(seconds: u64) -> String             // model.rs
 ```
 
 **Decisions:**
 - `add_to_playlist_menu` is the only place that draws this submenu. The list
   scrolls below 320 points as today; "New playlist…" does not scroll away.
-- `add_songs` drops repeated ids and sends `ImportCreate` for a new playlist
+- `add_songs` drops repeated songs and sends `ImportCreate` for a new playlist
   and `AddToPlaylist` for an existing one. Offline it says why and sends
   nothing. The menu entry stays.
 - `PlAction::AddTo` goes through `with_tracks_of`, like `Queue`. `PlAction` is
@@ -235,7 +227,7 @@ struct PlaylistStep { number: u64, uuid: String, title: String, change: Change }
 enum Change {
     /// Lowest place first; `runs` name the songs around them as they are after the removal.
     Removed { songs: Vec<(usize, Track)>, runs: Vec<PutBack> },
-    Moved { entry: Entry, before: Option<Entry> },   // the way back
+    Moved { entry: Entry, before: Option<Entry> },   // the way back; a move keeps the ids
 }
 App::remove_from_playlist(&mut self, places: &[usize])   // of the open playlist
 App::undo_playlist(&mut self) -> bool
@@ -248,8 +240,11 @@ App::undo_playlist(&mut self) -> bool
   message.
 - With more than 50 runs no step is kept.
 - `undo_playlist` puts the songs into the open page at once if it is still that
-  playlist, then sends `Cmd::PutBack`. Downloads and cache follow with the list
-  that is read afterwards.
+  playlist, then sends `Cmd::PutBack`. The rows keep their old ids until
+  `Ev::PutBack` brings the new ones; what else holds an old id (the step, the
+  selection) takes the new one over as well. Downloads and cache follow with the
+  list that is read afterwards.
+- `order` is taken from the page before it is changed.
 - Offline, "Undo" says why, and the step stays until its message goes.
 - Ctrl+Z asks for the step of the message shown, then for the queue. The page
   of shortcuts says "Undo a change of the queue or of a playlist".
@@ -288,7 +283,8 @@ App::undo_playlist(&mut self) -> bool
 **Interfaces, produced:**
 
 ```rust
-struct Selection { uuid: String, picked: HashSet<Entry>, last: Option<Entry> }
+enum RowKey { Entry(ItemId), Copy { track_id: u64, nth: usize } }
+struct Selection { uuid: String, picked: HashSet<RowKey>, last: Option<RowKey> }
 TrackCtx::is_picked: Option<bool>                    // `None`: no selection
 App::queue_next(&mut self, tracks: Vec<Track>)       // one step to undo; `queue_insert` uses it
 App::selected(&self) -> Vec<(usize, Track)>          // in the order of the sorting, also what the filter hides
@@ -296,8 +292,10 @@ App::end_selection(&mut self) -> bool
 ```
 
 **Decisions:**
-- `nth` of a row is the count `open_playlist_view` already keeps. Sorting
-  leaves copies of a song in their order, so it is the same in every sorting.
+- A row is known by the id of its entry. Lists without such ids (albums, mixes,
+  liked songs) use the id of the song and the count `open_playlist_view` already
+  keeps. Sorting leaves copies of a song in their order, so that is the same in
+  every sorting.
 - The bar takes its room below the toolbar. Once that place is scrolled out of
   view it is drawn at the top of the visible part, after the rows, on
   `panel_solid`, so that clicks on it reach no row.
@@ -350,7 +348,8 @@ App::end_selection(&mut self) -> bool
 
 **Interfaces, produced:**
 - `App::move_in_playlist(&mut self, from: usize, to: usize)`: places on the
-  page. Keeps `Change::Moved` and sends `Cmd::MoveInPlaylist`.
+  page. Keeps `Change::Moved` and sends `Cmd::MoveInPlaylist` with one entry and
+  the `order` from before.
 - `TrackAction::MoveInPlaylist { from: usize, to: usize }`
 - `TrackCtx::can_move: bool`
 - `struct SongDrag { uuid: String, from: usize, tracks: Arc<Vec<Track>>, … }`
@@ -398,10 +397,9 @@ App::end_selection(&mut self) -> bool
 ## After the tasks
 
 1. Review of the whole branch by a fresh reviewer, one round of fixes.
-2. One run against the real TIDAL, only with the user's permission: make a
-   playlist for it, add, skip, move up and down, remove several, put back, and
-   delete it. Every step is compared with what TIDAL then has. If the target of
-   a move is counted in another way, `move_entry` and its test server change.
+2. A run against the real TIDAL, only with the user's permission: make a playlist
+   for it, add, skip, move up and down, remove several, put back, and delete it.
+   Every step is compared with what TIDAL then has.
 3. The CPU use of a page at rest with 5000 songs, against `main`.
 4. A test version for the user, with a copy of their settings that is deleted
    afterwards. The pull request is opened after it.
