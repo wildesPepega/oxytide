@@ -778,15 +778,21 @@ async fn worker(
                 });
                 requeue(Cmd::ImportStep { job, tracks, index: index + 1 });
             }
+            // A task of its own: the songs of a long queue go up in many requests, which the next
+            // song's address must not wait behind.
             Cmd::ImportCreate { title, track_ids } => {
-                let count = track_ids.len();
-                let result = async {
-                    let uuid = client.create_playlist(&title).await?;
-                    client.add_tracks(&uuid, &track_ids).await
-                }
-                .await;
-                let message = format!("Playlist “{title}” created with {count} tracks");
-                finish_playlist_edit(&mut client, &ev, result, &message, number, &signed_out).await;
+                let (mut client, ev, signed_out) = (client.clone(), ev.clone(), signed_out.clone());
+                tokio::spawn(async move {
+                    let count = track_ids.len();
+                    let result = async {
+                        let uuid = client.create_playlist(&title).await?;
+                        client.add_tracks(&uuid, &track_ids).await
+                    }
+                    .await;
+                    let tracks = if count == 1 { "track" } else { "tracks" };
+                    let message = format!("Playlist “{title}” created with {count} {tracks}");
+                    finish_playlist_edit(&mut client, &ev, result, &message, number, &signed_out).await;
+                });
             }
             Cmd::Share { url, target } => {
                 let http = client.http();
@@ -2491,6 +2497,46 @@ pub(crate) mod change_tests {
 
     pub fn is_answer(event: &Ev) -> bool {
         matches!(event, Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::PlaylistTracks { .. } | Ev::Playlists(..) | Ev::Saved(..) | Ev::CheckFailed { .. } | Ev::TracksFailed { .. } | Ev::Error(_))
+    }
+
+    /// Takes new playlists, `delay` for each load of songs.
+    fn takes_playlists(delay: Duration) -> String {
+        let (address, _) = serve(move |line| {
+            if line.starts_with("POST /v1/users/1/playlists") {
+                (200, r#"{"uuid":"new"}"#.into())
+            } else if line.starts_with("GET /v1/users/1/playlists?") {
+                (200, r#"{"items":[],"totalNumberOfItems":0}"#.into())
+            } else if line.starts_with("POST /v1/playlists/new/items") {
+                std::thread::sleep(delay);
+                (200, "{}".into())
+            } else if line.starts_with("GET /v1/playlists/new") {
+                (200, "{}".into())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_long_playlist_in_the_making_holds_back_no_song() {
+        let wire = Wire::new(&takes_playlists(Duration::from_millis(500)));
+        let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
+        for command in [Cmd::ImportCreate { title: "Evening".into(), track_ids: (1..=120).collect() }, song] {
+            assert!(wire.queue.try_send(command).is_ok());
+        }
+        let first = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(10)).ok()).find(|event| matches!(event, Ev::StreamFailed { .. } | Ev::Info(_)));
+        assert!(matches!(first, Some(Ev::StreamFailed { track_id: 7, .. })), "the song had to wait");
+    }
+
+    #[test]
+    fn a_new_playlist_says_how_many_tracks_it_has() {
+        let address = takes_playlists(Duration::ZERO);
+        for (track_ids, said) in [(vec![1], "with 1 track"), (vec![1, 2], "with 2 tracks")] {
+            let command = Cmd::ImportCreate { title: "Evening".into(), track_ids };
+            let told = answers(&address, vec![command], is_answer);
+            assert!(matches!(&told[..], [Ev::Info(message), Ev::Playlists(..)] if *message == format!("Playlist “Evening” created {said}")), "{said}");
+        }
     }
 
     fn songs(ids: &[u64]) -> Arc<Vec<crate::model::Track>> {

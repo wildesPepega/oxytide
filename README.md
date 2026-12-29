@@ -33,6 +33,7 @@
 
 - **Hi-Res Lossless:** the best quality TIDAL has for each song, up to 24-bit/192 kHz. Songs start while they are still loading. *High* and *Data saver* are there for slow connections.
 - **Gapless, crossfade or Mix**, volume normalization from TIDAL's loudness data, and a 10-band parametric equalizer with presets. With Mix, songs change like in a DJ set: on the beat where the tempo allows it. You can have it everywhere or only in the playlists you pick.
+- **The queue:** it is still there after a restart. You can drag its songs into another order, take a change back with *Undo* or Ctrl+Z, and save the whole queue as a new playlist.
 - **Your library:** save playlists, mixes and albums to it, or take them out again. TIDAL's own apps show the same library.
 - **Downloads:** albums, playlists and songs for offline listening, stored encrypted for your account.
 - **Links:** paste a TIDAL, Spotify or YouTube link into the search and it opens on TIDAL. Public Spotify playlists can be imported as TIDAL playlists.
@@ -90,6 +91,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | ↑ / ↓ | Volume up / down |
 | M | Mute |
 | W | LRCLIB lyrics for this song on / off |
+| Ctrl + Z | Undo a change of the queue |
 | Ctrl + F or / | Search |
 | Ctrl + , | Settings |
 | F | Open or leave the full-screen player |

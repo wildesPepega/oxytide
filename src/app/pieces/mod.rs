@@ -1002,7 +1002,7 @@ pub fn beside(rect: Rect, window: Rect) -> (Pos2, Align2) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::app) mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 

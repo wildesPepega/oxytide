@@ -185,9 +185,10 @@ fn the_buttons_of_every_dialog_can_be_clicked() {
     let start = || jam::JamIntent::Start { server: String::new(), settings: Default::default() };
     type Open<'a> = &'a dyn Fn() -> Dialog;
     // The last one says whether a click on the first button does nothing but close the dialog here.
-    let dialogs: [(&str, Open<'_>, bool); 7] = [
+    let dialogs: [(&str, Open<'_>, bool); 8] = [
         ("Save", &edit, true),
         ("Create", &|| Dialog::Create { text: "New".into() }, true),
+        ("Save", &|| Dialog::SaveQueue { text: "New".into() }, true),
         ("Delete", &|| Dialog::Delete { uuid: "Evening".into(), title: "Evening ".repeat(20) }, true),
         ("Join", &|| Dialog::JamJoin { code: String::new(), server: String::new(), error: Some("why ".repeat(40)) }, false),
         ("Start", &|| Dialog::JamStart { name: String::new(), server: String::new(), direct: false }, false),

@@ -313,6 +313,7 @@ const SCENES: &[Scene] = &[
     }),
     ("an error", |test| test.app.toast = Some(("Could not load it".into(), Instant::now() - Duration::from_secs(1)))),
     ("create", |test| test.app.dialog = Some(Dialog::Create { text: "Name".into() })),
+    ("save queue", |test| test.app.dialog = Some(Dialog::SaveQueue { text: "Name".into() })),
     ("delete", |test| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() })),
     ("edit", |test| {
         test.app.dialog = Some(Dialog::Edit { uuid: "Morning".into(), title: "Morning".into(), description: "Quiet".into(), cover: None, current: None, remove: true });

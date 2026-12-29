@@ -86,6 +86,9 @@ impl App {
 
         let in_jam = self.in_jam();
         let mut tab = None;
+        let mut save = false;
+        // whether "Save" still has to be drawn
+        let mut saves = !self.queue.is_empty() && !(in_jam && self.jam_tab);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             if in_jam {
@@ -101,9 +104,26 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close = close_button(ui);
+                let width = WidgetText::from(quiet("Save")).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body).size().x;
+                if saves && width <= ui.available_width() {
+                    save = quiet_link(ui, "Save");
+                    saves = false;
+                }
             });
         });
+        // the fonts of a theme can leave no room for it up there
+        if saves {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    save = quiet_link(ui, "Save");
+                });
+            });
+        }
         ui.add_space(8.0);
+        if save {
+            self.ask_to_save_queue();
+        }
         if let Some(t) = tab {
             self.jam_tab = t;
         }
@@ -303,6 +323,16 @@ struct Coming {
     is_dragged: bool,
 }
 
+fn quiet(label: &str) -> RichText {
+    RichText::new(label).size(12.5).color(look().text_dim)
+}
+
+fn quiet_link(ui: &mut egui::Ui, label: &str) -> bool {
+    let resp = ui.add(egui::Label::new(quiet(label)).sense(Sense::click()));
+    pointer_on_hover(&resp);
+    resp.clicked()
+}
+
 /// Small heading in the queue; returns true if its action link was clicked.
 fn queue_heading(ui: &mut egui::Ui, title: &str, action: Option<&str>) -> bool {
     let mut clicked = false;
@@ -313,11 +343,7 @@ fn queue_heading(ui: &mut egui::Ui, title: &str, action: Option<&str>) -> bool {
         if let Some(label) = action {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                let resp = ui.add(
-                    egui::Label::new(RichText::new(label).size(12.5).color(look().text_dim)).sense(egui::Sense::click()),
-                );
-                pointer_on_hover(&resp);
-                clicked = resp.clicked();
+                clicked = quiet_link(ui, label);
             });
         }
     });

@@ -10,6 +10,7 @@ mod mixing;
 mod pieces;
 mod queue_edit;
 mod refresh;
+mod save_queue;
 mod saved;
 mod settings_kit;
 mod settings_view;
@@ -230,6 +231,7 @@ enum Dialog {
     },
     Delete { uuid: String, title: String },
     Create { text: String },
+    SaveQueue { text: String },
     /// Join a jam: the code as typed, the server (empty: the local network), why it failed last.
     JamJoin { code: String, server: String, error: Option<String> },
     /// Start a jam: the name (asked only while there is none), the server (empty: the local
@@ -4468,23 +4470,19 @@ impl App {
                         }
                     }
                     Dialog::Create { mut text } => {
-                        let resp = ui::above_buttons(ui, |ui| {
-                            ui.heading("New playlist");
-                            ui.add_space(8.0);
-                            let resp = ui::glass_input(ui, egui::Id::new("create_name"), &mut text, "Playlist name", f32::INFINITY, 1, 15.0);
-                            if !resp.has_focus() && !resp.lost_focus() {
-                                resp.request_focus();
-                            }
-                            resp
-                        });
-                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.add_space(10.0);
-                        let ok = !text.trim().is_empty();
-                        let (done, cancel) = ui::two_buttons(ui, "Create".into(), ok, "Cancel");
-                        if (done || enter) && ok {
+                        let (done, cancel) = playlist_name_dialog(ui, "New playlist", "Create", &mut text);
+                        if done {
                             confirm = Some(Dialog::Create { text });
                         } else if !cancel {
                             keep = Some(Dialog::Create { text });
+                        }
+                    }
+                    Dialog::SaveQueue { mut text } => {
+                        let (done, cancel) = playlist_name_dialog(ui, "Save queue as a playlist", "Save", &mut text);
+                        if done {
+                            confirm = Some(Dialog::SaveQueue { text });
+                        } else if !cancel {
+                            keep = Some(Dialog::SaveQueue { text });
                         }
                     }
                     Dialog::Delete { uuid, title } => {
@@ -4560,6 +4558,7 @@ impl App {
             Some(Dialog::Create { text }) => {
                 self.send_change(Cmd::CreatePlaylist { title: text.trim().to_string() });
             }
+            Some(Dialog::SaveQueue { text }) => self.save_queue(text.trim().to_string()),
             // (the jam's dialogs decide through `jam_done`)
             Some(Dialog::JamStart { .. } | Dialog::JamJoin { .. } | Dialog::JamName { .. } | Dialog::JamKick { .. }) | None => {}
         }
@@ -6709,6 +6708,24 @@ fn artist_links<T: Into<egui::WidgetText>>(
         }
     });
     clicked
+}
+
+/// The answer is whether the name was confirmed, and whether "Cancel" was clicked.
+fn playlist_name_dialog(ui: &mut egui::Ui, heading: &str, button: &str, text: &mut String) -> (bool, bool) {
+    let resp = ui::above_buttons(ui, |ui| {
+        ui.heading(heading);
+        ui.add_space(8.0);
+        let resp = ui::glass_input(ui, egui::Id::new("create_name"), text, "Playlist name", f32::INFINITY, 1, 15.0);
+        if !resp.has_focus() && !resp.lost_focus() {
+            resp.request_focus();
+        }
+        resp
+    });
+    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    ui.add_space(10.0);
+    let ok = !text.trim().is_empty();
+    let (done, cancel) = ui::two_buttons(ui, button.into(), ok, "Cancel");
+    ((done || enter) && ok, cancel)
 }
 
 /// One import entry: checkbox, TIDAL match and status. True when clicked.
