@@ -1,7 +1,7 @@
 //! Background network worker. Owns the TIDAL client and runs it on a tokio
 //! runtime, communicating with the UI thread over channels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1551,10 +1551,15 @@ struct Unmade {
 /// Makes the changes of playlists one after the other, in the order they were made here. A task of its own: a long
 /// album goes up in many requests, which the next song's address must not wait behind.
 async fn playlist_line(mut changes: tmpsc::UnboundedReceiver<(u64, TidalClient, Cmd)>, ev: Sender<Ev>, unmade: Arc<watch::Sender<Vec<Unmade>>>, signed_out: Arc<AtomicU64>) {
+    // playlists whose songs have changed and were not read since
+    let mut unread = HashSet::new();
     while let Some((number, client, cmd)) = changes.recv().await {
         let is_signed_out = || number < signed_out.load(Ordering::Relaxed);
         if !is_signed_out() {
             let uuid = cmd.changed_playlist().map(str::to_string);
+            if !matches!(cmd, Cmd::EditPlaylist { .. }) {
+                unread.extend(uuid.clone());
+            }
             // on tasks of their own, so that a panic ends neither the line nor the wait for this number
             let change = tokio::spawn(change_playlist(client.clone(), cmd, ev.clone(), number, signed_out.clone())).await;
             if !is_signed_out() {
@@ -1565,7 +1570,7 @@ async fn playlist_line(mut changes: tmpsc::UnboundedReceiver<(u64, TidalClient, 
                 });
                 // the last of several changes of a playlist reads the lists for all of them
                 if uuid.is_none() || !unmade.borrow().iter().any(|change| change.number > number && change.uuid == uuid) {
-                    let uuid = uuid.filter(|_| !is_gone);
+                    let uuid = uuid.filter(|uuid| unread.remove(uuid) && !is_gone);
                     let _ = tokio::spawn(read_again(client.clone(), uuid.clone(), ev.clone(), number, signed_out.clone())).await;
                     if let Some(uuid) = uuid {
                         tokio::spawn(settle(client, uuid, ev.clone(), number, signed_out.clone()));
@@ -1612,7 +1617,8 @@ async fn change_playlist(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, numb
     is_gone
 }
 
-/// The lists after a change, whatever came of it: the app may show the change already.
+/// The lists after a change, whatever came of it: the app may show the change already. `uuid`: of the playlist whose
+/// songs may have changed.
 async fn read_again(mut client: TidalClient, uuid: Option<String>, ev: Sender<Ev>, number: u64, signed_out: Arc<AtomicU64>) {
     if let Some(uuid) = uuid {
         if let Ok(tracks) = client.collection_tracks(&uuid).await {
@@ -2922,6 +2928,28 @@ pub(crate) mod change_tests {
         }
         assert!(matches!(&told[..], [Ev::Info(_), Ev::Info(_), Ev::Info(_), Ev::PlaylistTracks { tracks, asked: 3, .. }, Ev::Playlists(_, 3)] if tracks.len() == 3));
         assert_eq!(reads(&seen), ["GET /v1/playlists/p/items", "GET /v1/users/1/playlists"]);
+    }
+
+    #[test]
+    fn a_new_name_does_not_read_the_songs() {
+        let rename = || Cmd::EditPlaylist { uuid: "p".into(), title: "Dawn".into(), description: String::new(), cover: None, remove_cover: false };
+        let (songs, lists) = ("GET /v1/playlists/p/items", "GET /v1/users/1/playlists");
+        // (the app takes no list that was asked for before its last change)
+        for (commands, asked, wanted) in [(vec![rename()], None, vec![lists]), (vec![add([1]), rename()], Some(2), vec![songs, lists]), (vec![rename(), add([1])], Some(2), vec![songs, lists])] {
+            let (address, seen, _) = serve_playlist(&[], |line, _| {
+                if !line.starts_with("GET ") {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                None
+            });
+            let wire = Wire::new(&address);
+            for command in commands {
+                assert!(wire.queue.try_send(command).is_ok());
+            }
+            let told: Vec<Ev> = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(10)).ok().filter(|event| !matches!(event, Ev::Playlists(..)))).collect();
+            assert_eq!(told.iter().find_map(|event| if let Ev::PlaylistTracks { asked, .. } = event { Some(*asked) } else { None }), asked);
+            assert_eq!(reads(&seen), wanted);
+        }
     }
 
     #[test]

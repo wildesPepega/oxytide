@@ -33,7 +33,8 @@ pub struct Known {
     order: Option<Vec<ItemId>>,
     /// A change has failed since: the page may show it all the same.
     is_page_wrong: bool,
-    added: HashSet<ItemId>,
+    /// In the order they were added.
+    added: Vec<ItemId>,
     /// The prints of the orders before the changes.
     past: HashSet<u64>,
     /// The print of a list that lacked a song.
@@ -45,9 +46,19 @@ pub struct Known {
 }
 
 fn print(ids: &[ItemId]) -> u64 {
+    prints(ids, ids.len())[0]
+}
+
+/// Of the first `from` entries, and of one more each time up to all of them.
+fn prints(ids: &[ItemId], from: usize) -> Vec<u64> {
     let mut hasher = DefaultHasher::new();
-    ids.hash(&mut hasher);
-    hasher.finish()
+    ids[..from].iter().for_each(|id| id.hash(&mut hasher));
+    let mut prints = vec![hasher.finish()];
+    for id in &ids[from..] {
+        id.hash(&mut hasher);
+        prints.push(hasher.finish());
+    }
+    prints
 }
 
 impl OwnChanges {
@@ -62,8 +73,8 @@ impl OwnChanges {
         let known = playlists.entry(uuid.to_string()).or_default();
         known.forget_if_over();
         known.until = Some(Instant::now() + self.lasts);
-        if known.order.is_none() && !known.is_page_wrong && !page.is_empty() {
-            known.start_from(page);
+        if !known.is_page_wrong && !page.is_empty() {
+            known.take_page(page);
         }
         if let Some(order) = &known.order {
             known.past.insert(print(order));
@@ -73,10 +84,16 @@ impl OwnChanges {
 
     /// A change has failed. What became of it is not known, and pages that are on their way here may show it.
     pub fn failed(&self, uuid: &str) {
+        self.refused(uuid);
+        self.with(uuid, |known| known.order = None);
+    }
+
+    /// TIDAL has not made a change, but pages that are on their way here may show it.
+    pub fn refused(&self, uuid: &str) {
         let Ok(mut playlists) = self.playlists.lock() else { return };
         let known = playlists.entry(uuid.to_string()).or_default();
+        known.forget_if_over();
         known.until = Some(Instant::now() + self.lasts);
-        known.order = None;
         known.is_page_wrong = true;
     }
 
@@ -128,12 +145,15 @@ impl Known {
         }
     }
 
-    /// The page need not show yet what was added and put back here.
-    fn start_from(&mut self, page: &[ItemId]) {
+    /// The page need not show yet what was added and put back here, and TIDAL can list any state from in between. This
+    /// counts also if the order is known: it can come from a list that already had the change to be noted.
+    fn take_page(&mut self, page: &[ItemId]) {
         let mut seen = HashSet::new();
         let mut order: Vec<ItemId> = page.iter().map(|id| self.newest(id)).filter(|id| !self.removed.contains(id) && seen.insert(id.clone())).collect();
+        let on_page = order.len();
         order.extend(self.added.iter().filter(|id| !seen.contains(*id)).cloned());
-        self.order = Some(order);
+        self.past.extend(prints(&order, on_page));
+        self.order.get_or_insert(order);
     }
 
     fn newest(&self, id: &ItemId) -> ItemId {
@@ -191,7 +211,11 @@ impl Known {
                 tracks.retain(|track| place(track).is_some());
                 tracks.sort_by_key(place);
             }
-            return (tracks, is_complete && !is_lacking);
+            let is_whole = is_complete && !is_lacking;
+            // Without an order, the page that shows this list brings it with the next change. Until then a newer list
+            // counts, also if it is one from before.
+            self.is_page_wrong &= !is_whole;
+            return (tracks, is_whole);
         }
         // a song can also be missing where two pages of different states meet
         let is_believed = !is_lacking || self.doubted == Some(print);
@@ -248,6 +272,58 @@ mod tests {
             assert_eq!(shown(&changes, old), whole("a d c"), "{old}");
         }
         assert_eq!(shown(&OwnChanges::lasting(EVER), "a b c d"), whole("a b c d"));
+    }
+
+    #[test]
+    fn an_old_list_is_known_after_songs_were_added() {
+        let to_top = |known: &mut Known| known.shift(&ids("c"), Some(&"a".into()));
+        let after = |added: &[&str], read: Option<&str>| {
+            let changes = OwnChanges::lasting(EVER);
+            for part in added {
+                changes.note("p", &[], |known| known.add(&ids(part), None));
+            }
+            // on its way since before the move, and it shows it already
+            if let Some(read) = read {
+                assert_eq!(shown(&changes, read), whole(read));
+            }
+            changes.note("p", &ids("a b c"), to_top);
+            changes
+        };
+        assert_eq!(shown(&after(&["x"], None), "a b c"), part("c a b"), "from before the add");
+        assert_eq!(shown(&after(&["x y z w"], None), "a b c x y z w"), whole("c a b x y z w"), "from between the two");
+        assert_eq!(shown(&after(&["x", "y"], None), "a b c x"), part("c a b x"), "from between two adds");
+        assert_eq!(shown(&after(&["x"], Some("c a b x")), "a b c x"), whole("c a b x"));
+
+        let changes = OwnChanges::lasting(EVER);
+        changes.note("p", &ids("a b c d"), |known| known.remove(&ids("d")));
+        assert_eq!(shown(&changes, "c a b"), whole("c a b"));
+        changes.note("p", &ids("a b c"), to_top);
+        assert_eq!(shown(&changes, "a b c"), whole("c a b"));
+    }
+
+    #[test]
+    fn a_refused_change_leaves_the_order() {
+        let changes = OwnChanges::lasting(EVER);
+        changes.note("p", &ids("a b c"), |known| known.shift(&ids("c"), Some(&"a".into())));
+        changes.refused("p");
+        assert_eq!(shown(&changes, "a b c"), whole("c a b"));
+        // the page of a change that was sent before the refusal was known
+        let changes = OwnChanges::lasting(EVER);
+        changes.refused("p");
+        changes.note("p", &ids("c a b"), |known| known.remove(&ids("b")));
+        assert_eq!(shown(&changes, "a b c"), whole("a c"));
+    }
+
+    #[test]
+    fn an_old_list_counts_if_no_order_is_known() {
+        let changes = OwnChanges::lasting(EVER);
+        changes.note("p", &ids("a b c"), |known| known.shift(&ids("c"), Some(&"a".into())));
+        changes.note("p", &[], |known| known.shift(&ids("c"), None));
+        changes.failed("p");
+        assert_eq!(shown(&changes, "c a b"), whole("c a b"));
+        assert_eq!(shown(&changes, "a b c"), whole("a b c"), "the last one read counts");
+        changes.note("p", &ids("a b c"), |known| known.shift(&ids("b"), None));
+        assert_eq!(shown(&changes, "a b c"), whole("a c b"));
     }
 
     #[test]

@@ -266,7 +266,7 @@ impl Downloads {
             missing.collect()
         };
         let next = || tracks.iter().chain(stay.iter().copied());
-        if c.tracks.iter().map(|t| t.id).eq(next().map(|t| t.id)) {
+        if c.tracks.iter().map(Entry::from).eq(next().map(Entry::from)) {
             return;
         }
         c.tracks = next().cloned().collect();

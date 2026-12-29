@@ -1843,6 +1843,19 @@ mod tests {
     }
 
     #[test]
+    fn a_list_kept_by_an_older_version_gets_the_ids_of_its_entries() {
+        let there = [(1, "a"), (2, "b"), (3, "c")].map(|(id, name): (u64, &str)| Track { item_id: Some(name.into()), ..song(id) });
+        let mut test = app();
+        test.app.downloads.sign_in(1);
+        test.app.keep_collection("Morning", "Morning", None, vec![song(1), song(2), song(3)]);
+        test.events.send(Ev::PlaylistTracks { uuid: "Morning".into(), tracks: there.to_vec(), stamp: None, whole: true, asked: u64::MAX }).unwrap();
+        test.events.send(Ev::Removed { uuid: "Morning".into(), title: "Morning".into(), entries: vec![Entry::from(&there[1])], number: 1 }).unwrap();
+        test.app.handle_net_events();
+        let kept: Vec<u64> = test.app.downloads.collection("playlist", "Morning").unwrap().tracks.iter().map(|t| t.id).collect();
+        assert_eq!(kept, [1, 3]);
+    }
+
+    #[test]
     fn a_removal_names_the_entry_and_tells_the_order_of_the_page() {
         let there = There::new(3);
         let (mut test, _) = started(&there);

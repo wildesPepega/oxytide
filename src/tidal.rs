@@ -158,6 +158,11 @@ struct Invalid;
 #[error("The playlist was changed elsewhere")]
 struct ChangedElsewhere;
 
+/// An entry has no id: its list is from the cache of an older version.
+#[derive(Debug, thiserror::Error)]
+#[error("This playlist cannot be changed")]
+struct Nameless;
+
 /// Another device of the account plays now (see `streaming_right`), whatever song was asked for.
 #[derive(Debug, thiserror::Error)]
 #[error("TIDAL is playing on another device")]
@@ -659,7 +664,9 @@ impl TidalClient {
             }
             if !status.is_success() {
                 log::debug!("{method} {path}: {status}");
-                let message = format!("HTTP {status}: {}", truncate(&text, 300));
+                let answer: Value = serde_json::from_str(&text).unwrap_or_default();
+                let detail = answer.pointer("/errors/0/detail").and_then(Value::as_str).filter(|detail| !detail.is_empty());
+                let message = format!("HTTP {status}: {}", truncate(detail.unwrap_or(&text), 300));
                 return Err(if status == reqwest::StatusCode::BAD_REQUEST { anyhow::Error::new(Invalid).context(message) } else { anyhow!(message) });
             }
             // 204 answers have no body
@@ -892,15 +899,16 @@ impl TidalClient {
     }
 
     fn or_failed(&self, uuid: &str, result: Result<()>) -> Result<()> {
-        if result.is_err() {
-            self.own_changes.failed(uuid);
+        match &result {
+            Ok(()) => {}
+            Err(e) if e.is::<Invalid>() || e.is::<ChangedElsewhere>() || e.is::<Nameless>() => self.own_changes.refused(uuid),
+            Err(_) => self.own_changes.failed(uuid),
         }
         result
     }
 
     fn item_id(&self, uuid: &str, entry: &Entry) -> Result<ItemId> {
-        // (a list from the cache of an older version has no ids)
-        let id = entry.item_id.as_ref().ok_or_else(|| anyhow!("This playlist cannot be changed"))?;
+        let id = entry.item_id.as_ref().ok_or(Nameless)?;
         Ok(self.own_changes.newest(uuid, id))
     }
 
@@ -1203,18 +1211,28 @@ impl TidalClient {
     }
 
     pub async fn playlist_tracks(&mut self, uuid: &str) -> Result<Listing> {
-        let since = Instant::now();
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut pause = Duration::from_millis(250);
+        let mut last = None;
         loop {
-            let mut list = self.paged_tracks(&format!("{API_URL}/playlists/{uuid}/items"), true, usize::MAX).await?;
+            let mut list = match (self.paged_tracks(&format!("{API_URL}/playlists/{uuid}/items"), true, usize::MAX).await, last) {
+                (Ok(list), _) => list,
+                (Err(_), Some(last)) => return Ok(last),
+                (Err(e), None) => return Err(e),
+            };
             let is_complete;
             (list.tracks, is_complete) = self.own_changes.fit(uuid, list.tracks);
             if is_complete {
                 return Ok(list);
             }
-            if since.elapsed() >= Duration::from_secs(5) {
-                return Ok(Listing { whole: false, ..list });
+            list.whole = false;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(list);
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            last = Some(list);
+            tokio::time::sleep(pause.min(left)).await;
+            pause *= 2;
         }
     }
 
@@ -2724,9 +2742,50 @@ mod playlist_tests {
 
         held.lock().unwrap().lag = usize::MAX;
         wait(client.add_songs("p", &songs([4]), &mut Added::default())).unwrap();
-        let began = Instant::now();
+        let (began, before) = (Instant::now(), list_reads(&seen));
         assert_eq!(read(&mut client), (vec!["e1".into(), "e2".into(), "e3".into()], false));
         assert!((5..8).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+        assert_eq!(list_reads(&seen) - before, 6);
+    }
+
+    #[test]
+    fn a_list_that_came_is_shown_if_it_cannot_be_read_again() {
+        for reads in [0, 1] {
+            let asked = AtomicUsize::new(0);
+            let (address, _, held) = serve_playlist(&[1, 2], move |line, _| (line.starts_with("GET ") && asked.fetch_add(1, Ordering::Relaxed) >= reads).then_some(500));
+            held.lock().unwrap().lag = usize::MAX;
+            let mut client = client(&address);
+            wait(client.add_songs("p", &songs([3]), &mut Added::default())).unwrap();
+            let list = wait(client.collection_tracks("p")).ok().map(|list| (list.tracks.len(), list.whole));
+            assert_eq!(list, (reads == 1).then_some((2, false)));
+        }
+    }
+
+    #[test]
+    fn a_refused_change_leaves_what_is_known() {
+        let (address, _, held) = serve_playlist(&[1, 2, 3], nothing_first);
+        let mut client = client(&address);
+        let known = ids(&page(&mut client));
+        held.lock().unwrap().lag = usize::MAX;
+        wait(client.move_entries("p", &[entry("e3")], Some(&entry("e1")), &known, &mut 0)).unwrap();
+        wait(client.move_entries("p", &[entry("e9")], None, &[], &mut 0)).unwrap_err();
+        assert_eq!(read(&mut client), (there(&held), true));
+        wait(client.remove_entries("p", &[Entry { track_id: 1, item_id: None }], &[], &mut 0)).unwrap_err();
+        assert_eq!(read(&mut client), (there(&held), true));
+    }
+
+    #[test]
+    fn what_tidal_says_of_a_refusal_is_told_without_its_wrapping() {
+        for (body, said) in [
+            (r#"{"errors":[{"id":"1","code":"FORBIDDEN","detail":"This is not your playlist"}]}"#, "This is not your playlist"),
+            (r#"{"errors":[{"detail":""}]}"#, r#"{"errors":[{"detail":""}]}"#),
+            (r#"{"errors":[]}"#, r#"{"errors":[]}"#),
+            ("no", "no"),
+        ] {
+            let (address, _) = super::test_server::serve(move |_| (403, body.into()));
+            let error = wait(client(&address).add_songs("p", &songs([1]), &mut Added::default())).unwrap_err();
+            assert_eq!(error.to_string(), format!("HTTP 403 Forbidden: {said}"));
+        }
     }
 
     #[test]
