@@ -152,9 +152,18 @@ impl Keeper {
 
 impl App {
     pub(super) fn look_at_queue(&mut self, now: Instant) {
+        if self.in_jam() {
+            return;
+        }
         if let Some((keeper, state)) = self.kept_state() {
             keeper.look(&state, now);
         }
+    }
+
+    /// Before a jam takes over the queue: looks however short ago the last time was.
+    pub(super) fn look_before_jam(&mut self) {
+        self.keeper.looked = None;
+        self.look_at_queue(Instant::now());
     }
 
     pub(super) fn finish_queue(&mut self) {
@@ -169,17 +178,20 @@ impl App {
         self.queue_edited = false;
     }
 
-    /// Notes the place in the settings. `None` if there is nothing to keep: the queue of a jam is everyone's.
+    /// Notes the place in the settings. In a jam, all of it is about the own queue from before. `None` if there is
+    /// nothing to keep.
     fn kept_state(&mut self) -> Option<(&mut Keeper, State<'_>)> {
-        if self.jam.is_some() || self.user.is_none() || self.queue.is_empty() {
+        let saved = self.jam.as_ref().map(|jam| &jam.saved);
+        if self.user.is_none() || saved.map_or(&self.queue, |saved| &saved.queue).is_empty() {
             return None;
         }
-        let place = (self.queue_index, self.shuffle_pos);
+        let place = saved.map_or((self.queue_index, self.shuffle_pos), |saved| (saved.index, saved.shuffle_pos));
         if place != (self.cfg.last_index, self.cfg.last_shuffle_pos) {
             (self.cfg.last_index, self.cfg.last_shuffle_pos) = place;
             self.touch();
         }
-        let state = State { user_id: self.cfg.user_id, songs: &self.queue, order: &self.shuffle_order, is_edited: self.queue_edited };
+        let (songs, order) = self.jam.as_ref().map_or((&self.queue, &self.shuffle_order), |jam| (&jam.saved.queue, &jam.saved.shuffle_order));
+        let state = State { user_id: self.cfg.user_id, songs, order, is_edited: self.queue_edited };
         Some((&mut self.keeper, state))
     }
 
@@ -260,7 +272,17 @@ mod tests {
     /// Looks as if `seconds` had passed, and waits for the thread that writes.
     #[track_caller]
     fn look(test: &mut TestApp, seconds: u64) {
-        test.app.look_at_queue(Instant::now() + Duration::from_secs(seconds));
+        look_at(test, Instant::now() + Duration::from_secs(seconds));
+    }
+
+    #[track_caller]
+    fn look_at(test: &mut TestApp, now: Instant) {
+        test.app.look_at_queue(now);
+        wait(test);
+    }
+
+    #[track_caller]
+    fn wait(test: &TestApp) {
         let begin = Instant::now();
         while *lock(&test.app.keeper.done) < test.app.keeper.number {
             assert!(begin.elapsed() < Duration::from_secs(60), "the queue is still not written");
@@ -394,11 +416,12 @@ mod tests {
         let dir = config::test_dir();
         let file = dir.0.join("queue.json");
         let mut test = playing(&[1, 2, 3], 0);
-        look(&mut test, 0);
+        let begin = Instant::now();
+        look_at(&mut test, begin);
         test.app.queue_remove(2);
-        look(&mut test, 0);
+        look_at(&mut test, begin + LOOK_EVERY / 2);
         assert_eq!(ids_in(&file), [1, 2, 3]);
-        look(&mut test, 5);
+        look_at(&mut test, begin + LOOK_EVERY);
         assert_eq!(ids_in(&file), [1, 2]);
     }
 
@@ -453,6 +476,45 @@ mod tests {
         test.app.jam_leave(None);
         test.app.finish();
         assert_eq!((ids_in(&file), test.app.cfg.last_index), (vec![1, 2, 3], 1));
+    }
+
+    #[test]
+    fn a_change_right_before_a_jam_is_written() {
+        type Edit = fn(&mut App);
+        let edits: [(&str, Edit, &[u64], usize); 2] = [
+            ("a song more", |app| app.queue_insert(song(9), false), &[1, 2, 3, 9], 1),
+            ("other songs", |app| app.play_tracks([5, 6, 7].map(song).into(), 2, None), &[5, 6, 7], 2),
+        ];
+        for (what, edit, expected, index) in edits {
+            let dir = config::test_dir();
+            let mut test = playing(&[1, 2, 3], 1);
+            // no other look is due before the jam
+            look_at(&mut test, Instant::now() + Duration::from_secs(60));
+            edit(&mut test.app);
+            test.app.join_silent_jam();
+            wait(&test);
+            assert_eq!((ids_in(&dir.0.join("queue.json")), test.app.cfg.last_index), (expected.to_vec(), index), "{what}");
+            (test.app.queue, test.app.queue_index) = ([8, 9].map(song).into(), 0);
+            test.app.finish();
+            let test = start(&dir.0);
+            assert_eq!((ids(&test), test.app.queue_index), (expected.to_vec(), index), "{what}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_app_in_a_jam_leaves_the_queue_from_before() {
+        let dir = config::test_dir();
+        let file = dir.0.join("queue.json");
+        let mut test = playing(&[1, 2, 3], 1);
+        let held = held_back(&mut test);
+        test.app.join_silent_jam();
+        (test.app.queue, test.app.queue_index) = ([8, 9].map(song).into(), 0);
+        test.app.finish();
+        assert_eq!((ids_in(&file), test.app.cfg.last_index), (vec![1, 2, 3], 1));
+        fs::write(&file, "as it was").unwrap();
+        held.run();
+        test.app.finish();
+        assert_eq!(fs::read(&file).unwrap(), b"as it was", "it is written once");
     }
 
     #[test]

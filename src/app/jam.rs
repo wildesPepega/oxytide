@@ -689,6 +689,7 @@ impl App {
     }
 
     fn jam_opened(&mut self, jam: Jam, code: Code, server: Option<String>, me: SenderId, opening: bool) {
+        self.look_before_jam();
         let saved = SavedQueue::of(self);
         self.mixing.sought();
         self.radio_for = None;
