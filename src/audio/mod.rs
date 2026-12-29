@@ -313,6 +313,8 @@ struct Deck {
     announce: Option<(bool, f32, Option<bool>)>,
     /// Where the deck began in the track, until the decoder says exactly.
     begin: f64,
+    /// How long the track is, likewise.
+    length: f64,
     /// The rate its decoder writes at; 0 until the engine picks it (see `Engine::settle`).
     out_rate: Arc<AtomicU32>,
     /// Its slot while the mixer does not have it: until its rate is picked, and for a next deck at
@@ -357,7 +359,7 @@ impl Deck {
     }
 
     fn duration(&self) -> f64 {
-        self.feed.status.ready().map_or(f64::from(self.req.track.duration), |r| r.duration)
+        self.feed.status.ready().map_or(self.length, |r| r.duration)
     }
 }
 
@@ -384,6 +386,7 @@ struct Aside {
 struct Resting {
     req: Request,
     at: f64,
+    length: f64,
     /// That of its deck, if the mixer had it.
     rate: Option<u32>,
     announce: Option<(bool, f32, Option<bool>)>,
@@ -592,10 +595,11 @@ impl Engine {
         let ring_rate = self.output.as_ref().map_or(0, |o| o.rate).max(RING_RATE);
         let (producer, consumer) = rtrb::RingBuffer::new(ring_rate as usize * 2);
         let out_rate = Arc::new(AtomicU32::new(rate.unwrap_or(0)));
-        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), tempo, out_rate.clone(), producer);
+        let length = f64::from(req.track.duration);
+        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, length, tempo, out_rate.clone(), producer);
         let played = Arc::new(AtomicU64::new(0));
         let slot = Slot::new(id, consumer, played.clone(), feed.status.clone(), self.level(req.loudness));
-        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None, was_ahead: false, follow: Follow::AsSet, fade: 0.0, tempo };
+        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, length, out_rate, held: None, was_ahead: false, follow: Follow::AsSet, fade: 0.0, tempo };
         (deck, slot)
     }
 
@@ -897,8 +901,8 @@ impl Engine {
             Some(aside) => (aside.song, aside.next, aside.transition),
             None => (self.rest(ev), self.next.take().map(|next| (next.req, next.follow)), self.transition),
         };
+        self.send(MixCmd::Hush);
         self.clear();
-        self.send(MixCmd::Pause(true));
         self.paused = false;
         self.transition.mode = TransitionMode::Mix;
         let rate = self.output.as_ref().map(|out| out.rate);
@@ -933,7 +937,7 @@ impl Engine {
             }
             _ => place,
         };
-        Some(Resting { at, rate, announce: cur.announce.map(|(auto, fade, _)| (auto, fade, None)), req: cur.req })
+        Some(Resting { at, length: cur.duration(), rate, announce: cur.announce.map(|(auto, fade, _)| (auto, fade, None)), req: cur.req })
     }
 
     /// The pair goes. If `is_kept`, what was put aside is loaded as after a seek to its place, paused: a mix that
@@ -941,12 +945,13 @@ impl Engine {
     fn end_audition(&mut self, message: Option<String>, is_kept: bool, ev: &Events) {
         let Some(aside) = self.aside.take() else { return };
         self.collect(ev);
+        self.send(MixCmd::Hush);
         self.clear();
         self.transition = aside.transition;
         self.paused = true;
-        self.send(MixCmd::Pause(true));
         if let Some(song) = aside.song.filter(|_| is_kept) {
             let (mut deck, slot) = self.deck(song.req, song.at, Tempo::SAME, song.rate);
+            deck.length = song.length;
             deck.announce = song.announce;
             if song.rate.is_some() {
                 self.send(MixCmd::Start(slot));

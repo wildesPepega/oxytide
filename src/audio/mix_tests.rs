@@ -10,6 +10,8 @@ const RATE: u32 = 44_100;
 const DELAY: usize = 96;
 /// Frames of each callback.
 const BUFFER: usize = 441;
+/// So much later comes what follows a [`MixCmd::Hush`] while something sounds: 992 frames, and up to the next callback.
+const HUSH: usize = (output::HUSH_FRAMES as usize).div_ceil(BUFFER) * BUFFER;
 
 /// What the engine said, without what depends on the clock on the wall.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +43,8 @@ struct Stage {
     places: Vec<(usize, Option<f64>, Option<f64>)>,
     /// The songs whose loudness was told.
     measured: Vec<u64>,
+    /// What was said about the supply during a preview.
+    fed: Vec<bool>,
     is_preview: bool,
     wire: Option<Wire>,
 }
@@ -175,6 +179,7 @@ impl Stage {
             progress: Vec::new(),
             places: Vec::new(),
             measured: Vec::new(),
+            fed: Vec::new(),
             is_preview: false,
             wire: None,
         };
@@ -254,6 +259,10 @@ impl Stage {
                 }
                 AudioEv::Envelope { track_id, .. } => {
                     self.measured.push(track_id);
+                    continue;
+                }
+                AudioEv::Fed { is_fed, .. } => {
+                    self.fed.extend(self.is_preview.then_some(is_fed));
                     continue;
                 }
                 AudioEv::Entered { track_id } => Entered(track_id),
@@ -1316,7 +1325,7 @@ fn a_preview_plays_the_pair_and_puts_the_song_back() {
         stage.until("song 1 begins", |stage| stage.count("started") == 1);
         stage.preload(song(2, 8.0, level(0.125)), follow);
         stage.play(frames(1.0));
-        let begin = stage.heard.len();
+        let begin = stage.heard.len() + HUSH;
         stage.listen(pair(), mix(Kind::Blend, 9.0));
         if i == 0 {
             stage.play_until_over(false);
@@ -1324,6 +1333,7 @@ fn a_preview_plays_the_pair_and_puts_the_song_back() {
             assert!((stage.left(begin + frames(9.0)) - 0.28125).abs() < 1e-3, "half of both");
             assert_eq!(stage.left(begin + frames(12.0)), 0.0625);
             assert!(stage.measured.contains(&8) && stage.measured.contains(&9));
+            assert_eq!(stage.fed.last(), Some(&true), "both have arrived");
         } else {
             stage.play(frames(1.0));
             stage.ask(AudioCmd::EndAudition);
@@ -1334,7 +1344,7 @@ fn a_preview_plays_the_pair_and_puts_the_song_back() {
         assert_eq!((stage.engine.transition.mode, stage.next().follow), (mode, follow));
         let over = stage.heard.len();
         stage.play(frames(0.5));
-        assert!(stage.is_level(over + 1, 0.0), "it is paused");
+        assert!(stage.is_level(over + 480, 0.0), "it is paused");
         assert_eq!(stage.names(), ["started 1", "paused true", "over"]);
 
         stage.said.clear();
@@ -1422,6 +1432,74 @@ fn a_preview_stays_at_the_rate_of_the_output() {
 }
 
 #[test]
+fn a_song_keeps_the_rate_it_was_played_at() {
+    let mut stage = Stage::at_rate(TransitionMode::Crossfade, 48_000);
+    #[cfg(target_os = "linux")]
+    {
+        stage.engine.rates.clock = Some((Some(server::Clock { default: 48_000, allowed: vec![44_100] }), Instant::now()));
+    }
+    stage.engine.load(served(1, test_wav(48_000, 4.0), 4.0), true, 0.0);
+    stage.until("song 1 begins", |stage| stage.count("started") == 1);
+    stage.preload(song(2, 8.0, level(0.125)), Follow::AsSet);
+    stage.play_until_started(2);
+    stage.play(2 * 48_000);
+    stage.listen(pair(), mix(Kind::Blend, 3.0));
+    stage.play(48_000);
+    stage.ask(AudioCmd::EndAudition);
+    // before the next tick, which would open a real output for another rate
+    let cur = stage.engine.cur.as_ref().unwrap();
+    assert!(cur.req.track.id == 2 && cur.held.is_none() && cur.out_rate.load(Ordering::Acquire) == 48_000);
+    stage.ask(AudioCmd::Toggle);
+    stage.play(48_000);
+    assert!((stage.progress.last().unwrap().1 - 3.0).abs() < 0.3);
+}
+
+#[test]
+fn nothing_of_a_preview_is_left_for_the_song() {
+    for is_whole in [true, false] {
+        let mut stage = Stage::with(song(1, 11.7, level(0.0)), song(2, 8.0, level(0.125)), Follow::Gapless);
+        stage.play(frames(1.0));
+        stage.listen([(8, 0.5), (9, 0.5)].map(|(id, value)| song(id, 11.7, level(value))), mix(Kind::Blend, 3.0));
+        if is_whole {
+            stage.play_until_over(false);
+        } else {
+            stage.play(frames(1.0));
+            stage.ask(AudioCmd::EndAudition);
+        }
+        assert!(stage.heard.last().unwrap()[0] > 0.4);
+        stage.play(frames(0.5));
+        stage.ask(AudioCmd::Toggle);
+        let begin = stage.heard.len();
+        stage.play(frames(0.5));
+        assert_eq!(stage.heard[begin..].iter().filter(|frame| **frame != [0.0; 2]).count(), 0, "frames of the preview");
+    }
+}
+
+#[test]
+fn a_preview_begins_and_ends_without_a_click() {
+    let tone = |id| song(id, 11.7, |i| ((f64::from(i) * 440.0 * std::f64::consts::TAU / f64::from(RATE)).sin() * 16_384.0) as i16);
+    let mut steps = Vec::new();
+    for place in 0..12 {
+        let mut stage = Stage::with(tone(1), tone(2), Follow::Gapless);
+        // the cut falls anywhere in a wave of 100 frames
+        stage.play(frames(0.5) + place * 9);
+        let step = |stage: &Stage, from: usize| stage.heard[from..].windows(2).map(|pair| (pair[1][0] - pair[0][0]).abs()).fold(0.0, f32::max);
+        let begin = stage.heard.len() - DELAY;
+        let of_the_tone = step(&stage, BUFFER);
+        stage.listen([tone(8), tone(9)], mix(Kind::Blend, 9.0));
+        stage.play(frames(0.5) + place * 9);
+        let end = stage.heard.len() - DELAY;
+        let at_the_begin = step(&stage, begin);
+        stage.ask(AudioCmd::EndAudition);
+        stage.play(frames(0.2));
+        stage.ask(AudioCmd::Toggle);
+        stage.play(frames(0.2));
+        steps.push([of_the_tone, at_the_begin, step(&stage, end)]);
+    }
+    assert!(steps.iter().all(|[tone, begin, end]| begin.max(*end) < tone * 1.05), "{steps:?}");
+}
+
+#[test]
 fn commands_that_end_a_preview_are_carried_out_after_it() {
     let mut stage = a_second_into_a_preview();
     stage.ask(AudioCmd::Pause);
@@ -1434,12 +1512,15 @@ fn commands_that_end_a_preview_are_carried_out_after_it() {
     let begin = stage.heard.len();
     stage.play(frames(1.0));
     assert_eq!(stage.names(), ["over", "paused false"]);
-    assert!((stage.progress[0].1 - 3.0).abs() < 0.3 && stage.is_level(begin + 480, 0.25));
+    assert!((stage.progress[0].1 - 3.0).abs() < 0.3 && stage.is_level(begin + HUSH + 480, 0.25));
 
     let mut stage = a_second_into_a_preview();
     stage.ask(AudioCmd::Seek(10.0));
     stage.play(BUFFER);
     assert_eq!((stage.names(), stage.progress.len(), stage.progress[0].1), (vec!["over".to_string()], 1, 10.0));
+    // the 126 blocks of the file, not the whole seconds that the track says
+    let length = 126.0 * 4096.0 / f64::from(RATE);
+    assert!((stage.progress[0].2 - length).abs() < 1e-3, "{}, not {length}", stage.progress[0].2);
     stage.is_back(1, 10.0);
 
     let mut stage = a_second_into_a_preview();
@@ -1448,7 +1529,7 @@ fn commands_that_end_a_preview_are_carried_out_after_it() {
     let begin = stage.heard.len();
     stage.play(frames(1.0));
     assert_eq!(stage.names(), ["over", "started 3"]);
-    assert!(stage.is_level(begin + 480, 0.75) && stage.engine.next.is_none());
+    assert!(stage.is_level(begin + HUSH + 480, 0.75) && stage.engine.next.is_none());
 
     let mut stage = a_second_into_a_preview();
     stage.ask(AudioCmd::StartAt { at: Instant::now(), pos: 5.0 });
@@ -1520,7 +1601,7 @@ fn what_is_asked_in_a_preview_holds_for_the_song_after_it() {
     assert_eq!(stage.names(), ["over", "paused false", "started 2"]);
     let (at, fade, start) = stage.start(2).unwrap();
     assert_eq!((fade, start), (0.0, 0.0));
-    assert!(at.abs_diff(begin + 126 * 4096 - frames(3.0)) <= 2 * BUFFER, "{at}");
+    assert!(at.abs_diff(begin + HUSH + 126 * 4096 - frames(3.0)) <= 2 * BUFFER, "{at}");
 
     let mut stage = a_second_into_a_preview();
     stage.ask(AudioCmd::ClearPreload);
@@ -1542,6 +1623,7 @@ fn the_volume_and_the_loudness_reach_the_pair() {
         stage.play(frames(0.2));
         assert!(stage.is_level(from, value), "{}, not {value}", stage.heard.last().unwrap()[0]);
     };
+    stage.play(HUSH + 480);
     hears(&mut stage, 0.5);
     stage.ask(AudioCmd::SetNormalize(Normalize::Track));
     hears(&mut stage, 0.25);
@@ -1549,7 +1631,7 @@ fn the_volume_and_the_loudness_reach_the_pair() {
     hears(&mut stage, 0.125);
     assert!(stage.is_preview);
     stage.ask(AudioCmd::Toggle);
-    stage.play(480);
+    stage.play(HUSH + 480);
     hears(&mut stage, 0.0625);
 }
 
@@ -1571,7 +1653,7 @@ fn without_a_song_nothing_is_loaded_after_a_preview() {
         let over = stage.heard.len();
         stage.play(frames(0.5));
         assert_eq!(stage.names(), ["over"]);
-        assert!(stage.progress.is_empty() && !stage.engine.active() && stage.is_level(over + 1, 0.0));
+        assert!(stage.progress.is_empty() && !stage.engine.active() && stage.is_level(over + 480, 0.0));
     }
     // and without a preview its end is none
     let mut stage = Stage::of(Follow::AsSet);
@@ -1592,7 +1674,7 @@ fn a_paused_song_stays_paused_at_its_place() {
     let over = stage.heard.len();
     stage.play(frames(0.5));
     assert_eq!(stage.names(), ["started 1", "paused true", "over"], "it is not told again that it is paused");
-    assert!(stage.is_level(over + 1, 0.0));
+    assert!(stage.is_level(over + 480, 0.0));
     stage.is_back(1, 10.0);
 }
 
@@ -1622,7 +1704,8 @@ fn a_preview_in_the_overlap_of_a_mix_leaves_that_out() {
         assert_eq!(stage.names(), ["paused true", "over", "paused false", "started 2"]);
         let (at, fade, start) = stage.start(2).unwrap();
         assert_eq!((fade, start), (0.0, 0.0));
-        assert!(at.abs_diff(begin + 87 * 4096 - frames(place)) <= 2 * BUFFER, "{at}");
+        // one callback of the hush is over
+        assert!(at.abs_diff(begin + HUSH - BUFFER + 87 * 4096 - frames(place)) <= 2 * BUFFER, "{at}");
     }
 }
 
@@ -1665,7 +1748,7 @@ fn what_the_mixer_does_with_the_pair_does_not_reach_the_song() {
         let mut stage = Stage::of(Follow::AsSet);
         stage.play_to(frames(2.0));
         stage.listen(pair(), mix(kind, 3.0));
-        stage.play(frames(at) - 10);
+        stage.play(HUSH + frames(at) - 10);
         // the pair goes on by a step of which the engine does not know yet
         stage.hear(BUFFER);
         stage.ask(AudioCmd::EndAudition);
@@ -1675,7 +1758,7 @@ fn what_the_mixer_does_with_the_pair_does_not_reach_the_song() {
         stage.ask(AudioCmd::Toggle);
         let begin = stage.heard.len();
         stage.play(frames(1.0));
-        assert!(stage.is_level(begin + 480, 0.25), "{kind:?}");
+        assert!(stage.is_level(begin + HUSH - BUFFER + 480, 0.25), "{kind:?}");
         stage.play_until_started(2);
         assert_eq!(stage.names(), ["started 1", "paused true", "over", "paused false", "started 2"], "{kind:?}");
         assert!(stage.engine.let_go.is_empty() && !stage.engine.entered);
@@ -1778,11 +1861,11 @@ fn another_preview_takes_the_place_of_the_first() {
         stage.listen(pair(), mix(Kind::Blend, 3.0));
         stage.play(frames(at));
         stage.places.clear();
-        let begin = stage.heard.len();
+        let begin = stage.heard.len() + HUSH;
         stage.listen([song(18, 11.7, level(0.75)), song(19, 11.7, level(0.375))], mix(Kind::Echo, 3.0));
         stage.play(frames(2.0));
         assert!(stage.is_level(begin + 480, 0.75));
-        assert!(stage.places.iter().all(|(now, old, new)| (old.unwrap() - (now - begin) as f64 / f64::from(RATE)).abs() < 0.02 && new.is_none()));
+        assert!(stage.places.iter().all(|(now, old, new)| (old.unwrap() - now.saturating_sub(begin) as f64 / f64::from(RATE)).abs() < 0.02 && new.is_none()));
         stage.play_until_over(false);
         assert_eq!(stage.names(), ["started 1", "paused true", "over"]);
         stage.is_back(1, 2.0);

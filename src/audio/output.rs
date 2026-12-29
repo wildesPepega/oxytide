@@ -218,6 +218,8 @@ pub enum MixCmd {
     /// Stay paused until output frame `at` (see [`OutClock`]), then play: a start on an exact
     /// frame. A `Pause` takes it back.
     ResumeAt(u64),
+    /// Pause, and take the commands behind this one only once nothing is left to be heard.
+    Hush,
     /// Stop all decks.
     Clear,
     Pause(bool),
@@ -240,7 +242,15 @@ pub enum MixEv {
 }
 
 /// Fade-out and fade-in on pause and play, so neither clicks.
-const PAUSE_RAMP: f32 = 1.0 / 480.0;
+const PAUSE_RAMP: f32 = 1.0 / PAUSE_FRAMES as f32;
+const PAUSE_FRAMES: u32 = 480;
+/// The most that the limiter of [`EqChain`] holds back, which it does at 256 kHz and more.
+const HELD_BACK: u32 = 512;
+/// How long a [`MixCmd::Hush`] lasts.
+pub(super) const HUSH_FRAMES: u32 = PAUSE_FRAMES + HELD_BACK;
+
+/// So many commands can come between two callbacks, and as many may wait behind a [`MixCmd::Hush`].
+const ROOM: usize = 64;
 
 /// An overlap that has begun.
 struct Running {
@@ -268,6 +278,10 @@ struct Mixer {
     ramp: u64,
     paused: bool,
     pause_gain: f32,
+    /// Frames for which commands still wait, see [`MixCmd::Hush`].
+    hush: u32,
+    /// The output frame at which the mixer last looked for commands.
+    looked_at: u64,
     volume: Arc<AtomicU32>,
     /// Until the stream is routed to the chosen device, nothing is played.
     gate: Arc<AtomicBool>,
@@ -297,6 +311,8 @@ impl Mixer {
             ramp: ramp(eq.sample_rate() as u32),
             paused: false,
             pause_gain: 0.0,
+            hush: 0,
+            looked_at: 0,
             volume,
             gate,
             eq,
@@ -350,7 +366,14 @@ impl Mixer {
                 self.retire(slot);
             }
         }
-        while let Ok(cmd) = self.cmds.pop() {
+        if self.looked_at == self.index {
+            // an output that takes no frames would keep them waiting for good
+            self.hush = 0;
+        }
+        self.looked_at = self.index;
+        while self.hush == 0 || self.cmds.slots() > ROOM {
+            self.hush = 0;
+            let Ok(cmd) = self.cmds.pop() else { break };
             match cmd {
                 MixCmd::Start(slot) => {
                     self.publish();
@@ -421,6 +444,13 @@ impl Mixer {
                 MixCmd::Pause(p) => {
                     self.paused = p;
                     self.resume_at = None;
+                }
+                MixCmd::Hush => {
+                    self.paused = true;
+                    self.resume_at = None;
+                    if self.pause_gain > 0.0 {
+                        self.hush = HUSH_FRAMES;
+                    }
                 }
                 MixCmd::ResumeAt(at) => {
                     self.paused = true;
@@ -609,7 +639,8 @@ impl Mixer {
         if self.pause_gain != target {
             self.pause_gain = if self.pause_gain < target { (self.pause_gain + PAUSE_RAMP).min(target) } else { (self.pause_gain - PAUSE_RAMP).max(target) };
         }
-        if self.pause_gain == 0.0 && target == 0.0 {
+        self.hush = self.hush.saturating_sub(1);
+        if self.pause_gain == 0.0 && target == 0.0 && self.hush == 0 {
             // paused: nothing is taken from the decks
             return [0.0; 2];
         }
@@ -720,8 +751,8 @@ impl Output {
 
     fn open_stream(device: &cpal::Device, config: &cpal::StreamConfig, format: cpal::SampleFormat, volume: f32, eq: &Arc<EqShared>) -> Result<Self> {
         let rate = config.sample_rate;
-        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(64);
-        let (ev_tx, ev_rx) = rtrb::RingBuffer::new(64);
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(2 * ROOM);
+        let (ev_tx, ev_rx) = rtrb::RingBuffer::new(2 * ROOM);
         let volume = Arc::new(AtomicU32::new(volume.to_bits()));
         let gate = Arc::new(AtomicBool::new(true));
         let broken = Arc::new(AtomicBool::new(false));
@@ -744,8 +775,8 @@ impl Output {
 
     #[cfg(test)]
     pub fn to_a_listener(rate: u32) -> (Self, Listener) {
-        let (cmds, cmd_rx) = rtrb::RingBuffer::new(64);
-        let (ev_tx, events) = rtrb::RingBuffer::new(64);
+        let (cmds, cmd_rx) = rtrb::RingBuffer::new(2 * ROOM);
+        let (ev_tx, events) = rtrb::RingBuffer::new(2 * ROOM);
         let (volume, gate) = (Arc::new(AtomicU32::new(1.0f32.to_bits())), Arc::new(AtomicBool::new(true)));
         let clock = Arc::new(OutClock::default());
         let eq = EqShared::new(crate::eq::EqSettings::default());
@@ -764,7 +795,7 @@ impl Output {
     }
 
     pub fn send(&mut self, cmd: MixCmd) {
-        // the ring holds 64 commands and the callback takes them every few milliseconds
+        // there is room for 64 commands, and the callback takes them every few milliseconds
         if self.cmds.push(cmd).is_err() {
             log::warn!("audio output is not taking commands");
         }
@@ -2021,6 +2052,129 @@ mod tests {
     }
 
     #[test]
+    fn what_follows_a_hush_comes_after_the_last_sound() {
+        for rate in [44_100, 384_000] {
+            let mut stage = Stage::empty(rate, false);
+            stage.send(MixCmd::Start(deck(1, 9000, |_| 0.5)));
+            stage.play(3000);
+            for cmd in [MixCmd::Hush, MixCmd::Clear, MixCmd::Start(deck(2, 9000, |_| 0.0))] {
+                stage.send(cmd);
+            }
+            stage.play(HUSH_FRAMES as usize - 1);
+            assert_eq!(stage.mixer.current.as_ref().unwrap().id, 1);
+            stage.play(1);
+            stage.play(100);
+            assert_eq!(stage.done, [1]);
+            let after = stage.heard.len();
+            stage.send(MixCmd::Pause(false));
+            stage.play(2000);
+            let steps = stage.heard[2000..].windows(2).map(|pair| (pair[1][0] - pair[0][0]).abs());
+            assert!(steps.fold(0.0, f32::max) < 0.51 * PAUSE_RAMP, "a click at {rate}");
+            assert!(stage.heard[after..].iter().all(|frame| *frame == [0.0; 2]), "a rest at {rate}");
+        }
+    }
+
+    #[test]
+    fn a_hush_does_not_wait_where_nothing_can_be_heard() {
+        let playing = || {
+            let mut stage = Stage::empty(RATE, false);
+            stage.send(MixCmd::Start(deck(1, 9000, |_| 0.5)));
+            stage.play(1000);
+            stage
+        };
+        // paused before
+        let mut stage = playing();
+        stage.send(MixCmd::Pause(true));
+        stage.play(1000);
+        stage.send(MixCmd::Hush);
+        stage.send(MixCmd::Clear);
+        stage.play(0);
+        assert_eq!(stage.done, [1]);
+
+        // twice, as when one preview takes the place of another
+        let mut stage = playing();
+        for cmd in [MixCmd::Hush, MixCmd::Clear, MixCmd::Hush, MixCmd::Clear, MixCmd::Start(deck(2, 9000, |_| 0.5))] {
+            stage.send(cmd);
+        }
+        stage.play(HUSH_FRAMES as usize);
+        assert!(stage.done.is_empty());
+        stage.play(0);
+        assert!(stage.done == [1] && stage.mixer.current.as_ref().is_some_and(|slot| slot.id == 2));
+
+        // the output is not routed any more
+        let mut stage = playing();
+        stage.mixer.gate.store(false, Ordering::Relaxed);
+        stage.send(MixCmd::Hush);
+        stage.send(MixCmd::Clear);
+        stage.play(HUSH_FRAMES as usize);
+        stage.play(0);
+        assert_eq!(stage.done, [1]);
+
+        // the output takes no frames
+        let mut stage = playing();
+        stage.send(MixCmd::Hush);
+        stage.send(MixCmd::Clear);
+        stage.play(0);
+        assert!(stage.done.is_empty());
+        stage.play(0);
+        assert_eq!(stage.done, [1]);
+    }
+
+    #[test]
+    fn a_planned_start_before_a_hush_is_off_and_one_behind_it_is_on_time() {
+        let mut stage = Stage::empty(RATE, false);
+        for cmd in [MixCmd::Pause(true), MixCmd::Start(deck(1, 9000, |_| 0.5)), MixCmd::ResumeAt(3000)] {
+            stage.send(cmd);
+        }
+        stage.play(1000);
+        stage.send(MixCmd::Hush);
+        stage.play(5000);
+        assert!(stage.heard[1000..].iter().all(|frame| *frame == [0.0; 2]));
+
+        // in time, and when the frame is over before the hush is
+        for (at, begins) in [(3000, 3000), (1500, 2000)] {
+            let mut stage = Stage::empty(RATE, false);
+            stage.send(MixCmd::Start(deck(1, 9000, |_| 0.5)));
+            stage.play(1000);
+            for cmd in [MixCmd::Hush, MixCmd::Clear, MixCmd::Start(deck(2, 9000, |_| 0.25)), MixCmd::ResumeAt(at)] {
+                stage.send(cmd);
+            }
+            stage.play(1000);
+            for _ in 0..10 {
+                stage.play(200);
+            }
+            let first = stage.heard.iter().rposition(|frame| *frame == [0.0; 2]).unwrap() + 1;
+            assert_eq!(first, begins + DELAY);
+            assert_eq!(stage.mixer.current.as_ref().unwrap().played.load(Ordering::Relaxed), 4000 - begins as u64);
+        }
+    }
+
+    #[test]
+    fn a_hush_keeps_room_for_commands() {
+        let (mut output, mut listener) = Output::to_a_listener(RATE);
+        output.send(MixCmd::Start(deck(1, 9000, |_| 0.5)));
+        listener.hear(1000);
+        output.send(MixCmd::Hush);
+        output.send(MixCmd::Clear);
+        listener.hear(1);
+        for sent in 1..=500 {
+            assert!(output.cmds.push(MixCmd::Level { id: 1, level: 1.0 }).is_ok(), "{sent}");
+            listener.hear(1);
+            assert_eq!(listener.0.current.is_some(), sent < ROOM, "{sent}");
+        }
+        // even if as many as ever come before the next callback
+        output.send(MixCmd::Start(deck(2, 9000, |_| 0.5)));
+        output.send(MixCmd::Pause(false));
+        listener.hear(1000);
+        output.send(MixCmd::Hush);
+        listener.hear(1);
+        for _ in 0..2 {
+            assert!((0..ROOM).all(|_| output.cmds.push(MixCmd::Level { id: 2, level: 1.0 }).is_ok()));
+            listener.hear(1);
+        }
+    }
+
+    #[test]
     fn no_order_of_commands_loses_a_deck() {
         let mut seed = 1u64;
         let mut random = |below: u64| {
@@ -2032,7 +2186,7 @@ mod tests {
             stage.send(MixCmd::Room(vec![0.0; 3000].into()));
             let mut sent = 0;
             for _ in 0..150 {
-                let cmd = match random(11) {
+                let cmd = match random(12) {
                     kind @ 0..=2 => {
                         sent += 1;
                         let slot = deck(sent, 1 + random(3000) as usize, |_| 0.5);
@@ -2050,6 +2204,7 @@ mod tests {
                     7 => MixCmd::Pause(random(3) == 0),
                     8 => MixCmd::TakeOver,
                     9 => MixCmd::Dismiss,
+                    10 => MixCmd::Hush,
                     _ if random(4) == 0 => MixCmd::Clear,
                     _ => MixCmd::Level { id: sent, level: 0.5 },
                 };
@@ -2058,6 +2213,8 @@ mod tests {
             }
             assert!(stage.heard.iter().flatten().all(|sample| sample.abs() <= 1.0));
             stage.send(MixCmd::Clear);
+            // a hush may still last
+            stage.play(HUSH_FRAMES as usize);
             stage.play(1);
             stage.done.sort_unstable();
             assert_eq!(stage.done, (1..=sent).collect::<Vec<_>>());
@@ -2083,6 +2240,7 @@ mod tests {
                         let _ = stage.cmds.push(cmd);
                     }
                     if breaks_off && callback == 20 {
+                        let _ = stage.cmds.push(MixCmd::Hush);
                         let _ = stage.cmds.push(MixCmd::Clear);
                     }
                     stage.mixer.commands();
