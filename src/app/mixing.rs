@@ -441,6 +441,7 @@ impl App {
         let preloaded = self.preload.take();
         if self.queue.is_empty() {
             (self.queue, self.queue_index) = (vec![track.clone()], 0);
+            self.queue_steps.clear();
             return;
         }
         let is_it = |index: usize| self.queue.get(index).is_some_and(|song| song.id == track.id);
@@ -459,6 +460,7 @@ impl App {
                 self.shuffle_pos = if from <= last { last } else { last + 1 };
                 self.shuffle_order.insert(self.shuffle_pos, index);
                 self.queue_index = index;
+                self.queue_steps.clear();
                 return;
             }
         } else if let Some((index, ..)) = preloaded.filter(|(index, ..)| is_it(*index)) {
@@ -471,12 +473,14 @@ impl App {
                 let song = self.queue.remove(from);
                 self.queue_index = if from <= last { last } else { last + 1 };
                 self.queue.insert(self.queue_index, song);
+                self.queue_steps.clear();
                 return;
             }
         }
         // the user has removed it
         let index = (self.queue_index + 1).min(self.queue.len());
         self.queue_insert(track.clone(), true);
+        self.queue_steps.clear();
         self.queue_index = index;
         if is_shuffled {
             self.shuffle_pos += 1;

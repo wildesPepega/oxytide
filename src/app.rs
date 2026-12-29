@@ -8,6 +8,7 @@ mod jam_view;
 mod kept_queue;
 mod mixing;
 mod pieces;
+mod queue_edit;
 mod refresh;
 mod saved;
 mod settings_kit;
@@ -54,6 +55,7 @@ use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 pub use pieces::covers_of_a_glide;
 use elsewhere::By;
 use pieces::{beside, WallKind, HEADER_HEIGHT};
+use queue_edit::Step;
 use sight::Sight;
 
 const COVER_ROW: u32 = 160;
@@ -456,6 +458,7 @@ pub struct App {
     shuffle_pos: usize,
     /// Changed by hand since its songs were started.
     queue_edited: bool,
+    queue_steps: queue_edit::Steps,
     keeper: kept_queue::Keeper,
     current: Option<Track>,
     playing: bool,
@@ -672,6 +675,8 @@ pub struct App {
     wall_tried: HashSet<String>,
 
     toast: Option<(String, Instant)>,
+    /// The step of the queue that the button in the message takes back.
+    toast_undoes: Option<u64>,
     #[cfg(debug_assertions)]
     shot: debug_shot::Shot,
     dirty: bool,
@@ -831,6 +836,7 @@ impl App {
             shuffle_order: Vec::new(),
             shuffle_pos: 0,
             queue_edited: false,
+            queue_steps: queue_edit::Steps::default(),
             keeper: kept_queue::Keeper::default(),
             current: None,
             playing: false,
@@ -966,6 +972,7 @@ impl App {
             wall_t: 1.0,
             wall_tried: HashSet::new(),
             toast: None,
+            toast_undoes: None,
             #[cfg(debug_assertions)]
             shot: debug_shot::Shot::from_env(),
             dirty: false,
@@ -1781,12 +1788,17 @@ impl App {
         if self.in_jam() {
             return self.jam_play(tracks, index);
         }
+        self.replace_queue(tracks, index, source, self.cfg.shuffle);
+    }
+
+    fn replace_queue(&mut self, tracks: Vec<Track>, index: usize, source: Option<String>, shuffle: bool) {
+        self.keep_replaced(&tracks, shuffle);
+        self.cfg.shuffle = shuffle;
         self.resume = None;
         self.playing_from = source;
         self.queue_edited = false;
-        if tracks.len() > 1 {
-            self.radio_for = None;
-        }
+        // only `play_single` has asked for the radio of the new queue
+        self.radio_for.take_if(|song| tracks.len() > 1 || tracks.iter().any(|track| track.id != *song));
         self.queue = tracks;
         self.queue_index = index.min(self.queue.len() - 1);
         if self.cfg.shuffle {
@@ -1968,6 +1980,7 @@ impl App {
         } else if self.cfg.shuffle {
             self.rebuild_shuffle(self.queue_index);
         }
+        self.queue_steps.push(Step::Added { indices: vec![at] });
     }
 
     /// Puts a whole playlist at the end of the queue, or plays it if there is no queue.
@@ -1990,36 +2003,13 @@ impl App {
         } else if self.cfg.shuffle {
             self.rebuild_shuffle(self.queue_index);
         }
+        self.queue_steps.push(Step::Added { indices: (from..self.queue.len()).collect() });
     }
 
     /// Drop an upcoming track (never the current one).
     fn queue_remove(&mut self, idx: usize) {
-        if idx == self.queue_index || idx >= self.queue.len() {
-            return;
-        }
-        if self.in_jam() {
-            return self.jam_remove(idx);
-        }
-        self.queue_edited = true;
-        let shuffled = self.shuffled();
-        self.queue.remove(idx);
-        if idx < self.queue_index {
-            self.queue_index -= 1;
-        }
-        if shuffled {
-            if let Some(pos) = self.shuffle_order.iter().position(|&i| i == idx) {
-                self.shuffle_order.remove(pos);
-                if pos < self.shuffle_pos {
-                    self.shuffle_pos -= 1;
-                }
-            }
-            for i in &mut self.shuffle_order {
-                if *i > idx {
-                    *i -= 1;
-                }
-            }
-        } else if self.cfg.shuffle {
-            self.rebuild_shuffle(self.queue_index);
+        if self.queue_remove_many(&[idx]) {
+            self.toast_with_undo("Removed from queue");
         }
     }
 
@@ -2549,6 +2539,11 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::Comma) {
             self.open_settings();
         }
+        // "Redo" in other apps. The line below would take it too: `consume_key` does not mind an extra Shift.
+        pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        if pressed(Modifiers::COMMAND, Key::Z) {
+            self.undo_queue();
+        }
         if pressed(Modifiers::NONE, Key::F) && self.current.is_some() {
             let opens = !self.now_open;
             self.show_view();
@@ -2561,6 +2556,7 @@ impl App {
         if self.in_jam() {
             return self.jam_shuffle();
         }
+        self.queue_steps.clear();
         self.cfg.shuffle = !self.cfg.shuffle;
         self.shuffle_changed();
     }
@@ -3018,7 +3014,13 @@ impl App {
 
     fn toast(&mut self, message: String) {
         log::info!("{message}");
-        self.toast = Some((message, Instant::now()));
+        (self.toast, self.toast_undoes) = (Some((message, Instant::now())), None);
+    }
+
+    /// With a button that takes back the last change of the queue.
+    fn toast_with_undo(&mut self, message: &str) {
+        self.toast(message.to_owned());
+        self.toast_undoes = self.queue_steps.newest();
     }
 
     /// Says that a song makes no sound for want of data, unless another message is there.
@@ -3027,11 +3029,12 @@ impl App {
         let is_starved = self.loading.map_or(!self.fed, |id| !self.downloads.is_saved(id));
         let plays = self.playing && !self.finished && !self.jam_has_failed();
         let is_silent = self.silence.look(now, plays, is_starved);
+        let has_undo = self.toast_undoes.is_some();
         let ago = |secs| now.checked_sub(Duration::from_secs_f32(secs)).unwrap_or(now);
         match &mut self.toast {
             // it neither ages while it holds nor stays for the rest of its life afterwards
             Some((text, at)) if text == WAITING => *at = if is_silent { (*at).max(ago(1.0)) } else { (*at).min(ago(TOAST_LIFE - TOAST_GOES)) },
-            Some((text, at)) if at.elapsed().as_secs_f32() <= toast_life(text) => {}
+            Some((text, at)) if at.elapsed().as_secs_f32() <= toast_life(text, has_undo) => {}
             _ if is_silent => self.toast(WAITING.into()),
             _ => {}
         }
@@ -3040,7 +3043,7 @@ impl App {
     /// A toast that shows a secret (a jam code): the log gets only `logged`.
     fn toast_secret(&mut self, message: String, logged: &str) {
         log::info!("{logged}");
-        self.toast = Some((message, Instant::now()));
+        (self.toast, self.toast_undoes) = (Some((message, Instant::now())), None);
     }
 
     /// Look for new versions and install them when asked (or when automatic).
@@ -3533,6 +3536,7 @@ impl App {
         self.open_playlist = None;
         self.results = None;
         self.queue.clear();
+        self.queue_steps.clear();
         self.current = None;
         self.playing = false;
         (self.resume, self.start_seek, self.broken, self.interrupted) = (None, None, None, None);
@@ -4228,15 +4232,17 @@ impl App {
         if self.in_jam() && self.jam_room_for(tracks.len()) == 0 {
             return;
         }
-        if !self.shuffle_on() {
-            self.toggle_shuffle();
-        }
         if self.in_jam() {
+            if !self.shuffle_on() {
+                self.toggle_shuffle();
+            }
             // A jam plays what is added in the order it comes in, also with shuffle on.
             shuffle_with(&mut tracks, clock_seed());
             self.play_tracks(tracks, 0, source);
-        } else {
-            self.play_collection_tracks(tracks, source);
+        } else if !tracks.is_empty() {
+            self.forget_pending_music();
+            let start = random_below(tracks.len());
+            self.replace_queue(tracks, start, source, true);
         }
     }
 
@@ -5395,18 +5401,21 @@ impl App {
 
     fn status_toast(&mut self, ctx: &egui::Context) {
         let l = look();
+        if self.toast_undoes.is_some() && self.toast_undoes != self.queue_steps.newest() {
+            (self.toast, self.toast_undoes) = (None, None);
+        }
         let Some((message, at)) = &self.toast else {
             return;
         };
         let age = at.elapsed().as_secs_f32();
-        let life = toast_life(message);
+        let life = toast_life(message, self.toast_undoes.is_some());
         if age > life {
             // `tell_new_look` had the sight of the frame before
             if message == NEW_LOOK && self.sight != Sight::Hidden {
                 self.cfg.flood_noted = true;
                 self.touch();
             }
-            self.toast = None;
+            (self.toast, self.toast_undoes) = (None, None);
             return;
         }
         let smooth = |x: f32| {
@@ -5428,32 +5437,55 @@ impl App {
             }
             Some(_) => gap * 3.0,
         };
-        egui::Area::new(egui::Id::new("toast"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -lift + (1.0 - appear) * 10.0))
-            .interactable(false)
-            // a click brings the settings and dialogs to the front of what is in the foreground
-            .order(egui::Order::Tooltip)
-            .show(ctx, |ui| {
-                let font = egui::FontId::proportional(13.5);
-                let row = ui.fonts(|fonts| fonts.row_height(&font));
-                let mut text = egui::text::LayoutJob::simple(message.clone(), font, fade(l.text, 255.0), (screen.width() - 140.0).clamp(160.0, 440.0));
-                text.wrap.max_rows = ((screen.height() * 0.4 / row) as usize).clamp(1, 8);
-                let galley = ui.painter().layout_job(text);
-                let size = egui::vec2(galley.size().x + 58.0, galley.size().y.max(18.0) + 20.0);
-                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                let p = ui.painter();
-                let round = l.round(14.0);
-                p.rect_filled(rect, round, fade(l.panel_solid, if l.duo.is_some() { 255.0 } else { 240.0 }));
-                let edge = if l.border > 0.0 {
-                    egui::Stroke::new(l.border, fade(l.text, 26.0))
-                } else {
-                    // the box has the colour of the ground; the edge keeps its own opacity and only fades
-                    egui::Stroke::new(1.5_f32, l.menu_edge.gamma_multiply(alpha))
-                };
-                p.rect_stroke(rect, round, edge, egui::StrokeKind::Inside);
-                ui::paint_icon(p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
-                p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
-            });
+        // Painted without an area: egui gives a click on an area to nothing below it, even if it is not `interactable`.
+        // The order keeps it above the settings and dialogs, which a click brings to the front.
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("toast")));
+        let font = egui::FontId::proportional(13.5);
+        let row = ctx.fonts(|fonts| fonts.row_height(&font));
+        let undo = self.toast_undoes.map(|step| (step, p.layout_no_wrap("Undo".into(), font.clone(), Color32::PLACEHOLDER)));
+        let button = undo.as_ref().map_or(egui::Vec2::ZERO, |(_, label)| label.size() + egui::vec2(24.0, 10.0));
+        let beside = if undo.is_some() { 58.0 + button.x } else { 58.0 };
+        let mut text = egui::text::LayoutJob::simple(message.clone(), font, fade(l.text, 255.0), (screen.width() - 82.0 - beside).clamp(160.0, 440.0));
+        text.wrap.max_rows = ((screen.height() * 0.4 / row) as usize).clamp(1, 8);
+        let galley = p.layout_job(text);
+        let size = egui::vec2(galley.size().x + beside, galley.size().y.max(18.0) + 20.0);
+        let corner = egui::Align2::CENTER_BOTTOM.align_size_within_rect(size, screen).min + egui::vec2(0.0, -lift + (1.0 - appear) * 10.0);
+        let rect = egui::emath::GuiRounding::round_ui(egui::Rect::from_min_size(corner.max(screen.min), size));
+        let round = l.round(14.0);
+        let ground = fade(l.panel_solid, if l.duo.is_some() { 255.0 } else { 240.0 });
+        p.rect_filled(rect, round, ground);
+        let edge = if l.border > 0.0 {
+            egui::Stroke::new(l.border, fade(l.text, 26.0))
+        } else {
+            // the box has the colour of the ground; the edge keeps its own opacity and only fades
+            egui::Stroke::new(1.5_f32, l.menu_edge.gamma_multiply(alpha))
+        };
+        p.rect_stroke(rect, round, edge, egui::StrokeKind::Inside);
+        ui::paint_icon(&p, egui::pos2(rect.left() + 22.0, rect.center().y), icon, 16.0, fade(tone, 255.0), egui::FontFamily::Proportional);
+        p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
+        if let Some((step, label)) = undo {
+            let place = egui::Align2::RIGHT_CENTER.align_size_within_rect(button, rect.shrink2(egui::vec2(6.0, 0.0)));
+            let resp = egui::Area::new(egui::Id::new("undo in a message"))
+                .fixed_pos(place.min)
+                .constrain(false)
+                .order(egui::Order::Tooltip)
+                // near its edge egui would give a drag to what is below
+                .show(ctx, |ui| {
+                    let (_, rect) = ui.allocate_space(button);
+                    ui.interact(rect, egui::Id::new(("undo", step)), egui::Sense::CLICK | egui::Sense::DRAG)
+                })
+                .inner;
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Undo"));
+            pointer_on_hover(&resp);
+            let fill = if resp.hovered() || resp.has_focus() { l.card_hover } else { l.card };
+            let ink = l.ink(l.accent, l.panel_solid.blend(fill));
+            p.rect_filled(place, l.round(9.0), fill.gamma_multiply(alpha));
+            p.galley_with_override_text_color(place.center() - label.size() / 2.0, label, fade(ink, 255.0));
+            if resp.clicked() {
+                self.undo_queue();
+                return ui::repaint_in(ctx, Duration::ZERO);
+            }
+        }
         let stands_for = if age < TOAST_COMES { 0.0 } else { goes_in.max(0.0) };
         ui::repaint_in(ctx, Duration::from_secs_f32(stands_for));
     }
@@ -5467,9 +5499,14 @@ const WAITING: &str = "Waiting for the connection…";
 pub(crate) const NEW_LOOK: &str = "New look: Flood. The one from before, Glass, is in Settings → Appearance → Theme.";
 /// Two sentences with a path to remember take longer than other messages.
 const NOTE_LIFE: f32 = 12.0;
+const UNDO_LIFE: f32 = 8.0;
 
-fn toast_life(message: &str) -> f32 {
-    if message == NEW_LOOK { NOTE_LIFE } else { TOAST_LIFE }
+fn toast_life(message: &str, has_undo: bool) -> f32 {
+    match message {
+        _ if has_undo => UNDO_LIFE,
+        NEW_LOOK => NOTE_LIFE,
+        _ => TOAST_LIFE,
+    }
 }
 
 /// Icon and colour of a notification, judged by what it says.
@@ -7549,6 +7586,10 @@ mod debug_shot {
                 if started.elapsed() > Duration::from_secs(2) && !SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     self.toast = Some((text, Instant::now()));
                 }
+            }
+            // `OXYTIDE_SHOT_UNDO` with `OXYTIDE_SHOT_PLAY`: the message after the last song was removed
+            if std::env::var_os("OXYTIDE_SHOT_UNDO").is_some() && self.shot.started_play && self.queue_steps.newest().is_none() {
+                self.queue_remove(self.queue.len().saturating_sub(1));
             }
             if let Ok(id) = std::env::var("OXYTIDE_SHOT_THEME") {
                 self.cfg.theme = id;

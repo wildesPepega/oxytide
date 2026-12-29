@@ -36,7 +36,7 @@ const NO_NAME: &str = "Guest";
 /// The jam server is older than direct jams: the jam goes through it as before.
 const DIRECT_UNSUPPORTED: &str = "This server can't connect you directly yet, so it carries the jam";
 
-/// The own queue while a jam is on.
+/// The own queue while a jam is on, or one that another list has replaced.
 #[derive(Clone, Default)]
 pub(super) struct SavedQueue {
     pub queue: Vec<Track>,
@@ -153,7 +153,7 @@ impl SavedQueue {
         (self, resume)
     }
 
-    fn restore(self, app: &mut App) {
+    pub fn restore(self, app: &mut App) {
         let (s, resume) = self.back();
         app.queue = s.queue;
         app.queue_index = s.index;
@@ -276,6 +276,7 @@ impl App {
         self.loading = None;
         self.preload = None;
         self.radio_for = None;
+        self.queue_steps.clear();
         saved.restore(self);
         self.tell_transition();
         self.finished = true;
@@ -691,6 +692,7 @@ impl App {
         let saved = SavedQueue::of(self);
         self.mixing.sought();
         self.radio_for = None;
+        self.queue_steps.clear();
         let state = JamState {
             jam,
             me,

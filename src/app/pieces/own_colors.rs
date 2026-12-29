@@ -307,6 +307,10 @@ const SCENES: &[Scene] = &[
         test.app.offline = true;
         test.app.toast = Some(("Playing next".into(), Instant::now() - Duration::from_secs(1)));
     }),
+    ("a toast with a button", |test| {
+        test.app.queue_remove(2);
+        test.app.toast.as_mut().unwrap().1 -= Duration::from_secs(1);
+    }),
     ("an error", |test| test.app.toast = Some(("Could not load it".into(), Instant::now() - Duration::from_secs(1)))),
     ("create", |test| test.app.dialog = Some(Dialog::Create { text: "Name".into() })),
     ("delete", |test| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() })),

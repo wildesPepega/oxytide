@@ -1,6 +1,8 @@
 //! The settings lead out of a theme that nobody can use, so they and the dialogs have to work in every window and
 //! with every font.
 
+use std::time::Duration;
+
 use eframe::egui::{pos2, vec2, Event, Id, Modifiers, MouseWheelUnit, Pos2, Rect, Shape, Vec2};
 
 use super::test_app::{Drawn, TestApp};
@@ -252,12 +254,18 @@ fn a_toast_lies_over_the_settings_and_inside_the_window() {
         settled(test);
         test.click(sides(test)[1].center());
         toast(test);
-        let (layers, shown) = test.ctx.memory(|memory| {
-            let layers: Vec<Id> = memory.layer_ids().map(|layer| layer.id).collect();
-            (layers, memory.area_rect(Id::new("toast")).unwrap())
-        });
-        let at = |name: &str| layers.iter().position(|id| *id == Id::new(name)).unwrap();
-        assert!(at("toast") > at("settings_modal"), "{place}");
+        let shapes = test.frame(vec![]).shapes;
+        let message = shapes.iter().rposition(|clipped| matches!(clipped.shape, Shape::Text(_))).unwrap();
+        let Shape::Text(text) = &shapes[message].shape else { unreachable!() };
+        assert!(text.galley.text().contains("wide words"), "{place}: the settings have no text above it");
+        let text = text.visual_bounding_rect();
+        let boxes = shapes[..message].iter().filter_map(|clipped| if let Shape::Rect(shape) = &clipped.shape { Some(shape.rect) } else { None });
+        let shown = boxes.rev().find(|rect| rect.contains_rect(text)).unwrap();
         assert!(all(test).contains_rect(shown), "{place}: {shown:?}");
+        test.app.settings_open = false;
+        test.app.queue_remove(2);
+        test.app.toast.as_mut().unwrap().1 -= Duration::from_secs(1);
+        let button = settled(test).texts("Undo")[0];
+        assert!(all(test).contains_rect(button), "{place}: {button:?}");
     });
 }

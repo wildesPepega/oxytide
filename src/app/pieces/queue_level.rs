@@ -385,11 +385,9 @@ impl App {
     }
 
     /// Removes everything after the current song.
-    pub(super) fn clear_queue(&mut self) {
-        let mut indices = self.upcoming();
-        indices.sort_unstable_by(|a, b| b.cmp(a));
-        for index in indices {
-            self.queue_remove(index);
+    pub(in crate::app) fn clear_queue(&mut self) {
+        if self.queue_remove_many(&self.upcoming()) {
+            self.toast_with_undo("Queue cleared");
         }
     }
 

@@ -1279,6 +1279,7 @@ fn shortcuts_page(ui: &mut Ui) {
                 (format!("{u} / {d}"), "Volume up / down"),
                 ("M".to_string(), "Mute"),
                 ("W".to_string(), "LRCLIB lyrics for this song on / off"),
+                ("Ctrl+Z".to_string(), "Undo a change of the queue"),
             ],
         ),
         (
