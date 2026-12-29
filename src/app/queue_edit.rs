@@ -328,6 +328,7 @@ mod tests {
 
     fn presses_undo(test: &mut TestApp) {
         test.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+        test.frame(vec![Event::Key { key: Key::Z, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::COMMAND }]);
     }
 
     fn message(test: &TestApp) -> &str {
@@ -1003,6 +1004,31 @@ mod tests {
         test.app.queue_insert(song(9), false);
         test.frame(vec![key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)]);
         assert_eq!(test.app.queue.len(), 4, "redo");
+    }
+
+    #[test]
+    fn ctrl_z_works_while_a_button_has_the_focus() {
+        let mut test = playing(&[1, 2, 3], 1, false);
+        test.app.queue_insert(song(9), false);
+        for _ in 0..3 {
+            test.frame(vec![key(Key::Tab, Modifiers::NONE)]);
+        }
+        assert!(test.ctx.wants_keyboard_input());
+        presses_undo(&mut test);
+        assert_eq!(test.app.queue.len(), 3);
+    }
+
+    #[test]
+    fn holding_ctrl_z_takes_back_one_change() {
+        let mut test = playing(&[1, 2, 3], 1, false);
+        (7..10).for_each(|id| test.app.queue_insert(song(id), false));
+        for _ in 0..5 {
+            test.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+        }
+        assert_eq!(test.app.queue.len(), 5);
+        test.frame(vec![Event::Key { key: Key::Z, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::COMMAND }]);
+        presses_undo(&mut test);
+        assert_eq!(test.app.queue.len(), 4, "a second press takes back another one");
     }
 
     #[test]

@@ -2527,7 +2527,14 @@ impl App {
         use egui::{Key, Modifiers};
         let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
         // A search that was asked for gets its field within a few frames, and all keys are for it.
-        if ctx.wants_keyboard_input() || shows_view && self.search_wanted {
+        if shows_view && self.search_wanted {
+            return;
+        }
+        let has_text_field = ctx.memory(|memory| memory.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if shows_view && !has_text_field && takes_undo(ctx) {
+            self.undo_queue();
+        }
+        if ctx.wants_keyboard_input() {
             return;
         }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
@@ -2571,11 +2578,6 @@ impl App {
         }
         if pressed(Modifiers::COMMAND, Key::Comma) {
             self.open_settings();
-        }
-        // "Redo" in other apps. The line below would take it too: `consume_key` does not mind an extra Shift.
-        pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
-        if pressed(Modifiers::COMMAND, Key::Z) {
-            self.undo_queue();
         }
         if pressed(Modifiers::NONE, Key::F) && self.current.is_some() {
             let opens = !self.now_open;
@@ -6710,6 +6712,19 @@ fn artist_links<T: Into<egui::WidgetText>>(
         }
     });
     clicked
+}
+
+/// Not with `consume_key`: that counts a key that is held down, and Shift, which is "Redo" in other apps.
+fn takes_undo(ctx: &egui::Context) -> bool {
+    let mut is_pressed = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key { key: egui::Key::Z, pressed: true, repeat, modifiers, .. } = event else { return true };
+            is_pressed |= modifiers.command && !modifiers.shift && !repeat;
+            !modifiers.command
+        });
+    });
+    is_pressed
 }
 
 /// The answer is whether the name was confirmed, and whether "Cancel" was clicked.
