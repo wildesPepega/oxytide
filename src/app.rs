@@ -5,6 +5,7 @@ mod eq_view;
 mod heard;
 mod jam;
 mod jam_view;
+mod kept_queue;
 mod mixing;
 mod pieces;
 mod refresh;
@@ -453,6 +454,9 @@ pub struct App {
     queue_index: usize,
     shuffle_order: Vec<usize>,
     shuffle_pos: usize,
+    /// Changed by hand since its songs were started.
+    queue_edited: bool,
+    keeper: kept_queue::Keeper,
     current: Option<Track>,
     playing: bool,
     finished: bool,
@@ -826,6 +830,8 @@ impl App {
             queue_index: 0,
             shuffle_order: Vec::new(),
             shuffle_pos: 0,
+            queue_edited: false,
+            keeper: kept_queue::Keeper::default(),
             current: None,
             playing: false,
             finished: false,
@@ -1004,20 +1010,23 @@ impl App {
             }
             app.queue = vec![track.clone()];
             app.queue_index = 0;
-            // Restore the playlist/album the track came from, positioned at that track.
-            let restored = app.cfg.last_source.clone().and_then(|src| {
-                let tracks = crate::cache::read::<Vec<Track>>(&format!("tracks-{src}"))?;
-                let index = tracks.iter().position(|t| t.id == track.id)?;
-                Some((src, tracks, index))
-            });
-            if let Some((src, tracks, index)) = restored {
-                app.queue = tracks;
-                app.queue_index = index;
-                app.playing_from = Some(src);
-                if app.cfg.shuffle {
-                    app.rebuild_shuffle(index);
+            if !app.restore_queue(track.id) {
+                // Restore the playlist/album the track came from, positioned at that track.
+                let restored = app.cfg.last_source.clone().and_then(|src| {
+                    let tracks = crate::cache::read::<Vec<Track>>(&format!("tracks-{src}"))?;
+                    let index = tracks.iter().position(|t| t.id == track.id)?;
+                    Some((src, tracks, index))
+                });
+                if let Some((src, tracks, index)) = restored {
+                    app.queue = tracks;
+                    app.queue_index = index;
+                    app.playing_from = Some(src);
+                    if app.cfg.shuffle {
+                        app.rebuild_shuffle(index);
+                    }
                 }
-            } else {
+            }
+            if app.queue.len() == 1 && app.playing_from.is_none() {
                 app.radio_for = Some(track.id);
                 if logged_in {
                     app.net.send(Cmd::Radio { track_id: track.id });
@@ -1774,6 +1783,7 @@ impl App {
         }
         self.resume = None;
         self.playing_from = source;
+        self.queue_edited = false;
         if tracks.len() > 1 {
             self.radio_for = None;
         }
@@ -1943,6 +1953,7 @@ impl App {
             self.play_single(track);
             return;
         }
+        self.queue_edited = true;
         let shuffled = self.shuffled();
         let at = if next { (self.queue_index + 1).min(self.queue.len()) } else { self.queue.len() };
         self.queue.insert(at, track);
@@ -1970,6 +1981,7 @@ impl App {
             let start = self.start_among(tracks.len());
             return self.start_tracks(tracks, start, source);
         }
+        self.queue_edited = true;
         let from = self.queue.len();
         let was_shuffled = self.shuffled();
         self.queue.extend(tracks);
@@ -1988,6 +2000,7 @@ impl App {
         if self.in_jam() {
             return self.jam_remove(idx);
         }
+        self.queue_edited = true;
         let shuffled = self.shuffled();
         self.queue.remove(idx);
         if idx < self.queue_index {
@@ -3457,6 +3470,7 @@ impl App {
     /// The app ends: keep where the song was.
     pub fn finish(&mut self) {
         self.remember_position();
+        self.finish_queue();
         self.cfg.save();
         self.mixing.save();
     }
@@ -3478,6 +3492,7 @@ impl App {
         if self.playing && self.position_saved.elapsed() > Duration::from_secs(8) {
             self.remember_position();
         }
+        self.look_at_queue(Instant::now());
         if self.dirty && self.last_save.elapsed() > Duration::from_millis(900) {
             self.cfg.save();
             self.dirty = false;
@@ -3497,6 +3512,7 @@ impl App {
         self.cfg.user_picture.clear();
         self.cfg.last_track = None;
         self.cfg.last_source = None;
+        self.forget_queue();
         // the network side forgets the tokens too, and drops what was asked for until now; first, so that
         // no answer on its way writes to the cache after it is cleared
         self.net.send(Cmd::Logout);

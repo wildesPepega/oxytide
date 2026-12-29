@@ -146,7 +146,7 @@ impl TestApp {
         app.playlists_loading = false;
         app.playlists = ["Morning", "Evening"].map(|title| Playlist { uuid: title.into(), title: title.into(), ..Default::default() }).into();
         app.queue = (1..=4).map(song).collect();
-        app.queue_index = 1;
+        (app.queue_index, app.cfg.last_index) = (1, 1);
         app.current = Some(song(2));
         app.playing = true;
         app.duration = 200.0;
