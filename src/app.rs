@@ -471,6 +471,8 @@ pub struct App {
     resume: Option<(u64, f64)>,
     /// Seek to this as soon as the song has loaded.
     start_seek: Option<f64>,
+    /// The last seek, until the engine has answered it. It answers in a paused song too.
+    unanswered_seek: Option<f64>,
     /// The song that is loaded again because its stream broke off, and where it goes on. Until it has come
     /// `FURTHER` than that.
     broken: Option<(u64, f64)>,
@@ -842,6 +844,7 @@ impl App {
             stream_failures: 0,
             resume: None,
             start_seek: None,
+            unanswered_seek: None,
             broken: None,
             interrupted: None,
             silence: silence::Silence::default(),
@@ -1446,6 +1449,7 @@ impl App {
                     }
                     let track_id = track.id;
                     self.loading = None;
+                    self.unanswered_seek = None;
                     let entered = self.mixing.started(track_id).filter(|_| auto);
                     let fade = entered.map_or(fade, |mix| fade * (1.0 - mix.takeover));
                     if auto {
@@ -1519,6 +1523,8 @@ impl App {
                     }
                 }
                 AudioEv::Progress { position, duration } => {
+                    let is_report = self.unanswered_seek.is_none();
+                    self.unanswered_seek.take_if(|to| *to == position);
                     if self.loading.is_none() {
                         self.silence.plays_at(position);
                     }
@@ -1533,9 +1539,9 @@ impl App {
                         self.heard.follow(self.position);
                         self.heard.report(position, Instant::now());
                         self.position = position;
-                        // the engine only reports while it plays: the button must say so too (in a
-                        // jam it shows the room's state)
-                        if !self.playing && !self.finished && self.jam.is_none() {
+                        // apart from its answer to a seek, the engine only reports while it plays: the
+                        // button must say so too (in a jam it shows the room's state)
+                        if is_report && !self.playing && !self.finished && self.jam.is_none() {
                             self.playing = true;
                         }
                     }
@@ -1545,6 +1551,7 @@ impl App {
                 }
                 AudioEv::Paused(paused) if self.in_jam() => self.jam_paused(paused),
                 AudioEv::Paused(paused) => {
+                    self.unanswered_seek.take_if(|_| !paused);
                     self.playing = !paused;
                     self.remember_position();
                     self.discord.send(DiscordCmd::SetPlaying {
@@ -2478,6 +2485,7 @@ impl App {
         self.dirty = true;
         self.sys_dirty = true;
         self.audio.send(AudioCmd::Seek(pos));
+        self.unanswered_seek = Some(pos);
         self.discord.send(DiscordCmd::Seek { position: pos });
     }
 
@@ -8673,6 +8681,31 @@ mod tests {
         assert!(evening.message().unwrap().contains("Can't go on"));
         evening.waits(4.0);
         assert_eq!(evening.message(), None);
+    }
+
+    #[test]
+    fn a_seek_in_a_paused_song_leaves_it_paused() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.begins();
+        evening.say(vec![AudioEv::Paused(true)]);
+        // two answers that are still on their way
+        evening.test.app.seek(70.0);
+        evening.test.app.seek(80.0);
+        evening.plays_to(70.0);
+        assert!(!evening.test.app.playing);
+        evening.plays_to(80.0);
+        assert!(!evening.test.app.playing);
+        assert_eq!(evening.test.app.position, 80.0);
+
+        // anything after that is said only while it plays
+        evening.plays_to(80.3);
+        assert!(evening.test.app.playing);
+        evening.say(vec![AudioEv::Paused(true)]);
+        // the engine has lost the song and never answers
+        evening.test.app.seek(90.0);
+        evening.say(vec![AudioEv::Paused(false), AudioEv::Paused(true)]);
+        evening.plays_to(90.3);
+        assert!(evening.test.app.playing);
     }
 
     #[test]

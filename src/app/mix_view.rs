@@ -1002,7 +1002,7 @@ impl App {
         self.mixing.shape(song.id)
     }
 
-    fn learn_pair(&mut self, editor: &mut MixEditor) {
+    pub(super) fn learn_pair(&mut self, editor: &mut MixEditor) {
         #[cfg(debug_assertions)]
         if crate::demo::is_silent() {
             for song in [&editor.old, &editor.new] {

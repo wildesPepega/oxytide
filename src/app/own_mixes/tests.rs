@@ -281,6 +281,24 @@ fn closing_ends_what_is_heard() {
 }
 
 #[test]
+fn a_seek_around_a_preview_leaves_the_song_paused() {
+    let answer = |position| AudioEv::Progress { position, duration: 200.0 };
+    // the user is faster than the engine's word that the song is paused
+    let mut desk = Desk::listens("seek");
+    desk.test.app.seek(50.0);
+    for event in [AudioEv::Paused(true), AudioEv::Audition(Audition::Over { message: None }), answer(50.0)] {
+        desk.say(event);
+    }
+    assert_eq!((desk.test.app.playing, desk.test.app.position), (false, 50.0));
+
+    // right after it
+    desk.test.app.seek(60.0);
+    desk.say(answer(60.0));
+    assert_eq!((desk.test.app.playing, desk.test.app.position), (false, 60.0));
+    assert!(!desk.test.app.system.playback().is_some_and(|(is_playing, _)| is_playing));
+}
+
+#[test]
 fn a_song_on_its_way_waits_for_the_user() {
     let mut desk = Desk::open("loading");
     (desk.test.app.loading, desk.test.app.autoplay, desk.test.app.playing) = (Some(2), true, true);
@@ -419,6 +437,11 @@ fn a_first_beat_is_put_right() {
     desk.test.app.mixing.save();
     desk.read_again();
     assert_eq!(first(&desk, 32), 0.5);
+
+    // the keys of the next frame are read before the window is drawn
+    desk.frame();
+    desk.test.app.move_first_beat(Deck::New);
+    assert_eq!(desk.editor().grid(Deck::New).unwrap().first, 1.0);
 }
 
 #[test]

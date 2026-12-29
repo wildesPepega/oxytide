@@ -104,14 +104,17 @@ impl App {
     }
 
     fn move_first_beat(&mut self, deck: Deck) {
-        let Some(editor) = &self.mix_editor else { return };
+        let Some((editor, grid)) = self.mix_editor.as_ref().and_then(|editor| Some((editor, editor.grid(deck)?))) else { return };
         let song = if deck == Deck::Old { editor.old.id } else { editor.new.id };
-        let Some(grid) = editor.grid(deck) else { return };
         let mixes = self.mixing.mixes();
         let is_taken = mixes.set_first_beat(FirstBeat { song, first: grid.first + grid.beat, beat: grid.beat });
         mixes.write();
         if !is_taken {
             self.toast(REFUSED.into());
+        }
+        if let Some(mut editor) = self.mix_editor.take() {
+            self.learn_pair(&mut editor);
+            self.mix_editor = Some(editor);
         }
     }
 
