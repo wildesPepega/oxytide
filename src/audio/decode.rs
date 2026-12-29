@@ -829,17 +829,26 @@ impl Job {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        let mut out = None;
+        let mut out: Option<(Output, Option<Stretch>)> = None;
         let mut stretched = Vec::new();
         let mut meter = None;
         loop {
             if self.stopped() {
                 return Ok(());
             }
-            let packet_rate = match song.next()? {
-                Next::Audio(rate) => rate,
-                Next::Nothing => continue,
-                Next::End => break,
+            let packet_rate = match song.next() {
+                Ok(Next::Audio(rate)) => rate,
+                Ok(Next::Nothing) => continue,
+                Ok(Next::End) => break,
+                Err(error) => {
+                    // what has arrived is still to be heard
+                    if let Some((out, Some(stretch))) = &mut out {
+                        stretched.clear();
+                        stretch.finish(&mut stretched);
+                        self.hand_on(&stretched, out, status)?;
+                    }
+                    return Err(error);
+                }
             };
             let stereo = part.cut(packet_rate, &song.stereo);
             let (out, stretch) = match &mut out {
@@ -2018,6 +2027,26 @@ pub mod tests {
             // it may be up to 5 ms beside it, where the sound fits
             assert!((place - 230..=place + 230).any(|place| pcm[3 * 44_100 * 2..] == whole[place * 2..]), "from {start_at} s");
         }
+    }
+
+    #[test]
+    fn a_stretched_song_that_breaks_off_is_heard_as_far_as_it_arrived() {
+        let file = wav(44_100, 10.0);
+        let source = Source::File(super::super::test_broken_server(file.len(), file[..5 * 44_100 * 4].to_vec()));
+        let (producer, mut consumer) = rtrb::RingBuffer::new(20_000);
+        let feed = Feed::start(source, None, 0.0, 0.0, Tempo { speed: 1.06, hold: 60.0, glide: 16.0 }, Arc::new(AtomicU32::new(44_100)), producer);
+        let (began, mut samples) = (Instant::now(), 0);
+        loop {
+            assert!(began.elapsed() < Duration::from_secs(30) && !feed.status.finished());
+            let is_over = feed.status.failed().is_some();
+            match consumer.pop() {
+                Ok(_) => samples += 1,
+                Err(_) if is_over => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        let heard = f64::from(samples / 2) / 44_100.0 * 1.06;
+        assert!((4.9..=5.02).contains(&heard), "{heard} s of 5");
     }
 
     #[test]

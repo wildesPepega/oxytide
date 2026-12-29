@@ -97,7 +97,9 @@ impl Stretch {
             let at = (end * rate).ceil() as usize;
             let ahead = ((tempo.passed(end) - end) * rate).round() as isize;
             let is_near = |heard: usize| (stretch.place(heard) - heard as f64 - ahead as f64).abs() <= (stretch.reach - stretch.settled.min(stretch.reach)) as f64;
-            stretch.end = Some(End { at, ahead, meets: first(0, at, is_near) });
+            // before that, a slowed song would have to begin before its first frame
+            let least = ahead.min(0).unsigned_abs();
+            stretch.end = Some(End { at, ahead, meets: first(0, at, is_near).max(least) });
         }
         stretch
     }
@@ -137,17 +139,24 @@ impl Stretch {
         if self.is_untouched {
             return false;
         }
-        if self.end.is_some_and(|end| self.heard >= end.meets && self.next.abs_diff(self.heard.saturating_add_signed(end.ahead)) <= self.settled) {
-            self.pass_on(out);
+        let jump = if self.is_in_place() { None } else { self.plan(is_all, out) };
+        let Some(jump) = jump else {
+            if self.is_in_place() {
+                self.pass_on(out);
+            }
             return false;
-        }
-        let Some(jump) = self.plan(is_all, out) else { return false };
+        };
         self.play_to(jump.at, out);
         self.jump(jump.to, out);
         if jump.is_last {
             self.pass_on(out);
         }
         !jump.is_last
+    }
+
+    /// The song already runs as it does after the end.
+    fn is_in_place(&self) -> bool {
+        self.end.is_some_and(|end| self.heard >= end.meets && self.next.abs_diff(self.heard.saturating_add_signed(end.ahead)) <= self.settled)
     }
 
     /// Hands on the song as it is until so many frames are heard, as far as it is there.
@@ -160,11 +169,20 @@ impl Stretch {
     fn jump(&mut self, to: usize, out: &mut Vec<f32>) {
         let (old, new) = (self.frames(self.next, self.fade), self.frames(to, self.fade));
         // Two sounds that are not alike add up to less. The more unlike they are, the more that is made up for.
-        let alike = likeness(old, new, 1).clamp(-0.5, 1.0);
-        for (i, (old, new)) in old.iter().zip(new).enumerate() {
-            let share = 0.5 - 0.5 * (PI * i as f64 / self.fade as f64).cos();
-            let power = (1.0 - share).powi(2) + share.powi(2) + 2.0 * alike * share * (1.0 - share);
-            out.extend([0, 1].map(|side| ((f64::from(old[side]) * (1.0 - share) + f64::from(new[side]) * share) / power.sqrt()) as f32));
+        let mut alike = likeness(old, new, 1).clamp(-0.5, 1.0);
+        let began = out.len();
+        loop {
+            for (i, (old, new)) in old.iter().zip(new).enumerate() {
+                let share = 0.5 - 0.5 * (PI * i as f64 / self.fade as f64).cos();
+                let power = (1.0 - share).powi(2) + share.powi(2) + 2.0 * alike * share * (1.0 - share);
+                out.extend([0, 1].map(|side| ((f64::from(old[side]) * (1.0 - share) + f64::from(new[side]) * share) / power.sqrt()) as f32));
+            }
+            if alike == 1.0 || out[began..].iter().all(|sample| sample.abs() <= 1.0) {
+                break;
+            }
+            // that would be clipped at the output: with 1 nothing is made up for
+            alike = if alike < 0.9 { f64::midpoint(alike, 1.0) } else { 1.0 };
+            out.truncate(began);
         }
         self.go_on(to + self.fade, self.fade);
     }
@@ -210,12 +228,12 @@ impl Stretch {
         let latest = self.latest();
         let last = self.end.filter(|end| {
             let from = end.meets.max(self.heard);
-            latest + self.fade + 1 >= end.at || latest >= from + self.choice / 2
+            latest + self.fade + 1 >= end.at || latest >= from.saturating_add(self.choice / 2)
         });
         let (from, to) = match last {
             Some(end) => {
                 let from = end.meets.max(self.heard);
-                (from, latest.min(from + self.choice).max(from))
+                (from, latest.min(from.saturating_add(self.choice)).max(from))
             }
             None => (latest.saturating_sub(self.choice).max(self.heard), latest),
         };
@@ -226,7 +244,7 @@ impl Stretch {
         self.play_to(from, out);
         let ahead = 2 * (self.reach + self.places) + self.fade + (AFTER + 2) * self.block;
         let needed = |heard: usize| self.next + (heard - self.heard) + ahead;
-        if self.heard < from || self.available() < needed(from) || self.available() < needed(to) && !is_all {
+        if self.is_in_place() || self.heard < from || self.available() < needed(from) || self.available() < needed(to) && !is_all {
             return None;
         }
         let to = to.min(from + self.available() - needed(from));
@@ -562,6 +580,49 @@ pub mod tests {
     }
 
     #[test]
+    fn a_song_that_is_hardly_slowed_ends_close_to_its_place() {
+        let source = noise(RATE as usize * 44);
+        for speed in [0.9998, 0.99977] {
+            let tempo = Tempo { speed, hold: 13.5, glide: 27.5 };
+            let out = stretched(RATE, tempo, &source, 2304);
+            let own = 41 * RATE as usize;
+            let place = (tempo.passed(41.0) * f64::from(RATE)).round() as usize;
+            let near = RATE as usize / 190;
+            assert!((place - near..=place + near).any(|place| out[own * 2..own * 2 + 2000] == source[place * 2..place * 2 + 2000]), "{speed}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_the_pieces_does_not_matter_for_a_tone_without_a_glide() {
+        for (hz, speed, hold) in [(3690.6, 0.9478, 0.4498), (5566.5, 0.9395, 0.4445), (5796.6, 0.9458, 0.5478), (5485.9, 0.9617, 0.3247)] {
+            let source = stereo(RATE, 1.1, |t| (t * hz * TAU).sin() * 0.5);
+            let tempo = Tempo { speed, hold, glide: 0.0 };
+            assert!(stretched(RATE, tempo, &source, 333) == stretched(RATE, tempo, &source, source.len()), "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn sounds_that_are_not_alike_keep_their_level() {
+        let source = noise(RATE as usize * 6);
+        for speed in [1.08, 0.93] {
+            let out = stretched(RATE, Tempo { speed, hold: 60.0, glide: 0.0 }, &source, 2304);
+            let lost = quietest(&left(&source), 0.005) - quietest(&left(&out), 0.005);
+            assert!(lost <= 0.7, "{speed}: {lost:.2} dB");
+        }
+    }
+
+    #[test]
+    fn a_song_at_full_scale_stays_there() {
+        let (mut song, _) = dense(8.0);
+        song.iter_mut().for_each(|sample| *sample = (*sample * 8.0).tanh().clamp(-1.0, 1.0));
+        for speed in [0.93, 0.9762, 1.0118, 1.07] {
+            let out = stretched(RATE, Tempo { speed, hold: 60.0, glide: 0.0 }, &song, 2304);
+            let peak = out.iter().fold(0.0, |a: f32, b| a.max(b.abs()));
+            assert!(peak <= 1.0, "{speed}: {peak}");
+        }
+    }
+
+    #[test]
     fn a_song_is_handed_on_to_its_last_sample() {
         let step = step(RATE);
         let lengths = [0, 1, 10, step - 1, step, step + 1, 2 * step, 2 * step + 500, 100_000, 100_300, 100_600, 100_900, 200_000];
@@ -608,7 +669,7 @@ pub mod tests {
         let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e-300, 0.01, 0.5, 2.0, 50.0, 1e300];
         for rate in [0, 1, 40, 8000, RATE, u32::MAX] {
             for speed in odd {
-                for (hold, glide) in [(0.0, 0.0), (0.1, 0.1), (0.1, 0.0), (f64::NAN, 0.2), (0.2, f64::NAN), (-1.0, 3.0), (f64::INFINITY, 1.0), (0.1, f64::INFINITY)] {
+                for (hold, glide) in [(0.0, 0.0), (0.1, 0.1), (0.1, 0.0), (f64::NAN, 0.2), (0.2, f64::NAN), (-1.0, 3.0), (1e18, 1.0), (f64::INFINITY, 1.0), (0.1, f64::INFINITY)] {
                     let out = stretched(rate, Tempo { speed, hold, glide }, &source, 2304);
                     assert!((1..=source.len() * 3).contains(&out.len()), "{rate} {speed} {hold} {glide}: {}", out.len());
                     assert!(out.iter().all(|sample| sample.abs() <= 1.0));
