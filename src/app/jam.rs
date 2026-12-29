@@ -21,7 +21,6 @@ use crate::jam::seal::SenderId;
 use crate::jam::{Jam, JamCmd, JamEv, Start, Where};
 use crate::model::Track;
 use crate::net::Cmd;
-use crate::transition::{Transition, TransitionMode};
 
 /// After the audio output failed, the jam waits this long before it loads the song again.
 const OUTPUT_RETRY: Duration = Duration::from_secs(3);
@@ -274,11 +273,11 @@ impl App {
         let JamState { saved, .. } = *state;
         self.net.send(Cmd::DropClaim);
         self.audio.send(AudioCmd::Halt);
-        self.audio.send(AudioCmd::SetTransition(self.cfg.transition()));
         self.loading = None;
         self.preload = None;
         self.radio_for = None;
         saved.restore(self);
+        self.tell_transition();
         self.finished = true;
         self.playing = false;
         if let Some(n) = notice {
@@ -324,6 +323,10 @@ impl App {
                 state.counter += 1;
                 // the stream address is the own account's business
                 t.url = None;
+                // a jam has no transitions, and its wire format stays as it is
+                t.bpm = None;
+                t.key = None;
+                t.key_scale = None;
                 (state.counter, t)
             })
             .collect()
@@ -686,8 +689,7 @@ impl App {
 
     fn jam_opened(&mut self, jam: Jam, code: Code, server: Option<String>, me: SenderId, opening: bool) {
         let saved = SavedQueue::of(self);
-        // songs follow each other without a gap: a crossfade would start them apart
-        self.audio.send(AudioCmd::SetTransition(Transition { mode: TransitionMode::Off, seconds: self.cfg.crossfade_secs }));
+        self.mixing.sought();
         self.radio_for = None;
         let state = JamState {
             jam,
@@ -715,6 +717,7 @@ impl App {
             drift_logged: None,
         };
         self.jam = Some(Box::new(state));
+        self.tell_transition();
         #[cfg(debug_assertions)]
         if let (Ok(path), Some(state)) = (std::env::var("OXYTIDE_JAM_CODE_OUT"), &self.jam) {
             let _ = crate::fsx::write_private(std::path::Path::new(&path), state.code.display().as_bytes());
@@ -1000,6 +1003,16 @@ pub(super) mod tests {
         (test, ops)
     }
 
+    /// Joins a room with these songs, of which one plays or none, before its clock is known.
+    pub fn joins(test: &mut TestApp, songs: &[u32], playing: Option<u32>) -> impl FnMut() -> Vec<Op> {
+        let (jam, mut asked) = Jam::watched();
+        test.app.jam_opened(jam, Code::from_bytes([7; 10]), None, SenderId::default(), false);
+        let entry = |n: &u32| Entry { id: (SenderId::default(), *n), track: song((*n).into()), added_by: SenderId::default(), duration_ms: None };
+        let play = playing.map_or(Play::Idle, |n| plays((SenderId::default(), n), 0));
+        test.app.jam_room(Arc::new(Room { queue: songs.iter().map(entry).collect(), play, ..Room::new() }), ClockView::default());
+        move || std::iter::from_fn(|| asked.try_recv().ok()).filter_map(|cmd| if let JamCmd::Op(op) = cmd { Some(op) } else { None }).collect()
+    }
+
     /// The room as a member hears it, with a clock that is known.
     fn room_plays(test: &mut TestApp, play: impl FnOnce((SenderId, u32), u64) -> Play, entry: u32) {
         let mut clock = Clock::new();
@@ -1281,6 +1294,16 @@ pub(super) mod tests {
         assert_eq!((entries.len(), entries[0].0), (20, entry.1), "it plays from the first song it adds");
         let order: Vec<u64> = entries.iter().map(|(_, track)| track.id).collect();
         assert!(!order.is_sorted(), "{order:?}");
+    }
+
+    #[test]
+    fn tempo_and_key_do_not_travel_into_a_jam() {
+        let (mut test, mut ops) = in_jam(3);
+        let known = Track { bpm: Some(111.0), key: Some("D".into()), key_scale: Some("MAJOR".into()), ..song(9) };
+        test.app.jam_insert(vec![known], false);
+        let asked = ops();
+        let [Op::Add { entries, .. }] = &asked[..] else { panic!("{asked:?}") };
+        assert_eq!(serde_json::to_string(&entries[0].1).unwrap(), serde_json::to_string(&song(9)).unwrap());
     }
 
     #[test]

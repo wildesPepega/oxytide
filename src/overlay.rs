@@ -117,6 +117,7 @@ struct Shared {
     playing: bool,
     position: f64,
     since: Option<Instant>,
+    speed: f64,
     features: Features,
     /// The cover being fetched or fetched (url, picture once it arrived).
     cover: Option<(String, Option<Cover>)>,
@@ -194,8 +195,8 @@ impl Overlay {
     }
 
     /// Tell the overlay what plays now (cheap; call every frame). The song runs on from `position`
-    /// since `since`, or stands there.
-    pub fn set(&self, song: Option<Song>, playing: bool, position: f64, since: Option<Instant>) {
+    /// since `since` at `speed`, or stands there.
+    pub fn set(&self, song: Option<Song>, playing: bool, position: f64, since: Option<Instant>, speed: f64) {
         if self.server.is_none() {
             return;
         }
@@ -204,6 +205,7 @@ impl Overlay {
             s.playing = playing;
             s.position = position;
             s.since = since;
+            s.speed = speed;
             let url = s.song.as_ref().map_or_default(|x| x.now.cover.clone());
             if url.is_empty() {
                 s.cover = None;
@@ -376,7 +378,7 @@ fn fetch_cover(url: &str) -> Option<Cover> {
 }
 
 fn position_now(s: &Shared) -> f64 {
-    s.position + s.since.map_or(0.0, |since| since.elapsed().as_secs_f64())
+    s.position + s.since.map_or(0.0, |since| since.elapsed().as_secs_f64() * s.speed)
 }
 
 fn snapshot(shared: &Mutex<Shared>) -> serde_json::Value {
@@ -464,7 +466,10 @@ mod tests {
         assert!(o.running(), "{:?}", o.error);
         assert!(get(27231, "/").contains("<title>"));
         assert!(get(27231, "/api/now").contains("\"active\":false"));
-        o.set(Some(Song { now: brief(1, "T"), next: Some(brief(2, "N")) }), false, 12.0, None);
+        o.set(Some(Song { now: brief(1, "T"), next: None }), true, 12.0, Instant::now().checked_sub(Duration::from_secs(10)), 0.92);
+        let place = o.told_place();
+        assert!((21.2..21.4).contains(&place), "it runs at its speed: {place}");
+        o.set(Some(Song { now: brief(1, "T"), next: Some(brief(2, "N")) }), false, 12.0, None, 1.0);
         let json = get(27231, "/api/now");
         assert!(json.contains("\"title\":\"T\"") && json.contains("\"position\":12.0"), "{json}");
         assert!(json.contains("\"next\":{") && json.contains("\"title\":\"N\"") && json.contains("\"progress\":0.12"), "{json}");
@@ -493,7 +498,7 @@ mod tests {
         o.apply(true, 27232, false);
         let mut b = brief(1, "T");
         b.cover = "https://resources.tidal.com/images/bdc3106f/c00d/4ff6/8df2/7139ec2ca491/320x320.jpg".into();
-        o.set(Some(Song { now: b, next: None }), true, 0.0, None);
+        o.set(Some(Song { now: b, next: None }), true, 0.0, None, 1.0);
         for _ in 0..40 {
             if get(27232, "/api/cover").starts_with("HTTP/1.1 200") {
                 return;
@@ -576,7 +581,7 @@ mod tests {
         assert_eq!(ask(), serde_json::json!({ "id": null, "status": "none", "source": null, "offset": 0.0, "text": "", "lines": [] }));
         assert!(o.wants_lyrics());
 
-        o.set(Some(Song { now: brief(1, "T"), next: None }), false, 0.0, None);
+        o.set(Some(Song { now: brief(1, "T"), next: None }), false, 0.0, None, 1.0);
         assert_eq!((&ask()["id"], &ask()["status"]), (&1.into(), &"loading".into()));
         let lyrics = Lyrics { plain: "Hey you\n\nBye".into(), synced: vec![(1.0, "Hey you".into()), (3.0, String::new()), (5.0, "Bye".into())], word_times: vec![vec![(1.0, 1.2 + 0.3), (1.5, 0.1 + 0.2 + 1.7)], vec![], vec![]] };
         o.set_lyrics(&SongLyrics { song: 1, lyrics: Some(&lyrics), is_of_lrclib: true, rev: 1, duration: 100.0, offset_ms: -250 });
@@ -588,7 +593,7 @@ mod tests {
 
         o.set_lyrics(&SongLyrics { song: 1, lyrics: Some(&Lyrics::default()), is_of_lrclib: false, rev: 2, duration: 100.0, offset_ms: 0 });
         assert_eq!((&ask()["status"], &ask()["source"]), (&"none".into(), &serde_json::Value::Null));
-        o.set(Some(Song { now: brief(2, "N"), next: None }), false, 0.0, None);
+        o.set(Some(Song { now: brief(2, "N"), next: None }), false, 0.0, None, 1.0);
         assert_eq!((&ask()["id"], &ask()["status"]), (&2.into(), &"loading".into()), "not those of the song before");
         o.apply(false, 27235, false);
     }

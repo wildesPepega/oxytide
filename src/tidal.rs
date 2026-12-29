@@ -2361,6 +2361,25 @@ mod live {
         });
     }
 
+    /// `OXYTIDE_TRACKS=1,2,3 cargo test live_tempo_and_key -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs the network and a TIDAL sign-in"]
+    fn live_tempo_and_key() {
+        let ids = std::env::var("OXYTIDE_TRACKS").expect("OXYTIDE_TRACKS: track ids, comma separated");
+        let cfg = crate::config::Settings::load();
+        let tokens = Tokens { access_token: cfg.access_token.clone(), refresh_token: cfg.refresh_token.clone(), user_id: cfg.user_id, ..Default::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
+            c.set_tokens(&tokens);
+            for id in ids.split(',') {
+                let id: u64 = id.trim().parse().expect("a track id");
+                let track = c.get_value(&format!("{API_URL}/tracks/{id}"), &[("countryCode", &cfg.country_code)]).await.unwrap();
+                println!("{id} bpm {} key {} keyScale {}", track["bpm"], track["key"], track["keyScale"]);
+            }
+        });
+    }
+
     /// Creates a throw-away playlist with three liked songs, takes the middle one out, adds it
     /// again (at the end), checks each step and deletes the playlist:
     /// `cargo test live_playlist_remove -- --ignored --nocapture`.

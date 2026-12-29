@@ -288,7 +288,7 @@ The options and their values. A list can have each word only once.
 | `time` | `follow` | `"flood"`: the time moves with the front of [the flood](#the-flood), inside its area | It stays in its place |
 | `cover` | `size` | The longest side: a length or a `clamp`. `%` is of the smaller side of its area. It never gets larger than its area. | As large as its area |
 | `cover` | `effects` | `true`: the cover tilts towards the mouse, has a reflection and changes with an effect. Only the first such cover in a view gets this. | `false` |
-| `status` | `show` | A list of `"quality"`, `"rate"`, `"crossfade"` and `"jam"`, in the order you want. `"rate"` is the sample rate of the song, and after an arrow the one Oxytide converts it to, if it does. | `["crossfade", "jam"]` |
+| `status` | `show` | A list of `"quality"`, `"rate"`, `"crossfade"` and `"jam"`, in the order you want. `"rate"` is the sample rate of the song, and after an arrow the one Oxytide converts it to, if it does. `"crossfade"` is the length of the crossfade, or `MIX` if songs are mixed. | `["crossfade", "jam"]` |
 | `controls` | `buttons` | A list of `"shuffle"`, `"previous"`, `"play"`, `"next"`, `"repeat"`, `"like"`, `"volume"`, `"queue"` and `"detail"`, in the order you want. `"detail"` opens the full-screen player, and closes it in `[detail]`. Without room for all of them, the last ones go into the "…" menu. `"detail"` is left out instead if all others fit without it and a click on an area with `click = "detail"` opens the full-screen player. | `["shuffle", "previous", "play", "next", "repeat"]` |
 | `controls` | `style` | `"round"`: round buttons as in Glass. `"plain"`: only the icons, 21 points large in fields of 42. | `"round"` |
 | `seek` | `style` | `"bar"`: the bar with its two times. `"line"`: a thin line across the whole window, see [The flood](#the-flood). | `"bar"` |
@@ -614,7 +614,7 @@ With *Motion* set to *Calm* in the settings, the front is straight, the blocks o
 
 *Cover moves with the music* in the settings lays the cover of a `relief` flat for good, as in a pause. The covers beside it, the timeline and the lyrics go on as before. The switch is there only if the theme has a `relief`.
 
-The timeline shows the waveform of the whole song, also of songs you have never heard. For that, Oxytide loads the current song and the next one a second time in the lowest quality, about 3 MB each, measures how loud they are and throws the audio away. This happens in any view with a `timeline`, but only while you can see it:
+The timeline shows the waveform of the whole song, also of songs you have never heard. For that, Oxytide loads the current song and the next one a second time in the lowest quality, about 3 MB each, measures how loud they are and throws the audio away. This happens in any view with a `timeline`, but only while you can see it. (While songs are mixed it always happens, because Mix needs the beat of both songs.)
 
 - It starts two seconds after a song, so skipping through songs loads nothing. It also waits until the music itself is loaded well ahead, and stops as soon as the music needs the connection. A song whose file has already arrived is finished all the same.
 - Until the waveform is there, the part you have not heard is a thin line, or on *Queue* a plain block. It stays that way for songs longer than 20 minutes, and if TIDAL refuses the request.
@@ -622,7 +622,7 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 - Each song is drawn by its own loudness, so a quiet song uses the height as well as a loud one.
 - Oxytide keeps the waveforms of up to 200 songs until you quit.
 
-*Settings → Appearance → Waveform of the whole song* switches the loading off, unless *Lyrics from LRCLIB, word by word* is on. The waveform then builds up while the song plays.
+*Settings → Appearance → Waveform of the whole song* switches the loading off, unless *Lyrics from LRCLIB, word by word* is on or songs are mixed. The waveform then builds up while the song plays.
 
 #### Lyrics word by word
 

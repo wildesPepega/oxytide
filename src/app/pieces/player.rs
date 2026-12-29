@@ -158,8 +158,11 @@ impl App {
                 (self.current.is_some() && !quality.is_empty()).then(|| quality.to_uppercase())
             }
             // A jam plays without one.
-            Note::Crossfade => (self.cfg.transition == TransitionMode::Crossfade && !self.in_jam())
-                .then(|| format!("CROSSFADE {:.1} s", self.cfg.crossfade_secs)),
+            Note::Crossfade => match self.transition().mode {
+                TransitionMode::Crossfade if !self.in_jam() => Some(format!("CROSSFADE {:.1} s", self.cfg.crossfade_secs)),
+                TransitionMode::Mix if !self.in_jam() => Some("MIX".into()),
+                _ => None,
+            },
             Note::Jam => jam.map(|n| format!("{}  JAM · {n} LISTENING", icons::USERS_THREE)),
         });
         let notes: Vec<String> = notes.collect();
@@ -1051,6 +1054,8 @@ pub(super) mod tests {
         assert_eq!(status(&[Note::Quality, Note::Crossfade, Note::Jam], |_| {}), text("HI-RES LOSSLESS  ·  CROSSFADE 6.0 s"));
         assert_eq!(status(&[Note::Crossfade, Note::Quality], |_| {}), text("CROSSFADE 6.0 s  ·  HI-RES LOSSLESS"));
         assert_eq!(status(&[Note::Crossfade, Note::Jam], |_| {}), text("CROSSFADE 6.0 s"));
+        assert_eq!(status(&[Note::Crossfade, Note::Jam], |app| app.cfg.set_transition(TransitionMode::Mix)), text("MIX"));
+        assert_eq!(status(&[Note::Crossfade], |app| app.cfg.set_transition(TransitionMode::Off)), None);
         assert_eq!(status(&[Note::Quality], |app| app.current = None), None);
         assert_eq!(status(&[Note::Quality], |app| app.now_quality.clear()), None);
         let (jam, shown) = status(&[Note::Quality, Note::Crossfade, Note::Jam], App::join_silent_jam).unwrap();

@@ -27,6 +27,7 @@ use crate::theme::read::Design;
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static FREED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// How often this thread has asked for memory.
@@ -34,13 +35,18 @@ pub fn allocations() -> usize {
     ALLOCATIONS.get()
 }
 
+/// How often it has given some back.
+pub fn freed() -> usize {
+    FREED.get()
+}
+
 struct Counting;
 
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-// SAFETY: the system's allocator does it all. The counter is a plain number that needs neither memory nor
-// a destructor, so it can be used at any time in the life of a thread.
+// SAFETY: the system's allocator does it all. The counters are plain numbers that need neither memory
+// nor a destructor, so they can be used at any time in the life of a thread.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.set(ALLOCATIONS.get() + 1);
@@ -49,6 +55,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        FREED.set(FREED.get() + 1);
         // SAFETY: as the caller promises
         unsafe { System.dealloc(at, layout) }
     }

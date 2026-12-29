@@ -315,6 +315,8 @@ impl Player {
 enum Update {
     Track(Option<NowPlaying>),
     Playback(bool, f64),
+    /// Small corrections add up for a widget that counts on by itself.
+    Announce,
     Controls(Controls),
 }
 
@@ -346,6 +348,10 @@ impl Mpris {
 
     pub fn set_playback(&self, playing: bool, position: f64) {
         self.update(Update::Playback(playing, position));
+    }
+
+    pub fn announce_position(&self) {
+        self.update(Update::Announce);
     }
 
     pub fn set_controls(&self, controls: Controls) {
@@ -396,6 +402,10 @@ async fn serve(send: Send, mut updates: UnboundedReceiver<Update>) -> zbus::Resu
                 if jump {
                     Player::seeked(emitter, micros(at)).await?;
                 }
+            }
+            Update::Announce => {
+                let at = lock(&state).position_at(Instant::now());
+                Player::seeked(emitter, micros(at)).await?;
             }
             Update::Controls(controls) => {
                 let changed = lock(&state).set_controls(controls);

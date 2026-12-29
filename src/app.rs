@@ -5,6 +5,7 @@ mod eq_view;
 mod heard;
 mod jam;
 mod jam_view;
+mod mixing;
 mod pieces;
 mod refresh;
 mod saved;
@@ -13,7 +14,7 @@ mod settings_view;
 mod sight;
 mod silence;
 #[cfg(test)]
-mod test_app;
+pub(crate) mod test_app;
 mod theme_folder;
 mod theme_fonts;
 mod themes_ui;
@@ -46,6 +47,7 @@ use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
 use crate::timeline::Axis;
+use crate::transition::Transition;
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 #[cfg(test)]
 pub use pieces::covers_of_a_glide;
@@ -173,6 +175,8 @@ enum PlAction {
     Queue,
     /// Keep it for offline, or let it go.
     Download(bool),
+    /// Mix its songs, whatever the setting says.
+    Mix(bool),
     /// Add it to the library, or take it out.
     Save(bool),
     Share(ShareTarget),
@@ -202,6 +206,8 @@ struct CardState {
     shareable: bool,
     /// Whether it is kept for offline, or `None` if it cannot be.
     download: Option<bool>,
+    /// Whether its songs are mixed, or `None` if it has no say in that.
+    mix: Option<bool>,
     /// Whether it is saved to the library, or `None` if it cannot be.
     saved: Option<bool>,
     bars: [f32; VIZ_BARS],
@@ -310,6 +316,8 @@ pub struct App {
     cfg: Settings,
     net: Net,
     audio: Audio,
+    /// What `audio` was told last about the way from one song to the next.
+    told_transition: Transition,
     discord: Discord,
     /// Release types of albums found out so far (`None`: the lookup failed).
     album_meta: Lru<u64, Option<crate::presence::AlbumMeta>>,
@@ -596,6 +604,7 @@ pub struct App {
     /// How loud the songs are that were played or prepared.
     envelopes: crate::envelope::Store,
     waveforms: crate::envelope::Waveforms,
+    mixing: mixing::Mixing,
     /// Playback has enough of its streams for others to load something too, see [`AudioEv::Fed`].
     fed: bool,
     design: Arc<Design>,
@@ -727,6 +736,7 @@ impl App {
         Self {
             playlists_loading: user.is_some(),
             listenbrainz_server_input: Some(cfg.listenbrainz_server.clone()).filter(|server| server != crate::scrobble::TIDALWAVE).unwrap_or_default(),
+            told_transition: cfg.transition(),
             cfg,
             net,
             audio,
@@ -890,6 +900,7 @@ impl App {
             pulse: Pulse::default(),
             envelopes: crate::envelope::Store::default(),
             waveforms: crate::envelope::Waveforms::default(),
+            mixing: mixing::Mixing::default(),
             fed: true,
             design: glass().clone(),
             fonts: theme_fonts::ThemeFonts::new(),
@@ -1152,7 +1163,10 @@ impl App {
                 Ev::SavedUnknown => self.refresh.saved_unknown(),
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
                 Ev::Removed { uuid, track_id, occurrence } => self.removed_here(&uuid, track_id, occurrence),
-                Ev::Deleted { uuid } => self.downloads.forget(collection_kind(&uuid), &uuid),
+                Ev::Deleted { uuid } => {
+                    self.set_mixes(&uuid, false);
+                    self.downloads.forget(collection_kind(&uuid), &uuid);
+                }
                 Ev::CheckFailed { what, is_refused } => {
                     if self.refresh.check_failed(&what, is_refused) {
                         if what == refresh::PLAYLISTS {
@@ -1298,7 +1312,8 @@ impl App {
                     }
                 }
                 Ev::Lyrics { track_id, lyrics } => {
-                    if self.info_for == Some(track_id) {
+                    self.mixing.lyrics_arrived(track_id, lyrics.as_ref());
+                    if self.info_for == Some(track_id) && !self.repeats_info_of(track_id) {
                         self.tidal_lyrics_arrived(lyrics);
                     }
                 }
@@ -1308,8 +1323,10 @@ impl App {
                     }
                 }
                 Ev::Credits { track_id, groups } => {
-                    if self.info_for == Some(track_id) {
-                        self.credits = Some(groups);
+                    self.mixing.credits_arrived(track_id, groups.as_deref());
+                    let has_news = groups.is_some() || self.credits.is_none();
+                    if self.info_for == Some(track_id) && has_news && !self.repeats_info_of(track_id) {
+                        self.credits = Some(groups.unwrap_or_default());
                     }
                 }
                 Ev::Copy(text) => {
@@ -1419,11 +1436,15 @@ impl App {
                     }
                     let track_id = track.id;
                     self.loading = None;
+                    let entered = self.mixing.started(track_id).filter(|_| auto);
+                    let fade = entered.map_or(fade, |mix| fade * (1.0 - mix.takeover));
                     if auto {
                         // the engine moved on to the preloaded track by itself, at the end of the one before
                         self.stream_failures = 0;
                         self.broken = None;
-                        if let Some((idx, shuffle_pos, id)) = self.preload.take() {
+                        if self.goes_on_by_song(track_id, entered.is_some()) {
+                            self.go_on_with(&track);
+                        } else if let Some((idx, shuffle_pos, id)) = self.preload.take() {
                             if self.queue.get(idx).map(|t| t.id) == Some(id) {
                                 self.queue_index = idx;
                                 if let Some(pos) = shuffle_pos {
@@ -1523,6 +1544,7 @@ impl App {
                 }
                 AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
                 AudioEv::Fed { is_fed, ran_short } => self.supply_changed(is_fed, ran_short),
+                AudioEv::Entered { track_id } => self.entered(track_id),
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Timing { position, audible_at } => {
                     self.heard.date(position, audible_at);
@@ -1569,12 +1591,14 @@ impl App {
                 if id == track_id {
                     self.note_source(track_id, is_from_disk);
                     if let Some(track) = self.queue.get(idx).cloned() {
+                        let follow = self.first_follow(track_id);
                         self.audio.send(AudioCmd::Preload {
                             loudness: crate::audio::Loudness::from_stream(&info),
                             source: info.source,
                             codec: info.codec,
                             track: Box::new(track),
                             quality: info.audio_quality.unwrap_or_default(),
+                            follow,
                         });
                     }
                 }
@@ -2092,9 +2116,11 @@ impl App {
         self.autoplay = play;
         self.finished = false;
         self.preload = None;
+        self.mixing.left();
         self.loading = Some(track.id);
         // the old song must not play on while the new one loads
         self.audio.send(AudioCmd::Halt);
+        self.tell_transition();
         let by_hand = by == By::Hand;
         if let Some(info) = self.downloads.local(track.id) {
             self.stream_ready(track.id, info, false);
@@ -2252,6 +2278,7 @@ impl App {
     /// The next song could not be fetched ahead of time: try again in a moment, so there is no
     /// gap at the end of this one.
     fn preload_failed(&mut self, track_id: u64) {
+        self.mixing.failed(track_id);
         if self.preload.is_some_and(|(_, _, id)| id == track_id) {
             self.preload = None;
             self.preload_retry = Some(Instant::now() + Duration::from_secs(5));
@@ -2266,7 +2293,7 @@ impl App {
         }
         // the engine throws away what waits when it loads a song
         let is_loading = self.loading.is_some() && !self.in_jam();
-        if self.current.is_none() || self.finished || is_loading {
+        if self.current.is_none() || self.finished || is_loading || self.is_entering() {
             return;
         }
         let want = if self.in_jam() {
@@ -2429,6 +2456,7 @@ impl App {
             *at = pos;
         }
         self.place_at(pos);
+        self.mixing.sought();
         self.cfg.last_position = pos;
         self.dirty = true;
         self.sys_dirty = true;
@@ -3075,7 +3103,8 @@ impl App {
             next: self.peek_next().and_then(|(i, _)| self.queue.get(i)).map(overlay_brief),
         });
         let place = self.heard_position();
-        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at));
+        let speed = self.mixing.speed(place);
+        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed);
     }
 
     fn start_update_install(&mut self) {
@@ -3137,7 +3166,9 @@ impl App {
         // keep the desktop's media widgets in step with what plays
         let id = self.current.as_ref().map(|t| t.id);
         let playing = self.playing && !self.finished;
-        if self.sys_sent != Some((id, playing)) || self.sys_dirty || self.system.drifted(self.position) {
+        let has_drifted = self.system.drifted(self.position, self.mixing.is_at_own_tempo(self.position));
+        let has_settled = self.mixing.has_settled(self.position);
+        if self.sys_sent != Some((id, playing)) || self.sys_dirty || has_drifted || has_settled {
             if self.sys_sent.map(|(sent, _)| sent) != Some(id) {
                 let now = self.current.as_ref().map(|t| NowPlaying {
                     title: t.title.clone(),
@@ -3152,6 +3183,10 @@ impl App {
             self.system.set_playback(playing, self.position);
             self.sys_sent = Some((id, playing));
             self.sys_dirty = false;
+        }
+        if has_settled {
+            self.system.announce_position();
+            self.discord.send(DiscordCmd::Settled { position: self.position });
         }
         self.system.set_controls(Controls { volume: self.cfg.volume, shuffle: self.shuffle_on(), repeat: self.repeat_mode() });
     }
@@ -3413,6 +3448,7 @@ impl App {
             self.quit();
         }
         self.load_waveforms();
+        self.plan_transition();
         self.choose_lyrics();
         self.tell_lyrics();
         self.maybe_save();
@@ -3422,6 +3458,7 @@ impl App {
     pub fn finish(&mut self) {
         self.remember_position();
         self.cfg.save();
+        self.mixing.save();
     }
 
     fn touch(&mut self) {
@@ -3463,6 +3500,7 @@ impl App {
         // the network side forgets the tokens too, and drops what was asked for until now; first, so that
         // no answer on its way writes to the cache after it is cleared
         self.net.send(Cmd::Logout);
+        self.mixing.forget();
         crate::cache::clear();
         self.home.clear();
         self.home_load = HomeLoad::Waiting;
@@ -4239,6 +4277,7 @@ impl App {
             }
             PlAction::Play if self.playing_from.as_ref() == Some(&pl.uuid) => self.toggle_play(),
             PlAction::Download(false) => self.forget_collection(&pl.uuid),
+            PlAction::Mix(is_on) => self.set_mixes(&pl.uuid, is_on),
             PlAction::Save(is_saved) => self.set_saved(pl, is_saved),
             PlAction::Play | PlAction::Shuffle | PlAction::Queue | PlAction::Download(true) => self.with_tracks_of(pl, action),
             PlAction::Edit => {
@@ -4498,6 +4537,7 @@ impl App {
             saved: self.is_saved(list),
             shareable: uuid.starts_with("album:") || uuid.starts_with("artist:"),
             download: (self.downloads.signed_in() && !uuid.starts_with("artist:")).then(|| self.downloads.collection(collection_kind(uuid), uuid).is_some()),
+            mix: self.asks_for_mix(uuid),
             bars: self.viz,
         }
     }
@@ -4565,8 +4605,10 @@ impl App {
                 }
                 if !open.description.is_empty() {
                     ui.add_space(4.0);
-                    ui.set_max_width(ui.available_width().min(620.0));
-                    ui.add(egui::Label::new(RichText::new(&open.description).color(look().text_dim).size(13.0)).wrap());
+                    ui.scope(|ui| {
+                        ui.set_max_width(ui.available_width().min(620.0));
+                        ui.add(egui::Label::new(RichText::new(&open.description).color(look().text_dim).size(13.0)).wrap());
+                    });
                 }
                 ui.add_space(6.0);
                 let count = if rows.len() == open.tracks.len() { format!("{} tracks", open.tracks.len()) } else { format!("{} of {} tracks", rows.len(), open.tracks.len()) };
@@ -4578,6 +4620,12 @@ impl App {
                     }
                     if !rows.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
                         self.shuffle_tracks(shown(), Some(open.uuid.clone()));
+                    }
+                    if let Some(is_on) = self.asks_for_mix(&open.uuid) {
+                        let help = "Songs change like in a DJ set while this list plays: on the beat where the tempo allows it. For that, Oxytide loads a small version of each song (about 3 MB).";
+                        if ui::toggle_button(ui, icons::VINYL_RECORD, if is_on { "Mix: on" } else { "Mix: off" }, is_on).on_hover_text(help).clicked() {
+                            self.set_mixes(&open.uuid, !is_on);
+                        }
                     }
                     let list = open.as_playlist();
                     if let Some(is_saved) = self.is_saved(&list) {
@@ -6810,6 +6858,11 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
     entry(icons::SHUFFLE, "Shuffle", PlAction::Shuffle);
     entry(icons::PLUS, "Add to queue", PlAction::Queue);
     entry(icons::FOLDER_OPEN, "Open", PlAction::Open);
+    match st.mix {
+        Some(true) => entry(icons::VINYL_RECORD, "Turn Mix off", PlAction::Mix(false)),
+        Some(false) => entry(icons::VINYL_RECORD, "Turn Mix on", PlAction::Mix(true)),
+        None => {}
+    }
     match st.saved {
         Some(true) => entry(icons::HEART, "Remove from library", PlAction::Save(false)),
         Some(false) => entry(icons::HEART, "Add to library", PlAction::Save(true)),
@@ -8872,6 +8925,30 @@ mod tests {
 
         test.app.list_filter = "no such song".into();
         assert!(!test.frame(vec![]).contains("Shuffle"));
+    }
+
+    #[test]
+    fn the_page_of_a_playlist_has_a_switch_for_mix() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.open_songs(12);
+        for (label, expected) in [("Mix: off", vec!["Morning"]), ("Mix: on", vec![])] {
+            let button = test.frame(vec![]).texts(label)[0].center();
+            test.click(button);
+            assert_eq!(test.app.cfg.mix_lists, expected);
+        }
+        test.app.set_mixes("Morning", true);
+        test.app.delete_playlist("Morning".into());
+        assert_eq!(test.app.cfg.mix_lists, ["Morning"], "TIDAL can still refuse it");
+        test.events.send(Ev::Deleted { uuid: "Morning".into() }).unwrap();
+        test.frame(vec![]);
+        assert!(test.app.cfg.mix_lists.is_empty(), "nothing is left of a deleted playlist");
+
+        test.open_songs(12);
+        test.app.cfg.set_transition(crate::transition::TransitionMode::Mix);
+        assert!(!test.frame(vec![]).contains("Mix: "), "everything is mixed anyway");
+        test.app.cfg.set_transition(crate::transition::TransitionMode::Off);
+        test.app.open_playlist.as_mut().unwrap().uuid = "album:5".into();
+        assert!(!test.frame(vec![]).contains("Mix: "), "an album");
     }
 
     #[test]

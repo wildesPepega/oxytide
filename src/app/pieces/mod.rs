@@ -64,6 +64,8 @@ pub use shrink::Shrink;
 pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
+#[cfg(test)]
+pub use waveforms::tests as waveform_tests;
 pub use wall::{Pointed, Wall};
 pub(super) use wall::WallKind;
 pub use words::{word_lyrics_switch, Reader};

@@ -940,6 +940,34 @@ pub mod tests {
     }
 
     #[test]
+    fn a_mix_glides_forward_over_the_parts_that_are_left_out() {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (_asked, events) = listen(&mut test);
+        (test.app.position, test.app.playing) = (184.0, true);
+        frames(&mut test, 200);
+        // how far the playhead is from the beginning of the next song
+        let away = |test: &TestApp| {
+            let scene = scene(test);
+            let next = scene.axis.spans.iter().find(|span| span.id == 3).unwrap();
+            playhead(test) - scene.reach(&test.app.stage.view, next).min
+        };
+        let mut before = away(&test);
+        test.app.preload = Some((2, None, 3));
+        let mut event = started(3);
+        if let AudioEv::Started { start, .. } = &mut event {
+            *start = 21.5;
+        }
+        events.send(event).unwrap();
+        for n in 0..200 {
+            test.frame(vec![]);
+            let now = away(&test);
+            assert!((-0.5..150.0).contains(&(now - before)), "frame {n}: from {before} to {now}");
+            before = now;
+        }
+        assert!((at(&test, 21.5).x - playhead(&test)).abs() < 12.0, "it is there: {}", at(&test, 21.5).x);
+    }
+
+    #[test]
     fn escape_ends_a_drag_without_seeking() {
         let mut test = on(Some(Level::Song), VIEW);
         let (asked, _events) = listen(&mut test);

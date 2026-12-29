@@ -159,6 +159,9 @@ fn catalog() -> &'static Catalog {
                             image_id: None,
                             explicit: Some(track_id.is_multiple_of(7)),
                             url: None,
+                            bpm: None,
+                            key: None,
+                            key_scale: None,
                         }
                     })
                     .collect();
@@ -453,7 +456,7 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
             }
             Cmd::LoadTrackInfo { track_id } => {
                 let _ = ev.send(Ev::Lyrics { track_id, lyrics: Some(lyrics()) });
-                let _ = ev.send(Ev::Credits { track_id, groups: credits() });
+                let _ = ev.send(Ev::Credits { track_id, groups: Some(credits()) });
             }
             Cmd::WordLyrics { track_id, .. } => {
                 let file = std::env::var_os("OXYTIDE_DEMO_LRCLIB");
@@ -481,13 +484,10 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 }
             }
             // a local test stream (`OXYTIDE_DEMO_STREAM=http://127.0.0.1:…/file.flac`), to try
-            // playback without an account; several (separated by spaces) take turns
+            // playback without an account; several (separated by commas or spaces) take turns
             Cmd::ResolveTrack { track_id, preload, .. } => {
-                static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 let urls = std::env::var("OXYTIDE_DEMO_STREAM").unwrap_or_default();
-                let urls: Vec<&str> = urls.split_whitespace().collect();
-                let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Some(url) = urls.get(turn % urls.len().max(1)).map(|u| (*u).to_string()) {
+                if let Some(url) = stream_of(track_id, &urls, &mut STREAMED.lock().unwrap()).map(str::to_string) {
                     log::info!("demo stream for {track_id} (preload {preload})");
                     let info = crate::model::StreamInfo {
                         source: crate::manifest::Source::File(url),
@@ -504,7 +504,8 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
             // server can tell the two apart
             Cmd::ResolveEnvelope { track_id } => {
                 let [waveform, stream] = ["OXYTIDE_DEMO_WAVEFORM_STREAM", "OXYTIDE_DEMO_STREAM"].map(|name| std::env::var(name).ok());
-                if let Some(url) = waveform_stream(waveform.as_deref(), stream.as_deref()) {
+                let urls = waveform.or(stream).unwrap_or_default();
+                if let Some(url) = stream_of(track_id, &urls, &mut STREAMED.lock().unwrap()) {
                     let source = crate::manifest::Source::File(url.to_string());
                     let info = crate::model::StreamInfo { source, audio_quality: Some("LOW".into()), ..Default::default() };
                     let _ = ev.send(Ev::EnvelopeStream { track_id, info });
@@ -515,9 +516,17 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
     }
 }
 
-/// The first address of the first of the two variables that is set.
-fn waveform_stream<'a>(waveform: Option<&'a str>, stream: Option<&'a str>) -> Option<&'a str> {
-    waveform.or(stream)?.split_whitespace().next()
+/// The songs that have an address, in the order in which they got it.
+static STREAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// The address of a song among several: they take turns, and a song keeps the one it got.
+fn stream_of<'a>(song: u64, urls: &'a str, songs: &mut Vec<u64>) -> Option<&'a str> {
+    let urls: Vec<&str> = urls.split([',', ' ']).filter(|url| !url.is_empty()).collect();
+    let turn = songs.iter().position(|known| *known == song).unwrap_or_else(|| {
+        songs.push(song);
+        songs.len() - 1
+    });
+    urls.get(turn % urls.len().max(1)).copied()
 }
 
 // -------------------------------------------------------------------- music
@@ -684,10 +693,13 @@ mod tests {
     }
 
     #[test]
-    fn a_waveform_has_a_test_stream_of_its_own() {
-        assert_eq!(waveform_stream(Some("w"), Some("a b")), Some("w"));
-        assert_eq!(waveform_stream(None, Some("a b")), Some("a"));
-        assert_eq!(waveform_stream(None, None), None);
+    fn songs_take_turns_with_the_test_streams_and_keep_theirs() {
+        for urls in ["a,b", "a b", " a, b "] {
+            let mut songs = Vec::new();
+            let mut turn = |song| stream_of(song, urls, &mut songs).map(str::to_owned);
+            assert_eq!([7, 8, 9, 8, 7].map(&mut turn), ["a", "b", "a", "b", "a"].map(|url| Some(url.to_owned())), "{urls}");
+        }
+        assert_eq!(stream_of(7, "", &mut Vec::new()), None);
     }
 
     #[test]

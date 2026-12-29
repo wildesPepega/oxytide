@@ -191,7 +191,6 @@ fn normalised(mut flux: Vec<f32>) -> Vec<f32> {
 pub struct Curve(Vec<f32>);
 
 impl Curve {
-    #[cfg(test)]
     pub fn values(&self) -> &[f32] {
         &self.0
     }
@@ -231,7 +230,7 @@ impl Curve {
     }
 
     /// The curve at a place counted in values, linear between two of them and 0 outside.
-    fn at(&self, place: f64) -> f64 {
+    pub fn at(&self, place: f64) -> f64 {
         let Some(last) = self.0.len().checked_sub(1) else { return 0.0 };
         if !(0.0..=last as f64).contains(&place) {
             return 0.0;

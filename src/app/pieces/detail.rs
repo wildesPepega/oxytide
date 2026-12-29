@@ -12,7 +12,6 @@ use super::{corner, Drawer, Reader, Want};
 use crate::app::{paint_cover_r, App, NowTab, COVER_NOW};
 use crate::lyrics::{fronts, paint_sung, UNSUNG};
 use crate::model::{Artist, Track};
-use crate::net::Cmd;
 use crate::theme::layout::Align;
 use crate::theme::look;
 use crate::theme::parts::{Element, Options, Piece, TabsStyle};
@@ -136,7 +135,7 @@ impl App {
             self.lyrics_view.clear();
             self.drawer_lyrics.clear();
             if let Some(track_id) = id {
-                self.net.send(Cmd::LoadTrackInfo { track_id });
+                self.load_info_of(track_id);
             }
         }
     }
@@ -261,6 +260,7 @@ impl App {
             return place;
         }
         self.heard.follow(self.position);
+        self.heard.runs_at(self.mixing.speed(self.position));
         self.heard.step(self.frame_at, self.runs())
     }
 

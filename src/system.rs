@@ -94,6 +94,8 @@ pub struct System {
     controls: Option<Controls>,
     /// The desktop has asked for other controls and shows them already, whether the app follows or not.
     controls_asked: bool,
+    #[cfg(test)]
+    pub announced: Vec<f64>,
 }
 
 impl System {
@@ -113,6 +115,8 @@ impl System {
             playback_at: Instant::now(),
             controls: None,
             controls_asked: false,
+            #[cfg(test)]
+            announced: Vec::new(),
         }
     }
 
@@ -182,11 +186,25 @@ impl System {
         self.push_controls();
     }
 
-    /// Is the song somewhere else than the desktop believes (a restart, a stall while loading)?
-    pub fn drifted(&self, position: f64) -> bool {
+    /// Is the song somewhere else than the desktop believes (a restart, a stall while loading, another tempo)?
+    pub fn drifted(&self, position: f64, is_at_own_tempo: bool) -> bool {
         let Some((playing, sent)) = self.playback else { return false };
         let expected = if playing { sent + self.playback_at.elapsed().as_secs_f64() } else { sent };
-        (position - expected).abs() > 1.5
+        (position - expected).abs() > if is_at_own_tempo { 1.5 } else { 0.3 }
+    }
+
+    /// Tells the last position to those too who only hear of jumps.
+    pub fn announce_position(&mut self) {
+        #[cfg(test)]
+        self.announced.extend(self.playback.map(|(_, position)| position));
+        if let Some(media) = self.media.as_mut() {
+            media.announce_position();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn playback(&self) -> Option<(bool, f64)> {
+        self.playback
     }
 
     /// Show or remove the tray icon.
@@ -254,6 +272,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_song_at_another_tempo_is_corrected_sooner() {
+        let mut system = System::new();
+        system.set_playback(false, 10.0);
+        for (position, own_tempo, another) in [(10.2, false, false), (10.4, false, true), (11.4, false, true), (11.6, true, true)] {
+            assert_eq!([true, false].map(|is_at_own_tempo| system.drifted(position, is_at_own_tempo)), [own_tempo, another], "{position}");
+        }
+    }
+
+    #[test]
     fn a_wish_the_app_does_not_follow_is_answered() {
         let mut system = System::new();
         let controls = Controls { volume: 1.0, shuffle: false, repeat: RepeatMode::Off };
@@ -312,6 +339,10 @@ mod media {
 
         pub fn set_playback(&mut self, _loaded: bool, playing: bool, position: f64) {
             self.0.set_playback(playing, position);
+        }
+
+        pub fn announce_position(&mut self) {
+            self.0.announce_position();
         }
 
         pub fn set_controls(&mut self, controls: Controls) {
@@ -385,6 +416,10 @@ mod media {
             }
         }
 
+        // `set_playback` has told these systems
+        #[allow(clippy::unused_self, reason = "like on Linux")]
+        pub fn announce_position(&mut self) {}
+
         // these systems have no such controls for an app
         #[allow(clippy::unused_self, reason = "like on Linux")]
         pub fn set_controls(&mut self, _controls: Controls) {}
@@ -405,6 +440,8 @@ mod media {
         pub fn set_track(&mut self, _now: Option<NowPlaying>) {}
 
         pub fn set_playback(&mut self, _loaded: bool, _playing: bool, _position: f64) {}
+
+        pub fn announce_position(&mut self) {}
 
         pub fn set_controls(&mut self, _controls: Controls) {}
     }

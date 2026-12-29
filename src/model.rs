@@ -1,6 +1,7 @@
 //! Data model shared between the TIDAL API client, the network worker and the UI.
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// A single playable track.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -29,6 +30,21 @@ pub struct Track {
     pub explicit: Option<bool>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tempo_or_none")]
+    pub bpm: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_none")]
+    pub key_scale: Option<String>,
+}
+
+/// A value of another kind than expected is as good as none: it must not cost the track.
+fn or_none<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).ok())
+}
+
+fn tempo_or_none<'de, D: Deserializer<'de>>(from: D) -> Result<Option<f32>, D::Error> {
+    Ok(or_none(from)?.filter(|bpm: &f32| bpm.is_finite() && *bpm > 0.0))
 }
 
 impl Track {
@@ -510,6 +526,34 @@ impl Rewind {
         let mut list: Vec<(Artist, u64)> = by_id.into_values().collect();
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
         list
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+
+    #[test]
+    fn tempo_and_key_are_read_and_kept() {
+        let track: Track = serde_json::from_str(r#"{"id":1,"bpm":111,"key":"D","keyScale":"MAJOR"}"#).unwrap();
+        assert_eq!((track.bpm, track.key.as_deref(), track.key_scale.as_deref()), (Some(111.0), Some("D"), Some("MAJOR")));
+        let back: Track = serde_json::from_str(&serde_json::to_string(&track).unwrap()).unwrap();
+        assert_eq!((back.bpm, back.key.as_deref(), back.key_scale.as_deref()), (Some(111.0), Some("D"), Some("MAJOR")));
+    }
+
+    #[test]
+    fn a_track_without_tempo_and_key_is_written_as_before() {
+        let before = r#"{"id":1,"title":"","duration":0,"artist":null,"artists":null,"album":null,"audioQuality":null,"trackNumber":null,"imageId":null,"explicit":null,"url":null}"#;
+        let track: Track = serde_json::from_str(before).unwrap();
+        assert_eq!(serde_json::to_string(&track).unwrap(), before);
+    }
+
+    #[test]
+    fn a_tempo_or_key_of_another_kind_does_not_cost_the_track() {
+        for odd in [r#""bpm":"fast""#, r#""bpm":null"#, r#""bpm":0"#, r#""bpm":1e300"#, r#""key":7"#, r#""keyScale":[1]"#] {
+            let track: Track = serde_json::from_str(&format!(r#"{{"id":1,{odd}}}"#)).unwrap_or_else(|e| panic!("{odd}: {e}"));
+            assert_eq!((track.id, track.bpm, track.key, track.key_scale), (1, None, None, None), "{odd}");
+        }
     }
 }
 

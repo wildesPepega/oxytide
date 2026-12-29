@@ -25,6 +25,7 @@ mod activation;
 mod animcover;
 mod app;
 mod audio;
+mod beat;
 mod cache;
 mod cleanup;
 mod config;
