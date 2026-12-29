@@ -214,6 +214,7 @@ impl App {
 
     pub(super) fn set_mixes(&mut self, list: &str, is_on: bool) {
         self.cfg.set_mixes(list, is_on);
+        self.tell_transition();
         self.touch();
     }
 
@@ -721,8 +722,9 @@ mod tests {
             assert_eq!(evening.follow(), "as set", "{global:?}: another list is mixed");
             assert!(settings(&evening).is_empty(), "{global:?}");
             evening.test.app.set_mixes("Evening", true);
+            assert_eq!(settings(&evening), [TransitionMode::Mix], "{global:?}: before the next song can arrive");
             assert_eq!(evening.follow(), "Rise at 174", "{global:?}");
-            assert_eq!(settings(&evening), [TransitionMode::Mix], "{global:?}");
+            assert!(settings(&evening).is_empty(), "{global:?}");
             assert!(evening.test.app.cfg.transition().mode == global && evening.test.app.dirty, "{global:?}");
 
             evening.test.app.playing_from = None;

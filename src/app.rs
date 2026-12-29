@@ -1124,7 +1124,10 @@ impl App {
                 }
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
                 Ev::Removed { uuid, track_id, occurrence } => self.removed_here(&uuid, track_id, occurrence),
-                Ev::Deleted { uuid } => self.downloads.forget(collection_kind(&uuid), &uuid),
+                Ev::Deleted { uuid } => {
+                    self.set_mixes(&uuid, false);
+                    self.downloads.forget(collection_kind(&uuid), &uuid);
+                }
                 Ev::CheckFailed { what, is_refused } => {
                     if self.refresh.check_failed(&what, is_refused) {
                         if what == refresh::PLAYLISTS {
@@ -4466,7 +4469,6 @@ impl App {
 
     fn delete_playlist(&mut self, uuid: String) {
         self.playlists.retain(|p| p.uuid != uuid);
-        self.set_mixes(&uuid, false);
         self.take_pending(&uuid);
         if self.open_playlist.as_ref().is_some_and(|o| o.uuid == uuid) {
             self.open_playlist = None;
@@ -8873,6 +8875,9 @@ mod tests {
         }
         test.app.set_mixes("Morning", true);
         test.app.delete_playlist("Morning".into());
+        assert_eq!(test.app.cfg.mix_lists, ["Morning"], "TIDAL can still refuse it");
+        test.events.send(Ev::Deleted { uuid: "Morning".into() }).unwrap();
+        test.frame(vec![]);
         assert!(test.app.cfg.mix_lists.is_empty(), "nothing is left of a deleted playlist");
 
         test.open_songs(12);
