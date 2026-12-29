@@ -232,7 +232,7 @@ impl Known {
         let there: HashSet<&ItemId> = listed.iter().collect();
         // (an entry that is in it twice: the list changed between two of its pages)
         let is_mixed = there.len() < listed.len();
-        let missing: Vec<ItemId> = self.order.as_ref().unwrap_or(&self.added).iter().filter(|id| !there.contains(id)).cloned().collect();
+        let mut missing: Vec<ItemId> = self.order.as_ref().unwrap_or(&self.added).iter().filter(|id| !there.contains(id)).cloned().collect();
         let print = print(&listed);
         if self.past.contains(&print) {
             if let Some(order) = &self.order {
@@ -250,10 +250,12 @@ impl Known {
         if is_mixed {
             return (tracks, Some(missing));
         }
-        // a song can also be missing where two pages of different states meet
-        let is_believed = missing.is_empty() || self.last_new == Some(print) && self.added.iter().all(|id| there.contains(id));
-        self.last_new = Some(print);
-        if !is_believed {
+        // A song can also be missing where two pages of different states meet. The second time, only those that were
+        // added here are waited for.
+        if self.last_new.replace(print) == Some(print) {
+            missing.retain(|id| self.added.contains(id));
+        }
+        if !missing.is_empty() {
             // what is new in it counts all the same
             self.order = self.order.take().map(|order| merge(ids(&tracks), &order, |id| Some(id), &missing));
             return (tracks, Some(missing));
@@ -355,6 +357,27 @@ mod tests {
             changes.note("p", &ids(moved), |known| known.shift(&ids("a b"), Some(&"c".into())));
             assert_eq!(shown(&changes, "a b c n"), part("a b c n"), "moved and back");
         }
+    }
+
+    /// What a page has after TIDAL has listed the same a few times.
+    fn left(changes: &OwnChanges, names: &str, page: &str) -> String {
+        let read = |page: Vec<Track>, _| {
+            let (tracks, missing) = changes.fit("p", listed(names));
+            keep_shown(tracks, &page, &missing.unwrap_or_default())
+        };
+        (0..3).fold(listed(page), read).iter().filter_map(|track| track.item_id.as_deref()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn songs_removed_elsewhere_go_although_an_added_one_is_missing() {
+        assert_eq!(left(&without_x(), "a", "a b c x"), "a x");
+    }
+
+    #[test]
+    fn a_song_that_comes_and_goes_elsewhere_does_not_stay() {
+        let changes = without_x();
+        assert_eq!(left(&changes, "a b c n", "a b c x"), "a b c x n");
+        assert_eq!(left(&changes, "a b c", "a b c x n"), "a b c x");
     }
 
     #[test]
