@@ -1548,6 +1548,7 @@ impl App {
                 AudioEv::Envelope { track_id, from, values } => self.envelopes.put(track_id, from, &values),
                 AudioEv::Fed { is_fed, ran_short } => self.supply_changed(is_fed, ran_short),
                 AudioEv::Entered { track_id } => self.entered(track_id),
+                AudioEv::Audition(_) => {}
                 AudioEv::PreloadFailed { track_id } => self.preload_failed(track_id),
                 AudioEv::Timing { position, audible_at } => {
                     self.heard.date(position, audible_at);
