@@ -92,8 +92,11 @@ impl Heard {
         // the time does so twice.
         let estimate = last.filter(|last| !last.is_dated && last.position != position).map(|_| now + USUAL_DELAY);
         let at = date.or(estimate).map(|at| self.starts.map_or(at, |starts| at.max(starts)));
+        // An output that rests for a while says the same again, with the same date. The first report whose date has
+        // passed is not enough: some outputs tell the time inexactly.
+        let is_over = at.is_some_and(|at| at <= now);
         let is_later = |last: &Report| last.at.is_none_or(|before| at.is_none_or(|at| at > before));
-        let stands = last.is_some_and(|last| last.position == position && is_later(&last));
+        let stands = last.is_some_and(|last| last.position == position && (is_over || is_later(&last)));
         self.is_running &= !stands;
         if let Some(heard) = self.report.filter(|last| last.stands && !stands).and_then(|last| last.heard(now, 1.0 + self.faster)) {
             self.from = self.from.max(heard);
@@ -152,6 +155,8 @@ mod tests {
         latency: f64,
         buffer: f64,
         is_dated: bool,
+        /// The output asks for no buffer before that.
+        rests_until: f64,
         /// Whether there is sound to fill the buffers with.
         is_fed: bool,
         runs: bool,
@@ -165,7 +170,7 @@ mod tests {
             let mut heard = Heard::default();
             heard.follow(position);
             let start = Instant::now() + Duration::from_secs(10);
-            Self { heard, start, now: 0.0, position, filled_at: 0.0, next_report: 0.0, latency: LATENCY, buffer: BUFFER, is_dated: true, is_fed: true, runs: true, gap: 1.0 / 240.0, speed: 1.0 }
+            Self { heard, start, now: 0.0, position, filled_at: 0.0, next_report: 0.0, latency: LATENCY, buffer: BUFFER, is_dated: true, rests_until: 0.0, is_fed: true, runs: true, gap: 1.0 / 240.0, speed: 1.0 }
         }
 
         fn instant(&self, at: f64) -> Instant {
@@ -178,6 +183,11 @@ mod tests {
             let mut frames = Vec::new();
             while self.now < end {
                 self.now += self.gap;
+                if self.now < self.rests_until {
+                    // what it has is played, and what comes next is heard after the rest
+                    self.rest(&mut frames);
+                    continue;
+                }
                 while self.filled_at + self.buffer <= self.now {
                     self.filled_at += self.buffer;
                     if self.is_fed && self.runs {
@@ -200,6 +210,20 @@ mod tests {
             frames
         }
 
+        /// A frame while the output asks for nothing: the engine says the same again.
+        fn rest(&mut self, frames: &mut Vec<[f64; 3]>) {
+            let ends_at = self.filled_at + self.latency + self.buffer;
+            if self.now >= self.next_report {
+                self.next_report = self.now + 0.2;
+                self.heard.date(self.position, self.instant(ends_at));
+                self.heard.report(self.position, self.instant(self.now));
+            }
+            let shown = self.heard.step(self.instant(self.now), self.runs);
+            frames.push([self.now, shown, self.position - (ends_at - self.now).max(0.0)]);
+            if self.now + self.gap >= self.rests_until {
+                self.filled_at = self.now;
+            }
+        }
     }
 
     /// By how many seconds the shown time moves more than the real one, from frame to frame.
@@ -362,6 +386,27 @@ mod tests {
             let fed = player.play(3.0);
             never_goes_back(&[&dry[..], &fed[..]].concat());
             assert!(off(&fed[480..]) < 3e-3, "{latency}: {}", off(&fed[480..]));
+        }
+    }
+
+    #[test]
+    fn an_output_that_rests_after_the_first_buffers_takes_nothing_back() {
+        for (before, latency) in [(3.0 * BUFFER, LATENCY), (3.0 * BUFFER, 0.0), (2.0, LATENCY), (2.0, LONG_LATENCY)] {
+            for rest in [0.5, 0.9, 1.2, 1.6] {
+                let mut player = Player { latency, ..Player::at(100.0) };
+                let mut frames = player.play(before);
+                player.rests_until = player.now + latency + rest;
+                frames.extend(player.play(6.0));
+                never_goes_back(&frames);
+                // what was heard before the silence stays heard
+                let ahead = frames.iter().scan(100.0f64, |most, [_, shown, heard]| {
+                    *most = most.max(*heard);
+                    Some(shown - *most)
+                });
+                let ahead = ahead.fold(0.0, f64::max);
+                assert!(ahead < JUMP, "{latency}, {rest}: {ahead} s ahead of the sound");
+                assert!(off(&frames[frames.len() - 240..]) < 5e-3, "{latency}, {rest}: {}", off(&frames[frames.len() - 240..]));
+            }
         }
     }
 
