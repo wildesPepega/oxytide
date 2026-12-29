@@ -157,6 +157,7 @@ impl App {
     }
 
     fn go_back_to(&mut self, queue: SavedQueue, plays: bool) {
+        self.end_listening();
         self.forget_pending_music();
         // an answer that is still on its way belongs to the queue that goes
         self.radio_for = None;
