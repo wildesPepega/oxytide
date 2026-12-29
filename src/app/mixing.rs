@@ -168,6 +168,22 @@ impl Mixing {
         (self.entered, self.replaced, self.came_in, self.is_unsure) = (None, None, None, true);
     }
 
+    /// The engine drops a mix that has begun, and one that a seek takes to less than a second before it, or past it.
+    pub fn seeks(&mut self, to: f64) {
+        let has_entered = self.entered.is_some();
+        if let Some((_, follow)) = &mut self.told {
+            if matches!(follow, Follow::Mix(mix) if has_entered || to + 1.0 >= mix.leave) {
+                *follow = Follow::Gapless;
+            }
+        }
+        self.sought();
+    }
+
+    /// The engine was told to forget the next song. `replaced` keeps it: the mixer may have begun with it.
+    pub fn unqueued(&mut self) {
+        self.replaced = self.told.take().or(self.replaced);
+    }
+
     /// The current song gives way to one that has to be loaded.
     pub fn left(&mut self) {
         (self.entered, self.replaced, self.came_in, self.told) = (None, None, None, None);

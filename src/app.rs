@@ -2315,6 +2315,7 @@ impl App {
         }
         if self.preload.take().is_some() {
             self.audio.send(AudioCmd::ClearPreload);
+            self.mixing.unqueued();
         }
         // don't fetch while the user is still skipping through tracks
         let remaining = self.duration - self.position;
@@ -2460,7 +2461,7 @@ impl App {
             *at = pos;
         }
         self.place_at(pos);
-        self.mixing.sought();
+        self.mixing.seeks(pos);
         self.cfg.last_position = pos;
         self.dirty = true;
         self.sys_dirty = true;
