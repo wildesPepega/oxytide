@@ -205,6 +205,16 @@ impl Mixing {
         self.clear_shapes();
         *self = Self::default();
     }
+
+    /// The next song and the transition into it. `place`: where the current song is.
+    pub fn joint(&self, place: f64) -> Option<(u64, Mix)> {
+        let told = || match self.told? {
+            // after a seek the engine may have dropped the mix without a word: past its place the new song would sound
+            (song, Follow::Mix(mix)) if !self.is_unsure || place <= mix.leave + 1.0 => Some((song, mix)),
+            _ => None,
+        };
+        self.entered.or_else(told)
+    }
 }
 
 impl App {
