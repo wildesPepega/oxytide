@@ -120,14 +120,28 @@ impl Draft {
         if !rooms.iter().all(|(from, to)| from <= to) {
             return;
         }
-        for (side, (shape, room)) in [Deck::Old, Deck::New].into_iter().zip(shapes.iter().zip(rooms)) {
-            let now = anchor(&mix, side);
-            // an automatic transition can lie outside of the limits in the other song too
-            if side == deck || !is_in(room, now) {
-                let (second, is_free) = if side == deck { (second, is_free) } else { (now, false) };
-                let beats = shape.grid.filter(|_| !is_free).map(Beats::from);
-                put(&mut mix, side, landed(beats, room, second, now));
-            }
+        let land = |mix: &mut Mix, side: Deck, second: f64, is_free: bool| {
+            let (shape, room) = match side {
+                Deck::Old => (&shapes[0], rooms[0]),
+                Deck::New => (&shapes[1], rooms[1]),
+            };
+            let beats = shape.grid.filter(|_| !is_free).map(Beats::from);
+            put(mix, side, landed(beats, room, second, anchor(mix, side)));
+        };
+        let (other, other_room) = match deck {
+            Deck::Old => (Deck::New, rooms[1]),
+            Deck::New => (Deck::Old, rooms[0]),
+        };
+        let was_together = is_together(&shapes, &mix);
+        land(&mut mix, deck, second, is_free);
+        // An automatic transition can lie outside of the limits in the other song too. Or its last bar is cut short by the
+        // end of the file, and both songs are beside their beats.
+        let now = anchor(&mix, other);
+        if !is_in(other_room, now) || was_together && !is_free && !is_together(&shapes, &mix) {
+            land(&mut mix, other, now, false);
+        }
+        if was_together && !is_free && !is_together(&shapes, &mix) {
+            return;
         }
         self.mix = mix;
         self.is_auto = false;
@@ -237,15 +251,23 @@ impl Draft {
         }
         let was_matched = self.mix.tempo != Tempo::SAME;
         let [old_beats, new_beats] = shapes.map(|shape| shape.grid.map(Beats::from));
-        if !is_in(old_room, end) {
-            let kept = on_the_beat.filter(|_| was_matched && is_in(new_room, reached));
-            let beats = kept.map(|(speed, old, new)| Beats::on(&new, reached, &old, 1.0 / speed));
-            end = landed(beats.or(old_beats), old_room, end, end);
-        }
-        if let Some((speed, old, new)) = on_the_beat.filter(|_| !was_matched || !is_in(new_room, reached)) {
-            reached = Beats::on(&old, end, &new, speed).nearest(new_room, reached).ok_or(Refused::NoRoom)?;
-        } else if !is_in(new_room, reached) {
-            reached = landed(new_beats, new_room, reached, reached);
+        if let Some((speed, old, new)) = on_the_beat {
+            let has_room = is_in(new_room, reached);
+            // from one tempo each to one for both, the old song goes to a beat of its own, or the next slide to a beat would
+            // take the two apart
+            if !was_matched || !is_in(old_room, end) {
+                let beats = if was_matched && has_room { Beats::on(&new, reached, &old, 1.0 / speed) } else { Beats::from(old) };
+                end = beats.nearest(old_room, end).ok_or(Refused::NoRoom)?;
+            }
+            if !was_matched || !has_room {
+                reached = Beats::on(&old, end, &new, speed).nearest(new_room, reached).ok_or(Refused::NoRoom)?;
+            }
+        } else {
+            for (anchor, room, beats) in [(&mut end, old_room, old_beats), (&mut reached, new_room, new_beats)] {
+                if !is_in(room, *anchor) {
+                    *anchor = landed(beats, room, *anchor, *anchor);
+                }
+            }
         }
         put(&mut mix, Deck::Old, end);
         put(&mut mix, Deck::New, reached);
@@ -296,6 +318,14 @@ fn is_in((from, to): (f64, f64), anchor: f64) -> bool {
     (from - ROUNDING..=to + ROUNDING).contains(&anchor)
 }
 
+/// Whether the tempo is matched and the beats lie on each other, within 1 ms.
+fn is_together(shapes: &[Shape; 2], mix: &Mix) -> bool {
+    let Some((old, new)) = shapes[0].grid.zip(shapes[1].grid).filter(|_| mix.tempo != Tempo::SAME) else { return false };
+    let Beats { one, apart } = Beats::on(&old, anchor(mix, Deck::Old), &new, mix.tempo.speed);
+    let beats = (anchor(mix, Deck::New) - one) / apart;
+    (beats - beats.round()).abs() * apart < 0.001
+}
+
 /// Places that lie `apart` seconds from each other. One of them is `one`.
 #[derive(Clone, Copy)]
 struct Beats {
@@ -339,9 +369,13 @@ fn landed(beats: Option<Beats>, room: (f64, f64), second: f64, now: f64) -> f64 
 /// The shape with a bar beginning on the beat nearest to `first`. Unchanged without a grid, or if its beat is more than 1 %
 /// away from `beat`.
 pub fn with_first(shape: Shape, first: f64, beat: f64) -> Shape {
-    let fits = |grid: &Grid| beat > 0.0 && first.is_finite() && (grid.beat - beat).abs() <= 0.01 * beat;
+    let fits = |grid: &Grid| beat > 0.0 && (grid.beat - beat).abs() <= 0.01 * beat;
     let Some(mut grid) = shape.grid.filter(fits) else { return shape };
-    grid.first += ((first - grid.first) / grid.beat).round().rem_euclid(4.0) * grid.beat;
+    let beats = ((first - grid.first) / grid.beat).round();
+    if !beats.is_finite() {
+        return shape;
+    }
+    grid.first += beats.rem_euclid(4.0) * grid.beat;
     let bar = 4.0 * grid.beat;
     if grid.first >= bar - ROUNDING {
         grid.first = (grid.first - bar).max(0.0);
@@ -458,7 +492,9 @@ mod tests {
         let before = anchors(&draft);
         assert!(draft.last(&pair, 4));
         let mix = draft.mix;
-        assert_eq!((mix.kind, draft.anchor(Deck::Old)), (Kind::Fade, before[0]));
+        assert_eq!(mix.kind, Kind::Fade);
+        // the old song goes to its nearest beat, half a beat away at most
+        assert!((before[0] - draft.anchor(Deck::Old)).abs() <= 0.25 && off(&old, draft.anchor(Deck::Old), 1.0) < 1e-6);
         assert!((draft.anchor(Deck::New) - before[1]).abs() <= 60.0 / 126.0 / 2.0 + 1e-9);
         let phase = |shape: &Shape, time: f64| (time - shape.grid.unwrap().first) / shape.grid.unwrap().beat;
         for heard in [0.0, mix.length] {
@@ -558,6 +594,116 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn beats_stay_on_each_other_until_alt_takes_them_apart() {
+        let old = Shape { seconds: 239.13, loud_to: 200.0, ..song(120.0, 0.0) };
+        let new = Shape { sound_from: 9.3, loud_from: 9.3, ..song(126.0, 0.0) };
+        // its last bar ends 138 ms after the file
+        let cut = Shape { seconds: FIRST + 229.862, loud_to: FIRST + 229.862, ..song(120.0, 0.0) };
+        let early = song(126.0, 10.0);
+        for (old, new, beats) in [(&old, &new, [0.5, 60.0 / 126.0]), (&cut, &early, [0.5, 60.0 / 126.0])] {
+            let pair = pair(old, new);
+            let auto = Draft::automatic(&pair);
+            for is_chosen in [true, false] {
+                let mut draft = auto;
+                if is_chosen {
+                    draft.choose(&pair, Kind::Blend).unwrap();
+                } else if auto.mix.kind != Kind::Blend {
+                    continue;
+                }
+                for (deck, beat) in DECKS.into_iter().zip(beats) {
+                    for by in [-1, 1, -4] {
+                        let mut moved = draft;
+                        moved.step(&pair, deck, by);
+                        assert!(clash(old, new, &moved.mix) < 1e-3, "{deck:?} by {by}: {}", clash(old, new, &moved.mix));
+                        let mut slid = draft;
+                        slid.slide(&pair, deck, draft.anchor(deck) + 1.3 * f64::from(by) * beat, false);
+                        assert!(clash(old, new, &slid.mix) < 1e-3, "{deck:?} by {by}: {}", clash(old, new, &slid.mix));
+                    }
+                }
+            }
+        }
+
+        let pair = pair(&old, &new);
+        for deck in DECKS {
+            let mut draft = Draft::automatic(&pair);
+            draft.choose(&pair, Kind::Blend).unwrap();
+            draft.step(&pair, Deck::Old, -20);
+            let other = if deck == Deck::Old { Deck::New } else { Deck::Old };
+            let stays = draft.anchor(other);
+            draft.slide(&pair, deck, draft.anchor(deck) + 0.12, true);
+            assert!(clash(&old, &new, &draft.mix) > 0.1 && draft.anchor(other) == stays);
+            let mut also = draft;
+            also.step(&pair, other, 1);
+            assert!(clash(&old, &new, &also.mix) > 0.1 && also.anchor(deck) == draft.anchor(deck), "the other song leaves it");
+            draft.step(&pair, deck, 1);
+            assert!(clash(&old, &new, &draft.mix) < 1e-3 && draft.anchor(other) == stays);
+        }
+    }
+
+    #[test]
+    fn a_slow_song_moves_by_a_quarter_of_its_beat_at_most() {
+        let (old, new) = (song(172.0, 0.0), song(88.0, 0.0));
+        let pair = pair(&old, &new);
+        let beat = 60.0 / 88.0;
+        for part in [0.1, 0.3, 0.45, 0.55, 0.8] {
+            let mut draft = Draft::automatic(&pair);
+            draft.choose(&pair, Kind::Drop).unwrap();
+            draft.slide(&pair, Deck::New, FIRST + (50.0 + part) * beat, true);
+            let before = draft.anchor(Deck::New);
+            draft.choose(&pair, Kind::Blend).unwrap();
+            assert!((draft.anchor(Deck::New) - before).abs() <= beat / 4.0 + 1e-6, "{part}");
+            assert!(clash(&old, &new, &draft.mix) < 1e-3, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_room_without_a_fitting_beat_is_refused() {
+        let old = Shape { seconds: 40.0, loud_to: 38.0, ..song(193.0, 0.0) };
+        let pair_new = song(193.0, 40.0);
+        let pair = pair(&old, &pair_new);
+        let mut draft = Draft::automatic(&pair);
+        draft.slide(&pair, Deck::New, 60.0, false);
+        draft.choose(&pair, Kind::Blend).unwrap();
+        draft.slide(&pair, Deck::Old, 35.0, false);
+        assert!(draft.last(&pair, 8));
+        // 16 bars leave the anchor 0.1 s, between two beats
+        let mut before = draft;
+        assert!(!draft.may_last(&pair, 16) && !draft.last(&pair, 16));
+        assert_eq!(draft, before);
+        assert!(before.last(&pair, 4));
+    }
+
+    #[test]
+    fn without_alt_matched_beats_always_lie_on_each_other() {
+        let mut dice = Dice(9);
+        let mut matched = 0;
+        for round in 0..20_000 {
+            let [old, new] = [(); 2].map(|()| if round % 5 == 0 { dice.broken() } else { dice.song() });
+            let pair = pair(&old, &new);
+            let shapes = pair.shapes();
+            let mut draft = Draft::automatic(&pair);
+            for _ in 0..30 {
+                let before = draft;
+                let pick = |dice: &mut Dice, count: usize| (dice.roll() * count as f64) as usize;
+                let deck = DECKS[pick(&mut dice, 2)];
+                let edit = pick(&mut dice, 4);
+                match edit {
+                    0 => _ = draft.choose(&pair, KINDS[pick(&mut dice, 6)]),
+                    1 => _ = draft.last(&pair, LENGTHS[pick(&mut dice, 4)]),
+                    2 => draft.slide(&pair, deck, dice.between(-20.0, 420.0), false),
+                    _ => draft.step(&pair, deck, [1, -1, 4, -4][pick(&mut dice, 4)]),
+                }
+                if draft.mix.tempo != Tempo::SAME {
+                    matched += 1;
+                    let apart = clash(&shapes[0], &shapes[1], &draft.mix);
+                    assert!(apart < 1e-3, "round {round}, edit {edit} {deck:?}, {apart}: {old:?} {new:?} {before:?} {draft:?}");
+                }
+            }
+        }
+        assert!(matched > 50_000, "{matched}");
     }
 
     #[test]
@@ -816,7 +962,7 @@ mod tests {
         assert_eq!(moved.grid, Some(Grid { first: 1.25, ..shape.grid.unwrap() }));
         assert_eq!(first(1.25, 0.5 * 1.009), 1.25);
         assert_eq!(first(1.25, 0.5 * 1.012), 0.75);
-        for (at, beat) in [(f64::NAN, 0.5), (f64::INFINITY, 0.5), (1.25, f64::NAN), (1.25, 0.0)] {
+        for (at, beat) in [(1e308, 0.5), (-1e308, 0.5), (f64::NAN, 0.5), (f64::INFINITY, 0.5), (1.25, f64::NAN), (1.25, 0.0)] {
             assert_eq!(with_first(shape, at, beat), shape);
         }
         assert_eq!(with_first(without_grid(shape), 1.25, 0.5), without_grid(shape));
