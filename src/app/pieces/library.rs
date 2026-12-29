@@ -7,9 +7,9 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::app::{
     allocate_for, overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, PlAction,
-    Textures, View, LIKED_UUID,
+    Textures, View, COVERS_AHEAD, LIKED_UUID,
 };
-use crate::model::Playlist;
+use crate::model::{Playlist, SavedKind};
 use crate::theme::{color, look, popup_look, with_look};
 use crate::ui::{self, icons, pointer_on_hover};
 
@@ -18,7 +18,7 @@ pub const LIBRARY_COLLAPSED: f32 = 56.0;
 pub const LIBRARY_EXPANDED: f32 = 220.0;
 
 impl App {
-    /// Liked songs first, then the user's own playlists. Collapsed
+    /// Liked songs first, then the user's own playlists, then what is saved. Collapsed
     /// it shows only the covers; the button on top slides the names in.
     pub(super) fn piece_nav(&mut self, ui: &mut egui::Ui) {
         let l = look();
@@ -89,15 +89,15 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                let seen = ui.clip_rect();
                 for pl in &all {
                     let url = pl.cover_url();
                     let selected = on_playlists && open_uuid.as_deref() == Some(pl.uuid.as_str());
-                    let sub = match (pl.uuid == LIKED_UUID, pl.number_of_tracks) {
-                        (true, Some(n)) => format!("Playlist · {n} tracks"),
-                        (true, None) => "Playlist".to_string(),
-                        (false, _) => format!("Playlist · {} tracks", pl.track_count()),
-                    };
-                    let st = self.card_state(&pl.uuid);
+                    let sub = what_it_is(pl);
+                    let top = ui.cursor().top();
+                    // more covers than there is room for would push each other out
+                    let is_near = (seen.top() - COVERS_AHEAD..seen.bottom() + COVERS_AHEAD).contains(&top);
+                    let st = self.card_state(pl);
                     if let Some(a) = library_row(
                         ui,
                         &self.textures,
@@ -111,9 +111,7 @@ impl App {
                     ) {
                         act = Some((pl.clone(), a));
                     }
-                    if let Some(u) = url {
-                        want.push(u);
-                    }
+                    want.extend(url.filter(|_| is_near));
                 }
                 if self.playlists_loading && self.playlists.is_empty() {
                     ui.add_space(8.0);
@@ -156,12 +154,26 @@ impl App {
     }
 
     pub(super) fn known_playlist_count(&self) -> usize {
-        if self.knows_only_downloads() { self.downloaded_lists().count() } else { self.playlists.len() + 1 }
+        if self.knows_only_downloads() { self.downloaded_lists().count() } else { self.playlists.len() + self.saved.len() + 1 }
     }
 
-    fn knows_only_downloads(&self) -> bool {
-        self.offline && self.playlists.is_empty()
+    pub(super) fn knows_only_downloads(&self) -> bool {
+        self.offline && self.playlists.is_empty() && self.saved.is_empty()
     }
+}
+
+/// The line below the name of an entry.
+fn what_it_is(list: &Playlist) -> String {
+    let artist = list.creator.as_ref().and_then(|creator| creator.name.as_deref()).filter(|name| !name.is_empty());
+    let (what, count) = match (SavedKind::of(&list.uuid), list.known_track_count()) {
+        (SavedKind::Mix, _) => return "Mix".into(),
+        (SavedKind::Album, count) => match artist {
+            Some(artist) => return format!("Album · {artist}"),
+            None => ("Album", count),
+        },
+        (SavedKind::Playlist, count) => ("Playlist", count),
+    };
+    count.map_or_else(|| what.into(), |count| format!("{what} · {count} tracks"))
 }
 
 /// The cover in a row, in the middle of the collapsed library.
@@ -218,6 +230,15 @@ fn library_row(
 ) -> Option<PlAction> {
     let l = look();
     let (rect, resp) = allocate_for(ui, egui::vec2(ui.available_width(), 58.0), st.id);
+    if resp.gained_focus() {
+        ui.scroll_to_rect(rect, None);
+    }
+    if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
+        // (the text below takes an id)
+        ui.skip_ahead_auto_ids(1);
+        // Enter can come before the list has scrolled to the row
+        return resp.clicked().then_some(PlAction::Open);
+    }
     pointer_on_hover(&resp);
     // collapsed: the name moves into a tooltip
     let resp = if reveal < 0.5 { resp.on_hover_text(title) } else { resp };

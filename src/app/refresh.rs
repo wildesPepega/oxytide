@@ -17,8 +17,13 @@ const SLOWEST: Duration = Duration::from_secs(10 * 60);
 const LOST: Duration = Duration::from_secs(5 * 60);
 /// From a load of the liked songs that brought nothing new to the next one for new numbers.
 const APART: Duration = Duration::from_secs(5 * 60);
+/// What is saved changes seldom, and each look takes three requests, or more for a large library.
+const SAVED_EVERY: Duration = Duration::from_secs(5 * 60);
+const SAVED_WOKEN: Duration = Duration::from_secs(60);
 /// The list of the user's playlists, where a list is named by its id.
 pub(super) const PLAYLISTS: &str = "playlists";
+/// What is saved to the library besides songs.
+pub(super) const SAVED: &str = "saved";
 
 /// The songs of a playlist that can be used without asking. What is kept plays from disk at once; what
 /// was only cached before a change that has been seen since is not taken.
@@ -42,16 +47,20 @@ pub(super) fn length(playlist: &Playlist) -> u32 {
     playlist.number_of_tracks.unwrap_or(0) + playlist.number_of_videos.unwrap_or(0)
 }
 
-/// When one of the two things was last looked at.
+/// When one of the three things was last looked at.
 struct Watched {
     asked: Instant,
+    every: Duration,
+    woken: Duration,
+    /// What is shown may be wrong.
+    is_unsure: bool,
     failures: u32,
     quiet_until: Option<Instant>,
 }
 
 impl Watched {
-    fn new(now: Instant) -> Self {
-        Self { asked: now, failures: 0, quiet_until: None }
+    fn new(now: Instant, every: Duration, woken: Duration) -> Self {
+        Self { asked: now, every, woken, is_unsure: false, failures: 0, quiet_until: None }
     }
 
     fn is_due(&self, now: Instant, is_woken: bool) -> bool {
@@ -59,7 +68,8 @@ impl Watched {
             return false;
         }
         let since = now.saturating_duration_since(self.asked);
-        since >= (EVERY * (1 << self.failures.min(8))).min(SLOWEST) || is_woken && self.failures == 0 && since >= WOKEN
+        let (every, failures) = if self.is_unsure { (EVERY, self.failures.saturating_sub(1)) } else { (self.every, self.failures) };
+        since >= (every * (1 << failures.min(8))).min(SLOWEST) || is_woken && self.failures == 0 && since >= self.woken
     }
 
     fn answered(&mut self) {
@@ -87,10 +97,11 @@ pub(super) struct Seen {
     pub offset: f32,
 }
 
-/// What is known of the lists, by their ids ("liked", "playlists" or a playlist's).
+/// What is known of the lists, by their ids ("liked", "playlists", "saved" or a playlist's).
 pub(super) struct Refresh {
     liked: Watched,
     playlists: Watched,
+    saved: Watched,
     /// Whether the window could be seen, and had the focus, at the last look.
     was: (bool, bool),
     /// The liked songs as TIDAL sent them last, and what they were then.
@@ -126,8 +137,9 @@ pub(super) struct Refresh {
 impl Refresh {
     pub fn new(now: Instant) -> Self {
         Self {
-            liked: Watched::new(now),
-            playlists: Watched::new(now),
+            liked: Watched::new(now, EVERY, WOKEN),
+            playlists: Watched::new(now, EVERY, WOKEN),
+            saved: Watched::new(now, SAVED_EVERY, SAVED_WOKEN),
             was: (true, true),
             songs: Arc::default(),
             stamp: None,
@@ -149,8 +161,9 @@ impl Refresh {
 
     /// What failed for lack of a connection says nothing about the next look.
     pub fn back_online(&mut self) {
-        self.liked.failures = 0;
-        self.playlists.failures = 0;
+        for watched in [&mut self.liked, &mut self.playlists, &mut self.saved] {
+            watched.failures = 0;
+        }
     }
 
     pub fn is_stale(&self, uuid: &str) -> bool {
@@ -197,6 +210,7 @@ impl Refresh {
         match what {
             LIKED_UUID => self.liked.failed(),
             PLAYLISTS => self.playlists.failed(),
+            SAVED => self.saved.failed(),
             uuid => {
                 self.stale.insert(uuid.to_string());
                 self.playlists.failed();
@@ -205,8 +219,20 @@ impl Refresh {
         if is_refused {
             self.liked.refused();
             self.playlists.refused();
+            self.saved.refused();
         }
         !is_refused && number.is_some_and(|number| self.changed.get(what).is_some_and(|&last| last > number))
+    }
+
+    /// Every kind of what is saved has come.
+    pub fn saved_loaded(&mut self) {
+        self.saved.answered();
+        self.saved.is_unsure = false;
+    }
+
+    /// The library may show a change that TIDAL has not taken.
+    pub fn saved_unknown(&mut self) {
+        self.saved.is_unsure = true;
     }
 
     pub fn liked_unchanged(&mut self) {
@@ -369,6 +395,23 @@ impl App {
         if !has_menu && self.refresh.playlists.is_due(now, is_woken) && !self.refresh.is_under_way(PLAYLISTS, now) {
             self.check_playlists(now);
         }
+        if !has_menu && self.refresh.saved.is_due(now, is_woken) && !self.refresh.is_under_way(SAVED, now) {
+            self.check_saved(now);
+        }
+    }
+
+    fn check_saved(&mut self, now: Instant) {
+        if self.net.send(Cmd::CheckSaved) {
+            self.refresh.saved.asked = now;
+            self.refresh.sent(SAVED, self.net.sent(), now);
+        }
+    }
+
+    pub(super) fn ask_again_for_saved(&mut self) {
+        let now = Instant::now();
+        if !self.refresh.is_under_way(SAVED, now) {
+            self.check_saved(now);
+        }
     }
 
     fn check_liked(&mut self, now: Instant) {
@@ -402,6 +445,7 @@ impl App {
     pub(super) fn send_change(&mut self, cmd: Cmd) {
         let touched: Vec<String> = match &cmd {
             Cmd::SetLiked { .. } => vec![LIKED_UUID.into()],
+            Cmd::SetSaved { .. } => vec![SAVED.into()],
             Cmd::AddToPlaylist { uuid, .. } | Cmd::RemoveFromPlaylist { uuid, .. } | Cmd::EditPlaylist { uuid, .. } | Cmd::DeletePlaylist { uuid } => {
                 vec![uuid.clone(), PLAYLISTS.into()]
             }
@@ -483,7 +527,7 @@ impl App {
 
     #[cfg(test)]
     fn age_checks(&mut self, by: Duration) {
-        for watched in [&mut self.refresh.liked, &mut self.refresh.playlists] {
+        for watched in [&mut self.refresh.liked, &mut self.refresh.playlists, &mut self.refresh.saved] {
             watched.asked = watched.asked.checked_sub(by).unwrap();
         }
     }
@@ -501,7 +545,7 @@ mod tests {
     use super::super::test_app::{song, Drawn, TestApp};
     use super::super::{ListSort, PlAction, View, LIKED_UUID};
     use super::known_tracks;
-    use crate::model::{LikedStamp, Playlist};
+    use crate::model::{LikedStamp, Playlist, SavedKind};
     use crate::net::change_tests::Wire;
     use crate::net::{Cmd, Ev};
     use crate::tidal::test_server::{serve, Seen};
@@ -749,6 +793,104 @@ mod tests {
         }
         assert!(test.app.toast.is_none());
         times
+    }
+
+    /// The seconds in an hour at which what is saved is looked at, with this answer to each look.
+    fn saved_times(answer: impl Fn(u64) -> Ev) -> Vec<u64> {
+        let (mut test, start) = started(&There::new(3));
+        let mut times = Vec::new();
+        for second in 1..=3600 {
+            test.app.check_for_changes(start + Duration::from_secs(second));
+            while let Ok(cmd) = test.commands.try_recv() {
+                if matches!(cmd, Cmd::CheckSaved) {
+                    times.push(second);
+                    test.events.send(answer(test.app.net.sent())).unwrap();
+                }
+            }
+            test.app.handle_net_events();
+        }
+        assert!(test.app.toast.is_none());
+        times
+    }
+
+    #[test]
+    fn what_is_saved_is_looked_at_every_five_minutes() {
+        let all = |asked| Ev::Saved(SavedKind::ALL.map(|kind| (kind, Vec::new())).into(), asked);
+        assert_eq!(saved_times(all), (1..=12).map(|n| n * 300).collect::<Vec<u64>>());
+        let failed = |is_refused| move |_| Ev::CheckFailed { what: "saved".into(), is_refused };
+        assert_eq!(saved_times(failed(false)), [300, 900, 1500, 2100, 2700, 3300]);
+        assert_eq!(saved_times(failed(true)), [300, 1200, 2100, 3000]);
+    }
+
+    #[test]
+    fn a_refusal_of_what_is_saved_holds_back_the_others() {
+        let (mut test, start) = started(&There::new(3));
+        test.app.check_for_changes(start + 5 * MINUTE);
+        assert_eq!(asked(&mut test), ["check liked", "check lists"]);
+        for event in [Ev::LikedUnchanged(test.app.net.sent()), Ev::Playlists(Vec::new(), test.app.net.sent()), Ev::CheckFailed { what: "saved".into(), is_refused: true }] {
+            test.events.send(event).unwrap();
+        }
+        test.app.handle_net_events();
+        test.app.check_for_changes(start + 7 * MINUTE);
+        assert_eq!(asked(&mut test), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_is_saved_is_looked_at_when_the_window_is_and_not_while_it_is_hidden() {
+        for (age, looks) in [(20, 0), (50, 0), (61, 1)] {
+            let (mut test, _) = started(&There::new(3));
+            test.viewport.focused = Some(false);
+            test.app.is_covered = Some(true);
+            test.frame(vec![]);
+            test.app.age_checks(Duration::from_secs(age));
+            test.frame(vec![]);
+            let count = |test: &mut TestApp| std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::CheckSaved)).count();
+            assert_eq!(count(&mut test), 0);
+            test.app.is_covered = Some(false);
+            test.viewport.focused = Some(true);
+            test.frame(vec![]);
+            assert_eq!(count(&mut test), looks, "{age}");
+        }
+    }
+
+    #[test]
+    fn a_failed_look_after_two_changes_is_repeated_after_a_minute() {
+        let (mut test, start) = started(&There::new(3));
+        let list = |uuid: &str| Playlist { uuid: uuid.into(), ..Default::default() };
+        test.app.set_saved(list("mix:1"), true);
+        let first = test.app.net.sent();
+        test.app.set_saved(list("mix:2"), true);
+        // the first one fails, what is read back is older than the second one, and the look in its place fails too
+        test.events.send(Ev::Saved(vec![(SavedKind::Mix, Vec::new())], first)).unwrap();
+        test.app.handle_net_events();
+        test.events.send(Ev::CheckFailed { what: "saved".into(), is_refused: false }).unwrap();
+        test.app.handle_net_events();
+        while test.commands.try_recv().is_ok() {}
+        let next = (1..=900).find(|&second| {
+            test.app.check_for_changes(start + Duration::from_secs(second));
+            std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::CheckSaved))
+        });
+        assert!(next.is_some_and(|second| (60..65).contains(&second)), "{next:?}");
+    }
+
+    #[test]
+    fn a_change_that_could_not_be_read_back_is_looked_for_soon() {
+        let (mut test, start) = started(&There::new(3));
+        test.events.send(Ev::SavedUnknown).unwrap();
+        test.app.handle_net_events();
+        let mut looks = Vec::new();
+        for minute in 1..=12 {
+            test.app.check_for_changes(start + minute * MINUTE);
+            while let Ok(cmd) = test.commands.try_recv() {
+                if matches!(cmd, Cmd::CheckSaved) {
+                    looks.push(minute);
+                    let all = SavedKind::ALL.map(|kind| (kind, Vec::new())).into();
+                    test.events.send(Ev::Saved(all, test.app.net.sent())).unwrap();
+                }
+            }
+            test.app.handle_net_events();
+        }
+        assert_eq!(looks, [1, 6, 11], "and then as before");
     }
 
     #[test]
