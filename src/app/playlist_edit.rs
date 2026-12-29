@@ -1,15 +1,20 @@
 //! Songs that go into a playlist of the user's own.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{self, Id, Ui};
 
-use super::{ellipsize, App, Dialog, PlAction, NAME_FIELD};
-use crate::model::{Playlist, Song};
+use super::{ellipsize, order_of, toast_life, App, Dialog, PlAction, NAME_FIELD};
+use crate::model::{Entry, ItemId, Playlist, PutBack, RemovedSong, Song, Track};
 use crate::net::Cmd;
 use crate::ui::icons;
+
+/// Each costs a request.
+const MOST_RUNS: usize = 50;
+const BUSY: &str = "Too much is going on, try again in a moment";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Into {
@@ -28,6 +33,29 @@ pub(super) enum Songs {
 pub(super) enum Chosen {
     New,
     Existing { uuid: String, title: String },
+}
+
+/// What the button of a message takes back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Undo {
+    Queue(u64),
+    Playlist(u64),
+}
+
+pub(super) struct PlaylistStep {
+    /// Of the command.
+    pub number: u64,
+    pub uuid: String,
+    pub title: String,
+    pub change: Change,
+}
+
+pub(super) enum Change {
+    /// The songs of all `runs`, in their order. These name the songs behind them as they are after the removal.
+    Removed { songs: Vec<Track>, runs: Vec<PutBack> },
+    /// The way back.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no page moves songs yet"))]
+    Moved { entry: Entry, before: Option<Entry> },
 }
 
 /// What the menu "Add to playlist" shows. `without`: a playlist that is not offered.
@@ -93,8 +121,161 @@ impl App {
                 self.send_change(Cmd::ImportCreate { title, songs });
                 self.toast("Creating playlist…".into());
             }
-            Into::Existing { uuid, title } => self.send_change(Cmd::AddToPlaylist { uuid, title, songs }),
+            Into::Existing { uuid, title } => {
+                self.send_change(Cmd::AddToPlaylist { uuid, title, songs });
+            }
         }
+    }
+
+    /// Takes the songs at these places out of the open playlist, one of the user's own: here at once, then on TIDAL.
+    pub(super) fn remove_from_playlist(&mut self, places: &[usize]) {
+        if !self.can_change_playlists() {
+            return;
+        }
+        let Some(open) = &self.open_playlist else { return };
+        let mut goes = vec![false; open.tracks.len()];
+        for place in places {
+            if let Some(goes) = goes.get_mut(*place) {
+                *goes = true;
+            }
+        }
+        let (mut left, mut songs, mut runs) = (Vec::with_capacity(goes.len()), Vec::new(), Vec::new());
+        let mut run = Vec::new();
+        for (song, goes) in open.tracks.iter().zip(goes) {
+            if goes {
+                run.push(RemovedSong::from(song));
+                songs.push(song.clone());
+                continue;
+            }
+            if !run.is_empty() {
+                runs.push(PutBack { before: Some(song.into()), songs: std::mem::take(&mut run) });
+            }
+            left.push(song.clone());
+        }
+        if !run.is_empty() {
+            runs.push(PutBack { before: None, songs: run });
+        }
+        if songs.is_empty() {
+            return;
+        }
+        let (uuid, title, order) = (open.uuid.clone(), open.title.clone(), order_of(&open.tracks));
+        let entries = songs.iter().map(Entry::from).collect();
+        if !self.send_change(Cmd::RemoveFromPlaylist { uuid: uuid.clone(), title: title.clone(), entries, order }) {
+            return self.toast(BUSY.into());
+        }
+        if let Some(open) = &mut self.open_playlist {
+            open.tracks = Arc::new(left);
+        }
+        if runs.len() <= MOST_RUNS {
+            self.keep_step(uuid, title, Change::Removed { songs, runs });
+        }
+    }
+
+    /// Right after the command that makes the change was sent.
+    fn keep_step(&mut self, uuid: String, title: String, change: Change) {
+        self.playlist_step = Some(PlaylistStep { number: self.net.sent(), uuid, title, change });
+    }
+
+    /// TIDAL has made the change with this number.
+    pub(super) fn toast_change(&mut self, message: String, number: u64) {
+        self.toast(message);
+        self.toast_undoes = self.playlist_step.as_ref().filter(|step| step.number == number).map(|step| Undo::Playlist(step.number));
+    }
+
+    /// Takes back what the button of the message says, or what Ctrl+Z means.
+    pub(super) fn undo(&mut self) {
+        if !self.undo_playlist() {
+            self.undo_queue();
+        }
+    }
+
+    /// Takes back the change of a playlist that a message offers to. The answer is whether there is such a message.
+    pub(super) fn undo_playlist(&mut self) -> bool {
+        // no frame has taken an old message away while the window was hidden
+        let is_shown = self.toast.as_ref().is_some_and(|(text, at)| at.elapsed().as_secs_f32() <= toast_life(text, true));
+        let offered = self.toast_undoes.filter(|_| is_shown);
+        let Some(step) = self.playlist_step.take_if(|step| offered == Some(Undo::Playlist(step.number))) else { return false };
+        if !self.can_change_playlists() {
+            (self.playlist_step, self.toast_undoes) = (Some(step), offered);
+            return true;
+        }
+        let page = self.open_playlist.as_ref().filter(|open| open.uuid == step.uuid).map(|open| open.tracks.clone());
+        let order = page.as_ref().map(|page| order_of(page)).unwrap_or_default();
+        let (uuid, title) = (step.uuid.clone(), step.title.clone());
+        let is_sent = self.send_change(match &step.change {
+            Change::Removed { runs, .. } => Cmd::PutBack { uuid, title, runs: runs.clone(), order },
+            Change::Moved { entry, before } => Cmd::MoveInPlaylist { uuid, title, entries: vec![entry.clone()], before: before.clone(), order },
+        });
+        if !is_sent {
+            self.toast(BUSY.into());
+            (self.playlist_step, self.toast_undoes) = (Some(step), offered);
+            return true;
+        }
+        (self.toast, self.toast_undoes) = (None, None);
+        if let (Some(page), Some(open)) = (page, &mut self.open_playlist) {
+            // songs that are still to come come with what goes back
+            if !open.loading || !page.is_empty() {
+                open.tracks = Arc::new(step.change.undone(&page));
+            }
+        }
+        true
+    }
+
+    /// Songs that were put back have new ids now, by the old ones.
+    pub(super) fn ids_changed(&mut self, uuid: &str, ids: &HashMap<ItemId, ItemId>) {
+        let change = |id: &mut Option<ItemId>| {
+            if let Some(new) = id.as_ref().and_then(|id| ids.get(id)) {
+                *id = Some(new.clone());
+            }
+        };
+        if let Some(open) = self.open_playlist.as_mut().filter(|open| open.uuid == uuid) {
+            Arc::make_mut(&mut open.tracks).iter_mut().for_each(|song| change(&mut song.item_id));
+        }
+        match self.playlist_step.as_mut().filter(|step| step.uuid == uuid).map(|step| &mut step.change) {
+            Some(Change::Removed { songs, runs }) => {
+                songs.iter_mut().for_each(|song| change(&mut song.item_id));
+                for run in runs {
+                    let songs = run.songs.iter_mut().map(|song| &mut song.entry);
+                    songs.chain(&mut run.before).for_each(|entry| change(&mut entry.item_id));
+                }
+            }
+            Some(Change::Moved { entry, before }) => {
+                change(&mut entry.item_id);
+                before.iter_mut().for_each(|entry| change(&mut entry.item_id));
+            }
+            None => {}
+        }
+    }
+}
+
+impl Change {
+    /// The songs of the page without this change. As at TIDAL, what has lost the song behind it goes to the end.
+    fn undone(self, page: &[Track]) -> Vec<Track> {
+        let (back, runs): (Vec<Track>, Vec<(Option<Entry>, usize)>) = match self {
+            Self::Removed { songs, runs } => (songs, runs.into_iter().map(|run| (run.before, run.songs.len())).collect()),
+            Self::Moved { entry, before } => {
+                let song = page.iter().find(|song| Entry::from(*song) == entry).cloned();
+                (song.into_iter().collect(), vec![(before, 1)])
+            }
+        };
+        let goes: HashSet<Entry> = back.iter().map(Entry::from).collect();
+        let mut back = back.into_iter();
+        let mut runs: Vec<_> = runs.into_iter().map(|(before, count)| (before, back.by_ref().take(count).collect::<Vec<_>>())).collect();
+        let places: HashMap<Entry, usize> = runs.iter().enumerate().filter_map(|(n, (before, _))| Some((before.clone()?, n))).collect();
+        let mut songs = Vec::with_capacity(page.len() + goes.len());
+        for song in page {
+            let entry = Entry::from(song);
+            // a page from before the change still has it
+            if goes.contains(&entry) {
+                continue;
+            }
+            if let Some(run) = places.get(&entry) {
+                songs.append(&mut runs[*run].1);
+            }
+            songs.push(song.clone());
+        }
+        songs.extend(runs.into_iter().flat_map(|(_, back)| back));
+        songs
     }
 }
 
@@ -447,5 +628,493 @@ mod tests {
         only(&settled(&mut test), "0 tracks");
         test.app.open_playlist.as_mut().unwrap().loading = true;
         only(&settled(&mut test), "0 tracks");
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use std::time::Duration;
+
+    use eframe::egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
+
+    use super::*;
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::net::Ev;
+
+    const WINDOW: Vec2 = vec2(1440.0, 900.0);
+    const GONE: &str = "Removed from “Morning”";
+
+    /// The playlist "Morning" as TIDAL has it, each entry with its song and its id.
+    #[derive(Default)]
+    struct There {
+        list: Vec<(u64, String)>,
+        made: usize,
+        new_ids: HashMap<String, String>,
+    }
+
+    impl There {
+        fn place(&self, entry: &Entry) -> Option<usize> {
+            let mut id = entry.item_id.as_deref().expect("changes name entries");
+            while let Some(new) = self.new_ids.get(id) {
+                id = new;
+            }
+            self.list.iter().position(|(track_id, there)| *track_id == entry.track_id && there == id)
+        }
+
+        fn make(&mut self, cmd: Cmd, number: u64) -> Ev {
+            match cmd {
+                Cmd::RemoveFromPlaylist { uuid, title, entries, .. } => {
+                    for entry in &entries {
+                        if let Some(place) = self.place(entry) {
+                            self.list.remove(place);
+                        }
+                    }
+                    Ev::Removed { uuid, title, entries, number }
+                }
+                Cmd::PutBack { uuid, runs, .. } => {
+                    let (mut ids, mut end) = (Vec::new(), None::<String>);
+                    for run in runs.iter().rev() {
+                        let follows = run.before.as_ref().and_then(|entry| self.place(entry));
+                        let first_at_end = || self.list.iter().position(|(_, id)| Some(id) == end.as_ref()).unwrap_or(self.list.len());
+                        let at = follows.unwrap_or_else(first_at_end);
+                        for (n, song) in run.songs.iter().enumerate() {
+                            self.made += 1;
+                            let (old, new) = (song.entry.item_id.clone().unwrap(), format!("new {}", self.made));
+                            self.list.insert(at + n, (song.entry.track_id, new.clone()));
+                            self.new_ids.insert(old.to_string(), new.clone());
+                            ids.push((old, ItemId::from(new)));
+                        }
+                        if follows.is_none() {
+                            end = self.list.get(at).map(|(_, id)| id.clone());
+                        }
+                    }
+                    Ev::PutBack { uuid, ids, number }
+                }
+                Cmd::MoveInPlaylist { title, entries, before, .. } => {
+                    for entry in &entries {
+                        let song = self.list.remove(self.place(entry).unwrap());
+                        let at = before.as_ref().and_then(|entry| self.place(entry)).unwrap_or(self.list.len());
+                        self.list.insert(at, song);
+                    }
+                    Ev::Moved { title, number }
+                }
+                _ => panic!("another command"),
+            }
+        }
+
+        fn ids(&self) -> Vec<u64> {
+            self.list.iter().map(|(id, _)| *id).collect()
+        }
+
+        fn tracks(&self) -> Vec<Track> {
+            self.list.iter().map(|(id, item)| Track { item_id: Some(item.as_str().into()), ..song(*id) }).collect()
+        }
+    }
+
+    /// The page of "Morning" with these songs, and what TIDAL has.
+    fn with(ids: &[u64]) -> (TestApp, There) {
+        let mut test = TestApp::new(WINDOW);
+        let there = There { list: ids.iter().enumerate().map(|(n, id)| (*id, format!("entry {n}"))).collect(), ..Default::default() };
+        test.open_songs(0);
+        *test.songs() = there.tracks();
+        (test, there)
+    }
+
+    fn changes(test: &mut TestApp) -> Vec<Cmd> {
+        std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| cmd.changed_playlist().is_some()).collect()
+    }
+
+    /// TIDAL makes the change that was sent last and answers.
+    #[track_caller]
+    fn answer(test: &mut TestApp, there: &mut There) {
+        let mut sent = changes(test);
+        assert_eq!(sent.len(), 1, "one change");
+        let event = there.make(sent.remove(0), test.app.net.sent());
+        tell(test, event);
+    }
+
+    fn tell(test: &mut TestApp, event: Ev) {
+        test.events.send(event).unwrap();
+        test.app.handle_net_events();
+    }
+
+    fn remove(test: &mut TestApp, there: &mut There, places: &[usize]) {
+        test.app.remove_from_playlist(places);
+        answer(test, there);
+    }
+
+    fn page(test: &TestApp) -> Vec<(u64, String)> {
+        let open = test.app.open_playlist.as_ref().unwrap();
+        open.tracks.iter().map(|song| (song.id, song.item_id.as_ref().map(ToString::to_string).unwrap_or_default())).collect()
+    }
+
+    fn page_ids(test: &TestApp) -> Vec<u64> {
+        page(test).into_iter().map(|(id, _)| id).collect()
+    }
+
+    fn message(test: &TestApp) -> &str {
+        test.app.toast.as_ref().map_or("", |(text, _)| text)
+    }
+
+    fn ages(test: &mut TestApp, seconds: f32) -> Drawn {
+        let at = &mut test.app.toast.as_mut().expect("a message").1;
+        *at = at.checked_sub(Duration::from_secs_f32(seconds)).unwrap();
+        test.frame(vec![]);
+        test.frame(vec![])
+    }
+
+    fn button(test: &mut TestApp) -> Option<Rect> {
+        ages(test, 0.5).texts("Undo").first().copied()
+    }
+
+    fn presses_undo(test: &mut TestApp) {
+        for pressed in [true, false] {
+            test.frame(vec![Event::Key { key: Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND }]);
+        }
+    }
+
+    #[track_caller]
+    fn choose(test: &mut TestApp, label: &str, button: PointerButton) {
+        (0..8).for_each(|_| drop(test.frame(vec![])));
+        let place = test.frame(vec![]).containing(label).last().unwrap_or_else(|| panic!("there is no \"{label}\"")).center();
+        test.press(place, button);
+    }
+
+    #[test]
+    fn a_removed_song_comes_back() {
+        for by_key in [false, true] {
+            for window in [WINDOW, vec2(480.0, 300.0)] {
+                let (mut test, mut there) = with(&[1, 2, 3, 4]);
+                test.window = window;
+                if window == WINDOW {
+                    test.app.playlists[0].creator = None;
+                    choose(&mut test, "Song 3", PointerButton::Secondary);
+                    choose(&mut test, "Remove from this playlist", PointerButton::Primary);
+                } else {
+                    test.app.remove_from_playlist(&[2]);
+                }
+                assert_eq!(page_ids(&test), [1, 2, 4]);
+                answer(&mut test, &mut there);
+                assert_eq!((there.ids(), message(&test)), (vec![1, 2, 4], GONE));
+                let place = button(&mut test).expect("a button");
+                assert!(Rect::from_min_size(Pos2::ZERO, window).contains_rect(place), "{window:?}: {place:?}");
+                if by_key {
+                    presses_undo(&mut test);
+                } else {
+                    test.click(place.center());
+                }
+                assert_eq!((page_ids(&test), message(&test)), (vec![1, 2, 3, 4], ""), "at once");
+                let sent = changes(&mut test);
+                let [Cmd::PutBack { uuid, title, runs, order }] = &sent[..] else { panic!("{} changes", sent.len()) };
+                assert_eq!((uuid.as_str(), title.as_str()), ("Morning", "Morning"));
+                assert_eq!(order.concat(), "entry 0entry 1entry 3", "the page before the songs are back");
+                let entry = |id, item: &str| Entry { track_id: id, item_id: Some(item.into()) };
+                assert_eq!((runs.len(), &runs[0].before, &runs[0].songs[0].entry), (1, &Some(entry(4, "entry 3")), &entry(3, "entry 2")));
+                let number = test.app.net.sent();
+                let event = there.make(sent.into_iter().next().unwrap(), number);
+                tell(&mut test, event);
+                assert_eq!(page(&test), there.list, "with the new ids");
+                presses_undo(&mut test);
+                assert!(changes(&mut test).is_empty(), "once");
+            }
+        }
+    }
+
+    #[test]
+    fn each_place_is_found_again() {
+        let cases: [(&str, &[usize]); 10] = [
+            ("the first", &[0]),
+            ("one", &[2]),
+            ("neighbours", &[1, 2, 3]),
+            ("scattered ones", &[0, 2, 3, 5]),
+            ("in any order, one named twice", &[5, 0, 2, 0]),
+            ("the last one", &[6]),
+            ("the last ones and one", &[1, 5, 6]),
+            ("the second copy", &[4]),
+            ("both copies", &[1, 4]),
+            ("all", &[0, 1, 2, 3, 4, 5, 6]),
+        ];
+        for (what, places) in cases {
+            let (mut test, mut there) = with(&[1, 2, 3, 4, 2, 5, 6]);
+            let before = there.list.clone();
+            remove(&mut test, &mut there, places);
+            let left: Vec<_> = before.iter().enumerate().filter(|(place, _)| !places.contains(place)).map(|(_, song)| song.clone()).collect();
+            assert_eq!((&there.list, page(&test)), (&left, left.clone()), "{what}");
+            assert!(test.app.undo_playlist(), "{what}");
+            assert_eq!(page(&test), before, "{what}: at once, under the old ids");
+            answer(&mut test, &mut there);
+            assert_eq!(there.ids(), [1, 2, 3, 4, 2, 5, 6], "{what}");
+            assert_eq!(page(&test), there.list, "{what}");
+        }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, count: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % count
+        }
+    }
+
+    /// In half of the runs another device changes the list meanwhile, which the page may know or not.
+    #[test]
+    fn random_removals_are_undone() {
+        for seed in 0..300 {
+            let mut random = Random(seed);
+            let ids: Vec<u64> = (0..1 + random.below(30)).map(|_| 1 + random.below(12) as u64).collect();
+            let (mut test, mut there) = with(&ids);
+            for round in 0..3 {
+                let before = there.ids();
+                let places: Vec<usize> = (0..1 + random.below(8)).map(|_| random.below(before.len())).collect();
+                remove(&mut test, &mut there, &places);
+                if round == 2 && seed % 2 == 0 {
+                    for _ in 0..random.below(6) {
+                        there.made += 1;
+                        let (at, new) = (random.below(there.list.len() + 1), format!("other {}", there.made));
+                        match random.below(3) {
+                            0 => there.list.insert(at, (20, new)),
+                            _ if at < there.list.len() => drop(there.list.remove(at)),
+                            _ => {}
+                        }
+                    }
+                    let left = there.ids();
+                    let is_known = random.below(2) == 0;
+                    if is_known {
+                        tell(&mut test, Ev::PlaylistTracks { uuid: "Morning".into(), tracks: there.tracks(), stamp: None, whole: true, missing: Vec::new(), asked: u64::MAX });
+                        changes(&mut test);
+                    }
+                    assert!(test.app.undo_playlist(), "seed {seed}");
+                    answer(&mut test, &mut there);
+                    let back = places.iter().collect::<HashSet<_>>().len();
+                    assert_eq!(there.list.len(), left.len() + back, "seed {seed}");
+                    if is_known {
+                        assert_eq!(page(&test), there.list, "seed {seed}");
+                    }
+                } else {
+                    assert!(test.app.undo_playlist(), "seed {seed}");
+                    answer(&mut test, &mut there);
+                    assert_eq!((there.ids(), page(&test)), (before, there.list.clone()), "seed {seed}, round {round}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_button_waits_for_tidal() {
+        let (mut test, mut there) = with(&[1, 2, 3]);
+        test.app.toast("Playing next".into());
+        test.app.remove_from_playlist(&[1]);
+        assert!(button(&mut test).is_none() && !test.app.undo_playlist());
+        answer(&mut test, &mut there);
+        assert!(button(&mut test).is_some());
+        assert!(ages(&mut test, 6.5).contains("Undo"), "it is there for eight seconds");
+        assert!(!ages(&mut test, 1.5).contains("Undo") && !test.app.undo_playlist());
+    }
+
+    #[test]
+    fn a_refusal_offers_nothing() {
+        for why in ["HTTP 403 Forbidden", "Removed only 50 of 120 tracks from “Morning”: HTTP 429"] {
+            let (mut test, _) = with(&[1, 2, 3]);
+            test.app.remove_from_playlist(&[1]);
+            changes(&mut test);
+            tell(&mut test, Ev::Error(why.into()));
+            assert!(message(&test).contains(why), "{}", message(&test));
+            assert!(button(&mut test).is_none() && !test.app.undo_playlist(), "{why}");
+        }
+    }
+
+    #[test]
+    fn another_change_takes_the_button_away() {
+        let rename = || Cmd::EditPlaylist { uuid: "Evening".into(), title: "Dusk".into(), description: String::new(), cover: None, remove_cover: false };
+        for cmd in [rename(), Cmd::CreatePlaylist { title: "New".into() }, Cmd::AddToPlaylist { uuid: "Evening".into(), title: "Evening".into(), songs: vec![Song::from(&song(1))] }] {
+            let (mut test, mut there) = with(&[1, 2, 3]);
+            remove(&mut test, &mut there, &[1]);
+            assert!(button(&mut test).is_some());
+            test.app.send_change(cmd);
+            assert_eq!(message(&test), GONE);
+            assert!(button(&mut test).is_none() && !test.app.undo_playlist());
+        }
+        // a heart is none
+        let (mut test, mut there) = with(&[1, 2, 3]);
+        remove(&mut test, &mut there, &[1]);
+        test.app.set_liked(3, true);
+        assert!(button(&mut test).is_some());
+
+        // the answer to the first of two removals offers nothing, that to the second the second
+        let (mut test, mut there) = with(&[1, 2, 3, 4]);
+        test.app.remove_from_playlist(&[1]);
+        let (first, number) = (changes(&mut test).remove(0), test.app.net.sent());
+        test.app.remove_from_playlist(&[1]);
+        let (second, second_number) = (changes(&mut test).remove(0), test.app.net.sent());
+        let event = there.make(first, number);
+        tell(&mut test, event);
+        assert!(message(&test) == GONE && button(&mut test).is_none());
+        let event = there.make(second, second_number);
+        tell(&mut test, event);
+        assert!(test.app.undo_playlist());
+        answer(&mut test, &mut there);
+        assert_eq!((there.ids(), page_ids(&test)), (vec![1, 3, 4], vec![1, 3, 4]));
+    }
+
+    #[test]
+    fn without_the_message_ctrl_z_belongs_to_the_queue() {
+        let removed = || {
+            let (mut test, mut there) = with(&[1, 2, 3]);
+            test.app.queue_insert(song(9), false);
+            remove(&mut test, &mut there, &[1]);
+            test
+        };
+        let state = |test: &mut TestApp| {
+            presses_undo(test);
+            (test.app.queue.len(), page_ids(test).len())
+        };
+        let mut test = removed();
+        assert_eq!(state(&mut test), (5, 3), "with it, to the playlist");
+        assert_eq!(state(&mut test), (4, 3), "then to the queue");
+        let mut test = removed();
+        test.app.toast("Playing next".into());
+        assert_eq!(state(&mut test), (4, 2), "another message");
+        // the window was hidden, so nothing has taken the message away
+        let mut test = removed();
+        test.app.toast.as_mut().unwrap().1 -= Duration::from_secs(9);
+        assert_eq!(state(&mut test), (4, 2), "an old message");
+        let mut test = removed();
+        test.app.queue_remove(0);
+        assert_eq!(state(&mut test), (5, 2), "the message of the queue");
+    }
+
+    #[test]
+    fn the_page_may_be_another_one() {
+        let (mut test, mut there) = with(&[1, 2, 3]);
+        remove(&mut test, &mut there, &[1]);
+        test.open_songs(5);
+        test.app.open_playlist.as_mut().unwrap().uuid = "album:22".into();
+        assert!(test.app.undo_playlist());
+        assert_eq!(page_ids(&test), [1, 2, 3, 4, 5]);
+        let sent = changes(&mut test);
+        assert!(matches!(&sent[..], [Cmd::PutBack { uuid, order, .. }] if uuid == "Morning" && order.is_empty()));
+        let event = there.make(sent.into_iter().next().unwrap(), test.app.net.sent());
+        tell(&mut test, event);
+        assert_eq!((there.ids(), page_ids(&test)), (vec![1, 2, 3], vec![1, 2, 3, 4, 5]));
+    }
+
+    /// From before the removal, as going back shows it until the songs are loaded again.
+    #[test]
+    fn a_page_that_still_has_the_song_gets_no_second_one() {
+        let (mut test, mut there) = with(&[1, 2, 3]);
+        let old = test.app.open_playlist.clone();
+        remove(&mut test, &mut there, &[1]);
+        test.app.open_playlist = old;
+        assert!(test.app.undo_playlist());
+        assert_eq!(page_ids(&test), [1, 2, 3]);
+    }
+
+    #[test]
+    fn more_than_fifty_places_have_no_button() {
+        for (count, is_offered) in [(50, true), (51, false)] {
+            let (mut test, mut there) = with(&(1..=110).collect::<Vec<_>>());
+            let places: Vec<usize> = (0..count).map(|n| n * 2).collect();
+            remove(&mut test, &mut there, &places);
+            assert_eq!(message(&test), format!("Removed {count} tracks from “Morning”"));
+            assert_eq!((button(&mut test).is_some(), test.app.undo_playlist()), (is_offered, is_offered), "{count}");
+        }
+        let (mut test, mut there) = with(&(1..=110).collect::<Vec<_>>());
+        remove(&mut test, &mut there, &(0..100).collect::<Vec<_>>());
+        assert!(button(&mut test).is_some(), "one place, however many songs");
+    }
+
+    #[test]
+    fn signing_out_forgets_it() {
+        let (mut test, mut there) = with(&[1, 2, 3]);
+        remove(&mut test, &mut there, &[1]);
+        test.app.logout();
+        assert!(test.app.playlist_step.is_none() && !test.app.undo_playlist());
+        assert!(changes(&mut test).is_empty() && button(&mut test).is_none());
+    }
+
+    #[test]
+    fn offline_the_button_says_why_and_stays() {
+        let (mut test, mut there) = with(&[1, 2, 3]);
+        remove(&mut test, &mut there, &[1]);
+        test.app.offline = true;
+        let place = button(&mut test).unwrap();
+        test.click(place.center());
+        assert_eq!((message(&test), page_ids(&test)), ("You're offline: playlists can't be changed now", vec![1, 3]));
+        assert!(changes(&mut test).is_empty() && button(&mut test).is_some());
+        test.app.offline = false;
+        presses_undo(&mut test);
+        assert_eq!(page_ids(&test), [1, 2, 3]);
+    }
+
+    #[test]
+    fn what_cannot_be_sent_is_not_shown_as_done() {
+        let full = |test: &mut TestApp| while test.app.net.send(Cmd::CheckPlaylists) {};
+        let (mut test, mut there) = with(&[1, 2, 3]);
+        full(&mut test);
+        test.app.remove_from_playlist(&[1]);
+        assert_eq!((message(&test), page_ids(&test)), (BUSY, vec![1, 2, 3]));
+        changes(&mut test);
+        remove(&mut test, &mut there, &[1]);
+        full(&mut test);
+        assert!(test.app.undo_playlist());
+        assert_eq!((message(&test), page_ids(&test)), (BUSY, vec![1, 3]));
+        changes(&mut test);
+        assert!(test.app.undo_playlist(), "it can be tried again");
+        assert_eq!(page_ids(&test), [1, 2, 3]);
+    }
+
+    /// The songs of the first undo have new ids when the second one names them.
+    #[test]
+    fn a_removal_before_the_answer_to_an_undo_is_undone_too() {
+        let (mut test, mut there) = with(&[1, 2, 3, 4]);
+        remove(&mut test, &mut there, &[1, 2]);
+        assert!(test.app.undo_playlist());
+        let (undo, number) = (changes(&mut test).remove(0), test.app.net.sent());
+        test.app.remove_from_playlist(&[0, 1]);
+        let event = there.make(undo, number);
+        tell(&mut test, event);
+        answer(&mut test, &mut there);
+        assert_eq!((there.ids(), page(&test)), (vec![3, 4], there.list.clone()));
+        assert!(test.app.undo_playlist());
+        assert_eq!(page_ids(&test), [1, 2, 3, 4]);
+        answer(&mut test, &mut there);
+        assert_eq!((there.ids(), page(&test)), (vec![1, 2, 3, 4], there.list.clone()));
+    }
+
+    #[test]
+    fn a_move_is_undone() {
+        for (from, to) in [(0, 4), (4, 0), (1, 3), (3, 2)] {
+            let (mut test, mut there) = with(&[1, 2, 3, 2, 4]);
+            let before = there.list.clone();
+            let mut moved = there.tracks();
+            let entry = Entry::from(&moved[from]);
+            let way_back = moved.get(from + 1).map(Entry::from);
+            let song = moved.remove(from);
+            moved.insert(to, song);
+            there.list = moved.iter().map(|song| (song.id, song.item_id.as_ref().unwrap().to_string())).collect();
+            *test.songs() = moved;
+            let number = test.app.net.sent();
+            let change = Change::Moved { entry, before: way_back };
+            test.app.playlist_step = Some(PlaylistStep { number, uuid: "Morning".into(), title: "Morning".into(), change });
+            tell(&mut test, Ev::Moved { title: "Morning".into(), number });
+            assert_eq!(message(&test), "Moved in “Morning”");
+            let place = button(&mut test).expect("a button");
+            test.click(place.center());
+            assert_eq!(page(&test), before, "{from} to {to}");
+            answer(&mut test, &mut there);
+            assert_eq!(there.list, before, "{from} to {to}");
+            assert!(button(&mut test).is_none(), "an undo is not undone");
+        }
+    }
+
+    #[test]
+    fn five_thousand_songs_come_back() {
+        let (mut test, mut there) = with(&(1..=5000).collect::<Vec<_>>());
+        remove(&mut test, &mut there, &(0..5000).collect::<Vec<_>>());
+        let start = std::time::Instant::now();
+        assert!(test.app.undo_playlist());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(page(&test).len(), 5000);
     }
 }

@@ -57,7 +57,6 @@ pub enum Cmd {
         order: Vec<ItemId>,
     },
     /// Move songs of an own playlist, in this order, before another one that is none of them (`None`: to the end).
-    #[cfg_attr(not(test), expect(dead_code, reason = "no page sends it yet"))]
     MoveInPlaylist {
         uuid: String,
         title: String,
@@ -66,7 +65,6 @@ pub enum Cmd {
         order: Vec<ItemId>,
     },
     /// Undo a removal. The first run is the one nearest to the top.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no page sends it yet"))]
     PutBack {
         uuid: String,
         title: String,
@@ -271,7 +269,7 @@ pub enum Ev {
     /// here and below: that of the command.
     Removed { uuid: String, title: String, entries: Vec<Entry>, number: u64 },
     /// TIDAL has moved songs in a playlist.
-    Moved { uuid: String, title: String, number: u64 },
+    Moved { title: String, number: u64 },
     /// Songs were put back into a playlist, and TIDAL has given them new ids: each old one with its new one. It takes a
     /// removal by an old id without a word and does nothing.
     PutBack { uuid: String, ids: Vec<(ItemId, ItemId)>, number: u64 },
@@ -1667,7 +1665,7 @@ async fn make_change(client: &mut TidalClient, cmd: Cmd, number: u64, half: &mut
             let result = client.move_entries(&uuid, &entries, before.as_ref(), &order, &mut moved).await;
             *half = (moved > 0).then(|| format!("Moved only {moved} of {} in “{title}”", tracks(entries.len())));
             result?;
-            vec![Ev::Moved { uuid, title, number }]
+            vec![Ev::Moved { title, number }]
         }
         Cmd::PutBack { uuid, title, runs, order } => {
             let mut back = Added::default();
@@ -2995,7 +2993,7 @@ pub(crate) mod change_tests {
         match told.into_iter().next() {
             Some(Ev::Info(message) | Ev::Error(message)) => message,
             Some(Ev::Removed { title, entries, number, .. }) => format!("removed {} of {title}, {number}", entries.len()),
-            Some(Ev::Moved { title, number, .. }) => format!("moved in {title}, {number}"),
+            Some(Ev::Moved { title, number }) => format!("moved in {title}, {number}"),
             _ => "nothing".into(),
         }
     }

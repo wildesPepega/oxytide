@@ -91,7 +91,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | ↑ / ↓ | Volume up / down |
 | M | Mute |
 | W | LRCLIB lyrics for this song on / off |
-| Ctrl + Z | Undo a change of the queue |
+| Ctrl + Z | Undo a change of the queue or of a playlist |
 | Ctrl + F or / | Search |
 | Ctrl + , | Settings |
 | F | Open or leave the full-screen player |

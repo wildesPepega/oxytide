@@ -453,12 +453,12 @@ impl Own {
                 crate::download::drop_entries(&mut songs, &entries);
                 Ev::Removed { uuid, title, entries, number }
             }
-            Cmd::MoveInPlaylist { uuid, title, entries, before: next, .. } => {
+            Cmd::MoveInPlaylist { title, entries, before: next, .. } => {
                 let block: Vec<Track> = entries.iter().filter_map(|entry| songs.iter().find(|track| Entry::from(*track) == *entry).cloned()).collect();
                 crate::download::drop_entries(&mut songs, &entries);
                 let at = place(&songs, next);
                 songs.splice(at..at, block);
-                Ev::Moved { uuid, title, number }
+                Ev::Moved { title, number }
             }
             Cmd::PutBack { title, runs, .. } => {
                 // a run can go before a song of the next one

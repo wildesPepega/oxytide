@@ -47,7 +47,7 @@ use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
 use crate::eq::EqShared;
 use crate::link;
 use crate::nav::shuffle_with;
-use crate::model::{total_length, Album, Artist, ArtistPage, CreditGroup, Entry, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
+use crate::model::{total_length, Album, Artist, ArtistPage, CreditGroup, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
 use crate::own_changes::keep_shown;
 use crate::pulse::Pulse;
@@ -61,7 +61,7 @@ use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 pub use pieces::covers_of_a_glide;
 use elsewhere::By;
 use pieces::{beside, WallKind, HEADER_HEIGHT};
-use playlist_edit::{add_to_playlist_menu, Chosen, Songs};
+use playlist_edit::{add_to_playlist_menu, Chosen, PlaylistStep, Songs, Undo};
 use queue_edit::Step;
 use sight::Sight;
 
@@ -700,8 +700,10 @@ pub struct App {
     wall_tried: HashSet<String>,
 
     toast: Option<(String, Instant)>,
-    /// The step of the queue that the button in the message takes back.
-    toast_undoes: Option<u64>,
+    /// What the button in the message takes back.
+    toast_undoes: Option<Undo>,
+    /// The last change of a playlist, until another one is sent.
+    playlist_step: Option<PlaylistStep>,
     #[cfg(debug_assertions)]
     shot: debug_shot::Shot,
     dirty: bool,
@@ -1005,6 +1007,7 @@ impl App {
             wall_tried: HashSet::new(),
             toast: None,
             toast_undoes: None,
+            playlist_step: None,
             #[cfg(debug_assertions)]
             shot: debug_shot::Shot::from_env(),
             dirty: false,
@@ -1211,28 +1214,17 @@ impl App {
                 Ev::SavedUnknown => self.refresh.saved_unknown(),
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
                 Ev::Removed { uuid, title, entries, number } => {
-                    log::debug!("TIDAL has made change {number} of {uuid}");
                     match entries.len() {
                         _ if uuid == LIKED_UUID => {}
-                        1 => self.toast(format!("Removed from “{title}”")),
-                        count => self.toast(format!("Removed {count} tracks from “{title}”")),
+                        1 => self.toast_change(format!("Removed from “{title}”"), number),
+                        count => self.toast_change(format!("Removed {count} tracks from “{title}”"), number),
                     }
                     self.removed_here(&uuid, entries);
                 }
-                Ev::Moved { uuid, title, number } => {
-                    log::debug!("TIDAL has made change {number} of {uuid}");
-                    self.toast(format!("Moved in “{title}”"));
-                }
+                Ev::Moved { title, number } => self.toast_change(format!("Moved in “{title}”"), number),
                 Ev::PutBack { uuid, ids, number } => {
                     log::debug!("TIDAL has made change {number} of {uuid}");
-                    if let Some(open) = self.open_playlist.as_mut().filter(|open| open.uuid == uuid) {
-                        let ids: HashMap<ItemId, ItemId> = ids.into_iter().collect();
-                        for id in Arc::make_mut(&mut open.tracks).iter_mut().filter_map(|track| track.item_id.as_mut()) {
-                            if let Some(new) = ids.get(id) {
-                                id.clone_from(new);
-                            }
-                        }
-                    }
+                    self.ids_changed(&uuid, &ids.into_iter().collect());
                 }
                 Ev::Settled { uuid } => self.look_again(&uuid),
                 // not `ask_again_for_playlists`: a look under way may be older than the last songs
@@ -1947,7 +1939,11 @@ impl App {
                 });
                 self.toast("Downloading".into());
             }
-            TrackAction::RemoveFromPlaylist(index) => self.remove_from_open_playlist(&track, index),
+            TrackAction::RemoveFromPlaylist(index) => {
+                if self.open_playlist.as_ref().is_some_and(|open| open.tracks.get(index).is_some_and(|song| song.id == track.id)) {
+                    self.remove_from_playlist(&[index]);
+                }
+            }
             TrackAction::WordLyrics { track_id, is_on } => self.set_word_lyrics(track_id, is_on),
             TrackAction::EditTransition { next } => {
                 if let Some(uuid) = self.open_playlist.as_ref().map(|open| open.uuid.clone()) {
@@ -1962,20 +1958,6 @@ impl App {
                 }
             }
         }
-    }
-
-    /// Take a song out of the open playlist (one of the user's own): here at once, then on TIDAL.
-    fn remove_from_open_playlist(&mut self, track: &Track, index: usize) {
-        if !self.can_change_playlists() {
-            return;
-        }
-        let Some(open) = self.open_playlist.as_mut().filter(|o| o.tracks.get(index).is_some_and(|t| t.id == track.id)) else {
-            return;
-        };
-        let order = order_of(&open.tracks);
-        let entries = vec![Entry::from(&Arc::make_mut(&mut open.tracks).remove(index))];
-        let (uuid, title) = (open.uuid.clone(), open.title.clone());
-        self.send_change(Cmd::RemoveFromPlaylist { uuid, title, entries, order });
     }
 
     /// Play one track on its own; TIDAL's radio then keeps the music going.
@@ -2613,7 +2595,7 @@ impl App {
         }
         let has_text_field = ctx.memory(|memory| memory.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
         if shows_view && !has_text_field && takes_undo(ctx) {
-            self.undo_queue();
+            self.undo();
         }
         if ctx.wants_keyboard_input() {
             return;
@@ -3136,7 +3118,7 @@ impl App {
     /// With a button that takes back the last change of the queue.
     fn toast_with_undo(&mut self, message: &str) {
         self.toast(message.to_owned());
-        self.toast_undoes = self.queue_steps.newest();
+        self.toast_undoes = self.queue_steps.newest().map(Undo::Queue);
     }
 
     /// Says that a song makes no sound for want of data, unless another message is there.
@@ -3658,6 +3640,7 @@ impl App {
         self.results = None;
         self.queue.clear();
         self.queue_steps.clear();
+        self.playlist_step = None;
         self.current = None;
         self.playing = false;
         (self.resume, self.start_seek, self.broken, self.interrupted) = (None, None, None, None);
@@ -5558,7 +5541,7 @@ impl App {
 
     fn status_toast(&mut self, ctx: &egui::Context) {
         let l = look();
-        if self.toast_undoes.is_some() && self.toast_undoes != self.queue_steps.newest() {
+        if matches!(self.toast_undoes, Some(Undo::Queue(step)) if self.queue_steps.newest() != Some(step)) {
             (self.toast, self.toast_undoes) = (None, None);
         }
         let Some((message, at)) = &self.toast else {
@@ -5644,7 +5627,7 @@ impl App {
             }
             p.galley_with_override_text_color(place.center() - label.size() / 2.0, label, fade(ink, 255.0));
             if resp.clicked() {
-                self.undo_queue();
+                self.undo();
                 return ui::repaint_in(ctx, Duration::ZERO);
             }
         }
@@ -7863,9 +7846,16 @@ mod debug_shot {
                     self.toast = Some((text, Instant::now()));
                 }
             }
-            // `OXYTIDE_SHOT_UNDO` with `OXYTIDE_SHOT_PLAY`: the message after the last song was removed
-            if std::env::var_os("OXYTIDE_SHOT_UNDO").is_some() && self.shot.started_play && self.queue_steps.newest().is_none() {
-                self.queue_remove(self.queue.len().saturating_sub(1));
+            // `OXYTIDE_SHOT_UNDO` with `OXYTIDE_SHOT_PLAY`: the message after the last song was removed (`playlist`: after
+            // three songs were removed from the open playlist)
+            if let (Some(of), true) = (std::env::var_os("OXYTIDE_SHOT_UNDO"), self.shot.started_play) {
+                if of != "playlist" {
+                    if self.queue_steps.newest().is_none() {
+                        self.queue_remove(self.queue.len().saturating_sub(1));
+                    }
+                } else if self.playlist_step.is_none() && self.open_playlist.as_ref().is_some_and(|open| open.tracks.len() > 5) {
+                    self.remove_from_playlist(&[1, 2, 5]);
+                }
             }
             if let Ok(id) = std::env::var("OXYTIDE_SHOT_THEME") {
                 self.cfg.theme = id;
@@ -9331,7 +9321,7 @@ mod tests {
         test.app.play_tracks(open.tracks.to_vec(), 0, None);
         test.app.keep_collection("Morning", "Morning", None, open.tracks.to_vec());
         test.app.push_history();
-        test.app.remove_from_open_playlist(&test_app::song(2), 1);
+        test.app.remove_from_playlist(&[1]);
 
         let ids = |tracks: &[Track]| tracks.iter().map(|track| track.id).collect::<Vec<u64>>();
         let Some(Loc::Playlist(last)) = test.app.history.last() else { panic!("no page to go back to") };

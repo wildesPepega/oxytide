@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::playlist_edit::Undo;
 use super::{list_rows, App, ListSort, Sight, LIKED_UUID};
 use crate::model::{Brake, Entry, LikedStamp, Playlist, Track};
 use crate::net::Cmd;
@@ -116,8 +117,8 @@ pub(super) struct Refresh {
     changed: HashMap<String, u64>,
     /// Playlists that are no longer as their songs were loaded.
     stale: HashSet<String>,
-    /// Songs removed here since the last list of playlists, which is no news.
-    removed: HashMap<String, u32>,
+    /// How many songs were removed here since the last list of playlists, less those put back. That is no news.
+    removed: HashMap<String, i64>,
     /// What a playlist has changed from and to, until its songs are loaded.
     news: HashMap<String, (State, State)>,
     /// The states of a playlist that a load has brought nothing new for.
@@ -325,7 +326,7 @@ impl Refresh {
             let Some(old) = before.get(playlist.uuid.as_str()) else { continue };
             let (from, to) = (state(old), state(playlist));
             let is_news = match removed.get(&playlist.uuid) {
-                Some(&gone) => length(playlist) != length(old).saturating_sub(gone),
+                Some(&gone) => i64::from(length(playlist)) != (i64::from(length(old)) - gone).max(0),
                 None => from != to,
             };
             if is_news && !self.idle_states.get(&playlist.uuid).is_some_and(|idle| idle.contains(&to)) {
@@ -447,19 +448,24 @@ impl App {
         }
     }
 
-    /// Sends what changes something in the account, and notes which answers it makes old.
-    pub(super) fn send_change(&mut self, cmd: Cmd) {
+    /// Sends what changes something in the account, and notes which answers it makes old. False if it was not sent.
+    pub(super) fn send_change(&mut self, cmd: Cmd) -> bool {
         let touched: Vec<String> = match &cmd {
             Cmd::SetLiked { .. } => vec![LIKED_UUID.into()],
             Cmd::SetSaved { .. } => vec![SAVED.into()],
             _ => cmd.changed_playlist().into_iter().chain([PLAYLISTS]).map(String::from).collect(),
         };
         let removed = match &cmd {
-            Cmd::RemoveFromPlaylist { uuid, entries, .. } => Some((uuid.clone(), entries.len() as u32)),
+            Cmd::RemoveFromPlaylist { uuid, entries, .. } => Some((uuid.clone(), entries.len() as i64)),
+            Cmd::PutBack { uuid, runs, .. } => Some((uuid.clone(), -(runs.iter().map(|run| run.songs.len()).sum::<usize>() as i64))),
             _ => None,
         };
         if !self.net.send(cmd) {
-            return;
+            return false;
+        }
+        if touched.iter().any(|what| what == PLAYLISTS) {
+            self.playlist_step = None;
+            self.toast_undoes.take_if(|undo| matches!(undo, Undo::Playlist(_)));
         }
         if let Some((uuid, count)) = removed {
             *self.refresh.removed.entry(uuid).or_default() += count;
@@ -471,6 +477,7 @@ impl App {
             self.refresh.idle_states.remove(&what);
             self.refresh.changed.insert(what, self.net.sent());
         }
+        true
     }
 
     /// The answer was asked for before the last own change of this list: it may undo it.
@@ -1000,7 +1007,7 @@ mod tests {
         test.app.check_for_changes(start + MINUTE);
         asked(&mut test);
         let before = test.app.net.sent();
-        test.app.remove_from_open_playlist(&song(500), 0);
+        test.app.remove_from_playlist(&[0]);
         asked(&mut test);
         test.events.send(there.songs_answer("Morning", before)).unwrap();
         test.app.handle_net_events();
@@ -1129,7 +1136,7 @@ mod tests {
         let mut there = There::new(3);
         let (mut test, start) = started(&there);
         open(&mut test, &there, "Morning");
-        test.app.remove_from_open_playlist(&song(500), 0);
+        test.app.remove_from_playlist(&[0]);
         asked(&mut test);
         // the worker answers a removal with the songs and then the lists
         there.songs.get_mut("Morning").unwrap().remove(0);
@@ -1275,7 +1282,7 @@ mod tests {
         there.answer(&mut test);
         assert_eq!(asked(&mut test), ["reload Morning"]);
         let before = test.app.net.sent();
-        test.app.remove_from_open_playlist(&song(500), 0);
+        test.app.remove_from_playlist(&[0]);
         test.app.open_playlist = None;
         asked(&mut test);
         test.events.send(there.songs_answer("Morning", before)).unwrap();
@@ -1616,8 +1623,8 @@ mod tests {
         let (mut test, _) = started(&there);
         open(&mut test, &there, "Morning");
         let mut answers = Vec::new();
-        for id in 500..510 {
-            test.app.remove_from_open_playlist(&song(id), 0);
+        for _ in 500..510 {
+            test.app.remove_from_playlist(&[0]);
             // what the worker sends after each removal
             answers.push(there.songs_answer("Morning", test.app.net.sent()));
             answers.push(Ev::Playlists(there.lists.clone(), test.app.net.sent()));
@@ -1645,7 +1652,7 @@ mod tests {
                 test.app.send_change(Cmd::EditPlaylist { uuid: "Morning".into(), title: "Dawn".into(), description: String::new(), cover: None, remove_cover: false });
             } else {
                 // the worker's own look at the songs fails here, so only the list of playlists can tell
-                test.app.remove_from_open_playlist(&song(500), 0);
+                test.app.remove_from_playlist(&[0]);
                 there.songs.get_mut("Morning").unwrap().remove(0);
                 there.lists[0].number_of_tracks = Some(2);
             }
@@ -1812,7 +1819,7 @@ mod tests {
         relay(&mut test, &there.wire);
         keep(&mut test, "Morning", &[2, 3]);
         test.app.set_liked(1, false);
-        test.app.remove_from_open_playlist(&song(2), 1);
+        test.app.remove_from_playlist(&[1]);
         test.app.delete_playlist("Evening".into());
         test.app.handle_net_events();
         assert_eq!(on_disk(&test, &[1, 2, 3, 4]), [1, 2, 3, 4], "on the click");
@@ -1869,7 +1876,7 @@ mod tests {
         asked(&mut test);
         let named = |(track_id, name): (u64, &str)| Track { item_id: Some(name.into()), ..song(track_id) };
         test.app.open_playlist.as_mut().unwrap().tracks = Arc::new([(1, "a"), (2, "b"), (1, "c")].map(named).to_vec());
-        test.app.remove_from_open_playlist(&song(1), 2);
+        test.app.remove_from_playlist(&[2]);
         let sent = std::iter::from_fn(|| test.commands.try_recv().ok()).find_map(|cmd| if let Cmd::RemoveFromPlaylist { entries, order, .. } = cmd { Some((entries, order)) } else { None });
         assert_eq!(sent, Some((vec![Entry { track_id: 1, item_id: Some("c".into()) }], vec!["a".into(), "b".into(), "c".into()])));
         assert!(order_of(&[named((1, "a")), song(2)]).is_empty());
@@ -1987,7 +1994,7 @@ mod tests {
         for (event, said) in [
             (removed("Morning", &[1]), "Removed from “Morning”"),
             (removed("Morning", &[1, 2, 3]), "Removed 3 tracks from “Morning”"),
-            (Ev::Moved { uuid: "Morning".into(), title: "Morning".into(), number: 1 }, "Moved in “Morning”"),
+            (Ev::Moved { title: "Morning".into(), number: 1 }, "Moved in “Morning”"),
         ] {
             test.events.send(event).unwrap();
             test.app.handle_net_events();
@@ -2013,6 +2020,27 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_that_was_undone_is_no_news() {
+        for is_answered in [false, true] {
+            let there = There::new(3);
+            let (mut test, start) = started(&there);
+            open(&mut test, &there, "Morning");
+            test.app.open_playlist.as_mut().unwrap().tracks = Arc::new([500, 501].map(|id| Track { item_id: Some(format!("{id}").into()), ..song(id) }).to_vec());
+            test.app.remove_from_playlist(&[0]);
+            let number = test.app.net.sent();
+            if is_answered {
+                test.events.send(Ev::Playlists(vec![list("Morning", "tuesday", 1)], number)).unwrap();
+            }
+            test.events.send(Ev::Removed { uuid: "Morning".into(), title: "Morning".into(), entries: vec![Entry { track_id: 500, item_id: Some("500".into()) }], number }).unwrap();
+            test.app.handle_net_events();
+            assert!(test.app.undo_playlist());
+            asked(&mut test);
+            assert_eq!(check(&mut test, &there, start + MINUTE), ["check liked", "check lists"], "the count was told in between: {is_answered}");
+            assert_eq!(open_ids(&test), [500, 501]);
+        }
+    }
+
+    #[test]
     fn a_song_removed_from_a_playlist_goes_at_once_also_when_the_page_is_left() {
         let there = Served::new(&[1, 2, 1]);
         let mut test = app();
@@ -2021,13 +2049,13 @@ mod tests {
         relay(&mut test, &there.wire);
         there.extra.store(1, Relaxed);
         // one of the two entries of song 1: its file stays
-        test.app.remove_from_open_playlist(&song(1), 2);
+        test.app.remove_from_playlist(&[2]);
         relay(&mut test, &there.wire);
         assert_eq!(on_disk(&test, &[1, 2]), [1, 2]);
         test.app.open_playlist_from(&list("Morning", "monday", 3));
         relay(&mut test, &there.wire);
         let index = open_ids(&test).iter().position(|&id| id == 2).unwrap();
-        test.app.remove_from_open_playlist(&song(2), index);
+        test.app.remove_from_playlist(&[index]);
         test.app.go_home();
         relay(&mut test, &there.wire);
         assert_eq!(on_disk(&test, &[1, 2]), [1]);
