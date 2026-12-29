@@ -7,6 +7,7 @@ mod jam;
 mod jam_view;
 mod pieces;
 mod refresh;
+mod saved;
 mod settings_kit;
 mod settings_view;
 mod sight;
@@ -38,7 +39,7 @@ use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
 use crate::eq::EqShared;
 use crate::link;
 use crate::nav::shuffle_with;
-use crate::model::{Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, SearchResults, Track};
+use crate::model::{Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, Saved, SearchResults, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
 use crate::pulse::Pulse;
 use crate::theme::parts::Rows;
@@ -172,6 +173,8 @@ enum PlAction {
     Queue,
     /// Keep it for offline, or let it go.
     Download(bool),
+    /// Add it to the library, or take it out.
+    Save(bool),
     Share(ShareTarget),
     /// Title, description and cover.
     Edit,
@@ -199,6 +202,8 @@ struct CardState {
     shareable: bool,
     /// Whether it is kept for offline, or `None` if it cannot be.
     download: Option<bool>,
+    /// Whether it is saved to the library, or `None` if it cannot be.
+    saved: Option<bool>,
     bars: [f32; VIZ_BARS],
 }
 
@@ -266,10 +271,26 @@ struct OpenPlaylist {
     uuid: String,
     title: String,
     creator: String,
+    creator_id: Option<u64>,
     description: String,
     cover: Option<String>,
     tracks: Arc<Vec<Track>>,
     loading: bool,
+}
+
+impl OpenPlaylist {
+    fn as_playlist(&self) -> Playlist {
+        Playlist {
+            uuid: self.uuid.clone(),
+            title: self.title.clone(),
+            description: (!self.description.is_empty()).then(|| self.description.clone()),
+            square_image: self.cover.clone(),
+            // (the songs of a mix or an album are not counted anywhere)
+            number_of_tracks: (!self.uuid.contains(':') && !self.loading).then(|| u32::try_from(self.tracks.len()).unwrap_or(u32::MAX)),
+            creator: Some(crate::model::PlaylistCreator { id: self.creator_id, name: (!self.creator.is_empty()).then(|| self.creator.clone()) }),
+            ..Default::default()
+        }
+    }
 }
 
 /// The song that plays as it comes in, and how it goes out to the sound server.
@@ -329,8 +350,11 @@ pub struct App {
     login_busy: bool,
 
     view: View,
+    /// The user's own ones, and nothing else: they can be edited and deleted.
     playlists: Vec<Playlist>,
     playlists_loading: bool,
+    /// Playlists of others, mixes and albums in the library, the one added last first.
+    saved: Vec<Saved>,
     open_playlist: Option<OpenPlaylist>,
     search_query: String,
     results: Option<SearchResults>,
@@ -729,6 +753,7 @@ impl App {
             login_busy: false,
             view: View::Playlists,
             playlists: Vec::new(),
+            saved: Vec::new(),
             open_playlist: None,
             search_query: String::new(),
             results: None,
@@ -949,6 +974,7 @@ impl App {
             if let Some(list) = crate::cache::read::<Vec<Playlist>>("playlists") {
                 app.playlists = list;
             }
+            app.read_saved();
             if let Some(home) = crate::cache::read::<Vec<(String, Vec<Playlist>)>>("home") {
                 app.home = home;
             }
@@ -1013,7 +1039,7 @@ impl App {
     fn handle_net_events(&mut self) {
         while let Some(ev) = self.net.try_recv() {
             // an answer with content: the connection is there
-            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::NoRight { .. } | Ev::PlaysElsewhere { .. } | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_)) && self.offline {
+            if matches!(ev, Ev::LoggedIn { .. } | Ev::Playlists(..) | Ev::Saved(..) | Ev::PlaylistTracks { .. } | Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::NoRight { .. } | Ev::PlaysElsewhere { .. } | Ev::Home(_) | Ev::Search { .. } | Ev::Stream { .. } | Ev::Artist(_)) && self.offline {
                 self.offline = false;
                 self.net.send(Cmd::Online(true));
                 self.refresh.back_online();
@@ -1088,7 +1114,14 @@ impl App {
                     self.request_collection(LIKED_UUID);
                 }
                 // after a sign-out, lists that were still under way belong to nobody
-                Ev::Playlists(..) | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Deleted { .. } | Ev::HomeFailed if self.user.is_none() => {}
+                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Deleted { .. } | Ev::HomeFailed
+                    if self.user.is_none() => {}
+                Ev::Saved(_, asked) if self.is_outdated(refresh::SAVED, asked) => {
+                    self.refresh.arrived(refresh::SAVED, asked);
+                    // it may have been what a change that failed has read back
+                    self.refresh.saved_unknown();
+                    self.ask_again_for_saved();
+                }
                 Ev::Playlists(_, asked) if self.is_outdated(refresh::PLAYLISTS, asked) => {
                     self.refresh.arrived(refresh::PLAYLISTS, asked);
                     self.ask_again_for_playlists();
@@ -1111,6 +1144,12 @@ impl App {
                         self.refresh.liked_nothing_new(stamp);
                     }
                 }
+                Ev::Saved(kinds, asked) => {
+                    if self.refresh.arrived(refresh::SAVED, asked) {
+                        self.saved_arrived(kinds);
+                    }
+                }
+                Ev::SavedUnknown => self.refresh.saved_unknown(),
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
                 Ev::Removed { uuid, track_id, occurrence } => self.removed_here(&uuid, track_id, occurrence),
                 Ev::Deleted { uuid } => self.downloads.forget(collection_kind(&uuid), &uuid),
@@ -1118,6 +1157,8 @@ impl App {
                     if self.refresh.check_failed(&what, is_refused) {
                         if what == refresh::PLAYLISTS {
                             self.ask_again_for_playlists();
+                        } else if what == refresh::SAVED {
+                            self.ask_again_for_saved();
                         } else {
                             self.ask_again_for_songs(&what);
                         }
@@ -1138,6 +1179,7 @@ impl App {
                     self.refresh.playlists_loaded(&self.playlists, &playlists);
                     self.playlists = playlists;
                     self.playlists_loading = false;
+                    self.settle_saved();
                     self.reload_open_playlist();
                 }
                 Ev::PlaylistTracks { uuid, tracks, stamp, whole, asked } => {
@@ -3433,6 +3475,7 @@ impl App {
         self.history.clear();
         self.forward_history.clear();
         self.playlists.clear();
+        self.saved.clear();
         self.open_playlist = None;
         self.results = None;
         self.queue.clear();
@@ -3876,7 +3919,7 @@ impl App {
                     let url = album.cover_url(320);
                     let sub = album.artist_names();
                     let pl = album.as_playlist();
-                    let st = self.card_state(&pl.uuid);
+                    let st = self.card_state(&pl);
                     if let Some(a) = media_card(ui, &self.textures, url.as_deref(), false, false, &album.title, &sub, &st) {
                         act = Some((pl, a));
                     }
@@ -3905,7 +3948,7 @@ impl App {
                         }),
                         ..Default::default()
                     };
-                    let st = self.card_state(&pl.uuid);
+                    let st = self.card_state(&pl);
                     if let Some(a) = media_card(ui, &self.textures, url.as_deref(), false, true, &artist.name, "Artists", &st) {
                         act = Some((pl, a));
                     }
@@ -3925,7 +3968,7 @@ impl App {
                 for pl in results.playlists.iter().take(limit) {
                     let url = pl.cover_url();
                     let sub = format!("{} tracks", pl.track_count());
-                    let st = self.card_state(&pl.uuid);
+                    let st = self.card_state(pl);
                     if let Some(a) = media_card(ui, &self.textures, url.as_deref(), false, false, &pl.title, &sub, &st) {
                         act = Some((pl.clone(), a));
                     }
@@ -3992,7 +4035,7 @@ impl App {
                         (_, Some(c)) => c.name.clone().unwrap_or_default(),
                         _ => String::new(),
                     };
-                    let st = self.card_state(&pl.uuid);
+                    let st = self.card_state(pl);
                     if let Some(a) = media_card(
                         ui,
                         &self.textures,
@@ -4031,10 +4074,12 @@ impl App {
         sections.flat_map(|(_, list)| list).filter(|mix| known.insert(&mix.uuid)).collect()
     }
 
+    /// The liked songs and the user's own playlists.
     fn all_playlists(&self) -> Vec<Playlist> {
-        self.playlists_of_all(0..usize::MAX)
+        self.playlists_of_all(0..self.playlists.len() + 1)
     }
 
+    /// These rows of the library: the liked songs, the user's own playlists, then what is saved to it.
     fn playlists_of_all(&self, rows: Range<usize>) -> Vec<Playlist> {
         let liked = Playlist {
             uuid: LIKED_UUID.to_string(),
@@ -4048,7 +4093,8 @@ impl App {
         };
         let first = (rows.start == 0 && rows.end > 0).then_some(liked);
         let others = rows.start.saturating_sub(1)..rows.end.saturating_sub(1);
-        first.into_iter().chain(self.playlists.iter().skip(others.start).take(others.len()).cloned()).collect()
+        let all = self.playlists.iter().chain(self.saved.iter().map(|saved| &saved.list));
+        first.into_iter().chain(all.skip(others.start).take(others.len()).cloned()).collect()
     }
 
     fn downloaded_lists(&self) -> impl Iterator<Item = &crate::download::store::Collection> {
@@ -4193,6 +4239,7 @@ impl App {
             }
             PlAction::Play if self.playing_from.as_ref() == Some(&pl.uuid) => self.toggle_play(),
             PlAction::Download(false) => self.forget_collection(&pl.uuid),
+            PlAction::Save(is_saved) => self.set_saved(pl, is_saved),
             PlAction::Play | PlAction::Shuffle | PlAction::Queue | PlAction::Download(true) => self.with_tracks_of(pl, action),
             PlAction::Edit => {
                 self.cover_preview = None;
@@ -4441,12 +4488,14 @@ impl App {
     }
 
     /// Per-card state for the playing indicator and the right-click menu.
-    fn card_state(&self, uuid: &str) -> CardState {
+    fn card_state(&self, list: &Playlist) -> CardState {
+        let uuid = list.uuid.as_str();
         CardState {
             id: egui::Id::new(uuid),
             playing_here: self.playing_from.as_deref() == Some(uuid),
             playing: self.playing,
-            own: self.playlists.iter().any(|p| p.uuid == uuid),
+            own: self.owns(uuid),
+            saved: self.is_saved(list),
             shareable: uuid.starts_with("album:") || uuid.starts_with("artist:"),
             download: (self.downloads.signed_in() && !uuid.starts_with("artist:")).then(|| self.downloads.collection(collection_kind(uuid), uuid).is_some()),
             bars: self.viz,
@@ -4477,6 +4526,7 @@ impl App {
             uuid: pl.uuid.clone(),
             title: pl.title.clone(),
             creator,
+            creator_id: pl.creator.as_ref().and_then(|c| c.id),
             description: pl.description.clone().unwrap_or_default(),
             cover: pl.cover_url(),
             loading: cached.is_none(),
@@ -4522,15 +4572,21 @@ impl App {
                 let count = if rows.len() == open.tracks.len() { format!("{} tracks", open.tracks.len()) } else { format!("{} of {} tracks", rows.len(), open.tracks.len()) };
                 ui.label(RichText::new(count).color(look().text_weak).size(12.0));
                 ui.add_space(8.0);
-                side_by_side(ui, self.page_adapts(), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
                     }
                     if !rows.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
                         self.shuffle_tracks(shown(), Some(open.uuid.clone()));
                     }
+                    let list = open.as_playlist();
+                    if let Some(is_saved) = self.is_saved(&list) {
+                        if ui::toggle_button(ui, icons::HEART, if is_saved { "Saved" } else { "Save" }, is_saved).clicked() {
+                            self.set_saved(list, !is_saved);
+                        }
+                    }
                     self.collection_download_button(ui, &open);
-                    if self.card_state(&open.uuid).own && action_button(ui, icons::PENCIL_SIMPLE, "Edit details", false).clicked() {
+                    if self.owns(&open.uuid) && action_button(ui, icons::PENCIL_SIMPLE, "Edit details", false).clicked() {
                         self.cover_preview = None;
                         self.dialog = Some(Dialog::Edit {
                             uuid: open.uuid.clone(),
@@ -4569,7 +4625,7 @@ impl App {
             return;
         }
         // songs of the user's own playlists can be taken out
-        let own = open.uuid != LIKED_UUID && self.card_state(&open.uuid).own;
+        let own = open.uuid != LIKED_UUID && self.owns(&open.uuid);
         let current_id = self.current.as_ref().map(|t| t.id);
         let mut play: Option<usize> = None;
         let mut menu_action: Option<(Track, TrackAction)> = None;
@@ -4842,7 +4898,7 @@ impl App {
                     for pl in &rewind.playlists {
                         let url = pl.cover_url();
                         let sub = pl.description.clone().unwrap_or_default();
-                        let st = self.card_state(&pl.uuid);
+                        let st = self.card_state(pl);
                         if let Some(a) = media_card(ui, &self.textures, url.as_deref(), false, false, &pl.title, &sub, &st) {
                             act = Some((pl.clone(), a));
                         }
@@ -5107,7 +5163,7 @@ impl App {
                         None => album_kind(album).to_string(),
                     };
                     let pl = album.as_playlist();
-                    let st = self.card_state(&pl.uuid);
+                    let st = self.card_state(&pl);
                     if let Some(a) = media_card(ui, &self.textures, url.as_deref(), false, false, &album.title, &sub, &st) {
                         act = Some((pl, a));
                     }
@@ -6754,6 +6810,11 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
     entry(icons::SHUFFLE, "Shuffle", PlAction::Shuffle);
     entry(icons::PLUS, "Add to queue", PlAction::Queue);
     entry(icons::FOLDER_OPEN, "Open", PlAction::Open);
+    match st.saved {
+        Some(true) => entry(icons::HEART, "Remove from library", PlAction::Save(false)),
+        Some(false) => entry(icons::HEART, "Add to library", PlAction::Save(true)),
+        None => {}
+    }
     match st.download {
         Some(true) => entry(icons::TRASH, "Remove download", PlAction::Download(false)),
         Some(false) => entry(icons::DOWNLOAD_SIMPLE, "Download", PlAction::Download(true)),
@@ -7306,7 +7367,7 @@ mod debug_shot {
                     _ => self.settings_tab,
                 };
                 if let Some(n) = self.shot.open {
-                    if let Some(pl) = self.all_playlists().get(n).cloned() {
+                    if let Some(pl) = self.playlists_of_all(n..n + 1).pop() {
                         self.open_playlist_from(&pl);
                     }
                 }

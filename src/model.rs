@@ -252,6 +252,60 @@ impl Playlist {
     }
 }
 
+/// What can be saved to the library besides songs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedKind {
+    Playlist,
+    Mix,
+    Album,
+}
+
+impl SavedKind {
+    pub const ALL: [Self; 3] = [Self::Playlist, Self::Mix, Self::Album];
+
+    pub fn of(uuid: &str) -> Self {
+        if uuid.starts_with("mix:") {
+            Self::Mix
+        } else if uuid.starts_with("album:") {
+            Self::Album
+        } else {
+            Self::Playlist
+        }
+    }
+
+    /// Where it is kept between two starts.
+    pub fn cache_name(self) -> &'static str {
+        match self {
+            Self::Playlist => "saved-playlists",
+            Self::Mix => "saved-mixes",
+            Self::Album => "saved-albums",
+        }
+    }
+}
+
+/// A playlist of somebody else, a mix or an album that is saved to the library.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Saved {
+    /// When, as TIDAL writes it. `None`: here, since TIDAL was asked last.
+    pub added: Option<String>,
+    pub list: Playlist,
+}
+
+impl Saved {
+    /// The one added last comes first.
+    pub fn sort(all: &mut [Self]) {
+        all.sort_by(|a, b| (b.added.is_none(), &b.added).cmp(&(a.added.is_none(), &a.added)));
+    }
+
+    /// Takes in a change made here.
+    pub fn change(all: &mut Vec<Self>, entry: Self, is_saved: bool) {
+        all.retain(|other| other.list.uuid != entry.list.uuid);
+        if is_saved {
+            all.insert(0, entry);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistCreator {

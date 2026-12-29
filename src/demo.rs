@@ -12,7 +12,7 @@ use tokio::sync::mpsc::Receiver as CmdReceiver;
 use crate::config::Settings;
 use crate::envelope::{self, Envelope, PER_SECOND};
 use crate::lrclib::{self, Answer};
-use crate::model::{Album, Artist, ArtistPage, CreditGroup, Lyrics, Playlist, PlaylistCreator, SearchResults, Track};
+use crate::model::{Album, Artist, ArtistPage, CreditGroup, Lyrics, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults, Track};
 use crate::net::{Cmd, Ev};
 use crate::pulse::Pulse;
 
@@ -242,6 +242,17 @@ pub fn home_sections() -> Vec<(String, Vec<Playlist>)> {
     vec![("Made for you".into(), mixes), ("Popular playlists".into(), popular), ("New albums".into(), albums)]
 }
 
+/// One playlist, one mix and one album of those on Home.
+fn saved_lists() -> Vec<Saved> {
+    let sections = home_sections();
+    let entry = |section: usize, n: usize| Saved { added: Some(format!("2026-01-0{}", 3 - section)), list: sections[section].1[n].clone() };
+    vec![entry(1, 1), entry(0, 0), entry(2, 0)]
+}
+
+fn by_kind(saved: &[Saved]) -> Vec<(SavedKind, Vec<Saved>)> {
+    SavedKind::ALL.map(|kind| (kind, saved.iter().filter(|saved| SavedKind::of(&saved.list.uuid) == kind).cloned().collect())).into()
+}
+
 pub fn tracks_for(uuid: &str) -> Vec<Track> {
     let cat = catalog();
     if let Some(id) = uuid.strip_prefix("album:").and_then(|v| v.parse::<u64>().ok()) {
@@ -390,13 +401,19 @@ fn rewind(year: i32) -> crate::model::Rewind {
 // ------------------------------------------------------------------- worker
 
 pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
+    let mut saved = saved_lists();
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::LoadUser => {
                 let _ = ev.send(Ev::LoggedIn { user_id: 1, user_name: "Alex".into(), picture: None, country_code: "US".into() });
                 let _ = ev.send(Ev::Playlists(own_playlists(), u64::MAX));
+                let _ = ev.send(Ev::Saved(by_kind(&saved), u64::MAX));
                 let _ = ev.send(Ev::Home(home_sections()));
             }
+            Cmd::CheckSaved => {
+                let _ = ev.send(Ev::Saved(by_kind(&saved), u64::MAX));
+            }
+            Cmd::SetSaved { entry, is_saved } => Saved::change(&mut saved, *entry, is_saved),
             Cmd::LoadHome => {
                 let _ = ev.send(Ev::Home(home_sections()));
             }

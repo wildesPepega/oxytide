@@ -8,7 +8,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::{Album, Artist, CreditGroup, LikedStamp, Lyrics, Playlist, PlaylistCreator, SearchResults, StreamInfo, Track};
+use crate::model::{Album, Artist, CreditGroup, LikedStamp, Lyrics, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults, StreamInfo, Track};
 
 const AUTH_URL: &str = "https://auth.tidal.com/v1/oauth2";
 const API_URL: &str = "https://api.tidal.com/v1";
@@ -519,6 +519,12 @@ impl TidalClient {
                 .header("Authorization", format!("Bearer {token}"));
             if !form.is_empty() {
                 req = req.form(form);
+            } else if method == reqwest::Method::PUT {
+                // reqwest sends none for an empty body, which some servers refuse with 411
+                req = req.header("Content-Length", "0");
+            }
+            if url.contains("/v2/") {
+                req = req.header("x-tidal-client-version", CLIENT_VERSION);
             }
             if let Some(etag) = etag {
                 req = req.header("If-None-Match", etag);
@@ -970,6 +976,134 @@ impl TidalClient {
                     .is_none_or(|id| id == user_id || id == 0)
             })
             .collect())
+    }
+
+    /// What the user has saved of one kind, in the order it comes.
+    pub async fn saved(&mut self, kind: SavedKind) -> Result<Vec<Saved>> {
+        let user_id = self.user_id.ok_or_else(|| anyhow!("not signed in"))?;
+        match kind {
+            SavedKind::Playlist => self.saved_of_user(user_id, "playlists", saved_playlist).await,
+            SavedKind::Album => self.saved_of_user(user_id, "albums", saved_album).await,
+            SavedKind::Mix => self.saved_mixes().await,
+        }
+    }
+
+    async fn saved_of_user(&mut self, user_id: u64, what: &str, parse: fn(&Value) -> Option<Playlist>) -> Result<Vec<Saved>> {
+        let cc = self.country_code.clone();
+        let mut saved = Vec::new();
+        let mut pages = Pages::default();
+        loop {
+            let (limit, offset) = (SAVED_PAGE.to_string(), pages.sent.to_string());
+            let mut query = vec![("countryCode", cc.as_str()), ("limit", &limit), ("offset", &offset)];
+            if what == "albums" {
+                query.extend([("order", "DATE"), ("orderDirection", "DESC")]);
+            }
+            let value = self.get_value(&format!("{API_URL}/users/{user_id}/favorites/{what}"), &query).await?;
+            let items = value.get("items").and_then(Value::as_array).ok_or_else(|| anyhow!("no list in the answer"))?;
+            saved.extend(items.iter().filter_map(|entry| Some(Saved { added: date_of(entry, "created"), list: parse(entry.get("item")?)? })));
+            if pages.take(items.len(), value.get("totalNumberOfItems").and_then(Value::as_u64), SAVED_PAGE)? {
+                return Ok(saved);
+            }
+        }
+    }
+
+    async fn saved_mixes(&mut self) -> Result<Vec<Saved>> {
+        let (cc, limit) = (self.country_code.clone(), SAVED_PAGE.to_string());
+        let mut saved = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut query = vec![
+                ("countryCode", cc.as_str()),
+                ("limit", &limit),
+                ("order", "DATE"),
+                ("orderDirection", "DESC"),
+                ("locale", "en_US"),
+                ("deviceType", "BROWSER"),
+            ];
+            query.extend(cursor.as_deref().map(|cursor| ("cursor", cursor)));
+            let value = self.get_value(&format!("{API_V2_URL}/favorites/mixes"), &query).await?;
+            let items = value.get("items").and_then(Value::as_array).ok_or_else(|| anyhow!("no list in the answer"))?;
+            saved.extend(items.iter().filter_map(|mix| Some(Saved { added: date_of(mix, "dateAdded"), list: parse_mix(mix)? })));
+            let next = value.get("cursor").and_then(Value::as_str).map(str::to_string);
+            if items.is_empty() || next.is_none() || next == cursor {
+                return Ok(saved);
+            }
+            cursor = next;
+        }
+    }
+
+    /// Saves a playlist of somebody else, a mix or an album to the library, or takes it out.
+    pub async fn set_saved(&mut self, uuid: &str, is_saved: bool) -> Result<()> {
+        use reqwest::Method;
+        let user_id = self.user_id.ok_or_else(|| anyhow!("not signed in"))?;
+        let cc = self.country_code.clone();
+        if let Some(id) = uuid.strip_prefix("mix:") {
+            let what = if is_saved { "add" } else { "remove" };
+            self.write(Method::PUT, &format!("{API_V2_URL}/favorites/mixes/{what}?mixIds={id}&onArtifactNotFound=FAIL&countryCode={cc}"), &[], None).await?;
+        } else if let Some(id) = uuid.strip_prefix("album:") {
+            let albums = format!("{API_URL}/users/{user_id}/favorites/albums");
+            if is_saved {
+                self.write(Method::POST, &albums, &[("albumIds", id), ("countryCode", &cc)], None).await?;
+            } else {
+                self.write(Method::DELETE, &format!("{albums}/{id}?countryCode={cc}"), &[], None).await?;
+            }
+        } else {
+            let folders = format!("{API_V2_URL}/my-collection/playlists/folders");
+            if is_saved {
+                self.write(Method::PUT, &format!("{folders}/add-favorites?folderId=root&uuids={uuid}&countryCode={cc}"), &[], None).await?;
+            } else {
+                // TIDAL deletes an own playlist for good with the same request
+                if self.is_own_playlist(user_id, uuid).await? {
+                    return Err(anyhow!("This playlist is your own"));
+                }
+                self.write(Method::PUT, &format!("{folders}/remove?trns=trn:playlist:{uuid}&countryCode={cc}"), &[], None).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whatever is not certain is an error.
+    async fn is_own_playlist(&mut self, user_id: u64, uuid: &str) -> Result<bool> {
+        let creator = match self.playlist(uuid).await {
+            Ok(playlist) => playlist.creator.and_then(|creator| creator.id),
+            Err(e) if is_missing(&e) => None,
+            Err(e) => return Err(e),
+        };
+        match creator {
+            Some(id) if id != 0 => Ok(id == user_id),
+            _ => self.is_among_own_playlists(user_id, uuid).await,
+        }
+    }
+
+    /// Reads what `user_playlists` reads, but a list that may lack an entry is an error here.
+    async fn is_among_own_playlists(&mut self, user_id: u64, uuid: &str) -> Result<bool> {
+        let cc = self.country_code.clone();
+        let mut pages = Pages::default();
+        let mut known = std::collections::HashSet::new();
+        loop {
+            let offset = pages.sent.to_string();
+            let value = self
+                .get_value(&format!("{API_URL}/users/{user_id}/playlists"), &[("countryCode", &cc), ("limit", "100"), ("offset", &offset)])
+                .await?;
+            let items = value.get("items").and_then(Value::as_array).ok_or_else(|| anyhow!("no list in the answer"))?;
+            for entry in items {
+                let Some(id) = entry.get("uuid").and_then(Value::as_str) else { continue };
+                if id == uuid {
+                    let creator = entry.pointer("/creator/id").and_then(Value::as_u64);
+                    return Ok(creator.is_none_or(|creator| creator == user_id || creator == 0));
+                }
+                known.insert(id.to_string());
+            }
+            if pages.take(items.len(), value.get("totalNumberOfItems").and_then(Value::as_u64), 100)? {
+                break;
+            }
+        }
+        // fewer names than entries: one had none, or came twice because the list moved, and another may be missing
+        if pages.is_whole() && known.len() as u64 == pages.sent {
+            Ok(false)
+        } else {
+            Err(anyhow!("Could not make sure that this playlist is not your own"))
+        }
     }
 
     pub async fn playlist_tracks(&mut self, uuid: &str) -> Result<Listing> {
@@ -1524,6 +1658,26 @@ fn parse_mix(value: &Value) -> Option<Playlist> {
     })
 }
 
+const SAVED_PAGE: u32 = 50;
+
+/// When an entry of the library was added. One that does not say comes last.
+fn date_of(entry: &Value, name: &str) -> Option<String> {
+    Some(entry.get(name).and_then(Value::as_str).unwrap_or_default().to_string())
+}
+
+fn saved_playlist(item: &Value) -> Option<Playlist> {
+    let mut playlist = parse_playlist(item)?;
+    // TIDAL gives no name for its own ones
+    if let Some(creator) = playlist.creator.as_mut().filter(|creator| creator.id == Some(0)) {
+        creator.name.get_or_insert_with(|| "TIDAL".into());
+    }
+    Some(playlist)
+}
+
+fn saved_album(item: &Value) -> Option<Playlist> {
+    serde_json::from_value::<Album>(item.clone()).ok().map(|album| album.as_playlist())
+}
+
 /// One of TIDAL's "most listened" mixes (of all time, a year or a month), with its date, as a
 /// playlist with the id `mix:<id>`.
 fn parse_history_mix(item: &Value) -> Option<(String, Playlist)> {
@@ -1719,6 +1873,15 @@ pub mod test_server {
 
     /// `answer` makes status and body from the first line of a request; each has its own thread.
     pub fn serve(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (String, Seen) {
+        listen(answer, false)
+    }
+
+    /// The same, but what is seen are the whole requests.
+    pub fn serve_whole(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (String, Seen) {
+        listen(answer, true)
+    }
+
+    fn listen(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static, is_whole: bool) -> (String, Seen) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let (seen, answer) = (Seen::default(), Arc::new(answer));
@@ -1735,9 +1898,11 @@ pub mod test_server {
                     }
                     let request = String::from_utf8_lossy(&request).into_owned();
                     let length = request.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse::<usize>().ok());
-                    let _ = stream.read_exact(&mut vec![0; length.unwrap_or(0)]);
+                    let mut form = vec![0; length.unwrap_or(0)];
+                    let _ = stream.read_exact(&mut form);
                     let line = request.lines().next().unwrap_or_default().to_string();
-                    requests.lock().unwrap().push(line.clone());
+                    let seen = if is_whole { request + &String::from_utf8_lossy(&form) } else { line.clone() };
+                    requests.lock().unwrap().push(seen);
                     let (status, body) = answer(&line);
                     let _ = write!(stream, "HTTP/1.1 {status} X\r\nETag: \"1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 });
@@ -1852,6 +2017,212 @@ mod waveform_tests {
             assert!(!is_session_expired(&error) && !crate::net::is_offline(&error));
             assert_eq!(seen.lock().unwrap().len(), 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod saved_tests {
+    use super::test_server::{client, serve, serve_whole};
+    use super::*;
+
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    fn signed_in(address: &str) -> TidalClient {
+        let mut client = client(address);
+        client.user_id = Some(1);
+        client
+    }
+
+    fn number(line: &str, name: &str) -> usize {
+        line.split(['?', '&', ' ']).find_map(|part| part.strip_prefix(name)?.strip_prefix('=')?.parse().ok()).unwrap()
+    }
+
+    fn names(saved: &[Saved]) -> Vec<(&str, &str)> {
+        saved.iter().map(|saved| (saved.list.uuid.as_str(), saved.list.title.as_str())).collect()
+    }
+
+    #[test]
+    fn saved_playlists_are_read_page_by_page() {
+        let (address, seen) = serve(|line| {
+            let entry = |n: usize| serde_json::json!({ "created": format!("2026-12-01T00:00:00.{n:03}+0000"), "item": {
+                "uuid": format!("p{n}"), "title": format!("List {n}"), "numberOfTracks": 24, "numberOfVideos": 1, "creator": { "id": 0 }, "type": "EDITORIAL",
+            } });
+            let items: Vec<_> = (0..60).skip(number(line, "offset")).take(number(line, "limit")).map(entry).collect();
+            (200, serde_json::json!({ "limit": 50, "totalNumberOfItems": 60, "items": items }).to_string())
+        });
+        let saved = wait(signed_in(&address).saved(SavedKind::Playlist)).unwrap();
+        assert_eq!(saved.len(), 60);
+        let last = &saved[59];
+        assert_eq!((last.list.uuid.as_str(), last.added.as_deref()), ("p59", Some("2026-12-01T00:00:00.059+0000")));
+        assert_eq!((last.list.track_count(), last.list.creator.as_ref().unwrap().name.as_deref()), (25, Some("TIDAL")));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.iter().all(|line| line.starts_with("GET /v1/users/1/favorites/playlists?") && line.contains("countryCode=DE") && line.contains("limit=50")), "{seen:?}");
+    }
+
+    #[test]
+    fn saved_albums_come_as_albums() {
+        let (address, seen) = serve(|_| {
+            let items = serde_json::json!([
+                { "created": "2026-12-02", "item": { "id": 7, "title": "Seven", "cover": "a-b", "artists": [{ "id": 3, "name": "Three" }], "numberOfTracks": 9 } },
+                { "created": "2026-12-01", "item": null },
+            ]);
+            (200, serde_json::json!({ "totalNumberOfItems": 2, "items": items }).to_string())
+        });
+        let saved = wait(signed_in(&address).saved(SavedKind::Album)).unwrap();
+        assert_eq!(names(&saved), [("album:7", "Seven")]);
+        assert_eq!(saved[0].list.creator.as_ref().unwrap().name.as_deref(), Some("Three"));
+        assert!(saved[0].list.cover_url().is_some());
+        let seen = seen.lock().unwrap()[0].clone();
+        assert!(seen.starts_with("GET /v1/users/1/favorites/albums?") && seen.contains("order=DATE&orderDirection=DESC"), "{seen}");
+    }
+
+    #[test]
+    fn saved_mixes_go_on_at_the_cursor_and_leave_videos_out() {
+        let (address, seen) = serve(|line| {
+            let mix = |id: &str, kind: &str| serde_json::json!({ "dateAdded": "2026-12-03", "id": id, "mixType": kind, "title": id, "subTitle": "who", "images": { "MEDIUM": { "url": "https://a.example/m" } } });
+            let (items, cursor) = if line.contains("cursor=next") {
+                (vec![mix("c", "DISCOVERY_MIX")], serde_json::Value::Null)
+            } else {
+                (vec![mix("a", "HISTORY_ALLTIME_MIX"), mix("b", "VIDEO_DAILY_MIX")], "next".into())
+            };
+            (200, serde_json::json!({ "items": items, "cursor": cursor }).to_string())
+        });
+        let saved = wait(signed_in(&address).saved(SavedKind::Mix)).unwrap();
+        assert_eq!(names(&saved), [("mix:a", "a"), ("mix:c", "c")]);
+        assert_eq!(saved[0].added.as_deref(), Some("2026-12-03"));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].starts_with("GET /v2/favorites/mixes?") && seen[0].contains("deviceType=BROWSER"), "{seen:?}");
+    }
+
+    #[test]
+    fn a_cursor_that_stays_where_it_is_ends() {
+        let (address, seen) = serve(|_| (200, r#"{"items":[{"id":"a","title":"a"}],"cursor":"same"}"#.into()));
+        assert!(wait(signed_in(&address).saved(SavedKind::Mix)).is_ok());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn no_list_is_a_failure_and_an_empty_one_is_not() {
+        for kind in SavedKind::ALL {
+            for (body, is_list) in [("{}", false), (r#"{"items":[],"totalNumberOfItems":0,"cursor":null}"#, true)] {
+                let (address, _) = serve(move |_| (200, body.into()));
+                let saved = wait(signed_in(&address).saved(kind));
+                assert_eq!(saved.ok().map(|saved| saved.len()), is_list.then_some(0), "{kind:?} {body}");
+            }
+        }
+    }
+
+    /// The requests that change something, whole.
+    fn changes(uuid: &str, is_saved: bool, playlist: serde_json::Value) -> Vec<String> {
+        let (address, seen) = serve_whole(move |line| match line {
+            line if line.starts_with("GET /v1/playlists/") => (200, playlist.to_string()),
+            line if line.starts_with("GET ") => (200, r#"{"items":[],"totalNumberOfItems":0}"#.into()),
+            _ => (200, "{}".into()),
+        });
+        wait(signed_in(&address).set_saved(uuid, is_saved)).unwrap();
+        let seen = seen.lock().unwrap().clone();
+        seen.into_iter().filter(|request| !request.starts_with("GET ")).collect()
+    }
+
+    #[test]
+    fn each_kind_is_saved_and_removed_in_its_own_way() {
+        for (uuid, is_saved, line, form) in [
+            ("p-1", true, "PUT /v2/my-collection/playlists/folders/add-favorites?folderId=root&uuids=p-1&countryCode=DE ", ""),
+            ("p-1", false, "PUT /v2/my-collection/playlists/folders/remove?trns=trn:playlist:p-1&countryCode=DE ", ""),
+            ("mix:0a", true, "PUT /v2/favorites/mixes/add?mixIds=0a&onArtifactNotFound=FAIL&countryCode=DE ", ""),
+            ("mix:0a", false, "PUT /v2/favorites/mixes/remove?mixIds=0a&onArtifactNotFound=FAIL&countryCode=DE ", ""),
+            ("album:7", true, "POST /v1/users/1/favorites/albums ", "albumIds=7&countryCode=DE"),
+            ("album:7", false, "DELETE /v1/users/1/favorites/albums/7?countryCode=DE ", ""),
+        ] {
+            let sent = changes(uuid, is_saved, serde_json::json!({ "uuid": uuid, "creator": { "id": 0 } }));
+            assert_eq!(sent.len(), 1, "{uuid} {is_saved}: {sent:?}");
+            let (head, body) = sent[0].split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with(line), "{uuid} {is_saved}: {head}");
+            assert_eq!(body, form, "{uuid} {is_saved}");
+            let head = head.to_ascii_lowercase();
+            assert_eq!(head.contains("x-tidal-client-version: "), line.contains(" /v2/"), "{head}");
+            assert!(!line.starts_with("PUT ") || head.contains("content-length: 0"), "{head}");
+        }
+    }
+
+    #[test]
+    fn an_own_playlist_is_never_taken_out_of_the_library() {
+        let of = |creator: serde_json::Value| serde_json::json!({ "uuid": "p", "title": "p", "creator": creator });
+        let nobody = serde_json::json!({ "uuid": "p", "title": "p" });
+        for (what, status, playlist, is_listed, may_go) in [
+            ("made by the user", 200, of(serde_json::json!({ "id": 1 })), false, false),
+            ("made by the user and listed", 200, of(serde_json::json!({ "id": 1 })), true, false),
+            ("without a name, listed", 200, of(serde_json::json!({ "id": 0 })), true, false),
+            ("made by nobody, listed", 200, nobody.clone(), true, false),
+            ("not found, listed", 404, nobody.clone(), true, false),
+            ("not to be read", 500, nobody.clone(), false, false),
+            ("made by somebody else", 200, of(serde_json::json!({ "id": 2 })), false, true),
+            ("made by TIDAL", 200, of(serde_json::json!({ "id": 0 })), false, true),
+            ("deleted by whoever made it", 404, nobody, false, true),
+        ] {
+            let (address, seen) = serve(move |line| {
+                if line.starts_with("GET /v1/playlists/p?") {
+                    (status, playlist.to_string())
+                } else if line.starts_with("GET /v1/users/1/playlists?") {
+                    let items = if is_listed { vec![serde_json::json!({ "uuid": "p", "title": "p", "creator": { "id": 0 } })] } else { vec![] };
+                    (200, serde_json::json!({ "totalNumberOfItems": items.len(), "items": items }).to_string())
+                } else {
+                    (200, "{}".into())
+                }
+            });
+            let result = wait(signed_in(&address).set_saved("p", false));
+            let is_sent = seen.lock().unwrap().iter().any(|line| line.starts_with("PUT "));
+            assert_eq!((result.is_ok(), is_sent), (may_go, may_go), "{what}");
+        }
+    }
+
+    /// Removes the playlist `o110`, whose creator is not known, with own playlists `o0`, `o1` and so on, of which
+    /// TIDAL sends the first `sent`. Gives whether that worked and whether the request went out.
+    fn remove_with_own(sent: usize, total: Option<usize>, status: u16, entry: fn(usize) -> serde_json::Value) -> (bool, bool) {
+        let (address, seen) = serve(move |line| {
+            if line.starts_with("GET /v1/playlists/") {
+                (status, r#"{"uuid":"o110","title":"o110","creator":{"id":0}}"#.into())
+            } else if line.starts_with("GET /v1/users/1/playlists?") {
+                let items: Vec<_> = (0..sent).skip(number(line, "offset")).take(number(line, "limit")).map(entry).collect();
+                (200, serde_json::json!({ "totalNumberOfItems": total, "items": items }).to_string())
+            } else {
+                (200, "{}".into())
+            }
+        });
+        let result = wait(signed_in(&address).set_saved("o110", false));
+        let is_sent = seen.lock().unwrap().iter().any(|line| line.starts_with("PUT "));
+        (result.is_ok(), is_sent)
+    }
+
+    #[test]
+    fn nothing_is_removed_if_only_a_part_of_the_own_playlists_came() {
+        let own = |n: usize| serde_json::json!({ "uuid": format!("o{n}"), "title": "own", "creator": { "id": 0 } });
+        let nameless = |n: usize| if n == 5 { serde_json::json!({ "title": "own" }) } else { serde_json::json!({ "uuid": format!("o{n}") }) };
+        let twice = |n: usize| serde_json::json!({ "uuid": format!("o{}", n.min(98)) });
+        for status in [200, 404] {
+            let remove = |sent, total, entry| remove_with_own(sent, total, status, entry);
+            assert_eq!(remove(60, Some(120), own), (false, false), "{status}: 60 of 120");
+            assert_eq!(remove(100, None, own), (false, false), "{status}: 100 without a total");
+            assert_eq!(remove(0, Some(120), own), (false, false), "{status}: 0 of 120");
+            assert_eq!(remove(0, None, own), (false, false), "{status}: none, without a total");
+            assert_eq!(remove(100, Some(100), nameless), (false, false), "{status}: one that does not say which");
+            assert_eq!(remove(100, Some(100), twice), (false, false), "{status}: one that came twice");
+            assert_eq!(remove(120, Some(120), own), (false, false), "{status}: it is on the second page");
+            assert_eq!(remove(110, Some(110), own), (true, true), "{status}: all, and it is not there");
+        }
+    }
+
+    #[test]
+    fn nothing_is_removed_while_the_own_playlists_are_not_known() {
+        let (address, seen) = serve(|line| if line.starts_with("GET /v1/playlists/") { (200, r#"{"uuid":"p","creator":{"id":0}}"#.into()) } else { (500, "{}".into()) });
+        assert!(wait(signed_in(&address).set_saved("p", false)).is_err());
+        assert!(!seen.lock().unwrap().iter().any(|line| line.starts_with("PUT ")));
+        let mut nobody = client(&address);
+        assert!(wait(nobody.set_saved("p", false)).is_err(), "without a user, nobody knows whose it is");
     }
 }
 
