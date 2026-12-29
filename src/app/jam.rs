@@ -388,6 +388,15 @@ impl App {
         }
     }
 
+    /// Both are places after the current song.
+    pub(super) fn jam_move(&mut self, from: usize, to: usize) {
+        let before = if to > from { to } else { to.saturating_sub(1) };
+        let after = if before == self.queue_index { Some(After::Current) } else { self.jam_entry_at(before).map(After::Entry) };
+        if let Some((entry, after)) = self.jam_entry_at(from).zip(after) {
+            self.jam_op(Op::Move { entry, after });
+        }
+    }
+
     pub(super) fn jam_jump(&mut self, idx: usize) {
         if let Some(entry) = self.jam_entry_at(idx) {
             self.jam_by_hand();
@@ -1081,6 +1090,50 @@ pub(super) mod tests {
         assert!(test.app.loading.is_none() && test.app.toast.is_none());
         breaks_off(&mut test, &said);
         assert_eq!(test.app.loading, Some(2));
+    }
+
+    #[test]
+    fn a_move_goes_to_the_room() {
+        let me = SenderId::default();
+        for (from, to, after) in [
+            (4, 2, After::Current),
+            (4, 3, After::Entry((me, 3))),
+            (2, 3, After::Entry((me, 4))),
+            (2, 4, After::Entry((me, 5))),
+            (3, 2, After::Current),
+        ] {
+            let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
+            let mut ops = joins(&mut test, &[1, 2, 3, 4, 5], Some(2));
+            ops();
+            let ids = |app: &App| app.queue.iter().map(|song| song.id).collect::<Vec<_>>();
+            let mut wanted = ids(&test.app);
+            let song = wanted.remove(from);
+            wanted.insert(to, song);
+            test.app.queue_move(from, to);
+            let asked = ops();
+            let [op @ Op::Move { entry, after: found }] = &asked[..] else { panic!("{from} to {to}: {asked:?}") };
+            assert_eq!((*entry, *found), ((me, from as u32 + 1), after), "{from} to {to}");
+            assert_eq!(ids(&test.app), [1, 2, 3, 4, 5], "only the room moves it");
+            assert!(!test.app.undo_queue());
+
+            let mut room = Room::clone(&test.app.jam.as_ref().unwrap().room);
+            room.joined(1, 1);
+            room.apply(2, 1, me, Op::Hello { name: "Alex".into(), public: [0; 32], latency_ms: 10, creator: true }, 0);
+            room.apply(3, 1, me, op.clone(), 0);
+            test.app.jam_room(Arc::new(room), ClockView::default());
+            assert_eq!(ids(&test.app), wanted, "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn nothing_that_was_played_moves_in_a_jam() {
+        let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
+        let mut ops = joins(&mut test, &[1, 2, 3, 4], Some(2));
+        ops();
+        for (from, to) in [(0, 3), (1, 3), (3, 1), (3, 0), (2, 2), (2, 4), (4, 2)] {
+            test.app.queue_move(from, to);
+            assert!(ops().is_empty(), "{from} to {to}");
+        }
     }
 
     /// The songs asked for with whether that claims the right to stream, and the claims without a song.

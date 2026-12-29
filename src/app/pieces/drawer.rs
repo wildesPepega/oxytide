@@ -86,7 +86,12 @@ impl App {
         let ui = &mut ui;
         let [words, credits] = self.tab_labels(ui);
         let (title, tab) = match what {
-            Drawer::Queue | Drawer::Jam => return self.queue_panel(ui),
+            Drawer::Queue | Drawer::Jam => {
+                if self.drawer.is_none() {
+                    self.end_row_drag(ui.ctx());
+                }
+                return self.queue_panel(ui);
+            }
             Drawer::Text => (words, NowTab::Lyrics),
             Drawer::Credits => (credits, NowTab::Credits),
         };

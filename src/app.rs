@@ -520,6 +520,9 @@ pub struct App {
     import: Option<ImportState>,
     import_job: u64,
     queue_open: bool,
+    row_drag: Option<pieces::RowDrag>,
+    /// Whether the last press was that of a finger.
+    is_touched: bool,
     drawer: Option<pieces::Drawer>,
     /// What the drawer shows, also while it slides out.
     drawer_content: Option<pieces::Drawer>,
@@ -877,6 +880,8 @@ impl App {
             import: None,
             import_job: 0,
             queue_open: false,
+            row_drag: None,
+            is_touched: false,
             drawer: None,
             drawer_content: None,
             drawer_button: None,
@@ -1919,6 +1924,11 @@ impl App {
         } else {
             (self.queue_index + 1..self.queue.len()).collect()
         }
+    }
+
+    /// How many songs play after the current one.
+    fn count_upcoming(&self) -> usize {
+        self.queue.len().saturating_sub(self.place() + 1)
     }
 
     /// Where the current song is in the order they play in.
@@ -5669,7 +5679,7 @@ impl App {
         // dialogs and open menus close by themselves
         let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
         let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if escaped && !self.end_drag() && !ctx.wants_keyboard_input() && !closes_itself {
+        if escaped && !self.end_row_drag(ctx) && !self.end_drag() && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
                 self.profile_menu_open = false;
             } else if self.drawer.is_some() {
@@ -7038,42 +7048,39 @@ fn clock_seed() -> u64 {
 
 /// Screenshot runs (debug builds): `OXYTIDE_SHOT_CLICK=x,y[,right|,down];x,y…` clicks at these
 /// points (or turns the wheel down there) one after the other, the first 4 s after the start,
-/// then every 1.5 s.
+/// then every 1.5 s. `x,y,press` leaves the button down, and `x,y,move` only goes there.
 #[cfg(debug_assertions)]
 fn shot_clicks(input: &mut egui::RawInput) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     static STEP: AtomicUsize = AtomicUsize::new(0);
     let Ok(spec) = std::env::var("OXYTIDE_SHOT_CLICK") else { return };
-    let clicks: Vec<(egui::Pos2, Option<egui::PointerButton>)> = spec
+    let clicks: Vec<(egui::Pos2, &str)> = spec
         .split(';')
         .filter_map(|c| {
             let mut p = c.split(',');
             let (x, y) = (p.next()?.trim().parse().ok()?, p.next()?.trim().parse().ok()?);
-            let button = match p.next().map(str::trim) {
-                Some("right") => Some(egui::PointerButton::Secondary),
-                Some("down") => None,
-                _ => Some(egui::PointerButton::Primary),
-            };
-            Some((egui::pos2(x, y), button))
+            Some((egui::pos2(x, y), p.next().map_or("", str::trim)))
         })
         .collect();
     let elapsed = START.get_or_init(Instant::now).elapsed().as_secs_f32();
     let step = STEP.load(Ordering::Relaxed);
-    let Some(&(pos, button)) = clicks.get(step / 3) else { return };
+    let Some(&(pos, what)) = clicks.get(step / 3) else { return };
     if elapsed < 4.0 + 1.5 * (step / 3) as f32 {
         return;
     }
     // the pointer gets there first (a jump would count as a fling), then presses and releases
     input.events.push(egui::Event::PointerMoved(pos));
-    match button {
-        Some(button) if !step.is_multiple_of(3) => {
-            input.events.push(egui::Event::PointerButton { pos, button, pressed: step % 3 == 1, modifiers: input.modifiers });
-        }
-        None if step % 3 == 1 => {
+    match (what, step % 3) {
+        (_, 0) | ("move", _) | ("press", 2) => {}
+        ("down", 1) => {
             input.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -800.0), modifiers: input.modifiers });
         }
-        _ => {}
+        ("down", _) => {}
+        _ => {
+            let button = if what == "right" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+            input.events.push(egui::Event::PointerButton { pos, button, pressed: step % 3 == 1, modifiers: input.modifiers });
+        }
     }
     STEP.store(step + 1, Ordering::Relaxed);
 }
@@ -7491,6 +7498,9 @@ mod debug_shot {
                 self.settings_open = self.shot.settings;
                 self.now_open = self.shot.now;
                 self.queue_open = self.shot.queue;
+                if self.shot.queue && self.queue_is_in_drawer() {
+                    self.open_drawer(super::pieces::Drawer::Queue);
+                }
                 self.profile_menu_open = self.shot.profile;
                 self.wall.is_open |= self.shot.wall.is_some();
                 // `OXYTIDE_SHOT_JAMTAB`: the queue panel on its jam tab (once a jam is on)

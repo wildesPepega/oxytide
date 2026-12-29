@@ -16,7 +16,6 @@ pub(super) enum Step {
     /// Where each song was in the queue and in the shuffled order, lowest index first.
     Removed { songs: Vec<(usize, Option<usize>, Track)> },
     /// Places in the order the songs play in.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no song can be moved yet"))]
     Moved { from: usize, to: usize },
     Replaced { queue: Box<SavedQueue>, was_playing: bool, was_shuffled: bool },
 }
@@ -98,6 +97,18 @@ impl App {
             }
         }
         true
+    }
+
+    /// Both are places in the order the songs play in, after the current one.
+    pub(super) fn queue_move(&mut self, from: usize, to: usize) {
+        if from == to || from.min(to) <= self.place() || from.max(to) >= self.queue.len() {
+            return;
+        }
+        if self.in_jam() {
+            return self.jam_move(from, to);
+        }
+        self.move_song(from, to);
+        self.queue_changed(Step::Moved { from, to });
     }
 
     /// Removes songs, but never the current one. The answer is whether some went from a queue of one's own.
@@ -382,6 +393,48 @@ mod tests {
         test.app.queue_insert(song(8), true);
         test.app.advance(false);
         assert!(test.app.undo_queue() && test.app.queue_edited, "the song that was added is still there");
+    }
+
+    #[test]
+    fn a_song_is_moved_and_moved_back() {
+        for shuffle in [false, true] {
+            let mut test = playing(&[1, 2, 3, 2, 4, 5], 1, shuffle);
+            if shuffle {
+                (test.app.shuffle_order, test.app.shuffle_pos) = (vec![4, 1, 3, 0, 5, 2], 1);
+            }
+            let before = queue_of(&test.app);
+            // the second copy of the current song
+            let from = before.0.iter().rposition(|id| *id == 2).unwrap();
+            for to in (2..6).filter(|to| *to != from) {
+                test.app.queue_edited = false;
+                test.app.queue_move(from, to);
+                let mut order = before.0.clone();
+                let song = order.remove(from);
+                order.insert(to, song);
+                let after = queue_of(&test.app);
+                assert_eq!((&after.0, after.2, after.3), (&order, 1, Some(2)), "to {to}, shuffle {shuffle}");
+                assert!(!shuffle || after.1 == before.1, "the list behind the shuffled order stays");
+                assert!(test.app.queue_edited);
+                assert!(test.app.undo_queue() && !test.app.undo_queue(), "one step");
+                assert_eq!(queue_of(&test.app), before, "to {to}, shuffle {shuffle}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_moves_to_or_before_the_current_song() {
+        for shuffle in [false, true] {
+            let mut test = playing(&[1, 2, 3, 4, 5], 2, shuffle);
+            if shuffle {
+                (test.app.shuffle_order, test.app.shuffle_pos) = (vec![4, 1, 2, 0, 3], 2);
+            }
+            let before = queue_of(&test.app);
+            for (from, to) in [(3, 2), (4, 0), (2, 3), (0, 4), (1, 0), (3, 3), (3, 5), (5, 3), (9, 9)] {
+                test.app.queue_move(from, to);
+                assert_eq!(queue_of(&test.app), before, "{from} to {to}, shuffle {shuffle}");
+                assert!(!test.app.queue_edited && !test.app.undo_queue(), "{from} to {to}, shuffle {shuffle}");
+            }
+        }
     }
 
     #[test]
@@ -979,6 +1032,7 @@ mod tests {
         for (what, change) in cases {
             for shuffle in [false, true] {
                 let mut test = playing(&[1, 2, 3, 4, 5, 6], 1, shuffle);
+                test.app.queue_remove(0);
                 if what.contains("moved") {
                     (test.app.cfg.repeat, test.app.preload) = (crate::config::RepeatMode::Off, None);
                     let next = test.app.nav().next().and_then(|(index, _)| test.app.queue.get(index)).map(|song| song.id);
@@ -986,7 +1040,6 @@ mod tests {
                         test.app.shuffle_order.swap(1, 2);
                     }
                 }
-                test.app.queue_remove(0);
                 assert!(test.app.queue_steps.newest().is_some());
                 change(&mut test.app);
                 assert!(!test.app.undo_queue(), "{what}, shuffle {shuffle}");
