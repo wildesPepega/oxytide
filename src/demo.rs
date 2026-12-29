@@ -494,7 +494,7 @@ impl Own {
                 list.number_of_tracks = Some((list.track_count() + songs.len() as u32).saturating_sub(before as u32));
             }
             self.songs.insert(uuid.clone(), songs.clone());
-            told.push(Ev::PlaylistTracks { uuid, tracks: songs, stamp: None, whole: true, asked: u64::MAX });
+            told.push(Ev::PlaylistTracks { uuid, tracks: songs, stamp: None, whole: true, missing: Vec::new(), asked: u64::MAX });
         }
         told.push(Ev::Playlists(self.lists.clone(), u64::MAX));
         told
@@ -524,7 +524,7 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 let _ = ev.send(Ev::Home(home_sections()));
             }
             Cmd::LoadFavorites => {
-                let _ = ev.send(Ev::PlaylistTracks { uuid: "liked".into(), tracks: tracks_for("liked"), stamp: None, whole: true, asked: u64::MAX });
+                let _ = ev.send(Ev::PlaylistTracks { uuid: "liked".into(), tracks: tracks_for("liked"), stamp: None, whole: true, missing: Vec::new(), asked: u64::MAX });
             }
             Cmd::CheckLiked { .. } => {
                 let _ = ev.send(Ev::LikedUnchanged(u64::MAX));
@@ -534,7 +534,7 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
             }
             Cmd::RefreshPlaylist { uuid } | Cmd::LoadPlaylist { uuid } => {
                 let tracks = own.tracks(&uuid);
-                let _ = ev.send(Ev::PlaylistTracks { uuid, tracks, stamp: None, whole: true, asked: u64::MAX });
+                let _ = ev.send(Ev::PlaylistTracks { uuid, tracks, stamp: None, whole: true, missing: Vec::new(), asked: u64::MAX });
             }
             Cmd::Search(query) => {
                 let _ = ev.send(Ev::Search { results: search(&query), query });

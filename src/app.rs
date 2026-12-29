@@ -48,6 +48,7 @@ use crate::link;
 use crate::nav::shuffle_with;
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, Entry, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
+use crate::own_changes::keep_shown;
 use crate::pulse::Pulse;
 use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
@@ -1261,19 +1262,27 @@ impl App {
                     self.settle_saved();
                     self.reload_open_playlist();
                 }
-                Ev::PlaylistTracks { uuid, tracks, stamp, whole, asked } => {
+                Ev::PlaylistTracks { uuid, tracks, stamp, whole, missing, asked } => {
                     if !self.refresh.arrived(&uuid, asked) {
                         continue;
                     }
                     let kind = collection_kind(&uuid);
-                    self.downloads.sync(kind, &uuid, &tracks, whole);
                     let shown = self.open_playlist.as_ref().filter(|open| open.uuid == uuid);
+                    let known = shown.map(|open| &**open.tracks).filter(|tracks| !tracks.is_empty()).or_else(|| self.downloads.collection(kind, &uuid).map(|kept| &*kept.tracks));
+                    let may_cache = missing.is_empty() || known.is_some();
+                    let tracks = keep_shown(tracks, known.unwrap_or_default(), &missing);
+                    self.downloads.sync(kind, &uuid, &tracks, whole);
                     let is_same = shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)));
                     let is_short = self.playlists.iter().find(|p| p.uuid == uuid).is_some_and(|p| refresh::length(p) as usize != tracks.len());
-                    self.refresh.songs_loaded(&uuid, is_same, is_short);
+                    if missing.is_empty() {
+                        self.refresh.songs_loaded(&uuid, is_same, is_short);
+                    } else {
+                        self.refresh.songs_missing(&uuid);
+                    }
                     let tracks = Arc::new(tracks);
-                    // an empty list while songs are still kept of it is in doubt, and the cache stays
-                    if !tracks.is_empty() || self.downloads.collection(kind, &uuid).is_none_or(|c| c.tracks.is_empty()) {
+                    // An empty list while songs are still kept of it is in doubt, and the cache stays. So it does if
+                    // it may have what is missing here.
+                    if may_cache && (!tracks.is_empty() || self.downloads.collection(kind, &uuid).is_none_or(|c| c.tracks.is_empty())) {
                         self.net.send(Cmd::CacheList { uuid: uuid.clone(), tracks: tracks.clone() });
                     }
                     if uuid == LIKED_UUID {

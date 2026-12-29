@@ -1405,7 +1405,7 @@ pub(super) mod tests {
             test.app.with_tracks_of(evening(), PlAction::Play);
             step(&mut test);
             ops();
-            test.events.send(Ev::PlaylistTracks { uuid: "Evening".into(), tracks: vec![song(11)], stamp: None, whole: true, asked: 0 }).unwrap();
+            test.events.send(Ev::PlaylistTracks { uuid: "Evening".into(), tracks: vec![song(11)], stamp: None, whole: true, missing: Vec::new(), asked: 0 }).unwrap();
             test.app.handle_net_events();
             assert_eq!(ops().is_empty(), is_other, "{what}");
         }

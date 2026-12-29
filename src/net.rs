@@ -257,6 +257,9 @@ pub enum Ev {
         stamp: Option<LikedStamp>,
         /// Every song of the list is in `tracks`, as far as it can be shown: what is not may go.
         whole: bool,
+        /// Songs that TIDAL does not list although they are in the playlist after the changes made here. Then `whole`
+        /// is false.
+        missing: Vec<ItemId>,
         asked: u64,
     },
     LikedUnchanged(u64),
@@ -1009,7 +1012,7 @@ async fn changed_likes(client: &mut TidalClient, known: Option<LikedStamp>, song
     let mut joined = None;
     if let Some(known) = known.filter(|known| now.total > known.total) {
         // (songs put on top take nothing away, and what was loaded before may not have been whole)
-        joined = client.liked_added_on_top(id, known, now, songs).await?.map(|tracks| Listing { tracks, whole: false });
+        joined = client.liked_added_on_top(id, known, now, songs).await?.map(|tracks| Listing { tracks, whole: false, missing: Vec::new() });
     }
     let list = match joined {
         Some(list) => list,
@@ -1737,8 +1740,8 @@ fn send_tracks(ev: &Sender<Ev>, uuid: String, list: Listing, stamp: Option<Liked
     if asked < signed_out.load(Ordering::Relaxed) {
         return;
     }
-    let Listing { tracks, whole } = list;
-    let _ = ev.send(Ev::PlaylistTracks { uuid, tracks, stamp, whole, asked });
+    let Listing { tracks, whole, missing } = list;
+    let _ = ev.send(Ev::PlaylistTracks { uuid, tracks, stamp, whole, missing, asked });
 }
 
 /// What may take a saved song belongs to the sign-in that asked for it, as the lists do.

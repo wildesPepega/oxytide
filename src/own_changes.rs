@@ -37,8 +37,8 @@ pub struct Known {
     added: Vec<ItemId>,
     /// The prints of the orders before the changes.
     past: HashSet<u64>,
-    /// The print of a list that lacked a song.
-    doubted: Option<u64>,
+    /// The print of the last list that was none of those.
+    last_new: Option<u64>,
     /// For good: a song that is put back has a new id.
     removed: HashSet<ItemId>,
     /// The new ids of songs that were put back, also for good.
@@ -61,6 +61,33 @@ fn prints(ids: &[ItemId], from: usize) -> Vec<u64> {
     prints
 }
 
+/// `tracks` with those of the page that are `missing` in it, in their place.
+pub fn keep_shown(tracks: Vec<Track>, page: &[Track], missing: &[ItemId]) -> Vec<Track> {
+    merge(tracks, page, |track| track.item_id.as_ref(), missing)
+}
+
+/// Puts what is `missing` in `new` back in from `old`, each behind the nearest one before it that is in both.
+fn merge<T: Clone>(new: Vec<T>, old: &[T], id: fn(&T) -> Option<&ItemId>, missing: &[ItemId]) -> Vec<T> {
+    let missing: HashSet<&ItemId> = missing.iter().collect();
+    let there: HashSet<&ItemId> = new.iter().filter_map(id).collect();
+    let mut first = Vec::new();
+    let mut behind: HashMap<&ItemId, Vec<T>> = HashMap::new();
+    let mut last = None;
+    for item in old {
+        match id(item) {
+            Some(id) if there.contains(id) => last = Some(id),
+            Some(id) if missing.contains(id) => last.map_or(&mut first, |last| behind.entry(last).or_default()).push(item.clone()),
+            _ => {}
+        }
+    }
+    let mut merged = first;
+    for item in &new {
+        merged.push(item.clone());
+        merged.extend(id(item).and_then(|id| behind.remove(id)).unwrap_or_default());
+    }
+    merged
+}
+
 impl OwnChanges {
     pub fn lasting(lasts: Duration) -> Self {
         Self { lasts, playlists: Mutex::default() }
@@ -79,6 +106,8 @@ impl OwnChanges {
         if let Some(order) = &known.order {
             known.past.insert(print(order));
         }
+        // the order has also what this list lacked
+        known.past.extend(known.last_new.take());
         change(known);
     }
 
@@ -102,11 +131,12 @@ impl OwnChanges {
         self.with(uuid, |known| known.newest(id)).unwrap_or_else(|| id.clone())
     }
 
-    /// Puts songs that TIDAL lists into the state after the last change. False if the list is to be read again.
-    pub fn fit(&self, uuid: &str, tracks: Vec<Track>) -> (Vec<Track>, bool) {
+    /// Puts songs that TIDAL lists into the state after the last change. If the list is to be read again, it also names
+    /// the songs that are missing.
+    pub fn fit(&self, uuid: &str, tracks: Vec<Track>) -> (Vec<Track>, Option<Vec<ItemId>>) {
         let mut tracks = Some(tracks);
         let fitted = self.with(uuid, |known| known.fit(tracks.take().unwrap_or_default()));
-        fitted.unwrap_or_else(|| (tracks.unwrap_or_default(), true))
+        fitted.unwrap_or_else(|| (tracks.unwrap_or_default(), None))
     }
 
     /// How long old lists of this playlist are still looked out for.
@@ -190,19 +220,19 @@ impl Known {
         self.renamed.insert(old, new);
     }
 
-    fn fit(&mut self, mut tracks: Vec<Track>) -> (Vec<Track>, bool) {
-        let listed: Vec<ItemId> = tracks.iter().filter_map(|track| track.item_id.clone()).collect();
+    fn fit(&mut self, mut tracks: Vec<Track>) -> (Vec<Track>, Option<Vec<ItemId>>) {
+        let ids = |tracks: &[Track]| tracks.iter().filter_map(|track| track.item_id.clone()).collect::<Vec<_>>();
+        let listed = ids(&tracks);
         tracks.retain(|track| track.item_id.as_ref().is_none_or(|id| !self.removed.contains(id)));
         if self.is_over() {
-            return (tracks, true);
+            return (tracks, None);
         }
         let mut seen = HashSet::new();
         tracks.retain(|track| track.item_id.as_ref().is_none_or(|id| seen.insert(id.clone())));
         let there: HashSet<&ItemId> = listed.iter().collect();
         // (an entry that is in it twice: the list changed between two of its pages)
-        let is_complete = there.len() == listed.len() && self.added.iter().all(|id| there.contains(id));
-        let lacks = |order: &[ItemId]| order.iter().any(|id| !there.contains(id));
-        let is_lacking = self.order.as_deref().is_some_and(lacks);
+        let is_mixed = there.len() < listed.len();
+        let missing: Vec<ItemId> = self.order.as_ref().unwrap_or(&self.added).iter().filter(|id| !there.contains(id)).cloned().collect();
         let print = print(&listed);
         if self.past.contains(&print) {
             if let Some(order) = &self.order {
@@ -211,24 +241,29 @@ impl Known {
                 tracks.retain(|track| place(track).is_some());
                 tracks.sort_by_key(place);
             }
-            let is_whole = is_complete && !is_lacking;
+            let is_whole = !is_mixed && missing.is_empty();
             // Without an order, the page that shows this list brings it with the next change. Until then a newer list
             // counts, also if it is one from before.
             self.is_page_wrong &= !is_whole;
-            return (tracks, is_whole);
+            return (tracks, (!is_whole).then_some(missing));
+        }
+        if is_mixed {
+            return (tracks, Some(missing));
         }
         // a song can also be missing where two pages of different states meet
-        let is_believed = !is_lacking || self.doubted == Some(print);
-        self.doubted = Some(print);
-        if !(is_complete && is_believed) {
-            return (tracks, false);
+        let is_believed = missing.is_empty() || self.last_new == Some(print) && self.added.iter().all(|id| there.contains(id));
+        self.last_new = Some(print);
+        if !is_believed {
+            // what is new in it counts all the same
+            self.order = self.order.take().map(|order| merge(ids(&tracks), &order, |id| Some(id), &missing));
+            return (tracks, Some(missing));
         }
         if listed.len() > tracks.len() {
             self.past.insert(print);
         }
-        self.order = Some(tracks.iter().filter_map(|track| track.item_id.clone()).collect());
+        self.order = Some(ids(&tracks));
         self.is_page_wrong = false;
-        (tracks, true)
+        (tracks, None)
     }
 }
 
@@ -248,8 +283,8 @@ mod tests {
 
     /// What the page shows if TIDAL lists these, and whether that is all.
     fn shown(changes: &OwnChanges, names: &str) -> (String, bool) {
-        let (tracks, is_complete) = changes.fit("p", listed(names));
-        (tracks.iter().map(|track| track.item_id.as_deref().unwrap()).collect::<Vec<_>>().join(" "), is_complete)
+        let (tracks, missing) = changes.fit("p", listed(names));
+        (tracks.iter().map(|track| track.item_id.as_deref().unwrap()).collect::<Vec<_>>().join(" "), missing.is_none())
     }
 
     fn whole(names: &str) -> (String, bool) {
@@ -299,6 +334,77 @@ mod tests {
         assert_eq!(shown(&changes, "c a b"), whole("c a b"));
         changes.note("p", &ids("a b c"), to_top);
         assert_eq!(shown(&changes, "a b c"), whole("c a b"));
+    }
+
+    /// After x was added here and removed elsewhere.
+    fn without_x() -> OwnChanges {
+        let changes = OwnChanges::lasting(EVER);
+        changes.note("p", &[], |known| known.add(&ids("x"), None));
+        assert_eq!(shown(&changes, "a b c x"), whole("a b c x"));
+        changes
+    }
+
+    #[test]
+    fn a_song_added_elsewhere_stays_after_the_next_change() {
+        // (the page keeps x, if it had it)
+        for (page, moved) in [("a b c n", "c a b n"), ("a b c x n", "c a b x n")] {
+            let changes = without_x();
+            assert_eq!(shown(&changes, "a b c n"), part("a b c n"));
+            changes.note("p", &ids(page), |known| known.shift(&ids("c"), Some(&"a".into())));
+            assert_eq!(shown(&changes, "a b c n"), part("c a b n"), "stuck");
+            changes.note("p", &ids(moved), |known| known.shift(&ids("a b"), Some(&"c".into())));
+            assert_eq!(shown(&changes, "a b c n"), part("a b c n"), "moved and back");
+        }
+    }
+
+    #[test]
+    fn an_order_made_elsewhere_stays_after_the_next_change() {
+        let changes = without_x();
+        assert_eq!(shown(&changes, "c b a"), part("c b a"));
+        changes.note("p", &ids("c x b a"), |known| known.shift(&ids("a"), Some(&"c".into())));
+        assert_eq!(shown(&changes, "c b a"), part("a c b"));
+        assert_eq!(shown(&changes, "a c x b"), whole("a c x b"));
+
+        // seen once only
+        let changes = OwnChanges::lasting(EVER);
+        changes.note("p", &ids("a b c d"), |known| known.shift(&ids("d"), Some(&"a".into())));
+        assert_eq!(shown(&changes, "d b c n"), part("d b c n"));
+        changes.note("p", &ids("d a b c n"), |known| known.shift(&ids("d"), None));
+        assert_eq!(shown(&changes, "d b c n"), part("b c n d"));
+    }
+
+    #[test]
+    fn missing_songs_are_named() {
+        let missing = |changes: &OwnChanges, names: &str| changes.fit("p", listed(names)).1.map(|missing| missing.concat());
+        let changes = OwnChanges::lasting(EVER);
+        changes.note("p", &[], |known| known.add(&ids("x y"), None));
+        assert_eq!(missing(&changes, "a b x"), Some("y".into()));
+        changes.note("p", &ids("a b c"), |known| known.shift(&ids("c"), Some(&"a".into())));
+        assert_eq!(missing(&changes, "a b c"), Some("xy".into()));
+        assert_eq!(missing(&changes, "c a b x y"), None);
+        changes.note("p", &ids("c a b x y"), |known| known.remove(&ids("a x")));
+        assert_eq!(missing(&changes, "c b n"), Some("y".into()));
+        assert_eq!(missing(&changes, "c a b x y"), Some("n".into()), "an old one, from before n was added elsewhere");
+        assert_eq!(missing(&changes, "c b n y"), None);
+    }
+
+    #[test]
+    fn songs_on_the_page_stay_in_their_place() {
+        for (list, page, missing, wanted) in [
+            ("a c", "a b c", "b", "a b c"),
+            ("c", "a b c d", "a b d", "a b c d"),
+            ("", "a b", "a b", "a b"),
+            ("c a n", "a x y b c", "x y", "c a x y n"),
+            ("a c", "a b c", "", "a c"),
+            ("a c", "a c", "b", "a c"),
+            ("a c", "", "b", "a c"),
+        ] {
+            let kept = keep_shown(listed(list), &listed(page), &ids(missing));
+            let names: Vec<_> = kept.iter().filter_map(|track| track.item_id.as_deref()).collect();
+            assert_eq!(names.join(" "), wanted, "{list} on {page}");
+        }
+        let nameless = [Track { id: 7, ..Track::default() }];
+        assert_eq!(keep_shown(nameless.to_vec(), &nameless, &ids("a")).len(), 1);
     }
 
     #[test]

@@ -1029,7 +1029,7 @@ impl TidalClient {
                 break;
             }
         }
-        Ok((Listing { tracks, whole: pages.is_whole() }, stamp.unwrap_or(LikedStamp { newest: None, total: 0 })))
+        Ok((Listing { tracks, whole: pages.is_whole(), missing: Vec::new() }, stamp.unwrap_or(LikedStamp { newest: None, total: 0 })))
     }
 
     pub async fn liked_stamp(&mut self, user_id: u64) -> Result<LikedStamp> {
@@ -1220,12 +1220,11 @@ impl TidalClient {
                 (Err(_), Some(last)) => return Ok(last),
                 (Err(e), None) => return Err(e),
             };
-            let is_complete;
-            (list.tracks, is_complete) = self.own_changes.fit(uuid, list.tracks);
-            if is_complete {
-                return Ok(list);
-            }
+            let missing;
+            (list.tracks, missing) = self.own_changes.fit(uuid, list.tracks);
+            let Some(missing) = missing else { return Ok(list) };
             list.whole = false;
+            list.missing = missing;
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(list);
@@ -1267,7 +1266,7 @@ impl TidalClient {
                 break;
             }
         }
-        Ok(Listing { tracks, whole: pages.is_whole() })
+        Ok(Listing { tracks, whole: pages.is_whole(), missing: Vec::new() })
     }
 
     /// Tracks of any collection: playlists, `mix:<id>`, `album:<id>`, `artist:<id>`.
@@ -1815,6 +1814,8 @@ pub struct Listing {
     pub tracks: Vec<Track>,
     /// TIDAL sent as many entries as it says the list has, and each could be read.
     pub whole: bool,
+    /// Of a playlist changed here: the songs in it that TIDAL does not list, or not yet.
+    pub missing: Vec<ItemId>,
 }
 
 /// Counts what TIDAL sends of a list page by page, entries that cannot be shown included.
@@ -2746,6 +2747,24 @@ mod playlist_tests {
         assert_eq!(read(&mut client), (vec!["e1".into(), "e2".into(), "e3".into()], false));
         assert!((5..8).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
         assert_eq!(list_reads(&seen) - before, 6);
+    }
+
+    #[test]
+    fn songs_that_tidal_does_not_list_yet_are_named() {
+        let (address, _, held) = serve_playlist(&[1, 2, 3], nothing_first);
+        let mut client = client(&address);
+        let mut shown = page(&mut client);
+        let known = ids(&shown);
+        let (entries, runs) = take_out(&mut shown, &[0, 1]);
+        wait(client.remove_entries("p", &entries, &known, &mut 0)).unwrap();
+        held.lock().unwrap().lag = usize::MAX;
+        wait(client.put_back("p", &runs, &ids(&shown), &mut Added::default(), &mut Vec::new())).unwrap();
+        assert_eq!(there(&held), ["e4", "e5", "e3"]);
+        let list = wait(client.collection_tracks("p")).unwrap();
+        assert_eq!((ids(&list.tracks), list.whole, list.missing), (vec!["e3".into()], false, vec!["e4".into(), "e5".into()]));
+        held.lock().unwrap().old.1 = 0;
+        let list = wait(client.collection_tracks("p")).unwrap();
+        assert_eq!((list.tracks.len(), list.whole, list.missing), (3, true, vec![]));
     }
 
     #[test]

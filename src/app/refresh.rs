@@ -301,6 +301,12 @@ impl Refresh {
         }
     }
 
+    /// TIDAL does not list all songs yet: the next look loads them again, whatever it finds.
+    pub fn songs_missing(&mut self, uuid: &str) {
+        self.playlists.failures = 0;
+        self.stale.insert(uuid.to_string());
+    }
+
     /// The second load of a playlist that was short is due.
     fn wake_short_lists(&mut self) {
         for (uuid, (_, due)) in &mut self.again {
@@ -582,12 +588,12 @@ mod tests {
         }
 
         fn liked_answer(&self, asked: u64) -> Ev {
-            Ev::PlaylistTracks { uuid: LIKED_UUID.into(), tracks: self.liked.iter().map(|&id| song(id)).collect(), stamp: Some(self.stamp()), whole: true, asked }
+            Ev::PlaylistTracks { uuid: LIKED_UUID.into(), tracks: self.liked.iter().map(|&id| song(id)).collect(), stamp: Some(self.stamp()), whole: true, missing: Vec::new(), asked }
         }
 
         fn songs_answer(&self, uuid: &str, asked: u64) -> Ev {
             let ids = self.songs.get(uuid).cloned().unwrap_or_default();
-            Ev::PlaylistTracks { uuid: uuid.into(), tracks: ids.into_iter().map(song).collect(), stamp: None, whole: true, asked }
+            Ev::PlaylistTracks { uuid: uuid.into(), tracks: ids.into_iter().map(song).collect(), stamp: None, whole: true, missing: Vec::new(), asked }
         }
 
         /// Answers what the app has asked for and says what that was.
@@ -1848,7 +1854,7 @@ mod tests {
         let mut test = app();
         test.app.downloads.sign_in(1);
         test.app.keep_collection("Morning", "Morning", None, vec![song(1), song(2), song(3)]);
-        test.events.send(Ev::PlaylistTracks { uuid: "Morning".into(), tracks: there.to_vec(), stamp: None, whole: true, asked: u64::MAX }).unwrap();
+        test.events.send(Ev::PlaylistTracks { uuid: "Morning".into(), tracks: there.to_vec(), stamp: None, whole: true, missing: Vec::new(), asked: u64::MAX }).unwrap();
         test.events.send(Ev::Removed { uuid: "Morning".into(), title: "Morning".into(), entries: vec![Entry::from(&there[1])], number: 1 }).unwrap();
         test.app.handle_net_events();
         let kept: Vec<u64> = test.app.downloads.collection("playlist", "Morning").unwrap().tracks.iter().map(|t| t.id).collect();
@@ -1883,6 +1889,81 @@ mod tests {
             let order = order_of(&test.app.open_playlist.as_ref().unwrap().tracks).concat();
             assert_eq!(order, if uuid == "Morning" { "AbC" } else { "abc" });
         }
+    }
+
+    fn named(names: &str) -> Vec<Track> {
+        names.split_whitespace().map(|name| Track { item_id: Some(name.into()), ..song(u64::from(name.to_ascii_lowercase().as_bytes()[0])) }).collect()
+    }
+
+    fn names(tracks: &[Track]) -> String {
+        tracks.iter().filter_map(|track| track.item_id.as_deref()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// TIDAL lists these, without the `missing`.
+    fn tell(test: &mut TestApp, tracks: &str, missing: &str) {
+        let missing = missing.split_whitespace().map(Into::into).collect::<Vec<_>>();
+        let whole = missing.is_empty();
+        test.events.send(Ev::PlaylistTracks { uuid: "Morning".into(), tracks: named(tracks), stamp: None, whole, missing, asked: u64::MAX }).unwrap();
+        test.app.handle_net_events();
+    }
+
+    fn cached(test: &mut TestApp) -> Option<String> {
+        std::iter::from_fn(|| test.commands.try_recv().ok()).filter_map(|cmd| if let Cmd::CacheList { tracks, .. } = cmd { Some(names(&tracks)) } else { None }).last()
+    }
+
+    #[test]
+    fn songs_stay_on_the_page_until_tidal_lists_them() {
+        let there = There::new(3);
+        let (mut test, _) = started(&there);
+        test.app.downloads.sign_in(1);
+        test.app.keep_collection("Morning", "Morning", None, named("a c"));
+        open(&mut test, &there, "Morning");
+        test.app.open_playlist.as_mut().unwrap().tracks = Arc::new(named("a b c d"));
+        test.events.send(Ev::PutBack { uuid: "Morning".into(), ids: vec![("b".into(), "B".into())], number: 1 }).unwrap();
+        // z was added at another place of the app, and e by someone else
+        tell(&mut test, "a c e", "B d z");
+        let shown = |test: &TestApp| names(&test.app.open_playlist.as_ref().unwrap().tracks);
+        let kept = |test: &TestApp| names(&test.app.downloads.collection("playlist", "Morning").unwrap().tracks);
+        assert_eq!((shown(&test).as_str(), kept(&test).as_str()), ("a B c d e", "a B c d e"));
+        assert_eq!(cached(&mut test).as_deref(), Some("a B c d e"));
+
+        // nothing has changed in the list of playlists
+        test.events.send(Ev::Playlists(there.lists.clone(), u64::MAX)).unwrap();
+        test.app.handle_net_events();
+        assert_eq!(asked(&mut test), ["reload Morning"]);
+        tell(&mut test, "a c d e", "");
+        assert_eq!((shown(&test).as_str(), cached(&mut test).as_deref()), ("a c d e", Some("a c d e")), "a whole list counts");
+        test.events.send(Ev::Playlists(there.lists.clone(), u64::MAX)).unwrap();
+        test.app.handle_net_events();
+        assert!(asked(&mut test).is_empty());
+    }
+
+    #[test]
+    fn a_list_that_lacks_songs_does_not_take_them_from_where_it_is_kept() {
+        let there = There::new(3);
+        let (mut test, _) = started(&there);
+        asked(&mut test);
+        tell(&mut test, "a c", "b");
+        assert_eq!(cached(&mut test), None, "the cache may have it");
+        assert!(test.app.refresh.is_stale("Morning"));
+        test.app.downloads.sign_in(1);
+        test.app.keep_collection("Morning", "Morning", None, named("a b c"));
+        tell(&mut test, "a c", "b");
+        assert_eq!(names(&test.app.downloads.collection("playlist", "Morning").unwrap().tracks), "a b c");
+        assert_eq!(cached(&mut test).as_deref(), Some("a b c"));
+    }
+
+    #[test]
+    fn a_list_that_is_not_whole_for_another_reason_counts_as_it_is() {
+        let there = There::new(3);
+        let (mut test, _) = started(&there);
+        open(&mut test, &there, "Morning");
+        test.app.open_playlist.as_mut().unwrap().tracks = Arc::new(named("a b c"));
+        test.events.send(Ev::PlaylistTracks { uuid: "Morning".into(), tracks: named("a c"), stamp: None, whole: false, missing: Vec::new(), asked: u64::MAX }).unwrap();
+        test.app.handle_net_events();
+        assert_eq!(names(&test.app.open_playlist.as_ref().unwrap().tracks), "a c");
+        assert_eq!(cached(&mut test).as_deref(), Some("a c"));
+        assert!(!test.app.refresh.is_stale("Morning"));
     }
 
     #[test]
