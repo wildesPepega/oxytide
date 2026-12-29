@@ -2,6 +2,7 @@
 //! music (invented artists, albums, playlists, lyrics and generated cover art)
 //! so the app can be photographed for the README without anyone's account.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
@@ -13,9 +14,10 @@ use crate::beat::{Grid, Shape};
 use crate::config::Settings;
 use crate::envelope::{self, Envelope, PER_SECOND};
 use crate::lrclib::{self, Answer};
-use crate::model::{Album, Artist, ArtistPage, CreditGroup, Lyrics, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults, Track};
-use crate::net::{Cmd, Ev};
+use crate::model::{Album, Artist, ArtistPage, CreditGroup, Entry, Lyrics, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults, Track};
+use crate::net::{added_message, Cmd, Ev};
 use crate::pulse::Pulse;
+use crate::tidal::Added;
 
 pub fn enabled() -> bool {
     std::env::var_os("OXYTIDE_DEMO").is_some()
@@ -166,6 +168,7 @@ fn catalog() -> &'static Catalog {
                             bpm: Some(tempo(track_id) as f32),
                             key: Some(key(track_id).0.into()),
                             key_scale: Some(key(track_id).1.into()),
+                            ..Track::default()
                         }
                     })
                     .collect();
@@ -405,15 +408,111 @@ fn rewind(year: i32) -> crate::model::Rewind {
     crate::model::Rewind { year, years: vec![2026, 2025], months, playlists: Vec::new() }
 }
 
+/// The playlists of the demo person. Changes last until the app is closed.
+struct Own {
+    lists: Vec<Playlist>,
+    /// Those that have been changed.
+    songs: HashMap<String, Vec<Track>>,
+    made: u64,
+}
+
+impl Own {
+    fn new() -> Self {
+        Self { lists: own_playlists(), songs: HashMap::new(), made: 0 }
+    }
+
+    fn tracks(&self, uuid: &str) -> Vec<Track> {
+        let mut tracks = self.songs.get(uuid).cloned().unwrap_or_else(|| tracks_for(uuid));
+        if self.lists.iter().any(|list| list.uuid == uuid) {
+            for (n, track) in tracks.iter_mut().enumerate() {
+                track.item_id.get_or_insert_with(|| format!("{uuid}-{n}").into());
+            }
+        }
+        tracks
+    }
+
+    /// Makes a change of a playlist and gives the answers. None for any other command.
+    fn change(&mut self, cmd: Cmd, number: u64) -> Vec<Ev> {
+        let changed = cmd.changed_playlist().map(str::to_string);
+        let mut songs = changed.as_deref().map(|uuid| self.tracks(uuid)).unwrap_or_default();
+        let before = songs.len();
+        let all = all_tracks();
+        let known = |id: u64| all.iter().find(|track| track.id == id).cloned();
+        let place = |songs: &[Track], next: Option<Entry>| songs.iter().position(|track| Some(Entry::from(track)) == next).unwrap_or(songs.len());
+        let mut told = vec![match cmd {
+            Cmd::AddToPlaylist { title, songs: asked, .. } => {
+                for song in asked.iter().filter_map(|song| known(song.id)) {
+                    if !songs.iter().any(|track| track.id == song.id) {
+                        self.made += 1;
+                        songs.push(Track { item_id: Some(format!("new-{}", self.made).into()), ..song });
+                    }
+                }
+                Ev::Info(added_message(&title, Added { asked: asked.len(), sent: asked.len(), taken: songs.len() - before, gone: 0 }))
+            }
+            Cmd::RemoveFromPlaylist { uuid, title, entries, .. } => {
+                crate::download::drop_entries(&mut songs, &entries);
+                Ev::Removed { uuid, title, entries, number }
+            }
+            Cmd::MoveInPlaylist { uuid, title, entries, before: next, .. } => {
+                let block: Vec<Track> = entries.iter().filter_map(|entry| songs.iter().find(|track| Entry::from(*track) == *entry).cloned()).collect();
+                crate::download::drop_entries(&mut songs, &entries);
+                let at = place(&songs, next);
+                songs.splice(at..at, block);
+                Ev::Moved { uuid, title, number }
+            }
+            Cmd::PutBack { title, runs, .. } => {
+                // a run can go before a song of the next one
+                for run in runs.into_iter().rev() {
+                    let at = place(&songs, run.before);
+                    let back: Vec<Track> = run.songs.into_iter().filter_map(|song| Some(Track { item_id: song.entry.item_id, ..known(song.entry.track_id)? })).collect();
+                    songs.splice(at..at, back);
+                }
+                Ev::Info(format!("Back in “{title}”"))
+            }
+            Cmd::EditPlaylist { uuid, title, description, .. } => {
+                if let Some(list) = self.lists.iter_mut().find(|list| list.uuid == uuid) {
+                    (list.title, list.description) = (title, Some(description));
+                }
+                Ev::Info("Playlist updated".into())
+            }
+            Cmd::DeletePlaylist { uuid } => {
+                self.lists.retain(|list| list.uuid != uuid);
+                self.songs.remove(&uuid);
+                return vec![Ev::Deleted { uuid }, Ev::Info("Playlist deleted".into()), Ev::Playlists(self.lists.clone(), u64::MAX)];
+            }
+            Cmd::CreatePlaylist { title } => {
+                self.made += 1;
+                let uuid = format!("demo-new-{}", self.made);
+                self.lists.insert(0, playlist(&uuid, &title, "", 0, "Alex", 100 + self.made));
+                self.songs.insert(uuid, Vec::new());
+                Ev::Info("Playlist created".into())
+            }
+            _ => return Vec::new(),
+        }];
+        if let Some(uuid) = changed {
+            if let Some(list) = self.lists.iter_mut().find(|list| list.uuid == uuid) {
+                list.number_of_tracks = Some((list.track_count() + songs.len() as u32).saturating_sub(before as u32));
+            }
+            self.songs.insert(uuid.clone(), songs.clone());
+            told.push(Ev::PlaylistTracks { uuid, tracks: songs, stamp: None, whole: true, asked: u64::MAX });
+        }
+        told.push(Ev::Playlists(self.lists.clone(), u64::MAX));
+        told
+    }
+}
+
 // ------------------------------------------------------------------- worker
 
 pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
     let mut saved = saved_lists();
+    let mut own = Own::new();
+    let mut number = 0;
     while let Some(cmd) = rx.recv().await {
+        number += u64::from(cmd.is_numbered());
         match cmd {
             Cmd::LoadUser => {
                 let _ = ev.send(Ev::LoggedIn { user_id: 1, user_name: "Alex".into(), picture: None, country_code: "US".into() });
-                let _ = ev.send(Ev::Playlists(own_playlists(), u64::MAX));
+                let _ = ev.send(Ev::Playlists(own.lists.clone(), u64::MAX));
                 let _ = ev.send(Ev::Saved(by_kind(&saved), u64::MAX));
                 let _ = ev.send(Ev::Home(home_sections()));
             }
@@ -431,10 +530,10 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                 let _ = ev.send(Ev::LikedUnchanged(u64::MAX));
             }
             Cmd::CheckPlaylists => {
-                let _ = ev.send(Ev::Playlists(own_playlists(), u64::MAX));
+                let _ = ev.send(Ev::Playlists(own.lists.clone(), u64::MAX));
             }
             Cmd::RefreshPlaylist { uuid } | Cmd::LoadPlaylist { uuid } => {
-                let tracks = tracks_for(&uuid);
+                let tracks = own.tracks(&uuid);
                 let _ = ev.send(Ev::PlaylistTracks { uuid, tracks, stamp: None, whole: true, asked: u64::MAX });
             }
             Cmd::Search(query) => {
@@ -446,9 +545,6 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
             Cmd::Radio { track_id } => {
                 let tracks = pick_tracks(&track_id.to_string(), 20);
                 let _ = ev.send(Ev::Radio { track_id, tracks });
-            }
-            Cmd::RemoveFromPlaylist { title, .. } => {
-                let _ = ev.send(Ev::Info(format!("Removed from “{title}”")));
             }
             Cmd::AlbumInfo { id } => {
                 let meta = catalog().albums.iter().find(|a| a.id == id).map(|a| crate::presence::AlbumMeta {
@@ -512,7 +608,11 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
                     let _ = ev.send(Ev::EnvelopeStream { track_id, info });
                 }
             }
-            _ => {}
+            cmd => {
+                for event in own.change(cmd, number) {
+                    let _ = ev.send(event);
+                }
+            }
         }
     }
 }
@@ -709,6 +809,7 @@ pub fn cover_art(url: &str, size: u32) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{PutBack, Song};
 
     #[test]
     fn mixes_are_like_those_of_tidal() {
@@ -736,6 +837,51 @@ mod tests {
         assert_eq!(artist_page(100).albums.len(), 2);
         assert_eq!(tracks_for("album:9000").len(), cat.album_tracks[0].len());
         assert_eq!(tracks_for("liked").len(), 36);
+    }
+
+    #[test]
+    fn playlists_can_be_changed() {
+        let mut own = Own::new();
+        let uuid = "demo-focus".to_string();
+        let title = || "Deep Focus".to_string();
+        let tracks = own.tracks(&uuid);
+        let before: Vec<u64> = tracks.iter().map(|track| track.id).collect();
+        let new = all_tracks().into_iter().find(|track| !before.contains(&track.id)).unwrap();
+        let entry = |n: usize| Entry::from(&tracks[n]);
+        let count = |own: &Own| own.lists.iter().find(|list| list.uuid == uuid).unwrap().track_count();
+        // what is said, the songs and the number of songs in the list of playlists
+        let mut change = |cmd| {
+            let told = own.change(cmd, 7);
+            let [first, Ev::PlaylistTracks { tracks, .. }, Ev::Playlists(..)] = &told[..] else { panic!("{} events", told.len()) };
+            let said = match first {
+                Ev::Info(message) => message.clone(),
+                Ev::Removed { entries, number: 7, .. } => format!("removed {}", entries.len()),
+                Ev::Moved { number: 7, .. } => "moved".into(),
+                _ => panic!("nothing is said"),
+            };
+            let ids: Vec<u64> = tracks.iter().map(|track| track.id).collect();
+            assert_eq!(ids, own.tracks(&uuid).iter().map(|track| track.id).collect::<Vec<_>>());
+            (said, ids, count(&own))
+        };
+        let (said, ids, count) = change(Cmd::AddToPlaylist { uuid: uuid.clone(), title: title(), songs: vec![Song::from(&tracks[0]), Song::from(&new)] });
+        assert_eq!((said.as_str(), &ids, count), ("Added 1 track to “Deep Focus”, 1 was already in it", &[&before[..], &[new.id]].concat(), 32));
+        let added = Entry { track_id: new.id, item_id: Some("new-1".into()) };
+        let (said, ids, count) = change(Cmd::RemoveFromPlaylist { uuid: uuid.clone(), title: title(), entries: vec![added, entry(0), entry(2)], order: Vec::new() });
+        assert_eq!((said.as_str(), &ids[..], count), ("removed 3", &[&before[1..2], &before[3..]].concat()[..], 29));
+        let runs = [0, 2].map(|n| PutBack { before: Some(entry(n + 1)), songs: vec![(&tracks[n]).into()] }).to_vec();
+        let (said, ids, _) = change(Cmd::PutBack { uuid: uuid.clone(), title: title(), runs, order: Vec::new() });
+        assert_eq!((said.as_str(), &ids), ("Back in “Deep Focus”", &before));
+        let (said, ids, _) = change(Cmd::MoveInPlaylist { uuid: uuid.clone(), title: title(), entries: vec![entry(0), entry(1)], before: None, order: Vec::new() });
+        assert_eq!((said.as_str(), &ids), ("moved", &[&before[2..], &before[..2]].concat()));
+
+        assert!(matches!(&own.change(Cmd::CreatePlaylist { title: "Mine".into() }, 8)[..], [Ev::Info(_), Ev::Playlists(lists, _)] if lists[0].title == "Mine"));
+        let mine = own.lists[0].uuid.clone();
+        assert!(own.tracks(&mine).is_empty());
+        own.change(Cmd::EditPlaylist { uuid: mine.clone(), title: "Ours".into(), description: "Both".into(), cover: None, remove_cover: false }, 9);
+        assert_eq!((own.lists[0].title.as_str(), own.lists[0].description.as_deref()), ("Ours", Some("Both")));
+        let told = own.change(Cmd::DeletePlaylist { uuid: mine.clone() }, 10);
+        assert!(matches!(&told[..], [Ev::Deleted { uuid }, Ev::Info(_), Ev::Playlists(lists, _)] if *uuid == mine && lists[0].uuid == "demo-late-night"));
+        assert!(own.change(Cmd::LoadHome, 10).is_empty());
     }
 
     #[test]

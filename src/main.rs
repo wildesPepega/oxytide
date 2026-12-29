@@ -63,6 +63,7 @@ mod nav;
 mod mpris;
 mod net;
 mod onsets;
+mod own_changes;
 mod presence;
 mod pulse;
 mod relief;

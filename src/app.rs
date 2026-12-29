@@ -46,7 +46,7 @@ use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
 use crate::eq::EqShared;
 use crate::link;
 use crate::nav::shuffle_with;
-use crate::model::{Album, Artist, ArtistPage, CreditGroup, ImportTrack, Lyrics, Playlist, Saved, SearchResults, Track};
+use crate::model::{Album, Artist, ArtistPage, CreditGroup, Entry, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
 use crate::pulse::Pulse;
 use crate::theme::parts::Rows;
@@ -1163,7 +1163,7 @@ impl App {
                     self.request_collection(LIKED_UUID);
                 }
                 // after a sign-out, lists that were still under way belong to nobody
-                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::HomeFailed
+                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Moved { .. } | Ev::PutBack { .. } | Ev::Settled { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::HomeFailed
                     if self.user.is_none() => {}
                 Ev::Saved(_, asked) if self.is_outdated(refresh::SAVED, asked) => {
                     self.refresh.arrived(refresh::SAVED, asked);
@@ -1200,7 +1200,31 @@ impl App {
                 }
                 Ev::SavedUnknown => self.refresh.saved_unknown(),
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
-                Ev::Removed { uuid, track_id, occurrence } => self.removed_here(&uuid, track_id, occurrence),
+                Ev::Removed { uuid, title, entries, number } => {
+                    log::debug!("TIDAL has made change {number} of {uuid}");
+                    match entries.len() {
+                        _ if uuid == LIKED_UUID => {}
+                        1 => self.toast(format!("Removed from “{title}”")),
+                        count => self.toast(format!("Removed {count} tracks from “{title}”")),
+                    }
+                    self.removed_here(&uuid, entries);
+                }
+                Ev::Moved { uuid, title, number } => {
+                    log::debug!("TIDAL has made change {number} of {uuid}");
+                    self.toast(format!("Moved in “{title}”"));
+                }
+                Ev::PutBack { uuid, ids, number } => {
+                    log::debug!("TIDAL has made change {number} of {uuid}");
+                    if let Some(open) = self.open_playlist.as_mut().filter(|open| open.uuid == uuid) {
+                        let ids: HashMap<ItemId, ItemId> = ids.into_iter().collect();
+                        for id in Arc::make_mut(&mut open.tracks).iter_mut().filter_map(|track| track.item_id.as_mut()) {
+                            if let Some(new) = ids.get(id) {
+                                id.clone_from(new);
+                            }
+                        }
+                    }
+                }
+                Ev::Settled { uuid } => self.look_again(&uuid),
                 // not `ask_again_for_playlists`: a look under way may be older than the last songs
                 Ev::PlaylistsChanged => self.check_playlists(Instant::now()),
                 Ev::Deleted { uuid } => {
@@ -1876,7 +1900,7 @@ impl App {
             TrackAction::Play => self.play_single(track),
             TrackAction::SetLiked(liked) => self.set_liked(track.id, liked),
             TrackAction::AddToPlaylist { uuid, title } => {
-                self.send_change(Cmd::AddToPlaylist { uuid, title, track_id: track.id });
+                self.send_change(Cmd::AddToPlaylist { uuid, title, songs: vec![Song::from(&track)] });
             }
             TrackAction::Share(target) => {
                 self.share_url(format!("https://tidal.com/track/{}", track.id), target);
@@ -1932,11 +1956,10 @@ impl App {
         let Some(open) = self.open_playlist.as_mut().filter(|o| o.tracks.get(index).is_some_and(|t| t.id == track.id)) else {
             return;
         };
-        // the same song can be in a playlist more than once: TIDAL is told which of them it is
-        let occurrence = open.tracks.iter().take(index).filter(|t| t.id == track.id).count();
-        Arc::make_mut(&mut open.tracks).remove(index);
+        let order = order_of(&open.tracks);
+        let entries = vec![Entry::from(&Arc::make_mut(&mut open.tracks).remove(index))];
         let (uuid, title) = (open.uuid.clone(), open.title.clone());
-        self.send_change(Cmd::RemoveFromPlaylist { uuid, title, track_id: track.id, occurrence });
+        self.send_change(Cmd::RemoveFromPlaylist { uuid, title, entries, order });
     }
 
     /// Play one track on its own; TIDAL's radio then keeps the music going.
@@ -5201,13 +5224,13 @@ impl App {
         self.request_all(want);
 
         if create {
-            let track_ids = st
+            let songs = st
                 .items
                 .iter()
                 .filter(|i| i.selected)
-                .filter_map(|i| i.found.as_ref().map(|t| t.id))
+                .filter_map(|i| i.found.as_ref().map(Song::from))
                 .collect();
-            self.send_change(Cmd::ImportCreate { title: st.title.trim().to_string(), track_ids });
+            self.send_change(Cmd::ImportCreate { title: st.title.trim().to_string(), songs });
             self.toast("Creating playlist…".into());
             self.go_home();
             return;
@@ -6230,6 +6253,11 @@ fn notify(title: &str, body: &str) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (title, body);
+}
+
+/// The entries of an open playlist, for a change of it. Empty if not all of them are known by id.
+fn order_of(tracks: &[Track]) -> Vec<ItemId> {
+    tracks.iter().map(|track| track.item_id.clone()).collect::<Option<_>>().unwrap_or_default()
 }
 
 /// Today's year and month (UTC), without a date library.

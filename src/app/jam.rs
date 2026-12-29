@@ -322,8 +322,10 @@ impl App {
             .into_iter()
             .map(|mut t| {
                 state.counter += 1;
-                // the stream address is the own account's business
+                // the stream address and the place in a playlist are the own account's business
                 t.url = None;
+                t.item_id = None;
+                t.date_added = None;
                 // a jam has no transitions, and its wire format stays as it is
                 t.bpm = None;
                 t.key = None;
@@ -1366,9 +1368,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn tempo_and_key_do_not_travel_into_a_jam() {
+    fn tempo_key_and_the_place_in_a_playlist_do_not_travel_into_a_jam() {
         let (mut test, mut ops) = in_jam(3);
-        let known = Track { bpm: Some(111.0), key: Some("D".into()), key_scale: Some("MAJOR".into()), ..song(9) };
+        let known = Track { bpm: Some(111.0), key: Some("D".into()), key_scale: Some("MAJOR".into()), item_id: Some("e1".into()), date_added: Some("2026-12-01".into()), ..song(9) };
         test.app.jam_insert(vec![known], false);
         let asked = ops();
         let [Op::Add { entries, .. }] = &asked[..] else { panic!("{asked:?}") };

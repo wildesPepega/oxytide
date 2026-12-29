@@ -13,9 +13,9 @@ use tokio::sync::mpsc::{self as tmpsc, Receiver as CmdReceiver, Sender as CmdSen
 use tokio::sync::{watch, Semaphore};
 
 use crate::link::{self, Kind, Link, Service};
-use crate::model::{Album, Brake, ImportTrack, ArtistPage, CreditGroup, LikedStamp, Lyrics, Playlist, Saved, SavedKind, SearchResults, StreamInfo, Track};
+use crate::model::{Album, Brake, ImportTrack, ArtistPage, CreditGroup, Entry, ItemId, LikedStamp, Lyrics, Playlist, PutBack, Saved, SavedKind, SearchResults, Song, StreamInfo, Track};
 use crate::streaming_right::StreamingRight;
-use crate::tidal::{Listing, Poll, TidalClient, Tokens};
+use crate::tidal::{Added, Listing, Poll, TidalClient, Tokens};
 
 pub enum Cmd {
     /// Begin the device-code login flow.
@@ -38,21 +38,40 @@ pub enum Cmd {
         entry: Box<Saved>,
         is_saved: bool,
     },
+    /// Songs go to the end of an own playlist, without those that are in it already.
     AddToPlaylist {
         uuid: String,
         title: String,
-        track_id: u64,
+        songs: Vec<Song>,
     },
     /// Keep a list, to show and play it next time without asking.
     CacheList { uuid: String, tracks: Arc<Vec<Track>> },
-    /// A removal made here: the kept list loses the entry.
-    UncacheSong { uuid: String, track_id: u64, occurrence: usize },
-    /// Take a song out of an own playlist: the `occurrence`-th time it is in there (from 0).
+    /// A removal made here: the kept list loses the entries.
+    UncacheSongs { uuid: String, entries: Vec<Entry> },
+    /// Take songs out of an own playlist. `order`, here and below: `app::order_of` the open page before it shows the
+    /// change, so that TIDAL's list need not be read for it.
     RemoveFromPlaylist {
         uuid: String,
         title: String,
-        track_id: u64,
-        occurrence: usize,
+        entries: Vec<Entry>,
+        order: Vec<ItemId>,
+    },
+    /// Move songs of an own playlist, in this order, before another one that is none of them (`None`: to the end).
+    #[cfg_attr(not(test), expect(dead_code, reason = "no page sends it yet"))]
+    MoveInPlaylist {
+        uuid: String,
+        title: String,
+        entries: Vec<Entry>,
+        before: Option<Entry>,
+        order: Vec<ItemId>,
+    },
+    /// Undo a removal. The first run is the one nearest to the top.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no page sends it yet"))]
+    PutBack {
+        uuid: String,
+        title: String,
+        runs: Vec<PutBack>,
+        order: Vec<ItemId>,
     },
     /// Change title, description and (optionally) the cover image of an own playlist.
     EditPlaylist {
@@ -148,7 +167,7 @@ pub enum Cmd {
     /// Create a TIDAL playlist from the chosen tracks.
     ImportCreate {
         title: String,
-        track_ids: Vec<u64>,
+        songs: Vec<Song>,
     },
     /// What kind of release an album is (single, EP, album), for Discord.
     AlbumInfo {
@@ -245,8 +264,17 @@ pub enum Ev {
     LikedNothingNew { stamp: LikedStamp, asked: u64 },
     /// What TIDAL has of the hearts is not known: a change failed, and reading them back did too.
     LikedUnknown,
-    /// TIDAL has taken a removal made here: of the `occurrence`-th entry of the song in the list.
-    Removed { uuid: String, track_id: u64, occurrence: usize },
+    /// TIDAL has taken a removal made here. It does not say if some of the entries were gone already. `number`,
+    /// here and below: that of the command.
+    Removed { uuid: String, title: String, entries: Vec<Entry>, number: u64 },
+    /// TIDAL has moved songs in a playlist.
+    Moved { uuid: String, title: String, number: u64 },
+    /// Songs were put back into a playlist, and TIDAL has given them new ids: each old one with its new one. It takes a
+    /// removal by an old id without a word and does nothing.
+    PutBack { uuid: String, ids: Vec<(ItemId, ItemId)>, number: u64 },
+    /// So long after the last change made here, TIDAL's list of a playlist counts as it is again, also where it looks
+    /// like an old one.
+    Settled { uuid: String },
     /// TIDAL has deleted the playlist.
     Deleted { uuid: String },
     /// A new playlist has its songs, or as many as TIDAL took.
@@ -403,24 +431,36 @@ impl Cmd {
 
     /// App and worker count these alike, so that an answer says what had been sent when it was
     /// asked for.
-    fn is_numbered(&self) -> bool {
+    pub fn is_numbered(&self) -> bool {
         // (what is kept in the cache is numbered to be held against the last sign-out)
-        self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSong { .. } | Self::Logout)
+        self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSongs { .. } | Self::Logout)
     }
 
     /// Changes something in the account: answers asked for before it may no longer hold.
     fn is_change(&self) -> bool {
-        matches!(
-            self,
-            Self::SetLiked { .. }
-                | Self::SetSaved { .. }
-                | Self::AddToPlaylist { .. }
-                | Self::RemoveFromPlaylist { .. }
-                | Self::EditPlaylist { .. }
-                | Self::DeletePlaylist { .. }
-                | Self::CreatePlaylist { .. }
-                | Self::ImportCreate { .. }
-        )
+        self.changed_playlist().is_some() || matches!(self, Self::SetLiked { .. } | Self::SetSaved { .. } | Self::CreatePlaylist { .. } | Self::ImportCreate { .. })
+    }
+
+    /// The playlist that this changes, unless it makes a new one.
+    pub fn changed_playlist(&self) -> Option<&str> {
+        match self {
+            Self::AddToPlaylist { uuid, .. }
+            | Self::RemoveFromPlaylist { uuid, .. }
+            | Self::MoveInPlaylist { uuid, .. }
+            | Self::PutBack { uuid, .. }
+            | Self::EditPlaylist { uuid, .. }
+            | Self::DeletePlaylist { uuid } => Some(uuid),
+            _ => None,
+        }
+    }
+
+    /// Loads or checks what this change of a playlist changes.
+    fn shows(&self, change: &Unmade) -> bool {
+        match self {
+            Self::CheckPlaylists => true,
+            Self::LoadPlaylist { uuid } | Self::RefreshPlaylist { uuid } => change.uuid.as_ref() == Some(uuid),
+            _ => false,
+        }
     }
 }
 
@@ -545,6 +585,9 @@ async fn worker(
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
     let right = StreamingRight::spawn(client.clone(), ev.clone());
+    let (line, changes) = tmpsc::unbounded_channel();
+    let unmade = Arc::<watch::Sender<Vec<Unmade>>>::default();
+    tokio::spawn(playlist_line(changes, ev.clone(), unmade.clone(), signed_out.clone()));
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -556,8 +599,8 @@ async fn worker(
         number += u64::from(cmd.is_numbered());
         // Reads that only fetch something run side by side on a copy of the client (it shares
         // the sign-in), so starting a song never waits for a slow artist page or an import.
-        // Edits stay in this loop, one after the other, in the order they were made. The one that
-        // is not waited for here is `ImportCreate`.
+        // Edits stay in this loop, one after the other, in the order they were made. Those of
+        // playlists have a line of their own, and `ImportCreate` is not waited for at all.
         let cmd = match cmd {
             // covers: from disk at once, downloads a few at a time; never behind other commands
             Cmd::Image(url) => {
@@ -570,9 +613,22 @@ async fn worker(
                 tokio::spawn(async move { read_only(client, cmd, ev, &prepared, &right).await });
                 continue;
             }
+            _ if cmd.changed_playlist().is_some() || matches!(cmd, Cmd::CreatePlaylist { .. }) => {
+                let uuid = cmd.changed_playlist().map(str::to_string);
+                unmade.send_modify(|unmade| unmade.push(Unmade { number, uuid }));
+                if line.send((number, client.clone(), cmd)).is_err() {
+                    is_over(&unmade, number);
+                    let _ = ev.send(Ev::Error(BROKEN_CHANGE.into()));
+                }
+                continue;
+            }
             _ if cmd.is_list() => {
                 let (client, ev, reads, signed_out) = (client.clone(), ev.clone(), reads.clone(), signed_out.clone());
+                let mut unmade = unmade.subscribe();
                 tokio::spawn(async move {
+                    // The app takes the answer for one that has every change sent before it, so it waits for those
+                    // that are still in the line.
+                    let _ = unmade.wait_for(|unmade| !unmade.iter().any(|change| change.number < number && cmd.shows(change))).await;
                     let Ok(_turn) = reads.acquire_owned().await else { return };
                     read_list(client, cmd, ev, number, &signed_out).await;
                 });
@@ -615,11 +671,11 @@ async fn worker(
                     crate::cache::write(&format!("tracks-{uuid}"), &*tracks);
                 }
             }
-            Cmd::UncacheSong { uuid, track_id, occurrence } => {
+            Cmd::UncacheSongs { uuid, entries } => {
                 let name = format!("tracks-{uuid}");
                 if number >= signed_out.load(Ordering::Relaxed) {
                     if let Some(mut tracks) = crate::cache::read::<Vec<Track>>(&name) {
-                        crate::download::drop_entry(&mut tracks, track_id, occurrence);
+                        crate::download::drop_entries(&mut tracks, &entries);
                         crate::cache::write(&name, &tracks);
                     }
                 }
@@ -652,13 +708,21 @@ async fn worker(
             | Cmd::CheckSaved
             | Cmd::RefreshPlaylist { .. }
             | Cmd::Image(_)
+            | Cmd::AddToPlaylist { .. }
+            | Cmd::RemoveFromPlaylist { .. }
+            | Cmd::MoveInPlaylist { .. }
+            | Cmd::PutBack { .. }
+            | Cmd::EditPlaylist { .. }
+            | Cmd::DeletePlaylist { .. }
+            | Cmd::CreatePlaylist { .. }
             // answered on their own task above
             | Cmd::Search(_) => {}
             Cmd::WordLyrics { .. } | Cmd::WithdrawWordLyrics => log::error!("a command for LRCLIB came to TIDAL's worker"),
             Cmd::SetLiked { track_id, liked } => {
                 let result = client.set_liked(track_id, liked).await;
                 if result.is_ok() && !liked {
-                    send_removal(&ev, Ev::Removed { uuid: "liked".into(), track_id, occurrence: 0 }, number, &signed_out);
+                    let entries = vec![Entry { track_id, item_id: None }];
+                    send_removal(&ev, Ev::Removed { uuid: "liked".into(), title: "Liked Songs".into(), entries, number }, number, &signed_out);
                 }
                 if let Err(e) = result {
                     send_error(&ev, &e);
@@ -692,73 +756,6 @@ async fn worker(
                         }
                     }
                 }
-            }
-            Cmd::AddToPlaylist { uuid, title, track_id } => {
-                match client.add_to_playlist(&uuid, track_id).await {
-                    Ok(true) => {
-                        let _ = ev.send(Ev::Info(format!("Added to “{title}”")));
-                        if let Ok(tracks) = client.collection_tracks(&uuid).await {
-                            send_tracks(&ev, uuid, tracks, None, number, &signed_out);
-                        }
-                        if let Some(id) = client.user_id {
-                            if let Ok(list) = client.user_playlists(id).await {
-                                send_playlists(&ev, list, number, &signed_out);
-                            }
-                        }
-                    }
-                    Ok(false) => {
-                        let _ = ev.send(Ev::Info(format!("Already in “{title}”")));
-                    }
-                    Err(e) => send_error(&ev, &e),
-                }
-            }
-            Cmd::RemoveFromPlaylist { uuid, title, track_id, occurrence } => {
-                match client.remove_from_playlist(&uuid, track_id, occurrence).await {
-                    Ok(true) => {
-                        send_removal(&ev, Ev::Removed { uuid: uuid.clone(), track_id, occurrence }, number, &signed_out);
-                        let _ = ev.send(Ev::Info(format!("Removed from “{title}”")));
-                    }
-                    Ok(false) => {
-                        let _ = ev.send(Ev::Info(format!("It was no longer in “{title}”")));
-                    }
-                    Err(e) => send_error(&ev, &e),
-                }
-                // the app took it out already: the real list from TIDAL puts that right if need be
-                if let Ok(tracks) = client.collection_tracks(&uuid).await {
-                    send_tracks(&ev, uuid, tracks, None, number, &signed_out);
-                }
-                if let Some(id) = client.user_id {
-                    if let Ok(list) = client.user_playlists(id).await {
-                        send_playlists(&ev, list, number, &signed_out);
-                    }
-                }
-            }
-            Cmd::EditPlaylist { uuid, title, description, cover, remove_cover } => {
-                let result = async {
-                    client.update_playlist(&uuid, &title, &description).await?;
-                    if let Some(path) = cover {
-                        let bytes = tokio::fs::read(&path)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Could not read the image ({e})"))?;
-                        client.set_playlist_cover(&uuid, &bytes).await?;
-                    } else if remove_cover {
-                        client.remove_playlist_cover(&uuid).await?;
-                    }
-                    Ok(())
-                }
-                .await;
-                finish_playlist_edit(&mut client, &ev, result, "Playlist updated", number, &signed_out).await;
-            }
-            Cmd::DeletePlaylist { uuid } => {
-                let result = client.delete_playlist(&uuid).await;
-                if result.is_ok() {
-                    send_removal(&ev, Ev::Deleted { uuid }, number, &signed_out);
-                }
-                finish_playlist_edit(&mut client, &ev, result, "Playlist deleted", number, &signed_out).await;
-            }
-            Cmd::CreatePlaylist { title } => {
-                let result = client.create_playlist(&title).await.map(|_| ());
-                finish_playlist_edit(&mut client, &ev, result, "Playlist created", number, &signed_out).await;
             }
             Cmd::ImportSpotify { id, job } => {
                 import_job = job;
@@ -798,8 +795,8 @@ async fn worker(
             }
             // A task of its own: the songs of a long queue go up in many requests, which the next
             // song's address must not wait behind.
-            Cmd::ImportCreate { title, track_ids } => {
-                tokio::spawn(create_filled_playlist(client.clone(), ev.clone(), title, track_ids, number, signed_out.clone()));
+            Cmd::ImportCreate { title, songs } => {
+                tokio::spawn(create_filled_playlist(client.clone(), ev.clone(), title, songs, number, signed_out.clone()));
             }
             Cmd::Share { url, target } => {
                 let http = client.http();
@@ -1521,14 +1518,12 @@ async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed
 
 /// The app is left to look at the playlists afterwards: a list read here would carry the number of the command,
 /// and lose to a look the app took while the songs went up.
-async fn create_filled_playlist(mut client: TidalClient, ev: Sender<Ev>, title: String, track_ids: Vec<u64>, number: u64, signed_out: Arc<AtomicU64>) {
-    let count = track_ids.len();
-    let tracks = if count == 1 { "track" } else { "tracks" };
+async fn create_filled_playlist(mut client: TidalClient, ev: Sender<Ev>, title: String, songs: Vec<Song>, number: u64, signed_out: Arc<AtomicU64>) {
     // `None` while there is no playlist
     let mut added = None;
     let result = async {
         let uuid = client.create_playlist(&title).await?;
-        client.add_tracks(&uuid, &track_ids, added.insert(0)).await
+        client.add_songs(&uuid, &songs, added.insert(Added::default())).await
     }
     .await;
     // a sign-out takes the sign-in from under this, and what there is to say is about the account that is gone
@@ -1536,35 +1531,200 @@ async fn create_filled_playlist(mut client: TidalClient, ev: Sender<Ev>, title: 
         return;
     }
     match (result, added) {
-        (Ok(()), _) => {
-            let _ = ev.send(Ev::Info(format!("Playlist “{title}” created with {count} {tracks}")));
+        (Ok(()), added) => {
+            let Added { taken, gone, .. } = added.unwrap_or_default();
+            let _ = ev.send(Ev::Info(with_gone(format!("Playlist “{title}” created with {}", tracks(taken)), gone)));
         }
-        (Err(e), Some(added)) => send_failure(&ev, &e, |why| Ev::Error(format!("Playlist “{title}” has only {added} of {count} {tracks}: {why}"))),
+        (Err(e), Some(Added { asked, taken, .. })) => send_failure(&ev, &e, |why| Ev::Error(format!("Playlist “{title}” has only {taken} of {}: {why}", tracks(asked)))),
         (Err(e), None) => send_error(&ev, &e),
     }
     let _ = ev.send(Ev::PlaylistsChanged);
 }
 
-/// Report an edit's result and refresh the playlist list either way.
-async fn finish_playlist_edit(
-    client: &mut TidalClient,
-    ev: &Sender<Ev>,
-    result: anyhow::Result<()>,
-    message: &str,
+/// A change of a playlist that waits in the line or is under way there.
+struct Unmade {
     number: u64,
-    signed_out: &AtomicU64,
-) {
-    match result {
-        Ok(()) => {
-            let _ = ev.send(Ev::Info(message.to_string()));
+    /// `None`: it makes a new one.
+    uuid: Option<String>,
+}
+
+/// Makes the changes of playlists one after the other, in the order they were made here. A task of its own: a long
+/// album goes up in many requests, which the next song's address must not wait behind.
+async fn playlist_line(mut changes: tmpsc::UnboundedReceiver<(u64, TidalClient, Cmd)>, ev: Sender<Ev>, unmade: Arc<watch::Sender<Vec<Unmade>>>, signed_out: Arc<AtomicU64>) {
+    while let Some((number, client, cmd)) = changes.recv().await {
+        let is_signed_out = || number < signed_out.load(Ordering::Relaxed);
+        if !is_signed_out() {
+            let uuid = cmd.changed_playlist().map(str::to_string);
+            // on tasks of their own, so that a panic ends neither the line nor the wait for this number
+            let change = tokio::spawn(change_playlist(client.clone(), cmd, ev.clone(), number, signed_out.clone())).await;
+            if !is_signed_out() {
+                let is_gone = change.unwrap_or_else(|e| {
+                    log::error!("a change of a playlist broke: {e}");
+                    let _ = ev.send(Ev::Error(BROKEN_CHANGE.into()));
+                    false
+                });
+                // the last of several changes of a playlist reads the lists for all of them
+                if uuid.is_none() || !unmade.borrow().iter().any(|change| change.number > number && change.uuid == uuid) {
+                    let uuid = uuid.filter(|_| !is_gone);
+                    let _ = tokio::spawn(read_again(client.clone(), uuid.clone(), ev.clone(), number, signed_out.clone())).await;
+                    if let Some(uuid) = uuid {
+                        tokio::spawn(settle(client, uuid, ev.clone(), number, signed_out.clone()));
+                    }
+                }
+            }
         }
-        Err(e) => send_error(ev, &e),
+        is_over(&unmade, number);
+    }
+}
+
+const BROKEN_CHANGE: &str = "The playlist could not be changed (internal error)";
+
+fn is_over(unmade: &watch::Sender<Vec<Unmade>>, number: u64) {
+    unmade.send_modify(|unmade| unmade.retain(|change| change.number != number));
+}
+
+/// Makes a change and tells of it. Is the playlist gone now?
+async fn change_playlist(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, number: u64, signed_out: Arc<AtomicU64>) -> bool {
+    let is_deletion = matches!(cmd, Cmd::DeletePlaylist { .. });
+    let (mut half, mut also) = (None, Vec::new());
+    let result = make_change(&mut client, cmd, number, &mut half, &mut also).await;
+    // a sign-out takes the sign-in from under this, and what there is to say is about the account that is gone
+    if number < signed_out.load(Ordering::Relaxed) {
+        return false;
+    }
+    let is_gone = is_deletion && result.is_ok();
+    match result {
+        Ok(events) => {
+            for event in events {
+                let _ = ev.send(event);
+            }
+        }
+        Err(e) => send_failure(&ev, &e, |why| {
+            Ev::Error(match half {
+                Some(half) => format!("{half}: {why}"),
+                None => why,
+            })
+        }),
+    }
+    for event in also {
+        let _ = ev.send(event);
+    }
+    is_gone
+}
+
+/// The lists after a change, whatever came of it: the app may show the change already.
+async fn read_again(mut client: TidalClient, uuid: Option<String>, ev: Sender<Ev>, number: u64, signed_out: Arc<AtomicU64>) {
+    if let Some(uuid) = uuid {
+        if let Ok(tracks) = client.collection_tracks(&uuid).await {
+            send_tracks(&ev, uuid, tracks, None, number, &signed_out);
+        }
     }
     if let Some(id) = client.user_id {
         if let Ok(list) = client.user_playlists(id).await {
-            send_playlists(ev, list, number, signed_out);
+            send_playlists(&ev, list, number, &signed_out);
         }
     }
+}
+
+/// Has the playlist looked at once more when TIDAL's lists of it can be relied on again.
+async fn settle(client: TidalClient, uuid: String, ev: Sender<Ev>, number: u64, signed_out: Arc<AtomicU64>) {
+    let Some(left) = client.own_changes.settles_in(&uuid) else { return };
+    tokio::time::sleep(left).await;
+    // (not if there has been another change since)
+    if client.own_changes.settle(&uuid) && number >= signed_out.load(Ordering::Relaxed) {
+        let _ = ev.send(Ev::Settled { uuid });
+    }
+}
+
+/// What there is to say of the change. `half`: what comes before the reason if it stopped on the way. `also`: what is
+/// told in both cases.
+async fn make_change(client: &mut TidalClient, cmd: Cmd, number: u64, half: &mut Option<String>, also: &mut Vec<Ev>) -> anyhow::Result<Vec<Ev>> {
+    Ok(match cmd {
+        Cmd::AddToPlaylist { uuid, title, songs } => {
+            let mut added = Added::default();
+            let result = client.add_songs(&uuid, &songs, &mut added).await;
+            *half = (added.sent > 0).then(|| format!("Added only {} of {} to “{title}”", added.taken, tracks(added.asked)));
+            result?;
+            vec![Ev::Info(added_message(&title, added))]
+        }
+        Cmd::RemoveFromPlaylist { uuid, title, entries, order } => {
+            let mut removed = 0;
+            let result = client.remove_entries(&uuid, &entries, &order, &mut removed).await;
+            *half = (removed > 0).then(|| format!("Removed only {removed} of {} from “{title}”", tracks(entries.len())));
+            result?;
+            vec![Ev::Removed { uuid, title, entries, number }]
+        }
+        Cmd::MoveInPlaylist { uuid, title, entries, before, order } => {
+            let mut moved = 0;
+            let result = client.move_entries(&uuid, &entries, before.as_ref(), &order, &mut moved).await;
+            *half = (moved > 0).then(|| format!("Moved only {moved} of {} in “{title}”", tracks(entries.len())));
+            result?;
+            vec![Ev::Moved { uuid, title, number }]
+        }
+        Cmd::PutBack { uuid, title, runs, order } => {
+            let mut back = Added::default();
+            let mut ids = Vec::new();
+            let result = client.put_back(&uuid, &runs, &order, &mut back, &mut ids).await;
+            if !ids.is_empty() {
+                also.push(Ev::PutBack { uuid, ids, number });
+            }
+            *half = (back.sent > 0).then(|| format!("Only {} of {} are back in “{title}”", back.taken, tracks(back.asked)));
+            result?;
+            vec![Ev::Info(match back {
+                Added { taken: 0, gone: 1.., .. } => all_gone(back.gone),
+                _ => with_gone(format!("Back in “{title}”"), back.gone),
+            })]
+        }
+        Cmd::EditPlaylist { uuid, title, description, cover, remove_cover } => {
+            client.update_playlist(&uuid, &title, &description).await?;
+            if let Some(path) = cover {
+                let bytes = tokio::fs::read(&path).await.map_err(|e| anyhow::anyhow!("Could not read the image ({e})"))?;
+                client.set_playlist_cover(&uuid, &bytes).await?;
+            } else if remove_cover {
+                client.remove_playlist_cover(&uuid).await?;
+            }
+            vec![Ev::Info("Playlist updated".into())]
+        }
+        Cmd::DeletePlaylist { uuid } => {
+            client.delete_playlist(&uuid).await?;
+            vec![Ev::Deleted { uuid }, Ev::Info("Playlist deleted".into())]
+        }
+        Cmd::CreatePlaylist { title } => {
+            client.create_playlist(&title).await?;
+            vec![Ev::Info("Playlist created".into())]
+        }
+        _ => Vec::new(),
+    })
+}
+
+fn tracks(count: usize) -> String {
+    if count == 1 { "1 track".into() } else { format!("{count} tracks") }
+}
+
+pub fn added_message(title: &str, Added { sent, taken, gone, .. }: Added) -> String {
+    let message = match (taken, sent.saturating_sub(taken + gone), gone) {
+        (1, 0, 0) => format!("Added to “{title}”"),
+        (0, 1, 0) => format!("Already in “{title}”"),
+        (0, 0, 1..) => return all_gone(gone),
+        (_, 0, _) => format!("Added {} to “{title}”", tracks(taken)),
+        (0, _, 0) => format!("All {sent} tracks are already in “{title}”"),
+        (0, there, _) => format!("{} {} already in “{title}”", tracks(there), if there == 1 { "is" } else { "are" }),
+        (_, 1, _) => format!("Added {} to “{title}”, 1 was already in it", tracks(taken)),
+        (_, there, _) => format!("Added {} to “{title}”, {there} were already in it", tracks(taken)),
+    };
+    with_gone(message, gone)
+}
+
+fn with_gone(message: String, gone: usize) -> String {
+    match gone {
+        0 => message,
+        1 => format!("{message}, 1 is no longer on TIDAL"),
+        _ => format!("{message}, {gone} are no longer on TIDAL"),
+    }
+}
+
+fn all_gone(count: usize) -> String {
+    format!("{} no longer on TIDAL", if count == 1 { "It is" } else { "They are" })
 }
 
 fn send_tracks(ev: &Sender<Ev>, uuid: String, list: Listing, stamp: Option<LikedStamp>, asked: u64, signed_out: &AtomicU64) {
@@ -2406,8 +2566,8 @@ mod word_lyrics_tests {
 #[cfg(test)]
 pub(crate) mod change_tests {
     use super::{worker, Cmd, Ev, Prepared};
-    use crate::model::{Brake, LikedStamp, Saved, SavedKind};
-    use crate::tidal::test_server::{client, serve, Seen};
+    use crate::model::{Brake, Entry, LikedStamp, PutBack, RemovedSong, Saved, SavedKind, Song};
+    use crate::tidal::test_server::{client, serve, serve_playlist, writes, Held, Seen};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
@@ -2462,13 +2622,18 @@ pub(crate) mod change_tests {
         queue: tokio::sync::mpsc::Sender<Cmd>,
         events: mpsc::Receiver<Ev>,
         _rt: tokio::runtime::Runtime,
+        /// The numbered commands that `run` has sent.
+        sent: AtomicU64,
         /// As `Net` has it: the number of the last sign-out, set when that is sent.
         pub signed_out: Arc<AtomicU64>,
     }
 
     impl Wire {
         pub fn new(address: &str) -> Self {
-            let mut client = client(address);
+            Self::of(client(address))
+        }
+
+        fn of(mut client: crate::tidal::TidalClient) -> Self {
             client.user_id = Some(1);
             let (sender, events) = mpsc::channel();
             let (queue, receiver) = tokio::sync::mpsc::channel(64);
@@ -2476,7 +2641,7 @@ pub(crate) mod change_tests {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).on_thread_start(move || crate::cache::use_dir(cache.clone())).enable_all().build().unwrap();
             let signed_out = Arc::<AtomicU64>::default();
             rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), signed_out.clone()));
-            Self { queue, events, _rt: rt, signed_out }
+            Self { queue, events, _rt: rt, sent: AtomicU64::default(), signed_out }
         }
 
         /// Sends those of the commands that load or check a list or change the account (the others
@@ -2489,6 +2654,7 @@ pub(crate) mod change_tests {
                 let is_list = command.is_list();
                 is_changing |= command.is_numbered() && !is_list;
                 assert!(self.queue.try_send(command).is_ok());
+                self.sent.fetch_add(1, Ordering::Relaxed);
                 if !is_list {
                     continue;
                 }
@@ -2504,12 +2670,13 @@ pub(crate) mod change_tests {
                 }
             }
             if is_changing {
-                // a list asked for behind the changes: whatever they say comes before its answer
-                const BEHIND: &str = "behind";
-                assert!(self.queue.try_send(Cmd::LoadPlaylist { uuid: BEHIND.into() }).is_ok());
+                // a check behind the changes: whatever they say comes before its answer
+                assert!(self.queue.try_send(Cmd::CheckPlaylists).is_ok());
+                let behind = self.sent.fetch_add(1, Ordering::Relaxed) + 1;
                 loop {
                     match self.events.recv_timeout(Duration::from_secs(10)).expect("an answer") {
-                        Ev::PlaylistTracks { uuid, .. } | Ev::TracksFailed { uuid, .. } if uuid == BEHIND => break,
+                        Ev::Playlists(_, asked) if asked == behind => break,
+                        Ev::CheckFailed { what, .. } if what == "playlists" => break,
                         event if is_wanted(&event) => answers.push(event),
                         _ => {}
                     }
@@ -2517,6 +2684,44 @@ pub(crate) mod change_tests {
             }
             answers
         }
+    }
+
+    /// The `n`-th entry of the test server's playlist, counted from 1.
+    fn entry(n: u64) -> Entry {
+        Entry { track_id: n, item_id: Some(format!("e{n}").into()) }
+    }
+
+    fn plain(ids: impl IntoIterator<Item = u64>) -> Vec<Song> {
+        ids.into_iter().map(|id| Song { id, is_video: false }).collect()
+    }
+
+    fn add(ids: impl IntoIterator<Item = u64>) -> Cmd {
+        Cmd::AddToPlaylist { uuid: "p".into(), title: "X".into(), songs: plain(ids) }
+    }
+
+    fn remove(entries: Vec<Entry>) -> Cmd {
+        Cmd::RemoveFromPlaylist { uuid: "p".into(), title: "X".into(), entries, order: Vec::new() }
+    }
+
+    fn shift(entries: Vec<Entry>, before: Option<Entry>) -> Cmd {
+        Cmd::MoveInPlaylist { uuid: "p".into(), title: "X".into(), entries, before, order: Vec::new() }
+    }
+
+    fn put_back(before: Option<Entry>, ids: impl IntoIterator<Item = u64>) -> Cmd {
+        let song = |id: u64| RemovedSong { entry: Entry { track_id: id, item_id: Some(format!("old{id}").into()) }, is_video: false, date_added: None };
+        Cmd::PutBack { uuid: "p".into(), title: "X".into(), runs: vec![PutBack { before, songs: ids.into_iter().map(song).collect() }], order: Vec::new() }
+    }
+
+    fn is_change(line: &str) -> bool {
+        !line.starts_with("GET ") && line.contains(" /v2/")
+    }
+
+    /// Each change takes a while, so that the ones behind it have to wait.
+    fn slow_change(line: &str, _: &Held) -> Option<u16> {
+        if is_change(line) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        None
     }
 
     fn cache_list(uuid: &str, ids: &[u64]) -> Cmd {
@@ -2533,7 +2738,7 @@ pub(crate) mod change_tests {
         let wire = Wire::new("http://127.0.0.1:1");
         // a long list takes longer to write than the short one behind it
         let long: Vec<u64> = (1..=20_000).collect();
-        wire.run(vec![cache_list("a", &long), cache_list("a", &[1, 2, 3]), Cmd::UncacheSong { uuid: "a".into(), track_id: 2, occurrence: 0 }]);
+        wire.run(vec![cache_list("a", &long), cache_list("a", &[1, 2, 3]), Cmd::UncacheSongs { uuid: "a".into(), entries: vec![Entry { track_id: 2, item_id: None }] }]);
         assert_eq!(cached("a"), Some(vec![1, 3]));
     }
 
@@ -2569,10 +2774,8 @@ pub(crate) mod change_tests {
         let (address, _) = serve(move |line| {
             if line.starts_with("POST /v1/users/1/playlists") {
                 (200, r#"{"uuid":"new"}"#.into())
-            } else if line.starts_with("POST /v1/playlists/new/items") {
+            } else if line.starts_with("POST /v2/playlists/new/relationships/items") {
                 (load(), "{}".into())
-            } else if line.starts_with("GET /v1/playlists/new") {
-                (200, "{}".into())
             } else {
                 (404, "{}".into())
             }
@@ -2584,7 +2787,7 @@ pub(crate) mod change_tests {
     fn a_long_playlist_in_the_making_holds_back_no_song() {
         let wire = Wire::new(&takes_playlists(slowly(200)));
         let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
-        for command in [Cmd::ImportCreate { title: "Evening".into(), track_ids: (1..=120).collect() }, song] {
+        for command in [Cmd::ImportCreate { title: "Evening".into(), songs: plain(1..=120) }, song] {
             assert!(wire.queue.try_send(command).is_ok());
         }
         let first = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(10)).ok()).find(|event| matches!(event, Ev::StreamFailed { .. } | Ev::Info(_)));
@@ -2598,9 +2801,302 @@ pub(crate) mod change_tests {
         }
     }
 
+    #[test]
+    fn a_song_starts_while_an_album_is_added() {
+        let (address, _, _) = serve_playlist(&[], slow_change);
+        let wire = Wire::new(&address);
+        let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
+        for command in [add(1..=120), song] {
+            assert!(wire.queue.try_send(command).is_ok());
+        }
+        let first = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(10)).ok()).find(|event| matches!(event, Ev::StreamFailed { .. } | Ev::Info(_)));
+        assert!(matches!(first, Some(Ev::StreamFailed { track_id: 7, .. })), "the song had to wait");
+    }
+
+    #[test]
+    fn changes_of_playlists_keep_their_order() {
+        let (address, seen, held) = serve_playlist(&[1, 2], |line, held| {
+            // the first one takes the longest
+            if is_change(line) && held.lock().unwrap().items.len() == 2 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            None
+        });
+        let wire = Wire::new(&address);
+        wire.run(vec![add([3]), shift(vec![entry(3)], Some(entry(1))), remove(vec![entry(1)]), put_back(None, [1]), add([4])]);
+        assert_eq!(writes(&seen), ["POST 3 SKIP", "PATCH e3 before e1", "DELETE e1", "POST 1 ADD", "POST 4 SKIP"]);
+        assert_eq!(held.lock().unwrap().tracks(), [3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn a_change_that_breaks_does_not_keep_back_the_others() {
+        let is_first = std::sync::atomic::AtomicBool::new(true);
+        let (address, _, held) = serve_playlist(&[1], move |line, _| (is_change(line) && is_first.swap(false, Ordering::Relaxed)).then_some(401));
+        let mut client = client(&address);
+        client.on_tokens(Arc::new(|_| panic!("on purpose")));
+        let wire = Wire::of(client);
+        assert!(wire.queue.try_send(add([2])).is_ok() && wire.queue.try_send(add([3])).is_ok());
+        let mut told = Vec::new();
+        while !matches!(told.last(), Some(Ev::Playlists(..))) {
+            told.push(wire.events.recv_timeout(Duration::from_secs(5)).expect("an answer"));
+        }
+        let [Ev::Error(broken), Ev::Info(message), Ev::PlaylistTracks { tracks, .. }, Ev::Playlists(..)] = &told[..] else { panic!("{} events", told.len()) };
+        assert_eq!((broken.as_str(), message.as_str()), ("The playlist could not be changed (internal error)", "Added to “X”"));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(held.lock().unwrap().tracks(), [1, 3]);
+        // nothing is left that a list would wait for
+        assert!(matches!(wire.run(vec![Cmd::CheckPlaylists])[..], [Ev::Playlists(..)]));
+    }
+
+    #[test]
+    fn the_page_is_put_right_after_a_change_that_breaks() {
+        let (address, _, _) = serve_playlist(&[1], |line, _| line.starts_with("DELETE ").then_some(401));
+        let mut client = client(&address);
+        client.on_tokens(Arc::new(|_| panic!("on purpose")));
+        let wire = Wire::of(client);
+        assert!(wire.queue.try_send(remove(vec![entry(1)])).is_ok());
+        let told: Vec<Ev> = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(2)).ok()).collect();
+        assert!(matches!(&told[..], [Ev::Error(_), Ev::PlaylistTracks { tracks, .. }, Ev::Playlists(..)] if tracks.len() == 1));
+    }
+
+    #[test]
+    fn the_page_shows_a_change_that_tidal_shows_late() {
+        let (address, _, held) = serve_playlist(&[1], |_, _| None);
+        held.lock().unwrap().lag = 3;
+        let told = answers(&address, vec![add([2])], |event| matches!(event, Ev::Playlists(..)));
+        assert!(matches!(&told[..], [Ev::Info(_), Ev::PlaylistTracks { tracks, .. }, Ev::Playlists(..)] if tracks.len() == 2));
+    }
+
+    #[test]
+    fn a_playlist_is_looked_at_once_more_some_time_after_its_changes() {
+        for is_signed_out in [false, true] {
+            let (address, _, _) = serve_playlist(&[1, 2, 3], |_, _| None);
+            let mut client = client(&address);
+            client.own_changes = Arc::new(crate::own_changes::OwnChanges::lasting(Duration::from_millis(500)));
+            let wire = Wire::of(client);
+            for n in 1..=2 {
+                assert!(wire.queue.try_send(remove(vec![entry(n)])).is_ok());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if is_signed_out {
+                wire.signed_out.store(9, Ordering::Relaxed);
+            }
+            let told = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(1)).ok());
+            assert_eq!(told.filter(|event| matches!(event, Ev::Settled { uuid } if uuid == "p")).count(), usize::from(!is_signed_out));
+        }
+    }
+
+    #[test]
+    fn a_sign_out_drops_the_changes_that_wait() {
+        let (address, seen, _) = serve_playlist(&[], slow_change);
+        let wire = Wire::new(&address);
+        for id in 1..=3 {
+            assert!(wire.queue.try_send(add([id])).is_ok());
+        }
+        let started = std::iter::repeat_with(|| std::thread::sleep(Duration::from_millis(5))).take(1000).any(|()| !writes(&seen).is_empty());
+        assert!(started);
+        // as `Net::send` does with a sign-out
+        wire.signed_out.store(4, Ordering::Relaxed);
+        assert!(wire.queue.try_send(Cmd::Logout).is_ok());
+        assert!(wire.events.recv_timeout(Duration::from_secs(2)).is_err(), "what there is to say is about the account that is gone");
+        assert_eq!(writes(&seen).len(), 1);
+    }
+
+    /// The lines of the requests that read a list, after the first change.
+    fn reads(seen: &Seen) -> Vec<String> {
+        let is_read = |line: &&str| line.starts_with("GET /v1/playlists/p/items?") || line.starts_with("GET /v1/users/1/playlists?");
+        seen.lock().unwrap().iter().filter_map(|request| request.lines().next().filter(is_read)).map(|line| line.split('?').next().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn the_playlist_is_read_once_after_three_changes() {
+        let (address, seen, _) = serve_playlist(&[], slow_change);
+        let wire = Wire::new(&address);
+        for id in 1..=3 {
+            assert!(wire.queue.try_send(add([id])).is_ok());
+        }
+        let is_list = |event: &Ev| matches!(event, Ev::Playlists(..));
+        let mut told = Vec::new();
+        while !told.last().is_some_and(is_list) {
+            told.push(wire.events.recv_timeout(Duration::from_secs(10)).expect("an answer"));
+        }
+        assert!(matches!(&told[..], [Ev::Info(_), Ev::Info(_), Ev::Info(_), Ev::PlaylistTracks { tracks, asked: 3, .. }, Ev::Playlists(_, 3)] if tracks.len() == 3));
+        assert_eq!(reads(&seen), ["GET /v1/playlists/p/items", "GET /v1/users/1/playlists"]);
+    }
+
+    #[test]
+    fn a_list_asked_for_behind_a_change_shows_it() {
+        let lists = |uuid: &str| [Cmd::LoadPlaylist { uuid: uuid.into() }, Cmd::RefreshPlaylist { uuid: uuid.into() }];
+        for list in lists("p") {
+            let (address, _, _) = serve_playlist(&[1], slow_change);
+            let wire = Wire::new(&address);
+            assert!(wire.queue.try_send(add([2])).is_ok() && wire.queue.try_send(list).is_ok());
+            let answer = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(10)).ok()).find(|event| matches!(event, Ev::PlaylistTracks { asked: 2, .. }));
+            assert!(matches!(answer, Some(Ev::PlaylistTracks { tracks, .. }) if tracks.len() == 2));
+        }
+        // another one does not have to wait
+        for list in lists("album:7") {
+            let (address, _, _) = serve_playlist(&[1], slow_change);
+            let wire = Wire::new(&address);
+            assert!(wire.queue.try_send(add([2])).is_ok() && wire.queue.try_send(list).is_ok());
+            assert!(matches!(wire.events.recv_timeout(Duration::from_secs(10)), Ok(Ev::TracksFailed { .. } | Ev::CheckFailed { .. })));
+        }
+    }
+
+    #[test]
+    fn the_list_of_playlists_waits_for_every_change() {
+        let (address, seen, _) = serve_playlist(&[], slow_change);
+        let wire = Wire::new(&address);
+        assert!(wire.queue.try_send(add([1])).is_ok() && wire.queue.try_send(Cmd::CheckPlaylists).is_ok());
+        let answer = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(10)).ok()).find(|event| matches!(event, Ev::Playlists(_, 2)));
+        assert!(answer.is_some());
+        let seen = seen.lock().unwrap().clone();
+        let at = |start: &str| seen.iter().position(|request| request.starts_with(start)).unwrap();
+        assert!(at("POST /v2/playlists/p/relationships/items") < at("GET /v1/users/1/playlists"), "{seen:?}");
+    }
+
+    /// The first thing that is said of a change of the playlist `X`.
+    fn said(address: &str, command: Cmd) -> String {
+        let told = answers(address, vec![command], |event| matches!(event, Ev::Playlists(..)));
+        match told.into_iter().next() {
+            Some(Ev::Info(message) | Ev::Error(message)) => message,
+            Some(Ev::Removed { title, entries, number, .. }) => format!("removed {} of {title}, {number}", entries.len()),
+            Some(Ev::Moved { title, number, .. }) => format!("moved in {title}, {number}"),
+            _ => "nothing".into(),
+        }
+    }
+
+    #[test]
+    fn each_message_of_adding() {
+        let there: Vec<_> = (1..=12).collect();
+        for (track_ids, message) in [
+            (20..=20, "Added to “X”"),
+            (1..=1, "Already in “X”"),
+            (20..=31, "Added 12 tracks to “X”"),
+            (10..=21, "Added 9 tracks to “X”, 3 were already in it"),
+            (12..=14, "Added 2 tracks to “X”, 1 was already in it"),
+            (11..=13, "Added 1 track to “X”, 2 were already in it"),
+            (1..=12, "All 12 tracks are already in “X”"),
+        ] {
+            assert_eq!(said(&serve_playlist(&there, |_, _| None).0, add(track_ids)), message);
+        }
+        for (left, message) in [(50, "Added only 50 of 120 tracks to “X”: HTTP 429 Too Many Requests: {}"), (0, "HTTP 429 Too Many Requests: {}")] {
+            let (address, _, _) = serve_playlist(&[], move |line, held| (is_change(line) && held.lock().unwrap().items.len() == left).then_some(429));
+            assert_eq!(said(&address, add(1..=120)), message);
+        }
+        // the first fifty were in it already
+        let there: Vec<_> = (1..=50).collect();
+        let changes = AtomicU64::new(0);
+        let (address, _, _) = serve_playlist(&there, move |line, _| (is_change(line) && changes.fetch_add(1, Ordering::Relaxed) == 1).then_some(429));
+        assert_eq!(said(&address, add(1..=120)), "Added only 0 of 120 tracks to “X”: HTTP 429 Too Many Requests: {}");
+    }
+
+    /// The playlist holds the songs 1 to 12, and TIDAL no longer has those from 90 to 99.
+    fn with_gone_songs() -> String {
+        let there: Vec<_> = (1..=12).collect();
+        let (address, _, held) = serve_playlist(&there, |_, _| None);
+        held.lock().unwrap().gone = (90..=99).collect();
+        address
+    }
+
+    #[test]
+    fn songs_that_are_gone_are_named() {
+        for (track_ids, message) in [
+            ([10, 11, 12].into_iter().chain(20..=27).chain([90]).collect::<Vec<_>>(), "Added 8 tracks to “X”, 3 were already in it, 1 is no longer on TIDAL"),
+            ((20..=30).chain([90]).collect(), "Added 11 tracks to “X”, 1 is no longer on TIDAL"),
+            ((20..=30).chain([90, 91]).collect(), "Added 11 tracks to “X”, 2 are no longer on TIDAL"),
+            (vec![20, 90], "Added 1 track to “X”, 1 is no longer on TIDAL"),
+            (vec![1, 90], "1 track is already in “X”, 1 is no longer on TIDAL"),
+            (vec![1, 2, 90, 91], "2 tracks are already in “X”, 2 are no longer on TIDAL"),
+            (vec![90], "It is no longer on TIDAL"),
+            (vec![90, 91], "They are no longer on TIDAL"),
+        ] {
+            assert_eq!(said(&with_gone_songs(), add(track_ids)), message);
+        }
+        for (track_ids, message) in [
+            (vec![20, 90, 21], "Back in “X”, 1 is no longer on TIDAL"),
+            (vec![20, 90, 91], "Back in “X”, 2 are no longer on TIDAL"),
+            (vec![90], "It is no longer on TIDAL"),
+        ] {
+            assert_eq!(said(&with_gone_songs(), put_back(None, track_ids)), message);
+        }
+    }
+
+    #[test]
+    fn a_new_playlist_names_the_songs_that_are_gone() {
+        let new = |track_ids: Vec<u64>| {
+            let (address, _, held) = serve_playlist(&[], |_, _| None);
+            held.lock().unwrap().gone = vec![90, 91];
+            match making(&address, track_ids).into_iter().next() {
+                Some(Ev::Info(message) | Ev::Error(message)) => message,
+                _ => "nothing".into(),
+            }
+        };
+        assert_eq!(new((1..=11).chain([90]).collect()), "Playlist “Evening” created with 11 tracks, 1 is no longer on TIDAL");
+        assert_eq!(new(vec![1, 90, 91]), "Playlist “Evening” created with 1 track, 2 are no longer on TIDAL");
+    }
+
+    #[test]
+    fn what_goes_back_half_way_is_told() {
+        for (left, message) in [(53, "Only 50 of 120 tracks are back in “X”: HTTP 429 Too Many Requests: {}"), (3, "HTTP 429 Too Many Requests: {}")] {
+            let refuses = move |line: &str, held: &Held| (is_change(line) && held.lock().unwrap().items.len() == left).then_some(429);
+            let (address, _, _) = serve_playlist(&[1, 2, 3], refuses);
+            assert_eq!(said(&address, put_back(Some(entry(2)), 101..=220)), message);
+        }
+    }
+
+    #[test]
+    fn the_new_ids_of_what_is_back_are_told() {
+        let new_ids = |refused: u64, ids: Vec<u64>| {
+            let changes = AtomicU64::new(0);
+            let (address, _, held) = serve_playlist(&[1, 2, 3], move |line, _| (is_change(line) && changes.fetch_add(1, Ordering::Relaxed) == refused).then_some(429));
+            held.lock().unwrap().gone = vec![90];
+            let told = answers(&address, vec![put_back(Some(entry(2)), ids)], |event| matches!(event, Ev::Playlists(..)));
+            told.into_iter().find_map(|event| if let Ev::PutBack { ids, number: 1, .. } = event { Some(ids) } else { None })
+        };
+        let pairs = |from: u64, to: u64, first: u64| (from..=to).map(|id| (format!("old{id}").into(), format!("e{}", id - from + first).into())).collect::<Vec<_>>();
+        assert_eq!(new_ids(9, vec![90, 20, 21]), Some(pairs(20, 21, 4)));
+        assert_eq!(new_ids(1, (101..=220).collect()), Some(pairs(101, 150, 4)));
+        assert_eq!(new_ids(0, vec![20]), None);
+    }
+
+    #[test]
+    fn each_message_of_the_other_changes() {
+        let nameless = || Entry { track_id: 1, item_id: None };
+        for (command, message) in [
+            (remove(vec![entry(2)]), "removed 1 of X, 1"),
+            // (TIDAL does not say that one of them was gone)
+            (remove(vec![entry(2), entry(9), entry(3)]), "removed 3 of X, 1"),
+            (remove(vec![nameless()]), "This playlist cannot be changed"),
+            (shift(vec![entry(3), entry(2)], Some(entry(1))), "moved in X, 1"),
+            (shift(vec![entry(9)], None), "The playlist was changed elsewhere"),
+            (shift(vec![entry(1)], Some(entry(9))), "The playlist was changed elsewhere"),
+            (put_back(None, [4]), "Back in “X”"),
+        ] {
+            assert_eq!(said(&serve_playlist(&[1, 2, 3], |_, _| None).0, command), message);
+        }
+    }
+
+    #[test]
+    fn a_change_that_stops_half_way_says_so_and_reads_the_list_again() {
+        let there: Vec<_> = (1..=130).collect();
+        let asked = || (1..=120).map(entry).collect();
+        for (command, message, left) in [
+            (remove(asked()), "Removed only 50 of 120 tracks from “X”: HTTP 429 Too Many Requests: {}", 80),
+            (shift(asked(), None), "Moved only 20 of 120 tracks in “X”: HTTP 429 Too Many Requests: {}", 130),
+        ] {
+            let changes = AtomicU64::new(0);
+            let (address, _, held) = serve_playlist(&there, move |line, _| (is_change(line) && changes.fetch_add(1, Ordering::Relaxed) == 1).then_some(429));
+            let told = answers(&address, vec![command], |event| matches!(event, Ev::Playlists(..)));
+            let [Ev::Error(said), Ev::PlaylistTracks { tracks, .. }, Ev::Playlists(..)] = &told[..] else { panic!("{} events", told.len()) };
+            assert_eq!((said.as_str(), tracks.len()), (message, left));
+            assert_eq!(tracks.iter().map(|track| track.id).collect::<Vec<_>>(), held.lock().unwrap().tracks());
+        }
+    }
+
     /// What is told of a new playlist of these songs.
-    fn making(address: &str, track_ids: Vec<u64>) -> Vec<Ev> {
-        answers(address, vec![Cmd::ImportCreate { title: "Evening".into(), track_ids }], |event| matches!(event, Ev::PlaylistsChanged))
+    fn making(address: &str, ids: impl IntoIterator<Item = u64>) -> Vec<Ev> {
+        answers(address, vec![Cmd::ImportCreate { title: "Evening".into(), songs: plain(ids) }], |event| matches!(event, Ev::PlaylistsChanged))
     }
 
     #[test]
@@ -2616,7 +3112,7 @@ pub(crate) mod change_tests {
     fn a_playlist_that_stops_halfway_says_how_much_is_in_it() {
         let loads = AtomicU64::new(0);
         let address = takes_playlists(move || if loads.fetch_add(1, Ordering::Relaxed) == 2 { 404 } else { 200 });
-        let told = making(&address, (1..=500).collect());
+        let told = making(&address, 1..=500);
         assert!(matches!(&told[..], [Ev::Error(message), Ev::PlaylistsChanged] if message.starts_with("Playlist “Evening” has only 100 of 500 tracks: HTTP 404")));
     }
 
@@ -2632,7 +3128,7 @@ pub(crate) mod change_tests {
         // the songs still go up, or are refused because the sign-in is gone
         for status in [200, 401] {
             let wire = Wire::new(&takes_playlists(slowly(status)));
-            assert!(wire.queue.try_send(Cmd::ImportCreate { title: "Evening".into(), track_ids: vec![1] }).is_ok());
+            assert!(wire.queue.try_send(Cmd::ImportCreate { title: "Evening".into(), songs: plain([1]) }).is_ok());
             // as `Net::send` does with a sign-out
             wire.signed_out.store(2, Ordering::Relaxed);
             assert!(wire.events.recv_timeout(Duration::from_secs(2)).is_err(), "{status}");
