@@ -4,6 +4,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use serde::de::DeserializeOwned;
@@ -22,6 +23,8 @@ const SAME_LENGTH: f64 = 1.5;
 const PAST_THE_END: f64 = 1.0;
 /// The longest time between two repeats of an echo.
 const REPEAT_MOST: f64 = 2.0;
+/// A song goes back to its own tempo within 32 beats of at most 2 s.
+const GLIDE_MOST: f64 = 64.0;
 const DAY: f64 = 86_400.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,11 +69,16 @@ fn is_time(seconds: f64) -> bool {
 impl Stored for Own {
     fn is_sound(&self) -> bool {
         let Mix { kind: _, leave, length, takeover, old, new, repeat, enter, tempo } = self.mix;
-        let lies_in = |curve: Curve, from: f32, to: f32| curve.points().iter().all(|(_, value)| (from..=to).contains(value));
+        // the places too, which only reading checks
+        let lies_in = |curve: Curve, from: f32, to: f32| {
+            !curve.points().is_empty() && curve.points().iter().all(|(place, value)| (0.0..=1.0).contains(place) && (from..=to).contains(value))
+        };
         [self.old_seconds, self.new_seconds].into_iter().all(|seconds| is_time(seconds) && seconds > 0.0)
             && [leave, length, enter, tempo.hold, tempo.glide].into_iter().all(is_time)
             && leave + length <= self.old_seconds + PAST_THE_END
             && enter <= self.new_seconds + PAST_THE_END
+            && tempo.hold <= self.new_seconds + PAST_THE_END
+            && tempo.glide <= GLIDE_MOST
             && (0.9..=1.1).contains(&tempo.speed)
             && (0.0..=1.0).contains(&takeover)
             && [old, new].into_iter().all(|voice| lies_in(voice.volume, 0.0, 2.0) && lies_in(voice.bass, 0.0, 1.0) && lies_in(voice.filter, -1.0, 1.0))
@@ -163,6 +171,35 @@ fn write_file(path: &Path, bytes: &[u8]) -> bool {
     result.is_ok()
 }
 
+/// What the caller and the writer thread share.
+#[derive(Default)]
+struct Outbox {
+    /// The newest state that the writer has not taken yet, with its revision.
+    next: Option<(u64, Vec<u8>)>,
+    is_writing: bool,
+    /// The revision that is in the file.
+    written: u64,
+}
+
+fn lock(outbox: &Mutex<Outbox>) -> MutexGuard<'_, Outbox> {
+    outbox.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes what is left in the outbox until there is nothing more. It is not locked while the disk is busy.
+fn drain(outbox: &Mutex<Outbox>, write: impl Fn(&[u8]) -> bool) {
+    loop {
+        let mut shared = lock(outbox);
+        let Some((revision, bytes)) = shared.next.take() else {
+            shared.is_writing = false;
+            return;
+        };
+        drop(shared);
+        if write(&bytes) {
+            lock(outbox).written = revision;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Mixes {
     /// `None`: nothing is ever written.
@@ -171,9 +208,8 @@ pub struct Mixes {
     first_beats: Vec<Entry<FirstBeat>>,
     other_keys: Map<String, Value>,
     revision: u64,
-    /// The revision that is in the file.
-    written: u64,
-    writer: Option<(u64, JoinHandle<bool>)>,
+    outbox: Arc<Mutex<Outbox>>,
+    writer: Option<JoinHandle<()>>,
 }
 
 impl Mixes {
@@ -220,10 +256,16 @@ impl Mixes {
         self.transitions.iter().filter_map(|entry| entry.used.as_ref()).find(|own| own.is_for(list, old, new))
     }
 
-    pub fn put(&mut self, own: Own) {
+    /// `false`: refused, because it would not be read again. What is there stays.
+    pub fn put(&mut self, own: Own) -> bool {
+        if !own.is_sound() {
+            log::warn!("a transition is not taken, it would not be read again: {own:?}");
+            return false;
+        }
         let (list, old, new) = (own.list.clone(), own.old, own.new);
         let changed = put(&mut self.transitions, own, |known| known.is_for(&list, old, new));
         self.revision += u64::from(changed);
+        true
     }
 
     pub fn remove(&mut self, list: &str, old: u64, new: u64) -> bool {
@@ -241,9 +283,15 @@ impl Mixes {
         self.first_beats.iter().filter_map(|entry| entry.used).find(|beat| beat.song == song)
     }
 
-    pub fn set_first_beat(&mut self, beat: FirstBeat) {
+    /// `false`: refused, as in `put`.
+    pub fn set_first_beat(&mut self, beat: FirstBeat) -> bool {
+        if !beat.is_sound() {
+            log::warn!("a first beat is not taken, it would not be read again: {beat:?}");
+            return false;
+        }
         let changed = put(&mut self.first_beats, beat, |known| known.song == beat.song);
         self.revision += u64::from(changed);
+        true
     }
 
     /// Raised by every change.
@@ -258,39 +306,47 @@ impl Mixes {
 
     /// Writes on a thread of its own if something has changed.
     pub fn write(&mut self) {
-        // one writer at a time, so that the newer state is the one that stays
-        self.wait();
+        self.write_by(write_file);
+    }
+
+    fn write_by(&mut self, write: impl Fn(&Path, &[u8]) -> bool + Send + 'static) {
         let Some((path, bytes)) = self.unwritten() else { return };
-        match std::thread::Builder::new().name("oxytide-mixes".into()).spawn(move || write_file(&path, &bytes)) {
-            Ok(writer) => self.writer = Some((self.revision, writer)),
-            Err(e) => log::warn!("the transitions are not written: {e}"),
+        let mut outbox = lock(&self.outbox);
+        outbox.next = Some((self.revision, bytes));
+        // one writer at a time, so that the newer state is the one that stays
+        if std::mem::replace(&mut outbox.is_writing, true) {
+            return;
+        }
+        drop(outbox);
+        let shared = Arc::clone(&self.outbox);
+        match std::thread::Builder::new().name("oxytide-mixes".into()).spawn(move || drain(&shared, |bytes| write(&path, bytes))) {
+            Ok(writer) => self.writer = Some(writer),
+            Err(e) => {
+                lock(&self.outbox).is_writing = false;
+                log::warn!("the transitions are not written: {e}");
+            }
         }
     }
 
     /// Ends with the file written, for the end of the app.
     pub fn save(&mut self) {
-        self.wait();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
         if let Some((path, bytes)) = self.unwritten() {
             if write_file(&path, &bytes) {
-                self.written = self.revision;
+                lock(&self.outbox).written = self.revision;
             }
         }
     }
 
     fn unwritten(&self) -> Option<(PathBuf, Vec<u8>)> {
-        let path = self.path.clone().filter(|_| self.revision != self.written)?;
+        let written = lock(&self.outbox).written;
+        let path = self.path.clone().filter(|_| self.revision != written)?;
         let mut file = self.other_keys.clone();
         file.insert(TRANSITIONS.into(), self.transitions.iter().map(|entry| entry.raw.clone()).collect());
         file.insert(FIRST_BEATS.into(), self.first_beats.iter().map(|entry| entry.raw.clone()).collect());
         Some((path, serde_json::to_vec_pretty(&file).expect("plain data")))
-    }
-
-    fn wait(&mut self) {
-        if let Some((revision, writer)) = self.writer.take() {
-            if writer.join().unwrap_or(false) {
-                self.written = revision;
-            }
-        }
     }
 }
 
@@ -300,6 +356,8 @@ mod tests {
     use super::super::{Curve, Kind, Tempo};
     use super::*;
     use serde_json::json;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
 
     /// A folder of its own for each test, gone when it ends.
     struct Folder(PathBuf);
@@ -450,10 +508,11 @@ mod tests {
             ("/mix/length", vec![0.into(), 30.75.into()], vec![(-0.01).into(), 30.76.into(), 1e300.into()]),
             ("/mix/enter", vec![0.into(), 201.0.into()], vec![(-0.01).into(), 201.01.into()]),
             ("/mix/tempo/speed", vec![0.9.into(), 1.1.into()], vec![0.899.into(), 1.101.into()]),
-            ("/mix/tempo/hold", vec![0.into()], vec![(-0.01).into()]),
-            ("/mix/tempo/glide", vec![0.into()], vec![(-0.01).into()]),
+            ("/mix/tempo/hold", vec![0.into(), 201.0.into()], vec![(-0.01).into(), 201.01.into(), 1e300.into()]),
+            ("/mix/tempo/glide", vec![0.into(), 64.0.into()], vec![(-0.01).into(), 64.01.into(), 1e300.into()]),
             ("/old_seconds", vec![225.25.into()], vec![225.24.into(), (-240.0).into()]),
-            ("/new_seconds", vec![1.0.into()], vec![0.into(), (-0.5).into()]),
+            // the hold of 16 s has to lie in the new song
+            ("/new_seconds", vec![15.0.into()], vec![14.99.into(), 0.into(), (-0.5).into()]),
             ("/mix/kind", vec!["Fade".into()], vec!["Scratch".into()]),
             ("/v", vec![1.into()], vec![2.into(), "1".into()]),
         ];
@@ -465,7 +524,7 @@ mod tests {
             }
         }
         // without the lengths, nothing else would tell these apart
-        let nowhere = |old: f64, new: f64| is_used(&[("/mix/leave", 0.into()), ("/mix/length", 0.into()), ("/mix/enter", 0.into()), ("/old_seconds", old.into()), ("/new_seconds", new.into())]);
+        let nowhere = |old: f64, new: f64| is_used(&[("/mix/leave", 0.into()), ("/mix/length", 0.into()), ("/mix/enter", 0.into()), ("/mix/tempo/hold", 0.into()), ("/old_seconds", old.into()), ("/new_seconds", new.into())]);
         assert_eq!([nowhere(0.1, 0.1), nowhere(0.0, 0.1), nowhere(0.1, 0.0)], [true, false, false]);
     }
 
@@ -747,6 +806,93 @@ mod tests {
         std::fs::remove_file(folder.0.join("sub")).unwrap();
         mixes.save();
         assert!(Mixes::load_from(&path).get("a", 1, 2).is_some());
+    }
+
+    #[test]
+    fn what_would_not_be_read_again_is_refused() {
+        let folder = Folder::new("refused");
+        let good = own("a", 1, 2, Kind::Blend);
+        let beat = FirstBeat { song: 1, ..BEAT };
+        let mut mixes = Mixes::load_from(&folder.file());
+        assert!(mixes.put(good.clone()) && mixes.set_first_beat(beat));
+        let changes: [fn(&mut Own); 6] = [
+            |own| own.old_seconds = 0.0,
+            |own| own.old_seconds = f64::NAN,
+            |own| own.mix.tempo.hold = 1e300,
+            |own| own.mix.old.volume = Curve::flat(f32::NAN),
+            |own| own.mix.old.bass = Curve::new(&[(1.5, 1.0)]),
+            |own| own.mix.new.filter = Curve::new(&[]),
+        ];
+        for (number, change) in changes.into_iter().enumerate() {
+            let mut bad = good.clone();
+            change(&mut bad);
+            assert!(!mixes.put(bad.clone()), "{number}");
+            // nor is it added for another pair
+            assert!(!mixes.put(Own { old: 3, ..bad }), "{number}");
+        }
+        for bad in [FirstBeat { first: -0.001, ..beat }, FirstBeat { beat: f64::NAN, ..beat }, FirstBeat { song: 3, beat: 0.0, ..beat }] {
+            assert!(!mixes.set_first_beat(bad), "{bad:?}");
+        }
+        assert_eq!((mixes.revision(), mixes.transitions.len(), mixes.first_beats.len()), (2, 1, 1));
+        assert!(mixes.put(good.clone()) && mixes.set_first_beat(beat), "what is there already is not refused");
+        mixes.save();
+        let mixes = Mixes::load_from(&folder.file());
+        assert_eq!((mixes.get("a", 1, 2), mixes.first_beat(1)), (Some(&good), Some(beat)));
+    }
+
+    /// Writes with a writer that stops before each of its writes. The first channel gets what it is about to write, and it
+    /// goes on when the second one says so.
+    fn write_gated(mixes: &mut Mixes) -> (Receiver<Value>, Sender<()>) {
+        let (arrive, arrived) = channel();
+        let (go, gone) = channel();
+        mixes.write_by(move |path, bytes| {
+            let _ = arrive.send(serde_json::from_slice(bytes).unwrap());
+            // gives up in the end, so that a caller who waits for the writer fails the test instead of hanging it
+            let _ = gone.recv_timeout(PATIENCE);
+            write_file(path, bytes)
+        });
+        (arrived, go)
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    fn counts(file: &Value) -> [usize; 2] {
+        ["transitions", "first_beats"].map(|key| file[key].as_array().unwrap().len())
+    }
+
+    #[test]
+    fn nobody_waits_for_the_disk_and_the_last_state_wins() {
+        let folder = Folder::new("order");
+        let mut mixes = Mixes::load_from(&folder.file());
+        mixes.put(own("a", 1, 2, Kind::Blend));
+        let (arrived, go) = write_gated(&mut mixes);
+        assert_eq!(counts(&arrived.recv_timeout(PATIENCE).unwrap()), [1, 0]);
+        mixes.put(own("a", 3, 4, Kind::Blend));
+        mixes.write();
+        mixes.set_first_beat(BEAT);
+        mixes.write();
+        assert!(!folder.file().exists(), "whoever draws does not wait for the disk");
+        go.send(()).unwrap();
+        // the same writer takes the newest state, and only that one
+        assert_eq!(counts(&arrived.recv_timeout(PATIENCE).expect("one writer at a time")), [2, 1]);
+        assert_eq!(counts(&folder.json()), [1, 0]);
+        go.send(()).unwrap();
+        mixes.save();
+        assert_eq!(counts(&folder.json()), [2, 1]);
+        assert!(arrived.recv_timeout(PATIENCE).is_err(), "nothing is written a second time");
+    }
+
+    #[test]
+    fn a_change_made_while_a_write_is_under_way_reaches_the_disk() {
+        let folder = Folder::new("meanwhile");
+        let mut mixes = Mixes::load_from(&folder.file());
+        mixes.put(own("a", 1, 2, Kind::Blend));
+        let (arrived, go) = write_gated(&mut mixes);
+        arrived.recv_timeout(PATIENCE).unwrap();
+        mixes.set_first_beat(BEAT);
+        go.send(()).unwrap();
+        mixes.save();
+        assert_eq!(counts(&folder.json()), [1, 1]);
     }
 
     #[test]
