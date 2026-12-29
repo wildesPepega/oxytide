@@ -763,10 +763,9 @@ impl TidalClient {
             .ok_or_else(|| anyhow!("TIDAL returned no playlist ID"))
     }
 
-    /// Append many tracks to a playlist, in order.
-    pub async fn add_tracks(&mut self, uuid: &str, track_ids: &[u64]) -> Result<()> {
+    /// Append many tracks to a playlist, in order. `added` counts those TIDAL has taken.
+    pub async fn add_tracks(&mut self, uuid: &str, track_ids: &[u64], added: &mut usize) -> Result<()> {
         let cc = self.country_code.clone();
-        let mut added = 0usize;
         for chunk in track_ids.chunks(50) {
             let etag = self.playlist_etag(uuid).await?;
             let ids = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
@@ -777,7 +776,7 @@ impl TidalClient {
                 Some(&etag),
             )
             .await?;
-            added += chunk.len();
+            *added += chunk.len();
         }
         Ok(())
     }
@@ -2397,7 +2396,7 @@ mod live {
             assert_eq!(ids.len(), 3, "needs three liked songs");
             let uuid = c.create_playlist("oxytide api test (deleted right away)").await.unwrap();
             let result = async {
-                c.add_tracks(&uuid, &ids).await?;
+                c.add_tracks(&uuid, &ids, &mut 0).await?;
                 let before: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
                 println!("in it: {before:?}");
                 let removed = c.remove_from_playlist(&uuid, ids[1], 0).await?;

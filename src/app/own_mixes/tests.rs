@@ -336,13 +336,17 @@ fn from_desktop(desk: &mut Desk, event: SysEvent) {
 
 #[test]
 fn the_user_comes_before_a_listen_that_waits_for_its_streams() {
-    let ways: [Way; 13] = [
+    let ways: [Way; 14] = [
         ("play or pause", |desk| desk.test.app.toggle_play()),
         ("a seek", |desk| desk.test.app.seek(50.0)),
         ("next", |desk| desk.test.app.advance(false)),
         ("previous", |desk| desk.test.app.previous()),
         ("another song", |desk| desk.test.app.play_tracks(vec![song(8), song(9)], 1, None)),
         ("a song of the queue", |desk| desk.test.app.queue_jump(2)),
+        ("undoing another queue", |desk| {
+            desk.test.app.keep_replaced(&[song(8)], false);
+            assert!(desk.test.app.undo_queue());
+        }),
         ("play from the desktop", |desk| from_desktop(desk, SysEvent::Play)),
         ("pause from the desktop", |desk| from_desktop(desk, SysEvent::Pause)),
         ("stop from the desktop", |desk| from_desktop(desk, SysEvent::Stop)),

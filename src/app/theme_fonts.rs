@@ -702,7 +702,8 @@ size = 100
 "#;
         let font = overlapping(1700, 50);
         let (mut test, _folder) = with_fonts("nearly", &[("a.ttf", font.clone()), ("b.ttf", font.clone()), ("c.ttf", font)], LARGE);
-        (test.texture_side, test.pixels_per_point) = (16384, 3.2);
+        // Found by trying: two letters more or fewer on the screen can call for another number.
+        (test.texture_side, test.pixels_per_point) = (16384, 3.09);
         test.wait_for_fonts();
         test.open_songs(40);
         // the switch for Mix on the page of a playlist would take the room of some letters

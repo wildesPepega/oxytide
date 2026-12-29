@@ -899,11 +899,9 @@ impl App {
     }
 
     /// Take songs out of the list (never the one playing).
-    fn remove_rows(&mut self, view: &mut WinampView, remove: impl Fn(usize, bool) -> bool) {
+    pub(super) fn remove_rows(&mut self, view: &mut WinampView, remove: impl Fn(usize, bool) -> bool) {
         let doomed: Vec<usize> = (0..self.queue.len()).filter(|&i| remove(i, view.selected.get(i).copied().unwrap_or(false))).collect();
-        for i in doomed.into_iter().rev() {
-            self.queue_remove(i);
-        }
+        self.queue_remove_many(&doomed);
         view.selected = vec![false; self.queue.len()];
         view.anchor = None;
     }
@@ -927,7 +925,7 @@ impl App {
     }
 
     /// The list sorted by artist and title; the song that plays stays the one that plays.
-    fn sort_queue(&mut self, view: &mut WinampView) {
+    pub(super) fn sort_queue(&mut self, view: &mut WinampView) {
         // a jam's queue is everyone's: it is not sorted for one of them
         if self.queue.len() < 2 || self.in_jam() {
             return;
@@ -936,6 +934,8 @@ impl App {
         items.sort_by_cached_key(|(_, t)| (t.artist_name().to_lowercase(), t.title.to_lowercase()));
         self.queue_index = items.iter().position(|(i, _)| *i == self.queue_index).unwrap_or(0);
         self.queue = items.into_iter().map(|(_, t)| t).collect();
+        self.queue_edited = true;
+        self.queue_steps.clear();
         if self.cfg.shuffle {
             self.rebuild_shuffle(self.queue_index);
         }

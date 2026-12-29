@@ -426,7 +426,7 @@ impl App {
         }
     }
 
-    fn check_playlists(&mut self, now: Instant) {
+    pub(super) fn check_playlists(&mut self, now: Instant) {
         if self.net.send(Cmd::CheckPlaylists) {
             self.refresh.playlists.asked = now;
             self.refresh.sent(PLAYLISTS, self.net.sent(), now);
@@ -1007,6 +1007,34 @@ mod tests {
         test.app.handle_net_events();
         assert!(test.app.playlists.is_empty());
         assert_eq!(asked(&mut test), ["check lists"]);
+    }
+
+    #[test]
+    fn a_look_taken_while_a_playlist_filled_is_not_the_last_one() {
+        for is_answered in [true, false] {
+            let mut there = There::new(3);
+            let (mut test, start) = started(&there);
+            test.app.send_change(Cmd::ImportCreate { title: "Evening".into(), track_ids: vec![500, 501] });
+            asked(&mut test);
+            there.lists.push(list("Evening", "monday", 100));
+            test.app.check_for_changes(start + MINUTE);
+            if is_answered {
+                there.answer(&mut test);
+            } else {
+                asked(&mut test);
+            }
+            there.lists[1] = list("Evening", "monday", 300);
+            test.events.send(Ev::PlaylistsChanged).unwrap();
+            test.app.handle_net_events();
+            assert!(there.answer(&mut test).contains(&"check lists".to_string()), "answered: {is_answered}");
+            let count = test.app.playlists.iter().find(|playlist| playlist.uuid == "Evening").and_then(|playlist| playlist.number_of_tracks);
+            assert_eq!(count, Some(300), "answered: {is_answered}");
+        }
+        let (mut test, _) = started(&There::new(3));
+        test.app.user = None;
+        test.events.send(Ev::PlaylistsChanged).unwrap();
+        test.app.handle_net_events();
+        assert_eq!(asked(&mut test), Vec::<String>::new(), "nobody is signed in");
     }
 
     #[test]

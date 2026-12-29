@@ -653,6 +653,7 @@ impl App {
         let preloaded = self.preload.take();
         if self.queue.is_empty() {
             (self.queue, self.queue_index) = (vec![track.clone()], 0);
+            self.queue_steps.clear();
             return;
         }
         let is_it = |index: usize| self.queue.get(index).is_some_and(|song| song.id == track.id);
@@ -671,6 +672,7 @@ impl App {
                 self.shuffle_pos = if from <= last { last } else { last + 1 };
                 self.shuffle_order.insert(self.shuffle_pos, index);
                 self.queue_index = index;
+                self.queue_steps.clear();
                 return;
             }
         } else if let Some((index, ..)) = preloaded.filter(|(index, ..)| is_it(*index)) {
@@ -683,25 +685,20 @@ impl App {
                 let song = self.queue.remove(from);
                 self.queue_index = if from <= last { last } else { last + 1 };
                 self.queue.insert(self.queue_index, song);
+                self.queue_steps.clear();
                 return;
             }
         }
         // the user has removed it
         let index = (self.queue_index + 1).min(self.queue.len());
         self.queue_insert(track.clone(), true);
+        self.queue_steps.clear();
         self.queue_index = index;
         if is_shuffled {
             self.shuffle_pos += 1;
         } else if self.cfg.shuffle {
             self.rebuild_shuffle(index);
         }
-    }
-
-    /// Whether [`Self::go_on_with`] finds the place in the queue for a song that began by itself. The room does it in a
-    /// jam. A song can begin in the moment in which another one takes its place as the next one.
-    pub(super) fn goes_on_by_song(&self, song: u64, has_entered: bool) -> bool {
-        let is_another = || self.preload.is_none_or(|(_, _, id)| id != song);
-        !self.in_jam() && (has_entered || self.transition().mode == TransitionMode::Mix && is_another())
     }
 }
 

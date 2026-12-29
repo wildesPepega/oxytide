@@ -87,6 +87,7 @@ impl App {
             // it sways slowly, which is a movement too
             time: if goal.amount > 0.0 { time } else { 0.0 },
         };
+        self.stage.relief = Some(scene.area);
         let risen = relief::cover(&scene, 0.0, 1.0, None, relief::Rung::Fine);
         self.load_cover(Rect::from_center_size(risen.center, Vec2::splat(risen.size)));
         let picture = self.relief_picture(&ctx, &track);

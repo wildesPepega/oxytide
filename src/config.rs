@@ -148,6 +148,9 @@ pub struct Settings {
     pub last_position: f64,
     /// Playlist/album/mix the last track was played from (`None` for single songs).
     pub last_source: Option<String>,
+    /// Where that track is in the kept queue, and in its shuffled order.
+    pub last_index: usize,
+    pub last_shuffle_pos: usize,
     /// Which search hint the last start showed (the next start shows another one).
     pub last_search_hint: usize,
     /// Jams: the server (`host:port`; empty: the built-in one, read through `jam_server()`), the name the others see (empty: the
@@ -323,6 +326,8 @@ impl Default for Settings {
             last_track: None,
             last_position: 0.0,
             last_source: None,
+            last_index: 0,
+            last_shuffle_pos: 0,
             last_search_hint: usize::MAX,
         }
     }
@@ -371,15 +376,8 @@ impl Settings {
         !self.refresh_token.is_empty()
     }
 
-    fn path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("oxytide")
-            .join("settings.json")
-    }
-
     pub fn load() -> Self {
-        Self::load_from(&Self::path())
+        Self::load_from(&dir().join(FILE))
     }
 
     /// The jam server to start and join with: the one set, or else the built-in one.
@@ -434,15 +432,9 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        // tests and demo runs (screenshots) work on made-up settings: they must never replace the real ones
-        if cfg!(test) {
-            return;
+        if let Some(dir) = own_dir() {
+            self.save_to(&dir.join(FILE));
         }
-        #[cfg(debug_assertions)]
-        if crate::demo::enabled() {
-            return;
-        }
-        self.save_to(&Self::path());
     }
 
     fn save_to(&self, path: &std::path::Path) {
@@ -455,6 +447,53 @@ impl Settings {
             }
             Err(e) => log::warn!("failed to serialize settings: {e}"),
         }
+    }
+}
+
+const FILE: &str = "settings.json";
+
+fn dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("oxytide")
+}
+
+/// Where the settings and what lies beside them are written. Demo runs (screenshots) and tests without a folder of
+/// their own have none: they work on made-up data, which must never replace the real one.
+pub fn own_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return TEST_DIR.with_borrow(Clone::clone);
+    #[cfg(not(test))]
+    {
+        #[cfg(debug_assertions)]
+        if crate::demo::enabled() {
+            return None;
+        }
+        Some(dir())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The folder of the settings for this thread's test, until it is dropped.
+#[cfg(test)]
+pub struct TestDir(pub PathBuf);
+
+#[cfg(test)]
+pub fn test_dir() -> TestDir {
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("oxytide-settings-{}-{n}", std::process::id()));
+    TEST_DIR.set(Some(path.clone()));
+    TestDir(path)
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        TEST_DIR.set(None);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
