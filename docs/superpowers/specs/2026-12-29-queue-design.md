@@ -128,7 +128,8 @@ songs have in lists, with these differences:
 - "Add to queue" is "Move to the end".
 - "Remove from queue" is new.
 
-The current song keeps its usual menu.
+The current song keeps its usual menu. For a song that was played already,
+"Play next" and "Add to queue" add it once more, as they do in other lists.
 
 ## The queue level of Flood
 

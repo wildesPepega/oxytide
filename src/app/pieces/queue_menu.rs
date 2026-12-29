@@ -5,7 +5,8 @@ use std::time::Duration;
 use eframe::egui::menu::{BarState, MenuRoot};
 use eframe::egui::{self, Event, Id, PointerButton, RawInput, Response};
 
-use super::more::CONTEXT_MENU;
+use super::more::{shows_context_menu, CONTEXT_MENU};
+use super::Drawer;
 use crate::app::{track_menu, App, InQueue, TrackAction, TrackCtx};
 use crate::jam::room::EntryId;
 use crate::model::Track;
@@ -27,6 +28,8 @@ struct Queued {
     entry: Option<EntryId>,
     /// The queue up to this song, unless it belongs to a jam. It tells two copies of a song apart.
     songs: Vec<u64>,
+    /// [`InQueue::was_played`]
+    was_played: bool,
     /// [`InQueue::shown`]
     shown: [bool; 4],
 }
@@ -42,10 +45,14 @@ impl App {
         let ctx = resp.ctx.clone();
         let Some(at) = ctx.input(|input| input.pointer.interact_pos()) else { return };
         // in a jam the room can be at a later song than the one that is heard
-        let queued = index.filter(|index| *index != self.queue_index).map(|index| Queued {
-            entry: self.jam_entry_at(index),
-            songs: if self.in_jam() { Vec::new() } else { self.queue.iter().take(index + 1).map(|song| song.id).collect() },
-            shown: self.what_works(index),
+        let queued = index.filter(|index| *index != self.queue_index).map(|index| {
+            let was_played = self.place_of(index) < self.place();
+            Queued {
+                entry: self.jam_entry_at(index),
+                songs: if self.in_jam() { Vec::new() } else { self.queue.iter().take(index + 1).map(|song| song.id).collect() },
+                was_played,
+                shown: self.what_works(index, was_played),
+            }
         });
         let mut bar = BarState::load(&ctx, Id::new(CONTEXT_MENU));
         **bar = Some(MenuRoot::new(at, resp.id));
@@ -54,10 +61,10 @@ impl App {
     }
 
     /// As in [`InQueue::shown`].
-    fn what_works(&self, index: usize) -> [bool; 4] {
+    fn what_works(&self, index: usize, was_played: bool) -> [bool; 4] {
         let (place, now, last) = (self.place_of(index), self.place(), self.queue.len().saturating_sub(1));
         let is_other = index != self.queue_index;
-        [is_other, place > now + 1, place > now && place < last, is_other]
+        [is_other, was_played || place > now + 1, was_played || place > now && place < last, is_other]
     }
 
     /// `None` if the song is not in the queue any more.
@@ -73,6 +80,18 @@ impl App {
     pub(super) fn keep_queue_menu(&mut self, ctx: &egui::Context, is_on_cover: bool) {
         if let Some(menu) = self.queue_menu.as_mut().filter(|menu| menu.is_on_cover == is_on_cover) {
             menu.pass = ctx.cumulative_pass_nr();
+        }
+    }
+
+    /// The next click, the wheel and Escape belong to what has opened over the queue.
+    pub(in crate::app) fn leave_covered_queue(&mut self, ctx: &egui::Context) {
+        let has_popup = self.settings_open || self.dialog.is_some() || self.rects.menu_open || self.profile_menu_open;
+        let is_covered = has_popup || matches!(self.drawer, Some(Drawer::Text | Drawer::Credits));
+        if is_covered || shows_context_menu(ctx) {
+            self.row_drag = None;
+        }
+        if self.queue_menu.take_if(|menu| is_covered || menu.is_on_cover && self.drawer.is_some()).is_some() {
+            Self::close_context_menu(ctx);
         }
     }
 
@@ -101,7 +120,7 @@ impl App {
         let in_queue = match &menu.queued {
             Some(queued) => {
                 let Some(index) = self.index_of(queued) else { return false };
-                Some(InQueue { index, shown: queued.shown, works: self.what_works(index) })
+                Some(InQueue { index, was_played: queued.was_played, shown: queued.shown, works: self.what_works(index, queued.was_played) })
             }
             None => None,
         };
@@ -154,6 +173,7 @@ mod tests {
     use super::super::Drawer;
     use crate::app::jam::tests::joins;
     use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::app::{App, Dialog, SettingsTab};
     use crate::jam::room::Op;
     use crate::theme::read::read;
     use crate::timeline::{Level, Wish};
@@ -204,7 +224,7 @@ mod tests {
     fn the_menu_of_a_queued_song() {
         // the place of the cover, and what its menu has. The second song is the current one.
         let cases: [(usize, &[&str]); 5] = [
-            (0, &["Play", "Remove from queue"]),
+            (0, &["Play", "Play next", "Add to queue", "Remove from queue"]),
             (1, &USUAL),
             (2, &["Play", "Move to the end", "Remove from queue"]),
             (3, &["Play", "Play next", "Move to the end", "Remove from queue"]),
@@ -299,6 +319,23 @@ mod tests {
             choose(&mut test, label);
             let (index, id, _) = plays(&test);
             assert_eq!((queue(&test), (index, id)), (wanted, now), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_was_played_can_be_added_once_more() {
+        // what plays when it is chosen, and the queue after "Play next"
+        for (now, next) in [(2, [1, 2, 1, 3, 4]), (3, [1, 2, 3, 1, 4]), (1, [1, 1, 2, 3, 4])] {
+            for (label, wanted) in [("Play next", next), ("Add to queue", [1, 2, 3, 4, 1])] {
+                let mut test = queue_of(&[1, 2, 3, 4]);
+                let at = on_cover(&test, 0);
+                let before = entries(&opens(&mut test, at));
+                play(&mut test, now);
+                assert_eq!(entries(&frames(&mut test, 30)), before);
+                choose(&mut test, label);
+                assert_eq!((queue(&test), test.app.queue_index), (wanted.to_vec(), now as usize - 1), "{label}, song {now} plays");
+                assert!(test.app.undo_queue());
+            }
         }
     }
 
@@ -530,6 +567,48 @@ mod tests {
             assert_eq!(labels(&opens(&mut test, above)).len(), 4, "a right click opens another one");
             choose(&mut test, "Play");
             assert_eq!(test.app.queue_index, 2);
+        }
+    }
+
+    #[test]
+    fn what_covers_the_queue_closes_the_menu() {
+        type Cover = (&'static str, fn(&mut App), fn(&App) -> bool);
+        let covers: [Cover; 5] = [
+            ("the settings", |app| app.settings_open = true, |app| app.settings_open),
+            ("a dialog", |app| app.dialog = Some(Dialog::Create { text: String::new() }), |app| app.dialog.is_some()),
+            ("the profile menu", |app| app.profile_menu_open = true, |app| app.profile_menu_open),
+            ("the credits", |app| app.open_drawer(Drawer::Credits), |app| app.drawer == Some(Drawer::Credits)),
+            ("the list", |app| app.open_drawer(Drawer::Queue), |app| app.drawer.is_some()),
+        ];
+        for (what, cover, is_covered) in covers {
+            for on_covers in [false, true] {
+                if what == "the list" && !on_covers {
+                    continue;
+                }
+                let mut test = if on_covers { queue_of(&[1, 2, 3, 4]) } else { panel(1..=6) };
+                let at = if on_covers { on_cover(&test, 2) } else { row(&mut test, 3, 0) };
+                assert!(!labels(&opens(&mut test, at)).is_empty());
+                cover(&mut test.app);
+                assert_eq!(labels(&test.frame(vec![])), [""; 0], "{what}");
+                assert!(!super::super::shows_context_menu(&test.ctx) && is_covered(&test.app), "{what}");
+                test.frame(escape());
+                assert!(!is_covered(&test.app), "Escape is for {what}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_get_the_first_click_after_the_menu() {
+        for on_covers in [false, true] {
+            let mut test = if on_covers { queue_of(&[1, 2, 3, 4]) } else { panel(1..=6) };
+            let at = if on_covers { on_cover(&test, 2) } else { row(&mut test, 3, 0) };
+            opens(&mut test, at);
+            let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+            test.frame(vec![key(Key::Comma, true)]);
+            test.frame(vec![key(Key::Comma, false)]);
+            let system = frames(&mut test, 60).texts("System")[0].center();
+            test.click(system);
+            assert!(test.app.settings_open && test.app.settings_tab == SettingsTab::System);
         }
     }
 

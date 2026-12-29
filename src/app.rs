@@ -5693,11 +5693,9 @@ impl App {
         self.tick();
         self.prepare_hovered(ctx);
         self.prefetch_covers();
+        self.leave_covered_queue(ctx);
         // dialogs and open menus close by themselves
         let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
-        if closes_itself || self.profile_menu_open || matches!(self.drawer, Some(pieces::Drawer::Text | pieces::Drawer::Credits)) {
-            self.row_drag = None;
-        }
         let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if escaped && !self.end_row_drag(ctx) && !self.end_drag() && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
@@ -6119,7 +6117,9 @@ enum TrackAction {
 /// What the menu of a song in the queue has in place of "Play", "Play next" and "Add to queue".
 struct InQueue {
     index: usize,
-    /// "Play", "Play next", "Move to the end" and "Remove from queue".
+    /// "Play next" and "Add to queue" add it once more, where one that follows is moved.
+    was_played: bool,
+    /// "Play", "Play next", "Move to the end" or "Add to queue", and "Remove from queue".
     shown: [bool; 4],
     /// The others are greyed out: the song has come to another place while the menu is open.
     works: [bool; 4],
@@ -6268,17 +6268,18 @@ fn track_menu(
 ) {
     ui.set_min_width(230.0);
     let item = |icon: &str, label: &str| format!("{icon}  {label}");
-    let (play, next) = ((icons::PLAY, "Play"), (icons::QUEUE, "Play next"));
-    let entries = if let Some(InQueue { index, shown, works }) = ctx.in_queue {
+    let (play, next, add) = ((icons::PLAY, "Play"), (icons::QUEUE, "Play next"), (icons::PLUS, "Add to queue"));
+    let entries = if let Some(InQueue { index, was_played, shown, works }) = ctx.in_queue {
+        let to_end = ((icons::ARROW_LINE_DOWN, "Move to the end"), TrackAction::MoveToEnd(index));
         let entries = [
             (play, TrackAction::JumpInQueue(index)),
-            (next, TrackAction::MoveNext(index)),
-            ((icons::ARROW_LINE_DOWN, "Move to the end"), TrackAction::MoveToEnd(index)),
+            (next, if was_played { TrackAction::PlayNext } else { TrackAction::MoveNext(index) }),
+            if was_played { (add, TrackAction::AddToQueue) } else { to_end },
             ((icons::MINUS_CIRCLE, "Remove from queue"), TrackAction::RemoveFromQueue(index)),
         ];
         entries.into_iter().zip(shown.into_iter().zip(works)).filter_map(|(entry, (is_shown, works))| is_shown.then_some((entry, works))).collect()
     } else {
-        vec![((play, TrackAction::Play), true), ((next, TrackAction::PlayNext), true), (((icons::PLUS, "Add to queue"), TrackAction::AddToQueue), true)]
+        vec![((play, TrackAction::Play), true), ((next, TrackAction::PlayNext), true), ((add, TrackAction::AddToQueue), true)]
     };
     for (((icon, label), chosen), works) in entries {
         let text = RichText::new(item(icon, label));
