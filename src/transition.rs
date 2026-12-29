@@ -3,6 +3,8 @@
 #[cfg_attr(not(test), expect(dead_code, reason = "the editor's window uses it"))]
 pub mod edit;
 mod mix;
+#[cfg_attr(not(test), expect(dead_code, reason = "the editor and the player use it"))]
+pub mod own;
 
 pub use mix::{key_of, mix, sung, Side};
 
