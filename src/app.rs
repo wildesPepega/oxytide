@@ -1153,7 +1153,7 @@ impl App {
                     self.request_collection(LIKED_UUID);
                 }
                 // after a sign-out, lists that were still under way belong to nobody
-                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Deleted { .. } | Ev::HomeFailed
+                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::HomeFailed
                     if self.user.is_none() => {}
                 Ev::Saved(_, asked) if self.is_outdated(refresh::SAVED, asked) => {
                     self.refresh.arrived(refresh::SAVED, asked);
@@ -1191,6 +1191,8 @@ impl App {
                 Ev::SavedUnknown => self.refresh.saved_unknown(),
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
                 Ev::Removed { uuid, track_id, occurrence } => self.removed_here(&uuid, track_id, occurrence),
+                // not `ask_again_for_playlists`: a look under way may be older than the last songs
+                Ev::PlaylistsChanged => self.check_playlists(Instant::now()),
                 Ev::Deleted { uuid } => {
                     self.set_mixes(&uuid, false);
                     self.downloads.forget(collection_kind(&uuid), &uuid);

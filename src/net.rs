@@ -245,6 +245,8 @@ pub enum Ev {
     Removed { uuid: String, track_id: u64, occurrence: usize },
     /// TIDAL has deleted the playlist.
     Deleted { uuid: String },
+    /// A new playlist has its songs, or as many as TIDAL took.
+    PlaylistsChanged,
     /// A `CheckLiked`, `CheckPlaylists`, `CheckSaved` or `RefreshPlaylist` had no answer; `what` is `liked`,
     /// `playlists`, `saved` or the playlist. What did come of `CheckSaved` follows as `Saved`.
     CheckFailed {
@@ -541,7 +543,8 @@ async fn worker(
         number += u64::from(cmd.is_numbered());
         // Reads that only fetch something run side by side on a copy of the client (it shares
         // the sign-in), so starting a song never waits for a slow artist page or an import.
-        // Edits stay in this loop, one after the other, in the order they were made.
+        // Edits stay in this loop, one after the other, in the order they were made. The one that
+        // is not waited for here is `ImportCreate`.
         let cmd = match cmd {
             // covers: from disk at once, downloads a few at a time; never behind other commands
             Cmd::Image(url) => {
@@ -781,18 +784,7 @@ async fn worker(
             // A task of its own: the songs of a long queue go up in many requests, which the next
             // song's address must not wait behind.
             Cmd::ImportCreate { title, track_ids } => {
-                let (mut client, ev, signed_out) = (client.clone(), ev.clone(), signed_out.clone());
-                tokio::spawn(async move {
-                    let count = track_ids.len();
-                    let result = async {
-                        let uuid = client.create_playlist(&title).await?;
-                        client.add_tracks(&uuid, &track_ids).await
-                    }
-                    .await;
-                    let tracks = if count == 1 { "track" } else { "tracks" };
-                    let message = format!("Playlist “{title}” created with {count} {tracks}");
-                    finish_playlist_edit(&mut client, &ev, result, &message, number, &signed_out).await;
-                });
+                tokio::spawn(create_filled_playlist(client.clone(), ev.clone(), title, track_ids, number, signed_out.clone()));
             }
             Cmd::Share { url, target } => {
                 let http = client.http();
@@ -1492,6 +1484,32 @@ async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed
             let _ = ev.send(Ev::HomeFailed);
         }
     }
+}
+
+/// The app is left to look at the playlists afterwards: a list read here would carry the number of the command,
+/// and lose to a look the app took while the songs went up.
+async fn create_filled_playlist(mut client: TidalClient, ev: Sender<Ev>, title: String, track_ids: Vec<u64>, number: u64, signed_out: Arc<AtomicU64>) {
+    let count = track_ids.len();
+    let tracks = if count == 1 { "track" } else { "tracks" };
+    // `None` while there is no playlist
+    let mut added = None;
+    let result = async {
+        let uuid = client.create_playlist(&title).await?;
+        client.add_tracks(&uuid, &track_ids, added.insert(0)).await
+    }
+    .await;
+    // a sign-out takes the sign-in from under this, and what there is to say is about the account that is gone
+    if number < signed_out.load(Ordering::Relaxed) {
+        return;
+    }
+    match (result, added) {
+        (Ok(()), _) => {
+            let _ = ev.send(Ev::Info(format!("Playlist “{title}” created with {count} {tracks}")));
+        }
+        (Err(e), Some(added)) => send_failure(&ev, &e, |why| Ev::Error(format!("Playlist “{title}” has only {added} of {count} {tracks}: {why}"))),
+        (Err(e), None) => send_error(&ev, &e),
+    }
+    let _ = ev.send(Ev::PlaylistsChanged);
 }
 
 /// Report an edit's result and refresh the playlist list either way.
@@ -2499,16 +2517,13 @@ pub(crate) mod change_tests {
         matches!(event, Ev::LikedUnchanged(_) | Ev::LikedNothingNew { .. } | Ev::PlaylistTracks { .. } | Ev::Playlists(..) | Ev::Saved(..) | Ev::CheckFailed { .. } | Ev::TracksFailed { .. } | Ev::Error(_))
     }
 
-    /// Takes new playlists, `delay` for each load of songs.
-    fn takes_playlists(delay: Duration) -> String {
+    /// Takes new playlists and answers each load of songs with the status of `load`.
+    fn takes_playlists(load: impl Fn() -> u16 + Send + Sync + 'static) -> String {
         let (address, _) = serve(move |line| {
             if line.starts_with("POST /v1/users/1/playlists") {
                 (200, r#"{"uuid":"new"}"#.into())
-            } else if line.starts_with("GET /v1/users/1/playlists?") {
-                (200, r#"{"items":[],"totalNumberOfItems":0}"#.into())
             } else if line.starts_with("POST /v1/playlists/new/items") {
-                std::thread::sleep(delay);
-                (200, "{}".into())
+                (load(), "{}".into())
             } else if line.starts_with("GET /v1/playlists/new") {
                 (200, "{}".into())
             } else {
@@ -2520,7 +2535,7 @@ pub(crate) mod change_tests {
 
     #[test]
     fn a_long_playlist_in_the_making_holds_back_no_song() {
-        let wire = Wire::new(&takes_playlists(Duration::from_millis(500)));
+        let wire = Wire::new(&takes_playlists(slowly(200)));
         let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
         for command in [Cmd::ImportCreate { title: "Evening".into(), track_ids: (1..=120).collect() }, song] {
             assert!(wire.queue.try_send(command).is_ok());
@@ -2529,13 +2544,51 @@ pub(crate) mod change_tests {
         assert!(matches!(first, Some(Ev::StreamFailed { track_id: 7, .. })), "the song had to wait");
     }
 
+    fn slowly(status: u16) -> impl Fn() -> u16 {
+        move || {
+            std::thread::sleep(Duration::from_millis(500));
+            status
+        }
+    }
+
+    /// What is told of a new playlist of these songs.
+    fn making(address: &str, track_ids: Vec<u64>) -> Vec<Ev> {
+        answers(address, vec![Cmd::ImportCreate { title: "Evening".into(), track_ids }], |event| matches!(event, Ev::PlaylistsChanged))
+    }
+
     #[test]
     fn a_new_playlist_says_how_many_tracks_it_has() {
-        let address = takes_playlists(Duration::ZERO);
+        let address = takes_playlists(|| 200);
         for (track_ids, said) in [(vec![1], "with 1 track"), (vec![1, 2], "with 2 tracks")] {
-            let command = Cmd::ImportCreate { title: "Evening".into(), track_ids };
-            let told = answers(&address, vec![command], is_answer);
-            assert!(matches!(&told[..], [Ev::Info(message), Ev::Playlists(..)] if *message == format!("Playlist “Evening” created {said}")), "{said}");
+            let told = making(&address, track_ids);
+            assert!(matches!(&told[..], [Ev::Info(message), Ev::PlaylistsChanged] if *message == format!("Playlist “Evening” created {said}")), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_playlist_that_stops_halfway_says_how_much_is_in_it() {
+        let loads = AtomicU64::new(0);
+        let address = takes_playlists(move || if loads.fetch_add(1, Ordering::Relaxed) == 2 { 404 } else { 200 });
+        let told = making(&address, (1..=500).collect());
+        assert!(matches!(&told[..], [Ev::Error(message), Ev::PlaylistsChanged] if message.starts_with("Playlist “Evening” has only 100 of 500 tracks: HTTP 404")));
+    }
+
+    #[test]
+    fn a_playlist_that_was_not_made_says_only_why() {
+        let (address, _) = serve(|_| (404, "{}".into()));
+        let told = making(&address, vec![1]);
+        assert!(matches!(&told[..], [Ev::Error(message), Ev::PlaylistsChanged] if message.starts_with("HTTP 404")));
+    }
+
+    #[test]
+    fn nothing_is_said_of_a_playlist_after_a_sign_out() {
+        // the songs still go up, or are refused because the sign-in is gone
+        for status in [200, 401] {
+            let wire = Wire::new(&takes_playlists(slowly(status)));
+            assert!(wire.queue.try_send(Cmd::ImportCreate { title: "Evening".into(), track_ids: vec![1] }).is_ok());
+            // as `Net::send` does with a sign-out
+            wire.signed_out.store(2, Ordering::Relaxed);
+            assert!(wire.events.recv_timeout(Duration::from_secs(2)).is_err(), "{status}");
         }
     }
 
