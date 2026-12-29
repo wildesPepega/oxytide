@@ -488,13 +488,6 @@ impl App {
             self.rebuild_shuffle(index);
         }
     }
-
-    /// Whether [`Self::go_on_with`] finds the place in the queue for a song that began by itself. The room does it in a
-    /// jam. A song can begin in the moment in which another one takes its place as the next one.
-    pub(super) fn goes_on_by_song(&self, song: u64, has_entered: bool) -> bool {
-        let is_another = || self.preload.is_none_or(|(_, _, id)| id != song);
-        !self.in_jam() && (has_entered || self.transition().mode == TransitionMode::Mix && is_another())
-    }
 }
 
 fn follows_on_album(old: &Track, new: &Track) -> bool {

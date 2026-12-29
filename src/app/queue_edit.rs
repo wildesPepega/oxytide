@@ -463,6 +463,113 @@ mod tests {
         assert!((10..200).contains(&stayed), "{stayed} of 300 runs end with a song that stays");
     }
 
+    /// The engine starts the song it was given, whatever has happened to the queue since the frame before.
+    #[test]
+    fn a_song_that_begins_in_the_frame_of_a_change_gets_its_place() {
+        use crate::config::RepeatMode;
+        use crate::transition::TransitionMode;
+
+        fn check(app: &App, what: &str) {
+            let mut order = app.shuffle_order.clone();
+            order.sort_unstable();
+            if app.cfg.shuffle {
+                assert_eq!(order, (0..app.queue.len()).collect::<Vec<_>>(), "{what}");
+                assert_eq!(app.shuffle_order.get(app.shuffle_pos), Some(&app.queue_index), "{what}");
+            }
+            assert_eq!(app.queue.get(app.queue_index).map(|song| song.id), app.current.as_ref().map(|song| song.id), "{what}");
+        }
+
+        let mut undone = 0;
+        for seed in 0..1500 {
+            let mut random = Random(seed);
+            let count = 2 + random.below(7);
+            let songs: Vec<u64> = (0..count).map(|_| 1 + random.below(4) as u64).collect();
+            let mut test = playing(&songs, random.below(count), random.below(3) > 0);
+            let (_asked, _told, said) = watched(&mut test);
+            test.app.cfg.set_transition([TransitionMode::Off, TransitionMode::Crossfade, TransitionMode::Mix][random.below(3)]);
+            test.app.cfg.repeat = [RepeatMode::Off, RepeatMode::All][random.below(2)];
+            let app = &mut test.app;
+            for step in 0..12 {
+                (app.loading, app.finished) = (None, false);
+                app.place_at(60.0);
+                app.refresh_preload();
+                let next = app.preload.map(|(_, _, id)| id);
+                for _ in 0..1 + random.below(3) {
+                    let count = app.queue.len();
+                    let another = song(1 + random.below(4) as u64);
+                    let what = random.below(6);
+                    match what {
+                        0 => app.queue_insert(another, true),
+                        1 => app.queue_insert(another, false),
+                        2 => app.queue_remove(random.below(count)),
+                        3 => drop(app.queue_remove_many(&[random.below(count), random.below(count)])),
+                        4 => move_by_hand(app, random.below(count), random.below(count)),
+                        _ => undone += usize::from(app.undo_queue()),
+                    }
+                    check(app, &format!("seed {seed}, step {step}, change {what}"));
+                }
+                let mut before = list(&app.queue);
+                if let Some(next) = next {
+                    said.send(started(next)).unwrap();
+                    app.handle_audio_events();
+                    assert_eq!(app.current.as_ref().unwrap().id, next);
+                    check(app, &format!("seed {seed}, step {step}, song {next} began"));
+                    if !before.contains(&next) {
+                        before.push(next);
+                    }
+                }
+                let mut after = list(&app.queue);
+                before.sort_unstable();
+                after.sort_unstable();
+                assert_eq!(after, before, "seed {seed}, step {step}: nothing is lost");
+            }
+        }
+        assert!(undone > 1000, "{undone}");
+    }
+
+    #[test]
+    fn the_next_song_does_not_play_twice() {
+        type Case = (&'static str, fn(&mut App), fn(&mut App), &'static [u64], usize);
+        let cases: [Case; 3] = [
+            ("undone", |app| app.queue_remove(0), |app| assert!(app.undo_queue()), &[1, 2, 3, 4], 2),
+            ("one before it is removed", |_| (), |app| app.queue_remove(0), &[2, 3, 4], 1),
+            ("it is removed itself", |_| (), |app| app.queue_remove(2), &[1, 2, 3, 4], 2),
+        ];
+        for (what, before, change, songs, index) in cases {
+            let mut test = playing(&[1, 2, 3, 4], 1, false);
+            let (_asked, _told, said) = watched(&mut test);
+            before(&mut test.app);
+            test.app.refresh_preload();
+            change(&mut test.app);
+            said.send(started(3)).unwrap();
+            test.app.handle_audio_events();
+            assert_eq!((list(&test.app.queue).as_slice(), test.app.queue_index), (songs, index), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_stream_that_comes_in_the_frame_of_a_change_is_of_its_song() {
+        let preloaded = |change: fn(&mut App)| {
+            let mut test = playing(&[1, 2, 3, 4], 1, false);
+            let (asked, _told, _said) = watched(&mut test);
+            test.app.refresh_preload();
+            change(&mut test.app);
+            test.app.stream_ready(3, StreamInfo::default(), true);
+            asked.try_iter().filter_map(|cmd| if let AudioCmd::Preload { track, .. } = cmd { Some(track.id) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(preloaded(|app| app.queue_remove(0)), [3]);
+        assert!(preloaded(|app| app.queue_remove(2)).is_empty());
+    }
+
+    #[test]
+    fn a_saved_song_offline_has_its_place_in_the_shuffled_order() {
+        let mut test = playing(&[1, 2, 3, 4], 0, true);
+        test.app.downloads.save(&song(3), &[0; 64]);
+        test.app.offline = true;
+        test.app.start_current(By::Hand);
+        assert_eq!(queue_of(&test.app).3, Some(3));
+    }
+
     #[test]
     fn the_song_that_plays_stays() {
         for shuffle in [false, true] {

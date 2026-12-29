@@ -1458,7 +1458,7 @@ impl App {
                         // the engine moved on to the preloaded track by itself, at the end of the one before
                         self.stream_failures = 0;
                         self.broken = None;
-                        if self.goes_on_by_song(track_id, entered.is_some()) {
+                        if !self.in_jam() {
                             self.go_on_with(&track);
                         } else if let Some((idx, shuffle_pos, id)) = self.preload.take() {
                             if self.queue.get(idx).map(|t| t.id) == Some(id) {
@@ -1603,10 +1603,11 @@ impl App {
     fn stream_ready(&mut self, track_id: u64, info: crate::model::StreamInfo, preload: bool) {
         let is_from_disk = matches!(info.source, crate::manifest::Source::Local(_));
         if preload {
-            if let Some((idx, _, id)) = self.preload {
+            if let Some((_, _, id)) = self.preload {
                 if id == track_id {
                     self.note_source(track_id, is_from_disk);
-                    if let Some(track) = self.queue.get(idx).cloned() {
+                    // its index can be from before the last change of the queue
+                    if let Some(track) = self.queue.iter().find(|song| song.id == id).cloned() {
                         let follow = self.first_follow(track_id);
                         self.audio.send(AudioCmd::Preload {
                             loudness: crate::audio::Loudness::from_stream(&info),
@@ -2033,13 +2034,17 @@ impl App {
         if self.in_jam() {
             return self.jam_jump(idx);
         }
+        self.go_to(idx);
+        self.start_current(By::Hand);
+    }
+
+    fn go_to(&mut self, idx: usize) {
         if self.shuffled() {
             if let Some(pos) = self.shuffle_order.iter().position(|&i| i == idx) {
                 self.shuffle_pos = pos;
             }
         }
         self.queue_index = idx;
-        self.start_current(By::Hand);
     }
 
     fn rebuild_shuffle(&mut self, start: usize) {
@@ -2147,7 +2152,7 @@ impl App {
             let n = self.queue.len();
             let from = self.queue_index;
             if let Some(i) = (1..n).map(|k| (from + k) % n).find(|&i| self.downloads.playable(self.queue[i].id)) {
-                self.queue_index = i;
+                self.go_to(i);
                 self.start_current(by);
             } else {
                 self.wait_for_play(self.position);
