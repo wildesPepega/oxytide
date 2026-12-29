@@ -934,6 +934,7 @@ impl App {
         items.sort_by_cached_key(|(_, t)| (t.artist_name().to_lowercase(), t.title.to_lowercase()));
         self.queue_index = items.iter().position(|(i, _)| *i == self.queue_index).unwrap_or(0);
         self.queue = items.into_iter().map(|(_, t)| t).collect();
+        self.queue_edited = true;
         self.queue_steps.clear();
         if self.cfg.shuffle {
             self.rebuild_shuffle(self.queue_index);

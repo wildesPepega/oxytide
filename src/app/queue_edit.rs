@@ -825,6 +825,21 @@ mod tests {
     }
 
     #[test]
+    fn a_sorted_queue_is_changed_by_hand() {
+        let mut test = playing(&[3, 1, 2], 0, false);
+        let ctx = test.ctx.clone();
+        test.app.enter_winamp(&ctx);
+        let mut view = test.app.winamp.take().unwrap();
+        test.app.sort_queue(&mut view);
+        let sorted = queue_of(&test.app);
+        assert_eq!((&sorted.1, sorted.3), (&vec![1, 2, 3], Some(3)));
+        test.app.play_single(song(9));
+        assert_eq!(message(&test), "Queue replaced");
+        assert!(test.app.undo_queue() && test.app.queue_edited);
+        assert_eq!(queue_of(&test.app), sorted);
+    }
+
+    #[test]
     fn autoplay_songs_stay() {
         for shuffle in [false, true] {
             let mut test = playing(&[1, 2, 3], 1, shuffle);
