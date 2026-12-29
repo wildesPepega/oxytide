@@ -1076,7 +1076,15 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into
 
 /// `without` is one that cannot be chosen, and why.
 pub fn segmented_without(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into<Option<usize>>, without: Option<(usize, &str)>) -> Option<usize> {
-    let selected = selected.into();
+    let segments = segments(ui, id, labels, selected.into(), |i| without.is_some_and(|(at, _)| at == i));
+    if let Some((segment, why)) = without.and_then(|(at, why)| Some((segments.get(at)?.clone(), why))) {
+        segment.on_hover_text(why);
+    }
+    segments.iter().position(Response::clicked)
+}
+
+/// As [`segmented`], with those greyed that are `off`. What the pointer does to each of them.
+pub fn segments(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: Option<usize>, is_off: impl Fn(usize) -> bool) -> Vec<Response> {
     let l = look();
     let font = FontId::proportional(SEGMENT);
     let widths = segment_widths(ui, labels);
@@ -1120,20 +1128,18 @@ pub fn segmented_without(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: i
         p.rect_stroke(mark, l.pill(mark.height()), Stroke::new(l.border, with_alpha(l.accent, 150)), egui::StrokeKind::Inside);
     }
 
-    let mut clicked = None;
+    let mut segments = Vec::with_capacity(slots.len());
     for (i, (slot, label)) in slots.iter().zip(labels).enumerate() {
         let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
-        if let Some((_, why)) = without.filter(|(at, _)| *at == i) {
-            ui.interact(*slot, id.with(i), Sense::hover()).on_hover_text(why);
+        if is_off(i) {
+            segments.push(ui.interact(*slot, id.with(i), Sense::hover()));
             let ink = l.ink(l.text_dim, under).gamma_multiply(0.6);
             ui.painter().text(slot.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
             continue;
         }
         let resp = ui.interact(*slot, id.with(i), Sense::click());
         pointer_on_hover(&resp);
-        if resp.clicked() {
-            clicked = Some(i);
-        }
+        focus_ring(ui, &resp, l.pill(slot.height()));
         let ink = if selected == Some(i) {
             l.accent
         } else if resp.hovered() {
@@ -1143,8 +1149,16 @@ pub fn segmented_without(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: i
         };
         let ink = l.ink(ink, under);
         ui.painter().text(slot.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
+        segments.push(resp);
     }
-    clicked
+    segments
+}
+
+/// Shows that the keys act on this control.
+pub fn focus_ring(ui: &Ui, resp: &Response, corners: egui::CornerRadius) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect, corners, Stroke::new(2.0_f32, look().accent), egui::StrokeKind::Inside);
+    }
 }
 
 /// The small accent badge for what is still being tried out.

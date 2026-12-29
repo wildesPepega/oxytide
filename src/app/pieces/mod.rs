@@ -10,6 +10,8 @@ mod library;
 mod more;
 #[cfg(test)]
 mod odd_designs;
+#[cfg(test)]
+pub use odd_designs::accepted as accepted_designs;
 mod opening;
 #[cfg(test)]
 mod own_colors;
@@ -23,7 +25,7 @@ mod seek_line;
 mod shrink;
 mod stage;
 mod text_nav;
-mod timeline;
+pub mod timeline;
 mod wall;
 mod waveforms;
 mod words;

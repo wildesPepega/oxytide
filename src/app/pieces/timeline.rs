@@ -31,7 +31,7 @@ pub const REACH: f32 = 24.0;
 const LEVELS: [(&str, Level); 3] = [("Queue", Level::Queue), ("Song", Level::Song), ("Lyrics", Level::Lyrics)];
 /// Of the window's height, on the lyrics level and on the queue level.
 pub const HALF: RangeInclusive<f32> = 0.135..=0.105;
-const BAND: Color32 = Color32::from_black_alpha(0x38);
+pub const BAND: Color32 = Color32::from_black_alpha(0x38);
 /// How much of the page's ground lies between a text and a cover of the relief behind it. White on a white cover
 /// is still readable.
 const SHADE: f32 = 0.75;
@@ -70,7 +70,7 @@ pub fn levels_size(ui: &egui::Ui) -> Vec2 {
 }
 
 /// A filled rectangle with soft edges on the left and right, so that it can move by less than a pixel.
-fn strip(mesh: &mut Mesh, x: Rangef, y: Rangef, color: Color32, pixel: f32) {
+pub fn strip(mesh: &mut Mesh, x: Rangef, y: Rangef, color: Color32, pixel: f32) {
     let soft = pixel.min(x.span()) / 2.0;
     let color = color.gamma_multiply((x.span() / pixel).min(1.0));
     let first = mesh.vertices.len() as u32;
@@ -118,8 +118,8 @@ pub fn lay_out(painter: &Painter, text: &str, font: FontId) -> Arc<Galley> {
 /// What the timeline is drawn in, on its band.
 pub struct Inks {
     /// Of the current song and of the others.
-    bars: [Color32; 2],
-    sung: Color32,
+    pub bars: [Color32; 2],
+    pub sung: Color32,
     pub text: Color32,
     /// Between a cover and the text on it.
     pub shade: Color32,

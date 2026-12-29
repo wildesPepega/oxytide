@@ -5,6 +5,7 @@ mod eq_view;
 mod heard;
 mod jam;
 mod jam_view;
+mod mix_view;
 mod mixing;
 mod pieces;
 mod refresh;
@@ -510,6 +511,7 @@ pub struct App {
 
     devices: Vec<OutputDevice>,
     settings_open: bool,
+    mix_editor: Option<mix_view::MixEditor>,
     import: Option<ImportState>,
     import_job: u64,
     queue_open: bool,
@@ -862,6 +864,7 @@ impl App {
             stage: pieces::Stage::default(),
             devices: Vec::new(),
             settings_open: false,
+            mix_editor: None,
             import: None,
             import_job: 0,
             queue_open: false,
@@ -2489,6 +2492,9 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
+        if self.mix_editor.is_some() && self.winamp.is_none() {
+            return self.mix_editor_keys(ctx);
+        }
         let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
         // A search that was asked for gets its field within a few frames, and all keys are for it.
         if ctx.wants_keyboard_input() || shows_view && self.search_wanted {
@@ -5606,7 +5612,7 @@ impl App {
         self.prepare_hovered(ctx);
         self.prefetch_covers();
         // dialogs and open menus close by themselves
-        let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
+        let closes_itself = self.settings_open || self.mix_editor.is_some() || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
         let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if escaped && !self.end_drag() && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {
@@ -5828,6 +5834,9 @@ impl App {
         self.dialog_ui(ctx);
         self.profile_menu(ctx);
         self.settings_modal(ctx);
+        if let Some(ask) = self.mix_editor_modal(ctx) {
+            self.answer_mix_editor(ask);
+        }
         self.status_toast(ctx);
         self.offline_pill(ctx);
 
@@ -6975,8 +6984,8 @@ fn clock_seed() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
-/// Screenshot runs (debug builds): `OXYTIDE_SHOT_CLICK=x,y[,right|,down];x,y…` clicks at these
-/// points (or turns the wheel down there) one after the other, the first 4 s after the start,
+/// Screenshot runs (debug builds): `OXYTIDE_SHOT_CLICK=x,y[,right|,down|,press|,release];x,y…` clicks at these
+/// points (or turns the wheel down there, or only presses or lets go, for a drag) one after the other, the first 4 s after the start,
 /// then every 1.5 s.
 #[cfg(debug_assertions)]
 fn shot_clicks(input: &mut egui::RawInput) {
@@ -6984,15 +6993,19 @@ fn shot_clicks(input: &mut egui::RawInput) {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     static STEP: AtomicUsize = AtomicUsize::new(0);
     let Ok(spec) = std::env::var("OXYTIDE_SHOT_CLICK") else { return };
-    let clicks: Vec<(egui::Pos2, Option<egui::PointerButton>)> = spec
+    // the last one: whether it presses and lets go
+    type Click = (egui::Pos2, Option<(egui::PointerButton, [bool; 2])>);
+    let clicks: Vec<Click> = spec
         .split(';')
         .filter_map(|c| {
             let mut p = c.split(',');
             let (x, y) = (p.next()?.trim().parse().ok()?, p.next()?.trim().parse().ok()?);
             let button = match p.next().map(str::trim) {
-                Some("right") => Some(egui::PointerButton::Secondary),
+                Some("right") => Some((egui::PointerButton::Secondary, [true, true])),
+                Some("press") => Some((egui::PointerButton::Primary, [true, false])),
+                Some("release") => Some((egui::PointerButton::Primary, [false, true])),
                 Some("down") => None,
-                _ => Some(egui::PointerButton::Primary),
+                _ => Some((egui::PointerButton::Primary, [true, true])),
             };
             Some((egui::pos2(x, y), button))
         })
@@ -7006,8 +7019,10 @@ fn shot_clicks(input: &mut egui::RawInput) {
     // the pointer gets there first (a jump would count as a fling), then presses and releases
     input.events.push(egui::Event::PointerMoved(pos));
     match button {
-        Some(button) if !step.is_multiple_of(3) => {
-            input.events.push(egui::Event::PointerButton { pos, button, pressed: step % 3 == 1, modifiers: input.modifiers });
+        Some((button, wanted)) if !step.is_multiple_of(3) => {
+            if wanted[step % 3 - 1] {
+                input.events.push(egui::Event::PointerButton { pos, button, pressed: step % 3 == 1, modifiers: input.modifiers });
+            }
         }
         None if step % 3 == 1 => {
             input.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -800.0), modifiers: input.modifiers });
@@ -7280,6 +7295,8 @@ mod desktop_tests {
 /// a search first; `OXYTIDE_SHOT_SETTINGS`, `_NOW` and `_QUEUE` open the
 /// settings, the full-screen player and the queue; `_PLAY` pretends to play,
 /// `_ARTIST=<id>` opens an artist page and `_PROFILE` the profile menu.
+/// `_MIX=<n>` opens the editor for the transition from song `n` of the opened
+/// playlist, counted from 0, to the one after it.
 #[cfg(debug_assertions)]
 mod debug_shot {
     use std::time::{Duration, Instant};
@@ -7300,6 +7317,7 @@ mod debug_shot {
         pub open: Option<usize>,
         /// `OXYTIDE_SHOT_AT=<seconds>`: where in the song the demo pretends to be.
         pub at: f64,
+        pub mix: Option<usize>,
         pub started_play: bool,
         /// `OXYTIDE_SHOT_MOUSE=0.8,0.3`: the mouse over the full-screen cover, as a fraction of it.
         pub mouse: Option<(f32, f32)>,
@@ -7335,6 +7353,7 @@ mod debug_shot {
                 skip_by: std::env::var("OXYTIDE_SHOT_SKIPBY").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
                 skip_at: std::env::var("OXYTIDE_SHOT_SKIP").ok().and_then(|v| v.parse().ok()),
                 at: std::env::var("OXYTIDE_SHOT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                mix: std::env::var("OXYTIDE_SHOT_MIX").ok().and_then(|v| v.parse().ok()),
                 artist: std::env::var("OXYTIDE_SHOT_ARTIST").ok().and_then(|v| v.parse().ok()),
                 profile: std::env::var("OXYTIDE_SHOT_PROFILE").is_ok(),
                 sidebar: std::env::var("OXYTIDE_SHOT_SIDEBAR").ok().map(|v| v == "open"),
@@ -7470,6 +7489,14 @@ mod debug_shot {
                     self.downloads.keep(crate::download::store::Collection { kind: kind.into(), id: open.uuid.clone(), title: open.title.clone(), cover: open.cover.clone(), tracks: open.tracks.to_vec() });
                     let loading: Vec<(u64, f32)> = open.tracks.iter().skip(5).take(2).zip([0.62, 0.18]).map(|(t, f)| (t.id, f)).collect();
                     self.downloads.demo(&[], &loading);
+                }
+            }
+            if let Some(n) = self.shot.mix {
+                if let Some(open) = self.open_playlist.clone() {
+                    if let [old, new, ..] = open.tracks.get(n..).unwrap_or_default() {
+                        self.shot.mix = None;
+                        self.open_mix_editor(&open.uuid, old, new);
+                    }
                 }
             }
             // `OXYTIDE_SHOT_REALPLAY` with `OXYTIDE_DEMO_STREAM`: really play the open playlist

@@ -106,6 +106,15 @@ impl Mixing {
         self.news += 1;
     }
 
+    pub fn shape(&self, song: u64) -> Option<Shape> {
+        self.shapes.as_ref()?.get(song)
+    }
+
+    /// Another number when a shape or lyrics have come.
+    pub fn news(&self) -> u64 {
+        self.news
+    }
+
     fn note_asked(&mut self, song: u64) {
         let mut asked = Asked { song, at: Instant::now(), lyrics: Answer::Awaited, credits: Answer::Awaited, is_shared: false };
         if let Some(index) = self.asked.iter().position(|asked| asked.song == song) {
@@ -259,7 +268,7 @@ impl App {
     }
 
     /// From when to when somebody sings in `song`, as far as that is known.
-    fn sung(&self, song: &Track) -> Vec<(f64, f64)> {
+    pub(super) fn sung(&self, song: &Track) -> Vec<(f64, f64)> {
         let shown = self.lyrics.as_ref().filter(|_| self.shown.as_ref().is_some_and(|(id, _)| *id == song.id));
         let of_tidal = || self.tidal_lyrics.as_ref().filter(|_| self.info_for == Some(song.id));
         let asked = || {

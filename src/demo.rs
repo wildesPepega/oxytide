@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use image::RgbaImage;
 use tokio::sync::mpsc::Receiver as CmdReceiver;
 
+use crate::beat::{Grid, Shape};
 use crate::config::Settings;
 use crate::envelope::{self, Envelope, PER_SECOND};
 use crate::lrclib::{self, Answer};
@@ -102,6 +103,9 @@ const TITLES: &[&str] = &[
     "Pale Gold", "Starting Over Again",
 ];
 
+/// The songs come after this number.
+const FIRST_SONG: u64 = 5_000_000;
+
 struct Catalog {
     artists: Vec<Artist>,
     albums: Vec<Album>,
@@ -119,7 +123,7 @@ fn catalog() -> &'static Catalog {
         let mut artists = Vec::new();
         let mut albums = Vec::new();
         let mut album_tracks = Vec::new();
-        let mut track_id = 5_000_000u64;
+        let mut track_id = FIRST_SONG;
         let mut title_ix = 0usize;
         for (a, (name, list)) in ARTISTS.iter().enumerate() {
             let artist = Artist { id: 100 + a as u64, name: (*name).into(), picture: Some(cover_id('p', 100 + a as u64)) };
@@ -159,9 +163,9 @@ fn catalog() -> &'static Catalog {
                             image_id: None,
                             explicit: Some(track_id.is_multiple_of(7)),
                             url: None,
-                            bpm: None,
-                            key: None,
-                            key_scale: None,
+                            bpm: Some(tempo(track_id) as f32),
+                            key: Some(key(track_id).0.into()),
+                            key_scale: Some(key(track_id).1.into()),
                         }
                     })
                     .collect();
@@ -534,11 +538,39 @@ fn stream_of<'a>(song: u64, urls: &'a str, songs: &mut Vec<u64>) -> Option<&'a s
 /// Always the same at the same place of a song.
 struct Beat {
     seed: f32,
+    /// Beats per second.
+    tempo: f32,
+}
+
+/// Beats a minute of a made-up song.
+fn tempo(song: u64) -> f64 {
+    const TEMPI: [f64; 7] = [111.0, 116.0, 112.0, 124.0, 120.0, 131.0, 118.0];
+    if song < FIRST_SONG { 112.0 } else { TEMPI[(song % 7) as usize] }
+}
+
+fn key(song: u64) -> (&'static str, &'static str) {
+    const KEYS: [(&str, &str); 5] = [("Bb", "MAJOR"), ("G", "MINOR"), ("F", "MAJOR"), ("D", "MINOR"), ("C", "MAJOR")];
+    KEYS[(song % 5) as usize]
+}
+
+/// The bars before a made-up song gets loud.
+const INTRO: f64 = 8.0;
+/// Seconds at its end in which it fades out.
+const OUTRO: f64 = 6.0;
+
+/// Fits [`envelope`].
+pub fn shape(song: u64, seconds: f64) -> Option<Shape> {
+    let beat = 60.0 / tempo(song);
+    let bar = 4.0 * beat;
+    let (loud_from, loud_to) = (INTRO * bar, ((seconds - OUTRO) / bar).floor() * bar);
+    let grid = Grid { beat, first: 0.0, head: 3.0, tail: 3.0 };
+    (loud_from < loud_to).then_some(Shape { seconds, sound_from: 0.0, loud_from, loud_to, grid: Some(grid) })
 }
 
 impl Beat {
-    /// Beats per second.
-    const TEMPO: f32 = 112.0 / 60.0;
+    fn of(song: u64) -> Self {
+        Self { seed: (song % 97) as f32, tempo: (tempo(song) / 60.0) as f32 }
+    }
 
     fn noise(n: f32) -> f32 {
         ((n * 127.1 + 11.7).sin() * 43_758.547).rem_euclid(1.0)
@@ -558,14 +590,14 @@ impl Beat {
     }
 
     fn kick(&self, at: f32) -> f32 {
-        let beat = at * Self::TEMPO;
+        let beat = at * self.tempo;
         let passed = beat.rem_euclid(1.0);
         let accent = if beat.floor().rem_euclid(4.0) == 3.0 { 0.55 } else { 1.0 };
         self.energy(at) * Self::smooth(0.0, 0.13, passed) * 1.25 * (-5.0 * passed).exp() * (1.0 - Self::smooth(0.85, 1.0, passed)) * accent
     }
 
     fn band(&self, at: f32, band: usize) -> f32 {
-        let step = at * Self::TEMPO * [1.0, 1.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0][band];
+        let step = at * self.tempo * [1.0, 1.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0][band];
         let passed = step.rem_euclid(1.0);
         let fall = if band < 2 { (-4.0 * passed).exp() } else { Self::noise(step.floor() * 17.0 + band as f32 * 5.0 + self.seed) * (-2.4 * passed).exp() };
         self.energy(at) * Self::smooth(0.0, 0.16, passed) * (1.0 - Self::smooth(0.8, 1.0, passed)) * fall
@@ -575,7 +607,7 @@ impl Beat {
 /// `pulse` as if the made-up music of `song` had been played up to `position`.
 /// `OXYTIDE_DEMO_LEVELS=<0..1>`: the same loudness all the time instead.
 pub fn play(pulse: &mut Pulse, song: u64, position: f64) {
-    let beat = Beat { seed: (song % 97) as f32 };
+    let beat = Beat::of(song);
     let level: Option<f32> = std::env::var("OXYTIDE_DEMO_LEVELS").ok().and_then(|level| level.parse().ok());
     *pulse = Pulse::default();
     for step in (0..=100).rev() {
@@ -587,12 +619,16 @@ pub fn play(pulse: &mut Pulse, song: u64, position: f64) {
 
 /// The loudness of the made-up music of `song`, at most an hour of it.
 pub fn envelope(song: u64, seconds: f64) -> Option<Envelope> {
-    let beat = Beat { seed: (song % 97) as f32 };
+    let beat = Beat::of(song);
     let count = (seconds.clamp(0.0, 3600.0) * PER_SECOND as f64) as usize;
+    let shape = shape(song, seconds);
     let share = |n: usize| {
         let at = n as f32 / PER_SECOND as f32;
         let noise = Beat::noise((at * 9.0).floor() + beat.seed);
-        (beat.energy(at) * (0.3 + 0.4 * noise) + 0.45 * beat.kick(at)).min(1.0)
+        let loud = (beat.energy(at) * (0.3 + 0.4 * noise) + 0.45 * beat.kick(at)).min(1.0);
+        let is_intro = shape.is_some_and(|shape| f64::from(at) < shape.loud_from);
+        let end = shape.map_or(1.0, |shape| 1.0 - Beat::smooth(shape.loud_to as f32, seconds as f32, at));
+        loud * end * if is_intro { 0.5 } else { 1.0 }
     };
     Envelope::whole((0..count).map(|n| envelope::value(share(n) * 0.5)).collect())
 }
@@ -690,6 +726,19 @@ mod tests {
         assert_eq!(artist_page(100).albums.len(), 2);
         assert_eq!(tracks_for("album:9000").len(), cat.album_tracks[0].len());
         assert_eq!(tracks_for("liked").len(), 36);
+    }
+
+    #[test]
+    fn the_shape_of_a_song_fits_its_loudness() {
+        let song = FIRST_SONG + 1;
+        let (shape, envelope) = (shape(song, 200.0).unwrap(), envelope(song, 200.0).unwrap());
+        let Grid { beat, first, .. } = shape.grid.unwrap();
+        let level = |from: f64, to: f64| envelope.level(from, to).unwrap();
+        let near = (20..300).filter(|n| level(first + f64::from(*n) * beat, first + (f64::from(*n) + 0.4) * beat) > level(first + (f64::from(*n) + 0.5) * beat, first + (f64::from(*n) + 0.9) * beat)).count();
+        assert!(near > 230, "{near} of 280 beats are louder than what follows");
+        assert!(level(0.0, shape.loud_from) < 0.75 * level(shape.loud_from, shape.loud_to));
+        assert!(level(shape.loud_to + 4.0, 200.0) < 0.5 * level(shape.loud_from, shape.loud_to));
+        assert!(super::shape(song, 10.0).is_none());
     }
 
     #[test]

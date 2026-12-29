@@ -1,6 +1,6 @@
 //! Transitions between tracks: gapless playback, a fixed-length crossfade, or a mix made for the two songs.
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the editor's window uses it"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "keeping a transition and the first beat uses the rest of it"))]
 pub mod edit;
 mod mix;
 #[cfg_attr(not(test), expect(dead_code, reason = "the editor and the player use it"))]
