@@ -5695,6 +5695,9 @@ impl App {
         self.prefetch_covers();
         // dialogs and open menus close by themselves
         let closes_itself = self.settings_open || self.dialog.is_some() || self.rects.menu_open || pieces::shows_context_menu(ctx);
+        if closes_itself || self.profile_menu_open || matches!(self.drawer, Some(pieces::Drawer::Text | pieces::Drawer::Credits)) {
+            self.row_drag = None;
+        }
         let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if escaped && !self.end_row_drag(ctx) && !self.end_drag() && !ctx.wants_keyboard_input() && !closes_itself {
             if self.profile_menu_open {

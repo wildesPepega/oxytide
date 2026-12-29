@@ -364,8 +364,8 @@ impl App {
         self.open_queue_menu(resp.clone(), songs[place].clone(), (!target.is_current).then_some(target.index), true);
     }
 
-    /// Whether a click started a song just before, there. By now another cover may have come to lie under it.
-    fn is_double_click(&self, ui: &egui::Ui, at: Pos2, time: f64) -> bool {
+    /// Whether a click started a song just before, there. By now another song may have come to lie under it.
+    pub(super) fn is_double_click(&self, ui: &egui::Ui, at: Pos2, time: f64) -> bool {
         let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
         self.stage.started.is_some_and(|(place, then)| time - then < DOUBLE_CLICK && at.distance(place) <= slack)
     }

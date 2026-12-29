@@ -391,7 +391,9 @@ impl App {
     /// Both are places after the current song.
     pub(super) fn jam_move(&mut self, from: usize, to: usize) {
         let before = if to > from { to } else { to.saturating_sub(1) };
-        let after = if before == self.queue_index { Some(After::Current) } else { self.jam_entry_at(before).map(After::Entry) };
+        // a room that plays nothing has no current entry, though `queue_index` is 0
+        let has_current = self.jam.as_ref().is_some_and(|state| state.room.current().is_some());
+        let after = if has_current && before == self.queue_index { Some(After::Current) } else { self.jam_entry_at(before).map(After::Entry) };
         if let Some((entry, after)) = self.jam_entry_at(from).zip(after) {
             self.jam_op(Op::Move { entry, after });
         }
@@ -1123,6 +1125,17 @@ pub(super) mod tests {
             test.app.jam_room(Arc::new(room), ClockView::default());
             assert_eq!(ids(&test.app), wanted, "{from} to {to}");
         }
+    }
+
+    #[test]
+    fn a_song_moves_behind_the_first_one_of_a_room_that_plays_nothing() {
+        let me = SenderId::default();
+        let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
+        let mut ops = joins(&mut test, &[1, 2, 3, 4, 5], None);
+        ops();
+        test.app.queue_move(4, 1);
+        let asked = ops();
+        assert!(matches!(asked[..], [Op::Move { entry, after: After::Entry(before) }] if (entry, before) == ((me, 5), (me, 1))), "{asked:?}");
     }
 
     #[test]

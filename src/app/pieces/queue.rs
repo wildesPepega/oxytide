@@ -216,7 +216,14 @@ impl App {
         self.request_all(want);
 
         match act {
-            Some(Act::Jump(idx)) => self.queue_jump(idx),
+            Some(Act::Jump(idx)) => {
+                let click = pointer.filter(|_| is_released).map(|at| (at, ctx.input(|i| i.time)));
+                let is_second = click.is_some_and(|(at, time)| self.is_double_click(ui, at, time));
+                self.stage.started = click;
+                if !is_second {
+                    self.queue_jump(idx);
+                }
+            }
             Some(Act::Remove(idx)) => self.queue_remove(idx),
             Some(Act::Press(row)) => {
                 let at = pressed_at.or(pointer).unwrap_or_default();
@@ -423,6 +430,7 @@ pub(super) mod tests {
     use super::super::tests::{flood, only, WINDOW};
     use super::super::Drawer;
     use crate::app::jam::tests::joins;
+    use crate::app::{App, Dialog};
     use crate::app::test_app::{allocations, song, Drawn, TestApp};
     use crate::jam::clock::ClockView;
     use crate::jam::room::{After, Op, Room};
@@ -643,6 +651,64 @@ pub(super) mod tests {
         assert_eq!((order(&test), test.app.drawer), ((1..=6).collect(), Some(Drawer::Queue)));
         test.frame(vec![escape()]);
         assert_eq!(test.app.drawer, None, "the next one closes it");
+    }
+
+    #[test]
+    fn what_covers_the_list_ends_the_drag() {
+        type Cover = (&'static str, fn(&mut App), fn(&App) -> bool);
+        let covers: [Cover; 4] = [
+            ("the settings", |app| app.settings_open = true, |app| app.settings_open),
+            ("a dialog", |app| app.dialog = Some(Dialog::Create { text: String::new() }), |app| app.dialog.is_some()),
+            ("the profile menu", |app| app.profile_menu_open = true, |app| app.profile_menu_open),
+            ("the credits", |app| app.open_drawer(Drawer::Credits), |app| app.drawer.is_some()),
+        ];
+        for (what, open, is_open) in covers {
+            for escapes in [false, true] {
+                let mut test = panel(1..=6);
+                let (start, end) = (row(&mut test, 2), row(&mut test, 5));
+                assert_eq!(lines(&drag(&mut test, start, end)).len(), 1);
+                open(&mut test.app);
+                test.frame(vec![]);
+                assert!(test.app.row_drag.is_none(), "{what}");
+                if escapes {
+                    test.frame(vec![escape()]);
+                    assert!(!is_open(&test.app), "Escape is for {what}");
+                }
+                test.frame(vec![button(end, false)]);
+                assert_eq!(order(&test), (1..=6).collect::<Vec<_>>(), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_click_plays_one_song() {
+        for open in BOTH {
+            let mut test = open((1..=9).collect());
+            let at = row(&mut test, 3);
+            for pressed in [true, false, true, false, true, false] {
+                test.frame(vec![Event::PointerMoved(at), button(at, pressed)]);
+            }
+            assert_eq!(test.app.queue_index, 2, "and so does a triple one");
+            settled(&mut test);
+            test.click(at);
+            assert_eq!(test.app.queue_index, 4, "a later click counts");
+        }
+    }
+
+    #[test]
+    fn several_songs_are_removed_in_quick_clicks() {
+        let mut test = panel(1..=9);
+        let at = row(&mut test, 3);
+        test.frame(vec![Event::PointerMoved(at)]);
+        let x = test.frame(vec![]).texts(icons::X).into_iter().find(|x| (x.center().y - at.y).abs() < 20.0).unwrap().center();
+        test.frame(vec![Event::PointerMoved(x)]);
+        test.frame(vec![]);
+        for _ in 0..3 {
+            test.frame(vec![button(x, true)]);
+            test.frame(vec![button(x, false)]);
+            test.frame(vec![]);
+        }
+        assert_eq!(order(&test), [1, 2, 6, 7, 8, 9]);
     }
 
     #[test]
