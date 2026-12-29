@@ -21,7 +21,6 @@ use crate::jam::seal::SenderId;
 use crate::jam::{Jam, JamCmd, JamEv, Start, Where};
 use crate::model::Track;
 use crate::net::Cmd;
-use crate::transition::{Transition, TransitionMode};
 
 /// After the audio output failed, the jam waits this long before it loads the song again.
 const OUTPUT_RETRY: Duration = Duration::from_secs(3);
@@ -274,11 +273,11 @@ impl App {
         let JamState { saved, .. } = *state;
         self.net.send(Cmd::DropClaim);
         self.audio.send(AudioCmd::Halt);
-        self.audio.send(AudioCmd::SetTransition(self.cfg.transition()));
         self.loading = None;
         self.preload = None;
         self.radio_for = None;
         saved.restore(self);
+        self.tell_transition();
         self.finished = true;
         self.playing = false;
         if let Some(n) = notice {
@@ -690,8 +689,6 @@ impl App {
 
     fn jam_opened(&mut self, jam: Jam, code: Code, server: Option<String>, me: SenderId, opening: bool) {
         let saved = SavedQueue::of(self);
-        // songs follow each other without a gap: a crossfade would start them apart
-        self.audio.send(AudioCmd::SetTransition(Transition { mode: TransitionMode::Off, seconds: self.cfg.crossfade_secs }));
         self.mixing.sought();
         self.radio_for = None;
         let state = JamState {
@@ -720,6 +717,7 @@ impl App {
             drift_logged: None,
         };
         self.jam = Some(Box::new(state));
+        self.tell_transition();
         #[cfg(debug_assertions)]
         if let (Ok(path), Some(state)) = (std::env::var("OXYTIDE_JAM_CODE_OUT"), &self.jam) {
             let _ = crate::fsx::write_private(std::path::Path::new(&path), state.code.display().as_bytes());

@@ -109,6 +109,9 @@ pub struct Settings {
     pub transition: TransitionMode,
     #[serde(deserialize_with = "or_default")]
     pub mix: bool,
+    /// Playlists and mixes whose songs are mixed whatever `transition` says.
+    #[serde(deserialize_with = "or_default")]
+    pub mix_lists: Vec<String>,
     /// Crossfade length in seconds.
     pub crossfade_secs: f32,
     /// Make songs about equally loud (TIDAL's `ReplayGain` values).
@@ -297,6 +300,7 @@ impl Default for Settings {
             close_to_tray: false,
             transition: TransitionMode::Off,
             mix: false,
+            mix_lists: Vec::new(),
             crossfade_secs: 6.0,
             normalize: true,
             normalize_album: false,
@@ -333,6 +337,17 @@ impl Settings {
     pub fn set_transition(&mut self, mode: TransitionMode) {
         self.mix = mode == TransitionMode::Mix;
         self.transition = if self.mix { TransitionMode::Crossfade } else { mode };
+    }
+
+    pub fn mixes(&self, list: &str) -> bool {
+        self.mix_lists.iter().any(|mixed| mixed == list)
+    }
+
+    pub fn set_mixes(&mut self, list: &str, is_on: bool) {
+        self.mix_lists.retain(|mixed| mixed != list);
+        if is_on {
+            self.mix_lists.push(list.into());
+        }
     }
 
     pub fn normalize(&self) -> crate::audio::Normalize {
@@ -600,6 +615,7 @@ mod tests {
         for unknown in [r#""Spin""#, "3", "null", "[]"] {
             assert_eq!(read(&format!(r#"{{"transition": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Off);
             assert_eq!(read(&format!(r#"{{"transition": "Crossfade", "mix": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Crossfade);
+            assert_eq!(read(&format!(r#"{{"transition": "Crossfade", "mix_lists": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Crossfade);
         }
     }
 

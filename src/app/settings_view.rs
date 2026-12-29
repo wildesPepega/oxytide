@@ -222,8 +222,16 @@ impl App {
             let before = self.cfg.transition();
             let modes = [(TransitionMode::Off, "Gapless"), (TransitionMode::Crossfade, "Crossfade"), (TransitionMode::Mix, "Mix")];
             let (chosen, help, length_help) = match before.mode {
-                TransitionMode::Off => (0, "The next song starts without a pause as soon as the current one ends.", None),
-                TransitionMode::Crossfade => (1, "The last seconds of a song fade into the next one.", Some("How long the two songs overlap.")),
+                TransitionMode::Off => (
+                    0,
+                    "The next song starts without a pause as soon as the current one ends. Mix can also be switched on for single playlists, on their page.",
+                    (!self.cfg.mix_lists.is_empty()).then_some("In playlists with Mix: how long two songs overlap where it finds no beat."),
+                ),
+                TransitionMode::Crossfade => (
+                    1,
+                    "The last seconds of a song fade into the next one. Mix can also be switched on for single playlists, on their page.",
+                    Some("How long the two songs overlap."),
+                ),
                 TransitionMode::Mix => (
                     2,
                     "Songs change like in a DJ set: on the beat where the tempo allows it. Quiet endings may be cut short, and both songs play at one sample rate. To find the beat, Oxytide loads a small version of the current and the next song (about 3 MB each). With Data saver, only downloaded songs are mixed and the others crossfade.",
@@ -242,10 +250,7 @@ impl App {
                 self.cfg.crossfade_secs = self.cfg.crossfade_secs.clamp(0.1, 30.0);
             }
             if before != self.cfg.transition() {
-                // in a jam songs follow each other without a gap: the setting counts afterwards
-                if !self.in_jam() {
-                    self.audio.send(AudioCmd::SetTransition(self.cfg.transition()));
-                }
+                self.tell_transition();
                 self.touch();
             }
             divider(ui);
@@ -311,7 +316,7 @@ impl App {
             changes.push("cut to 16 bit".to_string());
         }
         let (title, text) = if changes.is_empty() {
-            let note = match self.cfg.transition().mode {
+            let note = match self.transition().mode {
                 TransitionMode::Off => "",
                 TransitionMode::Crossfade => " (except where songs crossfade)",
                 TransitionMode::Mix => " (except where songs mix)",

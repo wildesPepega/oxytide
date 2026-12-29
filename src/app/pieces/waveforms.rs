@@ -27,7 +27,7 @@ impl App {
         self.envelopes.set_playing(current);
         self.waveforms.follow(current.filter(|_| self.loading.is_none()));
         let arrived = self.waveforms.take_arrived();
-        let is_mix = self.cfg.transition().mode == TransitionMode::Mix;
+        let is_mix = self.transition().mode == TransitionMode::Mix;
         let lacks_shapes = is_mix && self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.lacks_shape(song.id));
         if !lacks_shapes && !self.is_waveform_needed() {
             self.waveforms.stop();

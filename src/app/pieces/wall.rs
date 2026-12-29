@@ -2956,12 +2956,19 @@ mod tests {
             test.press(at, PointerButton::Secondary);
             let drawn = settled(test);
             test.frame(vec![escape()]);
-            ["Play", "Shuffle", "Add to queue", "Open", "Download", "Remove download", "Edit details", "Delete"].into_iter().filter(|entry| drawn.contains(&format!("  {entry}"))).collect::<Vec<_>>()
+            ["Play", "Shuffle", "Add to queue", "Open", "Turn Mix on", "Turn Mix off", "Download", "Remove download", "Edit details", "Delete"].into_iter().filter(|entry| drawn.contains(&format!("  {entry}"))).collect::<Vec<_>>()
         };
         let mut test = opened(flood(WINDOW));
-        assert_eq!(entries(&mut test, "Evening"), ["Play", "Shuffle", "Add to queue", "Open", "Edit details", "Delete"]);
+        assert_eq!(entries(&mut test, "Evening"), ["Play", "Shuffle", "Add to queue", "Open", "Turn Mix on", "Edit details", "Delete"]);
+        choose(&mut test, "Evening", "Turn Mix on");
+        assert_eq!(test.app.cfg.mix_lists, ["Evening"]);
+        assert_eq!(entries(&mut test, "Evening"), ["Play", "Shuffle", "Add to queue", "Open", "Turn Mix off", "Edit details", "Delete"]);
+        choose(&mut test, "Evening", "Turn Mix off");
+        assert!(test.app.cfg.mix_lists.is_empty());
+        assert!(["album:1", "artist:7"].iter().all(|list| test.app.card_state(list).mix.is_none()), "no playlists");
+        test.app.cfg.set_transition(crate::transition::TransitionMode::Mix);
         test.app.downloads.sign_in(1);
-        assert_eq!(entries(&mut test, "Liked Songs"), ["Play", "Shuffle", "Add to queue", "Open", "Download"]);
+        assert_eq!(entries(&mut test, "Liked Songs"), ["Play", "Shuffle", "Add to queue", "Open", "Download"], "everything is mixed anyway");
         test.app.downloads.keep(Collection { kind: "liked".into(), id: LIKED_UUID.into(), title: "Liked Songs".into(), cover: None, tracks: vec![song(5)] });
         assert_eq!(entries(&mut test, "Liked Songs"), ["Play", "Shuffle", "Add to queue", "Open", "Remove download"]);
         assert!(test.app.card_state("artist:7").download.is_none(), "an artist cannot be downloaded");

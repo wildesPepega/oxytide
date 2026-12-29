@@ -380,9 +380,9 @@ pub(super) mod tests {
     /// The song's name in the title, not the one in the list.
     fn text(test: &TestApp, drawn: &Drawn, name: &str) -> Rect {
         let row = place(test, "title").expand(1.0);
-        let found: Vec<Rect> = drawn.texts(name).into_iter().filter(|text| row.contains(text.center())).collect();
-        assert_eq!(found.len(), 1, "\"{name}\" at {found:?} in {row:?}");
-        found[0]
+        // a song of the list can reach into the row
+        let found = drawn.texts(name).into_iter().filter(|text| row.contains(text.center())).max_by(|a, b| a.height().total_cmp(&b.height()));
+        found.unwrap_or_else(|| panic!("no \"{name}\" in {row:?}"))
     }
 
     fn title(test: &TestApp) -> f32 {

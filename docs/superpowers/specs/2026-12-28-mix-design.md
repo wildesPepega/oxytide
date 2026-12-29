@@ -20,6 +20,8 @@ transition made automatically or by hand. The user wants both.
 - Automatic transitions come first, for everything that plays except albums
   played in order and jams. The editor follows and works per playlist.
 - The rest of this text, approved on 2026-12-28.
+- Mix can also be on for single playlists while the setting is *Gapless* or
+  *Crossfade* (2026-12-29, after the first listening).
 
 ## What the user sees
 
@@ -29,6 +31,12 @@ transition made automatically or by hand. The user wants both.
 next to *Gapless* and *Crossfade*. Its help reads: "Songs change like in a DJ
 set: on the beat where the tempo allows it. Quiet endings may be cut short."
 Gapless stays the default.
+
+The page of a playlist, of the liked songs or of one of TIDAL's mixes has a
+*Mix* switch, and so does the menu of its cover. With it, the songs are mixed
+while that list plays, whatever the setting says. Albums and artists do not have
+it, and while the setting is *Mix* it is hidden, because everything is mixed
+then. Oxytide keeps the chosen lists in its settings on this computer.
 
 A transition is one of these:
 

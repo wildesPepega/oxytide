@@ -705,6 +705,8 @@ size = 100
         (test.texture_side, test.pixels_per_point) = (16384, 3.2);
         test.wait_for_fonts();
         test.open_songs(40);
+        // the switch for Mix on the page of a playlist would take the room of some letters
+        test.app.open_playlist.as_mut().unwrap().uuid = "album:1".into();
         (test.app.cfg.sidebar_expanded, test.app.queue_open) = (true, true);
         *test.songs() = (300..340).map(chinese_song).collect();
         test.app.queue = (400..440).map(chinese_song).collect();

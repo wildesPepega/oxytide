@@ -46,6 +46,7 @@ use crate::theme::parts::Rows;
 use crate::theme::read::{glass, Background, Colors, Design};
 use crate::theme::{self, color, file_look, look, popup_look, set_look, with_look, Look};
 use crate::timeline::Axis;
+use crate::transition::Transition;
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 #[cfg(test)]
 pub use pieces::covers_of_a_glide;
@@ -173,6 +174,8 @@ enum PlAction {
     Queue,
     /// Keep it for offline, or let it go.
     Download(bool),
+    /// Mix its songs, whatever the setting says.
+    Mix(bool),
     Share(ShareTarget),
     /// Title, description and cover.
     Edit,
@@ -200,6 +203,8 @@ struct CardState {
     shareable: bool,
     /// Whether it is kept for offline, or `None` if it cannot be.
     download: Option<bool>,
+    /// Whether its songs are mixed, or `None` if it has no say in that.
+    mix: Option<bool>,
     bars: [f32; VIZ_BARS],
 }
 
@@ -290,6 +295,8 @@ pub struct App {
     cfg: Settings,
     net: Net,
     audio: Audio,
+    /// What `audio` was told last about the way from one song to the next.
+    told_transition: Transition,
     discord: Discord,
     /// Release types of albums found out so far (`None`: the lookup failed).
     album_meta: Lru<u64, Option<crate::presence::AlbumMeta>>,
@@ -705,6 +712,7 @@ impl App {
         Self {
             playlists_loading: user.is_some(),
             listenbrainz_server_input: Some(cfg.listenbrainz_server.clone()).filter(|server| server != crate::scrobble::TIDALWAVE).unwrap_or_default(),
+            told_transition: cfg.transition(),
             cfg,
             net,
             audio,
@@ -2067,6 +2075,7 @@ impl App {
         self.loading = Some(track.id);
         // the old song must not play on while the new one loads
         self.audio.send(AudioCmd::Halt);
+        self.tell_transition();
         let by_hand = by == By::Hand;
         if let Some(info) = self.downloads.local(track.id) {
             self.stream_ready(track.id, info, false);
@@ -4219,6 +4228,7 @@ impl App {
             }
             PlAction::Play if self.playing_from.as_ref() == Some(&pl.uuid) => self.toggle_play(),
             PlAction::Download(false) => self.forget_collection(&pl.uuid),
+            PlAction::Mix(is_on) => self.set_mixes(&pl.uuid, is_on),
             PlAction::Play | PlAction::Shuffle | PlAction::Queue | PlAction::Download(true) => self.with_tracks_of(pl, action),
             PlAction::Edit => {
                 self.cover_preview = None;
@@ -4456,6 +4466,7 @@ impl App {
 
     fn delete_playlist(&mut self, uuid: String) {
         self.playlists.retain(|p| p.uuid != uuid);
+        self.set_mixes(&uuid, false);
         self.take_pending(&uuid);
         if self.open_playlist.as_ref().is_some_and(|o| o.uuid == uuid) {
             self.open_playlist = None;
@@ -4475,6 +4486,7 @@ impl App {
             own: self.playlists.iter().any(|p| p.uuid == uuid),
             shareable: uuid.starts_with("album:") || uuid.starts_with("artist:"),
             download: (self.downloads.signed_in() && !uuid.starts_with("artist:")).then(|| self.downloads.collection(collection_kind(uuid), uuid).is_some()),
+            mix: self.asks_for_mix(uuid),
             bars: self.viz,
         }
     }
@@ -4548,12 +4560,18 @@ impl App {
                 let count = if rows.len() == open.tracks.len() { format!("{} tracks", open.tracks.len()) } else { format!("{} of {} tracks", rows.len(), open.tracks.len()) };
                 ui.label(RichText::new(count).color(look().text_weak).size(12.0));
                 ui.add_space(8.0);
-                side_by_side(ui, self.page_adapts(), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
                     }
                     if !rows.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
                         self.shuffle_tracks(shown(), Some(open.uuid.clone()));
+                    }
+                    if let Some(is_on) = self.asks_for_mix(&open.uuid) {
+                        let help = "Songs change like in a DJ set while this list plays: on the beat where the tempo allows it. For that, Oxytide loads a small version of each song (about 3 MB).";
+                        if ui::toggle_button(ui, icons::VINYL_RECORD, if is_on { "Mix: on" } else { "Mix: off" }, is_on).on_hover_text(help).clicked() {
+                            self.set_mixes(&open.uuid, !is_on);
+                        }
                     }
                     self.collection_download_button(ui, &open);
                     if self.card_state(&open.uuid).own && action_button(ui, icons::PENCIL_SIMPLE, "Edit details", false).clicked() {
@@ -6780,6 +6798,11 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
     entry(icons::SHUFFLE, "Shuffle", PlAction::Shuffle);
     entry(icons::PLUS, "Add to queue", PlAction::Queue);
     entry(icons::FOLDER_OPEN, "Open", PlAction::Open);
+    match st.mix {
+        Some(true) => entry(icons::VINYL_RECORD, "Turn Mix off", PlAction::Mix(false)),
+        Some(false) => entry(icons::VINYL_RECORD, "Turn Mix on", PlAction::Mix(true)),
+        None => {}
+    }
     match st.download {
         Some(true) => entry(icons::TRASH, "Remove download", PlAction::Download(false)),
         Some(false) => entry(icons::DOWNLOAD_SIMPLE, "Download", PlAction::Download(true)),
@@ -8837,6 +8860,27 @@ mod tests {
 
         test.app.list_filter = "no such song".into();
         assert!(!test.frame(vec![]).contains("Shuffle"));
+    }
+
+    #[test]
+    fn the_page_of_a_playlist_has_a_switch_for_mix() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.open_songs(12);
+        for (label, expected) in [("Mix: off", vec!["Morning"]), ("Mix: on", vec![])] {
+            let button = test.frame(vec![]).texts(label)[0].center();
+            test.click(button);
+            assert_eq!(test.app.cfg.mix_lists, expected);
+        }
+        test.app.set_mixes("Morning", true);
+        test.app.delete_playlist("Morning".into());
+        assert!(test.app.cfg.mix_lists.is_empty(), "nothing is left of a deleted playlist");
+
+        test.open_songs(12);
+        test.app.cfg.set_transition(crate::transition::TransitionMode::Mix);
+        assert!(!test.frame(vec![]).contains("Mix: "), "everything is mixed anyway");
+        test.app.cfg.set_transition(crate::transition::TransitionMode::Off);
+        test.app.open_playlist.as_mut().unwrap().uuid = "album:5".into();
+        assert!(!test.frame(vec![]).contains("Mix: "), "an album");
     }
 
     #[test]

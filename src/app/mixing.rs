@@ -199,8 +199,35 @@ impl Mixing {
 }
 
 impl App {
+    /// The setting, or Mix if the list that plays asks for it.
+    pub(super) fn transition(&self) -> Transition {
+        let setting = self.cfg.transition();
+        let is_mixed = self.playing_from.as_ref().is_some_and(|list| self.cfg.mixes(list));
+        if is_mixed { Transition { mode: TransitionMode::Mix, ..setting } } else { setting }
+    }
+
+    /// Whether `list` asks for Mix. `None`: it has no say, because everything is mixed or it is no playlist.
+    pub(super) fn asks_for_mix(&self, list: &str) -> Option<bool> {
+        let is_playlist = !list.starts_with("album:") && !list.starts_with("artist:");
+        (is_playlist && self.cfg.transition().mode != TransitionMode::Mix).then(|| self.cfg.mixes(list))
+    }
+
+    pub(super) fn set_mixes(&mut self, list: &str, is_on: bool) {
+        self.cfg.set_mixes(list, is_on);
+        self.touch();
+    }
+
+    pub(super) fn tell_transition(&mut self) {
+        // songs of a jam follow each other without a gap: a crossfade would start them apart
+        let wanted = if self.in_jam() { Transition { mode: TransitionMode::Off, seconds: self.cfg.crossfade_secs } } else { self.transition() };
+        if wanted != self.told_transition {
+            self.told_transition = wanted;
+            self.audio.send(AudioCmd::SetTransition(wanted));
+        }
+    }
+
     fn follow(&self) -> Follow {
-        if self.cfg.transition().mode != TransitionMode::Mix {
+        if self.transition().mode != TransitionMode::Mix {
             return Follow::AsSet;
         }
         if self.in_jam() {
@@ -260,12 +287,13 @@ impl App {
             return false;
         }
         let is_unknown = |shapes: &Shapes| shapes.get(song).is_none() && !self.mixing.without.contains(&song);
-        self.cfg.transition().mode == TransitionMode::Mix && !self.in_jam() && self.mixing.shapes.as_ref().is_some_and(is_unknown)
+        self.transition().mode == TransitionMode::Mix && !self.in_jam() && self.mixing.shapes.as_ref().is_some_and(is_unknown)
     }
 
     /// Tells the engine how the next song follows, if that has changed. Once in each tick.
     pub(super) fn plan_transition(&mut self) {
-        let setting = self.cfg.transition();
+        self.tell_transition();
+        let setting = self.transition();
         if setting.mode != TransitionMode::Mix || self.in_jam() {
             // the engine forgets a mix when the setting changes, and a jam changes it too
             self.mixing.told.iter_mut().for_each(|(_, follow)| *follow = Follow::AsSet);
@@ -323,7 +351,7 @@ impl App {
     /// Second of the current song at which the next one begins.
     fn leaves_at(&self, follow: &Follow) -> f64 {
         match follow {
-            Follow::AsSet => plan(self.cfg.transition(), self.duration).start_at,
+            Follow::AsSet => plan(self.transition(), self.duration).start_at,
             Follow::Gapless => self.duration,
             Follow::Mix(mix) => mix.leave,
         }
@@ -343,7 +371,7 @@ impl App {
 
     /// For the page of the current song. What the choice has asked for is not asked for again, unless it failed.
     pub(super) fn load_info_of(&mut self, song: u64) {
-        let is_mix = self.cfg.transition().mode == TransitionMode::Mix;
+        let is_mix = self.transition().mode == TransitionMode::Mix;
         let Some(asked) = self.mixing.asked.iter_mut().find(|asked| is_mix && asked.song == song) else {
             self.ask_about(song);
             return;
@@ -460,7 +488,7 @@ impl App {
     /// jam. A song can begin in the moment in which another one takes its place as the next one.
     pub(super) fn goes_on_by_song(&self, song: u64, has_entered: bool) -> bool {
         let is_another = || self.preload.is_none_or(|(_, _, id)| id != song);
-        !self.in_jam() && (has_entered || self.cfg.transition().mode == TransitionMode::Mix && is_another())
+        !self.in_jam() && (has_entered || self.transition().mode == TransitionMode::Mix && is_another())
     }
 }
 
@@ -677,6 +705,67 @@ mod tests {
         test.app.cfg.set_transition(TransitionMode::Mix);
         test.frame(vec![]);
         assert_eq!(name(test.app.follow()), "gapless", "a jam");
+    }
+
+    #[test]
+    fn a_playlist_can_be_mixed_by_itself() {
+        let settings = |evening: &Evening| evening.asked.try_iter().filter_map(|cmd| if let AudioCmd::SetTransition(told) = cmd { Some(told.mode) } else { None }).collect::<Vec<_>>();
+        for global in [TransitionMode::Off, TransitionMode::Crossfade] {
+            let mut evening = Evening::ready();
+            evening.test.app.cfg.set_transition(global);
+            evening.test.app.playing_from = Some("Evening".into());
+            evening.frame();
+            settings(&evening);
+
+            evening.test.app.set_mixes("Morning", true);
+            assert_eq!(evening.follow(), "as set", "{global:?}: another list is mixed");
+            assert!(settings(&evening).is_empty(), "{global:?}");
+            evening.test.app.set_mixes("Evening", true);
+            assert_eq!(evening.follow(), "Rise at 174", "{global:?}");
+            assert_eq!(settings(&evening), [TransitionMode::Mix], "{global:?}");
+            assert!(evening.test.app.cfg.transition().mode == global && evening.test.app.dirty, "{global:?}");
+
+            evening.test.app.playing_from = None;
+            assert_eq!(evening.follow(), "as set", "{global:?}: a queue without a list");
+            evening.test.app.playing_from = Some("Evening".into());
+            evening.frame();
+            assert_eq!(settings(&evening), [global, TransitionMode::Mix], "{global:?}");
+            evening.test.app.set_mixes("Evening", false);
+            assert_eq!(evening.follow(), "as set", "{global:?}");
+            assert_eq!(settings(&evening), [global], "{global:?}");
+        }
+    }
+
+    #[test]
+    fn the_engine_knows_that_a_list_is_mixed_before_it_gets_a_song_of_it() {
+        let mut evening = Evening::new(TransitionMode::Off);
+        evening.test.app.set_mixes("Evening", true);
+        evening.test.app.downloads.save(&short(3), &wav());
+        evening.asked.try_iter().for_each(drop);
+        evening.test.app.play_tracks(vec![short(3), short(4)], 0, Some("Evening".into()));
+        let told: Vec<_> = evening.asked.try_iter().filter_map(|cmd| match cmd {
+            AudioCmd::SetTransition(told) => Some(format!("{:?}", told.mode)),
+            AudioCmd::Load { .. } => Some("load".into()),
+            _ => None,
+        }).collect();
+        assert_eq!(told, ["Mix", "load"]);
+    }
+
+    #[test]
+    fn a_mixed_list_is_not_mixed_in_a_jam_and_is_again_after_it() {
+        let mut evening = Evening::ready();
+        evening.test.app.cfg.set_transition(TransitionMode::Crossfade);
+        (evening.test.app.playing_from, evening.test.app.cfg.mix_lists) = (Some("Evening".into()), vec!["Evening".into()]);
+        evening.frame();
+        let setting = |evening: &mut Evening| {
+            evening.frame();
+            evening.asked.try_iter().filter_map(|cmd| if let AudioCmd::SetTransition(told) = cmd { Some(told.mode) } else { None }).last()
+        };
+        setting(&mut evening);
+        evening.test.app.join_silent_jam();
+        assert_eq!(setting(&mut evening), Some(TransitionMode::Off));
+        evening.test.app.jam_leave(None);
+        assert_eq!(setting(&mut evening), Some(TransitionMode::Mix));
     }
 
     #[test]
@@ -1384,8 +1473,8 @@ mod tests {
                 test.frame(vec![]);
                 for (label, mode, help) in [
                     ("Mix", TransitionMode::Mix, "Songs change like in a DJ set: on the beat where the tempo allows it. Quiet endings may be cut short, and both songs play at one sample rate. To find the beat, Oxytide loads a small version of the current and the next song (about 3 MB each). With Data saver, only downloaded songs are mixed and the others crossfade."),
-                    ("Crossfade", TransitionMode::Crossfade, "The last seconds of a song fade into the next one."),
-                    ("Gapless", TransitionMode::Off, "The next song starts without a pause as soon as the current one ends."),
+                    ("Crossfade", TransitionMode::Crossfade, "The last seconds of a song fade into the next one. Mix can also be switched on for single playlists, on their page."),
+                    ("Gapless", TransitionMode::Off, "The next song starts without a pause as soon as the current one ends. Mix can also be switched on for single playlists, on their page."),
                 ] {
                     let drawn = choose(&mut test, label);
                     assert_eq!(test.app.cfg.transition().mode, mode, "{theme}, {window}");
@@ -1408,9 +1497,29 @@ mod tests {
     }
 
     #[test]
+    fn the_length_can_be_set_as_soon_as_a_playlist_is_mixed() {
+        let text = "In playlists with Mix: how long two songs overlap where it finds no beat.";
+        for theme in [crate::theme::files::GLASS, crate::theme::files::FLOOD] {
+            for lists in [vec![], vec!["Morning".to_owned()]] {
+                let is_mixed = !lists.is_empty();
+                let mut test = TestApp::new(vec2(960.0, 600.0));
+                (test.app.cfg.theme, test.app.cfg.mix_lists) = (theme.into(), lists);
+                (test.app.settings_open, test.app.settings_tab) = (true, crate::app::SettingsTab::Playback);
+                let middle = (test.window / 2.0).to_pos2();
+                let is_shown = (0..60).any(|_| {
+                    let down = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -60.0), modifiers: Modifiers::NONE };
+                    !test.frame(vec![Event::PointerMoved(middle), down]).containing(text).is_empty()
+                });
+                assert_eq!(is_shown, is_mixed, "{theme}");
+            }
+        }
+    }
+
+    #[test]
     fn without_mix_the_engine_hears_what_it_always_heard() {
         for mode in [TransitionMode::Off, TransitionMode::Crossfade] {
             let mut evening = Evening::new(mode);
+            evening.asked.try_iter().for_each(drop);
             // as if Mix had been on before
             (1..=4).for_each(|id| evening.know(id));
             evening.preload();

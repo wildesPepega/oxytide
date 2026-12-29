@@ -158,7 +158,7 @@ impl App {
                 (self.current.is_some() && !quality.is_empty()).then(|| quality.to_uppercase())
             }
             // A jam plays without one.
-            Note::Crossfade => match self.cfg.transition().mode {
+            Note::Crossfade => match self.transition().mode {
                 TransitionMode::Crossfade if !self.in_jam() => Some(format!("CROSSFADE {:.1} s", self.cfg.crossfade_secs)),
                 TransitionMode::Mix if !self.in_jam() => Some("MIX".into()),
                 _ => None,
