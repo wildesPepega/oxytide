@@ -17,6 +17,7 @@ mod page_room;
 mod player;
 mod queue;
 mod queue_level;
+mod queue_menu;
 mod relief;
 mod ribbon;
 mod seek_line;
@@ -54,6 +55,7 @@ pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
 pub use queue::{close_button, title_before, RowDrag, CLOSE};
+pub use queue_menu::QueueMenu;
 pub use relief::has_stage;
 #[cfg(test)]
 pub use relief::tests::covers_of_a_glide;
@@ -724,7 +726,7 @@ impl App {
         }
         let Some(track) = &self.menu_song else { return };
         let mut action = None;
-        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, rows: self.rows };
+        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, in_queue: None, nth: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
         self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));

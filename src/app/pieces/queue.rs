@@ -79,6 +79,7 @@ impl App {
             Remove(usize),
             Press(usize),
             Clear,
+            Menu(egui::Response, Option<usize>),
         }
         let mut act: Option<Act> = None;
         let mut close = false;
@@ -111,6 +112,7 @@ impl App {
             return close;
         }
 
+        self.keep_queue_menu(ui.ctx(), false);
         let ctx = ui.ctx().clone();
         let pass = ctx.cumulative_pass_nr();
         let slack = ctx.options(|options| options.input_options.max_click_dist);
@@ -142,6 +144,11 @@ impl App {
                     let added_by = self.jam_added_now();
                     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), if added_by.is_some() { JAM_ROW } else { ROW }));
                     queue_row(ui, &self.textures, rect, track, None, added_by.as_deref(), &mut want);
+                    // no stop for the Tab key
+                    let resp = ui.interact(rect, ui.id().with(("current queue row", track.id)), Sense::CLICK);
+                    if resp.secondary_clicked() {
+                        act = Some(Act::Menu(resp, None));
+                    }
                 }
                 if count == 0 {
                     ui.add_space(14.0);
@@ -178,6 +185,7 @@ impl App {
                         QueueClick::Play => act = Some(Act::Jump(index)),
                         QueueClick::Remove => act = Some(Act::Remove(index)),
                         QueueClick::Press => act = Some(Act::Press(row)),
+                        QueueClick::Menu(resp) => act = Some(Act::Menu(resp, Some(index))),
                         QueueClick::None => {}
                     }
                 }
@@ -217,7 +225,13 @@ impl App {
                 self.row_drag = Some(RowDrag { entry, from: row, songs, pressed_at: at, pointer: at, is_moving: false, pass });
             }
             Some(Act::Clear) => self.clear_queue(),
-            None => {}
+            Some(Act::Menu(resp, index)) if self.row_drag.as_ref().is_none_or(|drag| !drag.is_moving) => {
+                // a finger that rests on the handle would lift the song next
+                self.row_drag = None;
+                let song = index.map_or(self.current.as_ref(), |index| self.queue.get(index)).cloned();
+                song.into_iter().for_each(|song| self.open_queue_menu(resp.clone(), song, index, false));
+            }
+            Some(Act::Menu(..)) | None => {}
         }
         close
     }
@@ -270,6 +284,7 @@ enum QueueClick {
     Remove,
     /// The mouse button went down where the song can be dragged.
     Press,
+    Menu(egui::Response),
 }
 
 /// A song that is still to play.
@@ -357,6 +372,9 @@ fn queue_row(
     if clicked_here(ui, &resp) {
         result = QueueClick::Play;
     }
+    if resp.secondary_clicked() {
+        result = QueueClick::Menu(resp.clone());
+    }
     // a finger points at nothing before it touches
     if hovered || has_touch_screen {
         let place = Rect::from_center_size(pos2(rect.right() - 47.0, rect.center().y), vec2(26.0, 34.0));
@@ -370,6 +388,9 @@ fn queue_row(
         if is_pressed && handle.is_pointer_button_down_on() {
             result = QueueClick::Press;
         }
+        if handle.secondary_clicked() {
+            result = QueueClick::Menu(resp.clone());
+        }
     }
     if hovered {
         let place = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(28.0, 28.0));
@@ -379,6 +400,9 @@ fn queue_row(
         ui::paint_icon(ui.painter(), place.center(), icons::X, 16.0, color, egui::FontFamily::Proportional);
         if clicked_here(ui, &x) {
             result = QueueClick::Remove;
+        }
+        if x.secondary_clicked() {
+            result = QueueClick::Menu(resp);
         }
     }
     result
@@ -391,7 +415,7 @@ fn clicked_here(ui: &egui::Ui, resp: &egui::Response) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use eframe::egui::{pos2, vec2, CursorIcon, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, TouchDeviceId, TouchId, TouchPhase};
@@ -405,7 +429,7 @@ mod tests {
     use crate::ui::icons;
 
     /// The queue in the panel of Glass, at the first of these songs.
-    fn panel(ids: impl IntoIterator<Item = u64>) -> TestApp {
+    pub(in super::super) fn panel(ids: impl IntoIterator<Item = u64>) -> TestApp {
         let mut test = TestApp::new(WINDOW);
         test.app.queue_open = true;
         plays(&mut test, ids);
@@ -413,7 +437,7 @@ mod tests {
     }
 
     /// And in the drawer of Flood.
-    fn drawer(ids: impl IntoIterator<Item = u64>) -> TestApp {
+    pub(in super::super) fn drawer(ids: impl IntoIterator<Item = u64>) -> TestApp {
         let mut test = flood(WINDOW);
         plays(&mut test, ids);
         test.app.open_drawer(Drawer::Queue);
@@ -421,7 +445,7 @@ mod tests {
         test
     }
 
-    const BOTH: [fn(Vec<u64>) -> TestApp; 2] = [|ids| panel(ids), |ids| drawer(ids)];
+    pub(in super::super) const BOTH: [fn(Vec<u64>) -> TestApp; 2] = [|ids| panel(ids), |ids| drawer(ids)];
 
     fn plays(test: &mut TestApp, ids: impl IntoIterator<Item = u64>) {
         test.step = 1.0 / 64.0;
@@ -431,14 +455,14 @@ mod tests {
         settled(test);
     }
 
-    fn settled(test: &mut TestApp) -> Drawn {
+    pub(in super::super) fn settled(test: &mut TestApp) -> Drawn {
         for _ in 0..40 {
             test.frame(vec![]);
         }
         test.frame(vec![])
     }
 
-    fn order(test: &TestApp) -> Vec<u64> {
+    pub(in super::super) fn order(test: &TestApp) -> Vec<u64> {
         (0..test.app.queue.len()).map(|place| test.app.song_at(place).unwrap().1.id).collect()
     }
 

@@ -530,6 +530,9 @@ pub struct App {
     drawer_button: Option<egui::Rect>,
     /// The song that the menu of the title was opened for.
     menu_song: Option<Track>,
+    queue_menu: Option<pieces::QueueMenu>,
+    /// The press closed that menu, so letting go does nothing either.
+    is_press_spent: bool,
     wall: pieces::Wall,
     pointed: Option<pieces::Pointed>,
     /// The cursor belongs in the search field as soon as a view is drawn.
@@ -886,6 +889,8 @@ impl App {
             drawer_content: None,
             drawer_button: None,
             menu_song: None,
+            queue_menu: None,
+            is_press_spent: false,
             wall: pieces::Wall::default(),
             search_wanted: false,
             sidebar_t: 0.0,
@@ -1864,6 +1869,11 @@ impl App {
                 self.queue_insert(track, false);
                 self.toast("Added to queue".into());
             }
+            TrackAction::JumpInQueue(index) | TrackAction::MoveNext(index) | TrackAction::MoveToEnd(index) | TrackAction::RemoveFromQueue(index) if !self.has_song(index, track.id) => {}
+            TrackAction::JumpInQueue(index) => self.queue_jump(index),
+            TrackAction::MoveNext(index) => self.queue_move(self.place_of(index), self.place() + 1),
+            TrackAction::MoveToEnd(index) => self.queue_move(self.place_of(index), self.queue.len() - 1),
+            TrackAction::RemoveFromQueue(index) => self.queue_remove(index),
             TrackAction::Download(true) => {
                 self.downloads.keep(crate::download::store::Collection {
                     kind: "tracks".into(),
@@ -1940,6 +1950,12 @@ impl App {
     fn song_at(&self, place: usize) -> Option<(usize, &Track)> {
         let index = if self.shuffled() { *self.shuffle_order.get(place)? } else { place };
         Some((index, self.queue.get(index)?))
+    }
+
+    /// Where the song with this index is in the order they play in.
+    fn place_of(&self, index: usize) -> usize {
+        let place = || self.shuffle_order.iter().position(|other| *other == index);
+        if self.shuffled() { place().unwrap_or(index) } else { index }
     }
 
     /// [`Self::place`] of the song that is heard: in a jam the room is at the next one before the engine is.
@@ -3972,7 +3988,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, in_queue: None, nth: None, rows: self.rows };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -4720,7 +4736,7 @@ impl App {
             let is_current = current_id == Some(track.id);
             let nth = nths.entry(track.id).or_default();
             *nth += 1;
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), nth: Some(*nth), rows: self.rows };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), in_queue: None, nth: Some(*nth), rows: self.rows };
             let resp = track_row(ui, &self.textures, pos + 1, track, is_current, &mut want, &ctx, &mut menu_action);
             match pos {
                 0 => head = resp.rect.top(),
@@ -5200,7 +5216,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, in_queue: None, nth: None, rows: self.rows };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -5603,7 +5619,7 @@ impl eframe::App for Window<'_> {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         self.await_screen(input, on_wayland());
         self.fonts.limit_texture(input);
         #[cfg(debug_assertions)]
@@ -5617,6 +5633,7 @@ impl eframe::App for App {
                 }
             }
         });
+        self.shield_queue_menu(ctx, input);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -5896,6 +5913,7 @@ impl App {
 
         self.auto_search(ctx);
         self.drawer_ui(ctx);
+        self.queue_menu_ui(ctx);
         self.dialog_ui(ctx);
         self.profile_menu(ctx);
         self.settings_modal(ctx);
@@ -6088,6 +6106,20 @@ enum TrackAction {
     /// Take it out of the open playlist, at this place in it.
     RemoveFromPlaylist(usize),
     WordLyrics { track_id: u64, is_on: bool },
+    /// These have the index of the song in the queue.
+    JumpInQueue(usize),
+    MoveNext(usize),
+    MoveToEnd(usize),
+    RemoveFromQueue(usize),
+}
+
+/// What the menu of a song in the queue has in place of "Play", "Play next" and "Add to queue".
+struct InQueue {
+    index: usize,
+    /// "Play", "Play next", "Move to the end" and "Remove from queue".
+    shown: [bool; 4],
+    /// The others are greyed out: the song has come to another place while the menu is open.
+    works: [bool; 4],
 }
 
 struct TrackCtx<'a> {
@@ -6102,6 +6134,7 @@ struct TrackCtx<'a> {
     lrclib_shown: Option<u64>,
     /// The row's place in the open playlist, when it is one of the user's own (it can be taken out).
     remove_at: Option<usize>,
+    in_queue: Option<InQueue>,
     /// In a list whose songs can move: which of the rows with this song it is.
     nth: Option<usize>,
     rows: Rows,
@@ -6232,17 +6265,25 @@ fn track_menu(
 ) {
     ui.set_min_width(230.0);
     let item = |icon: &str, label: &str| format!("{icon}  {label}");
-    if ui.button(item(icons::PLAY, "Play")).clicked() {
-        *action = Some((track.clone(), TrackAction::Play));
-        ui.close_menu();
-    }
-    if ui.button(item(icons::QUEUE, "Play next")).clicked() {
-        *action = Some((track.clone(), TrackAction::PlayNext));
-        ui.close_menu();
-    }
-    if ui.button(item(icons::PLUS, "Add to queue")).clicked() {
-        *action = Some((track.clone(), TrackAction::AddToQueue));
-        ui.close_menu();
+    let (play, next) = ((icons::PLAY, "Play"), (icons::QUEUE, "Play next"));
+    let entries = if let Some(InQueue { index, shown, works }) = ctx.in_queue {
+        let entries = [
+            (play, TrackAction::JumpInQueue(index)),
+            (next, TrackAction::MoveNext(index)),
+            ((icons::ARROW_LINE_DOWN, "Move to the end"), TrackAction::MoveToEnd(index)),
+            ((icons::MINUS_CIRCLE, "Remove from queue"), TrackAction::RemoveFromQueue(index)),
+        ];
+        entries.into_iter().zip(shown.into_iter().zip(works)).filter_map(|(entry, (is_shown, works))| is_shown.then_some((entry, works))).collect()
+    } else {
+        vec![((play, TrackAction::Play), true), ((next, TrackAction::PlayNext), true), (((icons::PLUS, "Add to queue"), TrackAction::AddToQueue), true)]
+    };
+    for (((icon, label), chosen), works) in entries {
+        let text = RichText::new(item(icon, label));
+        let text = if matches!(chosen, TrackAction::RemoveFromQueue(_)) { text.color(look().danger) } else { text };
+        if ui.add_enabled(works, egui::Button::new(text)).clicked() {
+            *action = Some((track.clone(), chosen));
+            ui.close_menu();
+        }
     }
     ui.separator();
     let like_label = if liked {
@@ -9278,7 +9319,7 @@ mod tests {
             .collect();
         let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
         let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
-        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, nth: None, rows: Rows::Text };
+        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, in_queue: None, nth: None, rows: Rows::Text };
         let ctx = egui::Context::default();
         ui::setup_fonts(&ctx);
         let draw = |offset: f32| {

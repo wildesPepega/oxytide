@@ -274,6 +274,7 @@ pub struct View {
     chased: Option<f64>,
     row: Option<f64>,
     moved_at: Option<f64>,
+    is_held: bool,
     wish: Wish,
     has_lyrics: bool,
 }
@@ -362,7 +363,9 @@ impl View {
             self.moved_at = None;
         }
         let place = axis.own_place();
+        let is_held = std::mem::take(&mut self.is_held);
         self.row = Some(match self.row {
+            Some(row) if is_held => row,
             Some(row) if self.moved_at.is_some() => axis.within_row_ends(row),
             Some(row) if row != place => {
                 moves = true;
@@ -462,6 +465,14 @@ impl View {
         let row = self.row.unwrap_or_else(|| axis.own_place()) - f64::from(points / (followed.queue.exp() * far));
         self.row = Some(axis.within_row_ends(row));
         self.moved_at = Some(at);
+    }
+
+    /// The row stays where it is in the next step, even beyond its ends.
+    pub fn hold_row(&mut self, at: f64, axis: &Axis) {
+        self.is_held = true;
+        // from beyond its ends it glides back at once, as it would jump otherwise
+        let is_within = self.row.is_some_and(|row| axis.within_row_ends(row) == row);
+        self.moved_at = self.moved_at.filter(|_| is_within).map(|_| at);
     }
 
     /// To be called when the current song changes, because the axis counts from its start.

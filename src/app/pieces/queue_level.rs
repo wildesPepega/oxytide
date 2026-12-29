@@ -1,10 +1,11 @@
 //! The covers of the queue level in the detail view: they play and remove the songs of the queue.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Event, FontFamily, FontId, Id, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rangef, Rect, Response,
-    Sense, TextureId, Vec2,
+    self, pos2, vec2, Align2, Color32, Event, FontFamily, FontId, Galley, Id, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rangef, Rect, Response,
+    Sense, TextureId, UiBuilder, Vec2,
 };
 
 use super::drawer::Drawer;
@@ -37,6 +38,10 @@ const LEAST_TIMELINE: f32 = 16.0;
 const DOUBLE_CLICK: f64 = 0.5;
 const TEXT: f32 = 14.0;
 const NOTHING_LEFT: &str = "No more tracks in the queue.";
+/// Between "List" and "Clear".
+const TEXT_GAP: f32 = 16.0;
+/// Takes clicks as well.
+const AROUND_TEXT: Vec2 = vec2(8.0, 4.0);
 
 /// What the mouse does if it is let go where it was pressed.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -216,6 +221,9 @@ impl App {
     pub(super) fn hold_row(&mut self, ctx: &egui::Context, axis: &Axis) {
         let (clock, moves) = ctx.input(|input| (input.time, input.pointer.delta() != Vec2::ZERO));
         let is_on_view = |at| ctx.layer_id_at(at).is_none_or(|layer| layer == LayerId::background());
+        if self.queue_menu_holds_row(ctx) {
+            self.stage.view.hold_row(clock, axis);
+        }
         if moves && ctx.pointer_latest_pos().is_some_and(is_on_view) || self.stage.press.is_some() {
             self.stage.view.move_row(0.0, clock, axis);
         }
@@ -266,7 +274,9 @@ impl App {
             let song = row.iter().position(|shown| shown.target == target).map(|place| &songs[place]);
             song.into_iter().for_each(|song| resp.show_tooltip_text(self.song_hint(song, target.index)));
         }
+        self.keep_queue_menu(ui.ctx(), true);
         let last = std::mem::replace(&mut self.stage.row, row);
+        self.take_right_click(ui, &last, &places, songs);
         self.take_press(ui, ground, &last, &places);
     }
 
@@ -337,6 +347,23 @@ impl App {
         self.wants.extend(target.and_then(|target| self.want_of(target)));
     }
 
+    /// A long touch counts too. `last` as for [`Self::take_press`], and `songs` are those of the row now.
+    fn take_right_click(&mut self, ui: &egui::Ui, last: &[Shown], places: &[(Response, Target)], songs: &[Track]) {
+        let pressed_at = |event: &Event| if let Event::PointerButton { pos, pressed: true, .. } = event { Some(*pos) } else { None };
+        if let Some(at) = ui.input(|input| input.events.iter().rev().find_map(pressed_at)) {
+            self.stage.menu_on = target_at(last, at).map(Target::cover);
+        }
+        if !places.iter().any(|(resp, _)| resp.secondary_clicked()) || self.stage.press.as_ref().is_some_and(|press| press.is_drag) {
+            return;
+        }
+        self.stage.press = None;
+        let is_it = |target: &Target| self.stage.menu_on.is_some_and(|on| (on.index, on.id, on.entry) == (target.index, target.id, target.entry));
+        let Some(place) = self.stage.row.iter().position(|shown| is_it(&shown.target)) else { return };
+        let target = self.stage.row[place].target;
+        let Some((resp, _)) = places.iter().find(|(_, other)| *other == target) else { return };
+        self.open_queue_menu(resp.clone(), songs[place].clone(), (!target.is_current).then_some(target.index), true);
+    }
+
     /// Whether a click started a song just before, there. By now another cover may have come to lie under it.
     fn is_double_click(&self, ui: &egui::Ui, at: Pos2, time: f64) -> bool {
         let slack = ui.ctx().options(|options| options.input_options.max_click_dist);
@@ -380,7 +407,7 @@ impl App {
     }
 
     /// Whether that song of the queue is where it was.
-    pub(super) fn has_song(&self, index: usize, id: u64) -> bool {
+    pub(in crate::app) fn has_song(&self, index: usize, id: u64) -> bool {
         self.queue.get(index).is_some_and(|song| song.id == id)
     }
 
@@ -417,40 +444,56 @@ impl App {
     }
 
     /// `area` is that of the timeline.
-    pub(super) fn queue_texts(&mut self, ui: &egui::Ui, area: Rect) {
+    pub(super) fn queue_texts(&mut self, ui: &mut egui::Ui, area: Rect) {
         let Some(scene) = &self.stage.scene else { return };
         let far = scene.far(&self.stage.view);
         if far <= TOUCHABLE_FAR {
             return;
         }
         let has_more = self.place() + 1 < self.queue.len();
-        let inks = Inks::new();
-        let galley = lay_out(ui.painter(), if has_more { "Clear" } else { NOTHING_LEFT }, FontId::new(TEXT, FontFamily::Proportional));
+        let has_list = self.queue_is_in_drawer() && !self.queue.is_empty();
+        let font = FontId::new(TEXT, FontFamily::Proportional);
+        let [list, clear, note] = ["List", "Clear", NOTHING_LEFT].map(|text| lay_out(ui.painter(), text, font.clone()));
         let right = area.right() - scene.now.margins[1];
-        let behind = pos2(self.end_of_row(scene) + BESIDE_PLAYHEAD, area.center().y - galley.size().y / 2.0);
-        let is_behind = !has_more && behind.x + galley.size().x <= right;
-        let rect = if is_behind {
-            Rect::from_min_size(behind, galley.size())
-        } else {
-            // above the time at the playhead, which can come this far
-            let half = (ui.ctx().screen_rect().height() * HALF.end()).min(area.height() / 2.0);
-            let bottom = (area.center().y - half - BESIDE_PLAYHEAD - TIME).max(area.top() - REACH + galley.size().y);
-            Align2::RIGHT_BOTTOM.anchor_size(pos2(right, bottom), galley.size())
-        };
-        let ink = if has_more {
-            let resp = ui.interact(rect.expand2(vec2(8.0, 4.0)), Id::new("clear the queue"), Sense::click());
-            ui::pointer_on_hover(&resp);
-            if resp.clicked() {
+        // above the time at the playhead, which can come this far
+        let half = (ui.ctx().screen_rect().height() * HALF.end()).min(area.height() / 2.0);
+        let bottom = (area.center().y - half - BESIDE_PLAYHEAD - TIME).max(area.top() - REACH + clear.size().y);
+        // in a low window that is in the middle of the covers, which would lose their clicks there
+        let middle = self.stage.row.first().map(|shown| shown.cover.center.y).filter(|_| scene.has_relief);
+        let is_on_covers = middle.is_some_and(|middle| bottom - clear.size().y < middle + 2.0 * AROUND_TEXT.y);
+        let above = self.stage.relief.filter(|_| is_on_covers);
+        let bottom = above.map_or(bottom, |relief| relief.min + AROUND_TEXT.y + clear.size().y);
+        let ui = &mut ui.new_child(UiBuilder::new());
+        if let Some(relief) = above {
+            ui.set_clip_rect(ui.clip_rect().union(Rect::from_x_y_ranges(ui.clip_rect().x_range(), relief)));
+        }
+        let before = |right: f32, size: Vec2| Align2::RIGHT_BOTTOM.anchor_size(pos2(right, bottom), size);
+        let behind = pos2(self.end_of_row(scene) + BESIDE_PLAYHEAD, area.center().y - note.size().y / 2.0);
+        let is_behind = !has_more && behind.x + note.size().x <= right;
+        let shade = if scene.has_relief { far } else { 0.0 };
+
+        let mut end = right;
+        if has_more {
+            let place = before(end, clear.size());
+            end = place.left() - TEXT_GAP;
+            if text_button(ui, "clear the queue", place, clear, far, shade).clicked() {
                 self.wants.push(Want::ClearQueue);
             }
-            if resp.hovered() || resp.has_focus() { inks.text } else { inks.text.gamma_multiply(0.75) }
-        } else {
-            inks.text.gamma_multiply(0.75)
-        };
-        if scene.has_relief && !is_behind {
-            ui.painter().rect_filled(rect.expand2(vec2(6.0, 2.0)), 5.0, inks.shade.gamma_multiply(far));
         }
-        ui.painter().galley_with_override_text_color(rect.min, galley, ink.gamma_multiply(far));
+        if has_list {
+            let place = before(end, list.size());
+            end = place.left() - TEXT_GAP;
+            let resp = text_button(ui, "list the queue", place, list, far, shade);
+            if resp.clicked() {
+                self.wants.push(Want::Open(Drawer::Queue));
+                self.drawer_button = Some(resp.rect);
+            }
+        }
+        if !has_more {
+            let place = if is_behind { Rect::from_min_size(behind, note.size()) } else { before(end, note.size()) };
+            let inks = Inks::new();
+            paint_text(ui, place, note, inks.text.gamma_multiply(0.75 * far), if is_behind { 0.0 } else { shade });
+        }
     }
 
     fn end_of_row(&self, scene: &Scene) -> f32 {
@@ -466,8 +509,24 @@ impl App {
     }
 }
 
+/// `far` and `shade`: how much there is of the text, and of what lies between it and the covers.
+fn text_button(ui: &egui::Ui, id: &str, place: Rect, text: Arc<Galley>, far: f32, shade: f32) -> Response {
+    let resp = ui.interact(place.expand2(AROUND_TEXT), Id::new(id), Sense::click());
+    ui::pointer_on_hover(&resp);
+    let strength = if resp.hovered() || resp.has_focus() { 1.0 } else { 0.75 };
+    paint_text(ui, place, text, Inks::new().text.gamma_multiply(strength * far), shade);
+    resp
+}
+
+fn paint_text(ui: &egui::Ui, place: Rect, text: Arc<Galley>, ink: Color32, shade: f32) {
+    if shade > 0.0 {
+        ui.painter().rect_filled(place.expand2(vec2(6.0, 2.0)), 5.0, Inks::new().shade.gamma_multiply(shade));
+    }
+    ui.painter().galley_with_override_text_color(place.min, text, ink);
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use eframe::egui::{pos2, vec2, Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::detail::tests::{detailed, load};
@@ -485,7 +544,7 @@ mod tests {
 
     const NOTHING_LEFT: &str = "No more tracks in the queue.";
 
-    fn frames(test: &mut TestApp, count: usize) -> Drawn {
+    pub(in super::super) fn frames(test: &mut TestApp, count: usize) -> Drawn {
         for _ in 1..count {
             test.frame(vec![]);
         }
@@ -499,7 +558,7 @@ mod tests {
     }
 
     /// Paused in the second of these songs, with everything at rest.
-    fn queue_of(ids: &[u64]) -> TestApp {
+    pub(in super::super) fn queue_of(ids: &[u64]) -> TestApp {
         let mut test = detailed(VIEW);
         for id in ids {
             load(&mut test, *id, 750);
@@ -512,7 +571,7 @@ mod tests {
         test
     }
 
-    fn jamming() -> (TestApp, impl FnMut() -> Vec<Op>) {
+    pub(in super::super) fn jamming() -> (TestApp, impl FnMut() -> Vec<Op>) {
         let (mut test, mut ops) = in_jam(4);
         test.pick(read(&format!("format = 2\nname = \"Test\"\n[detail]\n{VIEW}")).unwrap());
         (test.app.now_open, test.app.playing, test.step) = (true, false, 1.0 / 60.0);
@@ -525,12 +584,12 @@ mod tests {
         (test, ops)
     }
 
-    fn queue(test: &TestApp) -> Vec<u64> {
+    pub(in super::super) fn queue(test: &TestApp) -> Vec<u64> {
         test.app.queue.iter().map(|song| song.id).collect()
     }
 
     /// The index of the current song, its id, and whether it plays.
-    fn plays(test: &TestApp) -> (usize, u64, bool) {
+    pub(in super::super) fn plays(test: &TestApp) -> (usize, u64, bool) {
         (test.app.queue_index, test.app.current.as_ref().unwrap().id, test.app.playing)
     }
 
@@ -542,7 +601,7 @@ mod tests {
     }
 
     /// The middle of the cover that is so many places from the left.
-    fn on_cover(test: &TestApp, place: usize) -> Pos2 {
+    pub(in super::super) fn on_cover(test: &TestApp, place: usize) -> Pos2 {
         bodies(test)[place].1.center()
     }
 
@@ -563,7 +622,7 @@ mod tests {
         found[0]
     }
 
-    fn button(pos: Pos2, pressed: bool) -> Vec<Event> {
+    pub(in super::super) fn button(pos: Pos2, pressed: bool) -> Vec<Event> {
         vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]
     }
 
@@ -889,7 +948,7 @@ mod tests {
     }
 
     /// Another member removes this entry.
-    fn is_removed(test: &mut TestApp, entry: u32) {
+    pub(in super::super) fn is_removed(test: &mut TestApp, entry: u32) {
         let state = test.app.jam.as_ref().unwrap();
         let (mut room, clock) = (crate::jam::room::Room::clone(&state.room), state.clock);
         room.queue.retain(|own| own.id.1 != entry);
@@ -983,7 +1042,7 @@ mod tests {
     }
 
     /// Presses there and goes there, without letting go.
-    fn drag(test: &mut TestApp, from: Pos2, way: f32) -> Pos2 {
+    pub(in super::super) fn drag(test: &mut TestApp, from: Pos2, way: f32) -> Pos2 {
         test.frame(button(from, true));
         for part in [0.5, 1.0] {
             test.frame(vec![Event::PointerMoved(from + vec2(part * way, 0.0))]);
@@ -996,16 +1055,16 @@ mod tests {
         drag(test, from, way)
     }
 
-    fn many(count: u64) -> TestApp {
+    pub(in super::super) fn many(count: u64) -> TestApp {
         queue_of(&(1..=count).collect::<Vec<_>>())
     }
 
     /// The left edge of the cover of this song, if it is in view.
-    fn left_of(test: &TestApp, id: u64) -> Option<f32> {
+    pub(in super::super) fn left_of(test: &TestApp, id: u64) -> Option<f32> {
         bodies(test).iter().find(|(own, _)| *own == id).map(|(_, body)| body.left())
     }
 
-    fn scroll(at: Pos2, delta: Vec2, modifiers: Modifiers) -> Vec<Event> {
+    pub(in super::super) fn scroll(at: Pos2, delta: Vec2, modifiers: Modifiers) -> Vec<Event> {
         vec![Event::PointerMoved(at), Event::MouseWheel { unit: MouseWheelUnit::Point, delta, modifiers }]
     }
 
@@ -1279,24 +1338,24 @@ mod tests {
         assert!(widgets(&test) < 14 && left_of(&test, 2).is_none());
     }
 
-    fn in_flood() -> TestApp {
+    pub(in super::super) fn in_flood() -> TestApp {
         let mut test = flood(WINDOW);
         test.step = 1.0 / 60.0;
         test
     }
 
-    fn rest(test: &mut TestApp) -> Drawn {
+    pub(in super::super) fn rest(test: &mut TestApp) -> Drawn {
         frames(test, 400)
     }
 
-    fn press_queue(test: &mut TestApp) {
+    pub(in super::super) fn press_queue(test: &mut TestApp) {
         let at = *rest(test).texts(icons::QUEUE).last().unwrap();
         test.click(at.center());
         rest(test);
     }
 
     /// The level of the detail view, if it is open.
-    fn level(test: &TestApp) -> Option<Level> {
+    pub(in super::super) fn level(test: &TestApp) -> Option<Level> {
         let scene = test.app.stage.scene.as_ref().filter(|_| test.app.now_open)?;
         Some(test.app.stage.view.level(scene.zooms))
     }
