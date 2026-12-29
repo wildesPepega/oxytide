@@ -1,31 +1,19 @@
 //! The queue as a new playlist.
 
-use std::collections::HashSet;
-
+use super::playlist_edit::Into;
 use super::{App, Dialog};
 use crate::model::Song;
-use crate::net::Cmd;
 
 impl App {
     pub(super) fn ask_to_save_queue(&mut self) {
-        if self.offline {
-            self.toast("You're offline: playlists can't be changed now".into());
-            return;
+        if self.can_change_playlists() {
+            self.dialog = Some(Dialog::SaveQueue { text: String::new() });
         }
-        self.dialog = Some(Dialog::SaveQueue { text: String::new() });
     }
 
     pub(super) fn save_queue(&mut self, title: String) {
-        // each once: TIDAL skips the second, and the message counts what is sent
-        let mut seen = HashSet::new();
         let songs = (0..self.queue.len()).filter_map(|place| self.song_at(place));
-        let songs: Vec<Song> = songs.map(|(_, song)| Song::from(song)).filter(|song| seen.insert(song.id)).collect();
-        // the room of a jam can empty it while the name is typed
-        if songs.is_empty() {
-            return;
-        }
-        self.send_change(Cmd::ImportCreate { title, songs });
-        self.toast("Creating playlist…".into());
+        self.add_songs(songs.map(|(_, song)| Song::from(song)).collect(), Into::New(title));
     }
 }
 

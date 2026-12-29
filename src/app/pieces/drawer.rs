@@ -228,7 +228,8 @@ mod tests {
     fn choose(test: &mut TestApp, label: &str) -> Drawn {
         let top = on_top(test);
         let place = scrolled(test, top, &|drawn| drawn.containing(label).last().copied());
-        test.click(place.unwrap_or_else(|| panic!("there is no \"{label}\"")).center());
+        // in a small window, a menu in a menu leaves only the icons of the outer one free
+        test.click(place.unwrap_or_else(|| panic!("there is no \"{label}\"")).left_center() + vec2(5.0, 0.0));
         settled(test)
     }
 

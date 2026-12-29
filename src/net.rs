@@ -1535,8 +1535,7 @@ async fn create_filled_playlist(mut client: TidalClient, ev: Sender<Ev>, title: 
     }
     match (result, added) {
         (Ok(()), added) => {
-            let Added { taken, gone, .. } = added.unwrap_or_default();
-            let _ = ev.send(Ev::Info(with_gone(format!("Playlist “{title}” created with {}", tracks(taken)), gone)));
+            let _ = ev.send(Ev::Info(created_message(&title, added.unwrap_or_default())));
         }
         (Err(e), Some(Added { asked, taken, .. })) => send_failure(&ev, &e, |why| Ev::Error(format!("Playlist “{title}” has only {taken} of {}: {why}", tracks(asked)))),
         (Err(e), None) => send_error(&ev, &e),
@@ -1722,6 +1721,10 @@ pub fn added_message(title: &str, Added { sent, taken, gone, .. }: Added) -> Str
         (_, there, _) => format!("Added {} to “{title}”, {there} were already in it", tracks(taken)),
     };
     with_gone(message, gone)
+}
+
+pub fn created_message(title: &str, Added { taken, gone, .. }: Added) -> String {
+    with_gone(format!("Playlist “{title}” created with {}", tracks(taken)), gone)
 }
 
 fn with_gone(message: String, gone: usize) -> String {

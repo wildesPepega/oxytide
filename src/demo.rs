@@ -15,7 +15,7 @@ use crate::config::Settings;
 use crate::envelope::{self, Envelope, PER_SECOND};
 use crate::lrclib::{self, Answer};
 use crate::model::{Album, Artist, ArtistPage, CreditGroup, Entry, Lyrics, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults, Track};
-use crate::net::{added_message, Cmd, Ev};
+use crate::net::{added_message, created_message, Cmd, Ev};
 use crate::pulse::Pulse;
 use crate::tidal::Added;
 
@@ -487,6 +487,15 @@ impl Own {
                 self.songs.insert(uuid, Vec::new());
                 Ev::Info("Playlist created".into())
             }
+            Cmd::ImportCreate { title, songs: asked } => {
+                self.made += 1;
+                let uuid = format!("demo-new-{}", self.made);
+                let filled: Vec<Track> = asked.iter().filter_map(|song| known(song.id)).collect();
+                let added = Added { asked: asked.len(), sent: asked.len(), taken: filled.len(), gone: asked.len() - filled.len() };
+                self.lists.insert(0, playlist(&uuid, &title, "", filled.len() as u32, "Alex", 100 + self.made));
+                self.songs.insert(uuid, filled);
+                Ev::Info(created_message(&title, added))
+            }
             _ => return Vec::new(),
         }];
         if let Some(uuid) = changed {
@@ -882,6 +891,21 @@ mod tests {
         let told = own.change(Cmd::DeletePlaylist { uuid: mine.clone() }, 10);
         assert!(matches!(&told[..], [Ev::Deleted { uuid }, Ev::Info(_), Ev::Playlists(lists, _)] if *uuid == mine && lists[0].uuid == "demo-late-night"));
         assert!(own.change(Cmd::LoadHome, 10).is_empty());
+    }
+
+    #[test]
+    fn a_new_playlist_comes_with_its_songs() {
+        let mut own = Own::new();
+        let songs: Vec<Song> = all_tracks()[..3].iter().map(Song::from).collect();
+        let told = own.change(Cmd::ImportCreate { title: "Mine".into(), songs: songs.clone() }, 7);
+        let [Ev::Info(said), Ev::Playlists(lists, _)] = &told[..] else { panic!("{} events", told.len()) };
+        assert_eq!((said.as_str(), lists[0].title.as_str(), lists[0].track_count()), ("Playlist “Mine” created with 3 tracks", "Mine", 3));
+        let tracks = own.tracks(&lists[0].uuid);
+        assert_eq!(tracks.iter().map(Song::from).collect::<Vec<_>>(), songs);
+        // a song that is added later gets an id of its own
+        own.change(Cmd::AddToPlaylist { uuid: lists[0].uuid.clone(), title: "Mine".into(), songs: vec![Song::from(&all_tracks()[4])] }, 8);
+        let ids: std::collections::HashSet<_> = own.tracks(&lists[0].uuid).into_iter().map(|track| track.item_id).collect();
+        assert_eq!(ids.len(), 4);
     }
 
     #[test]

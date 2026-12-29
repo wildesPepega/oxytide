@@ -8,7 +8,7 @@ use eframe::egui::epaint::ColorMode;
 use eframe::egui::{pos2, vec2, Color32, Event, Id, Mesh, PointerButton, Pos2, Rect, Shape, Stroke, TextureId, Vec2};
 
 use super::super::test_app::{song, Drawn, TestApp};
-use super::super::{DeviceCode, Dialog, ImportItem, ImportState, NowTab, SettingsTab, View as Page, LIKED_UUID};
+use super::super::{DeviceCode, Dialog, ImportItem, ImportState, NowTab, SettingsTab, Songs, View as Page, LIKED_UUID};
 use super::tests::flood;
 use super::{Drawer, WallKind};
 use crate::config::RepeatMode;
@@ -312,7 +312,15 @@ const SCENES: &[Scene] = &[
         test.app.toast.as_mut().unwrap().1 -= Duration::from_secs(1);
     }),
     ("an error", |test| test.app.toast = Some(("Could not load it".into(), Instant::now() - Duration::from_secs(1)))),
+    ("add to playlist", |test| {
+        test.open_songs(5);
+        let place = settle(test).texts("Song 4").last().unwrap().center();
+        test.press(place, PointerButton::Secondary);
+        let entry = settle(test).containing("Add to playlist").last().unwrap().center();
+        test.click(entry);
+    }),
     ("create", |test| test.app.dialog = Some(Dialog::Create { text: "Name".into() })),
+    ("create with a song", |test| test.app.ask_for_new_playlist("Name".into(), Songs::These(vec![(&song(1)).into()]))),
     ("save queue", |test| test.app.dialog = Some(Dialog::SaveQueue { text: "Name".into() })),
     ("delete", |test| test.app.dialog = Some(Dialog::Delete { uuid: "Morning".into(), title: "Morning".into() })),
     ("edit", |test| {

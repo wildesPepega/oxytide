@@ -11,6 +11,7 @@ mod mix_view;
 mod mixing;
 mod own_mixes;
 mod pieces;
+mod playlist_edit;
 mod queue_edit;
 mod refresh;
 mod save_queue;
@@ -46,7 +47,7 @@ use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
 use crate::eq::EqShared;
 use crate::link;
 use crate::nav::shuffle_with;
-use crate::model::{Album, Artist, ArtistPage, CreditGroup, Entry, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
+use crate::model::{total_length, Album, Artist, ArtistPage, CreditGroup, Entry, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
 use crate::own_changes::keep_shown;
 use crate::pulse::Pulse;
@@ -60,6 +61,7 @@ use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 pub use pieces::covers_of_a_glide;
 use elsewhere::By;
 use pieces::{beside, WallKind, HEADER_HEIGHT};
+use playlist_edit::{add_to_playlist_menu, Chosen, Songs};
 use queue_edit::Step;
 use sight::Sight;
 
@@ -174,13 +176,15 @@ fn overlay_brief(t: &Track) -> crate::overlay::Brief {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PlAction {
     Open,
     Play,
     Shuffle,
     /// To the end of the queue.
     Queue,
+    AddTo(playlist_edit::Into),
+    AddToNew,
     /// Keep it for offline, or let it go.
     Download(bool),
     /// Mix its songs, whatever the setting says.
@@ -204,9 +208,12 @@ enum ShareTarget {
 }
 
 /// What a card or library row needs to know to draw its indicators and menu.
-struct CardState {
+struct CardState<'a> {
     /// Of the playlist, album or artist.
+    uuid: &'a str,
     id: egui::Id,
+    /// The user's own.
+    playlists: &'a [Playlist],
     playing_here: bool,
     playing: bool,
     own: bool,
@@ -235,6 +242,8 @@ enum Dialog {
     },
     Delete { uuid: String, title: String },
     Create { text: String },
+    /// A new playlist with these songs.
+    NewWith { text: String, songs: Songs },
     SaveQueue { text: String },
     /// Join a jam: the code as typed, the server (empty: the local network), why it failed last.
     JamJoin { code: String, server: String, error: Option<String> },
@@ -1908,9 +1917,8 @@ impl App {
         match action {
             TrackAction::Play => self.play_single(track),
             TrackAction::SetLiked(liked) => self.set_liked(track.id, liked),
-            TrackAction::AddToPlaylist { uuid, title } => {
-                self.send_change(Cmd::AddToPlaylist { uuid, title, songs: vec![Song::from(&track)] });
-            }
+            TrackAction::AddToPlaylist { uuid, title } => self.add_songs(vec![Song::from(&track)], playlist_edit::Into::Existing { uuid, title }),
+            TrackAction::AddToNewPlaylist => self.ask_for_new_playlist(String::new(), Songs::These(vec![Song::from(&track)])),
             TrackAction::Share(target) => {
                 self.share_url(format!("https://tidal.com/track/{}", track.id), target);
             }
@@ -1958,8 +1966,7 @@ impl App {
 
     /// Take a song out of the open playlist (one of the user's own): here at once, then on TIDAL.
     fn remove_from_open_playlist(&mut self, track: &Track, index: usize) {
-        if self.offline {
-            self.toast("You're offline: playlists can't be changed now".into());
+        if !self.can_change_playlists() {
             return;
         }
         let Some(open) = self.open_playlist.as_mut().filter(|o| o.tracks.get(index).is_some_and(|t| t.id == track.id)) else {
@@ -4073,7 +4080,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -4330,7 +4337,7 @@ impl App {
         // What was read may be old, and what is kept follows only what is loaded.
         let is_wanted = known.is_none() || (matches!(action, PlAction::Download(_)) && !self.offline);
         if known.is_none() && !self.pending.iter().any(|(waiting, what)| waiting.uuid == pl.uuid && *what == action) {
-            self.pending.push((pl.clone(), action));
+            self.pending.push((pl.clone(), action.clone()));
         }
         if is_wanted && !is_requested {
             self.request_collection(&pl.uuid);
@@ -4375,6 +4382,7 @@ impl App {
                 self.toast("Added to queue".into());
                 self.queue_all(tracks, source);
             }
+            PlAction::AddTo(into) => self.add_songs(tracks.iter().map(Song::from).collect(), into),
             PlAction::Download(_) => self.keep_collection(&pl.uuid, &pl.title, pl.cover_url(), tracks),
             _ => self.play_collection_tracks(tracks, source),
         }
@@ -4416,6 +4424,12 @@ impl App {
             PlAction::Mix(is_on) => self.set_mixes(&pl.uuid, is_on),
             PlAction::Save(is_saved) => self.set_saved(pl, is_saved),
             PlAction::Play | PlAction::Shuffle | PlAction::Queue | PlAction::Download(true) => self.with_tracks_of(pl, action),
+            PlAction::AddTo(_) => {
+                if self.can_change_playlists() {
+                    self.with_tracks_of(pl, action);
+                }
+            }
+            PlAction::AddToNew => self.ask_for_new_playlist(pl.title.clone(), Songs::Of(pl)),
             PlAction::Edit => {
                 self.cover_preview = None;
                 let current = pl.cover_url();
@@ -4560,6 +4574,14 @@ impl App {
                             keep = Some(Dialog::Create { text });
                         }
                     }
+                    Dialog::NewWith { mut text, songs } => {
+                        let (done, cancel) = playlist_name_dialog(ui, "New playlist", "Create", &mut text);
+                        if done {
+                            confirm = Some(Dialog::NewWith { text, songs });
+                        } else if !cancel {
+                            keep = Some(Dialog::NewWith { text, songs });
+                        }
+                    }
                     Dialog::SaveQueue { mut text } => {
                         let (done, cancel) = playlist_name_dialog(ui, "Save queue as a playlist", "Save", &mut text);
                         if done {
@@ -4641,6 +4663,7 @@ impl App {
             Some(Dialog::Create { text }) => {
                 self.send_change(Cmd::CreatePlaylist { title: text.trim().to_string() });
             }
+            Some(Dialog::NewWith { text, songs }) => self.create_with(text.trim().to_string(), songs),
             Some(Dialog::SaveQueue { text }) => self.save_queue(text.trim().to_string()),
             // (the jam's dialogs decide through `jam_done`)
             Some(Dialog::JamStart { .. } | Dialog::JamJoin { .. } | Dialog::JamName { .. } | Dialog::JamKick { .. }) | None => {}
@@ -4660,10 +4683,12 @@ impl App {
     }
 
     /// Per-card state for the playing indicator and the right-click menu.
-    fn card_state(&self, list: &Playlist) -> CardState {
+    fn card_state<'a>(&'a self, list: &'a Playlist) -> CardState<'a> {
         let uuid = list.uuid.as_str();
         CardState {
+            uuid,
             id: egui::Id::new(uuid),
+            playlists: &self.playlists,
             playing_here: self.playing_from.as_deref() == Some(uuid),
             playing: self.playing,
             own: self.owns(uuid),
@@ -4744,7 +4769,11 @@ impl App {
                     });
                 }
                 ui.add_space(6.0);
-                let count = if rows.len() == open.tracks.len() { format!("{} tracks", open.tracks.len()) } else { format!("{} of {} tracks", rows.len(), open.tracks.len()) };
+                let mut count = if rows.len() == open.tracks.len() { format!("{} tracks", open.tracks.len()) } else { format!("{} of {} tracks", rows.len(), open.tracks.len()) };
+                if !rows.is_empty() && !open.loading {
+                    let seconds = rows.iter().filter_map(|&i| open.tracks.get(i)).map(|track| u64::from(track.duration)).sum();
+                    count = format!("{count} · {}", total_length(seconds));
+                }
                 ui.label(RichText::new(count).color(look().text_weak).size(12.0));
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -4823,7 +4852,7 @@ impl App {
             let nth = nths.entry(track.id).or_default();
             *nth += 1;
             let next = editable.and_then(|_| open.tracks.get(*rows.get(pos + 1)?)).filter(|next| next.id != track.id);
-            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), in_queue: None, nth: Some(*nth), next, notes: notes.as_deref(), rows: self.rows };
+            let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), list: Some(&open.uuid), in_queue: None, nth: Some(*nth), next, notes: notes.as_deref(), rows: self.rows };
             let resp = track_row(ui, &self.textures, pos + 1, track, is_current, &mut want, &ctx, &mut menu_action);
             let row = between_rows::Row { song: track, nth: *nth, rect: resp.rect };
             if let Some((notes, above)) = editable.zip(above.replace(row)).filter(|(_, above)| above.song.id != track.id) {
@@ -5310,7 +5339,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+                let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -6194,6 +6223,7 @@ enum TrackAction {
     Play,
     SetLiked(bool),
     AddToPlaylist { uuid: String, title: String },
+    AddToNewPlaylist,
     PlayNext,
     AddToQueue,
     Share(ShareTarget),
@@ -6236,6 +6266,8 @@ struct TrackCtx<'a> {
     lrclib_shown: Option<u64>,
     /// The row's place in the open playlist, when it is one of the user's own (it can be taken out).
     remove_at: Option<usize>,
+    /// The list that the row is in, when it is open. Its songs are not offered to be added to it.
+    list: Option<&'a str>,
     in_queue: Option<InQueue>,
     /// In a list whose songs can move: which of the rows with this song it is.
     nth: Option<usize>,
@@ -6407,26 +6439,14 @@ fn track_menu(
         *action = Some((track.clone(), TrackAction::SetLiked(!liked)));
         ui.close_menu();
     }
-    ui.menu_button(item(icons::LIST_PLUS, "Add to playlist"), |ui| {
-        ui.set_min_width(200.0);
-        if ctx.playlists.is_empty() {
-            ui.label(RichText::new("No playlists of your own").color(look().text_dim));
-        }
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for pl in ctx.playlists {
-                if ui.button(ellipsize(&pl.title, 32)).clicked() {
-                    *action = Some((
-                        track.clone(),
-                        TrackAction::AddToPlaylist {
-                            uuid: pl.uuid.clone(),
-                            title: pl.title.clone(),
-                        },
-                    ));
-                    ui.close_menu();
-                }
-            }
-        });
-    });
+    let add_to = ui.menu_button(item(icons::LIST_PLUS, "Add to playlist"), |ui| add_to_playlist_menu(ui, ctx.playlists, ctx.list));
+    if let Some(chosen) = add_to.inner.flatten() {
+        let chosen = match chosen {
+            Chosen::New => TrackAction::AddToNewPlaylist,
+            Chosen::Existing { uuid, title } => TrackAction::AddToPlaylist { uuid, title },
+        };
+        *action = Some((track.clone(), chosen));
+    }
     if let Some(next) = ctx.next {
         if ui.button(item(icons::INTERSECT, "Transition to the next song…")).clicked() {
             *action = Some((track.clone(), TrackAction::EditTransition { next: Box::new(next.clone()) }));
@@ -6848,12 +6868,14 @@ fn takes_undo(ctx: &egui::Context) -> bool {
     is_pressed
 }
 
+const NAME_FIELD: &str = "create_name";
+
 /// The answer is whether the name was confirmed, and whether "Cancel" was clicked.
 fn playlist_name_dialog(ui: &mut egui::Ui, heading: &str, button: &str, text: &mut String) -> (bool, bool) {
     let resp = ui::above_buttons(ui, |ui| {
         ui.heading(heading);
         ui.add_space(8.0);
-        let resp = ui::glass_input(ui, egui::Id::new("create_name"), text, "Playlist name", f32::INFINITY, 1, 15.0);
+        let resp = ui::glass_input(ui, egui::Id::new(NAME_FIELD), text, "Playlist name", f32::INFINITY, 1, 15.0);
         if !resp.has_focus() && !resp.lost_focus() {
             resp.request_focus();
         }
@@ -7120,28 +7142,37 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
         *action = Some(PlAction::Play);
         ui.close_menu();
     }
-    let mut entry = |icon: &str, label: &str, chosen: PlAction| {
+    let entry = |ui: &mut egui::Ui, action: &mut Option<PlAction>, icon: &str, label: &str, chosen: PlAction| {
         if ui.button(format!("{icon}  {label}")).clicked() {
             *action = Some(chosen);
             ui.close_menu();
         }
     };
-    entry(icons::SHUFFLE, "Shuffle", PlAction::Shuffle);
-    entry(icons::PLUS, "Add to queue", PlAction::Queue);
-    entry(icons::FOLDER_OPEN, "Open", PlAction::Open);
+    entry(ui, action, icons::SHUFFLE, "Shuffle", PlAction::Shuffle);
+    entry(ui, action, icons::PLUS, "Add to queue", PlAction::Queue);
+    if !st.uuid.starts_with("artist:") {
+        let add_to = ui.menu_button(format!("{}  Add to playlist", icons::LIST_PLUS), |ui| add_to_playlist_menu(ui, st.playlists, Some(st.uuid)));
+        if let Some(chosen) = add_to.inner.flatten() {
+            *action = Some(match chosen {
+                Chosen::New => PlAction::AddToNew,
+                Chosen::Existing { uuid, title } => PlAction::AddTo(playlist_edit::Into::Existing { uuid, title }),
+            });
+        }
+    }
+    entry(ui, action, icons::FOLDER_OPEN, "Open", PlAction::Open);
     match st.mix {
-        Some(true) => entry(icons::VINYL_RECORD, "Turn Mix off", PlAction::Mix(false)),
-        Some(false) => entry(icons::VINYL_RECORD, "Turn Mix on", PlAction::Mix(true)),
+        Some(true) => entry(ui, action, icons::VINYL_RECORD, "Turn Mix off", PlAction::Mix(false)),
+        Some(false) => entry(ui, action, icons::VINYL_RECORD, "Turn Mix on", PlAction::Mix(true)),
         None => {}
     }
     match st.saved {
-        Some(true) => entry(icons::HEART, "Remove from library", PlAction::Save(false)),
-        Some(false) => entry(icons::HEART, "Add to library", PlAction::Save(true)),
+        Some(true) => entry(ui, action, icons::HEART, "Remove from library", PlAction::Save(false)),
+        Some(false) => entry(ui, action, icons::HEART, "Add to library", PlAction::Save(true)),
         None => {}
     }
     match st.download {
-        Some(true) => entry(icons::TRASH, "Remove download", PlAction::Download(false)),
-        Some(false) => entry(icons::DOWNLOAD_SIMPLE, "Download", PlAction::Download(true)),
+        Some(true) => entry(ui, action, icons::TRASH, "Remove download", PlAction::Download(false)),
+        Some(false) => entry(ui, action, icons::DOWNLOAD_SIMPLE, "Download", PlAction::Download(true)),
         None => {}
     }
     if st.shareable {
@@ -9525,7 +9556,7 @@ mod tests {
             .collect();
         let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
         let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
-        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, in_queue: None, nth: None, next: None, notes: None, rows: Rows::Text };
+        let row_ctx = TrackCtx { liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, list: None, in_queue: None, nth: None, next: None, notes: None, rows: Rows::Text };
         let ctx = egui::Context::default();
         ui::setup_fonts(&ctx);
         let draw = |offset: f32| {

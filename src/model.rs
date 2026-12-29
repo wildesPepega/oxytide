@@ -513,9 +513,25 @@ pub fn format_duration(secs: f64) -> String {
     format!("{m}:{s:02}")
 }
 
+/// How long a whole list lasts, in minutes and never none.
+pub fn total_length(seconds: u64) -> String {
+    let minutes = ((seconds + 30) / 60).max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_length_of_a_list_is_told_in_minutes() {
+        let told = [(0, "1 min"), (29, "1 min"), (90, "2 min"), (3569, "59 min"), (3570, "1 h"), (3600, "1 h"), (6720, "1 h 52 min"), (93_900, "26 h 5 min")];
+        assert_eq!(told.map(|(seconds, _)| total_length(seconds)), told.map(|(_, told)| told));
+    }
 
     #[test]
     fn builds_the_url_from_the_video_id() {
