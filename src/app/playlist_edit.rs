@@ -262,6 +262,34 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_is_still_loaded_is_told() {
+        for into in ["Evening", NEW] {
+            let mut test = albums();
+            opens_menu_of(&mut test, "Album 2");
+            choose(&mut test, into);
+            if into == NEW {
+                assert_eq!(message(&test), "");
+                choose(&mut test, "Create");
+            }
+            assert_eq!(message(&test), "Loading “Album 2”…", "{into}");
+            arrive(&mut test, vec![song(5)]);
+            assert_eq!(message(&test), if into == NEW { "Creating playlist…" } else { "Loading “Album 2”…" });
+        }
+    }
+
+    #[test]
+    fn a_deleted_playlist_gets_no_songs_that_were_on_their_way() {
+        let mut test = albums();
+        for into in ["Evening", "Morning"] {
+            opens_menu_of(&mut test, "Album 2");
+            choose(&mut test, into);
+        }
+        test.app.delete_playlist("Evening".into());
+        arrive(&mut test, vec![song(5)]);
+        assert_eq!(sent(&mut test), added("Morning", &[5]));
+    }
+
+    #[test]
     fn typing_replaces_the_name_of_the_list() {
         let mut test = albums();
         test.app.downloads.sign_in(1);
@@ -390,7 +418,7 @@ mod tests {
                 let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -500.0), modifiers: Modifiers::NONE };
                 test.frame(vec![Event::PointerMoved(window.to_pos2() / 2.0), wheel]);
                 let drawn = settled(&mut test);
-                let row = (3..=30).map(|n| format!("Song {n}")).find(|name| !drawn.texts(name).is_empty()).expect("a row in view");
+                let row = (3..=30).rev().map(|n| format!("Song {n}")).find(|name| !drawn.texts(name).is_empty()).expect("a row in view");
                 let drawn = opens_menu_of(&mut test, &row);
                 let is_seen = |drawn: &Drawn, text: &str| drawn.containing(text).last().is_some_and(|place| Rect::from_min_size(Pos2::ZERO, window).contains_rect(*place));
                 let at = drawn.containing(NEW).last().expect("the new one").center();

@@ -4426,7 +4426,11 @@ impl App {
             PlAction::Play | PlAction::Shuffle | PlAction::Queue | PlAction::Download(true) => self.with_tracks_of(pl, action),
             PlAction::AddTo(_) => {
                 if self.can_change_playlists() {
+                    let (uuid, title) = (pl.uuid.clone(), pl.title.clone());
                     self.with_tracks_of(pl, action);
+                    if self.pending.iter().any(|(waiting, action)| waiting.uuid == uuid && matches!(action, PlAction::AddTo(_))) {
+                        self.toast(format!("Loading “{title}”…"));
+                    }
                 }
             }
             PlAction::AddToNew => self.ask_for_new_playlist(pl.title.clone(), Songs::Of(pl)),
@@ -4673,6 +4677,7 @@ impl App {
     fn delete_playlist(&mut self, uuid: String) {
         self.playlists.retain(|p| p.uuid != uuid);
         self.take_pending(&uuid);
+        self.pending.retain(|(_, action)| !matches!(action, PlAction::AddTo(playlist_edit::Into::Existing { uuid: into, .. }) if *into == uuid));
         if self.open_playlist.as_ref().is_some_and(|o| o.uuid == uuid) {
             self.open_playlist = None;
         }
