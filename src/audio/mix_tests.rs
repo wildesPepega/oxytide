@@ -453,6 +453,29 @@ fn a_seek_well_before_a_mix_keeps_it() {
 }
 
 #[test]
+fn a_seek_keeps_a_mix_that_lies_in_the_last_second() {
+    // TIDAL tells whole seconds, so until its stream is there the song seems to end before the mix
+    let whole = 106.0 * 4096.0 / f64::from(RATE);
+    let echo = mix(Kind::Echo, 9.4);
+    assert!(whole > 9.4 && whole < 10.0);
+    for is_told_again in [false, true] {
+        let mut old = song(1, 9.8, level(0.5));
+        old.track.duration = 9;
+        let mut stage = Stage::with(old, song(2, 6.0, level(0.25)), Follow::Mix(echo));
+        assert_eq!(stage.next().follow, Follow::Mix(echo));
+        stage.ask(AudioCmd::Seek(3.0));
+        // the app does so in its next tick
+        if is_told_again {
+            stage.ask(AudioCmd::Refollow { track_id: 2, follow: Follow::Mix(echo) });
+        }
+        stage.tick();
+        assert_eq!(stage.next().follow, Follow::Mix(echo));
+        stage.play_until_started(2);
+        assert_eq!(stage.names(), ["started 1", "entered 2", "started 2"]);
+    }
+}
+
+#[test]
 fn a_seek_into_a_mix_or_shortly_before_it_leaves_it_out() {
     let whole = 87.0 * 4096.0 / f64::from(RATE);
     for kind in KINDS {

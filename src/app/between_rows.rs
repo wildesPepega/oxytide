@@ -34,8 +34,9 @@ pub(super) fn focused(ui: &Ui) -> Option<Rect> {
 }
 
 /// Comes after both rows, so that it lies on top of them. Without a transition of the user's own it is there only
-/// while one of the two is pointed at or has the keyboard. Answers whether it was clicked.
-pub(super) fn transition_button(ui: &Ui, rows: Rows, upper: &Row, lower: &Row, is_own: bool, focused: Option<Rect>) -> bool {
+/// while one of the two is pointed at or has the keyboard. `own`: whether the one of the user is played. Answers whether
+/// it was clicked.
+pub(super) fn transition_button(ui: &Ui, rows: Rows, upper: &Row, lower: &Row, own: Option<bool>, focused: Option<Rect>) -> bool {
     let from_left = match rows {
         Rows::Text => 24.0,
         Rows::Covers => 18.0,
@@ -46,7 +47,7 @@ pub(super) fn transition_button(ui: &Ui, rows: Rows, upper: &Row, lower: &Row, i
         return false;
     }
     let both = upper.rect.union(lower.rect);
-    if !is_own && !ui::is_pointed_at(ui, both) && !focused.is_some_and(|rect| both.contains(rect.center())) {
+    if own.is_none() && !ui::is_pointed_at(ui, both) && !focused.is_some_and(|rect| both.contains(rect.center())) {
         return false;
     }
     let l = look();
@@ -54,7 +55,7 @@ pub(super) fn transition_button(ui: &Ui, rows: Rows, upper: &Row, lower: &Row, i
     ui::pointer_on_hover(&resp);
     let disc = Rect::from_center_size(center, vec2(18.0, 18.0));
     let painter = ui.painter();
-    let (fill, ink, edge) = match (is_own, resp.hovered()) {
+    let (fill, ink, edge) = match (own == Some(true), resp.hovered()) {
         (true, _) => (l.accent, l.on_accent, l.accent),
         (false, true) => (l.text, l.background, l.text),
         (false, false) => (l.background, l.text, l.text),
@@ -63,7 +64,12 @@ pub(super) fn transition_button(ui: &Ui, rows: Rows, upper: &Row, lower: &Row, i
     ui::paint_icon(painter, center, icons::INTERSECT, 14.0, ink, ui::fill_family());
     ui::focus_ring(ui, &resp, l.pill(24.0));
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Transition from {} to {}", upper.song.title, lower.song.title)));
-    resp.on_hover_text(if is_own { "Your own transition between these two songs" } else { "Change the transition between these two songs" }).clicked()
+    let hint = match own {
+        Some(true) => "Your own transition between these two songs",
+        Some(false) => "Your own transition is not used: one of these songs has another length now",
+        None => "Change the transition between these two songs",
+    };
+    resp.on_hover_text(hint).clicked()
 }
 
 /// "111 · 6B" for a song of 111 beats a minute in B flat major, right of its artist, who ends at `left`. Without
@@ -187,6 +193,40 @@ mod tests {
         test.frame(vec![]);
         test.frame(vec![]);
         assert!(button(&test, 3, 4).is_none());
+    }
+
+    #[test]
+    fn a_transition_that_is_not_used_does_not_promise_one() {
+        let hint = |test: &mut TestApp| {
+            let place = button(test, 3, 4).expect("a button").center();
+            (0..20).for_each(|_| drop(point_at(test, place)));
+            let drawn = test.frame(vec![]);
+            let hints = ["Your own transition between these two songs", "Your own transition is not used: one of these songs has another length now"];
+            let fill = drawn.shapes.iter().rev().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.rect.size() == vec2(18.0, 18.0) && rect.rect.center().distance(place) < 1.0 => Some(rect.fill),
+                _ => None,
+            });
+            (hints.map(|hint| drawn.contains(hint)), fill == Some(look().accent))
+        };
+        let shape = |seconds: f64| Some(Shape { seconds, sound_from: 0.0, loud_from: 0.0, loud_to: 150.0, grid: None });
+        let mut test = list(12);
+        test.app.mixing.mixes().put(own(3, 4));
+        point_at(&mut test, Pos2::ZERO);
+        assert_eq!(hint(&mut test), ([true, false], true));
+        test.app.mixing.shape_arrived(4, shape(200.9));
+        assert_eq!(hint(&mut test), ([true, false], true));
+        test.app.mixing.shape_arrived(4, shape(203.0));
+        assert_eq!(hint(&mut test), ([false, true], false));
+        // it is still marked, so that it can be found
+        point_at(&mut test, Pos2::ZERO);
+        assert!(button(&test, 3, 4).is_some());
+
+        // before it was measured, what TIDAL tells counts
+        let mut test = list(12);
+        test.app.mixing.mixes().put(own(3, 4));
+        test.songs()[2].duration = 170;
+        point_at(&mut test, Pos2::ZERO);
+        assert_eq!(hint(&mut test), ([false, true], false));
     }
 
     #[test]

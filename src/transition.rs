@@ -4,7 +4,7 @@ pub mod edit;
 mod mix;
 pub mod own;
 
-pub use mix::{key_of, mix, sung, Side};
+pub use mix::{as_planned, key_of, mix, sung, Side};
 
 use serde::{Deserialize, Serialize};
 
@@ -203,6 +203,15 @@ pub struct Mix {
     /// Second of the new song with which it begins.
     pub enter: f64,
     pub tempo: Tempo,
+}
+
+impl Mix {
+    /// Whether it lies in songs of these lengths.
+    pub fn lies_in(&self, old_seconds: f64, new_seconds: f64) -> bool {
+        // some lengths are only known in whole seconds
+        let is_in = |song: f64, from: f64, lasts: f64| from < song && from + lasts <= song + 1.0;
+        is_in(old_seconds, self.leave, self.length) && is_in(new_seconds, self.enter, self.tempo.passed(self.length))
+    }
 }
 
 /// What the engine does at the end of the current song.

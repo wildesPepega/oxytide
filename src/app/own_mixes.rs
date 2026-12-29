@@ -7,7 +7,7 @@ use crate::envelope::LONGEST;
 use crate::model::{StreamInfo, Track};
 use crate::net::Cmd;
 use crate::transition::edit::{Deck, Draft};
-use crate::transition::own::{FirstBeat, Own};
+use crate::transition::own::{FirstBeat, Length, Mixes, Own};
 use crate::transition::Mix;
 
 const IN_A_JAM: &str = "Not during a jam.";
@@ -16,6 +16,7 @@ const ELSEWHERE: &str = "Another device is playing with this account.";
 const NOT_LOADED: &str = "This song could not be loaded.";
 const BUSY: &str = "Could not ask TIDAL for the songs. Please try again.";
 const NOT_KEPT: &str = "Transitions cannot be kept: mixes.json cannot be read.";
+const NOT_WRITTEN: &str = "Your transitions could not be saved. Oxytide tries again with your next change and when it closes.";
 const TRANSITION_REFUSED: &str = "This transition cannot be kept.";
 const FIRST_BEAT_REFUSED: &str = "This first beat cannot be kept.";
 
@@ -76,12 +77,19 @@ impl App {
         }
     }
 
+    /// Once in each tick.
+    pub(super) fn tell_if_not_written(&mut self) {
+        if self.mixing.mixes.as_ref().is_some_and(Mixes::has_new_trouble) {
+            self.toast(NOT_WRITTEN.into());
+        }
+    }
+
     fn keep_transition(&mut self, editor: &MixEditor) {
         // without both shapes nothing can have been changed
         let Some((draft, [old_seconds, new_seconds])) = editor.draft().zip(editor.seconds()) else { return };
         let (list, old, new) = (editor.list.as_str(), editor.old.id, editor.new.id);
         let mixes = self.mixing.mixes();
-        let before = mixes.get(list, old, new).filter(|own| own.fits(old_seconds, new_seconds)).map(Draft::from);
+        let before = mixes.get(list, old, new).filter(|own| own.fits(Length::Measured(old_seconds), Length::Measured(new_seconds))).map(Draft::from);
         let is_taken = if before == Some(draft) {
             true
         } else if draft.is_auto {
@@ -162,7 +170,8 @@ impl App {
     fn listen(&mut self) {
         let Some((editor, draft)) = self.mix_editor.as_ref().and_then(|editor| Some((editor, editor.draft()?))) else { return };
         let songs = [editor.old.clone(), editor.new.clone()];
-        if let Some(why) = self.why_silent(songs.each_ref()) {
+        let why_alone = editor.left_alone().map(|alone| alone.why);
+        if let Some(why) = why_alone.or_else(|| self.why_silent(songs.each_ref())) {
             self.toast(why.into());
             return;
         }
@@ -213,7 +222,7 @@ impl App {
         let Some(listening) = &self.listening else { return };
         let is_taken = self.is_elsewhere && self.why_silent(listening.songs.each_ref()) == Some(ELSEWHERE);
         let is_jam = self.jam.is_some();
-        let shown = self.mix_editor.as_ref().and_then(MixEditor::draft).map(|draft| draft.mix);
+        let shown = self.mix_editor.as_ref().filter(|editor| editor.left_alone().is_none()).and_then(MixEditor::draft).map(|draft| draft.mix);
         let Some(listening) = &mut self.listening else { return };
         match &mut listening.stage {
             Stage::Ends { .. } => {}

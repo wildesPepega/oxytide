@@ -9,6 +9,7 @@ use eframe::egui::{
     Pos2, Rangef, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, Vec2,
 };
 
+use super::mixing::LeftAlone;
 use super::pieces::timeline::{strip, Inks, BAND};
 use super::settings_kit::note;
 use super::App;
@@ -18,7 +19,7 @@ use crate::model::{format_duration, Track};
 use crate::theme::{color, look};
 use crate::timeline::share_of_way;
 use crate::transition::edit::{camelot, Deck, Draft, Lane, Pair, Refused, LENGTHS};
-use crate::transition::own::Own;
+use crate::transition::own::{Length, Own};
 use crate::transition::{key_of, Curve, Kind, Mix, Side, Tempo};
 use crate::ui::{self, icons};
 
@@ -65,6 +66,8 @@ const HOW_TO_TOUCH: &str = "Drag a point to change a curve. Tap a line twice to 
 const FULL_LINE: &str = "six points at most";
 const NO_CURVES: &str = "An echo is a cut, there is nothing to shape.";
 const NO_LENGTH: &str = "An echo is a cut, it has no length.";
+const CHOOSE_TO_SHAPE: &str = "Choose a kind to shape a transition.";
+const CHOOSE_FIRST: &str = "Choose a kind first, then a length.";
 const NOTE: &str = "Kept on this computer. TIDAL has no place for transitions, so others do not hear them.";
 const WAITING: &str = "Finding the beat of both songs…";
 const OTHER_LENGTH: &str = "One of these songs has another length now, so your transition is not used any more.";
@@ -119,6 +122,8 @@ struct Known {
     keys: [Option<(u8, bool)>; 2],
     sung: [Vec<(f64, f64)>; 2],
     fallback: f32,
+    /// What these songs get as long as the user chooses nothing, if Oxytide makes no transition for them.
+    alone: Option<LeftAlone>,
     news: (u64, u64),
 }
 
@@ -333,6 +338,20 @@ impl MixEditor {
         self.draft
     }
 
+    /// The draft is not what is played: these songs get no transition unless the user chooses one.
+    pub(super) fn left_alone(&self) -> Option<LeftAlone> {
+        self.known.as_ref()?.alone.filter(|_| self.draft.is_some_and(|draft| draft.is_auto))
+    }
+
+    /// Why there is nothing to shape.
+    fn why_no_curves(&self) -> Option<&'static str> {
+        if self.left_alone().is_some() {
+            Some(CHOOSE_TO_SHAPE)
+        } else {
+            self.draft.filter(|draft| draft.mix.length <= 0.0).map(|_| NO_CURVES)
+        }
+    }
+
     /// The lengths of both songs.
     pub fn seconds(&self) -> Option<[f64; 2]> {
         self.known.as_ref().map(|known| known.shapes.map(|shape| shape.seconds))
@@ -414,7 +433,8 @@ impl MixEditor {
     /// `false`: the transition that was kept is for songs of other lengths.
     fn learn(&mut self, known: Known) -> bool {
         let kept = self.kept.take();
-        let fitting = kept.as_ref().filter(|own| own.fits(known.shapes[0].seconds, known.shapes[1].seconds));
+        let [old, new] = known.shapes.map(|shape| Length::Measured(shape.seconds));
+        let fitting = kept.as_ref().filter(|own| own.fits(old, new));
         let is_fitting = kept.is_some() == fitting.is_some();
         // what was changed by hand stays
         if self.draft.is_none_or(|draft| draft.is_auto) {
@@ -445,7 +465,7 @@ impl MixEditor {
             for text in [key, tempo.map(|tempo| format!("{tempo:.0} BPM"))].into_iter().flatten() {
                 ui.add(egui::Label::new(ui::strong(RichText::new(text).size(13.0).color(l.text))).extend());
             }
-            if let Some(draft) = self.draft.filter(|_| size.x > 620.0) {
+            if let Some(draft) = self.draft.filter(|_| size.x > 620.0 && self.left_alone().is_none()) {
                 let place = match deck {
                     Deck::Old => format!("until {}", format_duration(draft.anchor(Deck::Old))),
                     Deck::New => format!("from {}", format_duration(draft.mix.enter)),
@@ -475,14 +495,19 @@ impl MixEditor {
         let l = look();
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0 * height + SEAM), Sense::hover());
         let lanes = [rect.with_max_y(rect.top() + height), rect.with_min_y(rect.bottom() - height)];
+        let alone = self.left_alone();
+        let grip = if alone.is_some() { 0.0 } else { GRIP };
         // each where its song is alone
-        let ends = [lanes[0].with_max_x(rect.left() + GRIP), lanes[1].with_min_x(rect.right() - GRIP)];
+        let ends = [lanes[0].with_max_x(rect.left() + grip), lanes[1].with_min_x(rect.right() - grip)];
         let half_seam = vec2(0.0, SEAM / 2.0);
         let mut lit = [false; 2];
         for ((deck, lane), lit) in DECKS.into_iter().zip(lanes).zip(&mut lit) {
-            let resp = ui.interact(lane, self.wave_id(deck), if self.draft.is_some() { Sense::drag() } else { Sense::hover() });
-            self.move_song(ui, deck, &resp);
-            *lit = resp.has_focus() || resp.hovered() || resp.dragged();
+            let can_move = self.draft.is_some() && alone.is_none();
+            let resp = ui.interact(lane, self.wave_id(deck), if can_move { Sense::drag() } else { Sense::hover() });
+            if can_move {
+                self.move_song(ui, deck, &resp);
+                *lit = resp.has_focus() || resp.hovered() || resp.dragged();
+            }
         }
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let corners = l.round(8.0);
@@ -498,7 +523,8 @@ impl MixEditor {
             return;
         };
 
-        let goal = View::of(&draft.mix, known.beat(), rect.width());
+        let mix = alone.map_or(draft.mix, |alone| alone.heard);
+        let goal = View::of(&mix, known.beat(), rect.width());
         let is_free = self.drag.as_ref().is_some_and(|drag| matches!(drag.grab, Grab::Song { .. })) && ui.input(|input| input.modifiers.alt);
         let share = share_of_way(if is_free { FOLLOW } else { GLIDE }, ui::glide_time(ui.ctx()));
         let view = self.shown.get_or_insert(goal);
@@ -511,8 +537,9 @@ impl MixEditor {
         let at = |heard: f64| rect.left() + view.x_of(heard) as f32;
         let overlap = Rangef::new(at(0.0), at(view.length));
         painter.rect_filled(Rect::from_x_y_ranges(overlap, rect.y_range()), 0.0, l.accent.gamma_multiply(0.13));
+        let volumes = [mix.old.volume, mix.new.volume];
         for (i, (deck, id)) in DECKS.into_iter().zip([self.old.id, self.new.id]).enumerate() {
-            let wave = Wave { deck, view: &view, shape: &known.shapes[i], volume: draft.curve(deck, Lane::Volume), envelope: envelopes.get(id) };
+            let wave = Wave { deck, view: &view, shape: &known.shapes[i], volume: volumes[i], envelope: envelopes.get(id) };
             wave.paint(&painter, lanes[i], ends[i], inks[i], lit[i], pixel);
         }
         let mut edges = Mesh::default();
@@ -527,6 +554,9 @@ impl MixEditor {
             ui::repaint_in(ui.ctx(), Duration::ZERO);
         }
         painter.add(edges);
+        if alone.is_some() {
+            return;
+        }
         for ((end, is_lit), seam) in ends.into_iter().zip(lit).zip([half_seam, -half_seam]) {
             let (fill, ink) = if is_lit { (l.accent, l.on_accent) } else { (color::lerp_color(l.panel_solid, l.accent, 0.34), l.text) };
             painter.rect_filled(end.union(end.translate(seam)), 0.0, l.panel_solid);
@@ -596,12 +626,14 @@ impl MixEditor {
         let state = self.known.as_ref().zip(self.draft);
         let refused = KINDS.map(|(_, kind)| state.as_ref().zip(kind).and_then(|((known, draft), kind)| draft.may(&known.pair(), kind).err()));
         let is_cut = self.draft.is_some_and(|draft| draft.mix.length <= 0.0);
-        let has_room = LENGTHS.map(|bars| !is_cut && state.as_ref().is_some_and(|(known, draft)| draft.may_last(&known.pair(), bars)));
+        let alone = self.left_alone();
+        let has_length = !is_cut && alone.is_none();
+        let has_room = LENGTHS.map(|bars| has_length && state.as_ref().is_some_and(|(known, draft)| draft.may_last(&known.pair(), bars)));
         let draft = self.draft;
         let kind = draft.and_then(|draft| if draft.is_auto { Some(0) } else { KINDS.iter().position(|(_, kind)| *kind == Some(draft.mix.kind)) });
         // a crossfade that was changed by hand is a Fade without its beats
         let kind = kind.or(draft.map(|_| 1));
-        let bars = draft.and_then(|draft| LENGTHS.iter().position(|bars| *bars == draft.bars)).filter(|_| !is_cut);
+        let bars = draft.and_then(|draft| LENGTHS.iter().position(|bars| *bars == draft.bars)).filter(|_| has_length);
         let (labels, lengths) = (KINDS.map(|(label, _)| label), ["2", "4", "8", "16"]);
 
         let caption = |ui: &mut Ui, text: &str| ui.add(egui::Label::new(RichText::new(text).size(14.0).color(l.text_dim)).extend());
@@ -655,6 +687,8 @@ impl MixEditor {
         }
 
         let Some(draft) = self.draft else { return };
+        let why_alone = self.known.as_ref().and_then(|known| known.alone).map(|alone| alone.why);
+        let auto = || why_alone.map_or_else(|| of_auto(&draft), str::to_owned);
         let find = |is_it: fn(&Response) -> bool| {
             let kind = kinds.iter().position(is_it).map(|at| (false, at));
             kind.or_else(|| Some((true, rooms.iter().position(is_it)?)))
@@ -664,10 +698,11 @@ impl MixEditor {
             Some((false, at)) => match (refused[at], KINDS[at].1) {
                 (Some(refused), _) => why_not(refused, labels[at]),
                 (None, Some(kind)) => about(kind).to_owned(),
-                (None, None) => of_auto(&draft),
+                (None, None) => auto(),
             },
+            Some((true, _)) if alone.is_some() => CHOOSE_FIRST.to_owned(),
             Some((true, at)) if !has_room[at] => if is_cut { NO_LENGTH.to_owned() } else { why_not(Refused::NoRoom, "") },
-            _ if draft.is_auto => of_auto(&draft),
+            _ if draft.is_auto => auto(),
             _ if draft.has_own_curves => format!("{} with curves of your own.", labels[kind.unwrap_or(1)]),
             _ => about(draft.mix.kind).to_owned(),
         };
@@ -684,8 +719,8 @@ impl MixEditor {
     fn panes(&mut self, ui: &mut Ui, height: f32, inks: [Color32; 2]) {
         const GAP: f32 = 16.0;
         let l = look();
-        let is_cut = self.draft.is_some_and(|draft| draft.mix.length <= 0.0);
-        let is_on = self.draft.is_some() && !is_cut;
+        let nothing = self.why_no_curves();
+        let is_on = self.draft.is_some() && nothing.is_none();
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0 + height), Sense::hover());
         let width = (rect.width() - 2.0 * GAP) / 3.0;
         let mut pointed = None;
@@ -696,7 +731,7 @@ impl MixEditor {
             let title = line(ui.painter(), label, FontId::proportional(14.0), l.text.gamma_multiply(is_dim), width);
             let beside = area.right() - left - title.size().x - 10.0;
             ui.painter().galley(pos2(left, rect.top()), title, l.text);
-            if !is_cut {
+            if nothing.is_none() {
                 ui.painter().rect_filled(area, l.round(8.0), band().gamma_multiply(is_dim));
             }
             let sense = if is_on { Sense::CLICK | Sense::DRAG } else { Sense::hover() };
@@ -717,9 +752,9 @@ impl MixEditor {
                 ui::repaint_in(ui.ctx(), Duration::ZERO);
             }
         }
-        if is_cut {
+        if let Some(why) = nothing {
             let area = rect.with_min_y(rect.top() + 24.0);
-            let text = ui.painter().layout(NO_CURVES.to_owned(), FontId::proportional(14.0), l.text_dim, area.width());
+            let text = ui.painter().layout(why.to_owned(), FontId::proportional(14.0), l.text_dim, area.width());
             ui.painter().rect_filled(area, l.round(8.0), band().gamma_multiply(0.5));
             ui.painter().galley(area.center() - text.size() / 2.0, text, l.text_dim);
         }
@@ -825,8 +860,9 @@ impl MixEditor {
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (icon, label) = if self.heard.is_some() { (icons::STOP, "Stop") } else { (icons::PLAY, "Listen") };
-            let resp = button(ui, self.heard.is_some() || self.draft.is_some() && self.silence.is_none(), icon, label, true, self.listen());
-            if let Some(why) = self.silence {
+            let why_off = self.left_alone().map(|alone| alone.why).or(self.silence);
+            let resp = button(ui, self.heard.is_some() || self.draft.is_some() && why_off.is_none(), icon, label, true, self.listen());
+            if let Some(why) = why_off {
                 resp.on_disabled_hover_text(why);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -856,7 +892,12 @@ impl MixEditor {
         if self.song_line(ui, Deck::New, inks[1]) {
             first_beat = Some(EditorAsk::FirstBeat(Deck::New));
         }
-        note(ui, HOW_TO_MOVE);
+        // hints that do not apply keep their room, or the window would jump
+        let hint = |ui: &mut Ui, applies: bool, text: &str| {
+            let place = egui::UiBuilder::new();
+            ui.scope_builder(if applies { place } else { place.invisible() }, |ui| note(ui, text));
+        };
+        hint(ui, self.left_alone().is_none(), HOW_TO_MOVE);
         ui.add_space(if is_low { 4.0 } else { 12.0 });
         ui.scope(|ui| self.choices(ui));
         ui.add_space(if is_low { 4.0 } else { 12.0 });
@@ -868,11 +909,8 @@ impl MixEditor {
         }
         if !is_low || self.shows_curves {
             self.panes(ui, if height < 600.0 { 72.0 } else { 104.0 }, inks);
-            // its room stays, or the window would jump
-            let is_cut = self.draft.is_some_and(|draft| draft.mix.length <= 0.0);
             let how = if ui.input(|input| input.has_touch_screen()) { HOW_TO_TOUCH } else { HOW_TO_SHAPE };
-            let hint = egui::UiBuilder::new();
-            ui.scope_builder(if is_cut { hint.invisible() } else { hint }, |ui| note(ui, how));
+            hint(ui, self.why_no_curves().is_none(), how);
             ui.add_space(8.0);
         }
         note(ui, NOTE);
@@ -1024,7 +1062,9 @@ impl App {
         }
         let keys = songs.map(|song| key_of(song.key.as_deref(), song.key_scale.as_deref()));
         let sung = songs.map(|song| self.sung(song));
-        if !editor.learn(Known { shapes: [old, new], keys, sung, fallback: self.cfg.crossfade_secs, news }) {
+        let shapes = [old, new];
+        let alone = self.left_alone(songs[0], songs[1], &shapes);
+        if !editor.learn(Known { shapes, keys, sung, fallback: self.cfg.crossfade_secs, alone, news }) {
             self.toast(OTHER_LENGTH.into());
         }
     }

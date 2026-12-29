@@ -689,12 +689,11 @@ impl Engine {
             _ => f64::from(cur.fade),
         };
         let alone_from = cur.begin + cur.tempo.passed(lasts);
-        // some lengths are only known in whole seconds
-        let is_in = |song: f64, from: f64, lasts: f64| from < song && from + lasts <= song + 1.0;
+        // until its stream is there the current song seems to end up to a second too early
+        let ends = cur.feed.status.ready().map_or(f64::INFINITY, |ready| ready.duration);
         let is_sound = [mix.leave, mix.length, mix.enter, f64::from(mix.takeover)].iter().all(|number| number.is_finite() && *number >= 0.0);
         is_sound
-            && is_in(cur.duration(), mix.leave, mix.length)
-            && is_in(duration, mix.enter, mix.tempo.passed(mix.length))
+            && mix.lies_in(ends, duration)
             && alone_from.max(cur.begin + JUMP) < mix.leave
             && self.place(cur) - mix.leave <= self.patience(mix)
     }

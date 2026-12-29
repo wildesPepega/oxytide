@@ -13,8 +13,8 @@ use crate::config::StreamQuality;
 use crate::model::{CreditGroup, Lyrics, Track};
 use crate::net::Cmd;
 use crate::transition::edit::with_first;
-use crate::transition::own::Mixes;
-use crate::transition::{key_of, mix, plan, sung, Follow, Mix, Side, Transition, TransitionMode};
+use crate::transition::own::{Length, Mixes, Own};
+use crate::transition::{as_planned, key_of, mix, plan, sung, Follow, Mix, Side, Transition, TransitionMode};
 
 /// Seconds of a song below which the choice has too little to go by.
 const LEAST: f64 = 60.0;
@@ -56,10 +56,45 @@ pub struct Mixing {
 /// What the rows of a mixed list show beside the songs.
 #[derive(Default)]
 pub(super) struct ListNotes {
-    /// The songs of the user's own transitions, the old one first.
-    pub own: HashSet<(u64, u64)>,
+    /// The user's own transitions by their songs, the old one first.
+    pub own: HashMap<(u64, u64), Own>,
     /// Beats a minute, as far as they were measured.
     pub tempos: HashMap<u64, f64>,
+}
+
+/// Why Oxytide makes no transition between two songs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Unmixed {
+    Album,
+    Short,
+}
+
+impl Unmixed {
+    /// The rule for what is played and for what the editor shows.
+    fn of(old: &Track, new: &Track, shapes: [Option<&Shape>; 2]) -> Option<Self> {
+        if follows_on_album(old, new) {
+            Some(Self::Album)
+        } else if shapes.into_iter().flatten().any(|shape| shape.seconds < LEAST) {
+            Some(Self::Short)
+        } else {
+            None
+        }
+    }
+
+    fn follow(self) -> Follow {
+        match self {
+            Self::Album => Follow::Gapless,
+            Self::Short => Follow::AsSet,
+        }
+    }
+}
+
+/// What two songs get that Oxytide makes no transition for.
+#[derive(Clone, Copy)]
+pub(super) struct LeftAlone {
+    pub why: &'static str,
+    /// What is heard, in the form of a mix.
+    pub heard: Mix,
 }
 
 #[derive(Clone, Copy)]
@@ -154,11 +189,20 @@ impl Mixing {
         if let Some((_, notes)) = self.notes.as_ref().filter(|((of_news, of_revision, of), _)| (*of_news, *of_revision) == (news, revision) && of == list) {
             return Arc::clone(notes);
         }
-        let own = self.mixes.as_ref().map_or_default(|mixes| mixes.pairs(list).collect());
+        let own = self.mixes.as_ref().map_or_default(|mixes| mixes.of_list(list).map(|own| ((own.old, own.new), own.clone())).collect());
         let tempos = self.shapes.as_ref().map_or_default(|shapes| shapes.tempos().collect());
         let notes = Arc::new(ListNotes { own, tempos });
         self.notes = Some(((news, revision, list.to_owned()), Arc::clone(&notes)));
         notes
+    }
+
+    /// Whether a transition of the user's own is played between its songs.
+    pub(super) fn uses(&self, own: &Own, old: &Track, new: &Track) -> bool {
+        let length = |song: &Track| {
+            let measured = self.shapes.as_ref().and_then(|shapes| shapes.get(song.id));
+            measured.map_or_else(|| Length::Told(song.duration.into()), |shape| Length::Measured(shape.seconds))
+        };
+        own.fits(length(old), length(new))
     }
 
     /// The song was analysed in vain.
@@ -360,17 +404,24 @@ impl App {
         is_playlist && (self.cfg.transition().mode == TransitionMode::Mix || self.cfg.mixes(uuid))
     }
 
-    /// The length of a song as far as it is known: measured, or else as TIDAL tells it.
-    pub(super) fn seconds_of(&self, song: &Track) -> f64 {
-        let measured = self.mixing.shapes.as_ref().and_then(|shapes| shapes.get(song.id)).map(|shape| shape.seconds);
-        measured.unwrap_or(song.duration.into())
-    }
-
     /// What the user has made for these two songs in the list that plays.
     fn own_mix(&self, old: &Track, new: &Track) -> Option<Mix> {
         let list = self.list_key(self.playing_from.as_ref()?);
         let own = self.mixing.mixes.as_ref()?.get(&list, old.id, new.id)?;
-        own.fits(self.seconds_of(old), self.seconds_of(new)).then_some(own.mix)
+        self.mixing.uses(own, old, new).then_some(own.mix)
+    }
+
+    /// `None`: Oxytide makes a transition for these songs in a mixed list.
+    pub(super) fn left_alone(&self, old: &Track, new: &Track, shapes: &[Shape; 2]) -> Option<LeftAlone> {
+        let unmixed = Unmixed::of(old, new, shapes.each_ref().map(Some))?;
+        let mode = if unmixed.follow() == Follow::Gapless { TransitionMode::Off } else { TransitionMode::Mix };
+        let plan = plan(Transition { mode, seconds: self.cfg.crossfade_secs }, shapes[0].seconds);
+        let why = match unmixed {
+            Unmixed::Album => "These songs follow each other on the album, so they play without a gap.",
+            Unmixed::Short if plan.fade > 0.0 => "One of these songs is shorter than a minute, so they get the crossfade from the settings.",
+            Unmixed::Short => "One of these songs is shorter than a minute, so they play without a gap.",
+        };
+        Some(LeftAlone { why, heard: as_planned(plan) })
     }
 
     fn follow(&self) -> Follow {
@@ -392,10 +443,12 @@ impl App {
         if let Some(mix) = self.own_mix(old, new) {
             return Choice { follow: if self.has_its_tempo(&mix) { Follow::Mix(mix) } else { Follow::AsSet }, is_own: true };
         }
-        if follows_on_album(old, new) {
-            return Follow::Gapless.into();
+        let shapes = [old, new].map(|song| self.mixing.shape(song.id));
+        if let Some(unmixed) = Unmixed::of(old, new, shapes.each_ref().map(Option::as_ref)) {
+            return unmixed.follow().into();
         }
-        self.mixed(old, new).map_or(Follow::AsSet, Follow::Mix).into()
+        let [Some(old_shape), Some(new_shape)] = &shapes else { return Follow::AsSet.into() };
+        self.mixed((old, old_shape), (new, new_shape)).map_or(Follow::AsSet, Follow::Mix).into()
     }
 
     /// Whether the current song runs at its own tempo when `mix` begins. A transition counts on that.
@@ -403,15 +456,11 @@ impl App {
         self.mixing.came_in.is_none_or(|came| mix.leave >= came.enter + came.tempo.passed(came.tempo.hold + came.tempo.glide))
     }
 
-    fn mixed(&self, old: &Track, new: &Track) -> Option<Mix> {
-        let [old_shape, new_shape] = [self.mixing.shape(old.id)?, self.mixing.shape(new.id)?];
-        if old_shape.seconds.min(new_shape.seconds) < LEAST {
-            return None;
-        }
+    fn mixed(&self, (old, old_shape): (&Track, &Shape), (new, new_shape): (&Track, &Shape)) -> Option<Mix> {
         let [old_sung, new_sung] = [old, new].map(|song| self.sung(song));
         let key = |song: &Track| key_of(song.key.as_deref(), song.key_scale.as_deref());
-        let old = Side { shape: &old_shape, key: key(old), sung: &old_sung };
-        let new = Side { shape: &new_shape, key: key(new), sung: &new_sung };
+        let old = Side { shape: old_shape, key: key(old), sung: &old_sung };
+        let new = Side { shape: new_shape, key: key(new), sung: &new_sung };
         Some(mix(old, new, self.cfg.crossfade_secs)).filter(|mix| self.has_its_tempo(mix))
     }
 

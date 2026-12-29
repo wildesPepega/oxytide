@@ -39,10 +39,26 @@ pub struct Own {
     pub mix: Mix,
 }
 
+/// The length of a song (s).
+#[derive(Clone, Copy)]
+pub enum Length {
+    Measured(f64),
+    /// By TIDAL, in whole seconds.
+    Told(f64),
+}
+
+impl Length {
+    /// Before which second everything has to be. The end of a song that was not measured is only found when it plays.
+    fn end(self) -> f64 {
+        if let Self::Measured(seconds) = self { seconds } else { f64::INFINITY }
+    }
+}
+
 impl Own {
-    /// Whether it is for songs of these lengths.
-    pub fn fits(&self, old_seconds: f64, new_seconds: f64) -> bool {
-        (self.old_seconds - old_seconds).abs() <= SAME_LENGTH && (self.new_seconds - new_seconds).abs() <= SAME_LENGTH
+    /// Whether it is for songs of these lengths, and lies in them.
+    pub fn fits(&self, old: Length, new: Length) -> bool {
+        let is_same = |before: f64, (Length::Measured(now) | Length::Told(now)): Length| (before - now).abs() <= SAME_LENGTH;
+        is_same(self.old_seconds, old) && is_same(self.new_seconds, new) && self.mix.lies_in(old.end(), new.end())
     }
 
     fn is_for(&self, list: &str, old: u64, new: u64) -> bool {
@@ -179,6 +195,26 @@ struct Outbox {
     is_writing: bool,
     /// The revision that is in the file.
     written: u64,
+    trouble: Trouble,
+}
+
+/// Whether the last write failed, and whether somebody has asked about that.
+#[derive(Default, PartialEq)]
+enum Trouble {
+    #[default]
+    None,
+    New,
+    Known,
+}
+
+impl Outbox {
+    fn note(&mut self, revision: u64, is_written: bool) {
+        if is_written {
+            (self.written, self.trouble) = (revision, Trouble::None);
+        } else if self.trouble == Trouble::None {
+            self.trouble = Trouble::New;
+        }
+    }
 }
 
 fn lock(outbox: &Mutex<Outbox>) -> MutexGuard<'_, Outbox> {
@@ -194,8 +230,10 @@ fn drain(outbox: &Mutex<Outbox>, write: impl Fn(&[u8]) -> bool) {
             return;
         };
         drop(shared);
-        if write(&bytes) {
-            lock(outbox).written = revision;
+        let is_written = write(&bytes);
+        lock(outbox).note(revision, is_written);
+        if !is_written {
+            crate::wake::wake();
         }
     }
 }
@@ -256,9 +294,9 @@ impl Mixes {
         self.transitions.iter().filter_map(|entry| entry.used.as_ref()).find(|own| own.is_for(list, old, new))
     }
 
-    /// The old and the new song of every transition of that list.
-    pub fn pairs<'a>(&'a self, list: &'a str) -> impl Iterator<Item = (u64, u64)> + 'a {
-        self.transitions.iter().filter_map(|entry| entry.used.as_ref()).filter(move |own| own.list == list).map(|own| (own.old, own.new))
+    /// Every transition of that list.
+    pub fn of_list<'a>(&'a self, list: &'a str) -> impl Iterator<Item = &'a Own> {
+        self.transitions.iter().filter_map(|entry| entry.used.as_ref()).filter(move |own| own.list == list)
     }
 
     /// `false`: refused, because it would not be read again. What is there stays.
@@ -327,7 +365,9 @@ impl Mixes {
         match std::thread::Builder::new().name("oxytide-mixes".into()).spawn(move || drain(&shared, |bytes| write(&path, bytes))) {
             Ok(writer) => self.writer = Some(writer),
             Err(e) => {
-                lock(&self.outbox).is_writing = false;
+                let mut outbox = lock(&self.outbox);
+                outbox.is_writing = false;
+                outbox.note(self.revision, false);
                 log::warn!("the transitions are not written: {e}");
             }
         }
@@ -339,10 +379,19 @@ impl Mixes {
             let _ = writer.join();
         }
         if let Some((path, bytes)) = self.unwritten() {
-            if write_file(&path, &bytes) {
-                lock(&self.outbox).written = self.revision;
-            }
+            let is_written = write_file(&path, &bytes);
+            lock(&self.outbox).note(self.revision, is_written);
         }
+    }
+
+    /// Whether a write has failed. Says so once until one succeeds again.
+    pub fn has_new_trouble(&self) -> bool {
+        let mut outbox = lock(&self.outbox);
+        let is_new = outbox.trouble == Trouble::New;
+        if is_new {
+            outbox.trouble = Trouble::Known;
+        }
+        is_new
     }
 
     fn unwritten(&self) -> Option<(PathBuf, Vec<u8>)> {
@@ -755,7 +804,8 @@ mod tests {
     fn a_transition_fits_songs_of_about_the_same_length() {
         let own = own("a", 1, 2, Kind::Blend);
         for (old, new, fits) in [(240.0, 200.0, true), (240.9, 200.0, true), (238.5, 201.5, true), (243.0, 200.0, false), (240.0, 198.0, false)] {
-            assert_eq!(own.fits(old, new), fits, "{old} {new}");
+            assert_eq!(own.fits(Length::Measured(old), Length::Measured(new)), fits, "{old} {new}");
+            assert_eq!(own.fits(Length::Told(old), Length::Told(new)), fits, "{old} {new}");
         }
     }
 

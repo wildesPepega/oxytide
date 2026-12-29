@@ -3493,6 +3493,7 @@ impl App {
         }
         self.load_waveforms();
         self.plan_transition();
+        self.tell_if_not_written();
         self.choose_lyrics();
         self.tell_lyrics();
         self.maybe_save();
@@ -4740,8 +4741,8 @@ impl App {
             let resp = track_row(ui, &self.textures, pos + 1, track, is_current, &mut want, &ctx, &mut menu_action);
             let row = between_rows::Row { song: track, nth: *nth, rect: resp.rect };
             if let Some((notes, above)) = editable.zip(above.replace(row)).filter(|(_, above)| above.song.id != track.id) {
-                let is_own = notes.own.contains(&(above.song.id, track.id));
-                if between_rows::transition_button(ui, self.rows, &above, &row, is_own, focused) {
+                let own = notes.own.get(&(above.song.id, track.id)).map(|own| self.mixing.uses(own, above.song, track));
+                if between_rows::transition_button(ui, self.rows, &above, &row, own, focused) {
                     menu_action = Some((above.song.clone(), TrackAction::EditTransition { next: Box::new(track.clone()) }));
                 }
             }

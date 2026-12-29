@@ -1,6 +1,6 @@
 //! Which transition two songs get, where it lies and how it sounds.
 
-use super::{Curve, Kind, Mix, Repeat, Tempo, Voice};
+use super::{Curve, Kind, Mix, Plan, Repeat, Tempo, Voice};
 use crate::beat::{Grid, Shape, HAS_BEAT, STEADY};
 use crate::lyrics::Line;
 
@@ -99,6 +99,11 @@ pub(super) fn of_kind(kind: Kind, Place { leave, length, enter }: Place, beat: f
         }
     }
     mix
+}
+
+/// What is heard of two songs that follow each other as `plan` says, in the form of a mix.
+pub fn as_planned(plan: Plan) -> Mix {
+    of_kind(Kind::Crossfade, Place { leave: plan.start_at, length: plan.fade.into(), enter: 0.0 }, BEAT, Tempo::SAME)
 }
 
 /// How fast the new song runs with its beats on those of the old one, half and double counted. Without a speed that fits:

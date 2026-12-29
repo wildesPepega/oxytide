@@ -611,6 +611,169 @@ fn a_transition_counts_only_in_its_list() {
     assert!(told.len() == 1 && told[0] != Follow::Mix(mix));
 }
 
+/// What the engine is told when `new` follows on `old` in "Morning".
+fn follows(desk: &mut Desk, old: &Track, new: &Track) -> Follow {
+    let app = &mut desk.test.app;
+    (app.queue, app.queue_index, app.current, app.playing_from) = (vec![old.clone(), new.clone()], 0, Some(old.clone()), Some("Morning".into()));
+    (app.preload, app.position) = (None, 100.0);
+    desk.frame();
+    desk.asked.try_iter().for_each(drop);
+    desk.answer(Ev::Stream { track_id: new.id, info: StreamInfo::default(), preload: true });
+    let told = desk.asked.try_iter().find_map(|cmd| if let AudioCmd::Preload { follow, .. } = cmd { Some(follow) } else { None });
+    told.expect("the engine gets the next song")
+}
+
+#[test]
+fn the_automatic_transition_is_what_the_list_plays() {
+    type Case = (&'static str, fn(&mut [Track; 2], &mut [Shape; 2]), f32, Option<(&'static str, Follow)>);
+    let on_album: fn(&mut [Track; 2], &mut [Shape; 2]) = |songs, _| {
+        for (song, number) in songs.iter_mut().zip(7..) {
+            song.album.as_mut().unwrap().id = 5;
+            song.track_number = Some(number);
+        }
+    };
+    let short: fn(&mut [Track; 2], &mut [Shape; 2]) = |songs, shapes| {
+        songs[1].duration = 50;
+        (shapes[1].seconds, shapes[1].loud_to) = (50.0, 45.0);
+    };
+    let cases: [Case; 4] = [
+        ("two songs", |_, _| (), 6.0, None),
+        ("an album", on_album, 6.0, Some(("These songs follow each other on the album, so they play without a gap.", Follow::Gapless))),
+        ("a short song", short, 6.0, Some(("One of these songs is shorter than a minute, so they get the crossfade from the settings.", Follow::AsSet))),
+        ("a short song without a crossfade", short, 0.0, Some(("One of these songs is shorter than a minute, so they play without a gap.", Follow::AsSet))),
+    ];
+    for (what, change, crossfade, alone) in cases {
+        // a writer may still be busy in the folder of the last one
+        let mut desk = Desk::new(&format!("as-played-{}", what.replace(' ', "-")));
+        desk.test.app.cfg.crossfade_secs = crossfade;
+        let (mut songs, mut shapes) = ([song(31), song(32)], [shape(); 2]);
+        change(&mut songs, &mut shapes);
+        for (song, shape) in songs.iter().zip(shapes) {
+            desk.test.app.mixing.shape_arrived(song.id, Some(shape));
+            desk.test.app.envelopes.set_whole(song.id, Envelope::whole(vec![200; 20_000]).unwrap());
+        }
+        let [old, new] = songs;
+        let open = |desk: &mut Desk| {
+            desk.test.app.open_mix_editor("Morning", &old, &new);
+            for track_id in [31, 32] {
+                desk.answer(Ev::Lyrics { track_id, lyrics: Some(Lyrics::default()) });
+            }
+            (0..10).for_each(|_| drop(desk.frame()));
+            desk.requests();
+            desk.commands();
+        };
+        open(&mut desk);
+        assert!(desk.draft().is_auto, "{what}");
+        let Some((why, expected)) = alone else {
+            let mix = desk.draft().mix;
+            desk.click("Done");
+            assert!(follows(&mut desk, &old, &new) == Follow::Mix(mix), "{what}");
+            continue;
+        };
+        assert!(desk.frame().contains(why), "{what}");
+        assert!(desk.frame().containing("Oxytide chose").is_empty(), "{what}");
+        desk.test.app.toast = None;
+        desk.press(Key::Space);
+        assert_eq!(desk.toast(), why, "{what}");
+        desk.click("Listen");
+        assert!(desk.requests().is_empty() && desk.test.app.listening.is_none(), "{what}");
+        desk.click("Done");
+        assert!(desk.kept().is_empty() && follows(&mut desk, &old, &new) == expected, "{what}");
+
+        // by hand it is possible, and played
+        desk.test.app.toast = None;
+        open(&mut desk);
+        desk.click("Fade");
+        assert!(!desk.frame().contains(why), "{what}");
+        let mix = desk.draft().mix;
+        desk.click("Listen");
+        [31, 32].into_iter().for_each(|id| desk.stream(id));
+        assert_eq!(desk.commands(), ["audition 31 32 Fade"], "{what}");
+        // back to what is not a transition
+        desk.click("Auto");
+        assert_eq!(desk.commands(), ["end"], "{what}");
+        desk.over(None);
+        // also from the very transition that Oxytide would make, which looks the same to the engine
+        let hidden = desk.draft().mix;
+        desk.click(&format!("{:?}", hidden.kind));
+        assert!(!desk.draft().is_auto && desk.draft().mix == hidden, "{what}");
+        desk.click("Listen");
+        [31, 32].into_iter().for_each(|id| desk.stream(id));
+        assert_eq!(desk.commands().len(), 1, "{what}");
+        desk.click("Auto");
+        assert_eq!(desk.commands(), ["end"], "{what}");
+        desk.over(None);
+        desk.click("Fade");
+        desk.click("Done");
+        assert!(follows(&mut desk, &old, &new) == Follow::Mix(mix), "{what}");
+    }
+}
+
+#[test]
+fn a_transition_has_to_lie_in_the_songs_of_today() {
+    let (old, new) = (song(31), song(32));
+    // a song that was 200 s long, and lasts 198.6 s now
+    for (leave, length, is_played) in [(150.0, 8.0, true), (189.0, 10.5, true), (190.0, 9.9, false), (198.7, 0.0, false)] {
+        let mut desk = Desk::open(&format!("today-{leave}"));
+        desk.click("Echo");
+        let mix = Mix { leave, length, ..desk.draft().mix };
+        desk.click("Done");
+        desk.test.app.mixing.shape_arrived(31, Some(Shape { seconds: 198.6, ..shape() }));
+        let own = Own { list: "Morning".into(), old: 31, new: 32, old_seconds: 200.0, new_seconds: 200.0, bars: 4, has_own_curves: false, mix };
+        assert!(desk.test.app.mixing.mixes().put(own));
+        assert_eq!(follows(&mut desk, &old, &new) == Follow::Mix(mix), is_played, "{leave} for {length} s");
+        // the editor says the same
+        desk.test.app.toast = None;
+        desk.edit();
+        assert_eq!((desk.draft().is_auto, desk.toast().contains("another length")), (!is_played, !is_played), "{leave} for {length} s");
+    }
+
+    // TIDAL tells whole seconds, so an echo at 200.4 s can lie in a song of "200 s"
+    let mut desk = Desk::new("today");
+    let mut echo = Desk::open("today-echo");
+    echo.click("Echo");
+    let mix = Mix { leave: 200.4, length: 0.0, ..echo.draft().mix };
+    let own = Own { list: "Morning".into(), old: 31, new: 32, old_seconds: 200.9, new_seconds: 200.0, bars: 4, has_own_curves: false, mix };
+    assert!(desk.test.app.mixing.mixes().put(own));
+    assert!(follows(&mut desk, &old, &new) == Follow::Mix(mix));
+}
+
+#[test]
+fn a_write_that_fails_is_told_of_once() {
+    let mut desk = Desk::open("disk");
+    // nobody can write into a folder that is a file
+    let blocked = desk.folder.0.join("blocked");
+    desk.test.app.mixing.mixes = Some(Mixes::load_from(&blocked.join("mixes.json")));
+    std::fs::write(&blocked, "a file").unwrap();
+    let is_told = |desk: &mut Desk| {
+        let until = Instant::now() + Duration::from_secs(1);
+        while desk.toast().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            desk.frame();
+        }
+        desk.toast().to_owned()
+    };
+    let change = |desk: &mut Desk, kind: &str| {
+        desk.test.app.toast = None;
+        desk.edit();
+        desk.click(kind);
+        desk.click("Done");
+    };
+    change(&mut desk, "Echo");
+    assert_eq!(is_told(&mut desk), NOT_WRITTEN);
+    change(&mut desk, "Fade");
+    assert_eq!(is_told(&mut desk), "", "it was told already");
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    change(&mut desk, "Rise");
+    assert_eq!(is_told(&mut desk), "");
+    assert!(blocked.join("mixes.json").exists(), "all of it is there now");
+    std::fs::remove_dir_all(&blocked).unwrap();
+    std::fs::write(&blocked, "a file").unwrap();
+    change(&mut desk, "Echo");
+    assert_ne!(is_told(&mut desk), "", "it has worked in between");
+}
+
 #[test]
 fn it_says_why_there_is_nothing_to_hear() {
     let mut desk = Desk::open("reasons");

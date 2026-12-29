@@ -860,6 +860,80 @@ fn only_so_many_gestures_can_be_taken_back() {
     assert_eq!(draft(&test), drafts[10]);
 }
 
+/// The songs 7 and 8 of an album, or with the second one 50 s long.
+fn left_alone(window: Vec2, is_short: bool) -> TestApp {
+    let mut test = without_shapes(window);
+    let editor = test.app.mix_editor.as_mut().unwrap();
+    if !is_short {
+        for (song, number) in [&mut editor.old, &mut editor.new].into_iter().zip(7..) {
+            song.album.as_mut().unwrap().id = 5;
+            song.track_number = Some(number);
+        }
+    }
+    give_shapes(&mut test, [120.0, 124.0]);
+    if is_short {
+        test.app.mixing.shape_arrived(32, Some(Shape { seconds: 50.0, loud_to: 45.0, ..shape(124.0) }));
+    }
+    settle(&mut test);
+    test
+}
+
+#[test]
+fn without_a_transition_there_is_nothing_to_move() {
+    for is_short in [false, true] {
+        let mut test = left_alone(WINDOWS[0], is_short);
+        let before = draft(&test);
+        for deck in [Deck::Old, Deck::New] {
+            let from = wave(&test, deck).center();
+            drag(&mut test, from, vec2(-80.0, 0.0));
+        }
+        for lane in [Lane::Volume, Lane::Bass, Lane::Filter] {
+            let area = pane(&test, lane);
+            drag(&mut test, area.left_top() + vec2(8.0, 20.0), vec2(40.0, 20.0));
+        }
+        let drawn = settle(&mut test);
+        assert!(drawn.contains("Choose a kind to shape a transition."));
+        assert!(drawn.containing("until ").is_empty() && drawn.containing("from 0:").is_empty());
+        assert!(!drawn.contains(HOW_TO_MOVE));
+        let four = texts(&drawn).into_iter().find(|(text, ..)| text == "4").unwrap().1.center();
+        assert!(test.click(four).contains("Choose a kind first, then a length."));
+        assert_eq!((draft(&test), undos(&test)), (before, 0));
+
+        // the waveforms show what is played: the end of one and the beginning of the other
+        let shown = editor(&test).shown.unwrap();
+        let length = if is_short { 6.0 } else { 0.0 };
+        assert_near(shown.leave, 200.0 - length);
+        assert_eq!((shown.enter, shown.length), (0.0, length));
+
+        choose(&mut test, "Fade");
+        let drawn = settle(&mut test);
+        assert!(!draft(&test).is_auto && drawn.contains(HOW_TO_MOVE) && !drawn.contains("Choose a kind to shape a transition."));
+        assert_near(editor(&test).shown.unwrap().leave, draft(&test).mix.leave);
+        let from = wave(&test, Deck::Old).center();
+        let chosen = draft(&test);
+        drag(&mut test, from, vec2(-80.0, 0.0));
+        assert_ne!(draft(&test), chosen);
+        key(&mut test, Key::Z, Modifiers::COMMAND);
+        key(&mut test, Key::Z, Modifiers::COMMAND);
+        assert_eq!(draft(&test), before);
+    }
+}
+
+#[test]
+fn it_fits_into_every_window_without_a_transition() {
+    let designs = accepted_designs(20);
+    for window in WINDOWS {
+        for is_short in [false, true] {
+            let mut test = left_alone(window, is_short);
+            for (name, design) in &designs {
+                test.pick(design.clone());
+                test.wait_for_fonts();
+                assert_all_inside(&settle(&mut test), &format!("{window:?} in {name}"));
+            }
+        }
+    }
+}
+
 fn rects(drawn: &Drawn) -> Vec<egui::epaint::RectShape> {
     fn collect(shape: &Painted, found: &mut Vec<egui::epaint::RectShape>) {
         match shape {
