@@ -94,6 +94,8 @@ pub struct TestApp {
     pub is_live: bool,
     /// egui throws the first pass of each frame away.
     pub discards: bool,
+    /// Whether Alt is held down.
+    pub alt: bool,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
     /// Goes away with the app.
@@ -169,6 +171,7 @@ impl TestApp {
             step: 0.1,
             is_live: false,
             discards: false,
+            alt: false,
             looked: Instant::now() + Duration::from_secs(3600),
             _downloads: downloads,
             font_folder: None,
@@ -271,6 +274,7 @@ impl TestApp {
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.window));
         let max_texture_side = (std::mem::replace(&mut self.told_side, self.texture_side) != self.texture_side).then_some(self.texture_side);
         let mut input = egui::RawInput { screen_rect, max_texture_side, events, time: Some(self.time), focused: true, ..Default::default() };
+        input.modifiers.alt = self.alt;
         let viewport = egui::ViewportInfo { native_pixels_per_point: Some(self.pixels_per_point), ..self.viewport.clone() };
         input.viewports.insert(input.viewport_id, viewport);
         // On Wayland, the app would sleep until a screen is ready for the next frame.

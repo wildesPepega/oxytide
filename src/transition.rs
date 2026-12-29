@@ -1,8 +1,10 @@
 //! Transitions between tracks: gapless playback, a fixed-length crossfade, or a mix made for the two songs.
 
+pub mod edit;
 mod mix;
+pub mod own;
 
-pub use mix::{key_of, mix, sung, Side};
+pub use mix::{as_planned, key_of, mix, sung, Side};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,15 +32,18 @@ pub struct Transition {
 // ------------------------------------------------------------------- mix
 
 /// Up to six points (place in the overlap 0‥1, value), with straight lines between them.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<(f32, f32)>", into = "Vec<(f32, f32)>")]
 pub struct Curve {
-    points: [(f32, f32); 6],
+    points: [(f32, f32); Self::MOST],
     count: u8,
 }
 
 impl Curve {
+    pub const MOST: usize = 6;
+
     pub const fn flat(value: f32) -> Self {
-        let mut points = [(0.0, 0.0); 6];
+        let mut points = [(0.0, 0.0); Self::MOST];
         points[0] = (0.0, value);
         Self { points, count: 1 }
     }
@@ -47,7 +52,7 @@ impl Curve {
     pub fn new(points: &[(f32, f32)]) -> Self {
         // `total_cmp` sorts -0.0 before 0.0, and adding 0.0 makes them one
         let number = |x: f32| if x.is_finite() { x + 0.0 } else { 0.0 };
-        let mut curve = Self { points: [(0.0, 0.0); 6], count: 0 };
+        let mut curve = Self { points: [(0.0, 0.0); Self::MOST], count: 0 };
         for (slot, &(place, value)) in curve.points.iter_mut().zip(points) {
             *slot = (number(place), number(value));
             curve.count += 1;
@@ -57,8 +62,12 @@ impl Curve {
         curve
     }
 
+    pub fn points(&self) -> &[(f32, f32)] {
+        &self.points[..usize::from(self.count)]
+    }
+
     pub fn at(&self, place: f32) -> f32 {
-        let points = &self.points[..usize::from(self.count)];
+        let points = self.points();
         let next = points.partition_point(|point| point.0 <= place);
         match (next.checked_sub(1).map(|i| points[i]), points.get(next)) {
             (Some((from, a)), Some(&(to, b))) => a + (b - a) * ((place - from) / (to - from)),
@@ -68,7 +77,27 @@ impl Curve {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+impl From<Curve> for Vec<(f32, f32)> {
+    fn from(curve: Curve) -> Self {
+        curve.points().to_vec()
+    }
+}
+
+impl TryFrom<Vec<(f32, f32)>> for Curve {
+    type Error = &'static str;
+
+    fn try_from(points: Vec<(f32, f32)>) -> Result<Self, Self::Error> {
+        if !(1..=Self::MOST).contains(&points.len()) {
+            return Err("a curve has one to six points");
+        }
+        if !points.iter().all(|(place, value)| (0.0..=1.0).contains(place) && value.is_finite()) {
+            return Err("a point lies outside of the curve");
+        }
+        Ok(Self::new(&points))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Voice {
     /// Factor, 0‥2.
     pub volume: Curve,
@@ -83,7 +112,7 @@ impl Voice {
 }
 
 /// How fast a song runs: at `speed` for `hold` seconds, then evenly back to 1 over `glide` seconds.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tempo {
     pub speed: f64,
     pub hold: f64,
@@ -142,22 +171,24 @@ impl Tempo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Blend,
     Rise,
     Drop,
     Echo,
     Crossfade,
+    /// A crossfade on the beat.
+    Fade,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Repeat {
     pub every: f64,
     pub level: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mix {
     pub kind: Kind,
     /// Second of the old song at which the new one begins to sound.
@@ -172,6 +203,15 @@ pub struct Mix {
     /// Second of the new song with which it begins.
     pub enter: f64,
     pub tempo: Tempo,
+}
+
+impl Mix {
+    /// Whether it lies in songs of these lengths.
+    pub fn lies_in(&self, old_seconds: f64, new_seconds: f64) -> bool {
+        // some lengths are only known in whole seconds
+        let is_in = |song: f64, from: f64, lasts: f64| from < song && from + lasts <= song + 1.0;
+        is_in(old_seconds, self.leave, self.length) && is_in(new_seconds, self.enter, self.tempo.passed(self.length))
+    }
 }
 
 /// What the engine does at the end of the current song.
@@ -351,7 +391,7 @@ mod tests {
     #[test]
     fn a_mix_is_a_plain_value() {
         assert_eq!([Voice::PLAIN.volume, Voice::PLAIN.bass, Voice::PLAIN.filter], [Curve::flat(1.0), Curve::flat(1.0), Curve::flat(0.0)]);
-        let kinds = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade];
+        let kinds = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade, Kind::Fade];
         for kind in kinds {
             let mix = Mix {
                 kind,
@@ -369,5 +409,26 @@ mod tests {
             assert_ne!(follow, Follow::Mix(Mix { enter: 5.0, ..mix }));
         }
         assert_eq!(Follow::default(), Follow::AsSet);
+    }
+
+    #[test]
+    fn a_curve_shows_the_points_it_was_made_of() {
+        let points = [(0.0, 1.0), (0.4, 0.25), (1.0, -0.5)];
+        let (curve, flat) = (Curve::new(&points), Curve::flat(0.7));
+        assert_eq!(curve.points(), points);
+        assert_eq!(flat.points(), [(0.0, 0.7)]);
+    }
+
+    #[test]
+    fn a_stored_curve_is_read_only_if_it_can_be_drawn() {
+        let read = |text: &str| serde_json::from_str::<Curve>(text);
+        assert_eq!(read("[[0, 1], [0.5, 0.25]]").unwrap(), Curve::new(&[(0.0, 1.0), (0.5, 0.25)]));
+        let point = "[0.5, 1]";
+        assert!(read(&format!("[{}]", [point; 6].join(","))).is_ok());
+        assert!(read(&format!("[{}]", [point; 7].join(","))).is_err());
+        for broken in ["[]", "[[0, \"x\"]]", "[[0, null]]", "[null]", "null", "[[0, 1e300]]", "[[-0.1, 1]]", "[[1.1, 1]]"] {
+            assert!(read(broken).is_err(), "{broken}");
+        }
+        assert_eq!(serde_json::from_str::<Kind>("\"Fade\"").unwrap(), Kind::Fade);
     }
 }

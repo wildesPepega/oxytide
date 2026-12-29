@@ -633,6 +633,13 @@ impl Waveforms {
         self.past.get(&song).is_none_or(|past| !past.has_failed && past.stops < GIVE_WAY && self.has_passed(past.again))
     }
 
+    /// Whether this song does not come any more, or not for a long time. TIDAL has no say in it if it `is_saved`.
+    pub fn gives_up(&self, song: u64, is_saved: bool) -> bool {
+        let is_quiet = self.refusals >= 2 || self.quiet_until.is_some_and(|until| until > self.now() + BUSY);
+        let has_failed = self.past.get(&song).is_some_and(|past| past.has_failed || past.stops >= GIVE_WAY);
+        has_failed || !is_saved && (is_quiet || self.is_refused(song))
+    }
+
     pub fn was_loaded_again(&self, song: u64) -> bool {
         self.past.get(&song).is_some_and(|past| past.was_loaded_again)
     }

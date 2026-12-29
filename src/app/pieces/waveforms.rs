@@ -29,14 +29,14 @@ impl App {
         let arrived = self.waveforms.take_arrived();
         let is_mix = self.transition().mode == TransitionMode::Mix;
         let lacks_shapes = is_mix && self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.lacks_shape(song.id));
-        if !lacks_shapes && !self.is_waveform_needed() {
+        if !lacks_shapes && !self.is_waveform_needed() && self.songs_to_edit().next().is_none() {
             self.waveforms.stop();
             return;
         }
         if self.waveforms.loads().is_some_and(|id| !self.wants_waveform(id)) {
             self.waveforms.stop();
         }
-        if !self.may_fetch_waveforms() {
+        if !self.may_fetch_waveforms() && !self.waveforms.loads().is_some_and(|id| self.is_to_edit(id)) {
             self.waveforms.stop_fetching();
         }
         if let Some((id, info)) = arrived.filter(|(id, _)| self.wants_waveform(*id)) {
@@ -114,9 +114,24 @@ impl App {
         self.current.iter().chain(ahead).map(|song| (song, true)).chain(in_row.map(|song| (song, false)))
     }
 
+    /// Those in the editor of transitions whose shape or waveform is not there. The user waits for them, so they come
+    /// first and also with Data saver.
+    fn songs_to_edit(&self) -> impl Iterator<Item = &Track> {
+        let editor = self.mix_editor.as_ref();
+        // nobody would answer there
+        #[cfg(debug_assertions)]
+        let editor = editor.filter(|_| !crate::demo::is_silent());
+        let is_missing = |song: &&Track| !self.mixing.is_without(song.id) && (self.mixing.shape(song.id).is_none() || !self.envelopes.has_whole(song.id));
+        editor.into_iter().flat_map(|editor| [&editor.old, &editor.new]).filter(is_missing)
+    }
+
+    fn is_to_edit(&self, id: u64) -> bool {
+        self.songs_to_edit().any(|song| song.id == id)
+    }
+
     fn wants_waveform(&self, id: u64) -> bool {
         let is_needed = self.is_waveform_needed();
-        self.waveform_songs().any(|(song, plays_soon)| song.id == id && (is_needed || plays_soon && self.lacks_shape(id)))
+        self.is_to_edit(id) || self.waveform_songs().any(|(song, plays_soon)| song.id == id && (is_needed || plays_soon && self.lacks_shape(id)))
     }
 
     /// The songs that play after the current one.
@@ -148,11 +163,22 @@ impl App {
     }
 
     fn next_waveform(&self) -> Option<Turn> {
+        let may_ask_now = self.waveforms.may_ask() && !self.offline && !self.is_elsewhere;
+        for song in self.songs_to_edit() {
+            let seconds = f64::from(song.duration);
+            if !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
+                continue;
+            }
+            let stream = self.downloads.local(song.id).or_else(|| self.waveforms.address(song.id).filter(|_| !self.offline));
+            if stream.is_some() || may_ask_now && !self.waveforms.is_refused(song.id) {
+                let can_begin = stream.is_some() || !self.waveforms.is_asked();
+                return can_begin.then_some(Turn { song: song.id, seconds, stream, besides: Besides::Shape(song.bpm) });
+            }
+        }
         if !self.waveforms.is_settled() {
             return None;
         }
         let is_needed = self.is_waveform_needed();
-        let may_ask_now = self.waveforms.may_ask() && !self.offline && !self.is_elsewhere;
         for (song, plays_soon) in self.waveform_songs() {
             let seconds = f64::from(song.duration);
             let with_onsets = is_needed && plays_soon && self.uses_lrclib(song.id) && self.words.wants_onsets(song.id);

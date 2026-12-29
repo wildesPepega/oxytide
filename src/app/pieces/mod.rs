@@ -10,6 +10,8 @@ mod library;
 mod more;
 #[cfg(test)]
 mod odd_designs;
+#[cfg(test)]
+pub use odd_designs::accepted as accepted_designs;
 mod opening;
 #[cfg(test)]
 mod own_colors;
@@ -23,7 +25,7 @@ mod seek_line;
 mod shrink;
 mod stage;
 mod text_nav;
-mod timeline;
+pub mod timeline;
 mod wall;
 mod waveforms;
 mod words;
@@ -724,7 +726,7 @@ impl App {
         }
         let Some(track) = &self.menu_song else { return };
         let mut action = None;
-        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, rows: self.rows };
+        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, nth: None, next: None, notes: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
         self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));

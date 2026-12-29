@@ -97,6 +97,19 @@ impl Loudness {
     }
 }
 
+/// One of the two songs of a preview: the fields that `AudioCmd::Preload` has for a song.
+pub struct Heard {
+    pub source: Source,
+    pub codec: Option<String>,
+    pub track: Box<Track>,
+    pub quality: String,
+    pub loudness: Option<Loudness>,
+}
+
+/// Seconds played before and after the overlap.
+pub const AROUND: f64 = 8.0;
+
+#[expect(clippy::large_enum_variant, reason = "only a few of them are ever on their way")]
 pub enum AudioCmd {
     /// Play a track now (replaces whatever is playing).
     Load {
@@ -135,6 +148,9 @@ pub enum AudioCmd {
     SetVolume(f32),
     ListDevices,
     SetDevice(String),
+    /// Play how `old` goes over into `new`, and then put back what is loaded now, paused.
+    Audition { old: Heard, new: Heard, mix: Mix },
+    EndAudition,
 }
 
 pub enum AudioEv {
@@ -190,12 +206,22 @@ pub enum AudioEv {
     OutputFailed,
     /// A song could not begin. `is_lost`: for lack of a connection.
     Error { message: String, is_lost: bool },
+    /// Until it is over, all that is said about the songs of a preview, besides `Envelope` and `Fed`.
+    Audition(Audition),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Audition {
+    /// Where the old song is, and the new one once it sounds.
+    At { old: Option<f64>, new: Option<f64> },
+    /// The song from before is back. `message`: why the preview could not play to its end.
+    Over { message: Option<String> },
 }
 
 impl AudioEv {
     /// The window picks it up with its next frame, whenever that is: the position moves by itself there.
     fn is_quiet(&self) -> bool {
-        matches!(self, Self::Progress { .. } | Self::Timing { .. } | Self::Buffered { .. } | Self::Envelope { .. })
+        matches!(self, Self::Progress { .. } | Self::Timing { .. } | Self::Buffered { .. } | Self::Envelope { .. } | Self::Audition(Audition::At { .. }))
     }
 }
 
@@ -280,10 +306,13 @@ struct Deck {
     feed: Feed,
     /// Frames the output has taken from this deck.
     played: Arc<AtomicU64>,
-    /// The `Started` still to send once the decoder knows the track: (auto, fade, playing).
-    announce: Option<(bool, f32, bool)>,
+    /// The `Started` still to send once the decoder knows the track: (auto, fade, playing). Without the last one
+    /// it says what the engine does by then.
+    announce: Option<(bool, f32, Option<bool>)>,
     /// Where the deck began in the track, until the decoder says exactly.
     begin: f64,
+    /// How long the track is, likewise.
+    length: f64,
     /// The rate its decoder writes at; 0 until the engine picks it (see `Engine::settle`).
     out_rate: Arc<AtomicU32>,
     /// Its slot while the mixer does not have it: until its rate is picked, and for a next deck at
@@ -328,7 +357,7 @@ impl Deck {
     }
 
     fn duration(&self) -> f64 {
-        self.feed.status.ready().map_or(f64::from(self.req.track.duration), |r| r.duration)
+        self.feed.status.ready().map_or(self.length, |r| r.duration)
     }
 }
 
@@ -340,6 +369,52 @@ const SETTLED: f64 = 3.0;
 const BEAT: f64 = 0.5;
 /// So long before its frame the mixer has to know of a mix to be on time: two of its longest buffers (s).
 const NOTICE: f64 = 0.1;
+
+/// What a preview has put aside, and which decks play it.
+struct Aside {
+    song: Option<Resting>,
+    next: Option<(Request, Follow)>,
+    transition: Transition,
+    mix: Mix,
+    old: u64,
+    new: u64,
+}
+
+/// The current song during a preview.
+struct Resting {
+    req: Request,
+    at: f64,
+    length: f64,
+    /// That of its deck, if the mixer had it.
+    rate: Option<u32>,
+    announce: Option<(bool, f32, Option<bool>)>,
+}
+
+impl Aside {
+    fn preload(&mut self, req: Request, follow: Follow) {
+        self.next = Some((req, follow));
+        self.settle();
+    }
+
+    fn refollow(&mut self, track_id: u64, wanted: Follow) {
+        if let Some((_, follow)) = self.next.as_mut().filter(|(req, _)| req.track.id == track_id) {
+            *follow = wanted;
+        }
+        self.settle();
+    }
+
+    fn set(&mut self, transition: Transition) {
+        self.transition = transition;
+        self.settle();
+    }
+
+    /// As in `Engine::possible`; a later change back to `Mix` does not bring the wish back.
+    fn settle(&mut self) {
+        if let Some((_, follow)) = self.next.as_mut().filter(|_| self.transition.mode != TransitionMode::Mix) {
+            *follow = Follow::AsSet;
+        }
+    }
+}
 
 /// Where a song begins that follows so, and how fast it runs.
 fn beginning(follow: &Follow) -> (f64, Tempo) {
@@ -422,6 +497,8 @@ struct Engine {
     told_buffer: Option<(u64, f64, bool)>,
     /// As told last.
     fed: bool,
+    /// During a preview.
+    aside: Option<Aside>,
 }
 
 /// `decks`: what each deck's stream has ahead; `None` while it is not open. Saved songs are left out.
@@ -454,6 +531,7 @@ impl Engine {
             last_buffered: Instant::now(),
             told_buffer: None,
             fed: true,
+            aside: None,
         }
     }
 
@@ -515,10 +593,11 @@ impl Engine {
         let ring_rate = self.output.as_ref().map_or(0, |o| o.rate).max(RING_RATE);
         let (producer, consumer) = rtrb::RingBuffer::new(ring_rate as usize * 2);
         let out_rate = Arc::new(AtomicU32::new(rate.unwrap_or(0)));
-        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, f64::from(req.track.duration), tempo, out_rate.clone(), producer);
+        let length = f64::from(req.track.duration);
+        let feed = Feed::start(req.source.clone(), req.codec.clone(), start_at, length, tempo, out_rate.clone(), producer);
         let played = Arc::new(AtomicU64::new(0));
         let slot = Slot::new(id, consumer, played.clone(), feed.status.clone(), self.level(req.loudness));
-        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, out_rate, held: None, was_ahead: false, follow: Follow::AsSet, fade: 0.0, tempo };
+        let deck = Deck { id, req, feed, played, announce: None, begin: start_at, length, out_rate, held: None, was_ahead: false, follow: Follow::AsSet, fade: 0.0, tempo };
         (deck, slot)
     }
 
@@ -526,7 +605,7 @@ impl Engine {
     fn load(&mut self, req: Request, play: bool, start_at: f64) {
         self.clear();
         let (mut deck, slot) = self.deck(req, start_at.max(0.0), Tempo::SAME, None);
-        deck.announce = Some((false, 0.0, play));
+        deck.announce = Some((false, 0.0, Some(play)));
         deck.held = Some(slot);
         self.paused = !play;
         self.cur = Some(deck);
@@ -610,12 +689,11 @@ impl Engine {
             _ => f64::from(cur.fade),
         };
         let alone_from = cur.begin + cur.tempo.passed(lasts);
-        // some lengths are only known in whole seconds
-        let is_in = |song: f64, from: f64, lasts: f64| from < song && from + lasts <= song + 1.0;
+        // until its stream is there the current song seems to end up to a second too early
+        let ends = cur.feed.status.ready().map_or(f64::INFINITY, |ready| ready.duration);
         let is_sound = [mix.leave, mix.length, mix.enter, f64::from(mix.takeover)].iter().all(|number| number.is_finite() && *number >= 0.0);
         is_sound
-            && is_in(cur.duration(), mix.leave, mix.length)
-            && is_in(duration, mix.enter, mix.tempo.passed(mix.length))
+            && mix.lies_in(ends, duration)
             && alone_from.max(cur.begin + JUMP) < mix.leave
             && self.place(cur) - mix.leave <= self.patience(mix)
     }
@@ -623,7 +701,8 @@ impl Engine {
     /// How long after its place a mix may still begin (s).
     fn patience(&self, mix: &Mix) -> f64 {
         // beats that are to lie on each other clash if one song comes in at any other moment
-        if matches!(mix.kind, Kind::Blend | Kind::Rise) && !self.planned {
+        let is_on_the_beat = matches!(mix.kind, Kind::Blend | Kind::Rise) || mix.kind == Kind::Fade && mix.tempo != Tempo::SAME;
+        if is_on_the_beat && !self.planned {
             return -NOTICE;
         }
         mix.repeat.map(|repeat| repeat.every).filter(|every| (0.0..=2.0).contains(every)).unwrap_or(BEAT)
@@ -683,7 +762,7 @@ impl Engine {
         // a seek before the track was announced still announces it
         deck.announce = cur.announce;
         if !started {
-            deck.announce.get_or_insert((false, 0.0, playing));
+            deck.announce.get_or_insert((false, 0.0, Some(playing)));
         }
         if rate.is_some() {
             self.send(MixCmd::Start(slot));
@@ -813,8 +892,162 @@ impl Engine {
         self.send(MixCmd::Queue(slot));
     }
 
-    /// Called every few milliseconds: decoder news, the mixer's events, transitions, progress.
+    /// Plays `old` and `new` in place of what is loaded, which comes back in `end_audition`.
+    fn audition(&mut self, old: Request, new: Request, mix: Mix, ev: &Events) {
+        let (song, next, transition) = match self.aside.take() {
+            Some(aside) => (aside.song, aside.next, aside.transition),
+            None => (self.rest(ev), self.next.take().map(|next| (next.req, next.follow)), self.transition),
+        };
+        self.send(MixCmd::Hush);
+        self.clear();
+        self.paused = false;
+        self.transition.mode = TransitionMode::Mix;
+        let rate = self.output.as_ref().map(|out| out.rate);
+        // `max` and `min` also make a number of what is none
+        let from = (mix.leave - AROUND).max(0.0).min(f64::from(old.track.duration));
+        let (mut deck, slot) = self.deck(old, from, Tempo::SAME, rate);
+        deck.announce = Some((false, 0.0, None));
+        deck.held = Some(slot);
+        let old = deck.id;
+        self.cur = Some(deck);
+        self.prepare(new, Follow::Mix(mix));
+        // the deck just made
+        let new = self.next_id;
+        self.aside = Some(Aside { song, next, transition, mix, old, new });
+    }
+
+    /// The current song, paused, as a preview puts it aside.
+    fn rest(&mut self, ev: &Events) -> Option<Resting> {
+        let cur = self.cur.take()?;
+        let place = self.place(&cur);
+        // with a start still to come the app was told that it plays
+        if !self.paused || self.start_at.is_some() {
+            ev.send(AudioEv::Paused(true));
+        }
+        let rate = self.output.as_ref().map(|out| out.rate).filter(|_| cur.held.is_none());
+        let status = &cur.feed.status;
+        let at = match (rate, status.ready()) {
+            // a decoder that begins at the very end fails, and the song would count as broken off
+            (Some(rate), Some(ready)) if status.finished() => {
+                let end = ready.start + cur.tempo.passed(status.written() as f64 / f64::from(rate));
+                place.min(end - 0.1).max(0.0)
+            }
+            _ => place,
+        };
+        Some(Resting { at, length: cur.duration(), rate, announce: cur.announce.map(|(auto, fade, _)| (auto, fade, None)), req: cur.req })
+    }
+
+    /// The pair goes. If `is_kept`, what was put aside is loaded as after a seek to its place, paused: a mix that
+    /// had begun or was near does not fit any more, see `fits`.
+    fn end_audition(&mut self, message: Option<String>, is_kept: bool, ev: &Events) {
+        let Some(aside) = self.aside.take() else { return };
+        self.collect(ev);
+        self.send(MixCmd::Hush);
+        self.clear();
+        self.transition = aside.transition;
+        self.paused = true;
+        if let Some(song) = aside.song.filter(|_| is_kept) {
+            let (mut deck, slot) = self.deck(song.req, song.at, Tempo::SAME, song.rate);
+            deck.length = song.length;
+            deck.announce = song.announce;
+            if song.rate.is_some() {
+                self.send(MixCmd::Start(slot));
+            } else {
+                deck.held = Some(slot);
+            }
+            self.cur = Some(deck);
+            if let Some((req, follow)) = aside.next {
+                self.prepare(req, follow);
+            }
+        }
+        ev.send(AudioEv::Audition(Audition::Over { message }));
+    }
+
+    /// Does what `cmd` asks for during a preview. A command that is still to be carried out comes back.
+    fn meanwhile(&mut self, cmd: AudioCmd, ev: &Events) -> Option<AudioCmd> {
+        let Some(aside) = &mut self.aside else { return Some(cmd) };
+        match cmd {
+            AudioCmd::Preload { source, codec, track, quality, loudness, follow } => aside.preload(Request { source, codec, track, quality, loudness }, follow),
+            AudioCmd::ClearPreload => aside.next = None,
+            AudioCmd::Refollow { track_id, follow } => aside.refollow(track_id, follow),
+            AudioCmd::SetTransition(transition) => aside.set(transition),
+            AudioCmd::Audition { .. } | AudioCmd::EndAudition | AudioCmd::SetNormalize(_) | AudioCmd::SetVolume(_) | AudioCmd::ListDevices => return Some(cmd),
+            AudioCmd::Load { .. } | AudioCmd::Halt | AudioCmd::Stop | AudioCmd::SetDevice(_) => {
+                // they drop the song at once, so it is not fetched again
+                self.end_audition(None, false, ev);
+                return Some(cmd);
+            }
+            AudioCmd::Pause | AudioCmd::Toggle | AudioCmd::Seek(_) | AudioCmd::StartAt { .. } => {
+                self.end_audition(None, true, ev);
+                return Some(cmd);
+            }
+        }
+        None
+    }
+
+    /// Why the pair cannot be heard to its end: a stream of it that is gone and has nothing left.
+    fn lost(&self) -> Option<String> {
+        let is_next = |deck: &Deck| self.next.as_ref().is_some_and(|next| next.id == deck.id);
+        let decks = self.cur.iter().chain(&self.next).chain(&self.fading);
+        decks.filter(|deck| is_next(deck) || deck.played.load(Ordering::Relaxed) >= deck.feed.status.written()).find_map(|deck| deck.feed.status.failed()).map(|failure| format!("Playback failed: {}", failure.message))
+    }
+
+    /// Called every few milliseconds.
     fn tick(&mut self, ev: &Events) {
+        if self.aside.is_none() {
+            self.turn(ev);
+            return;
+        }
+        if let Some(message) = self.lost() {
+            self.end_audition(Some(message), true, ev);
+            return;
+        }
+        // The engine plays the pair like any other songs, but what it says about them ends here.
+        let (tx, said) = mpsc::channel();
+        self.turn(&Events(tx));
+        let mut is_told = false;
+        for event in said.try_iter() {
+            match event {
+                AudioEv::Envelope { .. } | AudioEv::Fed { .. } => ev.send(event),
+                AudioEv::Progress { .. } => is_told = true,
+                AudioEv::BrokeOff { message, .. } | AudioEv::Error { message, .. } => self.end_audition(Some(message), true, ev),
+                AudioEv::PreloadFailed { .. } => self.end_audition(Some("Playback failed: the second song could not be loaded".into()), true, ev),
+                AudioEv::Ended => self.end_audition(None, true, ev),
+                AudioEv::OutputFailed => {
+                    self.end_audition(Some("The audio output stopped".into()), false, ev);
+                    ev.send(event);
+                }
+                _ => {}
+            }
+        }
+        self.tell_audition(is_told, ev);
+    }
+
+    /// Says where the pair is, if it `is_told` now, and ends what is through.
+    fn tell_audition(&mut self, is_told: bool, ev: &Events) {
+        let Some(Aside { mix, old, new, .. }) = &self.aside else { return };
+        let (mix, old, new) = (*mix, *old, *new);
+        let is_mixed = |deck: &Option<Deck>| deck.as_ref().is_some_and(|deck| matches!(deck.follow, Follow::Mix(_)));
+        if !is_mixed(&self.cur) && !is_mixed(&self.next) {
+            let is_late = self.cur.as_ref().is_none_or(|cur| cur.id != old || self.place(cur) >= (mix.leave - NOTICE).max(JUMP));
+            let message = if is_late { "The second song did not arrive in time" } else { "The transition does not fit these songs" };
+            self.end_audition(Some(message.into()), true, ev);
+            return;
+        }
+        let Some(out) = &self.output else { return };
+        let sounds = self.cur.iter().chain(&self.fading).chain(self.next.iter().filter(|_| self.entered));
+        let place = |id| sounds.clone().find(|deck| deck.id == id).map(|deck| deck.position(out.rate));
+        let ((old, new), _) = out.clock.read_with(|| (place(old), place(new)));
+        if is_told {
+            ev.send(AudioEv::Audition(Audition::At { old, new }));
+        }
+        if new.is_some_and(|at| at >= mix.enter + mix.tempo.passed(mix.length + AROUND)) {
+            self.end_audition(None, true, ev);
+        }
+    }
+
+    /// Decoder news, the mixer's events, transitions, progress.
+    fn turn(&mut self, ev: &Events) {
         self.tell_fed(ev);
         if self.output.as_ref().is_some_and(|o| o.broken.load(Ordering::Relaxed)) {
             log::warn!("audio output stopped responding");
@@ -871,7 +1104,7 @@ impl Engine {
                         }
                         let mut next = self.next.take();
                         if let Some(n) = &mut next {
-                            n.announce = Some((true, fade_secs, !(is_mix && self.paused)));
+                            n.announce = Some((true, fade_secs, Some(!(is_mix && self.paused))));
                             n.fade = fade_secs;
                         }
                         self.cur = next;
@@ -892,7 +1125,7 @@ impl Engine {
                             // the next song was not given to the mixer (another rate, or not
                             // known yet): it starts as the current one, see `settle`
                             Some(mut next) if next.held.is_some() => {
-                                next.announce = Some((true, 0.0, true));
+                                next.announce = Some((true, 0.0, Some(true)));
                                 self.paused = false;
                                 self.planned = false;
                                 self.cur = Some(next);
@@ -976,7 +1209,7 @@ impl Engine {
                 quality: cur.req.quality.clone(),
                 auto,
                 fade,
-                playing,
+                playing: playing.unwrap_or(!self.paused),
                 start: if auto { cur.taken_over_at(rate) } else { ready.start },
                 codec: cur.req.codec.clone(),
                 rate: ready.rate,
@@ -1109,6 +1342,7 @@ fn audio_thread(rx: &Receiver<AudioCmd>, ev: &Events, volume: f32, device: Strin
 
 fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
     engine.collect(ev);
+    let Some(cmd) = engine.meanwhile(cmd, ev) else { return };
     match cmd {
         AudioCmd::Load { source, codec, track, play, quality, start_at, loudness } => engine.load(Request { source, codec, track, quality, loudness }, play, start_at),
         AudioCmd::Preload { source, codec, track, quality, loudness, follow } => engine.preload(Request { source, codec, track, quality, loudness }, follow),
@@ -1184,6 +1418,11 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
             engine.device_name = name;
             engine.release_output();
         }
+        AudioCmd::Audition { old, new, mix } => {
+            let request = |Heard { source, codec, track, quality, loudness }| Request { source, codec, track, quality, loudness };
+            engine.audition(request(old), request(new), mix, ev);
+        }
+        AudioCmd::EndAudition => engine.end_audition(None, true, ev),
     }
 }
 
@@ -1394,6 +1633,8 @@ mod envelope_tests {
         assert!(AudioEv::Envelope { track_id: 7, from: 0.0, values: vec![9; 100] }.is_quiet());
         assert!(AudioEv::Progress { position: 1.0, duration: 2.0 }.is_quiet());
         assert!(!AudioEv::Paused(true).is_quiet() && !AudioEv::Ended.is_quiet());
+        assert!(AudioEv::Audition(Audition::At { old: Some(1.0), new: None }).is_quiet());
+        assert!(!AudioEv::Audition(Audition::Over { message: None }).is_quiet());
     }
 
     #[test]
@@ -1827,7 +2068,7 @@ mod broken_stream_tests {
         let mut player = Player::new();
         player.engine.load(request(7, &good(1.0)), true, 0.0);
         assert_eq!(player.until_told(), ["started 7"]);
-        player.engine.cur.as_mut().unwrap().announce = Some((true, 0.0, true));
+        player.engine.cur.as_mut().unwrap().announce = Some((true, 0.0, Some(true)));
         player.engine.fail_to_open(&player.tx, "no device");
         assert_eq!(player.events.try_iter().map(|ev| matches!(ev, AudioEv::Ended)).collect::<Vec<_>>(), [false, true]);
         assert!(player.engine.cur.is_none());
