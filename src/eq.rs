@@ -720,7 +720,8 @@ impl Analyzer {
             let k_lo = (f_lo / df).floor() as usize;
             let k_hi = ((f_hi / df).ceil() as usize).min(FFT_SIZE / 2 - 1);
             let mut mag = 0.0_f32;
-            for k in k_lo.max(1)..=k_hi.max(k_lo.max(1)) {
+            // at a low rate the highest bands lie above what the output can play, and stay empty
+            for k in k_lo.max(1)..=k_hi.max(k_lo.max(1)).min(FFT_SIZE / 2 - 1) {
                 let m = (self.re[k] * self.re[k] + self.im[k] * self.im[k]).sqrt() * norm;
                 mag = mag.max(m);
             }
@@ -1246,6 +1247,25 @@ mod tests {
             }
             assert_eq!((runs, updates), expected, "at {rate} Hz");
             assert_eq!(updates, rate / 2048, "at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn an_output_at_a_low_rate_has_a_spectrum_up_to_half_of_it() {
+        for rate in [44_100, 32_000, 22_050, 16_000, 8000] {
+            let shared = EqShared::new(EqSettings::default());
+            let mut chain = EqChain::new(shared.clone(), rate);
+            // noise: something in every band
+            let mut state = 1u32;
+            for i in 0..8 * FFT_SIZE {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                chain.process(&mut [(state >> 16) as f32 / 65_536.0 - 0.5; 2], i as u64);
+            }
+            let spectrum = shared.spectrum();
+            let end = ((rate as f32 / 2.0 / MIN_FREQ).ln() / (MAX_FREQ / MIN_FREQ).ln() * SPEC_BINS as f32) as usize;
+            let (played, above) = (&spectrum[..end.min(SPEC_BINS)], spectrum.iter().skip(end + 2));
+            assert!(played.iter().all(|level| *level > -70.0), "{rate}: {played:?}");
+            assert!(above.clone().all(|level| *level <= -99.0), "{rate}: {:?}", above.collect::<Vec<_>>());
         }
     }
 
