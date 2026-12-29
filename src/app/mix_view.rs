@@ -825,14 +825,15 @@ impl MixEditor {
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (icon, label) = if self.heard.is_some() { (icons::STOP, "Stop") } else { (icons::PLAY, "Listen") };
-            let resp = button(ui, self.draft.is_some() && self.silence.is_none(), icon, label, true, self.listen());
+            let resp = button(ui, self.heard.is_some() || self.draft.is_some() && self.silence.is_none(), icon, label, true, self.listen());
             if let Some(why) = self.silence {
                 resp.on_disabled_hover_text(why);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 button(ui, true, "", "Done", false, EditorAsk::Closed);
                 button(ui, self.draft.is_some_and(|draft| !draft.is_auto), "", "Back to automatic", false, EditorAsk::Automatic);
-                if let Some(why) = self.silence.filter(|_| ui.available_width() > 100.0) {
+                // the lanes may say it already
+                if let Some(why) = self.silence.filter(|why| ui.available_width() > 100.0 && !self.troubles.contains(&Some(*why))) {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(why).size(13.0).color(look().text_dim)).truncate());
                     });
@@ -1016,7 +1017,9 @@ impl App {
         editor.silence = self.why_silent(songs);
         editor.troubles = songs.map(|song| self.why_unknown(song));
         let [Some(old), Some(new)] = songs.map(|song| self.shape_to_edit(song)) else { return };
-        if editor.drag.is_some() || editor.known.as_ref().is_some_and(|known| known.news == news && known.shapes == [old, new]) {
+        // lyrics can move an automatic draft, which would end a preview for no reason that is seen
+        let can_wait = self.listening.is_some();
+        if editor.drag.is_some() || editor.known.as_ref().is_some_and(|known| (known.news == news || can_wait) && known.shapes == [old, new]) {
             return;
         }
         let keys = songs.map(|song| key_of(song.key.as_deref(), song.key_scale.as_deref()));

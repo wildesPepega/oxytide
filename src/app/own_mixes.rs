@@ -16,7 +16,8 @@ const ELSEWHERE: &str = "Another device is playing with this account.";
 const NOT_LOADED: &str = "This song could not be loaded.";
 const BUSY: &str = "Could not ask TIDAL for the songs. Please try again.";
 const NOT_KEPT: &str = "Transitions cannot be kept: mixes.json cannot be read.";
-const REFUSED: &str = "This cannot be kept.";
+const TRANSITION_REFUSED: &str = "This transition cannot be kept.";
+const FIRST_BEAT_REFUSED: &str = "This first beat cannot be kept.";
 
 /// A transition that is played before it is due.
 pub(super) struct Listening {
@@ -91,7 +92,7 @@ impl App {
         };
         mixes.write();
         if !is_taken {
-            self.toast(REFUSED.into());
+            self.toast(TRANSITION_REFUSED.into());
         }
     }
 
@@ -110,7 +111,7 @@ impl App {
         let is_taken = mixes.set_first_beat(FirstBeat { song, first: grid.first + grid.beat, beat: grid.beat });
         mixes.write();
         if !is_taken {
-            self.toast(REFUSED.into());
+            self.toast(FIRST_BEAT_REFUSED.into());
         }
         if let Some(mut editor) = self.mix_editor.take() {
             self.learn_pair(&mut editor);
@@ -120,13 +121,26 @@ impl App {
 
     /// Why the transition between these songs cannot be played now.
     pub(super) fn why_silent(&self, songs: [&Track; 2]) -> Option<&'static str> {
+        let is_missing = || songs.iter().any(|song| self.downloads.local(song.id).is_none());
         if self.in_jam() {
             Some(IN_A_JAM)
-        } else if self.offline && songs.iter().any(|song| self.downloads.local(song.id).is_none()) {
+        } else if self.offline && is_missing() {
             Some(OFFLINE)
+        } else if self.is_elsewhere && is_missing() {
+            Some(ELSEWHERE)
         } else {
             None
         }
+    }
+
+    /// The user wants to hear a transition, and nothing has come in between.
+    pub(super) fn is_listening(&self) -> bool {
+        self.listening.as_ref().is_some_and(|listening| !matches!(listening.stage, Stage::Ends { is_wanted_again: false }))
+    }
+
+    /// The engine was told to put the song aside, paused. Reports that it plays are from before.
+    pub(super) fn is_song_aside(&self) -> bool {
+        matches!(&self.listening, Some(Listening { stage: Stage::Sounds | Stage::Ends { .. }, .. }))
     }
 
     /// Why the shape of a song does not come.
@@ -167,6 +181,7 @@ impl App {
                 self.autoplay = false;
                 if self.loading.is_some() {
                     self.playing = false;
+                    self.net.send(Cmd::DropClaim);
                 }
                 self.listening = Some(Listening { songs, mix: draft.mix, stage: Stage::Asked(streams.into()) });
             }
@@ -195,12 +210,18 @@ impl App {
 
     /// Once in each tick: what is heard is always what the editor shows.
     pub(super) fn go_on_listening(&mut self) {
-        let Some(listening) = &mut self.listening else { return };
+        let Some(listening) = &self.listening else { return };
+        let is_taken = self.is_elsewhere && self.why_silent(listening.songs.each_ref()) == Some(ELSEWHERE);
         let is_jam = self.jam.is_some();
         let shown = self.mix_editor.as_ref().and_then(MixEditor::draft).map(|draft| draft.mix);
+        let Some(listening) = &mut self.listening else { return };
         match &mut listening.stage {
             Stage::Ends { .. } => {}
             _ if is_jam || shown != Some(listening.mix) => self.end_listening(),
+            _ if is_taken => {
+                self.end_listening();
+                self.toast(ELSEWHERE.into());
+            }
             Stage::Asked(streams) if self.loading.is_none() => {
                 let [Some(old), Some(new)] = &mut **streams else { return };
                 let [old, new] = [(old, &listening.songs[0]), (new, &listening.songs[1])].map(|(info, song)| {
@@ -210,7 +231,8 @@ impl App {
                 });
                 self.audio.send(AudioCmd::Audition { old, new, mix: listening.mix });
                 listening.stage = Stage::Sounds;
-                self.autoplay = false;
+                (self.autoplay, self.playing) = (false, false);
+                self.net.send(Cmd::DropClaim);
                 self.mixing.sought();
             }
             _ => {}

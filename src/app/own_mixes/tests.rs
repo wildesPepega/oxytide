@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{vec2, Event, Key, Modifiers};
 
 use super::*;
+use crate::app::pieces::started;
 use crate::app::pieces::waveform_tests::{answer, asked as waveforms_asked, pass, until_idle, wav};
 use crate::app::test_app::{song, Drawn, TestApp};
 use crate::app::LIKED_UUID;
@@ -12,11 +14,13 @@ use crate::beat::{Grid, Shape};
 use crate::config::StreamQuality;
 use crate::discord::{Discord, DiscordCmd};
 use crate::envelope::Envelope;
+use crate::model::Lyrics;
 use crate::net::{Ev, Purpose};
 use crate::scrobble::{ScrobbleCmd, Scrobbler};
+use crate::system::SysEvent;
 use crate::theme::files::tests::Folder;
 use crate::transition::own::Mixes;
-use crate::transition::Kind;
+use crate::transition::{Follow, Kind};
 
 /// 200 s long, 120 beats a minute.
 fn shape() -> Shape {
@@ -162,6 +166,17 @@ impl Desk {
         serde_json::from_value(file["transitions"].clone()).unwrap()
     }
 
+    /// Until the file has that many, without a save that would hide a write left out.
+    #[track_caller]
+    fn waits_for(&self, key: &str, count: usize) {
+        let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(self.file()).ok()?).ok()?[key].as_array().map(Vec::len);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while read() != Some(count) {
+            assert!(Instant::now() < deadline, "{key}: {:?} and not {count}", read());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn toast(&self) -> &str {
         self.test.app.toast.as_ref().map_or("", |(message, _)| message)
     }
@@ -220,7 +235,7 @@ fn a_preview_reaches_nobody_but_the_ears() {
     assert_eq!(app(&desk), before);
     assert!(!desk.test.app.playing && desk.frame().contains("Listen"));
     assert!(desk.commands().iter().all(|cmd| cmd.starts_with("audition")));
-    let claims = std::iter::from_fn(|| desk.test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::Claim | Cmd::DropClaim | Cmd::ResolveTrack { .. }));
+    let claims = std::iter::from_fn(|| desk.test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::Claim | Cmd::ResolveTrack { .. }));
     assert_eq!(claims.count(), 0);
 }
 
@@ -312,6 +327,290 @@ fn a_song_on_its_way_waits_for_the_user() {
     assert_eq!(desk.commands().len(), 1);
 }
 
+type Way = (&'static str, fn(&mut Desk));
+
+fn from_desktop(desk: &mut Desk, event: SysEvent) {
+    desk.test.app.system.ask(event);
+    desk.frame();
+}
+
+#[test]
+fn the_user_comes_before_a_listen_that_waits_for_its_streams() {
+    let ways: [Way; 13] = [
+        ("play or pause", |desk| desk.test.app.toggle_play()),
+        ("a seek", |desk| desk.test.app.seek(50.0)),
+        ("next", |desk| desk.test.app.advance(false)),
+        ("previous", |desk| desk.test.app.previous()),
+        ("another song", |desk| desk.test.app.play_tracks(vec![song(8), song(9)], 1, None)),
+        ("a song of the queue", |desk| desk.test.app.queue_jump(2)),
+        ("play from the desktop", |desk| from_desktop(desk, SysEvent::Play)),
+        ("pause from the desktop", |desk| from_desktop(desk, SysEvent::Pause)),
+        ("stop from the desktop", |desk| from_desktop(desk, SysEvent::Stop)),
+        ("a media key", |desk| from_desktop(desk, SysEvent::Toggle)),
+        ("a seek from the desktop", |desk| from_desktop(desk, SysEvent::SeekTo(50.0))),
+        ("another start of the app", |desk| desk.test.app.ipc_message("play-pause")),
+        ("next at the end of the queue", |desk| {
+            desk.test.app.queue.truncate(desk.test.app.queue_index + 1);
+            desk.test.app.advance(false);
+        }),
+    ];
+    for (what, act) in ways {
+        for playing in [false, true] {
+            let mut desk = Desk::open("first");
+            desk.test.app.playing = playing;
+            desk.click("Listen");
+            assert!(desk.test.app.listening.is_some());
+            act(&mut desk);
+            assert!(desk.test.app.listening.is_none(), "{what}, playing: {playing}");
+            assert!(desk.frame().contains("Listen"), "{what}, playing: {playing}");
+            [31, 32].into_iter().for_each(|id| desk.stream(id));
+            desk.test.app.loading = None;
+            desk.frame();
+            assert!(!desk.commands().iter().any(|cmd| cmd.starts_with("audition")), "{what}, playing: {playing}");
+        }
+    }
+
+    // the same while the last preview still ends
+    let mut desk = Desk::listens("first");
+    desk.click("Stop");
+    desk.click("Listen");
+    desk.test.app.toggle_play();
+    desk.over(None);
+    assert!(desk.test.app.listening.is_none() && desk.requests().is_empty());
+}
+
+#[test]
+fn a_song_that_begins_by_itself_waits_for_the_preview() {
+    // the engine has the next one already
+    let mut desk = Desk::open("itself");
+    desk.click("Listen");
+    desk.say(started(3));
+    assert_eq!(desk.test.app.current.as_ref().map(|song| song.id), Some(3));
+    [31, 32].into_iter().for_each(|id| desk.stream(id));
+    assert_eq!(desk.commands().len(), 1);
+
+    // it has to be loaded
+    let mut desk = Desk::open("itself");
+    desk.click("Listen");
+    desk.say(AudioEv::Ended);
+    assert_eq!((desk.test.app.loading, desk.test.app.playing), (Some(3), false));
+    desk.commands();
+    desk.discord.try_iter().for_each(drop);
+    [31, 32].into_iter().for_each(|id| desk.stream(id));
+    assert!(desk.commands().is_empty());
+    desk.answer(Ev::Stream { track_id: 3, info: StreamInfo::default(), preload: false });
+    let loads: Vec<(u64, bool)> = desk.asked.try_iter().filter_map(|cmd| if let AudioCmd::Load { track, play, .. } = cmd { Some((track.id, play)) } else { None }).collect();
+    assert_eq!(loads, [(3, false)]);
+    let mut begins = started(3);
+    if let AudioEv::Started { auto, playing, .. } = &mut begins {
+        (*auto, *playing) = (false, false);
+    }
+    desk.say(begins);
+    let commands = desk.commands();
+    assert!(commands.len() == 1 && commands[0].starts_with("audition"), "{commands:?}");
+    assert!(!desk.discord.try_iter().any(|cmd| matches!(cmd, DiscordCmd::SetPlaying { playing: true, .. })));
+    assert_eq!(desk.scrobbles.try_iter().count(), 0);
+}
+
+#[test]
+fn songs_for_an_empty_queue_do_not_cut_a_preview_off() {
+    let mut desk = Desk::listens("radio");
+    let app = &mut desk.test.app;
+    app.queue.truncate(app.queue_index + 1);
+    (app.radio_for, app.finished, app.resume) = (Some(2), true, None);
+    let count = app.queue.len();
+    desk.answer(Ev::Radio { track_id: 2, tracks: vec![song(50)] });
+    assert_eq!(desk.test.app.queue.len(), count + 1);
+    assert!(desk.commands().is_empty() && desk.test.app.is_listening());
+}
+
+#[test]
+fn quiet_is_quiet_while_a_preview_sounds() {
+    let before: [Way; 3] = [
+        ("the engine is still to say that the song is paused", |_| ()),
+        ("a report from before", |desk| desk.say(AudioEv::Progress { position: 100.2, duration: 200.0 })),
+        ("it has said so", |desk| desk.say(AudioEv::Paused(true))),
+    ];
+    for (when, happens) in before {
+        for (event, expected) in [(SysEvent::Pause, &["end"][..]), (SysEvent::Stop, &["end"]), (SysEvent::Play, &["end", "toggle"]), (SysEvent::Toggle, &["end", "toggle"])] {
+            let what = format!("{event:?}, {when}");
+            let mut desk = Desk::listens("quiet");
+            happens(&mut desk);
+            assert!(!desk.test.app.playing, "{what}");
+            from_desktop(&mut desk, event);
+            assert_eq!(desk.commands(), expected, "{what}");
+            desk.over(None);
+            assert!(!desk.test.app.playing && desk.test.app.listening.is_none(), "{what}");
+        }
+    }
+
+    // no song of the user's is there
+    let mut desk = Desk::listens("quiet");
+    (desk.test.app.current, desk.test.app.playing) = (None, false);
+    desk.test.app.queue.clear();
+    from_desktop(&mut desk, SysEvent::Toggle);
+    assert_eq!(desk.commands(), ["end"]);
+
+    // nothing follows, so nothing else would end it
+    let mut desk = Desk::listens("quiet");
+    desk.test.app.queue.truncate(desk.test.app.queue_index + 1);
+    from_desktop(&mut desk, SysEvent::Next);
+    assert_eq!(desk.commands(), ["end"]);
+}
+
+#[test]
+fn lyrics_that_arrive_do_not_end_a_preview() {
+    for sounds in [false, true] {
+        let mut desk = Desk::open("lyrics");
+        let before = desk.draft();
+        assert!(before.is_auto);
+        desk.click("Listen");
+        if sounds {
+            [31, 32].into_iter().for_each(|id| desk.stream(id));
+        }
+        desk.commands();
+        let synced = (0..95).map(|line| (5.0 + 2.0 * f64::from(line), "la la la".to_owned())).collect();
+        desk.answer(Ev::Lyrics { track_id: 31, lyrics: Some(Lyrics { plain: String::new(), synced, word_times: Vec::new() }) });
+        desk.frame();
+        assert!(desk.draft() == before && desk.test.app.listening.is_some(), "sounds: {sounds}");
+        if !sounds {
+            [31, 32].into_iter().for_each(|id| desk.stream(id));
+            assert_eq!(desk.commands().len(), 1);
+        }
+        assert!(desk.commands().is_empty(), "sounds: {sounds}");
+        desk.over(None);
+        desk.frame();
+        assert!(desk.draft() != before, "it learns them afterwards");
+    }
+
+    // what the user changes still counts at once
+    let mut desk = Desk::listens("lyrics");
+    desk.click("Auto");
+    desk.over(None);
+    desk.click("Listen");
+    [31, 32].into_iter().for_each(|id| desk.stream(id));
+    desk.commands();
+    desk.click("First beat");
+    assert_eq!(desk.commands(), ["end"]);
+}
+
+#[test]
+fn another_device_plays_on() {
+    let mut desk = Desk::open("elsewhere");
+    desk.test.app.is_elsewhere = true;
+    [31, 32].into_iter().for_each(|id| desk.test.app.net.know_stream(id));
+    assert!(desk.frame().contains(ELSEWHERE));
+    desk.press(Key::Space);
+    assert_eq!(desk.toast(), ELSEWHERE);
+    assert!(desk.requests().is_empty() && desk.test.app.listening.is_none());
+
+    // what is on disk needs nobody's leave
+    let save = |desk: &mut Desk| [31, 32].into_iter().for_each(|id| desk.test.app.downloads.save(&song(id), &wav()));
+    save(&mut desk);
+    desk.test.app.toast = None;
+    assert!(!desk.frame().contains(ELSEWHERE));
+    desk.click("Listen");
+    assert_eq!(desk.commands().len(), 1);
+
+    let takes_over = |desk: &mut Desk| desk.answer(Ev::PlaysElsewhere { device: Some("phone".into()) });
+    let mut desk = Desk::listens("elsewhere");
+    desk.say(AudioEv::Paused(true));
+    takes_over(&mut desk);
+    assert_eq!(desk.commands(), ["end"]);
+    assert_eq!(desk.toast(), ELSEWHERE);
+    desk.over(None);
+    assert!(desk.test.app.listening.is_none() && !desk.test.app.playing);
+
+    let mut desk = Desk::open("elsewhere");
+    desk.click("Listen");
+    takes_over(&mut desk);
+    [31, 32].into_iter().for_each(|id| desk.stream(id));
+    assert!(desk.test.app.listening.is_none() && !desk.commands().iter().any(|cmd| cmd.starts_with("audition")));
+
+    let mut desk = Desk::open("elsewhere");
+    save(&mut desk);
+    desk.click("Listen");
+    desk.say(AudioEv::Paused(true));
+    desk.commands();
+    takes_over(&mut desk);
+    assert!(desk.commands().is_empty() && desk.test.app.listening.is_some());
+}
+
+#[test]
+fn a_claim_that_waits_goes_with_the_music() {
+    let dropped = |desk: &mut Desk| std::iter::from_fn(|| desk.test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::DropClaim)).count();
+    let mut desk = Desk::open("claim");
+    desk.click("Listen");
+    assert_eq!(dropped(&mut desk), 0, "the music still plays");
+    [31, 32].into_iter().for_each(|id| desk.stream(id));
+    assert_eq!(dropped(&mut desk), 1);
+
+    let mut desk = Desk::open("claim");
+    (desk.test.app.loading, desk.test.app.autoplay, desk.test.app.playing) = (Some(2), true, true);
+    desk.click("Listen");
+    assert_eq!(dropped(&mut desk), 1);
+}
+
+#[test]
+fn it_can_be_stopped_when_the_connection_goes() {
+    let mut desk = Desk::listens("offline");
+    desk.test.app.offline = true;
+    desk.click("Stop");
+    assert_eq!(desk.commands(), ["end"]);
+}
+
+/// Song 31 plays, and the engine knows the transition of the user's own into song 32.
+fn plays_ones_own(name: &str) -> (Desk, Mix) {
+    let mut desk = Desk::open(name);
+    let app = &mut desk.test.app;
+    (app.queue, app.queue_index, app.current, app.playing_from) = (vec![song(31), song(32)], 0, Some(song(31)), Some("Morning".into()));
+    app.preload = None;
+    desk.click("Echo");
+    let mix = desk.draft().mix;
+    desk.click("Done");
+    desk.frame();
+    desk.answer(Ev::Stream { track_id: 32, info: StreamInfo::default(), preload: true });
+    desk.frame();
+    desk.requests();
+    desk.commands();
+    (desk, mix)
+}
+
+/// How the engine is to go on to the next song, if it was told anew.
+fn told_anew(desk: &Desk) -> Vec<Follow> {
+    desk.asked.try_iter().filter_map(|cmd| if let AudioCmd::Refollow { follow, .. } = cmd { Some(follow) } else { None }).collect()
+}
+
+#[test]
+fn the_engine_hears_of_the_mix_again_after_each_change() {
+    let (mut desk, mix) = plays_ones_own("sought");
+    desk.edit();
+    desk.click("Listen");
+    desk.stream(31);
+    assert!(told_anew(&desk).is_empty());
+    desk.stream(32);
+    assert!(told_anew(&desk) == [Follow::Mix(mix)], "it has put the song aside");
+    desk.frame();
+    assert!(told_anew(&desk).is_empty());
+    desk.over(None);
+    assert!(told_anew(&desk) == [Follow::Mix(mix)], "it has loaded the song again");
+}
+
+#[test]
+fn a_transition_counts_only_in_its_list() {
+    let (mut desk, mix) = plays_ones_own("list");
+    // else the choice waits for them, and is made anew when they come
+    for track_id in [31, 32] {
+        desk.answer(Ev::Lyrics { track_id, lyrics: Some(Lyrics::default()) });
+    }
+    assert!(told_anew(&desk).is_empty());
+    desk.test.app.cfg.set_mixes("Evening", true);
+    desk.test.app.playing_from = Some("Evening".into());
+    desk.frame();
+    let told = told_anew(&desk);
+    assert!(told.len() == 1 && told[0] != Follow::Mix(mix));
+}
+
 #[test]
 fn it_says_why_there_is_nothing_to_hear() {
     let mut desk = Desk::open("reasons");
@@ -341,10 +640,41 @@ fn it_says_why_there_is_nothing_to_hear() {
     assert!(desk.commands().is_empty());
 
     let mut desk = Desk::listens("reasons");
-    desk.test.app.net.know_stream(31);
+    [31, 32].into_iter().for_each(|id| desk.test.app.net.know_stream(id));
     desk.over(Some("The stream could not be read."));
     assert_eq!(desk.toast(), "The stream could not be read.");
     assert!(desk.frame().contains("Listen"));
+    assert!(![31, 32].into_iter().any(|id| desk.test.app.net.knows_stream(id)), "the address may be the reason");
+}
+
+#[test]
+fn a_transition_that_cannot_be_kept_is_told_of() {
+    let mut desk = Desk::open("refused");
+    desk.click("Echo");
+    // it leaves the song after its end now
+    desk.test.app.mixing.shape_arrived(31, Some(Shape { seconds: 100.0, loud_to: 90.0, ..shape() }));
+    desk.frame();
+    desk.click("Done");
+    assert_eq!(desk.toast(), "This transition cannot be kept.");
+    assert!(desk.kept().is_empty());
+}
+
+#[test]
+fn each_change_is_in_the_file_at_once() {
+    let mut desk = Desk::open("at-once");
+    desk.click("Echo");
+    desk.click("Done");
+    desk.waits_for("transitions", 1);
+    desk.edit();
+    desk.click("Back to automatic");
+    desk.waits_for("transitions", 0);
+    desk.click("First beat");
+    desk.waits_for("first_beats", 1);
+    desk.click("Echo");
+    desk.click("Done");
+    desk.waits_for("transitions", 1);
+    desk.answer(Ev::Deleted { uuid: "Morning".into() });
+    desk.waits_for("transitions", 0);
 }
 
 #[test]

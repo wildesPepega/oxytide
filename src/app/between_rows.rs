@@ -236,6 +236,20 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_that_is_there_twice_has_two_buttons() {
+        let mut test = list(12);
+        test.songs()[4..6].clone_from_slice(&[song(1), song(2)]);
+        test.app.mixing.mixes().put(own(1, 2));
+        point_at(&mut test, Pos2::ZERO);
+        let drawn = test.frame(vec![]);
+        for (index, nth) in [(0, 1), (1, 2)] {
+            let place = test.ctx.read_response(button_id(1, 2, nth)).expect("a button").rect.center();
+            let [upper, lower] = [1, 2].map(|id| drawn.texts(&format!("Song {id}"))[index].center());
+            assert!(place.y > upper.y && place.y < lower.y, "{nth}: {place:?} between {upper:?} and {lower:?}");
+        }
+    }
+
+    #[test]
     fn a_click_enter_and_the_menu_open_the_editor() {
         for theme in [GLASS, FLOOD] {
             let mut test = list_in(theme, 12);

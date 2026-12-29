@@ -1268,7 +1268,7 @@ impl App {
                             self.rebuild_shuffle(self.queue_index);
                         }
                         // the last song ran out before the answer came: go on with the new ones
-                        if self.finished && self.resume.is_none() && self.queue.len() > from && self.current.as_ref().is_some_and(|c| c.id == track_id) {
+                        if self.finished && self.resume.is_none() && self.queue.len() > from && self.current.as_ref().is_some_and(|c| c.id == track_id) && !self.is_song_aside() {
                             self.advance(true);
                         }
                     }
@@ -1541,7 +1541,7 @@ impl App {
                         self.position = position;
                         // apart from its answer to a seek, the engine only reports while it plays: the
                         // button must say so too (in a jam it shows the room's state)
-                        if is_report && !self.playing && !self.finished && self.jam.is_none() {
+                        if is_report && !self.playing && !self.finished && self.jam.is_none() && !self.is_song_aside() {
                             self.playing = true;
                         }
                     }
@@ -2112,6 +2112,11 @@ impl App {
         if self.queue.is_empty() {
             return;
         }
+        if by == By::Hand {
+            self.end_listening();
+        }
+        // a song that begins by itself would be cut off by the preview after a moment
+        let play = play && !self.is_listening();
         let track = self.queue[self.queue_index].clone();
         // nothing of a jam goes to disk
         if self.jam.is_none() {
@@ -2367,6 +2372,9 @@ impl App {
             }
             return;
         }
+        if !auto {
+            self.end_listening();
+        }
         if self.queue.is_empty() {
             return;
         }
@@ -2409,6 +2417,7 @@ impl App {
         if self.in_jam() {
             return self.jam_previous();
         }
+        self.end_listening();
         if self.queue.is_empty() {
             return;
         }
@@ -2440,6 +2449,7 @@ impl App {
         if self.in_jam() {
             return self.jam_toggle();
         }
+        self.end_listening();
         if self.current.is_none() {
             return;
         }
@@ -2473,6 +2483,7 @@ impl App {
         if self.in_jam() {
             return self.jam_seek(pos);
         }
+        self.end_listening();
         if self.loading.is_some() {
             self.start_seek = Some(pos);
         }
@@ -3163,7 +3174,8 @@ impl App {
             match event {
                 SysEvent::Play if !self.playing => self.toggle_play(),
                 SysEvent::Pause | SysEvent::Stop if self.playing => self.toggle_play(),
-                SysEvent::Play | SysEvent::Pause | SysEvent::Stop => {}
+                // the song is as it is to be, and a preview is not what was asked for
+                SysEvent::Play | SysEvent::Pause | SysEvent::Stop => self.end_listening(),
                 SysEvent::Toggle => self.toggle_play(),
                 SysEvent::Next => self.advance(false),
                 SysEvent::Previous => self.previous(),
