@@ -35,6 +35,8 @@ fn without_shapes(window: Vec2) -> TestApp {
         track
     };
     test.app.open_mix_editor("Morning", &key(song(31), OLD, "Bb"), &key(song(32), NEW, "F"));
+    // tests have no file for transitions, which it says
+    test.app.toast = None;
     test
 }
 

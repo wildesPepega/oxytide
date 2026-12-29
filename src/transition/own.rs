@@ -256,6 +256,11 @@ impl Mixes {
         self.transitions.iter().filter_map(|entry| entry.used.as_ref()).find(|own| own.is_for(list, old, new))
     }
 
+    /// The old and the new song of every transition of that list.
+    pub fn pairs<'a>(&'a self, list: &'a str) -> impl Iterator<Item = (u64, u64)> + 'a {
+        self.transitions.iter().filter_map(|entry| entry.used.as_ref()).filter(move |own| own.list == list).map(|own| (own.old, own.new))
+    }
+
     /// `false`: refused, because it would not be read again. What is there stays.
     pub fn put(&mut self, own: Own) -> bool {
         if !own.is_sound() {

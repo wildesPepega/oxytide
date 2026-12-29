@@ -1,6 +1,7 @@
 //! A transition that is changed by hand.
 
 use super::mix::{back_after, in_order, of_kind, Place, ROUNDING};
+use super::own::Own;
 use super::{mix, Curve, Kind, Mix, Side, Tempo};
 use crate::beat::{Grid, Shape};
 
@@ -49,6 +50,12 @@ const LEAVE_FROM: f64 = 0.5;
 const ENTER_TO: f64 = 0.5;
 /// The old song sounds for so many seconds at least.
 const LEAST: f64 = 2.0;
+
+impl From<&Own> for Draft {
+    fn from(own: &Own) -> Self {
+        Self::kept(own.mix, own.bars, own.has_own_curves)
+    }
+}
 
 impl Pair<'_> {
     fn shapes(&self) -> [Shape; 2] {
@@ -387,6 +394,14 @@ pub fn with_first(shape: Shape, first: f64, beat: f64) -> Shape {
 pub fn camelot(key: (u8, bool)) -> String {
     let number = (mix::major(key) * 7 + 7) % 12 + 1;
     format!("{number}{}", if key.1 { 'A' } else { 'B' })
+}
+
+/// "B flat major", spelled as it is usually written.
+pub fn key_name((tonic, is_minor): (u8, bool)) -> String {
+    const MAJOR: [&str; 12] = ["C", "D flat", "D", "E flat", "E", "F", "F sharp", "G", "A flat", "A", "B flat", "B"];
+    const MINOR: [&str; 12] = ["C", "C sharp", "D", "E flat", "E", "F", "F sharp", "G", "G sharp", "A", "B flat", "B"];
+    let (names, scale) = if is_minor { (MINOR, "minor") } else { (MAJOR, "major") };
+    format!("{} {scale}", names[usize::from(tonic % 12)])
 }
 
 #[cfg(test)]
@@ -973,6 +988,10 @@ mod tests {
         let named = [((10, false), "6B"), ((7, true), "6A"), ((0, false), "8B"), ((9, true), "8A"), ((4, false), "12B"), ((8, true), "1A"), ((11, false), "1B")];
         for (key, name) in named {
             assert_eq!(camelot(key), name);
+        }
+        let in_words = [((10, false), "B flat major"), ((8, true), "G sharp minor"), ((6, false), "F sharp major"), ((9, true), "A minor")];
+        for (key, name) in in_words {
+            assert_eq!(key_name(key), name);
         }
     }
 }

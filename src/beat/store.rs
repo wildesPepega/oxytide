@@ -47,6 +47,11 @@ impl Shapes {
         self.songs.iter().rev().find(|(known, _)| *known == song).map(|(_, shape)| *shape)
     }
 
+    /// Beats a minute of the songs that have a beat.
+    pub fn tempos(&self) -> impl Iterator<Item = (u64, f64)> + '_ {
+        self.songs.iter().filter_map(|(song, shape)| Some((*song, 60.0 / shape.grid?.beat)))
+    }
+
     /// Writes on a thread of its own, because songs arrive while the window is drawn.
     pub fn put(&mut self, song: u64, shape: Shape) {
         self.is_changed |= self.insert(song, shape);

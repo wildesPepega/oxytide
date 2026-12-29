@@ -18,6 +18,7 @@ use crate::model::{format_duration, Track};
 use crate::theme::{color, look};
 use crate::timeline::share_of_way;
 use crate::transition::edit::{camelot, Deck, Draft, Lane, Pair, Refused, LENGTHS};
+use crate::transition::own::Own;
 use crate::transition::{key_of, Curve, Kind, Mix, Side, Tempo};
 use crate::ui::{self, icons};
 
@@ -66,6 +67,7 @@ const NO_CURVES: &str = "An echo is a cut, there is nothing to shape.";
 const NO_LENGTH: &str = "An echo is a cut, it has no length.";
 const NOTE: &str = "Kept on this computer. TIDAL has no place for transitions, so others do not hear them.";
 const WAITING: &str = "Finding the beat of both songs…";
+const OTHER_LENGTH: &str = "One of these songs has another length now, so your transition is not used any more.";
 const FIRST_BEAT: &str = "Moves the bars of this song by one beat, for songs where Oxytide counted wrong.";
 
 pub struct MixEditor {
@@ -73,7 +75,12 @@ pub struct MixEditor {
     pub old: Track,
     pub new: Track,
     known: Option<Known>,
+    /// What was made for this pair before, until both shapes tell whether it still fits.
+    kept: Option<Own>,
     draft: Option<Draft>,
+    /// Why Listen is off, and why there is no shape of a song.
+    silence: Option<&'static str>,
+    troubles: [Option<&'static str>; 2],
     undo: Vec<Draft>,
     drag: Option<Drag>,
     shown: Option<View>,
@@ -93,7 +100,7 @@ pub struct MixEditor {
     /// From the keys, which are read before the window is drawn.
     ask: Option<EditorAsk>,
     #[cfg(test)]
-    asked: Vec<EditorAsk>,
+    pub asked: Vec<EditorAsk>,
 }
 
 /// What the window asks of the app.
@@ -322,13 +329,25 @@ fn inks() -> [Color32; 2] {
 
 impl MixEditor {
     /// `None` until both shapes are there.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Listen and keeping a transition use it"))]
     pub fn draft(&self) -> Option<Draft> {
         self.draft
     }
 
+    /// The lengths of both songs.
+    pub fn seconds(&self) -> Option<[f64; 2]> {
+        self.known.as_ref().map(|known| known.shapes.map(|shape| shape.seconds))
+    }
+
+    pub fn grid(&self, deck: Deck) -> Option<Grid> {
+        self.known.as_ref()?.shapes[usize::from(deck == Deck::New)].grid
+    }
+
+    pub fn go_automatic(&mut self) {
+        self.picked = None;
+        self.change(|draft, pair| *draft = Draft::automatic(pair));
+    }
+
     /// The seconds of the old and the new song that are heard now. `None`: nothing plays.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Listen uses it"))]
     pub fn set_listening(&mut self, at: Option<(Option<f64>, Option<f64>)>) {
         let mix = self.draft.map(|draft| draft.mix);
         let heard = at.zip(mix).and_then(|((old, new), mix)| old.map(|at| at - mix.leave).or_else(|| Some(mix.tempo.heard(new? - mix.enter))));
@@ -392,12 +411,17 @@ impl MixEditor {
         }
     }
 
-    fn learn(&mut self, known: Known) {
+    /// `false`: the transition that was kept is for songs of other lengths.
+    fn learn(&mut self, known: Known) -> bool {
+        let kept = self.kept.take();
+        let fitting = kept.as_ref().filter(|own| own.fits(known.shapes[0].seconds, known.shapes[1].seconds));
+        let is_fitting = kept.is_some() == fitting.is_some();
         // what was changed by hand stays
         if self.draft.is_none_or(|draft| draft.is_auto) {
-            self.draft = Some(Draft::automatic(&known.pair()));
+            self.draft = Some(fitting.map_or_else(|| Draft::automatic(&known.pair()), Draft::from));
         }
         self.known = Some(known);
+        is_fitting
     }
 
     fn song_line(&mut self, ui: &mut Ui, deck: Deck, ink: Color32) -> bool {
@@ -464,7 +488,13 @@ impl MixEditor {
         let corners = l.round(8.0);
         painter.rect_filled(rect, corners, band());
         let (Some(known), Some(draft)) = (&self.known, self.draft) else {
-            painter.text(rect.center(), Align2::CENTER_CENTER, WAITING, FontId::proportional(14.0), l.text_dim);
+            let say = |at: Pos2, text: &str| painter.text(at, Align2::CENTER_CENTER, text, FontId::proportional(14.0), l.text_dim);
+            if self.troubles == [None; 2] {
+                say(rect.center(), WAITING);
+            }
+            for (lane, trouble) in lanes.iter().zip(self.troubles) {
+                trouble.map(|trouble| say(lane.center(), trouble));
+            }
             return;
         };
 
@@ -613,11 +643,12 @@ impl MixEditor {
         let chosen = chosen_of(false, &kinds, &|i| refused[i].is_some());
         let chosen_length = chosen_of(true, &rooms, &|i| !has_room[i]);
         if let Some(chosen) = chosen {
-            self.picked = None;
-            self.change(|draft, pair| match KINDS[chosen].1 {
-                Some(kind) => _ = draft.choose(pair, kind),
-                None => *draft = Draft::automatic(pair),
-            });
+            if let Some(kind) = KINDS[chosen].1 {
+                self.picked = None;
+                self.change(|draft, pair| _ = draft.choose(pair, kind));
+            } else {
+                self.go_automatic();
+            }
         }
         if let Some(chosen) = chosen_length {
             self.change(|draft, pair| _ = draft.last(pair, LENGTHS[chosen]));
@@ -789,14 +820,23 @@ impl MixEditor {
             if is_on && resp.clicked() {
                 ask = Some(answer);
             }
+            resp
         };
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (icon, label) = if self.heard.is_some() { (icons::STOP, "Stop") } else { (icons::PLAY, "Listen") };
-            button(ui, self.draft.is_some(), icon, label, true, self.listen());
+            let resp = button(ui, self.draft.is_some() && self.silence.is_none(), icon, label, true, self.listen());
+            if let Some(why) = self.silence {
+                resp.on_disabled_hover_text(why);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 button(ui, true, "", "Done", false, EditorAsk::Closed);
                 button(ui, self.draft.is_some_and(|draft| !draft.is_auto), "", "Back to automatic", false, EditorAsk::Automatic);
+                if let Some(why) = self.silence.filter(|_| ui.available_width() > 100.0) {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(why).size(13.0).color(look().text_dim)).truncate());
+                    });
+                }
             });
         });
         ask
@@ -923,14 +963,21 @@ impl Wave<'_> {
 }
 
 impl App {
-    #[cfg_attr(not(any(test, debug_assertions)), expect(dead_code, reason = "the button between two songs opens it"))]
-    pub(super) fn open_mix_editor(&mut self, list: &str, old: &Track, new: &Track) {
+    /// `uuid`: of the list in which `new` follows on `old`.
+    pub(super) fn open_mix_editor(&mut self, uuid: &str, old: &Track, new: &Track) {
+        self.close_mix_editor();
+        self.tell_if_not_kept();
+        self.ask_for_lyrics_of([old.id, new.id].into_iter());
+        let list = self.list_key(uuid);
         self.mix_editor = Some(MixEditor {
-            list: list.to_owned(),
+            kept: self.mixing.mixes().get(&list, old.id, new.id).cloned(),
+            list,
             old: old.clone(),
             new: new.clone(),
             known: None,
             draft: None,
+            silence: None,
+            troubles: [None; 2],
             undo: Vec::new(),
             drag: None,
             shown: None,
@@ -950,7 +997,7 @@ impl App {
     fn shape_to_edit(&self, song: &Track) -> Option<Shape> {
         #[cfg(debug_assertions)]
         if crate::demo::is_silent() {
-            return crate::demo::shape(song.id, f64::from(song.duration));
+            return crate::demo::shape(song.id, f64::from(song.duration)).map(|shape| self.mixing.corrected(song.id, shape));
         }
         self.mixing.shape(song.id)
     }
@@ -966,13 +1013,17 @@ impl App {
         }
         let news = (self.mixing.news(), self.lyrics_rev);
         let songs = [&editor.old, &editor.new];
+        editor.silence = self.why_silent(songs);
+        editor.troubles = songs.map(|song| self.why_unknown(song));
         let [Some(old), Some(new)] = songs.map(|song| self.shape_to_edit(song)) else { return };
         if editor.drag.is_some() || editor.known.as_ref().is_some_and(|known| known.news == news && known.shapes == [old, new]) {
             return;
         }
         let keys = songs.map(|song| key_of(song.key.as_deref(), song.key_scale.as_deref()));
         let sung = songs.map(|song| self.sung(song));
-        editor.learn(Known { shapes: [old, new], keys, sung, fallback: self.cfg.crossfade_secs, news });
+        if !editor.learn(Known { shapes: [old, new], keys, sung, fallback: self.cfg.crossfade_secs, news }) {
+            self.toast(OTHER_LENGTH.into());
+        }
     }
 
     /// Instead of the keys for the player.
@@ -1044,16 +1095,6 @@ impl App {
         let ask = editor.ask.take().or(modal.inner).or(modal.should_close().then_some(EditorAsk::Closed));
         self.mix_editor = Some(editor);
         ask
-    }
-
-    pub(super) fn answer_mix_editor(&mut self, ask: EditorAsk) {
-        #[cfg(test)]
-        if let Some(editor) = &mut self.mix_editor {
-            editor.asked.push(ask);
-        }
-        if ask == EditorAsk::Closed {
-            self.mix_editor = None;
-        }
     }
 }
 

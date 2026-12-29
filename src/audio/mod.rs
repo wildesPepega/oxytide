@@ -149,9 +149,7 @@ pub enum AudioCmd {
     ListDevices,
     SetDevice(String),
     /// Play how `old` goes over into `new`, and then put back what is loaded now, paused.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the editor of transitions sends it"))]
     Audition { old: Heard, new: Heard, mix: Mix },
-    #[cfg_attr(not(test), expect(dead_code, reason = "the editor of transitions sends it"))]
     EndAudition,
 }
 

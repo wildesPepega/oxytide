@@ -490,19 +490,16 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
             // a local test stream (`OXYTIDE_DEMO_STREAM=http://127.0.0.1:…/file.flac`), to try
             // playback without an account; several (separated by commas or spaces) take turns
             Cmd::ResolveTrack { track_id, preload, .. } => {
-                let urls = std::env::var("OXYTIDE_DEMO_STREAM").unwrap_or_default();
-                if let Some(url) = stream_of(track_id, &urls, &mut STREAMED.lock().unwrap()).map(str::to_string) {
+                if let Some(info) = stream_to_try(track_id) {
                     log::info!("demo stream for {track_id} (preload {preload})");
-                    let info = crate::model::StreamInfo {
-                        source: crate::manifest::Source::File(url),
-                        codec: None,
-                        audio_quality: Some("LOSSLESS".into()),
-                        bit_depth: Some(16),
-                        sample_rate: Some(44_100),
-                        ..Default::default()
-                    };
                     let _ = ev.send(Ev::Stream { track_id, info, preload });
                 }
+            }
+            Cmd::ResolveAudition { track_id } => {
+                let _ = ev.send(match stream_to_try(track_id) {
+                    Some(info) => Ev::AuditionStream { track_id, info },
+                    None => Ev::AuditionFailed { track_id, message: "The demo has no sound.".into(), is_elsewhere: false },
+                });
             }
             // `OXYTIDE_DEMO_WAVEFORM_STREAM`: another address than for playback, so that a test
             // server can tell the two apart
@@ -518,6 +515,19 @@ pub async fn worker(mut rx: CmdReceiver<Cmd>, ev: Sender<Ev>) {
             _ => {}
         }
     }
+}
+
+fn stream_to_try(song: u64) -> Option<crate::model::StreamInfo> {
+    let urls = std::env::var("OXYTIDE_DEMO_STREAM").unwrap_or_default();
+    let url = stream_of(song, &urls, &mut STREAMED.lock().unwrap())?.to_string();
+    Some(crate::model::StreamInfo {
+        source: crate::manifest::Source::File(url),
+        codec: None,
+        audio_quality: Some("LOSSLESS".into()),
+        bit_depth: Some(16),
+        sample_rate: Some(44_100),
+        ..Default::default()
+    })
 }
 
 /// The songs that have an address, in the order in which they got it.
