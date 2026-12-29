@@ -242,7 +242,9 @@ has reached.
 
 `Listen` counts a song for scrobbling once half of it, or 240 s, was heard.
 That
-stays. Mix leaves out 50 s at most, so only songs shorter than 100 s can miss it.
+stays. By itself Mix leaves out 50 s at most, so only songs shorter than 100 s
+can miss it. A transition made by hand can leave out up to half of a song, and
+such a song may not count.
 
 The timeline of the detail view lays whole songs end to end. With Mix the
 playhead glides over the parts that are left out. Drawing the overlap itself

@@ -256,6 +256,12 @@ fn check(drawn: &Drawn, design: &str) {
     assert!(!drawn.contains("use of"), "two widgets with one id in\n{design}");
 }
 
+/// The first `count` of them.
+pub fn accepted(count: usize) -> Vec<(String, Design)> {
+    let mut random = Random(SEED);
+    (0..1000).filter_map(|number| random.design(number, &mut BTreeSet::new())).take(count).collect()
+}
+
 #[test]
 fn a_hundred_odd_designs_can_be_drawn() {
     let mut random = Random(SEED);

@@ -31,12 +31,14 @@ pub const REACH: f32 = 24.0;
 const LEVELS: [(&str, Level); 3] = [("Queue", Level::Queue), ("Song", Level::Song), ("Lyrics", Level::Lyrics)];
 /// Of the window's height, on the lyrics level and on the queue level.
 pub const HALF: RangeInclusive<f32> = 0.135..=0.105;
-const BAND: Color32 = Color32::from_black_alpha(0x38);
+pub const BAND: Color32 = Color32::from_black_alpha(0x38);
 /// How much of the page's ground lies between a text and a cover of the relief behind it. White on a white cover
 /// is still readable.
 const SHADE: f32 = 0.75;
 /// Between two songs.
 const GAP: f32 = 2.0;
+/// The share of its ink that is left of a part that a transition leaves out.
+const LEFT_OUT: f32 = 0.5;
 /// Of the time at the playhead, and how far beside it.
 pub const TIME: f32 = 15.0;
 pub const BESIDE_PLAYHEAD: f32 = 9.0;
@@ -70,7 +72,7 @@ pub fn levels_size(ui: &egui::Ui) -> Vec2 {
 }
 
 /// A filled rectangle with soft edges on the left and right, so that it can move by less than a pixel.
-fn strip(mesh: &mut Mesh, x: Rangef, y: Rangef, color: Color32, pixel: f32) {
+pub fn strip(mesh: &mut Mesh, x: Rangef, y: Rangef, color: Color32, pixel: f32) {
     let soft = pixel.min(x.span()) / 2.0;
     let color = color.gamma_multiply((x.span() / pixel).min(1.0));
     let first = mesh.vertices.len() as u32;
@@ -118,8 +120,8 @@ pub fn lay_out(painter: &Painter, text: &str, font: FontId) -> Arc<Galley> {
 /// What the timeline is drawn in, on its band.
 pub struct Inks {
     /// Of the current song and of the others.
-    bars: [Color32; 2],
-    sung: Color32,
+    pub bars: [Color32; 2],
+    pub sung: Color32,
     pub text: Color32,
     /// Between a cover and the text on it.
     pub shade: Color32,
@@ -429,6 +431,8 @@ impl App {
         let (dt, pass) = (ui::glide_time(ctx), ctx.cumulative_pass_nr());
         // a frame of the slow pace counts whole here, a long rest does not
         let passed = ctx.input(|input| input.unstable_dt).min(0.2);
+        // the preload can have moved on to another song since the engine was told
+        let joint = self.mixing.joint(self.position).filter(|(song, _)| self.preload.is_some_and(|(.., id)| id == *song));
         for (place, span) in scene.axis.spans.iter().enumerate() {
             let reach = scene.reach(&self.stage.view, span);
             if reach.max < area.left() || reach.min > area.right() {
@@ -453,9 +457,26 @@ impl App {
             }
             let is_over = wave.is_settled() && envelope.is_some_and(Envelope::has_before);
             let bars = bars(span, envelope.map(|envelope| (envelope, *wave)), view, &scene.now, scene.zooms, -width, area.width(), is_current);
+            // where this song is heard with a transition, and where the other one sounds with it
+            let (heard, both) = joint
+                .filter(|_| span.has_length)
+                .and_then(|(next, mix)| {
+                    let x = |seconds| area.left() + view.x_of(span.start + seconds, &scene.now, scene.zooms);
+                    if is_current {
+                        let end = x(mix.leave + mix.length);
+                        Some((Rangef::new(f32::NEG_INFINITY, end), Rangef::new(x(mix.leave), end)))
+                    } else if place == scene.axis.current + 1 && span.id == next {
+                        let start = x(mix.enter);
+                        Some((Rangef::new(start, f32::INFINITY), Rangef::new(start, x(mix.enter + mix.tempo.passed(mix.length)))))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or((Rangef::EVERYTHING, Rangef::NOTHING));
+            let faded = |color: Color32, is_heard| if is_heard { color } else { color.gamma_multiply(LEFT_OUT) };
             let mut mesh = Mesh::default();
-            // with the band
-            let strips = if envelope.is_some() { bars.size_hint().0 + 1 } else { 3 };
+            // with the band and the line under an overlap
+            let strips = if envelope.is_some() { bars.size_hint().0 + 2 } else { 4 };
             mesh.reserve_vertices(8 * strips);
             mesh.reserve_triangles(6 * strips);
             // as far as it can be seen: a song can be millions of points wide
@@ -463,28 +484,35 @@ impl App {
             if band.min < band.max {
                 strip(&mut mesh, band, Rangef::new(middle - half, middle + half), BAND, pixel);
             }
-            let mut line: Option<(Rangef, bool)> = None;
-            let draw_line = |mesh: &mut Mesh, line: Option<(Rangef, bool)>| {
-                if let Some((x, is_played)) = line.filter(|_| far <= 0.5) {
-                    strip(mesh, x, Rangef::new(middle - 0.75, middle + 0.75), ink.gamma_multiply(alpha(is_played)), pixel);
+            // with whether it was played and is heard
+            let mut line: Option<(Rangef, (bool, bool))> = None;
+            let draw_line = |mesh: &mut Mesh, line: Option<(Rangef, (bool, bool))>| {
+                if let Some((x, (is_played, is_heard))) = line.filter(|_| far <= 0.5) {
+                    strip(mesh, x, Rangef::new(middle - 0.75, middle + 0.75), faded(ink.gamma_multiply(alpha(is_played)), is_heard), pixel);
                 }
             };
             for bar in bars {
                 let x = Rangef::new(area.left() + bar.x, area.left() + bar.x + width);
+                let kind = (bar.is_played, heard.contains(x.center()));
                 if bar.is_known {
                     draw_line(&mut mesh, line.take());
                     let bump = kick * (1.0 - (x.center() - playhead).abs() / BUMP_REACH).max(0.0);
                     let height = ((bar.share * 0.74 + bump).min(0.94) * half).max(1.0);
-                    strip(&mut mesh, x, Rangef::new(middle - height, middle + height), ink.gamma_multiply(alpha(bar.is_played)), pixel);
-                } else if let Some((drawn, _)) = line.as_mut().filter(|(_, is_played)| *is_played == bar.is_played) {
+                    let color = faded(ink.gamma_multiply(alpha(kind.0)), kind.1);
+                    strip(&mut mesh, x, Rangef::new(middle - height, middle + height), color, pixel);
+                } else if let Some((drawn, _)) = line.as_mut().filter(|(_, last)| *last == kind) {
                     drawn.max = x.max;
                 } else {
                     // it goes on where the last one ended
                     let from = line.map_or(x.min, |(last, _)| last.max);
-                    draw_line(&mut mesh, line.replace((Rangef::new(from, x.max), bar.is_played)));
+                    draw_line(&mut mesh, line.replace((Rangef::new(from, x.max), kind)));
                 }
             }
             draw_line(&mut mesh, line);
+            let both = Rangef::new(both.min.max(area.left() - GAP), both.max.min(reach.max - GAP).min(area.right() + GAP));
+            if both.min < both.max {
+                strip(&mut mesh, both, Rangef::new(middle + half - 2.0, middle + half), inks.sung, pixel);
+            }
             painter.add(mesh);
             if is_over {
                 self.envelopes.forget_before(span.id);
@@ -694,6 +722,7 @@ pub mod tests {
     use crate::app::jam::tests::in_jam;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::audio::{Audio, AudioCmd, AudioEv};
+    use crate::beat::{Grid, Shape as Beats};
     use crate::config::Motion;
     use crate::envelope::value;
     use crate::jam::room::Op;
@@ -702,6 +731,7 @@ pub mod tests {
     use crate::relief_gl::State;
     use crate::theme::read::read;
     use crate::timeline::{Level, Wish};
+    use crate::transition::{Follow, Kind, Mix, TransitionMode};
     use crate::ui::icons;
     use crate::words::tests::{curve, starts as word_starts, with_words};
 
@@ -1890,6 +1920,337 @@ pub mod tests {
                 assert!(test.app.position.is_finite());
             }
         }
+    }
+
+    /// 120 beats a minute, loud until 10 s before its end. It goes over into another such song 26 s before its end.
+    fn beaten() -> Beats {
+        Beats { seconds: 200.0, sound_from: 0.02, loud_from: 0.02, loud_to: 190.02, grid: Some(Grid { beat: 0.5, first: 0.02, head: 3.0, tail: 3.0 }) }
+    }
+
+    /// 4 % slower, and silent for 10 s at its start.
+    fn slower() -> Beats {
+        Beats { sound_from: 10.0, loud_from: 10.0, loud_to: 189.3, grid: Some(Grid { beat: 0.52, first: 0.02, head: 3.0, tail: 3.0 }), ..beaten() }
+    }
+
+    /// Paused at 100 of 200 s in song 2 with Mix, at rest on the song level. Songs 2 and 3 have their waveforms and
+    /// these shapes, and the engine does not have song 3 yet.
+    fn before_a_mix(next: Option<Beats>) -> (TestApp, Receiver<AudioCmd>, Sender<AudioEv>) {
+        let mut test = on(Some(Level::Song), VIEW);
+        let (asked, said) = listen(&mut test);
+        test.app.cfg.set_transition(TransitionMode::Mix);
+        for (id, beats) in [(2, Some(beaten())), (3, next)] {
+            test.app.envelopes.set_whole(id, Envelope::whole(vec![value(0.3); 20_000]).unwrap());
+            test.app.mixing.shape_arrived(id, beats);
+        }
+        frames(&mut test, 2);
+        // a choice that waits for lyrics is not told anew
+        for track_id in [2, 3] {
+            test.events.send(Ev::Lyrics { track_id, lyrics: None }).unwrap();
+        }
+        frames(&mut test, 400);
+        (test, asked, said)
+    }
+
+    fn stream_of_the_next(test: &mut TestApp) {
+        test.app.stream_ready(3, StreamInfo::default(), true);
+        frames(test, 2);
+    }
+
+    /// What the engine was told about how the next song follows.
+    fn follows(asked: &Receiver<AudioCmd>) -> Vec<Follow> {
+        let follow = |cmd| match cmd {
+            AudioCmd::Preload { follow, .. } | AudioCmd::Refollow { follow, .. } => Some(follow),
+            _ => None,
+        };
+        asked.try_iter().filter_map(follow).collect()
+    }
+
+    fn told(asked: &Receiver<AudioCmd>) -> Follow {
+        follows(asked).pop().expect("the engine was told nothing")
+    }
+
+    fn mix_of(asked: &Receiver<AudioCmd>) -> Mix {
+        let follow = told(asked);
+        let Follow::Mix(mix) = follow else { panic!("{follow:?}") };
+        mix
+    }
+
+    fn with_a_mix(next: Beats) -> (TestApp, Receiver<AudioCmd>, Sender<AudioEv>, Mix) {
+        let (mut test, asked, said) = before_a_mix(Some(next));
+        stream_of_the_next(&mut test);
+        let mix = mix_of(&asked);
+        (test, asked, said, mix)
+    }
+
+    /// Where a second of a song of the axis is.
+    fn x_in(test: &TestApp, id: u64, seconds: f64) -> f32 {
+        let span = scene(test).axis.spans.iter().find(|span| span.id == id).expect("the song is not on the axis");
+        at(test, span.start + seconds).x
+    }
+
+    /// The alphas of what is drawn of the waveform of a song between two of its seconds.
+    fn alphas(test: &TestApp, drawn: &Drawn, id: u64, from: f64, to: f64) -> Vec<u8> {
+        let (y, range) = (at(test, 0.0).y, x_in(test, id, from)..x_in(test, id, to));
+        let waveform = strips(drawn).into_iter().filter(|(rect, _)| rect.height() < 240.0 && (rect.center().y - y).abs() < 0.6);
+        waveform.filter(|(rect, _)| range.contains(&rect.center().x)).map(|(_, color)| color.a()).collect()
+    }
+
+    /// The strips of 2 points, from where to where.
+    fn lines(drawn: &Drawn) -> Vec<(Rect, Color32)> {
+        strips(drawn).into_iter().filter(|(rect, _)| (rect.height() - 2.0).abs() < 1e-3).collect()
+    }
+
+    fn is_at_a_half(dim: &[u8], heard: &[u8]) -> bool {
+        let half = |alpha: &u8| f32::from(*alpha) / 2.0;
+        !dim.is_empty() && !heard.is_empty() && dim.iter().all(|dim| heard.iter().all(|heard| (f32::from(*dim) - half(heard)).abs() <= 1.0))
+    }
+
+    fn is_even(alphas: &[u8]) -> bool {
+        !alphas.is_empty() && alphas.iter().all(|alpha| *alpha == alphas[0])
+    }
+
+    /// Whether the current song and the next one are drawn as without a transition.
+    fn is_unmarked(test: &TestApp, drawn: &Drawn) -> bool {
+        lines(drawn).is_empty() && is_even(&alphas(test, drawn, 2, 101.0, 200.0)) && is_even(&alphas(test, drawn, 3, 0.0, 60.0))
+    }
+
+    fn assert_the_overlap_is_underlined(test: &TestApp, drawn: &Drawn, mix: &Mix) {
+        let lines = lines(drawn);
+        let expected = [(2, mix.leave, mix.length), (3, mix.enter, mix.tempo.passed(mix.length))];
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for ((rect, color), (id, from, length)) in lines.iter().zip(expected) {
+            let [left, right] = [from, from + length].map(|seconds| x_in(test, id, seconds));
+            assert!((rect.left() - left).abs() < 0.5 && (rect.right() - right).abs() < 0.5, "song {id}: {rect:?}, not {left} to {right}");
+            assert_eq!(*color, Inks::new().sung);
+            // under the waveform, at the band
+            let half = test.window.y * HALF.start();
+            assert!((rect.top() - (at(test, 0.0).y + half - 2.0)).abs() < 1.0, "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn a_mix_dims_what_is_left_out_and_underlines_the_overlap() {
+        for has_waveform in [true, false] {
+            let (mut test, _asked, _said, mix) = with_a_mix(slower());
+            assert!(mix.enter > 5.0 && mix.tempo.speed > 1.03 && mix.length > 10.0, "{mix:?}");
+            if !has_waveform {
+                test.app.envelopes = crate::envelope::Store::default();
+                test.app.stage.waves.clear();
+            }
+            let drawn = frames(&mut test, 400);
+            let end = mix.leave + mix.length;
+            let heard = alphas(&test, &drawn, 2, 101.0, end);
+            assert!(is_at_a_half(&alphas(&test, &drawn, 2, end, 200.0), &heard), "{has_waveform}: {heard:?}");
+            let heard = alphas(&test, &drawn, 3, mix.enter, 60.0);
+            let before = alphas(&test, &drawn, 3, 0.0, mix.enter);
+            assert!(is_at_a_half(&before, &heard), "{has_waveform}: {before:?} and {heard:?}");
+            assert_the_overlap_is_underlined(&test, &drawn, &mix);
+            assert!(drawn.repaint > Duration::from_millis(400), "{has_waveform}: {:?}", drawn.repaint);
+        }
+    }
+
+    #[test]
+    fn an_echo_leaves_parts_out_and_has_no_line() {
+        let (mut test, _asked, _said, mix) = with_a_mix(Beats { grid: None, ..slower() });
+        assert_eq!((mix.kind, mix.length), (Kind::Echo, 0.0), "{mix:?}");
+        assert!(mix.enter > 5.0 && mix.leave < 195.0, "{mix:?}");
+        let drawn = test.frame(vec![]);
+        assert_eq!(lines(&drawn), []);
+        assert!(is_at_a_half(&alphas(&test, &drawn, 2, mix.leave, 200.0), &alphas(&test, &drawn, 2, 101.0, mix.leave)));
+        assert!(is_at_a_half(&alphas(&test, &drawn, 3, 0.0, mix.enter), &alphas(&test, &drawn, 3, mix.enter, 60.0)));
+    }
+
+    #[test]
+    fn another_mix_moves_the_marks_and_the_takeover_ends_them() {
+        let (mut test, asked, said, first) = with_a_mix(slower());
+        test.app.mixing.shape_arrived(2, Some(Beats { loud_to: 182.02, ..beaten() }));
+        let drawn = frames(&mut test, 400);
+        let mix = mix_of(&asked);
+        assert!((first.leave - mix.leave - 8.0).abs() < 0.1, "{first:?} {mix:?}");
+        assert_the_overlap_is_underlined(&test, &drawn, &mix);
+        let end = mix.leave + mix.length;
+        assert!(is_at_a_half(&alphas(&test, &drawn, 2, end, 200.0), &alphas(&test, &drawn, 2, 101.0, end)));
+
+        // the new song is heard and the old one is still the current one
+        test.app.position = mix.leave + 3.0;
+        said.send(AudioEv::Entered { track_id: 3 }).unwrap();
+        let drawn = frames(&mut test, 400);
+        assert_eq!(lines(&drawn).len(), 2);
+
+        let mut event = started(3);
+        if let AudioEv::Started { start, .. } = &mut event {
+            *start = mix.enter + mix.tempo.passed(mix.length / 2.0);
+        }
+        said.send(event).unwrap();
+        let drawn = frames(&mut test, 400);
+        assert_eq!(scene(&test).axis.spans[scene(&test).axis.current].id, 3);
+        assert_eq!(lines(&drawn), []);
+        for (id, from, to) in [(2, 0.0, 200.0), (3, 40.0, 60.0)] {
+            assert!(is_even(&alphas(&test, &drawn, id, from, to)), "song {id}: {:?}", alphas(&test, &drawn, id, from, to));
+        }
+        let start = test.app.position;
+        assert_eq!(alphas(&test, &drawn, 3, 0.0, mix.enter).first(), alphas(&test, &drawn, 3, mix.enter, start).first());
+    }
+
+    #[test]
+    fn a_mix_for_a_song_that_is_not_the_next_one_any_more_leaves_no_mark() {
+        let (mut test, _asked, _said, _) = with_a_mix(slower());
+        test.app.queue.swap(2, 3);
+        test.app.envelopes.set_whole(4, Envelope::whole(vec![value(0.3); 20_000]).unwrap());
+        let drawn = frames(&mut test, 400);
+        assert_eq!(test.app.preload.map(|(_, _, id)| id), Some(4));
+        assert_eq!(lines(&drawn), []);
+        assert!(is_even(&alphas(&test, &drawn, 2, 101.0, 200.0)) && is_even(&alphas(&test, &drawn, 4, 0.0, 60.0)));
+    }
+
+    #[test]
+    fn a_song_without_a_length_is_not_marked() {
+        let (mut test, _asked, _said, mix) = with_a_mix(slower());
+        test.app.queue[2].duration = 0;
+        let drawn = frames(&mut test, 400);
+        assert_eq!(lines(&drawn).len(), 1, "of the current song only");
+        assert!((lines(&drawn)[0].0.left() - x_in(&test, 2, mix.leave)).abs() < 0.5);
+        assert!(is_even(&alphas(&test, &drawn, 3, 0.0, 60.0)));
+
+        let (mut test, _asked, _said, mix) = with_a_mix(slower());
+        test.app.duration = 0.0;
+        let drawn = frames(&mut test, 400);
+        assert_eq!(lines(&drawn).len(), 1, "of the next song only");
+        assert!((lines(&drawn)[0].0.left() - x_in(&test, 3, mix.enter)).abs() < 0.5);
+    }
+
+    /// The engine drops a mix that a seek goes to or past, and says nothing about it.
+    #[test]
+    fn a_mix_that_was_skipped_by_a_seek_leaves_no_mark() {
+        // where the seeks go, from the place of the mix, and whether it is marked after them
+        let orders: [(&[f64], bool); 4] = [(&[5.0, -5.0], false), (&[-0.5], false), (&[-5.0], true), (&[5.0, -30.0], true)];
+        for (seeks, is_marked) in orders {
+            let (mut test, _asked, _said, mix) = with_a_mix(slower());
+            for seconds_after in seeks {
+                test.app.seek(mix.leave + seconds_after);
+                frames(&mut test, 400);
+            }
+            let drawn = test.frame(vec![]);
+            assert_eq!(lines(&drawn).len(), if is_marked { 2 } else { 0 }, "{seeks:?}");
+        }
+
+        let (mut test, _asked, said, mix) = with_a_mix(slower());
+        test.app.seek(mix.leave - 5.0);
+        test.app.position = mix.leave + 3.0;
+        assert_eq!(lines(&frames(&mut test, 400)), [], "its place is long gone and the new song does not sound");
+        // it has begun all the same
+        said.send(AudioEv::Entered { track_id: 3 }).unwrap();
+        assert_eq!(lines(&frames(&mut test, 400)).len(), 2);
+    }
+
+    #[test]
+    fn a_seek_far_enough_back_tells_the_same_mix_again() {
+        for has_begun in [false, true] {
+            let (mut test, asked, said, mix) = with_a_mix(slower());
+            if has_begun {
+                test.app.position = mix.leave + 3.0;
+                said.send(AudioEv::Entered { track_id: 3 }).unwrap();
+                frames(&mut test, 2);
+                assert!(test.app.is_entering());
+            } else {
+                test.app.seek(mix.leave + 5.0);
+                frames(&mut test, 2);
+            }
+            test.app.seek(mix.leave - 5.0);
+            assert_eq!(lines(&frames(&mut test, 400)), [], "{has_begun}: too late to be told again");
+            assert_eq!(follows(&asked), [], "{has_begun}");
+
+            test.app.seek(mix.leave - 30.0);
+            let drawn = frames(&mut test, 400);
+            assert_eq!(follows(&asked), [Follow::Mix(mix)], "{has_begun}");
+            assert_the_overlap_is_underlined(&test, &drawn, &mix);
+        }
+    }
+
+    #[test]
+    fn a_next_song_that_was_taken_back_is_not_marked_before_the_engine_has_it_again() {
+        for is_taken_over in [false, true] {
+            let (mut test, _asked, _said, _) = with_a_mix(slower());
+            if is_taken_over {
+                test.app.taken_over(None);
+                test.app.is_elsewhere = false;
+            } else {
+                test.app.queue.remove(2);
+                frames(&mut test, 2);
+                test.app.queue.insert(2, song(3));
+            }
+            let drawn = frames(&mut test, 400);
+            assert_eq!(test.app.preload.map(|(_, _, id)| id), Some(3), "{is_taken_over}");
+            assert_eq!(lines(&drawn), [], "{is_taken_over}");
+            assert!(is_unmarked(&test, &drawn), "{is_taken_over}");
+
+            stream_of_the_next(&mut test);
+            assert_eq!(lines(&frames(&mut test, 400)).len(), 2, "{is_taken_over}");
+        }
+
+        // the mixer had begun with it before it heard that it was taken back
+        let (mut test, _asked, said, mix) = with_a_mix(slower());
+        test.app.queue.remove(2);
+        frames(&mut test, 2);
+        test.app.position = mix.leave + 3.0;
+        said.send(AudioEv::Entered { track_id: 3 }).unwrap();
+        frames(&mut test, 2);
+        assert!(test.app.is_entering());
+    }
+
+    #[test]
+    fn a_second_song_like_the_next_one_is_not_marked() {
+        let (mut test, _asked, _said, _) = with_a_mix(slower());
+        test.app.queue[3] = song(3);
+        test.app.stage.view.wish(Wish::Level(Level::Queue));
+        let drawn = frames(&mut test, 400);
+        assert_eq!(scene(&test).axis.spans.iter().filter(|span| span.id == 3).count(), 2);
+        assert_eq!(lines(&drawn).len(), 2, "{:?}", lines(&drawn));
+    }
+
+    #[test]
+    fn a_mix_stays_marked_until_the_engine_says_that_it_began() {
+        let (mut test, _asked, _said, mix) = with_a_mix(slower());
+        // the player's reports reach the place of the mix before the word that the new song sounds
+        test.app.position = mix.leave + 3.0;
+        assert_eq!(lines(&frames(&mut test, 400)).len(), 2);
+    }
+
+    #[test]
+    fn another_setting_takes_the_marks_away() {
+        let (mut test, _asked, _said, _) = with_a_mix(slower());
+        test.app.cfg.set_transition(TransitionMode::Crossfade);
+        let drawn = frames(&mut test, 400);
+        assert!(is_unmarked(&test, &drawn));
+    }
+
+    #[test]
+    fn without_a_mix_nothing_is_marked() {
+        type Case = (&'static str, fn(&mut TestApp), Option<Beats>, Follow);
+        let cases: [Case; 3] = [
+            ("gapless", |test| test.app.position = 170.0, Some(slower()), Follow::Gapless),
+            ("as set", |_| (), None, Follow::AsSet),
+            ("Crossfade is set", |test| test.app.cfg.set_transition(TransitionMode::Crossfade), Some(slower()), Follow::AsSet),
+        ];
+        for (what, change, next, follow) in cases {
+            let [(told_test, with), (_, without)] = [true, false].map(|is_told| {
+                let (mut test, asked, _said) = before_a_mix(next);
+                change(&mut test);
+                frames(&mut test, 400);
+                if is_told {
+                    stream_of_the_next(&mut test);
+                    assert_eq!(told(&asked), follow, "{what}");
+                }
+                let drawn = frames(&mut test, 400);
+                (test, drawn)
+            });
+            assert!(lines(&with).is_empty() && is_even(&alphas(&told_test, &with, 3, 0.0, 60.0)), "{what}");
+            assert_eq!(strips(&with), strips(&without), "{what}");
+            assert_eq!(with.repaint, without.repaint, "{what}");
+        }
+        let (mut test, _asked, _said) = before_a_mix(Some(slower()));
+        let drawn = test.frame(vec![]);
+        assert!(is_unmarked(&test, &drawn), "the engine has nothing yet");
     }
 
     /// TIDAL's lines for the words of [`with_words`], from the fifth on, so that the column has other places for them.

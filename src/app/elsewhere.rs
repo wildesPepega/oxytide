@@ -81,6 +81,7 @@ impl App {
         // the engine would go on to it by itself
         if self.preload.take_if(|(_, _, id)| !self.from_disk.contains(id)).is_some() {
             self.audio.send(AudioCmd::ClearPreload);
+            self.mixing.unqueued();
         }
         if !self.is_streaming() {
             return;

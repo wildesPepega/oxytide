@@ -111,6 +111,10 @@ pub enum Cmd {
     ResolveEnvelope {
         track_id: u64,
     },
+    /// Look up the stream of a song that a preview needs. As for a next song, this claims nothing.
+    ResolveAudition {
+        track_id: u64,
+    },
     Image(String),
     /// The pointer rests on a song: fetch its stream address and open a connection to where its
     /// bytes come from, so a click starts it at once.
@@ -288,6 +292,15 @@ pub enum Ev {
         track_id: u64,
         is_refused: bool,
         is_lost: bool,
+    },
+    AuditionStream {
+        track_id: u64,
+        info: StreamInfo,
+    },
+    AuditionFailed {
+        track_id: u64,
+        message: String,
+        is_elsewhere: bool,
     },
     /// The stream of the track to play right now could not be fetched.
     StreamFailed {
@@ -566,6 +579,7 @@ async fn worker(
                 continue;
             }
             Cmd::ResolveTrack { .. }
+            | Cmd::ResolveAudition { .. }
             | Cmd::ResolveDownload { .. }
             | Cmd::LoadRewind { .. }
             | Cmd::LoadTrackInfo { .. }
@@ -620,6 +634,7 @@ async fn worker(
             Cmd::LoadUser => load_user(&mut client, &ev, number, &signed_out).await,
             Cmd::ResolveTrack { .. }
             | Cmd::ResolveEnvelope { .. }
+            | Cmd::ResolveAudition { .. }
             | Cmd::ResolveDownload { .. }
             | Cmd::LoadRewind { .. }
             | Cmd::LoadTrackInfo { .. }
@@ -1072,6 +1087,24 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
                 let _ = ev.send(Ev::StreamFailed { track_id, message: crate::http::redact(&e.to_string()), is_lost: is_cut_off(&e) });
             }
         },
+        Cmd::ResolveAudition { track_id } => {
+            let info = match prepared.get(track_id) {
+                Some(info) => Ok(info),
+                None => client.stream_info(track_id).await.inspect(|info| prepared.put(track_id, info.clone())),
+            };
+            let _ = ev.send(match info {
+                Ok(info) => Ev::AuditionStream { track_id, info },
+                Err(e) => {
+                    log::warn!("no stream for the preview of {track_id}: {}", crate::http::describe(&e));
+                    if crate::tidal::is_session_expired(&e) {
+                        let _ = ev.send(Ev::SessionExpired);
+                    } else if is_offline(&e) {
+                        let _ = ev.send(Ev::Offline);
+                    }
+                    Ev::AuditionFailed { track_id, message: crate::http::redact(&e.to_string()), is_elsewhere: crate::tidal::plays_elsewhere(&e) }
+                }
+            });
+        }
         // an expired session is left to the next request the user waits for
         Cmd::ResolveEnvelope { track_id } => {
             let _ = ev.send(match client.envelope_info(track_id).await {
@@ -2004,6 +2037,20 @@ mod waveform_tests {
             // a song that plays listens for other devices
             assert_eq!(counts, [1, 1, 0, usize::from(wanted == Purpose::Song { request: 1 })], "{wanted:?}");
         }
+    }
+
+    #[test]
+    fn a_preview_claims_nothing_and_is_told_apart_from_playback() {
+        let ask = || Cmd::ResolveAudition { track_id: 7 };
+        let (told, counts) = with_a_second_device(1, false, ask(), &Prepared::default());
+        assert!(matches!(&told[..], [Ev::AuditionFailed { track_id: 7, is_elsewhere: true, .. }]));
+        assert_eq!(counts, [1, 1, 0, 0]);
+        // the user's own claim is still open, and the preview leaves it alone
+        let prepared = Prepared::default();
+        prepared.put(7, StreamInfo::default());
+        let (told, counts) = with_a_second_device(1, false, ask(), &prepared);
+        assert!(matches!(&told[..], [Ev::AuditionStream { track_id: 7, .. }]));
+        assert_eq!(counts, [0, 0, 0, 0]);
     }
 
     #[test]

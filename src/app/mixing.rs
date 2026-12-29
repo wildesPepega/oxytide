@@ -1,15 +1,20 @@
 //! With `TransitionMode::Mix`: which transition the next song gets, and what has to be known for it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::app::App;
+use eframe::egui::Id;
+
+use crate::app::{App, LIKED_UUID};
 use crate::audio::AudioCmd;
 use crate::beat::{Shape, Shapes};
 use crate::config::StreamQuality;
 use crate::model::{CreditGroup, Lyrics, Track};
 use crate::net::Cmd;
-use crate::transition::{key_of, mix, plan, sung, Follow, Mix, Side, Transition, TransitionMode};
+use crate::transition::edit::with_first;
+use crate::transition::own::{Length, Mixes, Own};
+use crate::transition::{as_planned, key_of, mix, plan, sung, Follow, Mix, Side, Transition, TransitionMode};
 
 /// Seconds of a song below which the choice has too little to go by.
 const LEAST: f64 = 60.0;
@@ -22,8 +27,12 @@ const LYRICS: usize = 8;
 
 #[derive(Default)]
 pub struct Mixing {
-    /// Read when Mix is first on.
+    /// Read when Mix is first on or a transition is edited, as `mixes`.
     shapes: Option<Shapes>,
+    /// The user's own transitions and corrected first beats.
+    pub(super) mixes: Option<Mixes>,
+    /// For the page of a list, and the numbers and the list that it was made for.
+    notes: Option<((u64, u64, String), Arc<ListNotes>)>,
     /// Songs that were analysed in vain.
     without: HashSet<u64>,
     /// What TIDAL was asked about songs, for the choice or for the page. The newest last.
@@ -31,7 +40,7 @@ pub struct Mixing {
     /// Raised when `shapes` or `asked` have something new.
     news: u64,
     /// What the transition was worked out from last, and that transition.
-    chosen: Option<(Basis, Follow)>,
+    chosen: Option<(Basis, Choice)>,
     /// The next song that the engine has, and the transition it was told.
     told: Option<(u64, Follow)>,
     /// The same for the song before that one. The engine may have begun with it before it heard of the other one.
@@ -42,6 +51,63 @@ pub struct Mixing {
     entered: Option<(u64, Mix)>,
     /// How the current song came in, as long as it can still run at another tempo.
     came_in: Option<Mix>,
+}
+
+/// What the rows of a mixed list show beside the songs.
+#[derive(Default)]
+pub(super) struct ListNotes {
+    /// The user's own transitions by their songs, the old one first.
+    pub own: HashMap<(u64, u64), Own>,
+    /// Beats a minute, as far as they were measured.
+    pub tempos: HashMap<u64, f64>,
+}
+
+/// Why Oxytide makes no transition between two songs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Unmixed {
+    Album,
+    Short,
+}
+
+impl Unmixed {
+    /// The rule for what is played and for what the editor shows.
+    fn of(old: &Track, new: &Track, shapes: [Option<&Shape>; 2]) -> Option<Self> {
+        if follows_on_album(old, new) {
+            Some(Self::Album)
+        } else if shapes.into_iter().flatten().any(|shape| shape.seconds < LEAST) {
+            Some(Self::Short)
+        } else {
+            None
+        }
+    }
+
+    fn follow(self) -> Follow {
+        match self {
+            Self::Album => Follow::Gapless,
+            Self::Short => Follow::AsSet,
+        }
+    }
+}
+
+/// What two songs get that Oxytide makes no transition for.
+#[derive(Clone, Copy)]
+pub(super) struct LeftAlone {
+    pub why: &'static str,
+    /// What is heard, in the form of a mix.
+    pub heard: Mix,
+}
+
+#[derive(Clone, Copy)]
+struct Choice {
+    follow: Follow,
+    /// Made by the user, so nothing else has a say in it.
+    is_own: bool,
+}
+
+impl From<Follow> for Choice {
+    fn from(follow: Follow) -> Self {
+        Self { follow, is_own: false }
+    }
 }
 
 /// One request brings the lyrics of a song and then its credits.
@@ -92,9 +158,58 @@ struct Basis {
     news: u64,
     lyrics_rev: u64,
     has_come_in: bool,
+    /// Of the list that plays, for this account.
+    list: Id,
+    revision: u64,
 }
 
 impl Mixing {
+    /// Reads what is on disk, if that has not happened yet.
+    pub(super) fn load(&mut self) {
+        if self.shapes.is_none() || self.mixes.is_none() {
+            self.shapes.get_or_insert_with(Shapes::load);
+            self.mixes.get_or_insert_with(Mixes::load);
+            self.news += 1;
+        }
+    }
+
+    pub(super) fn mixes(&mut self) -> &mut Mixes {
+        self.load();
+        self.mixes.get_or_insert_default()
+    }
+
+    fn revision(&self) -> u64 {
+        self.mixes.as_ref().map_or(0, Mixes::revision)
+    }
+
+    /// `list` is a key of `mixes.json`.
+    pub(super) fn notes(&mut self, list: &str) -> Arc<ListNotes> {
+        self.load();
+        let (news, revision) = (self.news, self.revision());
+        if let Some((_, notes)) = self.notes.as_ref().filter(|((of_news, of_revision, of), _)| (*of_news, *of_revision) == (news, revision) && of == list) {
+            return Arc::clone(notes);
+        }
+        let own = self.mixes.as_ref().map_or_default(|mixes| mixes.of_list(list).map(|own| ((own.old, own.new), own.clone())).collect());
+        let tempos = self.shapes.as_ref().map_or_default(|shapes| shapes.tempos().collect());
+        let notes = Arc::new(ListNotes { own, tempos });
+        self.notes = Some(((news, revision, list.to_owned()), Arc::clone(&notes)));
+        notes
+    }
+
+    /// Whether a transition of the user's own is played between its songs.
+    pub(super) fn uses(&self, own: &Own, old: &Track, new: &Track) -> bool {
+        let length = |song: &Track| {
+            let measured = self.shapes.as_ref().and_then(|shapes| shapes.get(song.id));
+            measured.map_or_else(|| Length::Told(song.duration.into()), |shape| Length::Measured(shape.seconds))
+        };
+        own.fits(length(old), length(new))
+    }
+
+    /// The song was analysed in vain.
+    pub(super) fn is_without(&self, song: u64) -> bool {
+        self.without.contains(&song)
+    }
+
     pub fn shape_arrived(&mut self, song: u64, shape: Option<Shape>) {
         let shapes = self.shapes.get_or_insert_with(Shapes::load);
         if let Some(shape) = shape {
@@ -104,6 +219,21 @@ impl Mixing {
             self.without.insert(song);
         }
         self.news += 1;
+    }
+
+    /// With the first beat that the user has set.
+    pub fn shape(&self, song: u64) -> Option<Shape> {
+        Some(self.corrected(song, self.shapes.as_ref()?.get(song)?))
+    }
+
+    pub(super) fn corrected(&self, song: u64, shape: Shape) -> Shape {
+        let set = self.mixes.as_ref().and_then(|mixes| mixes.first_beat(song));
+        set.map_or(shape, |set| with_first(shape, set.first, set.beat))
+    }
+
+    /// Another number when a shape or lyrics have come.
+    pub fn news(&self) -> u64 {
+        self.news
     }
 
     fn note_asked(&mut self, song: u64) {
@@ -159,6 +289,22 @@ impl Mixing {
         (self.entered, self.replaced, self.came_in, self.is_unsure) = (None, None, None, true);
     }
 
+    /// The engine drops a mix that has begun, and one that a seek takes to less than a second before it, or past it.
+    pub fn seeks(&mut self, to: f64) {
+        let has_entered = self.entered.is_some();
+        if let Some((_, follow)) = &mut self.told {
+            if matches!(follow, Follow::Mix(mix) if has_entered || to + 1.0 >= mix.leave) {
+                *follow = Follow::Gapless;
+            }
+        }
+        self.sought();
+    }
+
+    /// The engine was told to forget the next song. `replaced` keeps it: the mixer may have begun with it.
+    pub fn unqueued(&mut self) {
+        self.replaced = self.told.take().or(self.replaced);
+    }
+
     /// The current song gives way to one that has to be loaded.
     pub fn left(&mut self) {
         (self.entered, self.replaced, self.came_in, self.told) = (None, None, None, None);
@@ -182,6 +328,9 @@ impl Mixing {
         if let Some(shapes) = &mut self.shapes {
             shapes.save();
         }
+        if let Some(mixes) = &mut self.mixes {
+            mixes.save();
+        }
     }
 
     /// Before the cache is cleared. The songs are analysed again.
@@ -189,12 +338,24 @@ impl Mixing {
         if let Some(shapes) = &mut self.shapes {
             shapes.forget();
         }
+        self.notes = None;
         self.without.clear();
     }
 
     pub fn forget(&mut self) {
         self.clear_shapes();
-        *self = Self::default();
+        // Transitions are not on TIDAL: they wait here for the account to come back.
+        *self = Self { mixes: self.mixes.take(), ..Self::default() };
+    }
+
+    /// The next song and the transition into it. `place`: where the current song is.
+    pub fn joint(&self, place: f64) -> Option<(u64, Mix)> {
+        let told = || match self.told? {
+            // after a seek the engine may have dropped the mix without a word: past its place the new song would sound
+            (song, Follow::Mix(mix)) if !self.is_unsure || place <= mix.leave + 1.0 => Some((song, mix)),
+            _ => None,
+        };
+        self.entered.or_else(told)
     }
 }
 
@@ -227,39 +388,84 @@ impl App {
         }
     }
 
-    fn follow(&self) -> Follow {
-        if self.transition().mode != TransitionMode::Mix {
-            return Follow::AsSet;
-        }
-        if self.in_jam() {
-            return Follow::Gapless;
-        }
-        let next = self.preload.and_then(|(index, _, id)| self.queue.get(index).filter(|song| song.id == id));
-        let Some((old, new)) = self.current.as_ref().zip(next) else { return Follow::AsSet };
-        if old.id == new.id || follows_on_album(old, new) {
-            return Follow::Gapless;
-        }
-        self.mixed(old, new).map_or(Follow::AsSet, Follow::Mix)
+    /// The key of a list in `mixes.json`: its uuid. The liked songs of all accounts share one uuid.
+    pub(super) fn list_key(&self, uuid: &str) -> String {
+        if uuid == LIKED_UUID { format!("{LIKED_UUID}:{}", self.cfg.user_id.unwrap_or_default()) } else { uuid.to_owned() }
     }
 
-    fn mixed(&self, old: &Track, new: &Track) -> Option<Mix> {
-        let shapes = self.mixing.shapes.as_ref()?;
-        let [old_shape, new_shape] = [shapes.get(old.id)?, shapes.get(new.id)?];
-        if old_shape.seconds.min(new_shape.seconds) < LEAST {
-            return None;
+    /// Whether the transitions between the songs of this list can be changed.
+    pub(super) fn edits_transitions(&self, uuid: &str) -> bool {
+        (uuid == LIKED_UUID || self.owns(uuid)) && self.is_mixed(uuid) && !self.in_jam()
+    }
+
+    /// Whether the songs of this playlist are mixed when it plays.
+    pub(super) fn is_mixed(&self, uuid: &str) -> bool {
+        let is_playlist = !uuid.starts_with("album:") && !uuid.starts_with("artist:");
+        is_playlist && (self.cfg.transition().mode == TransitionMode::Mix || self.cfg.mixes(uuid))
+    }
+
+    /// What the user has made for these two songs in the list that plays.
+    fn own_mix(&self, old: &Track, new: &Track) -> Option<Mix> {
+        let list = self.list_key(self.playing_from.as_ref()?);
+        let own = self.mixing.mixes.as_ref()?.get(&list, old.id, new.id)?;
+        self.mixing.uses(own, old, new).then_some(own.mix)
+    }
+
+    /// `None`: Oxytide makes a transition for these songs in a mixed list.
+    pub(super) fn left_alone(&self, old: &Track, new: &Track, shapes: &[Shape; 2]) -> Option<LeftAlone> {
+        let unmixed = Unmixed::of(old, new, shapes.each_ref().map(Some))?;
+        let mode = if unmixed.follow() == Follow::Gapless { TransitionMode::Off } else { TransitionMode::Mix };
+        let plan = plan(Transition { mode, seconds: self.cfg.crossfade_secs }, shapes[0].seconds);
+        let why = match unmixed {
+            Unmixed::Album => "These songs follow each other on the album, so they play without a gap.",
+            Unmixed::Short if plan.fade > 0.0 => "One of these songs is shorter than a minute, so they get the crossfade from the settings.",
+            Unmixed::Short => "One of these songs is shorter than a minute, so they play without a gap.",
+        };
+        Some(LeftAlone { why, heard: as_planned(plan) })
+    }
+
+    fn follow(&self) -> Follow {
+        self.choice().follow
+    }
+
+    fn choice(&self) -> Choice {
+        if self.transition().mode != TransitionMode::Mix {
+            return Follow::AsSet.into();
         }
+        if self.in_jam() {
+            return Follow::Gapless.into();
+        }
+        let next = self.preload.and_then(|(index, _, id)| self.queue.get(index).filter(|song| song.id == id));
+        let Some((old, new)) = self.current.as_ref().zip(next) else { return Follow::AsSet.into() };
+        if old.id == new.id {
+            return Follow::Gapless.into();
+        }
+        if let Some(mix) = self.own_mix(old, new) {
+            return Choice { follow: if self.has_its_tempo(&mix) { Follow::Mix(mix) } else { Follow::AsSet }, is_own: true };
+        }
+        let shapes = [old, new].map(|song| self.mixing.shape(song.id));
+        if let Some(unmixed) = Unmixed::of(old, new, shapes.each_ref().map(Option::as_ref)) {
+            return unmixed.follow().into();
+        }
+        let [Some(old_shape), Some(new_shape)] = &shapes else { return Follow::AsSet.into() };
+        self.mixed((old, old_shape), (new, new_shape)).map_or(Follow::AsSet, Follow::Mix).into()
+    }
+
+    /// Whether the current song runs at its own tempo when `mix` begins. A transition counts on that.
+    fn has_its_tempo(&self, mix: &Mix) -> bool {
+        self.mixing.came_in.is_none_or(|came| mix.leave >= came.enter + came.tempo.passed(came.tempo.hold + came.tempo.glide))
+    }
+
+    fn mixed(&self, (old, old_shape): (&Track, &Shape), (new, new_shape): (&Track, &Shape)) -> Option<Mix> {
         let [old_sung, new_sung] = [old, new].map(|song| self.sung(song));
         let key = |song: &Track| key_of(song.key.as_deref(), song.key_scale.as_deref());
-        let old = Side { shape: &old_shape, key: key(old), sung: &old_sung };
-        let new = Side { shape: &new_shape, key: key(new), sung: &new_sung };
-        let mix = mix(old, new, self.cfg.crossfade_secs);
-        // The choice counts on beats at the song's own tempo.
-        let has_its_tempo = |came: Mix| mix.leave >= came.enter + came.tempo.passed(came.tempo.hold + came.tempo.glide);
-        self.mixing.came_in.is_none_or(has_its_tempo).then_some(mix)
+        let old = Side { shape: old_shape, key: key(old), sung: &old_sung };
+        let new = Side { shape: new_shape, key: key(new), sung: &new_sung };
+        Some(mix(old, new, self.cfg.crossfade_secs)).filter(|mix| self.has_its_tempo(mix))
     }
 
     /// From when to when somebody sings in `song`, as far as that is known.
-    fn sung(&self, song: &Track) -> Vec<(f64, f64)> {
+    pub(super) fn sung(&self, song: &Track) -> Vec<(f64, f64)> {
         let shown = self.lyrics.as_ref().filter(|_| self.shown.as_ref().is_some_and(|(id, _)| *id == song.id));
         let of_tidal = || self.tidal_lyrics.as_ref().filter(|_| self.info_for == Some(song.id));
         let asked = || {
@@ -300,10 +506,7 @@ impl App {
             self.mixing.told.iter_mut().for_each(|(_, follow)| *follow = Follow::AsSet);
             return;
         }
-        if self.mixing.shapes.is_none() {
-            self.mixing.shapes = Some(Shapes::load());
-            self.mixing.news += 1;
-        }
+        self.mixing.load();
         if !self.is_entering() {
             self.mixing.entered = None;
         }
@@ -314,13 +517,17 @@ impl App {
             news: self.mixing.news,
             lyrics_rev: self.lyrics_rev,
             has_come_in: self.mixing.came_in.is_some(),
+            list: Id::new((&self.playing_from, self.cfg.user_id)),
+            revision: self.mixing.revision(),
         };
-        let wanted = match self.mixing.chosen {
-            Some((of, follow)) if of == basis => follow,
-            _ => self.follow(),
+        let choice = match self.mixing.chosen {
+            Some((of, choice)) if of == basis => choice,
+            _ => self.choice(),
         };
-        self.mixing.chosen = Some((basis, wanted));
-        if matches!(wanted, Follow::Mix(_)) {
+        self.mixing.chosen = Some((basis, choice));
+        let wanted = choice.follow;
+        let depends_on_lyrics = matches!(wanted, Follow::Mix(_)) && !choice.is_own;
+        if depends_on_lyrics {
             self.ask_for_lyrics();
         }
 
@@ -337,7 +544,7 @@ impl App {
             return;
         }
         // the lyrics can ask for another mix, which would load the song once more
-        if matches!(wanted, Follow::Mix(_)) && left > LYRICS_WAIT.as_secs_f64() {
+        if depends_on_lyrics && left > LYRICS_WAIT.as_secs_f64() {
             if let Some(wait) = self.awaits_lyrics() {
                 if let Some(ctx) = &self.egui_ctx {
                     crate::ui::repaint_in(ctx, wait);
@@ -408,10 +615,15 @@ impl App {
 
     /// For the current song too, because it may play without anybody seeing its lyrics.
     fn ask_for_lyrics(&mut self) {
+        self.ask_for_lyrics_of(self.pair());
+    }
+
+    /// The automatic transition depends on them.
+    pub(super) fn ask_for_lyrics_of(&mut self, songs: impl Iterator<Item = u64>) {
         if self.offline || self.cfg.stream_quality == StreamQuality::Low {
             return;
         }
-        for song in self.pair() {
+        for song in songs {
             let is_asked = self.info_for == Some(song) || self.mixing.asked.iter().any(|asked| asked.song == song);
             if !is_asked {
                 self.ask_about(song);
@@ -513,7 +725,8 @@ mod tests {
     use crate::discord::{Discord, DiscordCmd};
     use crate::model::StreamInfo;
     use crate::net::Ev;
-    use crate::transition::Tempo;
+    use crate::transition::own::{FirstBeat, Own};
+    use crate::transition::{Curve, Kind, Tempo, Voice};
 
     /// 120 beats a minute, steady and loud until about 10 s before its end.
     fn shape(seconds: f64) -> Shape {
@@ -900,7 +1113,9 @@ mod tests {
         let mut evening = Evening::ready();
         evening.test.app.mixing.shape_arrived(9, None);
         evening.frame();
+        assert!(!evening.test.app.mixing.notes("Morning").tempos.is_empty());
         evening.test.app.mixing.clear_shapes();
+        assert!(evening.test.app.mixing.notes("Morning").tempos.is_empty());
         crate::cache::clear();
         evening.frame();
         assert!([2, 3, 9].into_iter().all(|id| evening.test.app.lacks_shape(id)));
@@ -1538,5 +1753,198 @@ mod tests {
             assert_eq!(all, ["preload 3, as set", "preload 4, as set", "seek 150"], "{mode:?}");
             assert_eq!(evening.requests(), ["stream 3", "stream 4"], "{mode:?}");
         }
+    }
+
+    /// Everything that the engine, TIDAL and Discord are told.
+    fn all_told(evening: &mut Evening, told: &mut Vec<String>) {
+        told.extend(evening.asked.try_iter().map(|cmd| match cmd {
+            AudioCmd::Load { track, play, start_at, .. } => format!("load {}, {play}, {start_at}", track.id),
+            AudioCmd::Preload { track, follow, .. } => format!("preload {}, {}", track.id, name(follow)),
+            AudioCmd::Refollow { track_id, follow } => format!("refollow {track_id}, {}", name(follow)),
+            AudioCmd::SetTransition(to) => format!("transition {:?} {}", to.mode, to.seconds),
+            AudioCmd::Seek(to) => format!("seek {to}"),
+            AudioCmd::Toggle => "toggle".into(),
+            AudioCmd::Halt => "halt".into(),
+            AudioCmd::ClearPreload => "clear".into(),
+            _ => "another command".into(),
+        }));
+        told.extend(std::iter::from_fn(|| evening.test.commands.try_recv().ok()).filter_map(|cmd| match cmd {
+            Cmd::ResolveTrack { track_id, preload, .. } => Some(format!("stream {track_id}, {preload}")),
+            Cmd::ResolveEnvelope { track_id } => Some(format!("waveform {track_id}")),
+            Cmd::LoadTrackInfo { track_id } => Some(format!("lyrics {track_id}")),
+            Cmd::AlbumInfo { id } => Some(format!("album {id}")),
+            Cmd::ArtistPicture { id } => Some(format!("artist {id}")),
+            Cmd::Image(_) => None,
+            _ => Some("another request".into()),
+        }));
+        told.extend(evening.discord.try_iter().map(|cmd| match cmd {
+            DiscordCmd::SetPlaying { playing, position } => format!("discord {playing} {position}"),
+            DiscordCmd::Hold(is_held) => format!("discord holds {is_held}"),
+            DiscordCmd::SetTrack { url, .. } => format!("discord {url}"),
+            _ => "discord another".into(),
+        }));
+    }
+
+    #[test]
+    fn a_whole_song_without_a_transition_of_ones_own() {
+        // written down before there were any
+        const PLAIN: [&str; 13] = [
+            "stream 3, true", "preload 3, as set", "artist 13", "album 23", "stream 4, true", "discord holds true", "discord true 9",
+            "preload 4, as set", "seek 60", "discord another", "toggle", "another request", "discord false 60",
+        ];
+        const MIXED: [&str; 17] = [
+            "transition Mix 6", "stream 3, true", "preload 3, Rise at 174", "lyrics 2", "lyrics 3", "artist 13", "album 23", "stream 4, true", "lyrics 4",
+            "discord holds true", "discord true 9", "preload 4, Rise at 174", "seek 60", "discord another", "toggle", "another request", "discord false 60",
+        ];
+        let cases = [
+            (TransitionMode::Off, PLAIN.to_vec()),
+            (TransitionMode::Crossfade, [&["transition Crossfade 6"], &PLAIN[..]].concat()),
+            (TransitionMode::Mix, MIXED.to_vec()),
+        ];
+        for (mode, expected) in cases {
+            let mut evening = Evening::new(mode);
+            evening.test.app.playing_from = Some("Morning".into());
+            // their page is open too
+            evening.test.open_songs(40);
+            let mut told = Vec::new();
+            all_told(&mut evening, &mut told);
+            (1..=4).for_each(|id| evening.know(id));
+            [2, 3].into_iter().for_each(|id| evening.fail(id));
+            evening.preload();
+            for at in 100..175 {
+                evening.say(AudioEv::Progress { position: f64::from(at), duration: 200.0 });
+                all_told(&mut evening, &mut told);
+            }
+            evening.say(AudioEv::Entered { track_id: 3 });
+            evening.takes_over(3, 6.0, 9.0);
+            for at in 9..40 {
+                evening.say(AudioEv::Progress { position: f64::from(at), duration: 200.0 });
+                all_told(&mut evening, &mut told);
+            }
+            evening.preload();
+            evening.test.app.seek(60.0);
+            evening.frame();
+            all_told(&mut evening, &mut told);
+            evening.say(AudioEv::Paused(true));
+            evening.test.app.toggle_play();
+            evening.frame();
+            all_told(&mut evening, &mut told);
+            assert_eq!(told, expected, "{mode:?}");
+        }
+    }
+
+    const BY_HAND: Mix = Mix {
+        kind: Kind::Fade,
+        leave: 120.0,
+        length: 8.0,
+        takeover: 0.5,
+        old: Voice { volume: Curve::flat(1.0), bass: Curve::flat(1.0), filter: Curve::flat(0.0) },
+        new: Voice { volume: Curve::flat(1.0), bass: Curve::flat(1.0), filter: Curve::flat(0.0) },
+        repeat: None,
+        enter: 4.0,
+        tempo: Tempo::SAME,
+    };
+
+    fn own(list: &str, (old, new): (u64, u64), leave: f64) -> Own {
+        Own { list: list.into(), old, new, old_seconds: 200.0, new_seconds: 200.0, bars: 4, has_own_curves: false, mix: Mix { leave, ..BY_HAND } }
+    }
+
+    /// As [`Evening::ready`], and "Morning" plays, in which the user has made the transition from 2 to 3.
+    fn by_hand() -> Evening {
+        let mut evening = Evening::ready();
+        evening.test.app.playing_from = Some("Morning".into());
+        assert!(evening.test.app.mixing.mixes().put(own("Morning", (2, 3), 120.0)));
+        evening
+    }
+
+    #[test]
+    fn a_transition_of_ones_own_comes_before_the_automatic_one() {
+        type Case = (&'static str, fn(&mut App), &'static str);
+        let cases: [Case; 13] = [
+            ("made by hand", |_| (), "Fade at 120"),
+            ("the setting is Crossfade", |app| app.cfg.set_transition(TransitionMode::Crossfade), "as set"),
+            ("the setting is Gapless", |app| app.cfg.set_transition(TransitionMode::Off), "as set"),
+            ("only the list is mixed", |app| {
+                app.cfg.set_transition(TransitionMode::Crossfade);
+                app.cfg.set_mixes("Morning", true);
+            }, "Fade at 120"),
+            ("another list plays", |app| app.playing_from = Some("Evening".into()), "Rise at 174"),
+            ("no list plays", |app| app.playing_from = None, "Rise at 174"),
+            ("the new song is 3 s longer now", |app| app.mixing.shape_arrived(3, Some(shape(203.0))), "Rise at 174"),
+            ("the old song is 3 s longer now", |app| app.mixing.shape_arrived(2, Some(shape(203.0))), "Rise at 176"),
+            ("shuffled, and the two in a row", |app| (app.cfg.shuffle, app.shuffle_order, app.shuffle_pos) = (true, vec![3, 1, 2, 0], 1), "Fade at 120"),
+            ("an album in its order", |app| [(2, 7), (3, 8)].map(|(id, number)| on_album(app, id, 5, number)).into_iter().collect(), "Fade at 120"),
+            ("without any shape", |app| app.mixing.shapes = Some(Shapes::load()), "Fade at 120"),
+            ("without any shape, with Data saver", |app| {
+                app.mixing.shapes = Some(Shapes::load());
+                app.cfg.stream_quality = StreamQuality::Low;
+            }, "Fade at 120"),
+            ("the one song still glides", |app| app.mixing.came_in = Some(Mix { leave: 0.0, enter: 0.0, tempo: Tempo { speed: 1.05, hold: 100.0, glide: 30.0 }, ..BY_HAND }), "as set"),
+        ];
+        for (what, change, expected) in cases {
+            let mut evening = by_hand();
+            change(&mut evening.test.app);
+            assert_eq!(evening.follow(), expected, "{what}");
+        }
+
+        let mut evening = by_hand();
+        evening.test.app.join_silent_jam();
+        assert_ne!(evening.follow(), "Fade at 120", "a jam");
+        assert!(!evening.test.app.edits_transitions("Morning"));
+    }
+
+    #[test]
+    fn the_same_song_twice_in_a_row_stays_gapless() {
+        let mut evening = by_hand();
+        evening.test.app.mixing.mixes().put(own("Morning", (2, 2), 120.0));
+        (evening.test.app.queue, evening.test.app.queue_index, evening.test.app.cfg.repeat) = (vec![song(2)], 0, RepeatMode::All);
+        assert_eq!(evening.follow(), "gapless");
+    }
+
+    #[test]
+    fn the_liked_songs_belong_to_an_account() {
+        let mut evening = Evening::ready();
+        (evening.test.app.cfg.user_id, evening.test.app.playing_from) = (Some(7), Some(LIKED_UUID.into()));
+        evening.test.app.mixing.mixes().put(own("liked:7", (2, 3), 120.0));
+        assert_eq!(evening.follow(), "Fade at 120");
+        evening.test.app.cfg.user_id = Some(8);
+        assert_eq!(evening.follow(), "Rise at 174");
+        assert!(evening.test.app.mixing.notes("liked:8").own.is_empty());
+        assert_eq!(evening.test.app.mixing.notes("liked:7").own.len(), 1);
+    }
+
+    #[test]
+    fn a_transition_of_ones_own_stands_ten_seconds_before_it() {
+        for (leave, expected) in [(112.0, vec!["refollow 3, Fade at 112"]), (109.0, vec![])] {
+            let mut evening = Evening::ready();
+            evening.test.app.playing_from = Some("Morning".into());
+            evening.frame();
+            assert!(evening.commands().is_empty());
+            // the song is at 100 s
+            evening.test.app.mixing.mixes().put(own("Morning", (2, 3), leave));
+            (0..5).for_each(|_| evening.frame());
+            assert_eq!(evening.commands(), expected, "{leave}");
+            assert!(evening.requests().is_empty(), "{leave}");
+        }
+        // taken back
+        let mut evening = by_hand();
+        evening.frame();
+        assert_eq!(evening.commands(), ["refollow 3, Fade at 120"]);
+        evening.test.app.mixing.mixes().remove("Morning", 2, 3);
+        (0..5).for_each(|_| evening.frame());
+        assert_eq!(evening.commands(), ["refollow 3, Rise at 174"]);
+    }
+
+    #[test]
+    fn a_corrected_first_beat_moves_the_bars_for_every_reader() {
+        let mut evening = Evening::ready();
+        let first = |evening: &Evening| evening.test.app.mixing.shape(2).unwrap().grid.unwrap().first;
+        assert_eq!(first(&evening), 0.02);
+        let news = evening.follow();
+        evening.test.app.mixing.mixes().set_first_beat(FirstBeat { song: 2, first: 0.52, beat: 0.5 });
+        assert!((first(&evening) - 0.52).abs() < 1e-9);
+        let Follow::Mix(mix) = evening.test.app.follow() else { panic!("not {news}") };
+        let bars = (mix.leave - 0.52) / 2.0;
+        assert!((bars - bars.round()).abs() < 0.01, "it leaves at {}", mix.leave);
     }
 }

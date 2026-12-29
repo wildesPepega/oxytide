@@ -172,6 +172,13 @@ impl Scrobbler {
         Self { tx: mpsc::sync_channel(1).0, rx: mpsc::sync_channel(1).1 }
     }
 
+    /// With what it is told.
+    #[cfg(test)]
+    pub fn watched() -> (Self, Receiver<ScrobbleCmd>) {
+        let (tx, told) = mpsc::sync_channel(64);
+        (Self { tx, rx: mpsc::sync_channel(1).1 }, told)
+    }
+
     pub fn send(&self, cmd: ScrobbleCmd) {
         if let Err(TrySendError::Full(_)) = self.tx.try_send(cmd) {
             log::warn!("scrobbling is behind; a message was dropped");

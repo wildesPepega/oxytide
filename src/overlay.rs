@@ -246,8 +246,13 @@ impl Overlay {
         self.shared.lock().unwrap().lyrics_asked = Instant::now().checked_sub(ago);
     }
 
+    /// The answer to `/api/now`.
+    pub fn told(&self) -> serde_json::Value {
+        snapshot(&self.shared)
+    }
+
     pub fn told_place(&self) -> f64 {
-        snapshot(&self.shared)["position"].as_f64().unwrap()
+        self.told()["position"].as_f64().unwrap()
     }
 
     pub fn told_lyrics(&self) -> serde_json::Value {
