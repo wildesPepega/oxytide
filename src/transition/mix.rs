@@ -20,8 +20,10 @@ const SKIPPED: f64 = 20.0;
 const APART: f64 = 1.08;
 /// A beat and the sound or the line that begins with it can be measured this many seconds apart.
 const SLACK: f64 = 0.015;
+/// Seconds of a beat where no song has one.
+pub(super) const BEAT: f64 = 0.5;
 /// Sums of times differ by less.
-const ROUNDING: f64 = 1e-6;
+pub(super) const ROUNDING: f64 = 1e-6;
 
 /// `fallback`: the length set for the crossfade.
 pub fn mix(old: Side, new: Side, fallback: f32) -> Mix {
@@ -39,7 +41,7 @@ pub fn mix(old: Side, new: Side, fallback: f32) -> Mix {
 }
 
 /// The shape with its times inside the song and in their order.
-fn in_order(shape: &Shape) -> Shape {
+pub(super) fn in_order(shape: &Shape) -> Shape {
     // no longer than a day, as in `Shape::of`
     let seconds = if (0.0..=86_400.0).contains(&shape.seconds) { shape.seconds } else { 0.0 };
     let from = |time: f64, earliest: f64| time.max(earliest).min(seconds);
@@ -49,22 +51,84 @@ fn in_order(shape: &Shape) -> Shape {
     Shape { seconds, sound_from, loud_from, loud_to: from(shape.loud_to, loud_from), grid: shape.grid.filter(is_grid) }
 }
 
-fn plain(kind: Kind, leave: f64, length: f64, enter: f64, takeover: f32) -> Mix {
-    Mix { kind, leave, length, takeover, old: Voice::PLAIN, new: Voice::PLAIN, repeat: None, enter, tempo: Tempo::SAME }
+/// Where a transition lies: `leave`, `length` and `enter` of `Mix`.
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    pub leave: f64,
+    pub length: f64,
+    pub enter: f64,
+}
+
+/// The transition of this kind with its curves, its takeover and its repeats. `beat`: the seconds of one in the old song.
+pub(super) fn of_kind(kind: Kind, Place { leave, length, enter }: Place, beat: f64, tempo: Tempo) -> Mix {
+    let mut mix = Mix { kind, leave, length, takeover: 0.5, old: Voice::PLAIN, new: Voice::PLAIN, repeat: None, enter, tempo };
+    match kind {
+        Kind::Blend => {
+            let half_a_beat = (beat / 2.0 / length) as f32;
+            let (from, to) = (0.5 - half_a_beat, 0.5 + half_a_beat);
+            mix.old.volume = Curve::new(&[(0.0, 1.0), (0.5, 1.0), (0.65, 0.891), (0.8, 0.588), (0.9, 0.309), (1.0, 0.0)]);
+            mix.old.bass = Curve::new(&[(0.0, 1.0), (from, 1.0), (to, 0.0), (1.0, 0.0)]);
+            mix.new.volume = Curve::new(&[(0.0, 0.0), (0.1, 0.309), (0.2, 0.588), (0.35, 0.891), (0.5, 1.0), (1.0, 1.0)]);
+            mix.new.bass = Curve::new(&[(0.0, 0.0), (from, 0.0), (to, 1.0), (1.0, 1.0)]);
+        }
+        Kind::Rise => {
+            mix.takeover = 0.6;
+            mix.old.volume = Curve::new(&[(0.0, 1.0), (1.0, 0.75)]);
+            mix.old.filter = Curve::new(&[(0.0, 0.0), (1.0, 1.0)]);
+            mix.new.volume = Curve::new(&[(0.0, 0.0), (0.2, 0.426), (0.4, 0.771), (0.55, 0.935), (0.714, 1.0), (1.0, 1.0)]);
+            mix.new.filter = Curve::new(&[(0.0, -1.0), (0.95, 0.0), (1.0, 0.0)]);
+        }
+        Kind::Drop => {
+            mix.takeover = 1.0;
+            let eight_beats = (8.0 * beat / length).min(1.0) as f32;
+            mix.old.volume = Curve::new(&[(0.0, 1.0), (1.0, 0.55)]);
+            mix.old.filter = Curve::new(&[(0.0, 0.0), (1.0 - eight_beats, 0.0), (1.0, 0.73)]);
+            mix.new.volume = Curve::new(&[(0.0, 0.0), (0.25, 1.6), (1.0, 1.6)]);
+            mix.new.bass = Curve::flat(0.0);
+            mix.repeat = Some(Repeat { every: beat, level: 0.3 });
+        }
+        Kind::Echo => {
+            mix.takeover = 0.0;
+            mix.repeat = Some(Repeat { every: beat, level: 0.6 });
+        }
+        Kind::Crossfade | Kind::Fade => {
+            let gains = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].map(|place| (place, super::equal_power(place)));
+            // the cosine of a quarter turn is a little below 0
+            mix.old.volume = Curve::new(&gains.map(|(place, (old, _))| (place, old.max(0.0))));
+            mix.new.volume = Curve::new(&gains.map(|(place, (_, new))| (place, new)));
+        }
+    }
+    mix
+}
+
+/// How fast the new song runs with its beats on those of the old one, half and double counted. Without a speed that fits:
+/// how many times the slower tempo the faster one is.
+pub(super) fn matched(old: &Grid, new: &Grid) -> Result<f64, f64> {
+    let speeds = [1.0, 2.0, 0.5].map(|times| times * new.beat / old.beat);
+    let apart = |speed: f64| speed.max(1.0 / speed);
+    let nearest = speeds.map(apart).into_iter().fold(f64::INFINITY, f64::min);
+    speeds.into_iter().find(|&speed| apart(speed) <= APART).ok_or(nearest)
+}
+
+/// At `speed` for the overlap, then back to the song's own tempo over 8 bars.
+pub(super) fn back_after(length: f64, speed: f64, new: &Grid) -> Tempo {
+    Tempo { speed, hold: length, glide: 32.0 * new.beat }
 }
 
 /// Blend or Rise. `None` without two steady beats that fit, without room for 4 bars, or if the new song would begin after
 /// its first line.
 fn on_the_beat(old: &Side, grid: &Grid, new: &Side) -> Option<Mix> {
     let new_grid = new.shape.grid.filter(|new| new.head >= STEADY && grid.tail >= STEADY)?;
-    let speed = [1.0, 2.0, 0.5].map(|times| times * new_grid.beat / grid.beat).into_iter().find(|speed| speed.max(1.0 / speed) <= APART)?;
+    let speed = matched(grid, &new_grid).ok()?;
+    let has_fitting_keys = old.key.zip(new.key).is_some_and(|(old, new)| fit(old, new));
+    let kind = if has_fitting_keys { Kind::Blend } else { Kind::Rise };
     let end = nearest_bar(grid, old.shape.loud_to);
     let loud_from = nearest_bar(&new_grid, new.shape.loud_from);
     let sound_from = new.shape.sound_from;
     let first_line = new.sung.iter().map(|line| line.0).fold(f64::INFINITY, f64::min);
     let can_enter = |enter: &f64| *enter >= (sound_from - SLACK).max(0.0) && *enter <= (first_line.max(sound_from) + SLACK).min(SKIPPED);
 
-    let mut mix = [8.0, 4.0].into_iter().find_map(|bars| {
+    [8.0, 4.0].into_iter().find_map(|bars| {
         let length = bars * 4.0 * grid.beat;
         let leave = end - length;
         let places = [loud_from - length * speed, first_from(&new_grid, sound_from, 4.0), first_from(&new_grid, sound_from, 1.0)];
@@ -72,26 +136,8 @@ fn on_the_beat(old: &Side, grid: &Grid, new: &Side) -> Option<Mix> {
         let has_room = leave >= old.shape.seconds / 2.0 && enter + length * speed <= new.shape.seconds / 2.0;
         // the last bar can end a few ms after the file
         let length = length.min(old.shape.seconds - leave);
-        let tempo = Tempo { speed, hold: length, glide: 32.0 * new_grid.beat };
-        has_room.then(|| Mix { tempo, ..plain(Kind::Blend, leave, length, enter, 0.5) })
-    })?;
-
-    if old.key.zip(new.key).is_some_and(|(old, new)| fit(old, new)) {
-        let half_a_beat = (grid.beat / 2.0 / mix.length) as f32;
-        let (from, to) = (0.5 - half_a_beat, 0.5 + half_a_beat);
-        mix.old.volume = Curve::new(&[(0.0, 1.0), (0.5, 1.0), (0.65, 0.891), (0.8, 0.588), (0.9, 0.309), (1.0, 0.0)]);
-        mix.old.bass = Curve::new(&[(0.0, 1.0), (from, 1.0), (to, 0.0), (1.0, 0.0)]);
-        mix.new.volume = Curve::new(&[(0.0, 0.0), (0.1, 0.309), (0.2, 0.588), (0.35, 0.891), (0.5, 1.0), (1.0, 1.0)]);
-        mix.new.bass = Curve::new(&[(0.0, 0.0), (from, 0.0), (to, 1.0), (1.0, 1.0)]);
-    } else {
-        mix.kind = Kind::Rise;
-        mix.takeover = 0.6;
-        mix.old.volume = Curve::new(&[(0.0, 1.0), (1.0, 0.75)]);
-        mix.old.filter = Curve::new(&[(0.0, 0.0), (1.0, 1.0)]);
-        mix.new.volume = Curve::new(&[(0.0, 0.0), (0.2, 0.426), (0.4, 0.771), (0.55, 0.935), (0.714, 1.0), (1.0, 1.0)]);
-        mix.new.filter = Curve::new(&[(0.0, -1.0), (0.95, 0.0), (1.0, 0.0)]);
-    }
-    Some(mix)
+        has_room.then(|| of_kind(kind, Place { leave, length, enter }, grid.beat, back_after(length, speed, &new_grid)))
+    })
 }
 
 /// Drop. `None` without a quiet intro of the right length and a beat that ends it.
@@ -101,19 +147,12 @@ fn under_the_end(old: &Shape, grid: &Grid, new: &Shape) -> Option<Mix> {
     if !has_beat || !(3.0..=20.0).contains(&length) || new.sound_from > SKIPPED {
         return None;
     }
-    let mut mix = plain(Kind::Drop, old.loud_to - length, length, new.sound_from, 1.0);
-    let eight_beats = (8.0 * grid.beat / length).min(1.0) as f32;
-    mix.old.volume = Curve::new(&[(0.0, 1.0), (1.0, 0.55)]);
-    mix.old.filter = Curve::new(&[(0.0, 0.0), (1.0 - eight_beats, 0.0), (1.0, 0.73)]);
-    mix.new.volume = Curve::new(&[(0.0, 0.0), (0.25, 1.6), (1.0, 1.6)]);
-    mix.new.bass = Curve::flat(0.0);
-    mix.repeat = Some(Repeat { every: grid.beat, level: 0.3 });
-    Some(mix)
+    let place = Place { leave: old.loud_to - length, length, enter: new.sound_from };
+    Some(of_kind(Kind::Drop, place, grid.beat, Tempo::SAME))
 }
 
 fn echo(old: &Shape, grid: &Grid, new: &Shape) -> Mix {
-    let repeat = Some(Repeat { every: grid.beat, level: 0.6 });
-    Mix { repeat, ..plain(Kind::Echo, old.loud_to, 0.0, new.sound_from.min(SKIPPED), 0.0) }
+    of_kind(Kind::Echo, Place { leave: old.loud_to, length: 0.0, enter: new.sound_from.min(SKIPPED) }, grid.beat, Tempo::SAME)
 }
 
 fn crossfade(old: &Shape, new: &Shape, fallback: f32) -> Mix {
@@ -121,12 +160,7 @@ fn crossfade(old: &Shape, new: &Shape, fallback: f32) -> Mix {
     let enter = new.sound_from.min(SKIPPED);
     let wanted = if fallback.is_finite() { f64::from(fallback.max(0.0)) } else { 0.0 };
     let length = wanted.min(old.seconds / 3.0).min(new.seconds / 3.0).min(end).min(new.seconds - enter);
-    let mut mix = plain(Kind::Crossfade, end - length, length, enter, 0.5);
-    let gains = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].map(|place| (place, super::equal_power(place)));
-    // the cosine of a quarter turn is a little below 0
-    mix.old.volume = Curve::new(&gains.map(|(place, (old, _))| (place, old.max(0.0))));
-    mix.new.volume = Curve::new(&gains.map(|(place, (_, new))| (place, new)));
-    mix
+    of_kind(Kind::Crossfade, Place { leave: end - length, length, enter }, BEAT, Tempo::SAME)
 }
 
 /// The transition, or the same up to four bars later or earlier, where it does not disturb the singing.
@@ -161,9 +195,13 @@ fn first_from(grid: &Grid, time: f64, beats: f64) -> f64 {
     (grid.first + ((earliest - grid.first) / step).ceil() * step).max(0.0)
 }
 
+/// The major key with the same notes, 0‥11 from C.
+pub(super) fn major((tonic, is_minor): (u8, bool)) -> u8 {
+    (tonic % 12 + if is_minor { 3 } else { 0 }) % 12
+}
+
 /// Whether two keys are equal, relative (A minor and C major) or a fifth apart.
 fn fit(old: (u8, bool), new: (u8, bool)) -> bool {
-    let major = |(tonic, is_minor): (u8, bool)| (tonic % 12 + if is_minor { 3 } else { 0 }) % 12;
     let apart = (major(old) + 12 - major(new)) % 12;
     apart == 0 || old.1 == new.1 && matches!(apart, 5 | 7)
 }
@@ -206,7 +244,7 @@ pub fn sung(lines: &[Line]) -> Vec<(f64, f64)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const LONG_INTRO: Shape = Shape {
@@ -223,12 +261,12 @@ mod tests {
         loud_to: 228.80,
         grid: Some(Grid { beat: 60.0 / 172.0, first: 1.363, head: 2.82, tail: 2.51 }),
     };
-    const C_MAJOR: Option<(u8, bool)> = Some((0, false));
-    const FALLBACK: f32 = 6.0;
-    const FIRST: f64 = 0.02;
+    pub const C_MAJOR: Option<(u8, bool)> = Some((0, false));
+    pub const FALLBACK: f32 = 6.0;
+    pub const FIRST: f64 = 0.02;
 
     /// Steady, 240 s long, loud from its bar `intro` on until about 10 s before its end.
-    fn song(bpm: f64, intro: f64) -> Shape {
+    pub fn song(bpm: f64, intro: f64) -> Shape {
         let beat = 60.0 / bpm;
         let bar = 4.0 * beat;
         Shape {
@@ -266,7 +304,7 @@ mod tests {
     }
 
     /// Seconds from `time` to the nearest place that is `beats` beats from another, counted from `first`.
-    fn off(shape: &Shape, time: f64, beats: f64) -> f64 {
+    pub fn off(shape: &Shape, time: f64, beats: f64) -> f64 {
         let grid = shape.grid.unwrap();
         let step = beats * grid.beat;
         let place = (time - grid.first).rem_euclid(step);
@@ -614,25 +652,25 @@ mod tests {
         assert!(sung(&[]).is_empty());
     }
 
-    struct Dice(u64);
+    pub struct Dice(pub u64);
 
     impl Dice {
         /// 0‥1
-        fn roll(&mut self) -> f64 {
+        pub fn roll(&mut self) -> f64 {
             self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (self.0 >> 40) as f64 / (1_u64 << 24) as f64
         }
 
-        fn between(&mut self, from: f64, to: f64) -> f64 {
+        pub fn between(&mut self, from: f64, to: f64) -> f64 {
             from + (to - from) * self.roll()
         }
 
-        fn odd(&mut self) -> f64 {
+        pub fn odd(&mut self) -> f64 {
             [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e-9, 1e300, -1e300][(self.roll() * 8.0) as usize]
         }
 
         /// As the analysis gives it, now and then for a very short song.
-        fn song(&mut self) -> Shape {
+        pub fn song(&mut self) -> Shape {
             let seconds = if self.roll() < 0.1 { self.between(0.0, 60.0) } else { self.between(60.0, 400.0) };
             let bpm = [self.between(60.0, 200.0), self.between(116.0, 124.0)][usize::from(self.roll() < 0.5)];
             let bar = 240.0 / bpm;
@@ -646,7 +684,7 @@ mod tests {
             Shape { seconds, sound_from: self.between(0.0, on(from)), loud_from: on(from), loud_to: on(to), grid }
         }
 
-        fn broken(&mut self) -> Shape {
+        pub fn broken(&mut self) -> Shape {
             let Shape { mut seconds, mut sound_from, mut loud_from, mut loud_to, mut grid } = self.song();
             if self.roll() < 0.3 {
                 (loud_from, loud_to) = (loud_to, loud_from);
@@ -681,7 +719,7 @@ mod tests {
         }
     }
 
-    fn numbers(mix: &Mix) -> impl Iterator<Item = f64> {
+    pub fn numbers(mix: &Mix) -> impl Iterator<Item = f64> {
         let voices = [mix.old, mix.new];
         let curves = voices.into_iter().flat_map(|voice| [voice.volume, voice.bass, voice.filter]);
         let points = curves.flat_map(|curve| curve.points).flat_map(|(place, value)| [place, value].map(f64::from));

@@ -623,7 +623,8 @@ impl Engine {
     /// How long after its place a mix may still begin (s).
     fn patience(&self, mix: &Mix) -> f64 {
         // beats that are to lie on each other clash if one song comes in at any other moment
-        if matches!(mix.kind, Kind::Blend | Kind::Rise) && !self.planned {
+        let is_on_the_beat = matches!(mix.kind, Kind::Blend | Kind::Rise) || mix.kind == Kind::Fade && mix.tempo != Tempo::SAME;
+        if is_on_the_beat && !self.planned {
             return -NOTICE;
         }
         mix.repeat.map(|repeat| repeat.every).filter(|every| (0.0..=2.0).contains(every)).unwrap_or(BEAT)

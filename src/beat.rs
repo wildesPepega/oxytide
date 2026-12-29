@@ -1130,7 +1130,7 @@ mod tests {
         let pairs = (0..songs.len()).flat_map(|old| (0..songs.len()).filter(move |&new| new != old).map(move |new| (old, new)));
         let kinds: Vec<Option<Kind>> = pairs.map(|(old, new)| songs[old].mix_into(&songs[new], fallback).map(|mix| mix.kind)).collect();
         let count = |wanted: Option<Kind>| kinds.iter().filter(|&&kind| kind == wanted).count();
-        let counts = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade].map(|kind| format!("{kind:?} {}", count(Some(kind))));
+        let counts = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade, Kind::Fade].map(|kind| format!("{kind:?} {}", count(Some(kind))));
         lines.push(format!("{} ordered pairs: {}, without a shape {}", kinds.len(), counts.join(", "), count(None)));
 
         let has_beat = |song: &Analysed| song.shape.and_then(|shape| shape.grid).map_or([false; 2], |grid| [grid.head, grid.tail].map(|share| share >= HAS_BEAT));
@@ -1175,13 +1175,13 @@ mod tests {
         assert!(lines[0].starts_with("Steady -> Steady too: Blend leave ") && lines[0].ends_with(" length 16.00 speed 1.0000"), "{}", lines[0]);
         assert_eq!(lines[2], "Only its head -> Only its tail: Crossfade leave 214.50 enter 0.02 length 6.00 speed 1.0000");
         // out of 1, 2 and 4 into 1, 2 and 3 there is a blend, out of 3 and 5 no beat to go by
-        assert_eq!(lines[4], "20 ordered pairs: Blend 7, Rise 0, Drop 0, Echo 5, Crossfade 8, without a shape 0");
+        assert_eq!(lines[4], "20 ordered pairs: Blend 7, Rise 0, Drop 0, Echo 5, Crossfade 8, Fade 0, without a shape 0");
         assert_eq!(lines[5], "5 songs, with a beat: at the head 3, at the tail 3, at both 2 (counted in head and tail too), at none 1");
 
         songs[4].shape = None;
         let lines = summary(&songs, 6.0);
         assert_eq!(lines[3], "Only its tail -> No beat: one of them has no shape");
-        assert_eq!(lines[4], "20 ordered pairs: Blend 7, Rise 0, Drop 0, Echo 2, Crossfade 3, without a shape 8");
+        assert_eq!(lines[4], "20 ordered pairs: Blend 7, Rise 0, Drop 0, Echo 2, Crossfade 3, Fade 0, without a shape 8");
     }
 
     #[test]

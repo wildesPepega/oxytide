@@ -1314,7 +1314,7 @@ mod tests {
                 Some((3000, 0.3)),
             ),
             Kind::Echo => (plain, plain, 0.0, Some((3000, 0.6))),
-            Kind::Crossfade => {
+            Kind::Crossfade | Kind::Fade => {
                 let places = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
                 (Voice { volume: curve(&places.map(|p| (p, equal_power(p).0))), ..plain }, Voice { volume: curve(&places.map(|p| (p, equal_power(p).1))), ..plain }, 0.5, None)
             }
@@ -1323,7 +1323,7 @@ mod tests {
         Overlap { at: AT, frames, takeover: (frames as f32 * takeover) as u32, old, new, repeat }
     }
 
-    const KINDS: [Kind; 5] = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade];
+    const KINDS: [Kind; 6] = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade, Kind::Fade];
 
     /// A mixer that plays, and what it has told.
     struct Stage {

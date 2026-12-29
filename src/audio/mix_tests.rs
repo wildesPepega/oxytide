@@ -97,7 +97,7 @@ fn mix(kind: Kind, leave: f64) -> Mix {
     let tempo = Tempo { speed: 1.06, hold: 2.0, glide: 1.5 };
     let whole = Mix { kind, leave, length: 2.0, takeover: 0.5, old: voice(1.0, 0.0), new: voice(0.0, 1.0), repeat: None, enter: 1.25, tempo };
     match kind {
-        Kind::Blend => whole,
+        Kind::Blend | Kind::Fade => whole,
         Kind::Rise => Mix { takeover: 0.6, ..whole },
         Kind::Drop => Mix { takeover: 1.0, tempo: Tempo::SAME, repeat: Some(Repeat { every: 0.4, level: 0.3 }), ..whole },
         Kind::Echo => Mix { length: 0.0, takeover: 0.0, old: Voice::PLAIN, new: Voice::PLAIN, tempo: Tempo::SAME, repeat: Some(Repeat { every: 0.4, level: 0.6 }), ..whole },
@@ -105,7 +105,7 @@ fn mix(kind: Kind, leave: f64) -> Mix {
     }
 }
 
-const KINDS: [Kind; 5] = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade];
+const KINDS: [Kind; 6] = [Kind::Blend, Kind::Rise, Kind::Drop, Kind::Echo, Kind::Crossfade, Kind::Fade];
 
 fn frames(seconds: f64) -> usize {
     (seconds * f64::from(RATE)).round() as usize
@@ -1059,8 +1059,12 @@ fn a_song_that_arrives_too_late_follows_at_the_end() {
         stage.play(frames(0.5));
         assert!(stage.is_level(heard, 0.125), "from its beginning, without a curve");
     }
+    let matched = Mix { tempo: Tempo { speed: 1.0, hold: 2.0, glide: 1.0 }, ..from_its_start(Kind::Fade) };
+    let mut stage = arrives_at(5.1, matched);
+    stage.play_until_started(2);
+    assert_eq!(stage.names(), ["started 1", "started 2"], "a fade on the beat");
     // a little late does no harm there
-    for kind in [Kind::Echo, Kind::Drop, Kind::Crossfade] {
+    for kind in [Kind::Echo, Kind::Drop, Kind::Crossfade, Kind::Fade] {
         let mut stage = arrives_at(5.2, from_its_start(kind));
         stage.play_until_started(2);
         assert_eq!(stage.names(), ["started 1", "entered 2", "started 2"], "{kind:?}");
