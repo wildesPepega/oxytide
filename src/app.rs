@@ -2494,7 +2494,10 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
         if self.mix_editor.is_some() && self.winamp.is_none() {
-            return self.mix_editor_keys(ctx);
+            if self.dialog.is_none() {
+                self.mix_editor_keys(ctx);
+            }
+            return;
         }
         let shows_view = self.user.is_some() && self.winamp.is_none() && self.dialog.is_none() && !self.settings_open;
         // A search that was asked for gets its field within a few frames, and all keys are for it.

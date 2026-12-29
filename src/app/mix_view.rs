@@ -51,6 +51,8 @@ const BAR: f64 = 3.6;
 /// How fast the waveforms get to a new place, as [`share_of_way`] takes it, and how fast they follow a free drag.
 const GLIDE: f32 = 18.0;
 const FOLLOW: f32 = 60.0;
+/// How far the pointer goes from where it was pressed before anything moves.
+const TREMBLE: f32 = 4.0;
 /// How far from a point or a line of a pane the pointer still means it.
 const NEAR: f32 = 12.0;
 /// Where the volume as recorded lies in its pane. What is louder shares the rest.
@@ -58,6 +60,7 @@ const FULL: f32 = 0.78;
 
 const HOW_TO_MOVE: &str = "Drag a song to move it. It stops at its beats, with Alt it moves freely.";
 const HOW_TO_SHAPE: &str = "Drag a point to change a curve. Double-click a line to add a point, right-click a point to remove it.";
+const HOW_TO_TOUCH: &str = "Drag a point to change a curve. Tap a line twice to add a point. To remove a point, hold it with a finger.";
 const FULL_LINE: &str = "six points at most";
 const NO_CURVES: &str = "An echo is a cut, there is nothing to shape.";
 const NO_LENGTH: &str = "An echo is a cut, it has no length.";
@@ -79,6 +82,10 @@ pub struct MixEditor {
     rest: Option<f32>,
     /// The keys were used last, not the pointer.
     is_by_keys: bool,
+    /// A long touch has removed a point, and the finger is still there.
+    is_spent: bool,
+    /// The greyed segment that was clicked last: whether it is a length, and which.
+    asked_about: Option<(bool, usize)>,
     /// The point that was touched last.
     picked: Option<(Deck, Lane, usize)>,
     /// Seconds after the beginning of the overlap that are heard, and when that was.
@@ -121,13 +128,16 @@ impl Known {
 
 struct Drag {
     before: Draft,
+    pressed: Pos2,
+    /// The pointer has gone further than [`TREMBLE`] once.
+    has_moved: bool,
     grab: Grab,
 }
 
 #[derive(Clone, Copy)]
 enum Grab {
-    /// From where the pointer came, and what it saw there.
-    Song { deck: Deck, from: f32, view: View },
+    /// And what the pointer saw there.
+    Song { deck: Deck, view: View },
     /// How far beside the point it was taken.
     Point { deck: Deck, lane: Lane, index: usize, beside: Vec2 },
 }
@@ -340,12 +350,16 @@ impl MixEditor {
         if self.heard.is_some() { EditorAsk::Stop } else { EditorAsk::Listen }
     }
 
+    fn id(&self) -> Id {
+        Id::new(("mix_editor", &self.list, self.old.id, self.new.id))
+    }
+
     fn wave_id(&self, deck: Deck) -> Id {
-        Id::new(("mix_wave", &self.list, self.old.id, self.new.id, deck == Deck::Old))
+        self.id().with(("wave", deck == Deck::Old))
     }
 
     fn pane_id(&self, lane: Lane) -> Id {
-        Id::new(("mix_pane", &self.list, self.old.id, self.new.id, lane as u8))
+        self.id().with(("pane", lane as u8))
     }
 
     fn remember(&mut self, before: Draft) {
@@ -363,6 +377,13 @@ impl MixEditor {
             change(draft, &known.pair());
             self.remember(before);
         }
+    }
+
+    /// Whether what was grabbed follows the pointer by now.
+    fn follows(&mut self, pos: Pos2) -> bool {
+        let Some(drag) = &mut self.drag else { return false };
+        drag.has_moved |= drag.pressed.distance(pos) >= TREMBLE;
+        drag.has_moved
     }
 
     fn end_drag(&mut self) {
@@ -495,8 +516,8 @@ impl MixEditor {
         if resp.drag_started_by(PointerButton::Primary) {
             resp.request_focus();
             self.is_by_keys = false;
-            if let (Some(from), Some(view)) = (ui.input(|input| input.pointer.press_origin()), self.shown) {
-                self.drag = Some(Drag { before: draft, grab: Grab::Song { deck, from: from.x, view } });
+            if let (Some(pressed), Some(view)) = (ui.input(|input| input.pointer.press_origin()), self.shown) {
+                self.drag = Some(Drag { before: draft, pressed, has_moved: false, grab: Grab::Song { deck, view } });
             }
         }
         if resp.dragged() {
@@ -504,22 +525,21 @@ impl MixEditor {
         } else if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
-        if resp.dragged() || resp.drag_stopped() {
-            if let (Some(Drag { before, grab: Grab::Song { deck: grabbed, from, view } }), Some(pos)) = (&self.drag, resp.interact_pointer_pos()) {
-                let moved = f64::from(pos.x - from);
+        if let Some(pos) = resp.interact_pointer_pos().filter(|pos| (resp.dragged() || resp.drag_stopped()) && self.follows(*pos)) {
+            if let Some(Drag { before, pressed, grab: Grab::Song { deck: grabbed, view }, .. }) = &self.drag {
+                let moved = f64::from(pos.x - pressed.x);
                 if *grabbed == deck {
                     let anchor = before.anchor(deck);
                     // the second that was grabbed stays under the pointer
                     let second = match deck {
                         Deck::Old => anchor - moved / view.scale,
                         Deck::New => {
-                            let from = view.heard_at(f64::from(from - resp.rect.left()));
+                            let from = view.heard_at(f64::from(pressed.x - resp.rect.left()));
                             anchor + view.tempo.passed(from) - view.tempo.passed(from + moved / view.scale)
                         }
                     };
                     let (mut draft, is_free) = (*before, ui.input(|input| input.modifiers.alt));
-                    // a press alone changes nothing
-                    if let Some(known) = self.known.as_ref().filter(|_| moved != 0.0) {
+                    if let Some(known) = &self.known {
                         draft.slide(&known.pair(), deck, second, is_free);
                     }
                     self.draft = Some(draft);
@@ -555,15 +575,18 @@ impl MixEditor {
         let (labels, lengths) = (KINDS.map(|(label, _)| label), ["2", "4", "8", "16"]);
 
         let caption = |ui: &mut Ui, text: &str| ui.add(egui::Label::new(RichText::new(text).size(14.0).color(l.text_dim)).extend());
+        // the greyed ones tell why
+        let off_sense = if draft.is_some() { Sense::click() } else { Sense::hover() };
+        let id = self.id();
         let mut kinds = Vec::new();
         let mut rooms = Vec::new();
         let beside = ui::segmented_size(ui, &labels).x + ui::segmented_size(ui, &lengths).x + 150.0;
         let mut length = |ui: &mut Ui| {
             caption(ui, "Length");
-            rooms = ui::segments(ui, Id::new("mix_length"), &lengths, bars, |i| !has_room[i]);
+            rooms = ui::segments(ui, id.with("length"), &lengths, bars, |i| !has_room[i], off_sense);
             caption(ui, "bars");
         };
-        let mut choose = |ui: &mut Ui| kinds = ui::segments(ui, Id::new("mix_kind"), &labels, kind, |i| draft.is_none() || refused[i].is_some());
+        let mut choose = |ui: &mut Ui| kinds = ui::segments(ui, id.with("kind"), &labels, kind, |i| draft.is_none() || refused[i].is_some(), off_sense);
         ui.spacing_mut().item_spacing = vec2(12.0, 10.0);
         if ui.available_width() >= beside {
             ui.horizontal(|ui| {
@@ -577,33 +600,45 @@ impl MixEditor {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), Layout::left_to_right(Align::Center), |ui| length(ui));
         }
 
-        if let Some(chosen) = kinds.iter().position(Response::clicked) {
+        if ui.input(|input| input.pointer.any_pressed()) {
+            self.asked_about = None;
+        }
+        let mut chosen_of = |is_length: bool, segments: &[Response], is_off: &dyn Fn(usize) -> bool| {
+            let clicked = segments.iter().position(Response::clicked)?;
+            if is_off(clicked) {
+                self.asked_about = Some((is_length, clicked));
+            }
+            (!is_off(clicked)).then_some(clicked)
+        };
+        let chosen = chosen_of(false, &kinds, &|i| refused[i].is_some());
+        let chosen_length = chosen_of(true, &rooms, &|i| !has_room[i]);
+        if let Some(chosen) = chosen {
             self.picked = None;
             self.change(|draft, pair| match KINDS[chosen].1 {
-                // what is refused cannot be clicked
                 Some(kind) => _ = draft.choose(pair, kind),
                 None => *draft = Draft::automatic(pair),
             });
         }
-        if let Some(chosen) = rooms.iter().position(Response::clicked) {
+        if let Some(chosen) = chosen_length {
             self.change(|draft, pair| _ = draft.last(pair, LENGTHS[chosen]));
         }
 
         let Some(draft) = self.draft else { return };
-        let text = if let Some(at) = kinds.iter().position(Response::contains_pointer) {
-            match (refused[at], KINDS[at].1) {
+        let find = |is_it: fn(&Response) -> bool| {
+            let kind = kinds.iter().position(is_it).map(|at| (false, at));
+            kind.or_else(|| Some((true, rooms.iter().position(is_it)?)))
+        };
+        let subject = find(Response::contains_pointer).or(self.asked_about).or_else(|| find(Response::has_focus));
+        let text = match subject {
+            Some((false, at)) => match (refused[at], KINDS[at].1) {
                 (Some(refused), _) => why_not(refused, labels[at]),
                 (None, Some(kind)) => about(kind).to_owned(),
                 (None, None) => of_auto(&draft),
-            }
-        } else if rooms.iter().zip(has_room).any(|(resp, has_room)| resp.contains_pointer() && !has_room) {
-            if is_cut { NO_LENGTH.to_owned() } else { why_not(Refused::NoRoom, "") }
-        } else if draft.is_auto {
-            of_auto(&draft)
-        } else if draft.has_own_curves {
-            format!("{} with curves of your own.", labels[kind.unwrap_or(1)])
-        } else {
-            about(draft.mix.kind).to_owned()
+            },
+            Some((true, at)) if !has_room[at] => if is_cut { NO_LENGTH.to_owned() } else { why_not(Refused::NoRoom, "") },
+            _ if draft.is_auto => of_auto(&draft),
+            _ if draft.has_own_curves => format!("{} with curves of your own.", labels[kind.unwrap_or(1)]),
+            _ => about(draft.mix.kind).to_owned(),
         };
         // so high that nothing below moves when the text changes
         let font = FontId::proportional(12.5);
@@ -622,6 +657,7 @@ impl MixEditor {
         let is_on = self.draft.is_some() && !is_cut;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0 + height), Sense::hover());
         let width = (rect.width() - 2.0 * GAP) / 3.0;
+        let mut pointed = None;
         for (i, (lane, label)) in LANES.into_iter().enumerate() {
             let left = rect.left() + i as f32 * (width + GAP);
             let area = Rect::from_min_max(pos2(left, rect.top() + 24.0), pos2(left + width, rect.bottom()));
@@ -637,9 +673,17 @@ impl MixEditor {
             if !is_on {
                 continue;
             }
-            if let Some(value) = self.pane(ui, lane, area, &resp, inks) {
+            if let Some(value) = self.pane(ui, lane, area, &resp, inks, &mut pointed) {
                 let value = line(ui.painter(), &value, FontId::proportional(12.5), l.text_dim, beside);
                 ui.painter().galley(pos2(area.right() - value.size().x, rect.top() + 1.0), value, l.text_dim);
+            }
+        }
+        let has_keys = ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
+        if let Some((deck, lane, index)) = pointed.or(self.picked).filter(|_| is_on && has_keys && self.drag.is_none()) {
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
+                self.picked = None;
+                self.change(|draft, _| _ = draft.remove_point(deck, lane, index));
+                ui::repaint_in(ui.ctx(), Duration::ZERO);
             }
         }
         if is_cut {
@@ -651,7 +695,7 @@ impl MixEditor {
     }
 
     /// One pane. What there is to say about what is held or pointed at.
-    fn pane(&mut self, ui: &Ui, lane: Lane, area: Rect, resp: &Response, inks: [Color32; 2]) -> Option<String> {
+    fn pane(&mut self, ui: &Ui, lane: Lane, area: Rect, resp: &Response, inks: [Color32; 2], pointed: &mut Option<(Deck, Lane, usize)>) -> Option<String> {
         let draft = self.draft?;
         let pointer = if resp.contains_pointer() { resp.hover_pos() } else { None };
         let nearest = |pos: Pos2| {
@@ -664,17 +708,18 @@ impl MixEditor {
             near.min_by(|a, b| a.3.total_cmp(&b.3)).map(|(deck, i, at, _)| (deck, i, at))
         };
 
-        if resp.drag_started_by(PointerButton::Primary) {
+        if resp.drag_started_by(PointerButton::Primary) && !self.is_spent {
             if let Some((origin, (deck, index, at))) = ui.input(|input| input.pointer.press_origin()).and_then(|origin| Some((origin, nearest(origin)?))) {
                 self.picked = Some((deck, lane, index));
-                self.drag = Some(Drag { before: draft, grab: Grab::Point { deck, lane, index, beside: at - origin } });
+                self.drag = Some(Drag { before: draft, pressed: origin, has_moved: false, grab: Grab::Point { deck, lane, index, beside: at - origin } });
             }
         }
         let mut held = None;
         if let Some(Drag { grab: Grab::Point { deck, lane: of, index, beside }, .. }) = self.drag {
             if let Some(pos) = resp.interact_pointer_pos().filter(|_| of == lane) {
                 let point = point_at(area, lane, pos + beside);
-                if let Some(draft) = &mut self.draft {
+                let follows = self.follows(pos);
+                if let Some(draft) = self.draft.as_mut().filter(|_| follows) {
                     draft.set_point(deck, lane, index, point);
                 }
                 held = Some((deck, index));
@@ -690,7 +735,9 @@ impl MixEditor {
                     self.change(|draft, _| _ = draft.add_point(deck, lane, point));
                 }
             }
+            // egui takes a long touch for one with the second button
             if let Some((deck, index, _)) = hovered.filter(|_| resp.secondary_clicked()) {
+                self.is_spent = resp.long_touched();
                 self.picked = None;
                 self.change(|draft, _| _ = draft.remove_point(deck, lane, index));
             }
@@ -698,12 +745,8 @@ impl MixEditor {
                 self.picked = hovered.map(|(deck, index, _)| (deck, lane, index));
             }
         }
-        let marked = hovered.map(|(deck, index, _)| (deck, index)).or(self.picked.filter(|(_, of, _)| *of == lane).map(|(deck, _, index)| (deck, index)));
-        if let Some((deck, index)) = marked.filter(|_| self.drag.is_none() && (pointer.is_some() || hovered.is_none())) {
-            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
-                self.picked = None;
-                self.change(|draft, _| _ = draft.remove_point(deck, lane, index));
-            }
+        if let Some((deck, index, _)) = hovered {
+            *pointed = Some((deck, lane, index));
         }
         if held.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -786,8 +829,9 @@ impl MixEditor {
             self.panes(ui, if height < 600.0 { 72.0 } else { 104.0 }, inks);
             // its room stays, or the window would jump
             let is_cut = self.draft.is_some_and(|draft| draft.mix.length <= 0.0);
+            let how = if ui.input(|input| input.has_touch_screen()) { HOW_TO_TOUCH } else { HOW_TO_SHAPE };
             let hint = egui::UiBuilder::new();
-            ui.scope_builder(if is_cut { hint.invisible() } else { hint }, |ui| note(ui, HOW_TO_SHAPE));
+            ui.scope_builder(if is_cut { hint.invisible() } else { hint }, |ui| note(ui, how));
             ui.add_space(8.0);
         }
         note(ui, NOTE);
@@ -893,6 +937,8 @@ impl App {
             shows_curves: false,
             rest: None,
             is_by_keys: false,
+            is_spent: false,
+            asked_about: None,
             picked: None,
             heard: None,
             ask: None,
@@ -932,7 +978,9 @@ impl App {
     /// Instead of the keys for the player.
     pub(super) fn mix_editor_keys(&mut self, ctx: &egui::Context) {
         let Some(editor) = &mut self.mix_editor else { return };
-        editor.is_by_keys |= ctx.input(|input| [Key::Tab, Key::ArrowLeft, Key::ArrowRight].iter().any(|key| input.key_pressed(*key)));
+        if ctx.input(|input| [Key::Tab, Key::ArrowLeft, Key::ArrowRight].iter().any(|key| input.key_pressed(*key))) {
+            (editor.is_by_keys, editor.asked_about) = (true, None);
+        }
         let pressed = |modifiers, key| ctx.input_mut(|input| input.consume_key(modifiers, key));
         if editor.drag.is_some() && pressed(Modifiers::NONE, Key::Escape) {
             editor.draft = editor.drag.take().map(|drag| drag.before);
@@ -941,9 +989,13 @@ impl App {
         if pressed(Modifiers::NONE, Key::Space) && editor.draft.is_some() {
             editor.ask = Some(editor.listen());
         }
+        // it means "redo" to many
+        pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
         if pressed(Modifiers::COMMAND, Key::Z) && editor.drag.is_none() {
             if let Some(before) = editor.undo.pop() {
-                (editor.draft, editor.picked) = (Some(before), None);
+                // since then another shape can have come
+                let now = editor.known.as_ref().filter(|_| before.is_auto).map(|known| Draft::automatic(&known.pair()));
+                (editor.draft, editor.picked) = (Some(now.unwrap_or(before)), None);
             }
         }
     }
@@ -958,7 +1010,8 @@ impl App {
         let is_small = screen.x < 760.0 || screen.y < LOW;
         let margin = if is_small { vec2(16.0, 14.0) } else { vec2(30.0, 24.0) };
         let frame = egui::Frame::new().fill(l.panel_solid).stroke(l.outline()).corner_radius(l.round(18.0)).inner_margin(egui::Margin::symmetric(margin.x as i8, margin.y as i8));
-        let modal = egui::Modal::new(Id::new("mix_editor_modal")).frame(frame).show(ctx, |ui| {
+        // nothing of another pair goes on in it, neither the place it was scrolled to nor a highlight
+        let modal = egui::Modal::new(editor.id()).frame(frame).show(ctx, |ui| {
             const BUTTONS: f32 = 36.0;
             let width = (width - 2.0 * margin.x).max(0.0);
             let above = if is_small { 12.0 } else { 18.0 };
@@ -986,6 +1039,7 @@ impl App {
         });
         if !ctx.input(|input| input.pointer.primary_down()) {
             editor.end_drag();
+            editor.is_spent = false;
         }
         let ask = editor.ask.take().or(modal.inner).or(modal.should_close().then_some(EditorAsk::Closed));
         self.mix_editor = Some(editor);

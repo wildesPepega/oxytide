@@ -274,7 +274,7 @@ fn a_drag_with_alt_moves_it_freely() {
 #[test]
 fn the_way_of_a_drag_does_not_matter() {
     for deck in [Deck::Old, Deck::New] {
-        for by in [-61.0, 0.0, 47.0] {
+        for by in [-61.0, 5.0, 47.0] {
             let ends = [false, true].map(|has_detour| {
                 let mut test = opened(WINDOWS[0], [120.0, 124.0]);
                 // on each other, but beside the beats that both songs stop at
@@ -592,4 +592,334 @@ fn the_window_of_another_pair_begins_anew() {
     key(&mut test, Key::Z, Modifiers::COMMAND);
     assert!(draft(&test).is_auto);
     assert_eq!(Arc::strong_count(&test.app.open_playlist.as_ref().unwrap().tracks), 1);
+}
+
+fn undos(test: &TestApp) -> usize {
+    editor(test).undo.len()
+}
+
+/// Where a point of the old song's curve is.
+fn point(test: &TestApp, lane: Lane, index: usize) -> Pos2 {
+    place_in(pane(test, lane), lane, draft(test).curve(Deck::Old, lane).points()[index])
+}
+
+fn choose(test: &mut TestApp, kind: &str) {
+    let at = settle(test).texts(kind).last().unwrap().center();
+    test.click(at);
+    settle(test);
+}
+
+#[test]
+fn a_tremble_or_a_long_press_changes_nothing() {
+    for bpm in [[120.0, 124.0], [120.0, 131.0]] {
+        let mut test = opened(WINDOWS[0], bpm);
+        let before = draft(&test);
+        for from in [wave(&test, Deck::Old).center(), wave(&test, Deck::New).center(), point(&test, Lane::Volume, 0)] {
+            for by in [vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(-2.0, 2.0)] {
+                for frames in [1, 12] {
+                    test.frame(vec![Event::PointerMoved(from)]);
+                    test.frame(button(from, true, Modifiers::NONE));
+                    for _ in 0..frames {
+                        test.frame(vec![Event::PointerMoved(from + by)]);
+                    }
+                    test.frame(button(from + by, false, Modifiers::NONE));
+                    settle(&mut test);
+                    assert_eq!(draft(&test), before, "{from:?} by {by:?}, {frames} frames");
+                    assert_eq!(undos(&test), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drag_that_ends_in_the_frame_it_moves_in_counts() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    let before = draft(&test);
+    let from = wave(&test, Deck::Old).center();
+    let to = from - vec2(60.0, 0.0);
+    test.frame(vec![Event::PointerMoved(from)]);
+    test.frame(button(from, true, Modifiers::NONE));
+    test.frame(vec![Event::PointerMoved(to), button(to, false, Modifiers::NONE).remove(0)]);
+    settle(&mut test);
+    assert!(draft(&test).anchor(Deck::Old) > before.anchor(Deck::Old) + 1.0);
+}
+
+#[test]
+fn a_drag_follows_back_to_where_it_began() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    let (before, scale) = (draft(&test), scale(&test));
+    let from = wave(&test, Deck::Old).center();
+    test.alt = true;
+    test.frame(vec![Event::PointerMoved(from)]);
+    test.frame(button(from, true, Modifiers::ALT));
+    for x in [-40.0, -5.0, -2.0] {
+        test.frame(vec![Event::PointerMoved(from + vec2(x, 0.0))]);
+        assert_near(draft(&test).anchor(Deck::Old), before.anchor(Deck::Old) - f64::from(x) / scale);
+    }
+    test.frame(button(from - vec2(2.0, 0.0), false, Modifiers::ALT));
+    assert_eq!(undos(&test), 1);
+}
+
+#[test]
+fn a_free_drag_of_the_new_song_keeps_its_second_under_the_pointer() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    let (before, scale) = (draft(&test), scale(&test));
+    let speed = before.mix.tempo.speed;
+    assert!(speed < 0.98 && before.mix.length > 8.0, "{before:?}");
+    let from = wave(&test, Deck::New).center();
+    test.alt = true;
+    drag(&mut test, from, vec2(-60.0, 0.0));
+    assert_near(draft(&test).anchor(Deck::New), before.anchor(Deck::New) + 60.0 / scale * speed);
+}
+
+#[test]
+fn delete_removes_the_point_under_the_pointer() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    choose(&mut test, "Rise");
+    let count = |test: &TestApp, lane| draft(test).curve(Deck::Old, lane).points().len();
+    let (volume, filter) = (count(&test, Lane::Volume), count(&test, Lane::Filter));
+    let picked = point(&test, Lane::Volume, 1);
+    test.click(picked);
+    let over = point(&test, Lane::Filter, 1);
+    test.frame(vec![Event::PointerMoved(over)]);
+    key(&mut test, Key::Delete, Modifiers::NONE);
+    assert_eq!((count(&test, Lane::Volume), count(&test, Lane::Filter)), (volume, filter - 1));
+
+    test.click(picked);
+    test.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+    key(&mut test, Key::Delete, Modifiers::NONE);
+    assert_eq!((count(&test, Lane::Volume), count(&test, Lane::Filter)), (volume - 1, filter - 1));
+}
+
+fn another_shape() -> Shape {
+    let shape = shape(120.0);
+    Shape { loud_to: shape.loud_to - 1.5, grid: shape.grid.map(|grid| Grid { first: 0.5, ..grid }), ..shape }
+}
+
+#[test]
+fn what_is_taken_back_to_the_automatic_one_fits_the_shapes_of_now() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    let outdated = draft(&test);
+    let from = wave(&test, Deck::Old).center();
+    drag(&mut test, from, vec2(-60.0, 0.0));
+    let own = draft(&test);
+    drag(&mut test, from, vec2(-60.0, 0.0));
+    test.app.mixing.shape_arrived(31, Some(another_shape()));
+    settle(&mut test);
+    key(&mut test, Key::Z, Modifiers::COMMAND);
+    assert_eq!(draft(&test), own);
+    key(&mut test, Key::Z, Modifiers::COMMAND);
+    let now = Draft::automatic(&editor(&test).known.as_ref().unwrap().pair());
+    assert_ne!(now, outdated);
+    assert_eq!(draft(&test), now);
+}
+
+#[test]
+fn a_shape_that_arrives_during_a_drag_waits_for_its_end() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    let from = wave(&test, Deck::Old).center();
+    let by = vec2(-60.0, 0.0);
+    let known = |test: &TestApp| editor(test).known.as_ref().unwrap().shapes[0];
+    grab(&mut test, from, by);
+    let held = draft(&test);
+    test.app.mixing.shape_arrived(31, Some(another_shape()));
+    test.frame(vec![Event::PointerMoved(from + by)]);
+    assert!(known(&test) == shape(120.0));
+    assert_eq!(draft(&test), held);
+    test.frame(button(from + by, false, Modifiers::NONE));
+    settle(&mut test);
+    assert!(known(&test) == another_shape());
+    assert_eq!(draft(&test), held);
+}
+
+const WHY: &str = "The tempos are 9 % apart. Blend needs 8 % or less.";
+
+#[test]
+fn the_keys_reach_the_reason_of_a_refused_kind() {
+    let mut test = opened(WINDOWS[0], [120.0, 131.0]);
+    let before = draft(&test);
+    assert!((0..40).any(|_| key(&mut test, Key::Tab, Modifiers::NONE).contains(WHY)));
+    assert!(key(&mut test, Key::Enter, Modifiers::NONE).contains(WHY));
+    assert_eq!(draft(&test), before);
+    assert!((0..40).any(|_| key(&mut test, Key::Tab, Modifiers::NONE).contains(about(Kind::Echo))));
+}
+
+fn finger(phase: egui::TouchPhase, pos: Pos2) -> Vec<Event> {
+    let mut events = vec![Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None }];
+    match phase {
+        egui::TouchPhase::Start => events.extend([Event::PointerMoved(pos), button(pos, true, Modifiers::NONE).remove(0)]),
+        egui::TouchPhase::Move => events.push(Event::PointerMoved(pos)),
+        _ => events.extend([button(pos, false, Modifiers::NONE).remove(0), Event::PointerGone]),
+    }
+    events
+}
+
+fn tap(test: &mut TestApp, pos: Pos2) -> Drawn {
+    test.frame(finger(egui::TouchPhase::Start, pos));
+    test.frame(finger(egui::TouchPhase::End, pos));
+    settle(test)
+}
+
+#[test]
+fn the_reason_stays_after_a_touch() {
+    let mut test = opened(WINDOWS[0], [120.0, 131.0]);
+    let before = draft(&test);
+    let blend = settle(&mut test).texts("Blend").last().unwrap().center();
+    assert!(tap(&mut test, blend).contains(WHY));
+    assert_eq!(draft(&test), before);
+    let beside = wave(&test, Deck::Old).center();
+    assert!(!tap(&mut test, beside).contains(WHY));
+}
+
+#[test]
+fn a_long_touch_removes_a_point() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    choose(&mut test, "Rise");
+    let before = draft(&test);
+    let at = point(&test, Lane::Volume, 1);
+    test.frame(finger(egui::TouchPhase::Start, at));
+    for _ in 0..12 {
+        test.frame(vec![]);
+    }
+    assert_eq!(draft(&test).curve(Deck::Old, Lane::Volume).points(), &before.curve(Deck::Old, Lane::Volume).points()[..1]);
+    let removed = draft(&test);
+    // the finger is still there, on what is left
+    let away = at - vec2(60.0, 0.0);
+    test.frame(finger(egui::TouchPhase::Move, away));
+    test.frame(finger(egui::TouchPhase::End, away));
+    assert!(settle(&mut test).contains("hold it with a finger"));
+    assert_eq!(draft(&test), removed);
+    assert_eq!(undos(&test), 2);
+    key(&mut test, Key::Z, Modifiers::COMMAND);
+    assert_eq!(draft(&test), before);
+}
+
+#[test]
+fn the_finger_that_removed_a_point_takes_no_other_along() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    choose(&mut test, "Rise");
+    let both = *draft(&test).curve(Deck::New, Lane::Volume).points().last().unwrap();
+    test.app.mix_editor.as_mut().unwrap().change(|draft, _| draft.set_point(Deck::Old, Lane::Volume, 1, both));
+    settle(&mut test);
+    let at = point(&test, Lane::Volume, 1);
+    let before = draft(&test);
+    test.frame(finger(egui::TouchPhase::Start, at));
+    for _ in 0..12 {
+        test.frame(vec![]);
+    }
+    let removed = draft(&test);
+    assert_ne!(removed, before);
+    for x in [10.0, 60.0] {
+        test.frame(finger(egui::TouchPhase::Move, at - vec2(x, 0.0)));
+    }
+    test.frame(finger(egui::TouchPhase::End, at - vec2(60.0, 0.0)));
+    settle(&mut test);
+    assert_eq!(draft(&test), removed);
+}
+
+#[test]
+fn a_dialog_above_keeps_its_keys() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    choose(&mut test, "Rise");
+    let at = point(&test, Lane::Volume, 1);
+    test.click(at);
+    let before = draft(&test);
+    test.app.dialog = Some(crate::app::Dialog::Create { text: String::new() });
+    settle(&mut test);
+    for (pressed, text) in [(Key::A, "a"), (Key::Space, " "), (Key::B, "b")] {
+        let event = Event::Key { key: pressed, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        test.frame(vec![event, Event::Text(text.into())]);
+    }
+    for (pressed, modifiers) in [(Key::Delete, Modifiers::NONE), (Key::Z, Modifiers::COMMAND)] {
+        key(&mut test, pressed, modifiers);
+        assert_eq!(draft(&test), before, "{pressed:?}");
+    }
+    assert!(editor(&test).asked.is_empty(), "{:?}", editor(&test).asked);
+    assert!(test.app.dialog.is_some());
+}
+
+#[test]
+fn only_so_many_gestures_can_be_taken_back() {
+    let mut test = opened(WINDOWS[0], [120.0, 124.0]);
+    let from = wave(&test, Deck::Old).center();
+    drag(&mut test, from, vec2(-60.0, 0.0));
+    let mut drafts = vec![draft(&test)];
+    for step in 0..60 {
+        key(&mut test, if step % 2 == 0 { Key::ArrowLeft } else { Key::ArrowRight }, Modifiers::NONE);
+        drafts.push(draft(&test));
+    }
+    assert_eq!(undos(&test), 50);
+    key(&mut test, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!((undos(&test), draft(&test)), (50, drafts[60]));
+    for _ in 0..55 {
+        key(&mut test, Key::Z, Modifiers::COMMAND);
+    }
+    assert_eq!(draft(&test), drafts[10]);
+}
+
+fn rects(drawn: &Drawn) -> Vec<egui::epaint::RectShape> {
+    fn collect(shape: &Painted, found: &mut Vec<egui::epaint::RectShape>) {
+        match shape {
+            Painted::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, found)),
+            Painted::Rect(rect) => found.push(rect.clone()),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    drawn.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut found));
+    found
+}
+
+#[test]
+fn another_pair_takes_nothing_over_from_the_last_one() {
+    let mut test = opened(WINDOWS[2], [120.0, 124.0]);
+    choose(&mut test, "Echo");
+    let over = wave(&test, Deck::New).center();
+    let top = wave(&test, Deck::Old).top();
+    for _ in 0..5 {
+        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -30.0), modifiers: Modifiers::NONE };
+        test.frame(vec![Event::PointerMoved(over), wheel]);
+    }
+    settle(&mut test);
+    assert!(wave(&test, Deck::Old).top() < top - 20.0);
+    test.app.open_mix_editor("Morning", &song(32), &song(31));
+    test.frame(vec![]);
+    let drawn = test.frame(vec![]);
+    let auto = drawn.texts("Auto").last().unwrap().center();
+    assert!(rects(&drawn).iter().any(|shape| shape.rect.height() == 32.0 && shape.rect.contains(auto)), "the highlight glides");
+    settle(&mut test);
+    assert_eq!(wave(&test, Deck::Old).top(), top);
+}
+
+#[test]
+fn a_refused_kind_is_greyed() {
+    fn ink(shape: &Painted, wanted: &str) -> Option<egui::Color32> {
+        match shape {
+            Painted::Vec(shapes) => shapes.iter().find_map(|shape| ink(shape, wanted)),
+            Painted::Text(text) if text.galley.text() == wanted => Some(text.galley.job.sections[0].format.color),
+            _ => None,
+        }
+    }
+    let drawn = settle(&mut opened(WINDOWS[0], [120.0, 131.0]));
+    let [blend, rise, drop, fade] = ["Blend", "Rise", "Drop", "Fade"].map(|text| drawn.shapes.iter().rev().find_map(|clipped| ink(&clipped.shape, text)).unwrap());
+    assert!(blend == rise && drop == fade && blend.a() < drop.a(), "{blend:?} {drop:?}");
+}
+
+#[test]
+fn tab_shows_where_it_is() {
+    let mut test = opened(WINDOWS[0], [120.0, 131.0]);
+    let from = wave(&test, Deck::Old).center();
+    let rings = |drawn: &Drawn| rects(drawn).into_iter().filter(|shape| shape.stroke.width == 2.0).map(|shape| shape.rect).collect::<Vec<_>>();
+    drag(&mut test, from, vec2(-60.0, 0.0));
+    assert!(rings(&settle(&mut test)).is_empty(), "a drag shows no ring");
+    let found: Vec<Rect> = (0..40).flat_map(|_| rings(&key(&mut test, Key::Tab, Modifiers::NONE))).collect();
+    for deck in [Deck::Old, Deck::New] {
+        assert!(found.contains(&wave(&test, deck)), "{deck:?}");
+    }
+    let drawn = settle(&mut test);
+    for text in ["First beat", "Auto", "Blend", "Echo", "2", "16", "Listen", "Done"] {
+        let at = drawn.texts(text).last().unwrap().center();
+        assert!(found.iter().any(|ring| ring.contains(at)), "{text}");
+    }
 }

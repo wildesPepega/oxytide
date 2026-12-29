@@ -1076,7 +1076,7 @@ pub fn segmented(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into
 
 /// `without` is one that cannot be chosen, and why.
 pub fn segmented_without(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: impl Into<Option<usize>>, without: Option<(usize, &str)>) -> Option<usize> {
-    let segments = segments(ui, id, labels, selected.into(), |i| without.is_some_and(|(at, _)| at == i));
+    let segments = segments(ui, id, labels, selected.into(), |i| without.is_some_and(|(at, _)| at == i), Sense::hover());
     if let Some((segment, why)) = without.and_then(|(at, why)| Some((segments.get(at)?.clone(), why))) {
         segment.on_hover_text(why);
     }
@@ -1084,7 +1084,8 @@ pub fn segmented_without(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: i
 }
 
 /// As [`segmented`], with those greyed that are `off`. What the pointer does to each of them.
-pub fn segments(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: Option<usize>, is_off: impl Fn(usize) -> bool) -> Vec<Response> {
+/// The greyed ones answer to `off_sense`: with [`Sense::click`] the keys reach them too.
+pub fn segments(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: Option<usize>, is_off: impl Fn(usize) -> bool, off_sense: Sense) -> Vec<Response> {
     let l = look();
     let font = FontId::proportional(SEGMENT);
     let widths = segment_widths(ui, labels);
@@ -1132,7 +1133,9 @@ pub fn segments(ui: &mut Ui, id: egui::Id, labels: &[&str], selected: Option<usi
     for (i, (slot, label)) in slots.iter().zip(labels).enumerate() {
         let under = if mark.contains(slot.center()) { mark_fill } else { l.background.blend(fill) };
         if is_off(i) {
-            segments.push(ui.interact(*slot, id.with(i), Sense::hover()));
+            let resp = ui.interact(*slot, id.with(i), off_sense);
+            focus_ring(ui, &resp, l.pill(slot.height()));
+            segments.push(resp);
             let ink = l.ink(l.text_dim, under).gamma_multiply(0.6);
             ui.painter().text(slot.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
             continue;
