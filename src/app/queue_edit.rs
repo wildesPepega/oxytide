@@ -18,7 +18,7 @@ pub(super) enum Step {
     /// Places in the order the songs play in.
     #[cfg_attr(not(test), expect(dead_code, reason = "no song can be moved yet"))]
     Moved { from: usize, to: usize },
-    Replaced { queue: Box<SavedQueue>, was_playing: bool, was_edited: bool, was_shuffled: bool },
+    Replaced { queue: Box<SavedQueue>, was_playing: bool, was_shuffled: bool },
 }
 
 impl Step {
@@ -31,20 +31,28 @@ impl Step {
     }
 }
 
-/// What can be taken back, the last change at the end. Each has a number that no other one gets.
+struct Kept {
+    /// No other one gets it.
+    number: u64,
+    step: Step,
+    /// [`App::queue_edited`] before it.
+    was_edited: bool,
+}
+
+/// What can be taken back, the last change at the end.
 #[derive(Default)]
 pub(super) struct Steps {
-    steps: VecDeque<(u64, Step)>,
+    steps: VecDeque<Kept>,
     number: u64,
 }
 
 impl Steps {
-    pub fn push(&mut self, step: Step) {
+    fn push(&mut self, step: Step, was_edited: bool) {
         self.number += 1;
-        self.steps.push_back((self.number, step));
-        let mut songs: usize = self.steps.iter().map(|(_, step)| step.songs()).sum();
+        self.steps.push_back(Kept { number: self.number, step, was_edited });
+        let mut songs: usize = self.steps.iter().map(|kept| kept.step.songs()).sum();
         while self.steps.len() > MOST_STEPS || songs > MOST_SONGS {
-            songs -= self.steps.pop_front().map_or(0, |(_, step)| step.songs());
+            songs -= self.steps.pop_front().map_or(0, |kept| kept.step.songs());
         }
     }
 
@@ -53,31 +61,39 @@ impl Steps {
     }
 
     pub fn newest(&self) -> Option<u64> {
-        self.steps.back().map(|(number, _)| *number)
+        self.steps.back().map(|kept| kept.number)
     }
 
     /// The songs play in a new order. A replaced queue has its own, and what came before it counts again with it.
     fn forget_order(&mut self) {
-        while self.steps.pop_back_if(|(_, step)| !matches!(step, Step::Replaced { .. })).is_some() {}
+        while self.steps.pop_back_if(|kept| !matches!(kept.step, Step::Replaced { .. })).is_some() {}
     }
 }
 
 impl App {
+    /// After a change by hand.
+    pub(super) fn queue_changed(&mut self, step: Step) {
+        self.queue_steps.push(step, self.queue_edited);
+        self.queue_edited = true;
+    }
+
     /// Whether there was something to undo.
     pub(super) fn undo_queue(&mut self) -> bool {
-        let Some((_, step)) = self.queue_steps.steps.pop_back() else { return false };
+        let Some(Kept { step, was_edited, .. }) = self.queue_steps.steps.pop_back() else { return false };
+        self.queue_edited = was_edited;
         match step {
             Step::Added { indices } => {
                 let stays = indices.contains(&self.queue_index);
                 self.take_out(&indices);
                 if stays {
+                    self.queue_edited = true;
                     self.queue_steps.clear();
                 }
             }
             Step::Removed { songs } => self.bring_back(songs),
             Step::Moved { from, to } => self.move_song(to, from),
-            Step::Replaced { queue, was_playing, was_edited, was_shuffled } => {
-                (self.cfg.shuffle, self.queue_edited) = (was_shuffled, was_edited);
+            Step::Replaced { queue, was_playing, was_shuffled } => {
+                self.cfg.shuffle = was_shuffled;
                 self.go_back_to(*queue, was_playing);
             }
         }
@@ -96,8 +112,7 @@ impl App {
         if songs.is_empty() {
             return false;
         }
-        self.queue_edited = true;
-        self.queue_steps.push(Step::Removed { songs });
+        self.queue_changed(Step::Removed { songs });
         true
     }
 
@@ -124,7 +139,7 @@ impl App {
             position: if is_over { 0.0 } else { self.position },
             playing_from: self.playing_from.take(),
         };
-        self.queue_steps.push(Step::Replaced { queue: Box::new(queue), was_playing: self.playing, was_edited: self.queue_edited, was_shuffled: self.cfg.shuffle });
+        self.queue_steps.push(Step::Replaced { queue: Box::new(queue), was_playing: self.playing, was_shuffled: self.cfg.shuffle }, self.queue_edited);
         if self.queue_edited {
             self.toast_with_undo("Queue replaced");
         }
@@ -247,7 +262,7 @@ mod tests {
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
 
-    use eframe::egui::{vec2, Event, Id, Key, Modifiers, Pos2, Rect};
+    use eframe::egui::{pos2, vec2, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, Order, Pos2, Rect, Shape, Stroke};
 
     use super::*;
     use crate::app::jam::tests::in_jam;
@@ -293,7 +308,7 @@ mod tests {
 
     fn move_by_hand(app: &mut App, from: usize, to: usize) {
         app.move_song(from, to);
-        app.queue_steps.push(Step::Moved { from, to });
+        app.queue_changed(Step::Moved { from, to });
     }
 
     fn key(key: Key, modifiers: Modifiers) -> Event {
@@ -343,14 +358,30 @@ mod tests {
                 test.app.previous();
                 let before = queue_of(&test.app);
                 change(&mut test.app);
+                assert_eq!(test.app.queue_edited, what != "another list", "{what}");
                 if what != "clear" || before.0.last() != Some(&3) {
                     assert_ne!(queue_of(&test.app).0, before.0, "{what}, shuffle {shuffle}");
                 }
                 assert!(test.app.undo_queue(), "{what}, shuffle {shuffle}");
                 assert_eq!(queue_of(&test.app), before, "{what}, shuffle {shuffle}");
-                assert!(!test.app.undo_queue(), "{what}, shuffle {shuffle}");
+                assert!(!test.app.queue_edited && !test.app.undo_queue(), "{what}, shuffle {shuffle}");
             }
         }
+    }
+
+    #[test]
+    fn a_change_that_was_undone_does_not_count() {
+        let mut test = playing(&[1, 2, 3], 1, false);
+        test.app.queue_insert(song(8), false);
+        test.app.queue_remove(0);
+        assert!(test.app.undo_queue() && test.app.queue_edited, "one is left");
+        assert!(test.app.undo_queue() && !test.app.queue_edited);
+        test.app.play_single(song(9));
+        assert_ne!(message(&test), "Queue replaced");
+
+        test.app.queue_insert(song(8), true);
+        test.app.advance(false);
+        assert!(test.app.undo_queue() && test.app.queue_edited, "the song that was added is still there");
     }
 
     #[test]
@@ -798,27 +829,65 @@ mod tests {
     }
 
     #[test]
-    fn only_the_button_takes_clicks() {
-        let (mut test, label, _) = removed();
-        test.click(label.center());
-        assert_ne!(current(&test), 2, "a row lies there");
-
-        let (mut test, _, button) = removed();
-        test.app.toast("Saved ".repeat(20));
-        ages(&mut test, 1.0);
-        test.click(button.center());
-        assert_ne!(current(&test), 2, "a message without a button lets it through as well");
-
-        // up to its edge, and also for what is dragged
+    fn a_message_with_a_button_keeps_all_clicks() {
+        let (_, label, button) = removed();
+        let shown = Rect::from_min_max(pos2(label.left() - 39.0, button.top() - 9.0), button.max + vec2(17.0, 9.0));
+        let beside = pos2(button.left() - 14.0, button.center().y);
+        for place in [label.center(), beside, shown.min, shown.max, shown.right_top()] {
+            let (mut test, ..) = removed();
+            test.click(place);
+            assert_eq!((current(&test), test.app.queue.len(), message(&test)), (2, 3, "Removed from queue"), "{place:?}");
+            let hits = test.ctx.viewport(|view| (view.hits.click.as_ref().map(|hit| hit.layer_id), view.hits.drag.as_ref().map(|hit| hit.layer_id)));
+            let layer = Some(LayerId::new(Order::Tooltip, Id::new("undo in a message")));
+            assert_eq!(hits, (layer, layer), "{place:?}");
+        }
         for corner in [button.expand2(vec2(11.0, 4.0)).min, button.expand2(vec2(11.0, 4.0)).max] {
             let (mut test, ..) = removed();
-            test.frame(vec![Event::PointerMoved(corner)]);
-            test.frame(vec![]);
-            let hits = test.ctx.viewport(|view| (view.hits.click.as_ref().map(|hit| hit.id), view.hits.drag.as_ref().map(|hit| hit.id)));
-            let id = Some(Id::new(("undo", test.app.toast_undoes.unwrap())));
-            assert_eq!(hits, (id, id), "{corner:?}");
             test.click(corner);
-            assert_eq!((current(&test), test.app.queue.len()), (2, 4));
+            assert_eq!((current(&test), test.app.queue.len()), (2, 4), "{corner:?}");
+        }
+        // the list below still scrolls
+        let (mut test, ..) = removed();
+        let first = |test: &mut TestApp| test.frame(vec![]).texts("Song 1")[0].top();
+        let before = first(&mut test);
+        test.frame(vec![Event::PointerMoved(label.center())]);
+        test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -40.0), modifiers: Modifiers::NONE }]);
+        (0..20).for_each(|_| drop(test.frame(vec![])));
+        assert!(first(&mut test) < before);
+    }
+
+    #[test]
+    fn a_message_without_a_button_lets_clicks_through() {
+        for text in ["Playing next".to_owned(), "Saved ".repeat(20)] {
+            let (mut test, label, button) = removed();
+            test.app.toast(text);
+            ages(&mut test, 1.0);
+            test.click(label.center().lerp(button.center(), 0.5));
+            assert_ne!(current(&test), 2, "a row lies there");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_reaches_the_button() {
+        for enter in [Key::Enter, Key::Space] {
+            let (mut test, ..) = removed();
+            let id = Id::new(("undo", test.app.toast_undoes.unwrap()));
+            let ring = |drawn: &Drawn| {
+                let label = button(drawn).unwrap();
+                let is_ring = |shape: &Shape| matches!(shape, Shape::Rect(rect) if rect.rect.contains_rect(label) && rect.stroke == Stroke::new(2.0_f32, crate::theme::look().accent));
+                drawn.shapes.iter().any(|clipped| is_ring(&clipped.shape))
+            };
+            assert!(!ring(&test.frame(vec![])));
+            let has_focus = (0..300).any(|_| {
+                test.frame(vec![key(Key::Tab, Modifiers::NONE)]);
+                test.ctx.memory(|memory| memory.has_focus(id))
+            });
+            assert!(has_focus && ring(&test.frame(vec![])));
+            test.frame(vec![key(enter, Modifiers::NONE)]);
+            test.frame(vec![]);
+            assert_eq!((test.app.queue.len(), message(&test), test.app.playing), (4, "", true), "{enter:?}");
+            (0..2).for_each(|_| drop(test.frame(vec![])));
+            assert_eq!(test.ctx.memory(|memory| memory.focused()), None, "the keys of the app work again");
         }
     }
 
@@ -902,7 +971,7 @@ mod tests {
             ("a jam begins", App::join_silent_jam),
             ("a jam ends", |app| {
                 app.join_silent_jam();
-                app.queue_steps.push(Step::Added { indices: vec![0] });
+                app.queue_changed(Step::Added { indices: vec![0] });
                 app.jam_leave(None);
             }),
             ("signing out", App::logout),

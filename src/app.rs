@@ -1966,7 +1966,6 @@ impl App {
             self.play_single(track);
             return;
         }
-        self.queue_edited = true;
         let shuffled = self.shuffled();
         let at = if next { (self.queue_index + 1).min(self.queue.len()) } else { self.queue.len() };
         self.queue.insert(at, track);
@@ -1981,7 +1980,7 @@ impl App {
         } else if self.cfg.shuffle {
             self.rebuild_shuffle(self.queue_index);
         }
-        self.queue_steps.push(Step::Added { indices: vec![at] });
+        self.queue_changed(Step::Added { indices: vec![at] });
     }
 
     /// Puts a whole playlist at the end of the queue, or plays it if there is no queue.
@@ -1995,7 +1994,6 @@ impl App {
             let start = self.start_among(tracks.len());
             return self.start_tracks(tracks, start, source);
         }
-        self.queue_edited = true;
         let from = self.queue.len();
         let was_shuffled = self.shuffled();
         self.queue.extend(tracks);
@@ -2004,7 +2002,7 @@ impl App {
         } else if self.cfg.shuffle {
             self.rebuild_shuffle(self.queue_index);
         }
-        self.queue_steps.push(Step::Added { indices: (from..self.queue.len()).collect() });
+        self.queue_changed(Step::Added { indices: (from..self.queue.len()).collect() });
     }
 
     /// Drop an upcoming track (never the current one).
@@ -5470,21 +5468,26 @@ impl App {
         p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, fade(l.text, 255.0));
         if let Some((step, label)) = undo {
             let place = egui::Align2::RIGHT_CENTER.align_size_within_rect(button, rect.shrink2(egui::vec2(6.0, 0.0)));
+            // The whole message takes clicks, so that nobody who just misses the button starts a song. Without the
+            // sense for drags egui would give those to what is below.
             let resp = egui::Area::new(egui::Id::new("undo in a message"))
-                .fixed_pos(place.min)
+                .fixed_pos(rect.min)
                 .constrain(false)
+                .interactable(false)
                 .order(egui::Order::Tooltip)
-                // near its edge egui would give a drag to what is below
                 .show(ctx, |ui| {
-                    let (_, rect) = ui.allocate_space(button);
-                    ui.interact(rect, egui::Id::new(("undo", step)), egui::Sense::CLICK | egui::Sense::DRAG)
+                    ui.allocate_rect(rect, egui::Sense::CLICK | egui::Sense::DRAG);
+                    ui.interact(place, egui::Id::new(("undo", step)), egui::Sense::click_and_drag())
                 })
                 .inner;
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Undo"));
             pointer_on_hover(&resp);
-            let fill = if resp.hovered() || resp.has_focus() { l.card_hover } else { l.card };
+            let fill = if resp.hovered() { l.card_hover } else { l.card };
             let ink = l.ink(l.accent, l.panel_solid.blend(fill));
             p.rect_filled(place, l.round(9.0), fill.gamma_multiply(alpha));
+            if resp.has_focus() {
+                p.rect_stroke(place, l.round(9.0), egui::Stroke::new(2.0_f32, l.accent.gamma_multiply(alpha)), egui::StrokeKind::Inside);
+            }
             p.galley_with_override_text_color(place.center() - label.size() / 2.0, label, fade(ink, 255.0));
             if resp.clicked() {
                 self.undo_queue();
