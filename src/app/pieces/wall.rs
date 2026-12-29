@@ -1011,6 +1011,7 @@ mod tests {
                 test.press(place(test, "wall").center(), PointerButton::Extra1);
             }, |test| test.app.view == Page::Playlists && test.app.history.is_empty()),
             ("the Rewind that is the page already", &|test| {
+                test.app.today = || (2026, 12);
                 test.app.view = Page::Rewind;
                 test.app.profile_menu_open = true;
                 let entry = settled(test).containing(" Rewind").last().expect("the Rewind is in the menu").center();

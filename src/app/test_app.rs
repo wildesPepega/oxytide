@@ -145,6 +145,8 @@ impl TestApp {
         };
         let user = User { name: "Alex".into(), country: "US".into() };
         let mut app = App::from_parts(cfg, Some(user), parts);
+        // Not December: the settings button would move for some seconds after the start.
+        app.today = || (2026, 6);
         app.playlists_loading = false;
         app.playlists = ["Morning", "Evening"].map(|title| Playlist { uuid: title.into(), title: title.into(), ..Default::default() }).into();
         app.queue = (1..=4).map(song).collect();
