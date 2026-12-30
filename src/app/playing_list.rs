@@ -726,6 +726,51 @@ mod tests {
     }
 
     #[test]
+    fn a_click_in_the_list_calls_it_off() {
+        for what in ["a row", "a row while selecting", "Play all", "Shuffle", "Select", "Ctrl+A", "a drag"] {
+            let mut test = themed("Glass");
+            plays_at(&mut test, songs(1..1001), 699);
+            // only songs with the id of their entry can be dragged
+            knows(&mut test, entries(1..600));
+            test.app.go_to_playing();
+            rest(&mut test);
+            if what == "a row while selecting" {
+                click(&mut test, "Select");
+                test.app.go_to_playing();
+                rest(&mut test);
+            }
+            assert!(test.app.sought.is_some(), "{what}");
+            let drawn = rest(&mut test);
+            let row = rows(&test, &drawn, "Song 3")[0].center();
+            match what {
+                "a row" => {
+                    test.click(row);
+                    assert_eq!(test.app.current.as_ref().map(|track| track.id), Some(3));
+                }
+                "a row while selecting" => drop(test.click(row)),
+                "Ctrl+A" => test.app.selects_all = true,
+                "a drag" => {
+                    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    let below = row + vec2(0.0, 100.0);
+                    test.frame(vec![Event::PointerMoved(row)]);
+                    test.frame(vec![button(row, true)]);
+                    test.frame(vec![Event::PointerMoved(below)]);
+                    assert!(test.app.song_drag.is_some(), "it is held");
+                    test.frame(vec![button(below, false)]);
+                }
+                _ => click(&mut test, what),
+            }
+            rest(&mut test);
+            assert!(test.app.sought.is_none(), "{what}");
+            test.app.toast = None;
+            answer(&mut test, "Evening", songs(1..1001));
+            let drawn = rest(&mut test);
+            assert!(rows(&test, &drawn, "Song 700").is_empty(), "{what}");
+            assert_eq!(said(&test), None, "{what}");
+        }
+    }
+
+    #[test]
     fn a_song_that_is_not_there_is_told() {
         const NOT_THERE: Option<&str> = Some("This song is not in “Evening”");
         let mut test = themed("Glass");

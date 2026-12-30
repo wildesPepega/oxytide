@@ -1307,7 +1307,8 @@ impl App {
                     let may_cache = is_whole || known.is_some();
                     let tracks = keep_shown(tracks, known.unwrap_or_default(), &missing);
                     self.downloads.sync(kind, &uuid, &tracks, whole);
-                    self.refresh.came(&uuid, whole);
+                    // new likes put on top of the known ones come as not whole, although none may be left out
+                    self.refresh.came(&uuid, whole || stamp.is_some_and(|stamp| stamp.total == tracks.len() as u64));
                     let is_same = shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)));
                     let is_short = self.playlists.iter().find(|p| p.uuid == uuid).is_some_and(|p| refresh::length(p) as usize != tracks.len());
                     if is_whole {
@@ -4953,10 +4954,12 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
+                        self.sought = None;
                         self.note_list(&open.as_playlist());
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
                     }
                     if !rows.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
+                        self.sought = None;
                         self.note_list(&open.as_playlist());
                         self.shuffle_tracks(shown(), Some(open.uuid.clone()));
                     }
@@ -5096,6 +5099,9 @@ impl App {
             self.show_song_drag(ui, pieces::RowPlaces { list, height: first_row.height(), gap: pitch - first_row.height(), count: rows.len() });
         }
         ui.set_clip_rect(page);
+        if clicked.is_some() {
+            self.sought = None;
+        }
         let act = bar.and_then(|bar| self.selection_bar(ui, &bar, rows.len(), count_picked));
         let modifiers = ui.input(|input| input.modifiers);
         if let Some(act) = act {
@@ -6979,7 +6985,7 @@ fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &
     let room = (right - left).max(1.0);
     let for_artists = links_width(ui, &artists, small);
     let is_explicit = track.explicit == Some(true);
-    let marked = if is_explicit { MARK_GAP + ui::explicit_mark_width(MARK) } else { 0.0 };
+    let marked = if is_explicit { MARK_GAP + MARK } else { 0.0 };
     let for_title = ((room - GAP - for_artists).max(room * 0.6) - marked).max(1.0);
     let title = RichText::new(&track.title).size(TITLE);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title.color(l.text) };
@@ -7076,7 +7082,7 @@ fn text_row(
     let title = RichText::new(&track.title).size(14.5);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
     let is_explicit = track.explicit == Some(true);
-    let marked = if is_explicit { MARK_GAP + ui::explicit_mark_width(MARK) } else { 0.0 };
+    let marked = if is_explicit { MARK_GAP + MARK } else { 0.0 };
     child.set_max_width((text_rect.width() - marked).max(1.0));
     let title = child.add(egui::Label::new(title).truncate()).rect;
     child.set_max_width(text_rect.width());

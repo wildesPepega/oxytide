@@ -738,6 +738,20 @@ mod tests {
     }
 
     #[test]
+    fn songs_put_on_top_leave_the_liked_songs_in_no_doubt() {
+        let (mut test, _) = started(&There::new(3));
+        let mut is_in_doubt_after = |ids: &[u64], total| {
+            let stamp = Some(LikedStamp { newest: ids.first().copied(), total });
+            let tracks = ids.iter().map(|&id| song(id)).collect();
+            test.events.send(Ev::PlaylistTracks { uuid: LIKED_UUID.into(), tracks, stamp, whole: false, missing: Vec::new(), asked: test.app.net.sent() }).unwrap();
+            test.app.handle_net_events();
+            test.app.refresh.is_in_doubt(LIKED_UUID)
+        };
+        assert!(is_in_doubt_after(&[1002, 1001, 1000], 4), "one is left out");
+        assert!(!is_in_doubt_after(&[2000, 1002, 1001, 1000], 4), "on top of the known ones, which were all");
+    }
+
+    #[test]
     fn nothing_changed_loads_no_list() {
         let there = There::new(3);
         let (mut test, start) = started(&there);

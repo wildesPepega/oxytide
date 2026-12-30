@@ -263,6 +263,7 @@ impl App {
         let bar = Bar::new(ui, self.rows, ui.max_rect().min, ui.max_rect().width(), open.tracks.len(), self.can_remove(&open.uuid));
         let height = bar.rect.height() + BELOW;
         self.selection = Some(Selection { uuid: open.uuid.clone(), picked: HashSet::new(), last: None, height });
+        self.sought = None;
         // else the button that was clicked stays, and the rows make room
         if by_row || head < ui.clip_rect().top() {
             self.page_grows = height;

@@ -26,6 +26,7 @@ impl App {
 
     pub(super) fn press_song(&mut self, ctx: &egui::Context, open: &OpenPlaylist, from: usize) {
         self.song_drag = Some(SongDrag { uuid: open.uuid.clone(), from, tracks: open.tracks.clone(), held: Held::new(ctx) });
+        self.sought = None;
     }
 
     /// Before the rows are drawn. The answer is the place of the song that is dragged.
