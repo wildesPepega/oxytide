@@ -1911,6 +1911,174 @@ fn an_output_that_fails_ends_a_preview() {
     }
 }
 
+/// Song 1 (0.25) fades out over two seconds, from its second on. Song 2 (0.125) follows after 8 s.
+fn falling_asleep(follow: Follow) -> Stage {
+    let mut stage = Stage::of(follow);
+    stage.play_to(frames(1.0));
+    stage.ask(AudioCmd::FadeOut(Duration::from_secs(2)));
+    stage
+}
+
+impl Stage {
+    fn is_asleep(&self) -> bool {
+        self.engine.paused && self.names().last().is_some_and(|said| said == "paused true") && *self.heard.last().unwrap() == [0.0; 2]
+    }
+}
+
+#[test]
+fn a_fade_out_is_told_as_a_pause_once_it_is_silent() {
+    let mut stage = falling_asleep(Follow::Gapless);
+    stage.play(frames(1.0));
+    assert!((stage.left(frames(1.99)) - 0.125).abs() < 2e-3, "half of it: {}", stage.left(frames(1.99)));
+    stage.play_to(frames(2.99));
+    assert_eq!(stage.names(), ["started 1"], "until then the song plays");
+    stage.play_to(frames(3.05));
+    assert_eq!(stage.names(), ["started 1", "paused true"]);
+    let (_, place, _) = *stage.progress.last().unwrap();
+    assert!((place - 3.0).abs() < 0.02, "{place}");
+    stage.play(frames(1.0));
+    assert!(stage.is_asleep());
+
+    let begin = stage.heard.len();
+    stage.ask(AudioCmd::Toggle);
+    stage.play(frames(1.0));
+    assert!(stage.names().last().unwrap() == "paused false" && stage.is_level(begin + BUFFER + 480, 0.25));
+    assert!((stage.progress.last().unwrap().1 - 4.0).abs() < 0.02, "it goes on where it was");
+}
+
+#[test]
+fn a_fade_out_that_is_ended_is_loud_again_and_tells_nothing() {
+    type Do = fn(&mut Stage);
+    let ends: [(&str, Do, &[&str], f32); 5] = [
+        ("the end of the fade", |stage| stage.ask(AudioCmd::EndFade), &[], 0.25),
+        ("a seek", |stage| stage.ask(AudioCmd::Seek(3.0)), &[], 0.25),
+        ("a start on a frame", |stage| stage.ask(AudioCmd::StartAt { at: Instant::now(), pos: 3.0 }), &["paused false"], 0.25),
+        (
+            "another song",
+            |stage| {
+                let Request { source, codec, track, quality, loudness } = song(3, 8.0, level(0.5));
+                stage.ask(AudioCmd::Load { source, codec, track, play: true, quality, start_at: 0.0, loudness });
+            },
+            &["started 3"],
+            0.5,
+        ),
+        ("a pause and play", |stage| (0..2).for_each(|_| stage.ask(AudioCmd::Toggle)), &["paused true", "paused false"], 0.25),
+    ];
+    for (what, end, told, value) in ends {
+        let mut stage = falling_asleep(Follow::Gapless);
+        stage.play(frames(1.0));
+        end(&mut stage);
+        let begin = stage.heard.len();
+        stage.play(frames(2.5));
+        assert_eq!(stage.names()[1..], *told, "{what}");
+        assert!(!stage.engine.paused && stage.is_level(begin + frames(0.5), value), "{what}");
+    }
+
+    // the mixer has just come to the end of it, and the engine does not know yet
+    let mut stage = falling_asleep(Follow::Gapless);
+    stage.play_to(frames(2.99));
+    stage.hear(frames(0.05));
+    stage.ask(AudioCmd::EndFade);
+    let begin = stage.heard.len();
+    stage.play(frames(1.0));
+    assert!(stage.names() == ["started 1"] && stage.is_level(begin + BUFFER + 480, 0.25));
+
+    // and after that it is a pause like any other
+    let mut stage = falling_asleep(Follow::Gapless);
+    stage.play(frames(2.5));
+    stage.ask(AudioCmd::EndFade);
+    stage.play(frames(0.5));
+    assert!(stage.is_asleep());
+}
+
+#[test]
+fn a_pause_in_a_fade_out_is_told_once() {
+    let mut stage = falling_asleep(Follow::Gapless);
+    stage.play(frames(1.0));
+    stage.ask(AudioCmd::Pause);
+    stage.play(frames(3.0));
+    assert!(stage.names() == ["started 1", "paused true"] && stage.is_asleep());
+    // paused music has nothing to fade
+    stage.ask(AudioCmd::FadeOut(Duration::from_secs(1)));
+    stage.ask(AudioCmd::Toggle);
+    let begin = stage.heard.len();
+    stage.play(frames(2.0));
+    assert!(stage.names().last().unwrap() == "paused false" && stage.is_level(begin + BUFFER + 480, 0.25));
+}
+
+#[test]
+fn the_next_song_goes_on_with_a_fade_out() {
+    for follow in [Follow::Gapless, Follow::Mix(mix(Kind::Blend, 6.5))] {
+        let mut stage = Stage::of(follow);
+        stage.play_to(frames(6.6));
+        stage.ask(AudioCmd::FadeOut(Duration::from_secs(3)));
+        stage.play_until_started(2);
+        assert!(!stage.engine.paused);
+        stage.play_to(frames(10.0));
+        assert!(stage.names().last().unwrap() == "paused true" && stage.is_asleep(), "{:?}", stage.names());
+        assert_eq!(stage.count("paused"), 1);
+        assert_eq!(stage.engine.cur.as_ref().unwrap().req.track.id, 2);
+    }
+}
+
+#[test]
+fn a_song_that_would_have_to_be_started_does_not_begin_in_a_fade_out() {
+    // the next one is not in the mixer when the song ends
+    let first = song(1, 3.0, level(0.25));
+    let (second, _gate) = waits(2);
+    let mut stage = Stage::new(TransitionMode::Off);
+    stage.engine.load(first, true, 0.0);
+    stage.until("song 1 begins", |stage| stage.count("started") == 1);
+    stage.preload(second, Follow::AsSet);
+    while stage.count("ended") == 0 && stage.heard.len() < frames(4.0) {
+        if stage.heard.len() > frames(2.0) {
+            stage.ask(AudioCmd::FadeOut(Duration::from_secs(15)));
+        }
+        stage.hear(BUFFER);
+        stage.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(stage.names(), ["started 1", "ended"]);
+    assert!(stage.engine.cur.is_none());
+
+    // it has ended already
+    let mut stage = Stage::of(Follow::Gapless);
+    let id = stage.engine.cur.as_ref().unwrap().id;
+    let (mut next, slot) = stage.engine.deck(song(3, 3.0, level(0.5)), 0.0, Tempo::SAME, None);
+    next.held = Some(slot);
+    stage.engine.next = Some(next);
+    stage.engine.follow(&stage.tx, |_| vec![MixEv::Ended { id }]);
+    assert!(stage.engine.cur.as_ref().unwrap().held.is_some());
+    stage.ask(AudioCmd::FadeOut(Duration::from_secs(15)));
+    (0..5).for_each(|_| stage.tick());
+    assert_eq!((stage.names(), stage.engine.active()), (vec!["started 1".to_string(), "ended".into()], false));
+}
+
+#[test]
+fn a_preview_knows_no_fade_out() {
+    // one that is asked for in a preview is not for the song that waits
+    let mut stage = a_second_into_a_preview();
+    stage.ask(AudioCmd::FadeOut(Duration::from_secs(1)));
+    stage.play(frames(2.0));
+    assert!(stage.names().is_empty() && (stage.left(stage.heard.len() - 2 * DELAY) - 0.5).abs() < 1e-3);
+    stage.ask(AudioCmd::EndFade);
+    stage.play(BUFFER);
+    assert!(stage.is_preview);
+    // and one that is under way ends with it
+    let mut stage = falling_asleep(Follow::Gapless);
+    stage.play(frames(1.0));
+    stage.listen(pair(), mix(Kind::Blend, 9.0));
+    let begin = stage.heard.len();
+    stage.play(frames(3.0));
+    assert!(stage.is_preview && stage.is_level(begin + HUSH + 480, 0.5));
+    stage.ask(AudioCmd::EndAudition);
+    stage.ask(AudioCmd::Toggle);
+    let begin = stage.heard.len();
+    stage.play(frames(1.5));
+    assert_eq!(stage.names(), ["started 1", "paused true", "over", "paused false"]);
+    assert!(stage.is_level(begin + HUSH + 480, 0.25));
+}
+
 #[test]
 fn random_commands_around_previews_lose_nothing() {
     let songs: Vec<Request> = (1..=4).map(|id| song(id, 5.0, level(0.1 * id as f32))).collect();
@@ -1946,7 +2114,7 @@ fn random_commands_around_previews_lose_nothing() {
             let plan = Follow::Mix(mix(KINDS[any(5)], 1.5 + any(4) as f64 * 0.5));
             let wanted = [plan, plan, Follow::AsSet, Follow::Gapless][any(4)];
             let song = songs[any(4)].clone();
-            let what = any(18);
+            let what = any(20);
             done.push(what);
             match what {
                 0..=4 => {
@@ -1968,6 +2136,8 @@ fn random_commands_around_previews_lose_nothing() {
                 14 => stage.ask(AudioCmd::ClearPreload),
                 15 => stage.ask(AudioCmd::Refollow { track_id: song.track.id, follow: wanted }),
                 16 => stage.ask(AudioCmd::SetTransition(Transition { mode: [TransitionMode::Mix, TransitionMode::Mix, TransitionMode::Crossfade, TransitionMode::Off][any(4)], seconds: 1.0 })),
+                17 => stage.ask(AudioCmd::FadeOut(Duration::from_millis(any(3000) as u64))),
+                18 => stage.ask(AudioCmd::EndFade),
                 _ if any(3) == 0 => {
                     expected = None;
                     stage.ask(AudioCmd::Halt);

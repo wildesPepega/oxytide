@@ -518,10 +518,11 @@ impl App {
                 true
             }
             Event::PointerButton { pos, button, pressed: true, .. } => {
-                let is_closed = root.take_if(|root| !root.menu_state.read().area_contains(*pos)).is_some();
+                let mut is_closed = root.take_if(|root| !root.menu_state.read().area_contains(*pos)).is_some();
                 if is_closed {
                     Self::close_context_menu(ctx);
                 }
+                is_closed |= self.leaves_sleep_list(ctx, *pos);
                 if *button != PointerButton::Primary {
                     return true;
                 }

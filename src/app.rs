@@ -25,6 +25,7 @@ mod settings_kit;
 mod settings_view;
 mod sight;
 mod silence;
+mod sleep;
 #[cfg(test)]
 pub(crate) mod test_app;
 mod theme_folder;
@@ -71,6 +72,7 @@ use pieces::{beside, WallKind, HEADER_HEIGHT};
 use playlist_edit::{add_to_playlist_menu, Chosen, PlaylistStep, Songs, Undo};
 use queue_edit::Step;
 use sight::Sight;
+use sleep::Sleep;
 
 const COVER_ROW: u32 = 160;
 const COVER_NOW: u32 = 320;
@@ -678,6 +680,11 @@ pub struct App {
     profile_menu_open: bool,
     /// The settings button that was clicked last: the menu opens there.
     profile_menu_button: Option<egui::Id>,
+    /// The list of the sleep timer is open beside that menu.
+    sleep_list_open: bool,
+    sleep: Option<Sleep>,
+    /// The music fades out for the timer. A song that would begin by itself now waits for Play instead.
+    fades_to_sleep: bool,
     liked_count: Option<usize>,
 
     eq_shared: Arc<EqShared>,
@@ -1016,6 +1023,9 @@ impl App {
             today,
             profile_menu_open: false,
             profile_menu_button: None,
+            sleep_list_open: false,
+            sleep: None,
+            fades_to_sleep: false,
             liked_count: None,
             eq_shared,
             eq_selected: 0,
@@ -1655,6 +1665,9 @@ impl App {
                 }
                 AudioEv::Paused(paused) if self.in_jam() => self.jam_paused(paused),
                 AudioEv::Paused(paused) => {
+                    if paused && self.ends_sleep() {
+                        self.net.send(Cmd::DropClaim);
+                    }
                     self.unanswered_seek.take_if(|_| !paused);
                     self.playing = !paused;
                     self.remember_position();
@@ -1684,6 +1697,7 @@ impl App {
                 AudioEv::Ended => {
                     if self.loading.is_none() {
                         self.stream_failures = 0;
+                        self.song_is_over();
                         self.advance(true);
                     }
                 }
@@ -1810,6 +1824,7 @@ impl App {
 
     /// The engine has no song: play loads the current one again, at `at`.
     fn wait_for_play(&mut self, at: f64) {
+        self.ends_sleep();
         self.net.send(Cmd::DropClaim);
         self.resume = self.current.as_ref().map(|track| (track.id, at));
         self.place_at(at);
@@ -1855,6 +1870,7 @@ impl App {
     fn song_broke_off(&mut self, id: u64, at: f64, message: String, is_saved: bool, is_lost: bool) {
         if is_saved {
             self.toast(message);
+            self.song_is_over();
             if self.is_last_failure() {
                 self.stop_at_end();
             } else {
@@ -1875,6 +1891,7 @@ impl App {
         } else {
             self.toast(message);
             self.broken = None;
+            self.song_is_over();
             if self.is_last_failure() || self.cfg.repeat != RepeatMode::One && self.nav().next().is_none() {
                 self.wait_for_play(at);
             } else {
@@ -2255,7 +2272,10 @@ impl App {
             return;
         }
         if by == By::Hand {
+            self.wakes();
             self.end_listening();
+        } else if self.fades_to_sleep {
+            return self.sleeps_on();
         }
         // a song that begins by itself would be cut off by the preview after a moment
         let play = play && !self.is_listening();
@@ -2472,6 +2492,8 @@ impl App {
         }
         let want = if self.in_jam() {
             self.jam_preload_want()
+        } else if self.sleep == Some(Sleep::AfterSong) {
+            None
         } else {
             self.peek_next().and_then(|(idx, pos)| self.queue.get(idx).map(|t| (idx, pos, t.id)))
         };
@@ -2519,6 +2541,7 @@ impl App {
             return;
         }
         if !auto {
+            self.wakes();
             self.end_listening();
         }
         if self.queue.is_empty() {
@@ -2542,12 +2565,14 @@ impl App {
             // the user pressing "next" on the last track: keep playing it
             None if !auto && !self.finished => self.toast("That was the last track in the queue".into()),
             None if self.waits_for_play() => {}
+            None if self.fades_to_sleep => self.sleeps_on(),
             None => self.stop_at_end(),
         }
     }
 
     /// The song is over and nothing follows: stop (pressing play starts it again).
     fn stop_at_end(&mut self) {
+        self.ends_sleep();
         self.net.send(Cmd::DropClaim);
         self.playing = false;
         self.finished = true;
@@ -2617,6 +2642,10 @@ impl App {
             // nothing plays yet: only decide whether the song starts once it has loaded
             self.autoplay = !self.autoplay;
             self.playing = self.autoplay;
+        } else if self.fades_to_sleep {
+            // the engine may have paused by now
+            self.audio.send(AudioCmd::Pause);
+            self.wakes();
         } else {
             self.audio.send(AudioCmd::Toggle);
         }
@@ -2632,6 +2661,7 @@ impl App {
         if self.in_jam() {
             return self.jam_seek(pos);
         }
+        self.wakes();
         self.end_listening();
         if self.loading.is_some() {
             self.start_seek = Some(pos);
@@ -2650,6 +2680,7 @@ impl App {
     }
 
     fn set_volume(&mut self, vol: f32) {
+        self.wakes();
         let vol = vol.clamp(0.0, 1.0);
         if vol > 0.0 {
             self.unmuted_volume = vol;
@@ -3389,7 +3420,10 @@ impl App {
                 SysEvent::Play if !self.playing => self.toggle_play(),
                 SysEvent::Pause | SysEvent::Stop if self.playing => self.toggle_play(),
                 // the song is as it is to be, and a preview is not what was asked for
-                SysEvent::Play | SysEvent::Pause | SysEvent::Stop => self.end_listening(),
+                SysEvent::Play | SysEvent::Pause | SysEvent::Stop => {
+                    self.wakes();
+                    self.end_listening();
+                }
                 SysEvent::Toggle => self.toggle_play(),
                 SysEvent::Next => self.advance(false),
                 SysEvent::Previous => self.previous(),
@@ -3682,6 +3716,8 @@ impl App {
     }
 
     fn tick(&mut self) {
+        // before any command: Play long after the time was up is not for a timer that nobody had looked at
+        self.look_at_sleep(Instant::now());
         self.handle_net_events();
         self.check_for_changes(Instant::now());
         self.handle_audio_events();
@@ -3790,6 +3826,7 @@ impl App {
         self.wall = pieces::Wall::default();
         self.pending.clear();
         self.jam_leave(None);
+        (self.sleep, self.fades_to_sleep) = (None, false);
         self.cfg.access_token.clear();
         self.cfg.refresh_token.clear();
         self.cfg.user_id = None;
@@ -3880,6 +3917,7 @@ impl App {
     fn profile_menu(&mut self, ctx: &egui::Context) {
         let l = look();
         if !self.profile_menu_open || self.user.is_none() {
+            self.sleep_list_open = false;
             return;
         }
         let Some(user) = self.user.as_ref() else { return };
@@ -3892,9 +3930,11 @@ impl App {
         let (mut go_home, mut wall, mut search) = (false, None, false);
         let has_extras = self.extras_in_settings();
         let (in_jam, connecting) = (self.in_jam(), self.jam_connecting());
+        let sleep_label = self.sleep_label();
+        let mut sleep_entry = None;
         let button = self.rects.profile_menu_button.unwrap_or_else(|| self.settings_place(ctx));
         let (pos, corner) = beside(button, ctx.screen_rect());
-        let area = egui::Area::new(egui::Id::new("profile_menu"))
+        let area = egui::Area::new(egui::Id::new(sleep::MENU))
             .order(egui::Order::Foreground)
             .pivot(corner)
             .fixed_pos(pos)
@@ -3904,7 +3944,7 @@ impl App {
                     .corner_radius(l.round(14.0))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_width(210.0);
+                        ui.set_width(sleep::entry_width(ui, &sleep_label).max(210.0));
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let height = (ctx.screen_rect().height() - 48.0).max(0.0);
                         pieces::menu_scroll(height).show(ui, |ui| {
@@ -3951,6 +3991,7 @@ impl App {
                                 start_jam = menu_item(ui, icons::USERS_THREE, "Start a jam").clicked();
                                 join_jam = menu_item(ui, icons::SIGN_IN, "Join a jam").clicked();
                             }
+                            sleep_entry = Some(self.sleep_entry(ui, &sleep_label));
                             if menu_item(ui, icons::GEAR, "Settings").clicked() {
                                 open_settings = true;
                             }
@@ -3967,8 +4008,11 @@ impl App {
                         });
                     });
             });
+        let sleep_list = sleep_entry.and_then(|entry| self.sleep_list(ctx, area.response.rect, &entry));
         // The song's menu among the extras opens beside this one.
-        let in_submenu = |p| has_extras && ctx.layer_id_at(p).is_some_and(|layer| layer.order == egui::Order::Foreground);
+        let in_submenu = |p| {
+            sleep_list.is_some_and(|list| list.contains(p)) || has_extras && ctx.layer_id_at(p).is_some_and(|layer| layer.order == egui::Order::Foreground)
+        };
         let clicked_away = ctx.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.any_pressed()))
             .is_some_and(|p| !area.response.rect.contains(p) && !button.contains(p) && !in_submenu(p));
         let stays = |want: &pieces::Want| matches!(want, pieces::Want::Volume(_) | pieces::Want::Mute | pieces::Want::Repeat);
@@ -8358,14 +8402,14 @@ mod tests {
     }
 
     /// Plays songs whose streams break off, as the engine would report it.
-    struct Evening {
-        test: test_app::TestApp,
-        asked: std::sync::mpsc::Receiver<AudioCmd>,
+    pub(super) struct Evening {
+        pub test: test_app::TestApp,
+        pub asked: std::sync::mpsc::Receiver<AudioCmd>,
         said: std::sync::mpsc::Sender<AudioEv>,
     }
 
     impl Evening {
-        fn new(repeat: RepeatMode, songs: u64) -> Self {
+        pub fn new(repeat: RepeatMode, songs: u64) -> Self {
             let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
             let (audio, asked, said) = Audio::watched();
             test.app.audio = audio;
@@ -8374,7 +8418,7 @@ mod tests {
             Self { test, asked, said }
         }
 
-        fn say(&mut self, events: Vec<AudioEv>) {
+        pub fn say(&mut self, events: Vec<AudioEv>) {
             for event in events {
                 self.said.send(event).unwrap();
             }
@@ -8383,13 +8427,13 @@ mod tests {
 
         /// The song that loads begins where it was to begin.
         #[track_caller]
-        fn begins(&mut self) -> u64 {
+        pub fn begins(&mut self) -> u64 {
             let id = self.test.app.loading.expect("a song to load");
             self.starts(id, false);
             id
         }
 
-        fn starts(&mut self, id: u64, auto: bool) {
+        pub fn starts(&mut self, id: u64, auto: bool) {
             let start = self.test.app.start_seek.filter(|_| !auto).unwrap_or(0.0);
             self.say(vec![AudioEv::Started {
                 track: Box::new(test_app::song(id)),
@@ -8410,11 +8454,11 @@ mod tests {
             }]);
         }
 
-        fn plays_to(&mut self, position: f64) {
+        pub fn plays_to(&mut self, position: f64) {
             self.say(vec![AudioEv::Progress { position, duration: 200.0 }]);
         }
 
-        fn breaks_off(&mut self, at: f64) {
+        pub fn breaks_off(&mut self, at: f64) {
             self.say(vec![self.a_break(at, false)]);
         }
 
@@ -8457,7 +8501,7 @@ mod tests {
         }
 
         /// The songs whose stream was asked for, for now and not ahead.
-        fn requests(&mut self) -> Vec<u64> {
+        pub fn requests(&mut self) -> Vec<u64> {
             std::iter::from_fn(|| self.test.commands.try_recv().ok())
                 .filter_map(|cmd| if let Cmd::ResolveTrack { track_id, preload: false, .. } = cmd { Some(track_id) } else { None })
                 .collect()
@@ -8471,7 +8515,7 @@ mod tests {
                 .collect()
         }
 
-        fn is_answered(&mut self, track_id: u64) {
+        pub fn is_answered(&mut self, track_id: u64) {
             self.test.events.send(Ev::Stream { track_id, info: crate::model::StreamInfo::default(), preload: false }).unwrap();
             self.test.frame(vec![]);
         }
@@ -8486,12 +8530,12 @@ mod tests {
             self.test.frame(vec![]);
         }
 
-        fn message(&self) -> Option<&str> {
+        pub fn message(&self) -> Option<&str> {
             self.test.app.toast.as_ref().map(|(text, _)| text.as_str())
         }
 
         /// The song that plays, whether it is to play, whether play has to load it, and its place.
-        fn now(&self) -> (u64, bool, bool, f64) {
+        pub fn now(&self) -> (u64, bool, bool, f64) {
             let app = &self.test.app;
             (app.current.as_ref().unwrap().id, app.playing, app.finished, app.position)
         }
@@ -8499,7 +8543,7 @@ mod tests {
 
     impl Evening {
         /// The second of four songs plays.
-        fn under_way() -> Self {
+        pub fn under_way() -> Self {
             let mut evening = Self::new(RepeatMode::Off, 4);
             evening.test.app.queue_jump(1);
             evening.is_answered(2);
@@ -8512,7 +8556,7 @@ mod tests {
             evening
         }
 
-        fn commands(&mut self) -> Vec<Cmd> {
+        pub fn commands(&mut self) -> Vec<Cmd> {
             std::iter::from_fn(|| self.test.commands.try_recv().ok()).collect()
         }
 

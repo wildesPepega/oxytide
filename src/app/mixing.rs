@@ -718,6 +718,7 @@ mod tests {
     use crate::app::jam::tests::{in_jam, joins};
     use crate::app::pieces::started;
     use crate::app::pieces::waveform_tests::{answer, asked as streams_asked, listening, pass, short, until_idle, wav};
+    use crate::app::sleep::Sleep;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::audio::{Audio, AudioEv};
     use crate::beat::Grid;
@@ -1449,6 +1450,23 @@ mod tests {
             }
             assert_eq!(evening.test.app.preload.map(|(_, _, id)| id), after, "{what}: the next one is loaded");
         }
+    }
+
+    #[test]
+    fn the_sleep_timer_goes_with_a_mix_that_has_begun() {
+        let mut evening = Evening::ready();
+        evening.test.app.position = 175.0;
+        evening.say(AudioEv::Entered { track_id: 3 });
+        evening.test.app.set_sleep(Some(Sleep::AfterSong));
+        evening.frame();
+        assert!(evening.commands().is_empty(), "the engine listens to nothing now");
+        evening.takes_over(3, 16.0, 9.6);
+        (0..3).for_each(|_| evening.frame());
+        let app = &evening.test.app;
+        assert_eq!((app.current.as_ref().map(|song| song.id), app.sleep, app.preload), (Some(3), Some(Sleep::AfterSong), None));
+        evening.say(AudioEv::Ended);
+        let app = &evening.test.app;
+        assert_eq!((app.current.as_ref().map(|song| song.id), app.playing, app.sleep), (Some(4), false, None));
     }
 
     fn ids(app: &App) -> Vec<u64> {

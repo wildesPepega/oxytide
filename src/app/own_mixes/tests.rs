@@ -7,6 +7,7 @@ use eframe::egui::{vec2, Event, Key, Modifiers};
 use super::*;
 use crate::app::pieces::started;
 use crate::app::pieces::waveform_tests::{answer, asked as waveforms_asked, pass, until_idle, wav};
+use crate::app::sleep::Sleep;
 use crate::app::test_app::{song, Drawn, TestApp};
 use crate::app::LIKED_UUID;
 use crate::audio::{test_server, Audio, AudioEv};
@@ -196,6 +197,17 @@ fn only_what_is_not_saved_is_asked_for() {
     assert_eq!(desk.commands(), [format!("audition 31 32 {kind:?}")]);
     (0..5).for_each(|_| drop(desk.frame()));
     assert!(desk.commands().is_empty() && desk.requests().is_empty());
+}
+
+#[test]
+fn a_sleep_timer_leaves_a_preview_alone() {
+    let mut desk = Desk::listens("sleep");
+    desk.hear(Some(180.0), None);
+    let now = Instant::now();
+    desk.test.app.set_sleep(Some(Sleep::At(now)));
+    desk.test.app.look_at_sleep(now);
+    assert!(desk.asked.try_iter().next().is_none(), "the song beside it is paused already");
+    assert_eq!((desk.test.app.sleep, desk.test.app.fades_to_sleep), (None, false));
 }
 
 #[test]

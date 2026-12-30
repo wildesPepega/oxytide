@@ -224,6 +224,9 @@ pub enum MixCmd {
     /// Stop all decks.
     Clear,
     Pause(bool),
+    /// Pause at the end of a linear ramp of so many frames, see [`MixEv::Faded`]. A `Pause`, `Hush`, `Start` or
+    /// `ResumeAt` before that counts instead, with the usual ramp from the gain that is reached.
+    PauseOver { frames: u32 },
     /// Change a deck's normalisation factor.
     Level { id: u64, level: f32 },
 }
@@ -236,6 +239,8 @@ pub enum MixEv {
     Switched { id: u64, fade: bool },
     /// The current deck has ended and nothing followed.
     Ended { id: u64 },
+    /// A [`MixCmd::PauseOver`] has come to its end, and the mixer is paused.
+    Faded,
     /// A deck the mixer no longer needs, to be dropped outside the callback.
     Done(Slot),
     /// Room the mixer has no use for, likewise.
@@ -264,6 +269,13 @@ struct Running {
     is_off: bool,
 }
 
+/// A [`MixCmd::PauseOver`] under way.
+#[derive(Clone, Copy)]
+struct Falling {
+    left: u32,
+    frames: u32,
+}
+
 struct Mixer {
     cmds: rtrb::Consumer<MixCmd>,
     events: rtrb::Producer<MixEv>,
@@ -282,6 +294,7 @@ struct Mixer {
     ramp: u64,
     paused: bool,
     pause_gain: f32,
+    falling: Option<Falling>,
     /// Frames that the limiter may still hold once the pause has faded out.
     held_back: u32,
     /// Frames for which the equalizer may still ring after that fade, a quarter of a second at most.
@@ -321,6 +334,7 @@ impl Mixer {
             ramp: ramp(eq.sample_rate() as u32),
             paused: false,
             pause_gain: 0.0,
+            falling: None,
             held_back: 0,
             ringing: 0,
             quiet: 0,
@@ -387,6 +401,9 @@ impl Mixer {
         while self.hush == 0 || self.cmds.slots() > ROOM {
             self.hush = 0;
             let Ok(cmd) = self.cmds.pop() else { break };
+            if matches!(cmd, MixCmd::Pause(_) | MixCmd::Hush | MixCmd::Start(_) | MixCmd::ResumeAt(_)) {
+                self.falling = None;
+            }
             match cmd {
                 MixCmd::Start(slot) => {
                     self.publish();
@@ -466,6 +483,12 @@ impl Mixer {
                 MixCmd::ResumeAt(at) => {
                     self.paused = true;
                     self.resume_at = Some(at);
+                }
+                MixCmd::PauseOver { frames } => {
+                    self.resume_at = None;
+                    if !self.paused {
+                        self.falling.get_or_insert(Falling { left: frames, frames });
+                    }
                 }
                 MixCmd::Level { id, level } => {
                     for slot in [&mut self.current, &mut self.queued, &mut self.entering, &mut self.fading].into_iter().flatten() {
@@ -646,7 +669,17 @@ impl Mixer {
             self.resume_at = None;
             self.paused = false;
         }
-        let target = if self.paused || !self.gate.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+        if let Some(Falling { left, .. }) = &mut self.falling {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.falling = None;
+                self.paused = true;
+                self.emit(MixEv::Faded);
+            }
+        }
+        // the gain follows a long fade exactly, which falls by less than the usual ramp in each frame
+        let open = self.falling.map_or(1.0, |fade| fade.left as f32 / fade.frames as f32);
+        let target = if self.paused || !self.gate.load(Ordering::Relaxed) { 0.0 } else { open };
         if self.pause_gain != target {
             self.pause_gain = if self.pause_gain < target { (self.pause_gain + PAUSE_RAMP).min(target) } else { (self.pause_gain - PAUSE_RAMP).max(target) };
         }
@@ -1450,6 +1483,7 @@ mod tests {
                     MixEv::Entered { id } => format!("entered {id}"),
                     MixEv::Switched { id, fade } => format!("switched {id} {fade}"),
                     MixEv::Ended { id } => format!("ended {id}"),
+                    MixEv::Faded => "faded".into(),
                     MixEv::Unused(room) => format!("unused {}", room.len()),
                     MixEv::Done(slot) => {
                         self.done.push(slot.id);
@@ -2398,6 +2432,154 @@ mod tests {
         }
     }
 
+    /// A tone that has played for a while, and then a pause over so many frames.
+    fn falling_asleep(frames: u32) -> Stage {
+        let mut stage = playing(RATE);
+        stage.send(MixCmd::PauseOver { frames });
+        stage
+    }
+
+    #[test]
+    fn a_long_fade_ends_in_a_pause() {
+        for (rate, frames) in RATES.into_iter().flat_map(|rate| [(rate, 100), (rate, 480), (rate, 12_000)]) {
+            let mut stage = playing(rate);
+            stage.send(MixCmd::PauseOver { frames });
+            stage.play(1);
+            // asked for twice, it still ends when it was to
+            stage.send(MixCmd::PauseOver { frames });
+            stage.play(15_999);
+            let left: Vec<f32> = stage.heard.iter().map(|frame| frame[0]).collect();
+            assert!(largest_step(&left) <= step_of_the_tone(rate), "a step of {} at {rate}, {frames}", largest_step(&left));
+            let end = 3000 + frames.max(PAUSE_FRAMES) as usize;
+            if frames == 12_000 {
+                for (share, wanted) in [(0.25, 0.225), (0.5, 0.15), (0.75, 0.075)] {
+                    let from = 3000 + (12_000.0 * share) as usize + delay(rate);
+                    let found = left[from..from + rate as usize / 500].iter().fold(0.0, |most: f32, sample| most.max(sample.abs()));
+                    assert!((found - wanted).abs() < 0.01, "{found} after {share} at {rate}");
+                }
+            }
+            assert!(left[end + HELD_BACK as usize..].iter().all(|sample| *sample == 0.0), "{rate}, {frames}");
+            assert!(played(&stage).abs_diff(end as u64) <= 1, "{} at {rate}, {frames}", played(&stage));
+            assert_eq!(stage.told(), ["faded"], "{rate}, {frames}");
+
+            let stopped = played(&stage);
+            stage.send(MixCmd::Pause(false));
+            stage.play(1500);
+            assert_eq!(played(&stage), stopped + 1500, "{rate}, {frames}");
+            let loudest = stage.heard[20_000..].iter().fold(0.0, |most: f32, frame| most.max(frame[0].abs()));
+            assert!((loudest - 0.3).abs() < 1e-2, "{loudest}: as loud as before");
+        }
+    }
+
+    #[test]
+    fn a_long_fade_rings_out_like_a_pause() {
+        let mut stage = equalized(RATE, 50.0, equalizer([6.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 3.0, 4.5, 5.5]));
+        stage.send(MixCmd::PauseOver { frames: 600 });
+        stage.play(601 + DELAY);
+        let faded = played(&stage);
+        assert!(stage.heard.last().unwrap()[0].abs() > INAUDIBLE, "the filters still ring");
+        stage.play(RATE as usize / 4);
+        let last = stage.heard.iter().rfind(|frame| **frame != [0.0; 2]).unwrap();
+        assert!(last[0].abs() < 1e-4 && *stage.heard.last().unwrap() == [0.0; 2], "{last:?}");
+        assert!(played(&stage) == faded && faded.abs_diff(30_600) <= 1);
+    }
+
+    #[test]
+    fn play_during_a_long_fade_is_loud_again() {
+        for later in [1, 100, 6000, 11_999] {
+            let mut stage = falling_asleep(12_000);
+            stage.play(later);
+            stage.send(MixCmd::Pause(false));
+            stage.play(16_000 - later);
+            let left = stage.left();
+            assert!(largest_step(&left) <= step_of_the_tone(RATE), "{later}: a click");
+            assert_eq!(played(&stage), 19_000, "{later}: it does not pause");
+            let loudest = left[3000 + later + PAUSE_FRAMES as usize..].iter().take(500).fold(0.0, |most: f32, sample| most.max(sample.abs()));
+            assert!((loudest - 0.3).abs() < 1e-3, "{later}: {loudest}");
+            assert!(stage.told().is_empty(), "{later}");
+        }
+    }
+
+    #[test]
+    fn a_pause_during_a_long_fade_is_a_quick_one() {
+        for cmd in [|| MixCmd::Pause(true), || MixCmd::Hush, || MixCmd::ResumeAt(u64::MAX)] {
+            let mut stage = falling_asleep(12_000);
+            stage.play(6000);
+            stage.send(cmd());
+            stage.play(3000);
+            // half of the volume is gone already
+            assert!(played(&stage).abs_diff(9000 + 240) <= 2, "{}", played(&stage));
+            stage.play(12_000);
+            assert!(stage.told().is_empty() && *stage.heard.last().unwrap() == [0.0; 2]);
+            assert!(largest_step(&stage.left()) <= step_of_the_tone(RATE));
+        }
+    }
+
+    #[test]
+    fn a_new_song_after_a_long_fade_has_its_volume() {
+        let has_its_volume = |stage: &Stage, from: usize| {
+            assert_eq!(played(stage), 20_000);
+            let from = from + PAUSE_FRAMES as usize + 100;
+            assert!(stage.left()[from..].iter().all(|sample| (sample - 0.25).abs() < 1e-3), "from {from}");
+        };
+        for later in [6000, 13_000] {
+            let mut stage = falling_asleep(12_000);
+            stage.play(later);
+            stage.send(MixCmd::Pause(false));
+            stage.send(MixCmd::Start(deck(2, 40_000, |_| 0.25)));
+            stage.play(20_000);
+            has_its_volume(&stage, 3000 + later);
+        }
+        // as after a seek
+        let mut stage = falling_asleep(12_000);
+        stage.play(6000);
+        stage.send(MixCmd::Start(deck(2, 40_000, |_| 0.25)));
+        stage.play(20_000);
+        assert!(stage.told().is_empty());
+        has_its_volume(&stage, 9000);
+    }
+
+    #[test]
+    fn a_crossfade_goes_on_under_a_long_fade() {
+        for kind in [None, Some(Kind::Blend), Some(Kind::Drop)] {
+            let stage = |fades: bool| {
+                let mut stage = Stage::new(notes().0, notes().1, plan(kind.unwrap_or(Kind::Fade), 10_000));
+                if kind.is_none() {
+                    stage.send(MixCmd::Crossfade { at: AT, frames: 10_000 });
+                }
+                stage.play(4000);
+                if fades {
+                    stage.send(MixCmd::PauseOver { frames: 20_000 });
+                }
+                stage.play(30_000);
+                stage
+            };
+            let (whole, faded) = (stage(false), stage(true));
+            for at in (4000..24_000).step_by(100) {
+                let share = 1.0 - (at - 4000) as f32 / 20_000.0;
+                let (is, wanted) = (faded.left()[at], whole.left()[at] * share);
+                assert!((is - wanted).abs() < 1e-3, "{kind:?}: {is}, not {wanted} at {at}");
+            }
+            assert!(faded.left()[24_000 + HELD_BACK as usize..].iter().all(|sample| *sample == 0.0));
+            assert_eq!(faded.told()[..whole.told().len()], whole.told()[..], "{kind:?}");
+            assert_eq!(faded.told().last(), Some(&"faded"));
+        }
+    }
+
+    #[test]
+    fn a_long_fade_leaves_paused_music_as_it_is() {
+        let mut stage = playing(RATE);
+        stage.send(MixCmd::Pause(true));
+        stage.play(1000);
+        let stopped = played(&stage);
+        stage.send(MixCmd::PauseOver { frames: 3000 });
+        stage.play(5000);
+        assert_eq!((played(&stage), stage.told().len()), (stopped, 0));
+        stage.send(MixCmd::Pause(false));
+        stage.play(5000);
+        assert_eq!((played(&stage), stage.told().len()), (stopped + 5000, 0), "nothing of the fade is left");
+    }
+
     #[test]
     fn a_hush_keeps_room_for_commands() {
         let (mut output, mut listener) = Output::to_a_listener(RATE);
@@ -2435,7 +2617,7 @@ mod tests {
             stage.send(MixCmd::Room(vec![0.0; 3000].into()));
             let mut sent = 0;
             for _ in 0..150 {
-                let cmd = match random(12) {
+                let cmd = match random(13) {
                     kind @ 0..=2 => {
                         sent += 1;
                         let slot = deck(sent, 1 + random(3000) as usize, |_| 0.5);
@@ -2454,6 +2636,7 @@ mod tests {
                     8 => MixCmd::TakeOver,
                     9 => MixCmd::Dismiss,
                     10 => MixCmd::Hush,
+                    11 => MixCmd::PauseOver { frames: random(4000) as u32 },
                     _ if random(4) == 0 => MixCmd::Clear,
                     _ => MixCmd::Level { id: sent, level: 0.5 },
                 };
@@ -2487,6 +2670,9 @@ mod tests {
                     }
                     if let Some(cmd) = then.take_if(|_| callback == 6) {
                         let _ = stage.cmds.push(cmd);
+                    }
+                    if !breaks_off && callback == 12 {
+                        let _ = stage.cmds.push(MixCmd::PauseOver { frames: 9000 });
                     }
                     if breaks_off && callback == 20 {
                         let _ = stage.cmds.push(MixCmd::Hush);
