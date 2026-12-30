@@ -224,6 +224,10 @@ impl App {
         self.wall.is_open && self.wall.kind == kind
     }
 
+    pub(in crate::app) fn has_wall(&self) -> bool {
+        self.wall.is_open
+    }
+
     pub fn close_wall(&mut self) {
         self.wall.is_open = false;
         self.move_wall();

@@ -25,6 +25,8 @@ pub(super) enum Into {
 
 pub(super) enum Songs {
     These(Vec<Song>),
+    /// The selection ends when they are added.
+    Selected(Vec<Song>),
     /// Loaded once the new playlist has its name.
     Of(Playlist),
 }
@@ -104,17 +106,25 @@ impl App {
 
     pub(super) fn create_with(&mut self, title: String, songs: Songs) {
         match songs {
-            Songs::These(songs) => self.add_songs(songs, Into::New(title)),
+            Songs::These(songs) => {
+                self.add_songs(songs, Into::New(title));
+            }
+            Songs::Selected(songs) => {
+                if self.add_songs(songs, Into::New(title)) {
+                    self.end_selection();
+                }
+            }
             Songs::Of(list) => self.apply_pl_action(list, PlAction::AddTo(Into::New(title))),
         }
     }
 
-    pub(super) fn add_songs(&mut self, mut songs: Vec<Song>, into: Into) {
+    /// The answer is whether they are on their way.
+    pub(super) fn add_songs(&mut self, mut songs: Vec<Song>, into: Into) -> bool {
         // each once: TIDAL skips the second, and the message counts what is sent
         let mut seen = HashSet::new();
         songs.retain(|song| seen.insert(*song));
         if songs.is_empty() || !self.can_change_playlists() {
-            return;
+            return false;
         }
         let is_new = matches!(into, Into::New(_));
         let is_sent = self.send_change(match into {
@@ -126,14 +136,16 @@ impl App {
         } else if is_new {
             self.toast("Creating playlist…".into());
         }
+        is_sent
     }
 
     /// Takes the songs at these places out of the open playlist, one of the user's own: here at once, then on TIDAL.
-    pub(super) fn remove_from_playlist(&mut self, places: &[usize]) {
+    /// The answer is whether they go.
+    pub(super) fn remove_from_playlist(&mut self, places: &[usize]) -> bool {
         if !self.can_change_playlists() {
-            return;
+            return false;
         }
-        let Some(open) = &self.open_playlist else { return };
+        let Some(open) = &self.open_playlist else { return false };
         let mut goes = vec![false; open.tracks.len()];
         for place in places {
             if let Some(goes) = goes.get_mut(*place) {
@@ -157,19 +169,22 @@ impl App {
             runs.push(PutBack { before: None, songs: run });
         }
         if songs.is_empty() {
-            return;
+            return false;
         }
         let (uuid, title, order) = (open.uuid.clone(), open.title.clone(), order_of(&open.tracks));
         let entries = songs.iter().map(Entry::from).collect();
         if !self.send_change(Cmd::RemoveFromPlaylist { uuid: uuid.clone(), title: title.clone(), entries, order }) {
-            return self.toast(BUSY.into());
+            self.toast(BUSY.into());
+            return false;
         }
         if let Some(open) = &mut self.open_playlist {
             open.tracks = Arc::new(left);
         }
+        self.selection_follows();
         if runs.len() <= MOST_RUNS {
             self.keep_step(uuid, title, Change::Removed { songs, runs });
         }
+        true
     }
 
     /// Right after the command that makes the change was sent.
@@ -236,6 +251,7 @@ impl App {
             }
         };
         self.open_playlist.iter_mut().for_each(change_page);
+        self.selection.iter_mut().for_each(|selection| selection.rename(uuid, ids));
         for loc in self.history.iter_mut().chain(&mut self.forward_history) {
             if let Loc::Playlist(open) = loc {
                 change_page(open);

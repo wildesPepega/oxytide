@@ -728,7 +728,7 @@ impl App {
         }
         let Some(track) = &self.menu_song else { return };
         let mut action = None;
-        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+        let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
         self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
@@ -792,7 +792,10 @@ impl App {
         let list = self.open_playlist.as_ref().filter(|_| self.view == Page::Playlists).map(|open| open.uuid.clone());
         let id = self.page_id();
         let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
-        if let Some(offset) = self.refresh.take_scroll(list.as_deref()).or_else(|| self.shrink.end_of(id, page.height())) {
+        self.leave_selection(list.as_deref());
+        let grows = std::mem::take(&mut self.page_grows);
+        let kept = self.refresh.take_scroll(list.as_deref()).or_else(|| self.shrink.after_growth(id, grows, page.height()));
+        if let Some(offset) = kept.or_else(|| self.shrink.end_of(id, page.height())) {
             area = area.vertical_scroll_offset(offset);
         }
         let shown = area.show(&mut ui, |ui| {

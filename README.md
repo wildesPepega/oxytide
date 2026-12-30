@@ -34,6 +34,7 @@
 - **Hi-Res Lossless:** the best quality TIDAL has for each song, up to 24-bit/192 kHz. Songs start while they are still loading. *High* and *Data saver* are there for slow connections.
 - **Gapless, crossfade or Mix**, volume normalization from TIDAL's loudness data, and a 10-band parametric equalizer with presets. With Mix, songs change like in a DJ set: on the beat where the tempo allows it. You can have it everywhere or only in the playlists you pick. In your own playlists you can also change each transition by hand; these stay on your computer because TIDAL has no place for them, so others do not hear them.
 - **The queue:** it is still there after a restart. You can drag its songs into another order, take a change back with *Undo* or Ctrl+Z, and save the whole queue as a new playlist.
+- **Several songs at once:** select them in a playlist, an album, a mix or your liked songs, then play them next, add them to the queue or to a playlist, or remove them from your own playlist.
 - **Your library:** save playlists, mixes and albums to it, or take them out again. TIDAL's own apps show the same library.
 - **Downloads:** albums, playlists and songs for offline listening, stored encrypted for your account.
 - **Links:** paste a TIDAL, Spotify or YouTube link into the search and it opens on TIDAL. Public Spotify playlists can be imported as TIDAL playlists.
@@ -92,10 +93,13 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | M | Mute |
 | W | LRCLIB lyrics for this song on / off |
 | Ctrl + Z | Undo a change of the queue or of a playlist |
+| Ctrl + click | Select a song of a list |
+| Shift + click | Select the songs up to this one |
+| Ctrl + A | Select all songs shown in a list |
 | Ctrl + F or / | Search |
 | Ctrl + , | Settings |
 | F | Open or leave the full-screen player |
-| Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists or mixes |
+| Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists or mixes. Then end the selection of songs |
 
 The keys work anywhere in the window, except while you type in a field.
 

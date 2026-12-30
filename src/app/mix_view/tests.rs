@@ -266,7 +266,7 @@ fn a_drag_with_alt_moves_it_freely() {
     let to = from - vec2((3.3 * 0.5 * scale) as f32, 0.0);
     test.frame(vec![Event::PointerMoved(from)]);
     test.frame(button(from, true, Modifiers::NONE));
-    test.alt = true;
+    test.modifiers.alt = true;
     test.frame(vec![Event::PointerMoved(to)]);
     test.frame(vec![]);
     test.frame(button(to, false, Modifiers::ALT));
@@ -290,13 +290,13 @@ fn the_way_of_a_drag_does_not_matter() {
                 test.frame(button(from, true, Modifiers::NONE));
                 if has_detour {
                     let before = draft(&test);
-                    test.alt = true;
+                    test.modifiers.alt = true;
                     let moves = [33.0, 420.0, -420.0, by + 5.0].map(|x| {
                         test.frame(vec![Event::PointerMoved(from + vec2(x, 0.0))]);
                         draft(&test) != before
                     });
                     assert!(moves.contains(&true), "the detour moved nothing");
-                    test.alt = false;
+                    test.modifiers.alt = false;
                 }
                 let to = from + vec2(by, 0.0);
                 test.frame(vec![Event::PointerMoved(to)]);
@@ -652,7 +652,7 @@ fn a_drag_follows_back_to_where_it_began() {
     let mut test = opened(WINDOWS[0], [120.0, 124.0]);
     let (before, scale) = (draft(&test), scale(&test));
     let from = wave(&test, Deck::Old).center();
-    test.alt = true;
+    test.modifiers.alt = true;
     test.frame(vec![Event::PointerMoved(from)]);
     test.frame(button(from, true, Modifiers::ALT));
     for x in [-40.0, -5.0, -2.0] {
@@ -670,7 +670,7 @@ fn a_free_drag_of_the_new_song_keeps_its_second_under_the_pointer() {
     let speed = before.mix.tempo.speed;
     assert!(speed < 0.98 && before.mix.length > 8.0, "{before:?}");
     let from = wave(&test, Deck::New).center();
-    test.alt = true;
+    test.modifiers.alt = true;
     drag(&mut test, from, vec2(-60.0, 0.0));
     assert_near(draft(&test).anchor(Deck::New), before.anchor(Deck::New) + 60.0 / scale * speed);
 }
