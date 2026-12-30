@@ -12,7 +12,7 @@
 
 mod decode;
 #[cfg(test)]
-mod mix_tests;
+pub mod mix_tests;
 mod output;
 #[cfg(target_os = "linux")]
 mod server;
@@ -1110,10 +1110,6 @@ impl Engine {
                 MixEv::Faded => {
                     if std::mem::take(&mut self.fades) {
                         self.paused = true;
-                        // a song that has just taken over is still to be told, and as paused
-                        if let Some((.., playing)) = self.cur.as_mut().and_then(|cur| cur.announce.as_mut()) {
-                            *playing = None;
-                        }
                         ev.send(AudioEv::Paused(true));
                     }
                 }
@@ -1132,7 +1128,6 @@ impl Engine {
                 MixEv::Switched { id, fade } => {
                     self.recall(id);
                     if let Some(follow) = self.next.as_ref().filter(|n| n.id == id).map(|n| n.follow) {
-                        let is_mix = matches!(follow, Follow::Mix(_));
                         let fade_secs = match follow {
                             _ if !fade => 0.0,
                             Follow::Mix(mix) => mix.length as f32,
@@ -1145,7 +1140,7 @@ impl Engine {
                         }
                         let mut next = self.next.take();
                         if let Some(n) = &mut next {
-                            n.announce = Some((true, fade_secs, Some(!(is_mix && self.paused))));
+                            n.announce = Some((true, fade_secs, None));
                             n.fade = fade_secs;
                         }
                         self.cur = next;
@@ -1166,8 +1161,7 @@ impl Engine {
                             // the next song was not given to the mixer (another rate, or not
                             // known yet): it starts as the current one, see `settle`
                             Some(mut next) if next.held.is_some() && !self.fades => {
-                                next.announce = Some((true, 0.0, Some(true)));
-                                self.paused = false;
+                                next.announce = Some((true, 0.0, None));
                                 self.planned = false;
                                 self.cur = Some(next);
                             }

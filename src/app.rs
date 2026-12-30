@@ -1629,11 +1629,8 @@ impl App {
                         playing: self.playing,
                         position: self.position,
                     });
-                    if let Some(track) = self.current.as_ref().filter(|_| !goes_on) {
-                        self.listen.start(track.id, self.position);
-                        if self.playing && self.cfg.scrobble_accounts().any() {
-                            self.scrobbler.send(ScrobbleCmd::NowPlaying(crate::scrobble::Song::of(track, self.duration)));
-                        }
+                    if !goes_on {
+                        self.listen_begins();
                     }
                 }
                 AudioEv::Progress { position, duration } => {
@@ -1670,6 +1667,10 @@ impl App {
                     }
                     self.unanswered_seek.take_if(|_| !paused);
                     self.playing = !paused;
+                    if !paused && self.loading.is_none() && self.listen.is_unheard() {
+                        // it was paused before it began
+                        self.listen_begins();
+                    }
                     self.remember_position();
                     self.discord.send(DiscordCmd::SetPlaying {
                         playing: !paused,
@@ -1718,6 +1719,14 @@ impl App {
     }
 
     // --------------------------------------------------------------- playback
+
+    fn listen_begins(&mut self) {
+        let Some(track) = &self.current else { return };
+        self.listen.start(track.id, self.position);
+        if self.playing && self.cfg.scrobble_accounts().any() {
+            self.scrobbler.send(ScrobbleCmd::NowPlaying(crate::scrobble::Song::of(track, self.duration)));
+        }
+    }
 
     /// The audio of a song is found (on the network or on disk): hand it to the engine.
     fn stream_ready(&mut self, track_id: u64, info: crate::model::StreamInfo, preload: bool) {
@@ -8690,6 +8699,56 @@ mod tests {
             assert!(evening.asked.try_iter().any(|cmd| matches!(cmd, AudioCmd::Toggle)));
             evening.say(vec![AudioEv::Paused(false)]);
             assert_eq!(evening.claims(), (vec![(3, false)], 1));
+        }
+    }
+
+    #[test]
+    fn one_press_goes_on_with_a_song_that_was_paused_before_it_began() {
+        use crate::ui::icons;
+        // the engine and its mixer under the app
+        fn runs(evening: &mut Evening, stage: &mut crate::audio::mix_tests::Stage) -> test_app::Drawn {
+            for cmd in evening.asked.try_iter() {
+                stage.ask(cmd);
+            }
+            stage.tick();
+            evening.test.frame(vec![])
+        }
+        for is_there in [false, true] {
+            let mut evening = Evening::new(RepeatMode::Off, 3);
+            evening.begins();
+            evening.asked.try_iter().for_each(drop);
+            let (scrobbler, told) = crate::scrobble::Scrobbler::watched();
+            (evening.test.app.scrobbler, evening.test.app.cfg.lastfm_session) = (scrobbler, "session".into());
+            let is_told = || told.try_iter().filter(|cmd| matches!(cmd, ScrobbleCmd::NowPlaying(_))).count();
+            let (mut stage, gate) = crate::audio::mix_tests::Stage::between_two_songs(is_there, evening.said.clone());
+
+            evening.test.app.toggle_play();
+            runs(&mut evening, &mut stage);
+            if let Some(gate) = gate {
+                assert_eq!(evening.now().0, 1, "the next song still loads");
+                gate.wait();
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while evening.now().0 == 1 {
+                assert!(Instant::now() < deadline);
+                runs(&mut evening, &mut stage);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let drawn = runs(&mut evening, &mut stage);
+            assert_eq!(evening.now(), (2, false, false, 0.0), "{is_there}");
+            assert!(drawn.texts(icons::PAUSE).is_empty() && !drawn.texts(icons::PLAY).is_empty(), "{is_there}: the button says Play");
+            assert_eq!(is_told(), 0, "{is_there}: it does not play yet");
+
+            evening.test.app.toggle_play();
+            let mut drawn = runs(&mut evening, &mut stage);
+            for _ in 0..50 {
+                stage.hear(441);
+                drawn = runs(&mut evening, &mut stage);
+            }
+            let (id, is_playing, _, position) = evening.now();
+            assert!((id, is_playing) == (2, true) && position > 0.2, "{is_there}: {position}");
+            assert!(!drawn.texts(icons::PAUSE).is_empty(), "{is_there}");
+            assert_eq!(is_told(), 1, "{is_there}");
         }
     }
 

@@ -224,6 +224,11 @@ impl Listen {
         true
     }
 
+    /// Whether nothing of the song has been heard yet.
+    pub fn is_unheard(&self) -> bool {
+        self.track.is_some() && self.heard == 0.0
+    }
+
     /// When the song began (Unix seconds).
     pub fn started(&self) -> u64 {
         self.started
