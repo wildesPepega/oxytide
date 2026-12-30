@@ -19,7 +19,7 @@ const GAP: f32 = 2.0;
 /// This near to its upper or lower edge the list scrolls while a song is dragged, at the edge with `FASTEST` points a second.
 const EDGE: f32 = 40.0;
 const FASTEST: f32 = 600.0;
-const FADED: f32 = 0.4;
+pub const FADED: f32 = 0.4;
 
 /// The mouse button went down on a song of the list. It is dragged once the pointer has moved away from there.
 pub struct RowDrag {
@@ -28,24 +28,50 @@ pub struct RowDrag {
     from: usize,
     /// Those that followed the current one, in the order they play in.
     songs: Vec<u64>,
+    held: Held,
+}
+
+/// The pointer since the mouse button went down on a row.
+pub struct Held {
     pressed_at: Pos2,
-    pointer: Pos2,
-    is_moving: bool,
+    pub pointer: Pos2,
+    /// It has moved too far for a click.
+    pub is_moving: bool,
     /// When the list was last drawn.
     pass: u64,
 }
 
-/// The rows of the songs that follow, which are all of one height.
+impl Held {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let at = ctx.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos())).unwrap_or_default();
+        Self { pressed_at: at, pointer: at, is_moving: false, pass: ctx.cumulative_pass_nr() }
+    }
+
+    /// Whether its list was drawn just before.
+    pub fn is_shown(&self, ctx: &egui::Context) -> bool {
+        self.pass + 1 >= ctx.cumulative_pass_nr()
+    }
+
+    pub fn follow(&mut self, ctx: &egui::Context) {
+        let slack = ctx.options(|options| options.input_options.max_click_dist);
+        self.pass = ctx.cumulative_pass_nr();
+        self.pointer = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(self.pointer);
+        self.is_moving |= self.pointer.distance(self.pressed_at) > slack;
+    }
+}
+
+/// Rows of songs that can be dragged, which are all of one height.
 #[derive(Clone, Copy)]
-struct Rows {
-    list: Rect,
-    height: f32,
-    count: usize,
+pub struct Rows {
+    pub list: Rect,
+    pub height: f32,
+    pub gap: f32,
+    pub count: usize,
 }
 
 impl Rows {
     fn step(&self) -> f32 {
-        self.height + GAP
+        self.height + self.gap
     }
 
     fn row(&self, row: usize) -> Rect {
@@ -62,6 +88,16 @@ impl Rows {
         let gap = (((y - self.list.top()) / self.step()).round().max(0.0) as usize).min(self.count);
         let to = gap - usize::from(gap > from);
         (to != from).then_some((gap, to))
+    }
+
+    /// Draws the line where the song of row `from` goes when it is let go at `y`, and answers its new place.
+    pub fn show_target(&self, ui: &egui::Ui, y: f32, from: usize) -> Option<usize> {
+        let view = ui.clip_rect().y_range();
+        let (gap, to) = self.target(y.max(view.min).min(view.max), from)?;
+        let y = (self.row(gap).top() - self.gap / 2.0).min(self.list.bottom() - 1.0);
+        let line = Rect::from_x_y_ranges(self.list.x_range().shrink(8.0), Rangef::new(y - 1.0, y + 1.0));
+        ui.painter().rect_filled(line, 1.0, look().accent);
+        Some(to)
     }
 }
 
@@ -134,26 +170,22 @@ impl App {
 
         self.keep_queue_menu(ui.ctx(), false);
         let ctx = ui.ctx().clone();
-        let pass = ctx.cumulative_pass_nr();
-        let slack = ctx.options(|options| options.input_options.max_click_dist);
         let (is_pressed, is_down, is_released) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
-        let (pointer, pressed_at, touches) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.press_origin(), i.any_touches()));
+        let (pointer, touches) = ctx.input(|i| (i.pointer.interact_pos(), i.any_touches()));
         if is_pressed {
             self.is_touched = touches;
         }
-        let mut drag = self.row_drag.take().filter(|drag| drag.pass + 1 >= pass && self.is_as_pressed(drag));
+        let mut drag = self.row_drag.take().filter(|drag| drag.held.is_shown(&ctx) && self.is_as_pressed(drag));
         if let Some(drag) = &mut drag {
-            drag.pass = pass;
-            drag.pointer = pointer.unwrap_or(drag.pointer);
-            drag.is_moving |= drag.pointer.distance(drag.pressed_at) > slack;
+            drag.held.follow(&ctx);
         }
-        let dragged = drag.as_ref().filter(|drag| drag.is_moving);
+        let dragged = drag.as_ref().filter(|drag| drag.held.is_moving);
 
         let first = self.place() + 1;
         let count = self.count_upcoming();
         let by_mouse = !self.is_touched && (is_down || is_released);
         let mut want = Vec::new();
-        let list = egui::ScrollArea::vertical()
+        let mut list = egui::ScrollArea::vertical()
             .id_salt("queue_scroll")
             .auto_shrink([false, false])
             .drag_to_scroll(drag.is_none() && !by_mouse)
@@ -183,7 +215,7 @@ impl App {
                 }
                 let height = if in_jam { JAM_ROW } else { ROW };
                 let (_, list) = ui.allocate_space(vec2(ui.available_width(), count as f32 * (height + GAP) - GAP));
-                let rows = Rows { list, height, count };
+                let rows = Rows { list, height, gap: GAP, count };
                 let view = ui.clip_rect().y_range();
                 // one more at each end, for the Tab key to go on to
                 let drawn = rows.within(view.expand(rows.step()));
@@ -215,17 +247,13 @@ impl App {
                     ui.scroll_to_rect(rect.expand(GAP), None);
                 }
                 let dragged = dragged?;
-                let (gap, to) = rows.target(dragged.pointer.y.max(view.min).min(view.max), dragged.from)?;
-                let y = (rows.row(gap).top() - GAP / 2.0).min(list.bottom() - 1.0);
-                let line = Rect::from_x_y_ranges(list.x_range().shrink(8.0), Rangef::new(y - 1.0, y + 1.0));
-                ui.painter().rect_filled(line, 1.0, look().accent);
-                Some(to)
+                rows.show_target(ui, dragged.held.pointer.y, dragged.from)
             });
         let to = list.inner;
         if let Some(drag) = drag {
-            if drag.is_moving && is_down {
+            if drag.held.is_moving && is_down {
                 ctx.set_cursor_icon(CursorIcon::Grabbing);
-                scroll_at_edges(&ctx, list, drag.pointer.y);
+                scroll_at_edges(&ctx, &mut list, drag.held.pointer.y);
             }
             if is_down && !is_released {
                 self.row_drag = Some(drag);
@@ -246,13 +274,12 @@ impl App {
             }
             Some(Act::Remove(idx)) => self.queue_remove(idx),
             Some(Act::Press(row)) => {
-                let at = pressed_at.or(pointer).unwrap_or_default();
                 let entry = self.song_at(first + row).and_then(|(index, _)| self.jam_entry_at(index));
                 let songs = (first..first + count).filter_map(|place| Some(self.song_at(place)?.1.id)).collect();
-                self.row_drag = Some(RowDrag { entry, from: row, songs, pressed_at: at, pointer: at, is_moving: false, pass });
+                self.row_drag = Some(RowDrag { entry, from: row, songs, held: Held::new(&ctx) });
             }
             Some(Act::Clear) => self.clear_queue(),
-            Some(Act::Menu(resp, index)) if self.row_drag.as_ref().is_none_or(|drag| !drag.is_moving) => {
+            Some(Act::Menu(resp, index)) if self.row_drag.as_ref().is_none_or(|drag| !drag.held.is_moving) => {
                 // a finger that rests on the handle would lift the song next
                 self.row_drag = None;
                 let song = index.map_or(self.current.as_ref(), |index| self.queue.get(index)).cloned();
@@ -272,11 +299,11 @@ impl App {
 
     /// The song stays where it is. Returns whether one was dragged.
     pub(in crate::app) fn end_row_drag(&mut self, ctx: &egui::Context) -> bool {
-        self.row_drag.take().is_some_and(|drag| drag.is_moving && drag.pass + 1 >= ctx.cumulative_pass_nr())
+        self.row_drag.take().is_some_and(|drag| drag.held.is_moving && drag.held.is_shown(ctx))
     }
 }
 
-fn scroll_at_edges<R>(ctx: &egui::Context, mut list: ScrollAreaOutput<R>, y: f32) {
+pub fn scroll_at_edges<R>(ctx: &egui::Context, list: &mut ScrollAreaOutput<R>, y: f32) {
     let view = list.inner_rect.y_range();
     let near = |way: f32| ((EDGE - way) / EDGE).clamp(0.0, 1.0);
     let speed = (near(view.max - y) - near(y - view.min)) * FASTEST;
@@ -410,14 +437,7 @@ fn queue_row(
     }
     // a finger points at nothing before it touches
     if hovered || has_touch_screen {
-        let place = Rect::from_center_size(pos2(rect.right() - 47.0, rect.center().y), vec2(26.0, 34.0));
-        // no stop for the Tab key: with the keyboard it does nothing
-        let handle = ui.interact(place, resp.id.with("handle"), Sense::CLICK);
-        if handle.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::Grab);
-        }
-        let color = if handle.hovered() { l.text } else { l.text_dim };
-        ui::paint_icon(ui.painter(), place.center(), icons::DOTS_SIX_VERTICAL, 18.0, color, egui::FontFamily::Proportional);
+        let handle = drag_handle(ui, pos2(rect.right() - 47.0, rect.center().y), resp.id.with("handle"));
         if is_pressed && handle.is_pointer_button_down_on() {
             result = QueueClick::Press;
         }
@@ -439,6 +459,19 @@ fn queue_row(
         }
     }
     result
+}
+
+/// Where a row can be dragged with a finger too.
+pub fn drag_handle(ui: &egui::Ui, center: Pos2, id: Id) -> egui::Response {
+    let place = Rect::from_center_size(center, vec2(26.0, 34.0));
+    // no stop for the Tab key: with the keyboard it does nothing
+    let handle = ui.interact(place, id, Sense::CLICK);
+    if handle.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+    let color = if handle.hovered() { look().text } else { look().text_dim };
+    ui::paint_icon(ui.painter(), center, icons::DOTS_SIX_VERTICAL, 18.0, color, egui::FontFamily::Proportional);
+    handle
 }
 
 /// Not if it has moved away from the pointer since the mouse button went down on it.

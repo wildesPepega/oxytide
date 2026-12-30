@@ -488,7 +488,7 @@ impl App {
             ui.add_enabled(false, Entry::new(label));
             return;
         };
-        let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+        let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         let mut action = None;
         ui.menu_button(label, |ui| track_menu(ui, track, liked, &ctx, &mut action));

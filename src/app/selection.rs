@@ -1162,14 +1162,36 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_song_does_not_take_the_page_to_its_other_copy() {
+        // the other copy has other neighbours
+        let ids: Vec<u64> = (5..=90).chain((5..=90).rev()).collect();
+        let mut test = with(&ids);
+        scroll(&mut test, -1500.0);
+        let (first, _) = first_row(&mut test, 80.0);
+        let place_of = |name: &str| ids.iter().position(|id| format!("Song {id}") == name).unwrap();
+        choose_places(&mut test, place_of(&first) + 1);
+        let stays = format!("Song {}", ids[place_of(&first) + 3]);
+        let before = place(&mut test, &stays);
+        choose(&mut test, "Remove");
+        let now = place(&mut test, &stays);
+        assert!((now.y - before.y).abs() < 130.0, "{stays} was at {before:?} and is at {now:?}");
+    }
+
+    #[test]
     fn removing_all_that_is_above_shows_the_start_of_the_list() {
         let mut test = with(&(5..=90).collect::<Vec<_>>());
         scroll(&mut test, -500.0);
         let last = (5..=90).filter(|id| settled(&mut test).contains(&format!("Song {id}"))).max().unwrap();
         choose_places(&mut test, last as usize - 4);
-        choose(&mut test, "Remove");
-        let drawn = test.frame(vec![]);
-        assert!(drawn.contains("Filter songs"), "nothing is empty above");
+        let button = place(&mut test, "Remove");
+        let mut filter = Vec::new();
+        for event in [Event::PointerMoved(button), press(button, true), press(button, false)] {
+            test.frame(vec![event]);
+        }
+        for _ in 0..12 {
+            filter.push(test.frame(vec![]).containing("Filter songs").first().map(|rect| rect.top()));
+        }
+        assert!(filter[0].is_some() && filter.iter().all(|top| *top == filter[11]), "nothing is empty above: {filter:?}");
     }
 
     /// Selects the first `count` songs of the page.
@@ -1286,15 +1308,18 @@ mod tests {
 
     #[test]
     fn ctrl_a_is_not_for_a_list_that_is_covered() {
-        let covers: [(&str, Change); 2] = [
-            ("the wall", |app| app.open_wall(crate::app::pieces::WallKind::Playlists)),
-            ("the drawer", |app| app.open_drawer(crate::app::pieces::Drawer::Queue)),
+        let covers: [(&str, Change, Change); 2] = [
+            ("the wall", |app| app.open_wall(crate::app::pieces::WallKind::Playlists), App::close_wall),
+            ("the drawer", |app| app.open_drawer(crate::app::pieces::Drawer::Queue), |app| app.drawer = None),
         ];
-        for (what, open) in covers {
+        for (what, open, close) in covers {
             let mut test = shows(flood(WINDOW), entries(&[5, 6]));
             open(&mut test.app);
             settled(&mut test);
             select_all(&mut test);
+            assert!(!test.app.selects_all, "{what}: not later either");
+            close(&mut test.app);
+            settled(&mut test);
             assert!(!test.app.is_selecting(), "{what}");
         }
     }

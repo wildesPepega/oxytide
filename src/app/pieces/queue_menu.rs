@@ -124,7 +124,7 @@ impl App {
             }
             None => None,
         };
-        let tracks = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, list: None, in_queue, nth: None, next: None, notes: None, rows: self.rows };
+        let tracks = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue, nth: None, next: None, notes: None, rows: self.rows };
         let liked = self.liked_ids.contains(&menu.song.id);
         let (answer, _) = root.show(&menu.resp, |ui| with_look(popup_look(), || track_menu(ui, &menu.song, liked, &tracks, action)));
         if answer.is_close() {

@@ -56,7 +56,6 @@ pub(super) enum Change {
     /// The songs of all `runs`, in their order. These name the songs behind them as they are after the removal.
     Removed { songs: Vec<Track>, runs: Vec<PutBack> },
     /// The way back.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no page moves songs yet"))]
     Moved { entry: Entry, before: Option<Entry> },
 }
 
@@ -187,6 +186,36 @@ impl App {
         true
     }
 
+    /// The song at place `from` of the open playlist, one of the user's own, goes to place `to`: here at once, then on
+    /// TIDAL.
+    pub(super) fn move_in_playlist(&mut self, from: usize, to: usize) {
+        if !self.can_change_playlists() {
+            return;
+        }
+        let Some(open) = self.open_playlist.as_ref().filter(|open| from != to && from.max(to) < open.tracks.len()) else { return };
+        let mut tracks = open.tracks.to_vec();
+        let way_back = tracks.get(from + 1).map(Entry::from);
+        let song = tracks.remove(from);
+        let (entry, before) = (Entry::from(&song), tracks.get(to).map(Entry::from));
+        tracks.insert(to, song);
+        // without an id, TIDAL could take another copy of the song
+        let is_known = |entry: &Entry| entry.item_id.is_some();
+        if !is_known(&entry) || !before.as_ref().is_none_or(is_known) {
+            return;
+        }
+        let (uuid, title, order) = (open.uuid.clone(), open.title.clone(), order_of(&open.tracks));
+        if !self.send_change(Cmd::MoveInPlaylist { uuid: uuid.clone(), title: title.clone(), entries: vec![entry.clone()], before, order }) {
+            self.toast(BUSY.into());
+            return;
+        }
+        if let Some(open) = &mut self.open_playlist {
+            open.tracks = Arc::new(tracks);
+        }
+        if way_back.as_ref().is_none_or(is_known) {
+            self.keep_step(uuid, title, Change::Moved { entry, before: way_back });
+        }
+    }
+
     /// Right after the command that makes the change was sent.
     fn keep_step(&mut self, uuid: String, title: String, change: Change) {
         self.playlist_step = Some(PlaylistStep { number: self.net.sent(), uuid, title, change });
@@ -231,8 +260,12 @@ impl App {
         if let (Some(page), Some(open)) = (page, &mut self.open_playlist) {
             // songs that are still to come come with what goes back
             if !open.loading || !page.is_empty() {
+                // rows that make room for one song need no new place, and that song would take the page along
+                let is_move = matches!(step.change, Change::Moved { .. });
                 open.tracks = Arc::new(step.change.undone(&page));
-                self.keep_place(&page);
+                if !is_move {
+                    self.keep_place(&page);
+                }
             }
         }
         true
@@ -659,7 +692,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod undo_tests {
+pub(super) mod undo_tests {
     use std::time::Duration;
 
     use eframe::egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
@@ -674,13 +707,17 @@ mod undo_tests {
 
     /// The playlist "Morning" as TIDAL has it, each entry with its song and its id.
     #[derive(Default)]
-    struct There {
-        list: Vec<(u64, String)>,
+    pub struct There {
+        pub list: Vec<(u64, String)>,
         made: usize,
         new_ids: HashMap<String, String>,
     }
 
     impl There {
+        pub fn with(ids: &[u64]) -> Self {
+            Self { list: ids.iter().enumerate().map(|(n, id)| (*id, format!("entry {n}"))).collect(), ..Default::default() }
+        }
+
         fn place(&self, entry: &Entry) -> Option<usize> {
             let mut id = entry.item_id.as_deref().expect("changes name entries");
             while let Some(new) = self.new_ids.get(id) {
@@ -734,7 +771,7 @@ mod undo_tests {
             self.list.iter().map(|(id, _)| *id).collect()
         }
 
-        fn tracks(&self) -> Vec<Track> {
+        pub fn tracks(&self) -> Vec<Track> {
             self.list.iter().map(|(id, item)| Track { item_id: Some(item.as_str().into()), ..song(*id) }).collect()
         }
     }
@@ -742,26 +779,26 @@ mod undo_tests {
     /// The page of "Morning" with these songs, and what TIDAL has.
     fn with(ids: &[u64]) -> (TestApp, There) {
         let mut test = TestApp::new(WINDOW);
-        let there = There { list: ids.iter().enumerate().map(|(n, id)| (*id, format!("entry {n}"))).collect(), ..Default::default() };
+        let there = There::with(ids);
         test.open_songs(0);
         *test.songs() = there.tracks();
         (test, there)
     }
 
-    fn changes(test: &mut TestApp) -> Vec<Cmd> {
+    pub fn changes(test: &mut TestApp) -> Vec<Cmd> {
         std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| cmd.changed_playlist().is_some()).collect()
     }
 
     /// TIDAL makes the change that was sent last and answers.
     #[track_caller]
-    fn answer(test: &mut TestApp, there: &mut There) {
+    pub fn answer(test: &mut TestApp, there: &mut There) {
         let mut sent = changes(test);
         assert_eq!(sent.len(), 1, "one change");
         let event = there.make(sent.remove(0), test.app.net.sent());
         tell(test, event);
     }
 
-    fn tell(test: &mut TestApp, event: Ev) {
+    pub fn tell(test: &mut TestApp, event: Ev) {
         test.events.send(event).unwrap();
         test.app.handle_net_events();
     }
@@ -771,16 +808,16 @@ mod undo_tests {
         answer(test, there);
     }
 
-    fn page(test: &TestApp) -> Vec<(u64, String)> {
+    pub fn page(test: &TestApp) -> Vec<(u64, String)> {
         let open = test.app.open_playlist.as_ref().unwrap();
         open.tracks.iter().map(|song| (song.id, song.item_id.as_ref().map(ToString::to_string).unwrap_or_default())).collect()
     }
 
-    fn page_ids(test: &TestApp) -> Vec<u64> {
+    pub fn page_ids(test: &TestApp) -> Vec<u64> {
         page(test).into_iter().map(|(id, _)| id).collect()
     }
 
-    fn message(test: &TestApp) -> &str {
+    pub fn message(test: &TestApp) -> &str {
         test.app.toast.as_ref().map_or("", |(text, _)| text)
     }
 
@@ -795,7 +832,7 @@ mod undo_tests {
         ages(test, 0.5).texts("Undo").first().copied()
     }
 
-    fn presses_undo(test: &mut TestApp) {
+    pub fn presses_undo(test: &mut TestApp) {
         for pressed in [true, false] {
             test.frame(vec![Event::Key { key: Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND }]);
         }
