@@ -8,6 +8,16 @@ pub(super) enum Control {
     Queue,
 }
 
+pub(super) struct LikeChange {
+    pub track_id: u64,
+    /// That of the command.
+    pub number: u64,
+    /// The heart before it.
+    pub before: bool,
+    /// Title and artist, if it was asked for from outside the window.
+    pub outside: Option<String>,
+}
+
 impl App {
     /// Returns what to tell about it. Showing that is up to the caller.
     pub(super) fn control(&mut self, control: Control) -> Option<String> {
@@ -32,6 +42,7 @@ impl App {
                 repeat_tip(mode)
             }
             Control::Queue => {
+                self.profile_menu_open = false;
                 match self.drawer.take() {
                     Some(Drawer::Queue) => {}
                     None => self.carry_out(Want::Queue),
@@ -52,14 +63,40 @@ impl App {
     /// For the command line and the tray. The window may be out of sight, so the desktop is told as well.
     pub(super) fn control_from_outside(&mut self, control: Control) {
         let is_like = matches!(control, Control::Like);
+        let sent = self.like_changes.len();
         let Some(message) = self.control(control) else { return };
         let song = self.current.as_ref().filter(|_| is_like && self.user.is_some());
         let about = song.map_or_default(|track| format!("{} – {}", track.title, track.artist_name()));
-        #[cfg(test)]
-        self.notified.push((message.clone(), about));
-        #[cfg(not(test))]
-        super::notify(&message, &about, Some("oxytide-control"));
+        if let Some(change) = self.like_changes.get_mut(sent) {
+            change.outside = Some(about.clone());
+        }
+        self.tell_desktop(&message, about);
         self.toast(message);
+    }
+
+    fn tell_desktop(&mut self, title: &str, body: String) {
+        #[cfg(test)]
+        self.notified.push((title.to_owned(), body));
+        #[cfg(not(test))]
+        super::notify(title, &body, Some("oxytide-control"));
+    }
+
+    pub(super) fn like_failed(&mut self, track_id: u64, liked: bool, number: u64) {
+        let Some(at) = self.like_changes.iter().position(|change| change.number == number) else { return };
+        let failed = self.like_changes.remove(at);
+        // TIDAL still has what it had, which is where a newer change starts from
+        if let Some(newer) = self.like_changes[at..].iter_mut().find(|change| change.track_id == track_id) {
+            newer.before = failed.before;
+            return;
+        }
+        if failed.before == liked {
+            return;
+        }
+        self.mark_liked(track_id, failed.before);
+        if let Some(about) = failed.outside {
+            let title = if liked { "Could not add to your liked songs" } else { "Could not remove from your liked songs" };
+            self.tell_desktop(title, about);
+        }
     }
 
     /// In percent: "40" sets it, "+5" and "-5" change it.
@@ -68,8 +105,17 @@ impl App {
             log::warn!("not a volume: {value:?}");
             return;
         };
-        let from = if value.starts_with(['+', '-']) { self.cfg.volume } else { 0.0 };
-        self.set_volume(from + percent as f32 / 100.0);
+        if value.starts_with(['+', '-']) {
+            self.step_volume(percent);
+        } else {
+            self.set_volume(percent as f32 / 100.0);
+        }
+    }
+
+    /// Lands on whole percent, so that steps down end at exactly nothing.
+    pub(super) fn step_volume(&mut self, percent: i32) {
+        let now = (self.cfg.volume * 100.0).round() as i32;
+        self.set_volume(now.saturating_add(percent).clamp(0, 100) as f32 / 100.0);
     }
 }
 
@@ -496,10 +542,170 @@ mod tests {
         assert_eq!(liked(&test), (false, Some(true)), "the list from TIDAL");
     }
 
+    /// What the worker says about the last change of a heart that was sent for the song.
+    fn refuse(test: &mut TestApp, number: u64, liked: bool) {
+        test.events.send(Ev::LikeFailed { track_id: 2, liked, number }).unwrap();
+        test.events.send(Ev::Error("TIDAL says no".into())).unwrap();
+        test.frame(vec![]);
+    }
+
+    /// The heart, as the window, the tray and the API have it.
+    fn heart(test: &TestApp) -> (bool, Option<bool>, bool) {
+        (test.app.liked_ids.contains(&2), test.app.system.likes.last().copied().flatten(), test.app.overlay_song().unwrap().now.liked)
+    }
+
+    const LIKED: (bool, Option<bool>, bool) = (true, Some(true), true);
+    const NOT_LIKED: (bool, Option<bool>, bool) = (false, Some(false), false);
+
+    fn liked_list(tracks: Vec<crate::model::Track>, asked: u64) -> Ev {
+        Ev::PlaylistTracks { uuid: "liked".into(), tracks, stamp: None, whole: true, missing: Vec::new(), asked }
+    }
+
+    #[test]
+    fn a_refused_like_from_outside_is_taken_back_and_notified() {
+        type After = (&'static str, fn(u64) -> Ev);
+        let answers: [After; 2] = [("with the list", |number| liked_list(Vec::new(), number)), ("without it", |_| Ev::LikedUnknown)];
+        for (name, then) in answers {
+            let mut test = app();
+            test.app.ipc_message("like");
+            test.frame(vec![]);
+            assert_eq!(heart(&test), LIKED, "{name}");
+            notified(&mut test);
+            let number = test.app.net.sent();
+            test.events.send(Ev::LikeFailed { track_id: 2, liked: true, number }).unwrap();
+            test.events.send(Ev::Error("TIDAL says no".into())).unwrap();
+            test.events.send(then(number)).unwrap();
+            test.frame(vec![]);
+            assert_eq!(heart(&test), NOT_LIKED, "{name}");
+            assert_eq!(test.app.liked_count, Some(0), "{name}");
+            assert_eq!(notified(&mut test), [pair("Could not add to your liked songs", "Song 2 – Artist 2")], "{name}");
+            assert_eq!(said(&test), Some("TIDAL says no"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_like_that_fails_while_offline_is_taken_back() {
+        let mut test = app();
+        test.events.send(Ev::Offline).unwrap();
+        test.frame(vec![]);
+        // the second press asks for the same again
+        for press in 1..=2 {
+            test.app.ipc_message("like");
+            notified(&mut test);
+            let number = test.app.net.sent();
+            test.events.send(Ev::LikeFailed { track_id: 2, liked: true, number }).unwrap();
+            test.events.send(Ev::Offline).unwrap();
+            test.events.send(Ev::Error("No connection".into())).unwrap();
+            test.events.send(Ev::LikedUnknown).unwrap();
+            test.frame(vec![]);
+            assert_eq!(heart(&test), NOT_LIKED, "press {press}");
+            assert_eq!(notified(&mut test), [pair("Could not add to your liked songs", "Song 2 – Artist 2")], "press {press}");
+        }
+    }
+
+    #[test]
+    fn a_refused_removal_puts_the_heart_back() {
+        let mut test = app();
+        test.app.liked_ids.insert(2);
+        test.frame(vec![]);
+        test.app.system.ask(SysEvent::Like);
+        test.frame(vec![]);
+        notified(&mut test);
+        let number = test.app.net.sent();
+        refuse(&mut test, number, false);
+        assert_eq!(heart(&test), LIKED);
+        assert_eq!(notified(&mut test), [pair("Could not remove from your liked songs", "Song 2 – Artist 2")]);
+    }
+
+    /// The song that was pressed for is named, whatever plays by then.
+    #[test]
+    fn the_notification_of_a_failed_like_names_the_song_it_was_for() {
+        let mut test = app();
+        test.app.ipc_message("like");
+        notified(&mut test);
+        test.app.current = Some(song(3));
+        let number = test.app.net.sent();
+        refuse(&mut test, number, true);
+        assert!(!test.app.liked_ids.contains(&2));
+        assert_eq!(notified(&mut test), [pair("Could not add to your liked songs", "Song 2 – Artist 2")]);
+    }
+
+    #[test]
+    fn a_refused_heart_of_the_window_goes_back_without_a_notification() {
+        let mut test = app();
+        tap(&mut test, Key::L, Modifiers::NONE);
+        let number = test.app.net.sent();
+        refuse(&mut test, number, true);
+        assert_eq!(heart(&test), NOT_LIKED);
+        assert_eq!((notified(&mut test), said(&test)), (vec![], Some("TIDAL says no")));
+    }
+
+    /// Presses twice and answers for the two: TIDAL has what it had before the first change that failed.
+    #[test]
+    fn a_failure_after_a_second_press_keeps_what_tidal_has() {
+        // whether TIDAL takes the first and the second change, the heart after it and what is notified of it
+        type Case = (bool, bool, (bool, Option<bool>, bool), Option<&'static str>);
+        let cases: [Case; 3] = [
+            (false, true, NOT_LIKED, None),
+            (false, false, NOT_LIKED, None),
+            (true, false, LIKED, Some("Could not remove from your liked songs")),
+        ];
+        for (first, second, after, title) in cases {
+            let mut test = app();
+            test.app.ipc_message("like");
+            let number = test.app.net.sent();
+            test.app.ipc_message("like");
+            notified(&mut test);
+            if !first {
+                refuse(&mut test, number, true);
+                assert_eq!(heart(&test), NOT_LIKED, "the second change still counts, {first} {second}");
+            }
+            if !second {
+                let number = test.app.net.sent();
+                refuse(&mut test, number, false);
+            }
+            test.frame(vec![]);
+            assert_eq!(heart(&test), after, "{first} {second}");
+            let expected: Vec<_> = title.map(|title| pair(title, "Song 2 – Artist 2")).into_iter().collect();
+            assert_eq!(notified(&mut test), expected, "{first} {second}");
+        }
+    }
+
+    #[test]
+    fn q_closes_the_profile_menu() {
+        let mut test = app();
+        test.app.profile_menu_open = true;
+        test.frame(vec![]);
+        tap(&mut test, Key::Q, Modifiers::NONE);
+        assert!(!test.app.profile_menu_open && test.app.queue_is_open());
+    }
+
+    /// Fractions add up to a little more than nothing otherwise.
+    #[test]
+    fn steps_down_from_any_whole_percent_end_at_zero() {
+        let mut test = app();
+        let commands = (1_u8..=100).map(|start| (start, false));
+        for (start, by_key) in commands.chain([15, 20, 25, 30].map(|start| (start, true))) {
+            test.app.cfg.volume = f32::from(start) / 100.0;
+            for _ in 0..start.div_ceil(5) {
+                if by_key {
+                    tap(&mut test, Key::ArrowDown, Modifiers::NONE);
+                } else {
+                    test.app.ipc_message("volume -5");
+                }
+            }
+            let left = test.app.cfg.volume;
+            // (a minus zero would read "-0 %")
+            assert!(left == 0.0 && left.is_sign_positive(), "from {start}, by key: {by_key}, left: {left}");
+        }
+    }
+
     #[test]
     fn the_shortcuts_page_lists_the_keys() {
         let mut test = app();
         (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Shortcuts);
+        test.frame(vec![]);
+        assert_eq!(test.frame(vec![]).containing("The Winamp look has its own keys.").len(), 1);
         test.frame(vec![Event::PointerMoved(pos2(900.0, 450.0))]);
         let down = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -40.0), modifiers: Modifiers::NONE };
         let (left, right) = (icons::ARROW_LEFT, icons::ARROW_RIGHT);

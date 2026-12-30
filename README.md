@@ -107,7 +107,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | ? | The list of shortcuts in the settings |
 | Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists or mixes. Then end the selection of songs |
 
-The keys work anywhere in the window, except while you type in a field.
+The keys work anywhere in the window, except while you type in a field. The Winamp look has its own keys.
 
 </details>
 
@@ -131,8 +131,10 @@ The keys work anywhere in the window, except while you type in a field.
 `--play-pause`, `--like` and the other controls go to the running Oxytide. When none is running, they do nothing. On Linux, `--like`, `--shuffle` and `--repeat` also send a desktop notification, so you can see what happened from another workspace. Bind a command to a key of your desktop to use it from anywhere, for example in Sway or i3:
 
 ```
-bindsym $mod+Shift+l exec oxytide --like
+bindsym --release $mod+Shift+f exec oxytide --like
 ```
+
+With `--release` the command runs once, when you let go, however long you hold the keys.
 
 `RUST_LOG` sets how much is logged (default `warn,oxytide=info`).
 

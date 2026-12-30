@@ -1266,7 +1266,7 @@ impl App {
 // ----------------------------------------------------------------------- shortcuts
 
 fn shortcuts_page(ui: &mut Ui) {
-    page_header(ui, "Keyboard shortcuts", "They work anywhere in the window, except while you type in a field.");
+    page_header(ui, "Keyboard shortcuts", "They work anywhere in the window, except while you type in a field. The Winamp look has its own keys.");
     // arrows come from the icon font; the text font has none
     let (l, r, u, d) = (icons::ARROW_LEFT, icons::ARROW_RIGHT, icons::ARROW_UP, icons::ARROW_DOWN);
     let groups: [(&str, Vec<(String, &str)>); 3] = [

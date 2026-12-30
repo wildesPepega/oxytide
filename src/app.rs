@@ -408,6 +408,8 @@ pub struct App {
     list_filter: String,
     list_sort: ListSort,
     liked_ids: HashSet<u64>,
+    /// The changes of hearts sent to TIDAL: only a failure is answered.
+    like_changes: Vec<controls::LikeChange>,
     refresh: refresh::Refresh,
     playing_from: Option<String>,
     /// What to do with playlists as soon as their songs are there, in the order it was chosen.
@@ -838,6 +840,7 @@ impl App {
             list_filter: String::new(),
             list_sort: ListSort::Original,
             liked_ids: HashSet::new(),
+            like_changes: Vec::new(),
             refresh: refresh::Refresh::new(Instant::now()),
             playing_from: None,
             pending: Vec::new(),
@@ -1235,6 +1238,7 @@ impl App {
                 }
                 Ev::SavedUnknown => self.refresh.saved_unknown(),
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
+                Ev::LikeFailed { track_id, liked, number } => self.like_failed(track_id, liked, number),
                 Ev::Removed { uuid, title, entries, number } => {
                     match entries.len() {
                         _ if uuid == LIKED_UUID => {}
@@ -1905,14 +1909,22 @@ impl App {
         if self.shuffle_on() { random_below(count) } else { 0 }
     }
 
-    fn set_liked(&mut self, track_id: u64, liked: bool) {
+    fn mark_liked(&mut self, track_id: u64, liked: bool) {
         if liked {
             self.liked_ids.insert(track_id);
         } else {
             self.liked_ids.remove(&track_id);
         }
         self.liked_count = Some(self.liked_ids.len());
-        self.send_change(Cmd::SetLiked { track_id, liked });
+    }
+
+    fn set_liked(&mut self, track_id: u64, liked: bool) {
+        let before = self.liked_ids.contains(&track_id);
+        self.mark_liked(track_id, liked);
+        if self.send_change(Cmd::SetLiked { track_id, liked }) {
+            let number = self.net.sent();
+            self.like_changes.push(controls::LikeChange { track_id, number, before, outside: None });
+        }
         if self
             .open_playlist
             .as_ref()
@@ -2690,10 +2702,10 @@ impl App {
             self.seek_by(-10.0);
         }
         if pressed(Modifiers::NONE, Key::ArrowUp) {
-            self.set_volume(self.cfg.volume + 0.05);
+            self.step_volume(5);
         }
         if pressed(Modifiers::NONE, Key::ArrowDown) {
-            self.set_volume(self.cfg.volume - 0.05);
+            self.step_volume(-5);
         }
         if pressed(Modifiers::NONE, Key::M) {
             self.toggle_mute();
@@ -3757,6 +3769,7 @@ impl App {
         self.home.clear();
         self.home_load = HomeLoad::Waiting;
         self.liked_ids.clear();
+        self.like_changes.clear();
         self.liked_count = None;
         self.refresh = refresh::Refresh::new(Instant::now());
         self.cfg.save();
@@ -6470,21 +6483,38 @@ struct TrackCtx<'a> {
 fn notify(title: &str, body: &str, slot: Option<&str>) {
     #[cfg(target_os = "linux")]
     {
-        let (title, body) = (title.to_string(), body.to_string());
-        let hint = slot.map(|slot| format!("--hint=string:x-canonical-private-synchronous:{slot}"));
-        let _ = std::thread::Builder::new().name("oxytide-notify".into()).spawn(move || {
-            let _ = std::process::Command::new("notify-send")
-                .args(["--app-name=Oxytide", "--icon=oxytide"])
-                .args(hint)
-                .args(["--", &title, &body])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
+        static NOTES: std::sync::LazyLock<std::sync::mpsc::Sender<Vec<String>>> = std::sync::LazyLock::new(|| in_turn(send_notification));
+        let mut args: Vec<String> = slot.map(|slot| format!("--hint=string:x-canonical-private-synchronous:{slot}")).into_iter().collect();
+        args.extend(["--".to_string(), title.to_string(), notify_body(body)]);
+        let _ = NOTES.send(args);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (title, body, slot);
+}
+
+/// One thread for all of them, so that the notification made last is the one that stays. It is not waited for.
+#[cfg(target_os = "linux")]
+fn in_turn<T: Send + 'static>(run: impl Fn(T) + Send + 'static) -> std::sync::mpsc::Sender<T> {
+    let (sender, items) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("oxytide-notify".into()).spawn(move || items.into_iter().for_each(run));
+    sender
+}
+
+#[cfg(target_os = "linux")]
+fn send_notification(args: Vec<String>) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=Oxytide", "--icon=oxytide"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Notification daemons read markup in the body, and `notify-send` reads backslash escapes there.
+#[cfg(target_os = "linux")]
+fn notify_body(body: &str) -> String {
+    body.replace('\\', r"\\").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// The entries of an open playlist, for a change of it. Empty if not all of them are known by id.
@@ -7796,6 +7826,38 @@ mod open_tests {
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "smb://host/share", "tidal://x", "https://", "relative/dir", "/no/such/folder/here"] {
             assert!(!super::openable(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod notify_tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::{in_turn, notify_body};
+
+    /// The last one stays on the screen, so a slow one must not be overtaken.
+    #[test]
+    fn one_leaves_after_the_other_and_nobody_waits_for_it() {
+        let (done, left) = mpsc::channel();
+        let queue = in_turn(move |(name, takes): (u8, u64)| {
+            std::thread::sleep(Duration::from_millis(takes));
+            done.send(name).unwrap();
+        });
+        let began = Instant::now();
+        for item in [(1, 300), (2, 100), (3, 0)] {
+            queue.send(item).unwrap();
+        }
+        assert!(began.elapsed() < Duration::from_millis(100), "the sender waited");
+        let order: Vec<_> = (0..3).map(|_| left.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+        assert_eq!(order, [1, 2, 3]);
+    }
+
+    /// The body is markup to notification daemons, and `notify-send` reads backslash escapes in it.
+    #[test]
+    fn a_title_in_the_body_stays_as_it_is_written() {
+        assert_eq!(notify_body(r"Tom & Jerry <Live> AC\DC"), r"Tom &amp; Jerry &lt;Live&gt; AC\\DC");
+        assert_eq!(notify_body("Song 2 – Artist 2"), "Song 2 – Artist 2");
     }
 }
 

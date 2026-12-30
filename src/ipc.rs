@@ -163,15 +163,26 @@ pub fn command_of(args: &[String]) -> Result<Option<String>, String> {
     while let Some(arg) = args.next() {
         let message = match arg.as_str() {
             "--show" | "--play-pause" | "--next" | "--previous" | "--quit" | "--like" | "--shuffle" | "--repeat" | "--mute" => arg[2..].to_owned(),
-            "--volume" => match args.next().filter(|value| value.parse::<i32>().is_ok()) {
-                Some(value) => format!("volume {value}"),
-                None => return Err("--volume needs a whole number of percent, like 40, +5 or -5".into()),
+            "--volume" => volume_message(args.next().map(String::as_str))?,
+            other => match other.strip_prefix("--volume=") {
+                Some(value) => volume_message(Some(value))?,
+                None => continue,
             },
-            _ => continue,
         };
         return Ok(Some(message));
     }
     Ok(None)
+}
+
+fn volume_message(value: Option<&str>) -> Result<String, String> {
+    let value = value.unwrap_or_default();
+    let (sign, digits) = value.split_at(usize::from(value.starts_with(['+', '-'])));
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("--volume needs a whole number of percent, like 40, +5 or -5".into());
+    }
+    // (what does not fit the type is beyond 100 as well)
+    let percent = digits.parse().map_or(100, |percent: u8| percent.min(100));
+    Ok(format!("volume {sign}{percent}"))
 }
 
 pub fn listen() -> Receiver<String> {
@@ -203,7 +214,7 @@ mod tests {
 
     #[test]
     fn a_volume_goes_as_it_was_written() {
-        for value in ["40", "+5", "-5", "0", "100", "999", "-999"] {
+        for value in ["40", "+5", "-5", "0", "100"] {
             assert_eq!(of(&["--volume", value]), sends(&format!("volume {value}")));
         }
         assert_eq!(of(&["--volume", "40", "--like"]), sends("volume 40"));
@@ -211,8 +222,23 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_beyond_the_ends_is_limited_to_them() {
+        for (value, goes) in [("101", "100"), ("99999999999999999999", "100"), ("+99999999999", "+100"), ("-99999999999", "-100"), ("007", "7")] {
+            assert_eq!(of(&["--volume", value]), sends(&format!("volume {goes}")));
+        }
+    }
+
+    #[test]
+    fn a_volume_can_hang_on_the_flag() {
+        for value in ["40", "+5", "-5"] {
+            assert_eq!(of(&[&format!("--volume={value}")]), sends(&format!("volume {value}")));
+        }
+        assert_eq!(of(&["--volume=", "40"]).map_err(drop), Err(()));
+    }
+
+    #[test]
     fn a_volume_without_a_whole_number_is_an_error() {
-        let wrong: [&[&str]; 6] = [&["--volume"], &["--volume", "abc"], &["--volume", "5.5"], &["--volume", "+"], &["--volume", ""], &["--volume", "--like"]];
+        let wrong: [&[&str]; 9] = [&["--volume"], &["--volume", "abc"], &["--volume", "5.5"], &["--volume", "+"], &["--volume", ""], &["--volume", "--like"], &["--volume", "+-5"], &["--volume="], &["--volume=loud"]];
         for args in wrong {
             let said = of(args).expect_err(&format!("{args:?}"));
             assert!(said.starts_with("--volume needs a whole number"), "{said}");
