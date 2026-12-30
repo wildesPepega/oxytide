@@ -284,7 +284,7 @@ impl Pulse {
         let place = if is_beside { place + half } else { place };
         let shares = [0, 1].map(|end| if are_on[end] { share(end, place).max(share(end, place + half)) } else { 0.0 });
         let has_beat = shares.iter().any(|&share| share >= HAS_BEAT);
-        has_beat.then(|| Self { beat: period / VALUES, place: (place + EARLY) / VALUES, shares })
+        has_beat.then_some(Self { beat: period / VALUES, place: (place + EARLY) / VALUES, shares })
     }
 }
 
