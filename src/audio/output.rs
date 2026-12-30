@@ -278,6 +278,8 @@ struct Mixer {
     ramp: u64,
     paused: bool,
     pause_gain: f32,
+    /// Frames that the limiter may still hold once the pause has faded out.
+    held_back: u32,
     /// Frames for which commands still wait, see [`MixCmd::Hush`].
     hush: u32,
     /// The output frame at which the mixer last looked for commands.
@@ -311,6 +313,7 @@ impl Mixer {
             ramp: ramp(eq.sample_rate() as u32),
             paused: false,
             pause_gain: 0.0,
+            held_back: 0,
             hush: 0,
             looked_at: 0,
             volume,
@@ -448,9 +451,7 @@ impl Mixer {
                 MixCmd::Hush => {
                     self.paused = true;
                     self.resume_at = None;
-                    if self.pause_gain > 0.0 {
-                        self.hush = HUSH_FRAMES;
-                    }
+                    self.hush = if self.pause_gain > 0.0 { HUSH_FRAMES } else { self.held_back };
                 }
                 MixCmd::ResumeAt(at) => {
                     self.paused = true;
@@ -640,10 +641,16 @@ impl Mixer {
             self.pause_gain = if self.pause_gain < target { (self.pause_gain + PAUSE_RAMP).min(target) } else { (self.pause_gain - PAUSE_RAMP).max(target) };
         }
         self.hush = self.hush.saturating_sub(1);
-        if self.pause_gain == 0.0 && target == 0.0 && self.hush == 0 {
+        if self.pause_gain == 0.0 && target == 0.0 {
             // paused: nothing is taken from the decks
-            return [0.0; 2];
+            let mut rest = [0.0; 2];
+            if self.held_back > 0 {
+                self.held_back -= 1;
+                self.eq.process(&mut rest, i);
+            }
+            return rest;
         }
+        self.held_back = HELD_BACK;
         self.overlap_turns();
         // a planned crossfade begins on its exact frame
         if let (Some((at, frames)), Some(cur), None) = (self.crossfade, &self.current, &self.running) {
@@ -1021,13 +1028,15 @@ mod tests {
         // playing: paused, and a new deck comes in (a seek before a planned start)
         let (mut producer, consumer) = rtrb::RingBuffer::new(8192);
         for _ in 0..8192 {
-            let _ = producer.push(0.5f32);
+            let _ = producer.push(-0.5f32);
         }
         let played = Arc::new(AtomicU64::new(0));
         let _ = tx.push(MixCmd::Pause(true));
         let _ = tx.push(MixCmd::Start(Slot::new(2, consumer, played.clone(), Arc::default(), 1.0)));
         m.commands();
-        assert!((0..2000).all(|_| m.frame() == [0.0, 0.0]), "not a sound of it");
+        let heard: Vec<f32> = (0..2000).map(|_| m.frame()[0]).collect();
+        assert!(heard.iter().all(|sample| *sample >= 0.0), "not a sound of it");
+        assert!(heard[HELD_BACK as usize..].iter().all(|sample| *sample == 0.0), "the old one ends");
         m.publish();
         assert_eq!(played.load(Ordering::Relaxed), 0, "it begins where it was put");
     }
@@ -1184,16 +1193,16 @@ mod tests {
     fn the_meters_know_nothing_of_a_pause() {
         // written down with the analyser that ran every 2048 samples
         let expected = [
-            [-68.4, -62.7, -3.7, -91.8],
-            [-61.9, -41.4, -11.6, -93.3],
-            [-62.9, -32.7, -27.5, -94.5],
-            [-63.8, -29.2, -40.5, -95.5],
-            [-64.4, -27.8, -51.2, -96.3],
-            [-65.0, -27.2, -60.0, -97.0],
-            [-65.4, -27.0, -67.2, -97.5],
-            [-65.8, -26.9, -73.1, -98.0],
-            [-66.1, -26.9, -78.0, -98.3],
-            [-66.4, -26.9, -81.9, -98.6],
+            [-71.4, -68.9, -3.7, -91.8],
+            [-59.1, -44.5, -11.5, -93.3],
+            [-60.6, -33.9, -27.5, -94.5],
+            [-61.8, -29.7, -40.5, -95.5],
+            [-62.9, -28.0, -51.2, -96.3],
+            [-63.7, -27.3, -60.0, -97.0],
+            [-64.4, -27.0, -67.2, -97.5],
+            [-64.9, -26.9, -73.1, -98.0],
+            [-65.4, -26.9, -78.0, -98.3],
+            [-65.8, -26.9, -81.9, -98.6],
         ];
         let meters = meters_after_a_seek_in_a_pause();
         let largest = meters.iter().flatten().zip(expected.iter().flatten()).map(|(now, then): (&f32, &f32)| (now - then).abs()).fold(0.0, f32::max);
@@ -1363,7 +1372,7 @@ mod tests {
         events: rtrb::Consumer<MixEv>,
         eq: Arc<EqShared>,
         heard: Vec<[f32; 2]>,
-        /// The left channel without the silence of a pause, during which the limiter holds back what came before.
+        /// The left channel without the frames after the fade of a pause.
         flow: Vec<f32>,
         /// The frame before which each event was there, and the event.
         told: Vec<(usize, String)>,
@@ -1613,7 +1622,7 @@ mod tests {
                         }
                         stage.play(100);
                     }
-                    let step = largest_step(&stage.flow);
+                    let step = largest_step(&stage.left());
                     assert!(step <= limit * 1.5, "{kind:?}, {name}, pause {pause:?}: {} times the sources' largest", step / limit);
                     assert!(stage.is_idle() && stage.done == [1], "{kind:?}");
                 }
@@ -2028,7 +2037,7 @@ mod tests {
         stage.play(1000);
         stage.send(MixCmd::Pause(false));
         stage.play(1000);
-        assert!(largest_step(&stage.flow) <= 0.0144 * 1.5, "{}", largest_step(&stage.flow));
+        assert!(largest_step(&stage.left()) <= 0.0144 * 1.5, "{}", largest_step(&stage.left()));
         assert!(stage.is_idle() && stage.done == [2]);
     }
 
@@ -2049,6 +2058,121 @@ mod tests {
         assert_eq!(rooms.iter().map(|room| room.len()).collect::<Vec<_>>(), [RATE as usize * 4], "two seconds of stereo");
         // from the system zeros come without memory behind them
         assert!(rooms[0].iter().all(|sample| *sample != 0.0));
+    }
+
+    const RATES: [u32; 4] = [44_100, 48_000, 96_000, 384_000];
+
+    /// What the limiter holds back at `rate`.
+    fn delay(rate: u32) -> usize {
+        (rate as usize / 500).min(512) - 1
+    }
+
+    /// A deck with a tone of 1000 Hz plays for 3000 frames at `rate`.
+    fn playing(rate: u32) -> Stage {
+        let mut stage = Stage::empty(rate, false);
+        stage.send(MixCmd::Start(deck(1, 20_000, tone(1000.0 * RATE as f32 / rate as f32, 0.3))));
+        stage.play(3000);
+        stage
+    }
+
+    /// The largest step of that tone, also while it fades.
+    fn step_of_the_tone(rate: u32) -> f32 {
+        largest_step(&playing(rate).left()) + PAUSE_RAMP
+    }
+
+    fn assert_fades_to_its_end(stops: impl Fn(&mut Stage)) {
+        let mut clicks = Vec::new();
+        // a cut where the tone is near zero would not be noticed
+        for (rate, later) in RATES.into_iter().flat_map(|rate| [0, 1, 2, 3].map(|part| (rate, rate as usize * part / 8000))) {
+            let mut stage = playing(rate);
+            stage.play(later);
+            let from = stage.heard.len();
+            stops(&mut stage);
+            stage.play(5000);
+            let left: Vec<f32> = stage.heard[from - 1..].iter().map(|frame| frame[0]).collect();
+            if largest_step(&left) > step_of_the_tone(rate) {
+                clicks.push((rate, largest_step(&left)));
+            }
+            let envelope: Vec<f32> = left[1..].chunks(rate as usize / 1000).map(|part| part.iter().fold(0.0, |most: f32, sample| most.max(sample.abs()))).collect();
+            // at 44.1 kHz not every period has a sample at its peak
+            assert!(envelope.windows(2).all(|pair| pair[1] <= pair[0] + 1e-3), "{rate}: {envelope:?}");
+            assert!(left[1 + HUSH_FRAMES as usize..].iter().all(|sample| *sample == 0.0), "{rate}");
+        }
+        assert!(clicks.is_empty(), "{clicks:?}");
+    }
+
+    #[test]
+    fn a_pause_fades_to_its_end() {
+        assert_fades_to_its_end(|stage| stage.send(MixCmd::Pause(true)));
+        assert_fades_to_its_end(|stage| stage.send(MixCmd::Hush));
+    }
+
+    #[test]
+    fn a_closed_gate_fades_to_its_end() {
+        assert_fades_to_its_end(|stage| stage.mixer.gate.store(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn nothing_of_the_pause_is_left_for_play() {
+        for rate in RATES {
+            let mut stage = playing(rate);
+            stage.send(MixCmd::Pause(true));
+            stage.play(1000);
+            stage.send(MixCmd::Pause(false));
+            stage.play(1000);
+            assert!(stage.heard[4000..4000 + delay(rate)].iter().all(|frame| *frame == [0.0; 2]), "a rest at {rate}");
+        }
+    }
+
+    #[test]
+    fn the_limiter_takes_no_song() {
+        for (rate, is_hush) in RATES.into_iter().flat_map(|rate| [(rate, false), (rate, true)]) {
+            // Play comes when the fade is just over, while the limiter empties itself, and later
+            for pause in [481, 482, 600, 991, 992, 993, 5000] {
+                let mut stage = playing(rate);
+                stage.send(if is_hush { MixCmd::Hush } else { MixCmd::Pause(true) });
+                stage.play(481);
+                let played = |stage: &Stage| stage.mixer.current.as_ref().unwrap().played.load(Ordering::Relaxed);
+                let faded = played(&stage);
+                assert!((3479..=3480).contains(&faded), "{faded} at {rate}");
+                stage.play(pause - 481);
+                assert_eq!(played(&stage), faded, "{pause} at {rate}, hush {is_hush}");
+                if is_hush && pause < HUSH_FRAMES as usize {
+                    continue;
+                }
+                stage.send(MixCmd::Pause(false));
+                stage.play(2000);
+                assert_eq!(played(&stage), faded + 2000, "{pause} at {rate}, hush {is_hush}");
+                let left: Vec<f32> = stage.heard.iter().map(|frame| frame[0]).collect();
+                assert!(largest_step(&left) <= step_of_the_tone(rate), "a click of {} at {rate}, {pause}", largest_step(&left));
+            }
+        }
+    }
+
+    #[test]
+    fn a_planned_start_does_not_wait_for_the_limiter() {
+        for at in [3001, 3100, 3511, 3512, 4000] {
+            let mut stage = playing(384_000);
+            for cmd in [MixCmd::Pause(true), MixCmd::Start(deck(2, 9000, |_| 0.25)), MixCmd::ResumeAt(at)] {
+                stage.send(cmd);
+            }
+            stage.play(5000);
+            assert_eq!(stage.mixer.current.as_ref().unwrap().played.load(Ordering::Relaxed), 8000 - at);
+        }
+    }
+
+    #[test]
+    fn a_hush_after_a_pause_waits_for_what_the_limiter_holds() {
+        let mut stage = playing(384_000);
+        stage.send(MixCmd::Pause(true));
+        stage.play(500);
+        stage.send(MixCmd::Hush);
+        stage.send(MixCmd::Clear);
+        stage.play(490);
+        stage.play(10);
+        assert!(stage.done.is_empty());
+        stage.play(1);
+        assert_eq!(stage.done, [1]);
     }
 
     #[test]
