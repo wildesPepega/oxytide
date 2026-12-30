@@ -1226,7 +1226,7 @@ impl App {
             self.start_update_install();
         }
         if restart {
-            update::start_new_instance();
+            self.successor = Some(Box::new(update::start_new_instance));
             self.quitting = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }

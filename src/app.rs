@@ -444,7 +444,7 @@ pub struct App {
     /// What a compositor would say in a test.
     #[cfg(test)]
     is_covered: Option<bool>,
-    /// The surface of the window just closed to the tray, until it is off the screen.
+    /// The surface of the window just closed, until it is off the screen.
     #[cfg(target_os = "linux")]
     closed_surface: Option<crate::activation::Surface>,
     /// When the window was opened (the settings button calls for the Rewind after that).
@@ -612,6 +612,8 @@ pub struct App {
     hidden_at: Instant,
     /// Quit for real, even with "close to tray".
     quitting: bool,
+    /// Starts the app again once this one is done.
+    successor: Option<Box<dyn FnOnce()>>,
     /// What the desktop's media controls were last told: (track id, playing).
     sys_sent: Option<(Option<u64>, bool)>,
     /// The playback position jumped; tell the desktop again.
@@ -989,6 +991,7 @@ impl App {
             screen_gap: sight::ScreenGap::default(),
             hidden_at: Instant::now(),
             quitting: false,
+            successor: None,
             sys_sent: None,
             sys_dirty: false,
             today,
@@ -1237,11 +1240,7 @@ impl App {
                 Ev::Settled { uuid } => self.look_again(&uuid),
                 // not `ask_again_for_playlists`: a look under way may be older than the last songs
                 Ev::PlaylistsChanged => self.check_playlists(Instant::now()),
-                Ev::Deleted { uuid } => {
-                    self.set_mixes(&uuid, false);
-                    self.forget_transitions_of(&uuid);
-                    self.downloads.forget(collection_kind(&uuid), &uuid);
-                }
+                Ev::Deleted { uuid } => self.forget_playlist(&uuid),
                 Ev::CheckFailed { what, is_refused } => {
                     if self.refresh.check_failed(&what, is_refused) {
                         if what == refresh::PLAYLISTS {
@@ -3458,10 +3457,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             self.frame_watch = None;
-            let surface = self.surface.take();
-            if self.closing_to_tray {
-                self.closed_surface = surface;
-            }
+            self.closed_surface = self.surface.take();
         }
         if !self.closing_to_tray {
             // closed in a way the app did not see coming: that ends it
@@ -3493,8 +3489,8 @@ impl App {
         crate::fsx::trim_heap();
     }
 
-    /// After the window was closed to the tray (`run_native` has returned): take it off the
-    /// screen (see `activation::unmap`).
+    /// After the window was closed (`run_native` has returned): take it off the screen (see
+    /// `activation::unmap`).
     #[cfg(target_os = "linux")]
     pub fn release_closed_window(&mut self) {
         let Some(surface) = self.closed_surface.take() else { return };
@@ -3628,20 +3624,31 @@ impl App {
         if self.net.has_changes() {
             self.audio.send(AudioCmd::Stop);
             self.net.finish_changes(CLOSING);
-            self.keep_last_tokens();
+            self.handle_last_events();
+        }
+        if let Some(start) = self.successor.take() {
+            start();
         }
     }
 
-    /// The sign-in can have been renewed while the app was ending.
-    fn keep_last_tokens(&mut self) {
+    /// What came while the app was ending and has to be kept: a renewed sign-in, and which playlists are gone.
+    fn handle_last_events(&mut self) {
         while let Some(event) = self.net.try_recv() {
-            if let Ev::Tokens(tokens) = event {
-                if self.user.is_some() {
-                    self.keep_tokens(tokens);
-                    self.cfg.save();
-                }
+            match event {
+                _ if self.user.is_none() => {}
+                Ev::Tokens(tokens) => self.keep_tokens(tokens),
+                Ev::Deleted { uuid } => self.forget_playlist(&uuid),
+                _ => {}
             }
         }
+        self.cfg.save();
+    }
+
+    /// It is deleted at TIDAL: nothing of it stays here.
+    fn forget_playlist(&mut self, uuid: &str) {
+        self.set_mixes(uuid, false);
+        self.forget_transitions_of(uuid);
+        self.downloads.forget(collection_kind(uuid), uuid);
     }
 
     fn keep_tokens(&mut self, tokens: crate::tidal::Tokens) {

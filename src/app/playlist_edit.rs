@@ -866,6 +866,54 @@ pub(super) mod undo_tests {
     }
 
     #[test]
+    fn a_playlist_deleted_right_before_the_end_leaves_nothing() {
+        let (address, _, _) = serve_playlist(&[1], |line, _| line.starts_with("DELETE").then_some(200));
+        let (mut test, _) = with(&[1]);
+        test.app.downloads.keep(crate::download::store::Collection { kind: "playlist".into(), id: "p".into(), title: "P".into(), cover: None, tracks: vec![song(1)] });
+        test.app.set_mixes("p", true);
+        test.app.net = net_at(&address);
+        test.app.delete_playlist("p".into());
+        test.app.finish();
+        assert!(test.app.cfg.mix_lists.is_empty());
+        assert!(test.app.downloads.collection("playlist", "p").is_none());
+    }
+
+    #[test]
+    fn the_app_starts_again_only_after_the_last_change() {
+        let (address, _, held) = serve_playlist(&[1, 2], |line, _| {
+            if line.starts_with("DELETE") {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            None
+        });
+        let (mut test, _) = with(&[1, 2]);
+        test.app.net = net_at(&address);
+        assert!(test.app.net.send(Cmd::RemoveFromPlaylist { uuid: "p".into(), title: "P".into(), entries: vec![Entry { track_id: 1, item_id: Some("e1".into()) }], order: Default::default() }));
+        let (starts, started) = std::sync::mpsc::channel();
+        test.app.successor = Some(Box::new(move || starts.send(held.lock().unwrap().tracks()).unwrap()));
+        test.app.finish();
+        test.app.finish();
+        assert_eq!(started.try_iter().collect::<Vec<_>>(), [[2]]);
+    }
+
+    #[test]
+    fn restart_after_an_update_waits_for_the_end() {
+        let mut test = TestApp::new(WINDOW);
+        test.app.update.available = Some(crate::update::Release { version: "9.9.9".into(), notes: String::new(), page: String::new(), asset: None });
+        test.app.update.status = crate::app::UpdateStatus::Installed;
+        (test.app.settings_open, test.app.settings_tab) = (true, crate::app::SettingsTab::System);
+        test.frame(vec![]);
+        let wheel = Event::MouseWheel { unit: eframe::egui::MouseWheelUnit::Point, delta: vec2(0.0, -5000.0), modifiers: Modifiers::NONE };
+        test.frame(vec![Event::PointerMoved(Pos2::new(900.0, 450.0)), wheel]);
+        for _ in 0..40 {
+            test.frame(vec![]);
+        }
+        let button = test.frame(vec![]).texts("Restart now")[0].center();
+        test.click(button);
+        assert!(test.app.quitting() && test.app.successor.is_some());
+    }
+
+    #[test]
     fn a_removed_song_comes_back() {
         for by_key in [false, true] {
             for window in [WINDOW, vec2(480.0, 300.0)] {

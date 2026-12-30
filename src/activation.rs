@@ -80,12 +80,13 @@ pub unsafe fn activate(surface: Surface, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Take a window that was closed to the tray off the screen.
+/// Take a closed window off the screen.
 ///
 /// On Wayland, winit takes a closed window down only on the next turn of its event loop, and
-/// that loop does not turn while the app waits in the tray: without this, the window stayed on
-/// the screen, frozen, until the desktop offered to end the "not responding" program. A surface
-/// without a buffer is not shown; winit destroys it when the window is opened again.
+/// that loop does not turn while the app waits in the tray or finishes its changes: without this,
+/// the window stayed on the screen, frozen, until the desktop offered to end the "not responding"
+/// program. A surface without a buffer is not shown; winit destroys it when the window is opened
+/// again.
 ///
 /// # Safety
 ///

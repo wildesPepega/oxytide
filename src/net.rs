@@ -604,9 +604,12 @@ impl Net {
         self.waiting.as_ref().is_some_and(|waiting| waiting.borrow().count > 0)
     }
 
-    /// The app ends: waits until TIDAL has the changes of playlists. Lists are no longer read after them.
+    /// The app ends: waits once until TIDAL has the changes of playlists. Lists are no longer read after them.
     pub fn finish_changes(&self, at_most: Duration) {
         let Some(waiting) = self.waiting.as_ref().filter(|_| self.has_changes()) else { return };
+        if waiting.borrow().is_closing {
+            return;
+        }
         waiting.send_modify(|waits| waits.is_closing = true);
         let mut waits = waiting.subscribe();
         let made = self.rt.block_on(async { tokio::time::timeout(at_most, waits.wait_for(|waits| waits.count == 0)).await.is_ok() });
@@ -2989,6 +2992,12 @@ pub(crate) mod change_tests {
         // the list is being read
         let is_told = || net.rx.recv_timeout(Duration::from_secs(5)).is_ok_and(|event| matches!(event, Ev::Removed { .. }));
         assert!(is_told());
+        // it is told a moment before it counts as made
+        let began = Instant::now();
+        while net.has_changes() {
+            assert!(began.elapsed() < Duration::from_secs(1), "a list is only read");
+            std::thread::yield_now();
+        }
         assert!(closes(&net, Duration::from_secs(3)) < Duration::from_millis(100), "a list is only read");
         assert!(net.send(remove(vec![entry(2)])) && net.send(add([4])));
         let took = closes(&net, Duration::from_secs(3));
@@ -3015,6 +3024,7 @@ pub(crate) mod change_tests {
         assert!(net.send(add([2])));
         let took = closes(&net, Duration::from_millis(300));
         assert!((300..1500).contains(&took.as_millis()), "{took:?}");
+        assert!(closes(&net, Duration::from_millis(300)) < Duration::from_millis(100), "it has waited already");
     }
 
     #[test]
