@@ -1296,6 +1296,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_jam_goes_on_without_the_song() {
+        for is_known in [false, true] {
+            let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
+            // the song of the last session is the one that the room plays
+            (test.app.cfg.tray, test.app.cfg.last_track, test.app.cfg.last_position) = (false, Some(song(2)), 60.0);
+            test.app = test.app.begin(None);
+            let mut ops = joins(&mut test, &[1, 2, 3], None);
+            test.app.offline = is_known;
+            room_plays(&mut test, plays, 2);
+            if !is_known {
+                assert_eq!(test.app.loading, Some(2));
+                test.events.send(Ev::StreamFailed { track_id: 2, message: "none".into(), is_lost: true }).unwrap();
+            }
+            (0..3).for_each(|_| drop(test.frame(vec![])));
+            assert_eq!((test.app.loading, test.app.toast.as_ref().unwrap().0.as_str()), (None, JAM_UNAVAILABLE), "known: {is_known}");
+            assert!(test.app.jam_has_failed());
+            ops();
+            test.app.offline = false;
+            room_plays(&mut test, plays, 3);
+            assert_eq!(test.app.loading, Some(3), "known: {is_known}");
+        }
+    }
+
+    #[test]
     fn a_song_that_breaks_off_three_times_is_left_alone() {
         let (mut test, mut ops) = in_jam(3);
         let (audio, _asked, said) = Audio::watched();

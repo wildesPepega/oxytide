@@ -568,7 +568,7 @@ pub struct App {
     /// The song that the menu of the title was opened for.
     menu_song: Option<Track>,
     queue_menu: Option<pieces::QueueMenu>,
-    /// The press closed that menu, so letting go does nothing either.
+    /// The press closed a menu, so letting go does nothing either.
     is_press_spent: bool,
     wall: pieces::Wall,
     pointed: Option<pieces::Pointed>,
@@ -1086,10 +1086,8 @@ impl App {
         if let Some(track) = app.cfg.last_track.clone() {
             // Show the last played track; pressing play continues where the last session stopped.
             app.duration = f64::from(track.duration);
-            if let Some(at) = resume_position(app.cfg.last_position, track.duration) {
-                app.position = at;
-                app.resume = Some((track.id, at));
-            }
+            app.position = resume_position(app.cfg.last_position, track.duration).unwrap_or(0.0);
+            app.resume = Some((track.id, app.position));
             app.queue = vec![track.clone()];
             app.queue_index = 0;
             app.noted.extend(app.cfg.last_list.clone());
@@ -1159,6 +1157,7 @@ impl App {
                 Ev::PlaysElsewhere { device } => self.taken_over(device.as_deref()),
                 Ev::NoRight { track_id, purpose } => self.no_right(track_id, purpose),
                 Ev::DownloadStream { track_id, info } => self.downloads.resolved(track_id, info),
+                Ev::Rewind(_) | Ev::RewindFailed(_) if self.user.is_none() => {}
                 Ev::Rewind(rewind) => {
                     if self.rewind.as_ref().is_none_or(|r| r.year != rewind.year) {
                         self.rewind_since = Instant::now();
@@ -1186,8 +1185,9 @@ impl App {
                     });
                 }
                 // after a sign-out, a request that was still under way must not sign the user in again
-                Ev::Tokens(_) | Ev::LoggedIn { .. } if self.user.is_none() && !self.login_busy && self.device_code.is_none() => {}
-                Ev::Tokens(tokens) => self.keep_tokens(tokens),
+                Ev::Tokens(_) if self.user.is_none() => {}
+                Ev::LoggedIn { .. } if self.user.is_none() && !self.login_busy && self.device_code.is_none() => {}
+                Ev::SignedIn(tokens) | Ev::Tokens(tokens) => self.keep_tokens(tokens),
                 Ev::LoggedIn {
                     user_id,
                     user_name,
@@ -1212,7 +1212,7 @@ impl App {
                     self.request_collection(LIKED_UUID);
                 }
                 // after a sign-out, lists that were still under way belong to nobody
-                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Moved { .. } | Ev::PutBack { .. } | Ev::Settled { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::HomeFailed
+                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Moved { .. } | Ev::PutBack { .. } | Ev::Settled { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::Home(_) | Ev::HomeFailed | Ev::Artist(_) | Ev::Open(..)
                     if self.user.is_none() => {}
                 Ev::Saved(_, asked) if self.is_outdated(refresh::SAVED, asked) => {
                     self.refresh.arrived(refresh::SAVED, asked);
@@ -1773,7 +1773,7 @@ impl App {
     /// The track that was to start could not be played: nothing may keep playing under its
     /// title, and an unavailable track should not stop the music, so go on to the next one
     /// (a few times in a row at most, in case the whole connection is down).
-    /// A song that broke off for lack of a connection waits for it.
+    /// A song that is picked up stays if there is no connection.
     fn playback_failed(&mut self, message: &str, is_lost: bool) {
         if let Some(id) = self.current.as_ref().map(|t| t.id).filter(|id| self.downloads.is_saved(*id)) {
             if message.contains("damaged") {
@@ -1789,13 +1789,13 @@ impl App {
             self.toast(JAM_UNAVAILABLE.into());
             return;
         }
-        if is_lost && self.interrupted.is_some() {
-            self.wait_for_connection(self.position);
-            return;
-        }
         // the next requests must not get the address that did not work
         if let Some(track) = &self.current {
             self.net.forget_stream(track.id);
+        }
+        if is_lost && self.is_picked_up() {
+            self.wait_for_connection(self.position);
+            return;
         }
         if !self.is_last_failure() && self.cfg.repeat != RepeatMode::One && self.nav().next().is_some() {
             self.toast(format!("Can't play “{title}” ({message}), skipping it"));
@@ -1826,6 +1826,11 @@ impl App {
 
     fn waits_for_play(&self) -> bool {
         self.finished && self.resume.is_some() && !self.in_jam()
+    }
+
+    /// The song that loads has a place to begin at (0 too) or broke off. Without a connection it waits for Play there.
+    fn is_picked_up(&self) -> bool {
+        self.interrupted.is_some() || self.start_seek.is_some()
     }
 
     fn wait_for_connection(&mut self, at: f64) {
@@ -2304,7 +2309,7 @@ impl App {
             self.toast(JAM_UNAVAILABLE.into());
             return;
         }
-        if self.offline && self.interrupted.is_none() {
+        if self.offline && !self.is_picked_up() {
             // without a connection only saved songs play: go on to the next one there is
             let n = self.queue.len();
             let from = self.queue_index;
@@ -2321,6 +2326,10 @@ impl App {
             self.claim();
         }
         self.from_disk.remove(&track.id);
+        if self.offline {
+            // an address from before the break would pass for a sign of life
+            self.net.forget_stream(track.id);
+        }
         self.asked = (self.asked.0 + 1, by);
         self.net.send(Cmd::ResolveTrack {
             track_id: track.id,
@@ -2532,6 +2541,7 @@ impl App {
             }
             // the user pressing "next" on the last track: keep playing it
             None if !auto && !self.finished => self.toast("That was the last track in the queue".into()),
+            None if self.waits_for_play() => {}
             None => self.stop_at_end(),
         }
     }
@@ -2575,7 +2585,9 @@ impl App {
             // already at the beginning of the queue: play this track again from its start
             None if self.finished || self.loading.is_some() => {
                 self.forget_pending_music();
-                self.resume = None;
+                let stays = self.waits_for_play() || self.loading.is_some() && self.is_picked_up();
+                self.resume = self.current.as_ref().filter(|_| stays).map(|track| (track.id, 0.0));
+                (self.broken, self.interrupted) = (None, None);
                 self.start_current(By::Hand);
             }
             None => self.seek(0.0),
@@ -3743,7 +3755,7 @@ impl App {
     fn keep_tokens(&mut self, tokens: crate::tidal::Tokens) {
         self.cfg.access_token = tokens.access_token;
         self.cfg.refresh_token = tokens.refresh_token;
-        self.cfg.user_id = tokens.user_id;
+        self.cfg.user_id = tokens.user_id.or(self.cfg.user_id);
         self.dirty = true;
     }
 
@@ -3784,10 +3796,20 @@ impl App {
         self.cfg.user_name.clear();
         self.cfg.user_picture.clear();
         self.cfg.last_track = None;
+        self.cfg.recent_searches.clear();
+        self.search_query.clear();
+        self.last_query.clear();
+        self.search_loading = false;
+        self.artist_pages = Lru::new(ARTIST_PAGES);
+        (self.rewind, self.rewind_month, self.rewind_loading) = (None, None, false);
+        // with a new number, what still comes of the import belongs to none
+        self.import = None;
+        self.import_job += 1;
         (self.cfg.last_source, self.cfg.last_list) = (None, None);
         (self.playing_from, self.sought) = (None, None);
         self.noted.clear();
         self.forget_queue();
+        self.radio_for = None;
         // the network side forgets the tokens too, and drops what was asked for until now; first, so that
         // no answer on its way writes to the cache after it is cleared
         self.net.send(Cmd::Logout);
@@ -5994,7 +6016,7 @@ impl eframe::App for App {
                 }
             }
         });
-        self.shield_queue_menu(ctx, input);
+        self.shield_menu(ctx, input);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -9380,6 +9402,218 @@ mod tests {
         assert_eq!(evening.now(), (1, true, false, 0.0), "from its start");
     }
 
+    const GONE: &str = "Can't go on with “Song 1”: the connection is gone. Press Play to try again.";
+
+    /// After a start: song 1 was the last one, up to `position`. The third song of its list is saved.
+    fn last_session(position: f64) -> Evening {
+        let _cache = crate::cache::test_dir();
+        crate::cache::write("tracks-Morning", &[1, 2, 3].map(test_app::song));
+        begun(position, Some("Morning"))
+    }
+
+    fn begun(position: f64, source: Option<&str>) -> Evening {
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        let app = &mut evening.test.app;
+        app.downloads.save(&test_app::song(3), &[0; 100]);
+        (app.cfg.tray, app.playing, app.loading, app.autoplay) = (false, false, None, false);
+        (app.cfg.last_track, app.cfg.last_position, app.cfg.last_source) = (Some(test_app::song(1)), position, source.map(Into::into));
+        evening.test.app = evening.test.app.begin(None);
+        drop((evening.commands(), evening.loads()));
+        evening
+    }
+
+    fn list(evening: &Evening) -> Vec<u64> {
+        evening.test.app.queue.iter().map(|song| song.id).collect()
+    }
+
+    #[test]
+    fn the_last_song_waits_without_a_connection() {
+        for (saved, at) in [(60.0, 60.0), (0.0, 0.0), (1.5, 0.0), (199.0, 0.0)] {
+            for is_known in [false, true] {
+                let what = format!("{saved} s, known: {is_known}");
+                let mut evening = last_session(saved);
+                assert_eq!((list(&evening), evening.now()), (vec![1, 2, 3], (1, false, true, at)), "{what}");
+                evening.test.app.offline = is_known;
+                // the second time it is known in any case
+                for _ in 0..2 {
+                    evening.test.app.toggle_play();
+                    assert_eq!((evening.requests(), evening.now()), (vec![1], (1, true, false, at)), "{what}");
+                    evening.is_refused(true);
+                    (0..3).for_each(|_| drop(evening.test.frame(vec![])));
+                    assert_eq!((evening.now(), evening.message()), ((1, false, true, at), Some(GONE)), "{what}");
+                    let app = &evening.test.app;
+                    assert_eq!((app.queue_index, app.loading, app.stream_failures), (0, None, 0), "{what}");
+                    assert_eq!((app.cfg.last_track.as_ref().unwrap().id, app.cfg.last_position), (1, at), "{what}");
+                    assert_eq!((evening.requests(), evening.loads()), (vec![], vec![]), "{what}: it does not try by itself");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_song_waits_when_the_engine_finds_no_connection() {
+        for at in [0.0, 60.0] {
+            let mut evening = last_session(at);
+            evening.test.app.toggle_play();
+            evening.is_answered(1);
+            evening.test.app.net.know_stream(1);
+            evening.say(vec![AudioEv::Error { message: "Playback failed: nobody there".into(), is_lost: true }]);
+            assert_eq!((evening.now(), evening.message()), ((1, false, true, at), Some(GONE)));
+            assert!(!evening.test.app.net.knows_stream(1), "the address that did not work");
+        }
+    }
+
+    #[test]
+    fn play_goes_on_once_the_connection_is_back() {
+        for at in [0.0, 60.0] {
+            let mut evening = last_session(at);
+            evening.test.app.toggle_play();
+            evening.is_refused(true);
+            drop(evening.commands());
+            evening.test.events.send(Ev::Saved(Vec::new(), 0)).unwrap();
+            evening.test.frame(vec![]);
+            assert!(!evening.test.app.offline);
+            assert_eq!((evening.now(), evening.requests()), ((1, false, true, at), vec![]), "not by itself");
+            let since = evening.test.app.track_changed;
+            evening.test.app.toggle_play();
+            evening.is_answered(1);
+            assert_eq!((evening.requests(), evening.loads()), (vec![1], vec![(1, at, true)]));
+            evening.begins();
+            assert_eq!(evening.now(), (1, true, false, at));
+            assert!(evening.test.app.track_changed > since, "a listen of its own");
+        }
+    }
+
+    #[test]
+    fn a_last_song_that_cannot_be_had_is_skipped() {
+        for at in [0.0, 60.0] {
+            let mut evening = last_session(at);
+            evening.test.app.toggle_play();
+            evening.is_refused(false);
+            assert_eq!((evening.now(), evening.requests()), ((2, true, false, 0.0), vec![1, 2]));
+        }
+    }
+
+    #[test]
+    fn next_goes_to_a_downloaded_song() {
+        for at in [0.0, 60.0] {
+            for has_tried in [false, true] {
+                let mut evening = last_session(at);
+                evening.test.app.offline = true;
+                if has_tried {
+                    evening.test.app.toggle_play();
+                    evening.is_refused(true);
+                }
+                drop(evening.requests());
+                evening.test.app.advance(false);
+                assert_eq!((evening.now(), evening.requests(), evening.loads()), ((3, true, false, 0.0), vec![], vec![(3, 0.0, true)]));
+            }
+        }
+    }
+
+    #[test]
+    fn next_at_the_end_keeps_the_place_of_a_waiting_song() {
+        for has_tried in [false, true] {
+            let mut evening = begun(60.0, None);
+            if has_tried {
+                evening.test.app.toggle_play();
+                evening.is_refused(true);
+            }
+            drop(evening.requests());
+            let said = evening.message().map(str::to_owned);
+            evening.test.app.advance(false);
+            assert_eq!((evening.now(), evening.test.app.cfg.last_position), ((1, false, true, 60.0), 60.0), "tried: {has_tried}");
+            assert_eq!((evening.requests(), evening.message()), (vec![], said.as_deref()), "tried: {has_tried}");
+            evening.test.app.toggle_play();
+            assert_eq!((evening.now(), evening.requests()), ((1, true, false, 60.0), vec![1]), "tried: {has_tried}");
+        }
+    }
+
+    #[test]
+    fn previous_at_the_start_waits_at_the_start_of_the_song() {
+        type Before = fn(&mut Evening);
+        let befores: [(&str, Before); 3] = [
+            ("after the start", |_| ()),
+            ("while it loads", |evening| evening.test.app.toggle_play()),
+            ("after a try", |evening| {
+                evening.test.app.toggle_play();
+                evening.is_refused(true);
+            }),
+        ];
+        for (when, before) in befores {
+            for is_known in [false, true] {
+                let what = format!("{when}, known: {is_known}");
+                let mut evening = last_session(60.0);
+                before(&mut evening);
+                evening.test.app.offline = is_known;
+                drop(evening.requests());
+                evening.test.app.previous();
+                assert_eq!((evening.now(), evening.requests()), ((1, true, false, 0.0), vec![1]), "{what}");
+                evening.is_refused(true);
+                assert_eq!((evening.now(), evening.message()), ((1, false, true, 0.0), Some(GONE)), "{what}");
+                assert_eq!(evening.test.app.cfg.last_position, 0.0, "{what}");
+            }
+        }
+
+        // one that broke off is a new listen from its start
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.begins();
+        evening.breaks_off(100.0);
+        evening.is_refused(true);
+        let since = evening.test.app.track_changed;
+        evening.test.app.previous();
+        evening.begins();
+        assert!(evening.now() == (1, true, false, 0.0) && evening.test.app.track_changed > since);
+
+        // a song that is over makes way for a downloaded one, as before
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        evening.test.app.downloads.save(&test_app::song(3), &[0; 100]);
+        evening.test.app.stop_at_end();
+        evening.test.app.loading = None;
+        evening.test.app.offline = true;
+        evening.test.app.previous();
+        assert_eq!(evening.now(), (3, true, false, 0.0));
+    }
+
+    #[test]
+    fn a_song_picked_offline_goes_on_to_a_downloaded_one() {
+        type Pick = fn(&mut App);
+        let picks: [(&str, Pick); 2] = [
+            ("in a list", |app| app.play_tracks([1, 2, 3].map(test_app::song).into(), 0, None)),
+            ("in the queue", |app| app.queue_jump(0)),
+        ];
+        for (what, pick) in picks {
+            for at in [0.0, 60.0] {
+                let mut evening = last_session(at);
+                evening.test.app.offline = true;
+                pick(&mut evening.test.app);
+                assert_eq!((evening.now(), evening.loads()), ((3, true, false, 0.0), vec![(3, 0.0, true)]), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_downloaded_last_song_plays_at_its_place() {
+        for at in [0.0, 60.0] {
+            let mut evening = last_session(at);
+            evening.test.app.downloads.save(&test_app::song(1), &[0; 100]);
+            evening.test.app.offline = true;
+            evening.test.app.toggle_play();
+            assert_eq!((evening.now(), evening.requests(), evening.loads()), ((1, true, false, at), vec![], vec![(1, at, true)]));
+        }
+    }
+
+    #[test]
+    fn similar_songs_do_not_start_by_themselves() {
+        for at in [0.0, 60.0] {
+            let mut evening = begun(at, None);
+            assert_eq!(evening.test.app.radio_for, Some(1));
+            evening.test.events.send(Ev::Radio { track_id: 1, tracks: vec![test_app::song(8)] }).unwrap();
+            evening.test.frame(vec![]);
+            assert_eq!((list(&evening), evening.now(), evening.requests()), (vec![1, 8], (1, false, true, at), vec![]));
+        }
+    }
+
     #[test]
     fn songs_like_the_last_one_do_not_take_the_place_of_one_that_waits() {
         let mut evening = Evening::new(RepeatMode::Off, 1);
@@ -9390,6 +9624,16 @@ mod tests {
         evening.test.events.send(Ev::Radio { track_id: 1, tracks: vec![test_app::song(8)] }).unwrap();
         evening.test.frame(vec![]);
         assert_eq!((evening.now(), evening.test.app.queue.len()), ((1, false, true, 100.0), 2));
+    }
+
+    #[test]
+    fn a_waiting_song_is_not_started_from_a_known_address_while_offline() {
+        let mut evening = last_session(60.0);
+        evening.test.app.offline = true;
+        evening.test.app.net.know_stream(1);
+        evening.test.app.toggle_play();
+        assert_eq!((evening.now(), evening.requests()), ((1, true, false, 60.0), vec![1]));
+        assert!(!evening.test.app.net.knows_stream(1), "it would be answered without a connection");
     }
 
     #[test]
@@ -9784,6 +10028,85 @@ mod tests {
             press_key(&mut test, egui::Key::Escape, egui::Modifiers::NONE);
             assert!(!test.app.settings_open, "{name}: Esc does not close the settings");
         }
+    }
+
+    #[test]
+    fn a_renewal_that_names_no_user_keeps_the_id() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.app.cfg.user_id = Some(1);
+        let mut renewed = |user_id| {
+            test.events.send(Ev::Tokens(crate::tidal::Tokens { access_token: "new".into(), refresh_token: "new".into(), user_id, ..Default::default() })).unwrap();
+            test.app.handle_net_events();
+            (test.app.cfg.refresh_token.clone(), test.app.cfg.user_id)
+        };
+        assert_eq!(renewed(None), ("new".into(), Some(1)));
+        assert_eq!(renewed(Some(2)), ("new".into(), Some(2)));
+        test.app.logout();
+        assert!(test.app.cfg.user_id.is_none());
+    }
+
+    #[test]
+    fn a_late_renewal_does_not_sign_the_old_account_in_again() {
+        let tokens = |name: &str| crate::tidal::Tokens { access_token: name.into(), refresh_token: name.into(), user_id: Some(1), ..Default::default() };
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        let kept = |test: &mut test_app::TestApp, event| {
+            test.events.send(event).unwrap();
+            test.app.handle_net_events();
+            test.app.cfg.refresh_token.clone()
+        };
+        assert_eq!(kept(&mut test, Ev::Tokens(tokens("renewed"))), "renewed");
+        test.app.logout();
+        test.app.login_busy = true;
+        assert_eq!(kept(&mut test, Ev::Tokens(tokens("late"))), "");
+        test.app.device_code = Some(DeviceCode { user_code: "u".into(), uri: "https://link.example".into(), uri_complete: None });
+        assert_eq!(kept(&mut test, Ev::Tokens(tokens("late"))), "");
+        assert!(test.app.cfg.user_id.is_none());
+        assert_eq!(kept(&mut test, Ev::SignedIn(tokens("next"))), "next");
+    }
+
+    #[test]
+    fn signing_out_forgets_what_the_account_did() {
+        let rewind = || Box::new(crate::model::Rewind { year: 2026, ..Default::default() });
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.app.cfg.recent_searches = vec!["neon".into()];
+        test.app.open_rewind(None);
+        test.app.start_import("abc".into());
+        let job = test.app.import_job;
+        let import = || Ev::ImportStart { job, name: "Evening".into(), cover: None, tracks: Vec::new() };
+        for event in [Ev::Rewind(rewind()), import()] {
+            test.events.send(event).unwrap();
+        }
+        test.app.handle_net_events();
+        test.app.rewind_month = Some(6);
+        test.app.rewind_loading = true;
+        let page = || ArtistPage { artist: Artist { id: 9, ..Default::default() }, ..Default::default() };
+        test.app.artist_pages.insert(9, page(), 1);
+        test.app.search_query = "neon".into();
+        test.app.perform_search(true);
+        assert!(test.app.rewind.is_some() && test.app.import.as_ref().is_some_and(|state| state.loaded));
+
+        test.app.logout();
+        let is_forgotten = |app: &App| app.rewind.is_none() && app.rewind_month.is_none() && !app.rewind_loading && app.import.is_none() && app.home.is_empty() && app.artist_pages.get(&9).is_none() && app.results.is_none() && app.search_query.is_empty() && !app.search_loading;
+        assert!(is_forgotten(&test.app) && test.app.cfg.recent_searches.is_empty());
+        let found = || Ev::Search { query: "neon".into(), results: SearchResults::default() };
+        let opened = Ev::Open(Opened::Artist(Box::default()), true);
+        for event in [found(), opened, Ev::Home(vec![("Mixes".into(), Vec::new())]), Ev::Rewind(rewind()), import(), Ev::Artist(Box::new(page()))] {
+            test.events.send(event).unwrap();
+        }
+        test.app.handle_net_events();
+        assert!(is_forgotten(&test.app) && test.app.home_load == HomeLoad::Waiting);
+    }
+
+    #[test]
+    fn similar_songs_asked_for_before_signing_out_stay_away() {
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.begins();
+        evening.test.frame(vec![]);
+        assert_eq!(evening.test.app.radio_for, Some(1));
+        evening.test.app.logout();
+        evening.test.events.send(Ev::Radio { track_id: 1, tracks: vec![test_app::song(8)] }).unwrap();
+        evening.test.frame(vec![]);
+        assert_eq!(list(&evening), Vec::<u64>::new());
     }
 
     #[test]

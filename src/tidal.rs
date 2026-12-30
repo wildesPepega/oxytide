@@ -190,17 +190,22 @@ struct Auth {
     refresh: String,
     /// rt/connect refused a token that was new: it gets no more of them until the next sign-in.
     is_right_refused: bool,
+    /// Counts the sign-ins and sign-outs.
+    sign_in: u64,
 }
 
 /// Called with the new tokens after every successful refresh (so they can be saved).
 pub type TokenSink = Arc<dyn Fn(Tokens) + Send + Sync>;
 
 /// Cheap to clone: the copies share the HTTP connection pool and the sign-in, so requests can
-/// run side by side (a song starts while an artist page is still loading).
+/// run side by side (a song starts while an artist page is still loading). A copy asks nothing more once somebody
+/// has signed out or in with another one.
 #[derive(Clone)]
 pub struct TidalClient {
     http: reqwest::Client,
     auth: Arc<RwLock<Auth>>,
+    /// The one in `auth` that this copy belongs to.
+    sign_in: u64,
     /// Only one refresh at a time; the others wait for its result.
     refreshing: Arc<tokio::sync::Mutex<()>>,
     pub user_id: Option<u64>,
@@ -222,6 +227,7 @@ impl TidalClient {
         Ok(Self {
             http,
             auth: Arc::default(),
+            sign_in: 0,
             refreshing: Arc::default(),
             user_id: None,
             country_code,
@@ -266,6 +272,12 @@ impl TidalClient {
         self.auth.read().map_or_default(|a| a.access.clone())
     }
 
+    /// The access token for a request, unless the sign-in is another one by now.
+    fn token(&self) -> Result<String> {
+        let auth = self.auth.read().ok().filter(|auth| auth.sign_in == self.sign_in);
+        auth.map(|auth| auth.access.clone()).ok_or_else(|| anyhow!("signed out"))
+    }
+
     fn refresh_token(&self) -> String {
         self.auth.read().map_or_default(|a| a.refresh.clone())
     }
@@ -275,6 +287,8 @@ impl TidalClient {
             auth.access.clone_from(&tokens.access_token);
             auth.refresh.clone_from(&tokens.refresh_token);
             auth.is_right_refused = false;
+            auth.sign_in += 1;
+            self.sign_in = auth.sign_in;
         }
         if tokens.user_id.is_some() {
             self.user_id = tokens.user_id;
@@ -284,7 +298,8 @@ impl TidalClient {
     /// Forget the sign-in (every copy of the client).
     pub fn clear_tokens(&mut self) {
         if let Ok(mut auth) = self.auth.write() {
-            *auth = Auth::default();
+            *auth = Auth { sign_in: auth.sign_in + 1, ..Auth::default() };
+            self.sign_in = auth.sign_in;
         }
         self.own_changes.clear();
         self.user_id = None;
@@ -365,7 +380,8 @@ impl TidalClient {
     async fn renew(&mut self, stale: &str) -> Result<()> {
         let lock = self.refreshing.clone();
         let _turn = lock.lock().await;
-        if self.access() != stale && !self.access().is_empty() {
+        let now = self.token()?;
+        if now != stale && !now.is_empty() {
             return Ok(());
         }
         self.refresh().await.map(|_| ())
@@ -376,6 +392,8 @@ impl TidalClient {
         if refresh_token.is_empty() {
             return Err(anyhow!("no refresh token"));
         }
+        // (read before this, so that it is not the one of another sign-in)
+        self.token()?;
         let form = [
             ("client_id", CLIENT_ID),
             ("client_secret", CLIENT_SECRET),
@@ -392,10 +410,9 @@ impl TidalClient {
         let status = resp.status();
         let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
         if !status.is_success() {
-            // the refresh token itself was refused: only a new sign-in helps
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || (status == reqwest::StatusCode::BAD_REQUEST && body.contains("invalid_grant"))
-            {
+            // the refresh token itself was refused: only a new sign-in helps, unless there has been one meanwhile
+            let is_refused = status == reqwest::StatusCode::UNAUTHORIZED || (status == reqwest::StatusCode::BAD_REQUEST && body.contains("invalid_grant"));
+            if is_refused && self.token().is_ok() {
                 return Err(anyhow::Error::new(SessionExpired));
             }
             return Err(failed(status, format!("token refresh failed ({status}): {}", truncate(&body, 200))));
@@ -410,8 +427,9 @@ impl TidalClient {
             ..tokens
         };
         if let Ok(mut auth) = self.auth.write() {
-            // signed out while the refresh was under way: don't bring the old sign-in back
-            if auth.refresh.is_empty() {
+            // signed out while the refresh was under way: don't bring the old sign-in back, nor put it in place of
+            // the next one
+            if auth.sign_in != self.sign_in {
                 return Err(anyhow!("signed out"));
             }
             auth.access.clone_from(&merged.access_token);
@@ -447,9 +465,14 @@ impl TidalClient {
         struct Connect {
             url: String,
         }
+        // this copy is kept from one sign-in to the next
+        let now = self.auth.read().map_or(self.sign_in, |auth| auth.sign_in);
+        if self.sign_in != now {
+            (self.sign_in, self.user_id) = (now, None);
+        }
         let mut refreshed = false;
         loop {
-            let token = self.access();
+            let token = self.token()?;
             if token.is_empty() {
                 return Err(anyhow!("not signed in"));
             }
@@ -490,7 +513,7 @@ impl TidalClient {
     async fn get_value(&mut self, url: &str, query: &[(&str, &str)]) -> Result<Value> {
         let mut refreshed = false;
         loop {
-            let token = self.access();
+            let token = self.token()?;
             let mut req = self.http.get(self.address(url)).query(query);
             if url.contains("/v2/") {
                 req = req.header("x-tidal-client-version", CLIENT_VERSION);
@@ -544,7 +567,7 @@ impl TidalClient {
     ) -> Result<String> {
         let mut refreshed = false;
         loop {
-            let token = self.access();
+            let token = self.token()?;
             let mut req = self
                 .http
                 .request(method.clone(), self.address(url))
@@ -607,7 +630,7 @@ impl TidalClient {
         let cc = self.country_code.clone();
         let mut refreshed = false;
         loop {
-            let token = self.access();
+            let token = self.token()?;
             let resp = self
                 .http
                 .get(self.address(&format!("{API_URL}/playlists/{uuid}")))
@@ -655,7 +678,7 @@ impl TidalClient {
     async fn openapi(&mut self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value> {
         let mut refreshed = false;
         loop {
-            let token = self.access();
+            let token = self.token()?;
             let mut req = self
                 .http
                 .request(method.clone(), self.address(&format!("{OPENAPI_URL}{path}")))
@@ -2346,6 +2369,76 @@ mod waveform_tests {
     }
 
     #[test]
+    fn an_old_renewal_does_not_replace_a_new_sign_in() {
+        for (status, body) in [(200, r#"{"access_token":"late","refresh_token":"late"}"#), (400, "invalid_grant")] {
+            let (arrived, is_asked) = std::sync::mpsc::channel();
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            let gate = std::sync::Mutex::new(gate);
+            let (address, _) = serve(move |_| {
+                arrived.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv();
+                (status, body.into())
+            });
+            let mut client = client(&address);
+            let (sink, told) = std::sync::mpsc::channel();
+            client.on_tokens(Arc::new(move |tokens| drop(sink.send(tokens))));
+            let mut old = client.clone();
+            let renewal = std::thread::spawn(move || wait(old.refresh()));
+            is_asked.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            client.clear_tokens();
+            client.set_tokens(&Tokens { access_token: "next".into(), refresh_token: "next renewal".into(), ..Tokens::default() });
+            drop(open);
+            let error = renewal.join().unwrap().unwrap_err();
+            assert!(!is_session_expired(&error), "{status}: the new sign-in has not expired");
+            let now = client.current_tokens();
+            assert_eq!((now.access_token.as_str(), now.refresh_token.as_str()), ("next", "next renewal"), "{status}");
+            assert!(told.try_recv().is_err(), "{status}: the old one would be saved");
+        }
+    }
+
+    #[test]
+    fn no_request_goes_out_with_the_next_sign_in() {
+        type Ask = fn(&mut TidalClient) -> Result<()>;
+        let asks: [(&str, Ask); 3] = [
+            ("read", |client| wait(client.session_info()).map(drop)),
+            ("write", |client| wait(client.set_liked(7, true))),
+            ("openapi", |client| wait(client.openapi(reqwest::Method::GET, "/artworks/a", None)).map(drop)),
+        ];
+        for (what, ask) in asks {
+            let next: Arc<std::sync::Mutex<Option<TidalClient>>> = Arc::default();
+            let signs_in = next.clone();
+            // the next account signs in while the first request is under way
+            let (address, seen) = super::test_server::serve_whole(move |_| {
+                if let Some(mut client) = signs_in.lock().unwrap().take() {
+                    client.clear_tokens();
+                    client.set_tokens(&Tokens { access_token: "next".into(), refresh_token: "next renewal".into(), ..Tokens::default() });
+                }
+                (401, "{}".into())
+            });
+            let mut old = client(&address);
+            old.user_id = Some(1);
+            *next.lock().unwrap() = Some(old.clone());
+            assert!(!is_session_expired(&ask(&mut old).unwrap_err()), "{what}");
+            // the second request of something that takes several
+            assert!(ask(&mut old).is_err(), "{what}");
+            let seen = seen.lock().unwrap();
+            assert!(seen.len() == 1 && seen[0].contains("Bearer old"), "{what}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_renewed_by_another_copy_is_used() {
+        let (address, seen) = super::test_server::serve_whole(|line| (if line.contains("/token") { 200 } else { 401 }, r#"{"access_token":"new","refresh_token":"next"}"#.into()));
+        let mut one = client(&address);
+        let mut other = one.clone();
+        wait(one.renew("old")).unwrap();
+        wait(other.renew("old")).unwrap();
+        assert_eq!((seen.lock().unwrap().len(), other.access().as_str()), (1, "new"));
+        wait(other.renew("new")).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_429_and_a_403_are_refusals() {
         let url = format!("{API_URL}/tracks/7");
         for (status, name, body, refused) in [
@@ -2745,7 +2838,7 @@ mod playlist_tests {
         held.lock().unwrap().lag = usize::MAX;
         wait(client.remove_entries("p", &[entry("e1")], &[], &mut 0)).unwrap();
         assert_eq!(read(&mut client).0, ["e2"]);
-        client.clone().clear_tokens();
+        client.clear_tokens();
         assert_eq!(read(&mut client).0, ["e1", "e2"]);
     }
 
