@@ -48,6 +48,29 @@ impl App {
         };
         Some(message.to_owned())
     }
+
+    /// For the command line and the tray. The window may be out of sight, so the desktop is told as well.
+    pub(super) fn control_from_outside(&mut self, control: Control) {
+        let is_like = matches!(control, Control::Like);
+        let Some(message) = self.control(control) else { return };
+        let song = self.current.as_ref().filter(|_| is_like && self.user.is_some());
+        let about = song.map_or_default(|track| format!("{} – {}", track.title, track.artist_name()));
+        #[cfg(test)]
+        self.notified.push((message.clone(), about));
+        #[cfg(not(test))]
+        super::notify(&message, &about, Some("oxytide-control"));
+        self.toast(message);
+    }
+
+    /// In percent: "40" sets it, "+5" and "-5" change it.
+    pub(super) fn volume_command(&mut self, value: &str) {
+        let Ok(percent) = value.parse::<i32>() else {
+            log::warn!("not a volume: {value:?}");
+            return;
+        };
+        let from = if value.starts_with(['+', '-']) { self.cfg.volume } else { 0.0 };
+        self.set_volume(from + percent as f32 / 100.0);
+    }
 }
 
 #[cfg(test)]
@@ -55,10 +78,11 @@ mod tests {
     use eframe::egui::{pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton};
 
     use super::Control;
-    use crate::app::test_app::TestApp;
+    use crate::app::test_app::{song, TestApp};
     use crate::app::{Dialog, Loc, SettingsTab, View};
     use crate::config::RepeatMode;
-    use crate::net::Cmd;
+    use crate::net::{Cmd, Ev};
+    use crate::system::SysEvent;
     use crate::ui::icons;
 
     const CTRL: Modifiers = Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
@@ -357,6 +381,119 @@ mod tests {
             (test.app.settings_open, test.app.settings_tab) = (false, SettingsTab::Playback);
             test.frame(vec![]);
         }
+    }
+
+    fn notified(test: &mut TestApp) -> Vec<(String, String)> {
+        std::mem::take(&mut test.app.notified)
+    }
+
+    fn pair(title: &str, body: &str) -> (String, String) {
+        (title.to_owned(), body.to_owned())
+    }
+
+    #[test]
+    fn commands_like_shuffle_and_repeat_show_it_and_notify() {
+        let mut test = app();
+        let steps = [
+            ("like", "Added to your liked songs", "Song 2 – Artist 2"),
+            ("like", "Removed from your liked songs", "Song 2 – Artist 2"),
+            ("shuffle", "Shuffle on", ""),
+            ("shuffle", "Shuffle off", ""),
+            ("repeat", "Repeat: all", ""),
+            ("repeat", "Repeat: this track", ""),
+            ("repeat", "Repeat: off", ""),
+        ];
+        for (command, message, body) in steps {
+            test.app.ipc_message(command);
+            assert_eq!((notified(&mut test), said(&test)), (vec![pair(message, body)], Some(message)), "{command}");
+        }
+        assert_eq!(likes_sent(&mut test), [(2, true), (2, false)]);
+        assert_eq!((test.app.cfg.shuffle, test.app.cfg.repeat), (false, RepeatMode::Off));
+    }
+
+    #[test]
+    fn a_like_from_outside_without_a_song_notifies_that_nothing_is_playing() {
+        let without: [fn(&mut TestApp); 2] = [|test| test.app.current = None, |test| test.app.user = None];
+        for leave_out in without {
+            let mut test = app();
+            leave_out(&mut test);
+            test.app.ipc_message("like");
+            assert_eq!(said(&test), Some("Nothing is playing"));
+            assert_eq!(notified(&mut test), [pair("Nothing is playing", "")]);
+            assert_eq!((test.app.liked_ids.len(), likes_sent(&mut test)), (0, vec![]));
+        }
+    }
+
+    #[test]
+    fn commands_change_the_volume_without_a_word() {
+        let mut test = app();
+        test.app.cfg.volume = 0.8;
+        let steps = [("mute", 0), ("mute", 80), ("volume 40", 40), ("volume +5", 45), ("volume -5", 40), ("volume 999", 100), ("volume +5", 100), ("volume -999", 0), ("volume -5", 0), ("volume +5", 5), ("volume 0", 0), ("volume 100", 100)];
+        for (command, percent) in steps {
+            test.app.ipc_message(command);
+            assert_eq!((test.app.cfg.volume * 100.0).round() as i32, percent, "{command}");
+        }
+        for command in ["volume abc", "volume ", "volume 5.5", "volume +"] {
+            test.app.ipc_message(command);
+            assert_eq!(test.app.cfg.volume, 1.0, "{command}");
+        }
+        assert_eq!((notified(&mut test), said(&test)), (vec![], None));
+    }
+
+    /// Paused in the tray, the next frame can be two seconds away.
+    #[test]
+    fn a_command_is_told_to_the_desktop_at_once() {
+        let mut test = app();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        test.app.link_rx = receiver;
+        for command in ["volume 40", "shuffle"] {
+            sender.send(command.to_owned()).unwrap();
+        }
+        test.frame(vec![]);
+        let told = test.app.system.controls().unwrap();
+        assert_eq!((told.volume, told.shuffle), (0.4, true));
+    }
+
+    #[test]
+    fn the_like_of_the_tray_menu_does_what_the_command_does() {
+        let mut test = app();
+        test.app.system.ask(SysEvent::Like);
+        test.frame(vec![]);
+        assert_eq!(likes_sent(&mut test), [(2, true)]);
+        assert_eq!(notified(&mut test), [pair("Added to your liked songs", "Song 2 – Artist 2")]);
+        assert_eq!(said(&test), Some("Added to your liked songs"));
+    }
+
+    #[test]
+    fn the_tray_knows_whether_the_song_is_liked() {
+        let mut test = app();
+        let steps: [fn(&mut TestApp); 4] = [
+            |test| test.app.set_liked(2, true),
+            |test| test.app.user = None,
+            |test| test.app.user = Some(crate::app::User { name: "Alex".into(), country: "US".into() }),
+            |test| test.app.current = None,
+        ];
+        for step in steps {
+            step(&mut test);
+            test.frame(vec![]);
+        }
+        assert_eq!(test.app.system.likes, [Some(false), Some(true), None, Some(true), None]);
+    }
+
+    #[test]
+    fn the_api_tells_which_songs_are_liked() {
+        let mut test = app();
+        let liked = |test: &TestApp| {
+            let songs = test.app.overlay_song().unwrap();
+            (songs.now.liked, songs.next.map(|next| next.liked))
+        };
+        assert_eq!(liked(&test), (false, Some(false)));
+        test.app.set_liked(2, true);
+        assert_eq!(liked(&test), (true, Some(false)), "a heart changed by hand");
+        let list = Ev::PlaylistTracks { uuid: "liked".into(), tracks: vec![song(3)], stamp: None, whole: true, missing: Vec::new(), asked: u64::MAX };
+        test.events.send(list).unwrap();
+        test.frame(vec![]);
+        assert_eq!(liked(&test), (false, Some(true)), "the list from TIDAL");
     }
 
     #[test]

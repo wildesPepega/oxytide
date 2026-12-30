@@ -157,18 +157,65 @@ pub fn forward(message: &str) -> bool {
     imp::forward(&message)
 }
 
-/// The IPC command of a command-line flag.
-pub fn command_of(arg: &str) -> Option<&'static str> {
-    Some(match arg {
-        "--show" => "show",
-        "--play-pause" => "play-pause",
-        "--next" => "next",
-        "--previous" => "previous",
-        "--quit" => "quit",
-        _ => return None,
-    })
+/// The message of the first flag that is a command, or what is wrong with that flag.
+pub fn command_of(args: &[String]) -> Result<Option<String>, String> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let message = match arg.as_str() {
+            "--show" | "--play-pause" | "--next" | "--previous" | "--quit" | "--like" | "--shuffle" | "--repeat" | "--mute" => arg[2..].to_owned(),
+            "--volume" => match args.next().filter(|value| value.parse::<i32>().is_ok()) {
+                Some(value) => format!("volume {value}"),
+                None => return Err("--volume needs a whole number of percent, like 40, +5 or -5".into()),
+            },
+            _ => continue,
+        };
+        return Ok(Some(message));
+    }
+    Ok(None)
 }
 
 pub fn listen() -> Receiver<String> {
     imp::listen()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_of;
+
+    fn of(args: &[&str]) -> Result<Option<String>, String> {
+        command_of(&args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>())
+    }
+
+    fn sends(message: &str) -> Result<Option<String>, String> {
+        Ok(Some(message.to_owned()))
+    }
+
+    #[test]
+    fn each_flag_has_its_message() {
+        for flag in ["show", "play-pause", "next", "previous", "quit", "like", "shuffle", "repeat", "mute"] {
+            assert_eq!(of(&[&format!("--{flag}")]), sends(flag));
+        }
+        assert_eq!(of(&["--delay-start", "5", "--like", "--next"]), sends("like"), "the first one counts");
+        for args in [&[][..], &["tidal://track/1"], &["--register"], &["40"]] {
+            assert_eq!(of(args), Ok(None), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_volume_goes_as_it_was_written() {
+        for value in ["40", "+5", "-5", "0", "100", "999", "-999"] {
+            assert_eq!(of(&["--volume", value]), sends(&format!("volume {value}")));
+        }
+        assert_eq!(of(&["--volume", "40", "--like"]), sends("volume 40"));
+        assert_eq!(of(&["--delay-start", "5", "--volume", "+5"]), sends("volume +5"));
+    }
+
+    #[test]
+    fn a_volume_without_a_whole_number_is_an_error() {
+        let wrong: [&[&str]; 6] = [&["--volume"], &["--volume", "abc"], &["--volume", "5.5"], &["--volume", "+"], &["--volume", ""], &["--volume", "--like"]];
+        for args in wrong {
+            let said = of(args).expect_err(&format!("{args:?}"));
+            assert!(said.starts_with("--volume needs a whole number"), "{said}");
+        }
+    }
 }

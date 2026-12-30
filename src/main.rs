@@ -107,8 +107,14 @@ fn main() -> eframe::Result<()> {
 
     // `oxytide <spotify/tidal link>`: hand over to a running instance if there is one.
     let link_arg = std::env::args().skip(1).find(|a| link::parse(a).is_some());
-    // `--show`, `--play-pause`, `--next`, `--previous`, `--quit` (the launcher's actions)
-    let command = std::env::args().skip(1).find_map(|a| ipc::command_of(&a));
+    // `--play-pause`, `--like`, `--volume 40` and so on, for the launcher and for keys of the desktop
+    let command = match ipc::command_of(&args) {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
     // screenshot runs (debug builds) stay out of a running instance's way
     let screenshot = cfg!(debug_assertions)
         && (std::env::var_os("OXYTIDE_SHOT").is_some() || std::env::var_os("OXYTIDE_DEMO").is_some());
@@ -118,12 +124,12 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if !screenshot {
-        let message = command.map(str::to_string).or_else(|| link_arg.clone()).unwrap_or_else(|| "focus".into());
+        let message = command.clone().or_else(|| link_arg.clone()).unwrap_or_else(|| "focus".into());
         if ipc::forward(&message) {
             return Ok(());
         }
         if command.is_some_and(|c| c != "show") {
-            // nothing runs that could play, skip or end
+            // nothing runs that could play, like or end
             return Ok(());
         }
         #[cfg(windows)]

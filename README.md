@@ -119,10 +119,20 @@ The keys work anywhere in the window, except while you type in a field.
 | `oxytide <link>` | Open a TIDAL, Spotify or YouTube link (in the running instance, if there is one) |
 | `oxytide --show` | Show the window of the running instance (or start) |
 | `oxytide --play-pause`, `--next`, `--previous` | Control the running instance |
+| `oxytide --like` | Like the current song, or take the like back |
+| `oxytide --shuffle`, `--repeat` | Shuffle on or off, or the next repeat mode |
+| `oxytide --mute` | Mute on or off |
+| `oxytide --volume 40`, `--volume +5`, `--volume -5` | Set the volume in percent, or change it |
 | `oxytide --quit` | End the running instance |
 | `oxytide --register` | Linux: add the menu entry and icon |
 | `oxytide --no-install` | Windows: run from where the file is |
 | `oxytide --uninstall` | Windows: remove the installed copy and its entries (settings and downloads stay) |
+
+`--play-pause`, `--like` and the other controls go to the running Oxytide. When none is running, they do nothing. On Linux, `--like`, `--shuffle` and `--repeat` also send a desktop notification, so you can see what happened from another workspace. Bind a command to a key of your desktop to use it from anywhere, for example in Sway or i3:
+
+```
+bindsym $mod+Shift+l exec oxytide --like
+```
 
 `RUST_LOG` sets how much is logged (default `warn,oxytide=info`).
 

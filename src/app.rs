@@ -170,7 +170,7 @@ fn song_page(track: &Track) -> String {
 }
 
 /// A track as the overlay API describes it.
-fn overlay_brief(t: &Track) -> crate::overlay::Brief {
+fn overlay_brief(t: &Track, liked: &HashSet<u64>) -> crate::overlay::Brief {
     crate::overlay::Brief {
         id: t.id,
         title: t.title.clone(),
@@ -180,6 +180,7 @@ fn overlay_brief(t: &Track) -> crate::overlay::Brief {
         cover: t.cover_url(COVER_NOW).unwrap_or_default(),
         duration: f64::from(t.duration),
         url: song_page(t),
+        liked: liked.contains(&t.id),
     }
 }
 
@@ -712,6 +713,9 @@ pub struct App {
     toast: Option<(String, Instant)>,
     /// What the button in the message takes back.
     toast_undoes: Option<Undo>,
+    /// What would have gone to the desktop as notifications.
+    #[cfg(test)]
+    notified: Vec<(String, String)>,
     /// The last change of a playlist, until another one is sent.
     playlist_step: Option<PlaylistStep>,
     /// Of the open list.
@@ -1025,6 +1029,8 @@ impl App {
             wall_tried: HashSet::new(),
             toast: None,
             toast_undoes: None,
+            #[cfg(test)]
+            notified: Vec::new(),
             playlist_step: None,
             selection: None,
             selects_all: false,
@@ -2901,7 +2907,14 @@ impl App {
             "next" => self.advance(false),
             "previous" => self.previous(),
             "quit" => self.quit(),
+            "like" => self.control_from_outside(controls::Control::Like),
+            "shuffle" => self.control_from_outside(controls::Control::Shuffle),
+            "repeat" => self.control_from_outside(controls::Control::Repeat),
+            "mute" => self.toggle_mute(),
             _ => {
+                if let Some(value) = text.strip_prefix("volume ") {
+                    return self.volume_command(value);
+                }
                 if let Some(token) = text.strip_prefix("activate ") {
                     #[cfg(target_os = "linux")]
                     if crate::activation::valid_token(token) {
@@ -3288,13 +3301,18 @@ impl App {
         };
         self.overlay.apply(features.any(), self.cfg.overlay_port, self.cfg.overlay_lan);
         self.overlay.set_features(features);
-        let song = self.current.as_ref().map(|t| crate::overlay::Song {
-            now: overlay_brief(t),
-            next: self.peek_next().and_then(|(i, _)| self.queue.get(i)).map(overlay_brief),
-        });
+        let song = self.overlay_song();
         let place = self.heard_position();
         let speed = self.mixing.speed(place);
         self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed);
+    }
+
+    fn overlay_song(&self) -> Option<crate::overlay::Song> {
+        let brief = |t| overlay_brief(t, &self.liked_ids);
+        self.current.as_ref().map(|t| crate::overlay::Song {
+            now: brief(t),
+            next: self.peek_next().and_then(|(i, _)| self.queue.get(i)).map(brief),
+        })
     }
 
     fn start_update_install(&mut self) {
@@ -3327,6 +3345,7 @@ impl App {
                 SysEvent::Toggle => self.toggle_play(),
                 SysEvent::Next => self.advance(false),
                 SysEvent::Previous => self.previous(),
+                SysEvent::Like => self.control_from_outside(controls::Control::Like),
                 SysEvent::SeekBy(secs) => self.seek_by(secs),
                 SysEvent::SeekTo(pos) => {
                     if self.current.is_some() && !self.finished && self.duration > 0.0 {
@@ -3380,6 +3399,8 @@ impl App {
             self.discord.send(DiscordCmd::Settled { position: self.position });
         }
         self.system.set_controls(Controls { volume: self.cfg.volume, shuffle: self.shuffle_on(), repeat: self.repeat_mode() });
+        let song = self.current.as_ref().filter(|_| self.user.is_some());
+        self.system.set_like(song.map(|track| self.liked_ids.contains(&track.id)));
     }
 
     fn show_window(&mut self) {
@@ -3435,7 +3456,7 @@ impl App {
                 // no icon to come back through: say once how to get the window back
                 self.cfg.no_tray_noted = true;
                 self.touch();
-                notify("Oxytide keeps playing", "There is no tray icon on this desktop. Start Oxytide again to open its window; the media controls work as before.");
+                notify("Oxytide keeps playing", "There is no tray icon on this desktop. Start Oxytide again to open its window; the media controls work as before.", None);
             }
             self.hide_window();
         } else {
@@ -3624,15 +3645,16 @@ impl App {
         self.jam_follow();
         self.tell_silence();
         self.handle_scrobbling();
+        // before the desktop and the API are told, or they hear of a command a frame later
+        while let Ok(text) = self.link_rx.try_recv() {
+            self.ipc_message(&text);
+        }
         self.handle_system();
         self.handle_updates();
         self.handle_overlay();
         self.handle_downloads();
         self.keep_queue_going();
         self.refresh_preload();
-        while let Ok(text) = self.link_rx.try_recv() {
-            self.ipc_message(&text);
-        }
         if crate::wake::quit_requested() && !self.quitting {
             self.quit();
         }
@@ -6443,14 +6465,18 @@ struct TrackCtx<'a> {
     rows: Rows,
 }
 
-/// A desktop notification (Linux: `notify-send`, its arguments one by one).
-fn notify(title: &str, body: &str) {
+/// A desktop notification (Linux: `notify-send`, its arguments one by one). One with a `slot` takes the place of
+/// the last one in that slot, where the desktop can do that.
+fn notify(title: &str, body: &str, slot: Option<&str>) {
     #[cfg(target_os = "linux")]
     {
         let (title, body) = (title.to_string(), body.to_string());
+        let hint = slot.map(|slot| format!("--hint=string:x-canonical-private-synchronous:{slot}"));
         let _ = std::thread::Builder::new().name("oxytide-notify".into()).spawn(move || {
             let _ = std::process::Command::new("notify-send")
-                .args(["--app-name=Oxytide", "--icon=oxytide", "--", &title, &body])
+                .args(["--app-name=Oxytide", "--icon=oxytide"])
+                .args(hint)
+                .args(["--", &title, &body])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -6458,7 +6484,7 @@ fn notify(title: &str, body: &str) {
         });
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (title, body);
+    let _ = (title, body, slot);
 }
 
 /// The entries of an open playlist, for a change of it. Empty if not all of them are known by id.
