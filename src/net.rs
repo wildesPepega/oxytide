@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -428,7 +429,7 @@ pub struct Net {
     rt: Runtime,
 }
 
-/// The changes of playlists that are asked for and not made yet.
+/// The changes of the account that are asked for and not made yet.
 #[derive(Default)]
 struct Waits {
     count: usize,
@@ -459,13 +460,10 @@ impl Cmd {
         self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSongs { .. } | Self::Logout)
     }
 
-    /// Changes something in the account: answers asked for before it may no longer hold.
+    /// Changes something in the account: answers asked for before it may no longer hold, and the app waits for it
+    /// before it ends.
     fn is_change(&self) -> bool {
         self.changed_playlist().is_some() || matches!(self, Self::SetLiked { .. } | Self::SetSaved { .. } | Self::CreatePlaylist { .. } | Self::ImportCreate { .. })
-    }
-
-    fn changes_playlists(&self) -> bool {
-        self.changed_playlist().is_some() || matches!(self, Self::CreatePlaylist { .. } | Self::ImportCreate { .. })
     }
 
     /// The playlist that this changes, unless it makes a new one.
@@ -575,7 +573,7 @@ impl Net {
             (_, cmd) => cmd,
         };
         let (is_numbered, is_logout) = (cmd.is_numbered(), matches!(cmd, Cmd::Logout));
-        let waiting = self.waiting.as_ref().filter(|_| cmd.changes_playlists());
+        let waiting = self.waiting.as_ref().filter(|_| cmd.is_change());
         if let Some(waiting) = waiting {
             waiting.send_modify(|waits| waits.count += 1);
         }
@@ -606,7 +604,7 @@ impl Net {
         self.waiting.as_ref().is_some_and(|waiting| waiting.borrow().count > 0)
     }
 
-    /// The app ends: waits once until TIDAL has the changes of playlists. Lists are no longer read after them.
+    /// The app ends: waits once until TIDAL has the changes of the account. Lists are no longer read after them.
     pub fn finish_changes(&self, at_most: Duration) {
         let Some(waiting) = self.waiting.as_ref().filter(|_| self.has_changes()) else { return };
         if waiting.borrow().is_closing {
@@ -616,7 +614,7 @@ impl Net {
         let mut waits = waiting.subscribe();
         let made = self.rt.block_on(async { tokio::time::timeout(at_most, waits.wait_for(|waits| waits.count == 0)).await.is_ok() });
         if !made {
-            log::warn!("the app ends before all changes of playlists are made");
+            log::warn!("the app ends before TIDAL has all changes");
         }
     }
 
@@ -636,6 +634,7 @@ async fn worker(
 ) {
     let mut import_job = 0u64;
     let mut number = 0u64;
+    let mut waits = waiting.subscribe();
     let reads = Arc::new(Semaphore::new(PARALLEL_READS));
     let images = Arc::new(Semaphore::new(PARALLEL_IMAGES));
     let right = StreamingRight::spawn(client.clone(), ev.clone());
@@ -651,7 +650,7 @@ async fn worker(
     };
     while let Some(cmd) = rx.recv().await {
         number += u64::from(cmd.is_numbered());
-        let wait = cmd.changes_playlists().then(|| Wait(waiting.clone()));
+        let wait = cmd.is_change().then(|| Wait(waiting.clone()));
         // Reads that only fetch something run side by side on a copy of the client (it shares
         // the sign-in), so starting a song never waits for a slow artist page or an import.
         // Edits stay in this loop, one after the other, in the order they were made. Those of
@@ -782,13 +781,15 @@ async fn worker(
                 if let Err(e) = result {
                     let _ = ev.send(Ev::LikeFailed { track_id, liked, number });
                     send_error(&ev, &e);
+                    drop(wait);
                     // resync the liked list so the hearts show the real state
                     if let Some(id) = client.user_id {
-                        match client.favorite_tracks(id).await {
-                            Ok((list, stamp)) => send_tracks(&ev, "liked".into(), list, Some(stamp), number, &signed_out),
-                            Err(_) => {
+                        match unless_closing(&mut waits, client.favorite_tracks(id)).await {
+                            Some(Ok((list, stamp))) => send_tracks(&ev, "liked".into(), list, Some(stamp), number, &signed_out),
+                            Some(Err(_)) => {
                                 let _ = ev.send(Ev::LikedUnknown);
                             }
+                            None => {}
                         }
                     }
                 }
@@ -804,11 +805,13 @@ async fn worker(
                     }
                     Err(e) => {
                         send_error(&ev, &e);
-                        match client.saved(kind).await {
-                            Ok(all) => send_saved(&ev, vec![(kind, all)], number, &signed_out),
-                            Err(_) => {
+                        drop(wait);
+                        match unless_closing(&mut waits, client.saved(kind)).await {
+                            Some(Ok(all)) => send_saved(&ev, vec![(kind, all)], number, &signed_out),
+                            Some(Err(_)) => {
                                 let _ = ev.send(Ev::SavedUnknown);
                             }
+                            None => {}
                         }
                     }
                 }
@@ -883,6 +886,16 @@ async fn worker(
             }
 
         }
+    }
+}
+
+/// Reads a list again after a change that failed. Nobody needs it when the app ends, and the changes behind it would
+/// have to wait.
+async fn unless_closing<T>(waits: &mut watch::Receiver<Waits>, reading: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = waits.wait_for(|waits| waits.is_closing) => None,
+        list = reading => Some(list),
     }
 }
 
@@ -3015,6 +3028,87 @@ pub(crate) mod change_tests {
         assert!(net.send(Cmd::ImportCreate { title: "Evening".into(), songs: plain([1, 2]) }));
         closes(&net, Duration::from_secs(3));
         assert_eq!(writes(&seen), ["POST 1,2 SKIP"]);
+    }
+
+    /// TIDAL that takes its time for each change. What it has taken: the first lines of the requests.
+    fn takes_changes(status: impl Fn(usize) -> u16 + Send + Sync + 'static) -> (String, Seen) {
+        let taken = Seen::default();
+        let list = taken.clone();
+        let (address, _) = serve(move |line| {
+            if line.starts_with("GET ") {
+                std::thread::sleep(Duration::from_secs(4));
+                return (200, page(&[1], 0, 100));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let mut taken = list.lock().unwrap();
+            taken.push(line.split([' ', '?']).take(2).collect::<Vec<_>>().join(" "));
+            (status(taken.len()), "{}".into())
+        });
+        (address, taken)
+    }
+
+    #[test]
+    fn closing_waits_for_a_like() {
+        let (address, taken) = takes_changes(|_| 200);
+        let net = net_at(&address);
+        for (track_id, liked) in [(7, true), (8, false), (9, true)] {
+            assert!(net.send(Cmd::SetLiked { track_id, liked }));
+        }
+        assert!(closes(&net, Duration::from_secs(3)) < Duration::from_secs(2));
+        let tracks = "/v1/users/1/favorites/tracks";
+        assert_eq!(*taken.lock().unwrap(), [format!("POST {tracks}"), format!("DELETE {tracks}/8"), format!("POST {tracks}")]);
+        assert!(closes(&net, Duration::from_secs(3)) < Duration::from_millis(100), "nothing waits");
+    }
+
+    #[test]
+    fn closing_waits_for_a_saved_album() {
+        let (address, taken) = takes_changes(|_| 200);
+        let net = net_at(&address);
+        for (uuid, is_saved) in [("album:7", true), ("album:8", false), ("mix:m", true)] {
+            assert!(net.send(set_saved(uuid, is_saved)));
+        }
+        assert!(closes(&net, Duration::from_secs(3)) < Duration::from_secs(2));
+        assert_eq!(*taken.lock().unwrap(), ["POST /v1/users/1/favorites/albums", "DELETE /v1/users/1/favorites/albums/8", "PUT /v2/favorites/mixes/add"]);
+    }
+
+    #[test]
+    fn reading_the_likes_again_is_not_waited_for() {
+        let like = |track_id| Cmd::SetLiked { track_id, liked: true };
+        for changes in [[like(7), like(8)], [set_saved("album:7", true), set_saved("album:8", true)]] {
+            // the second one is behind the reading that follows the first
+            let (address, taken) = takes_changes(|n| if n == 1 { 500 } else { 200 });
+            let net = net_at(&address);
+            for change in changes {
+                assert!(net.send(change));
+            }
+            let took = closes(&net, Duration::from_secs(3));
+            assert_eq!(taken.lock().unwrap().len(), 2);
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        }
+        // while the list is read, nothing is left to wait for
+        for change in [like(7), set_saved("album:7", true)] {
+            let (address, _) = takes_changes(|_| 500);
+            let net = net_at(&address);
+            assert!(net.send(change));
+            assert!(std::iter::from_fn(|| net.rx.recv_timeout(Duration::from_secs(5)).ok()).any(|event| matches!(event, Ev::Error(_))));
+            let began = Instant::now();
+            while net.has_changes() {
+                assert!(began.elapsed() < Duration::from_secs(1), "a list is only read");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn closing_without_a_connection_waits_for_no_like() {
+        // nothing listens there
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let net = net_at(&format!("http://{closed}"));
+        for track_id in 1..=3 {
+            assert!(net.send(Cmd::SetLiked { track_id, liked: true }));
+        }
+        assert!(closes(&net, Duration::from_secs(3)) < Duration::from_secs(1));
+        assert!(!net.has_changes());
     }
 
     #[test]
