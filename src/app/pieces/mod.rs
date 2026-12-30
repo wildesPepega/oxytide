@@ -794,7 +794,7 @@ impl App {
         let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
         self.leave_selection(list.as_deref());
         let grows = std::mem::take(&mut self.page_grows);
-        let kept = self.refresh.take_scroll(list.as_deref()).or_else(|| self.shrink.after_growth(id, grows, page.height()));
+        let kept = self.refresh.take_scroll(list.as_deref(), grows).or_else(|| self.shrink.after_growth(id, grows, page.height()));
         if let Some(offset) = kept.or_else(|| self.shrink.end_of(id, page.height())) {
             area = area.vertical_scroll_offset(offset);
         }

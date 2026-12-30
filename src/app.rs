@@ -4757,6 +4757,10 @@ impl App {
             loading: cached.is_none(),
             tracks: cached.unwrap_or_default().into(),
         });
+        // songs that are still to come may be the picked ones
+        if !self.open_playlist.as_ref().is_some_and(|open| open.loading) {
+            self.selection_follows();
+        }
         self.request_collection(&pl.uuid);
     }
 
@@ -6675,6 +6679,11 @@ fn track_row(
     resp
 }
 
+/// Else a click on an artist is one on the row: it picks the song.
+fn opens_artists(ui: &egui::Ui, ctx: &TrackCtx) -> bool {
+    ctx.is_picked.is_none() && !ui.input(|input| input.modifiers.shift || input.modifiers.command)
+}
+
 /// The artist beside the title, and the length, in a row with `rows = "covers"`.
 const COVER_ROW_SMALL: f32 = 14.5;
 
@@ -6719,7 +6728,7 @@ fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
     child.spacing_mut().interact_size.y = area.height();
-    artist_links(&mut child, &artists, true, ctx.is_picked.is_none(), small)
+    artist_links(&mut child, &artists, true, opens_artists(ui, ctx), small)
 }
 
 /// What lies left of the heart with `rows = "text"`: the number, the cover, the title above the artist, and the
@@ -6790,7 +6799,7 @@ fn text_row(
     child.add(egui::Label::new(title).truncate());
     let (artists, small) = (track.artist_list(), |_: &egui::Ui, name: &str| RichText::new(name).size(12.5).color(l.text_dim));
     let top = child.cursor().top();
-    let artist = artist_links(&mut child, &artists, false, ctx.is_picked.is_none(), small);
+    let artist = artist_links(&mut child, &artists, false, opens_artists(ui, ctx), small);
     if let Some(notes) = ctx.notes {
         let (after, middle) = (text_left + links_width(ui, &artists, small), (top + child.min_rect().bottom()) / 2.0);
         between_rows::paint_numbers(ui, row.id.with("numbers"), notes, track, [after, title_right], middle, 12.5);

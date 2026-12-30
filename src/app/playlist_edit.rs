@@ -232,6 +232,7 @@ impl App {
             // songs that are still to come come with what goes back
             if !open.loading || !page.is_empty() {
                 open.tracks = Arc::new(step.change.undone(&page));
+                self.keep_place(&page);
             }
         }
         true

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::playlist_edit::Undo;
+use super::selection::RowKey;
 use super::{list_rows, App, ListSort, Sight, LIKED_UUID};
 use crate::model::{Brake, Entry, LikedStamp, Playlist, Track};
 use crate::net::Cmd;
@@ -336,12 +337,13 @@ impl Refresh {
         }
     }
 
-    /// The offset that keeps the rows of the open list where they are, once after they have changed.
-    pub fn take_scroll(&mut self, open: Option<&str>) -> Option<f32> {
+    /// The offset that keeps the rows of the open list where they are, once after they have changed. The page has grown
+    /// by `grows` above them.
+    pub fn take_scroll(&mut self, open: Option<&str>, grows: f32) -> Option<f32> {
         let shift = std::mem::take(&mut self.shift);
         // another page is drawn: the list keeps its offset, whatever its songs are when it is opened again
         self.seen.take_if(|seen| Some(seen.uuid.as_str()) != open);
-        self.seen.as_ref().filter(|_| shift != 0.0).map(|seen| seen.offset + shift)
+        self.seen.as_ref().filter(|_| shift != 0.0).map(|seen| (seen.offset + shift + grows).max(0.0))
     }
 
     pub fn scrolled_to(&mut self, open: Option<&str>, offset: f32) {
@@ -353,19 +355,21 @@ impl Refresh {
     /// Takes in where the new songs of an open list have moved the rows that are seen.
     pub fn keep_place(&mut self, uuid: &str, old: &[Track], new: &[Track], filter: &str, sort: ListSort) {
         let Some(seen) = self.seen.as_mut().filter(|seen| seen.uuid == uuid) else { return };
+        // a cache of an older version has no ids
+        let has_ids = old.iter().chain(new).all(|track| track.item_id.is_some());
         // a song can be in a list more than once
         let keys = |tracks: &[Track], rows: &[usize]| {
-            let mut count: HashMap<u64, u32> = HashMap::new();
-            let mut key = |id| {
-                let nth = count.entry(id).or_default();
+            let mut count: HashMap<u64, usize> = HashMap::new();
+            let mut key = |track: &Track| {
+                let nth = count.entry(track.id).or_default();
                 *nth += 1;
-                (id, *nth)
+                if has_ids { RowKey::of(track, *nth) } else { RowKey::Copy { track_id: track.id, nth: *nth } }
             };
-            rows.iter().map(|&i| key(tracks[i].id)).collect::<Vec<_>>()
+            rows.iter().map(|&i| key(&tracks[i])).collect::<Vec<_>>()
         };
         let before = keys(old, &list_rows(old, filter, sort));
         let after = keys(new, &list_rows(new, filter, sort));
-        let after: HashMap<(u64, u32), usize> = after.into_iter().enumerate().map(|(row, key)| (key, row)).collect();
+        let after: HashMap<RowKey, usize> = after.into_iter().enumerate().map(|(row, key)| (key, row)).collect();
         let stays = before.iter().enumerate().skip(seen.row).find_map(|(was, key)| Some((was, *after.get(key)?)));
         if let Some((was, is)) = stays {
             self.shift += (is as f32 - was as f32) * seen.pitch;
@@ -375,6 +379,13 @@ impl Refresh {
 }
 
 impl App {
+    /// The songs of the open list were `before`.
+    pub(super) fn keep_place(&mut self, before: &[Track]) {
+        if let Some(open) = &self.open_playlist {
+            self.refresh.keep_place(&open.uuid, before, &open.tracks, &self.list_filter, self.list_sort);
+        }
+    }
+
     /// A removal made here that TIDAL has taken: saved songs and the cache follow at once.
     pub(super) fn removed_here(&mut self, uuid: &str, entries: Vec<Entry>) {
         // liked again meanwhile

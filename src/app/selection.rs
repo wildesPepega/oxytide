@@ -14,7 +14,7 @@ use crate::ui::{self, action_button, action_button_size, icons, pointer_on_hover
 
 /// Of an [`action_button`].
 const LINE: f32 = 36.0;
-const GAP: f32 = 8.0;
+const GAP: f32 = 4.0;
 /// Between the bar and the first row.
 const BELOW: f32 = 6.0;
 const TEXT: f32 = 14.0;
@@ -143,7 +143,7 @@ impl Bar {
         let for_actions: f32 = sizes.iter().map(|(_, size)| size + GAP).sum();
         let line = |n: usize, left: f32, size: f32| Rect::from_min_size(top_left + vec2(left, n as f32 * (LINE + BELOW)), vec2(size, LINE));
         let close = line(0, (width - LINE).max(0.0), LINE);
-        let fits = for_count + GAP + for_actions + LINE <= width;
+        let fits = for_count + for_actions + LINE <= width;
         let (mut n, mut left) = if fits { (0, width - LINE - for_actions) } else { (1, 0.0) };
         let mut actions = Vec::with_capacity(sizes.len());
         for (action, size) in sizes {
@@ -272,6 +272,8 @@ impl App {
     pub(super) fn toggle_selection(&mut self, ui: &Ui, head: f32) {
         if !self.end_selection() {
             self.start_selection(ui, head, false);
+        } else if head >= ui.clip_rect().top() {
+            self.page_grows = 0.0;
         }
     }
 
@@ -440,7 +442,14 @@ impl App {
                 false
             }
             Act::AddTo(Chosen::Existing { uuid, title }) => self.add_songs(to_add(&songs), Into::Existing { uuid, title }),
-            Act::Remove => self.remove_from_playlist(&songs.iter().map(|(place, _)| *place).collect::<Vec<_>>()),
+            Act::Remove => {
+                let before = self.open_playlist.as_ref().map(|open| open.tracks.clone()).unwrap_or_default();
+                let is_done = self.remove_from_playlist(&songs.iter().map(|(place, _)| *place).collect::<Vec<_>>());
+                if is_done {
+                    self.keep_place(&before);
+                }
+                is_done
+            }
             Act::Pick(_) | Act::End => false,
         };
         if is_done {
@@ -935,6 +944,7 @@ mod tests {
         test.press(row, PointerButton::Secondary);
         choose(&mut test, "Remove from this playlist");
         assert_eq!((page(&test), places(&test)), (vec![1, 3, 9], vec![0]));
+        assert!(settled(&mut test).contains("1 selected"));
 
         // a list without ids, and the same one with ids: an older version had not kept them
         let mut test = with(&[]);
@@ -1115,6 +1125,190 @@ mod tests {
         test.app.selects_all = true;
         settled(&mut test);
         assert!(test.app.is_selecting() && !is_there(&mut test));
+    }
+
+    /// The first row that is seen in full, and where.
+    fn first_row(test: &mut TestApp, below: f32) -> (String, Pos2) {
+        let drawn = settled(test);
+        let rows = (1..=300).filter_map(|id| Some((format!("Song {id}"), drawn.texts(&format!("Song {id}")).first()?.center())));
+        rows.filter(|(_, place)| place.y > below).min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y)).expect("a row")
+    }
+
+    #[test]
+    fn removing_songs_above_keeps_the_place_in_the_list() {
+        for theme in ["Glass", FLOOD] {
+            // the last one: its other copy is far down
+            for ids in [(5..=90).collect::<Vec<_>>(), (5..=90).chain([5, 6, 7, 8]).collect()] {
+                let mut test = shows(in_theme(theme, WINDOW), entries(&ids));
+                for title in ["Song 5", "Song 6", "Song 7", "Song 8"] {
+                    click_with(&mut test, Modifiers::COMMAND, title);
+                }
+                scroll(&mut test, -1500.0);
+                let bottom = part_at(&test, Action::Remove, "").bottom();
+                let (name, before) = first_row(&mut test, bottom + 20.0);
+                choose(&mut test, "Remove");
+                assert_eq!(page(&test).len(), ids.len() - 4, "{theme}");
+                let now = place(&mut test, &name);
+                assert!((now.y - before.y).abs() < 1.0, "{theme}: {name} was at {before:?} and is at {now:?}");
+                // and back
+                let number = test.app.net.sent();
+                test.app.toast_change("Removed".into(), number);
+                assert!(test.app.undo_playlist());
+                assert_eq!(page(&test), ids, "{theme}");
+                let now = place(&mut test, &name);
+                assert!((now.y - before.y).abs() < 1.0, "{theme}, undone: {name} was at {before:?} and is at {now:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn removing_all_that_is_above_shows_the_start_of_the_list() {
+        let mut test = with(&(5..=90).collect::<Vec<_>>());
+        scroll(&mut test, -500.0);
+        let last = (5..=90).filter(|id| settled(&mut test).contains(&format!("Song {id}"))).max().unwrap();
+        choose_places(&mut test, last as usize - 4);
+        choose(&mut test, "Remove");
+        let drawn = test.frame(vec![]);
+        assert!(drawn.contains("Filter songs"), "nothing is empty above");
+    }
+
+    /// Selects the first `count` songs of the page.
+    fn choose_places(test: &mut TestApp, count: usize) {
+        select_all(test);
+        let open = test.app.open_playlist.as_ref().unwrap();
+        let picked = keyed(open.tracks.iter()).take(count).map(|(_, key, _)| key).collect();
+        test.app.selection.as_mut().unwrap().picked = picked;
+        settled(test);
+    }
+
+    #[test]
+    fn the_bar_has_one_line_and_its_buttons_stay() {
+        let mut test = shows(flood(WINDOW), entries(&(1..=400).collect::<Vec<_>>()));
+        choose(&mut test, "Select");
+        let places = |test: &TestApp| [Action::PlayNext, Action::Queue, Action::AddTo, Action::Remove].map(|action| part_at(test, action, ""));
+        let before = places(&test);
+        let count = part_at(&test, "count", "box");
+        assert!(before.iter().all(|place| (place.center().y - count.center().y).abs() < 1.0), "{count:?} {before:?}");
+        select_all(&mut test);
+        assert!(settled(&mut test).contains("400 selected"));
+        assert_eq!(places(&test), before);
+        test.app.list_filter = "song 40".into();
+        assert!(settled(&mut test).contains("400 selected, 395 not shown"));
+        assert_eq!(places(&test), before);
+    }
+
+    #[test]
+    fn ctrl_and_shift_on_an_artist_pick_the_song() {
+        for theme in ["Glass", FLOOD] {
+            for modifiers in [Modifiers::COMMAND, Modifiers::SHIFT] {
+                let mut test = shows(in_theme(theme, WINDOW), entries(&[5, 6, 7]));
+                click_with(&mut test, modifiers, "Artist 6");
+                assert!(test.app.view == View::Playlists, "{theme}, {modifiers:?}: the page stays");
+                assert_eq!(picked(&test), [6], "{theme}, {modifiers:?}");
+                escape(&mut test);
+                click(&mut test, "Artist 6");
+                assert!(test.app.view == View::Artist, "{theme}: without a key it opens");
+            }
+        }
+    }
+
+    #[test]
+    fn select_stays_under_the_pointer() {
+        for theme in ["Glass", FLOOD] {
+            for scrolled in [0.0, -60.0] {
+                let mut test = shows(in_theme(theme, WINDOW), entries(&(5..=80).collect::<Vec<_>>()));
+                scroll(&mut test, scrolled);
+                let button = place(&mut test, "Select");
+                for is_on in [true, false] {
+                    test.click(button);
+                    let now = place(&mut test, "Select");
+                    assert_eq!(test.app.is_selecting(), is_on, "{theme}, {scrolled}");
+                    assert!((now.y - button.y).abs() < 1.0, "{theme}, {scrolled}, on: {is_on}: {button:?} {now:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picked_rows_look_different() {
+        for theme in ["Glass", FLOOD] {
+            let mut test = shows(in_theme(theme, WINDOW), entries(&[5, 6, 7]));
+            choose(&mut test, "Select");
+            click(&mut test, "Song 6");
+            test.frame(vec![Event::PointerMoved(Pos2::ZERO)]);
+            let drawn = settled(&mut test);
+            let rows = [5, 6, 7].map(|id| drawn.texts(&format!("Song {id}"))[0].center().y);
+            let near = |rects: Vec<Rect>, y: f32| rects.iter().any(|rect| (rect.center().y - y).abs() < 14.0);
+            assert_eq!(rows.map(|y| near(drawn.texts(icons::CHECK_SQUARE), y)), [false, true, false], "{theme}");
+            assert_eq!(rows.map(|y| near(drawn.texts(icons::SQUARE), y)), [true, false, true], "{theme}");
+            if theme == "Glass" {
+                let grounds = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) if rect.fill == look().card && (rect.rect.height() - 54.0).abs() < 1.0 => Some(rect.rect),
+                    _ => None,
+                });
+                let grounds: Vec<Rect> = grounds.collect();
+                assert_eq!(rows.map(|y| near(grounds.clone(), y)), [false, true, false]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_bar_is_between_the_filter_and_the_songs() {
+        for theme in ["Glass", FLOOD] {
+            let mut test = shows(in_theme(theme, WINDOW), entries(&(5..=80).collect::<Vec<_>>()));
+            choose(&mut test, "Select");
+            let drawn = settled(&mut test);
+            let (filter, bar, row) = (drawn.containing("Filter songs")[0], part_at(&test, "count", "box"), drawn.texts("Song 5")[0]);
+            assert!(filter.bottom() < bar.top() && bar.bottom() < row.top(), "{theme}: {filter:?} {bar:?} {row:?}");
+        }
+    }
+
+    #[test]
+    fn select_works_while_the_filter_finds_nothing() {
+        let mut test = with(&[5, 6]);
+        test.app.list_filter = "nothing".into();
+        let button = place(&mut test, "Select");
+        for is_on in [true, false] {
+            test.click(button);
+            assert_eq!(test.app.is_selecting(), is_on);
+        }
+    }
+
+    #[test]
+    fn a_queue_made_of_picked_songs_knows_its_list() {
+        let mut test = with(&[5, 6]);
+        test.app.queue.clear();
+        (test.app.current, test.app.playing_from) = (None, None);
+        select_all(&mut test);
+        choose(&mut test, "Add to queue");
+        assert_eq!(test.app.playing_from.as_deref(), Some("Morning"));
+    }
+
+    #[test]
+    fn ctrl_a_is_not_for_a_list_that_is_covered() {
+        let covers: [(&str, Change); 2] = [
+            ("the wall", |app| app.open_wall(crate::app::pieces::WallKind::Playlists)),
+            ("the drawer", |app| app.open_drawer(crate::app::pieces::Drawer::Queue)),
+        ];
+        for (what, open) in covers {
+            let mut test = shows(flood(WINDOW), entries(&[5, 6]));
+            open(&mut test.app);
+            settled(&mut test);
+            select_all(&mut test);
+            assert!(!test.app.is_selecting(), "{what}");
+        }
+    }
+
+    #[test]
+    fn opening_the_list_again_lets_go_what_it_does_not_have() {
+        let mut test = with(&[5, 6, 7]);
+        select_all(&mut test);
+        test.app.downloads.sign_in(1);
+        test.app.downloads.keep(crate::download::store::Collection { kind: "playlist".into(), id: "Morning".into(), title: "Morning".into(), cover: None, tracks: entries(&[5, 6]) });
+        test.app.open_playlist_from(&test.app.playlists[0].clone());
+        assert_eq!(page(&test), [5, 6]);
+        let drawn = settled(&mut test);
+        assert!(drawn.contains("2 selected") && !drawn.contains("not shown"));
     }
 
     #[test]
