@@ -1300,6 +1300,7 @@ fn shortcuts_page(ui: &mut Ui) {
                 ("Ctrl+,".to_string(), "Settings"),
                 ("F".to_string(), "Open or leave the full-screen player"),
                 ("Q".to_string(), "Open or close the queue"),
+                ("J".to_string(), "Go to the song that plays in its list"),
                 (format!("Alt+{l} / Alt+{r}"), "Back / forward"),
                 ("?".to_string(), "Show this list"),
                 ("Esc".to_string(), "Close what is on top, or end the selection of songs"),

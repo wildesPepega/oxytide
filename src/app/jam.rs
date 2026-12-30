@@ -146,6 +146,10 @@ impl SavedQueue {
         }
     }
 
+    pub fn songs_mut(&mut self) -> impl Iterator<Item = &mut Track> {
+        self.current.iter_mut().chain(&mut self.queue)
+    }
+
     /// What comes back: the queue with an index inside it, and where its song picks up.
     fn back(mut self) -> (Self, Option<(u64, f64)>) {
         self.index = self.index.min(self.queue.len().saturating_sub(1));

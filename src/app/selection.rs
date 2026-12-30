@@ -252,7 +252,7 @@ impl App {
     /// The picked songs and their places in the list, in the order of the sorting, also those that the filter hides.
     pub(super) fn selected(&self) -> Vec<(usize, Track)> {
         let Some((selection, open)) = self.selection.as_ref().zip(self.open_playlist.as_ref()) else { return Vec::new() };
-        let rows = list_rows(&open.tracks, "", self.list_sort);
+        let rows = list_rows(&open.tracks, "", self.list_order, open.uuid == LIKED_UUID);
         let songs = keyed(rows.iter().map(|&place| &open.tracks[place]));
         rows.iter().zip(songs).filter(|(_, (_, key, _))| selection.has(key)).map(|(&place, (_, _, track))| (place, track.clone())).collect()
     }
@@ -433,6 +433,9 @@ impl App {
                 if is_next {
                     self.queue_next(songs);
                 } else {
+                    if let Some(open) = &self.open_playlist {
+                        self.note_list(&open.as_playlist());
+                    }
                     self.queue_all(songs, self.open_playlist.as_ref().map(|open| open.uuid.clone()));
                 }
                 true
@@ -689,13 +692,13 @@ mod tests {
     #[test]
     fn a_range_follows_what_is_shown() {
         let mut test = with(&(1..=12).collect::<Vec<_>>());
-        test.app.list_sort = ListSort::Title;
+        test.app.list_order = ListSort::Title.into();
         click_with(&mut test, Modifiers::COMMAND, "Song 1");
         click_with(&mut test, Modifiers::SHIFT, "Song 2");
         assert_eq!(picked(&test), [1, 10, 11, 12, 2]);
         escape(&mut test);
         // the row clicked last is hidden
-        test.app.list_sort = ListSort::Original;
+        test.app.list_order = ListSort::Original.into();
         click_with(&mut test, Modifiers::COMMAND, "Song 3");
         test.app.list_filter = "song 1".into();
         click_with(&mut test, Modifiers::SHIFT, "Song 11");
@@ -714,7 +717,7 @@ mod tests {
             let second = settled(&mut test).texts("Song 5")[1].center();
             test.click(second);
             assert_eq!(places(&test), [2], "ids: {has_ids}");
-            test.app.list_sort = ListSort::Title;
+            test.app.list_order = ListSort::Title.into();
             settled(&mut test);
             assert_eq!(places(&test), [2], "ids: {has_ids}, sorted");
             let second = settled(&mut test).texts("Song 5")[1].center();
@@ -778,7 +781,7 @@ mod tests {
         for (n, action) in ACTIONS.into_iter().enumerate() {
             let mut test = with(&[1, 2, 10, 11]);
             test.songs()[2].is_video = true;
-            test.app.list_sort = ListSort::Title;
+            test.app.list_order = ListSort::Title.into();
             for id in ["Song 2", "Song 10", "Song 1"] {
                 click_with(&mut test, Modifiers::COMMAND, id);
             }

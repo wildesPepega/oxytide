@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::playlist_edit::Undo;
 use super::selection::RowKey;
-use super::{list_rows, App, ListSort, Sight, LIKED_UUID};
+use super::{list_rows, App, ListOrder, Sight, LIKED_UUID};
 use crate::model::{Brake, Entry, ItemId, LikedStamp, Playlist, Track};
 use crate::net::Cmd;
 
@@ -118,6 +118,8 @@ pub(super) struct Refresh {
     changed: HashMap<String, u64>,
     /// Playlists that are no longer as their songs were loaded.
     stale: HashSet<String>,
+    /// Lists that did not come with all of their songs the last time.
+    partial: HashSet<String>,
     /// How many songs were removed here since the last list of playlists, less those put back. That is no news.
     removed: HashMap<String, i64>,
     /// What a playlist has changed from and to, until its songs are loaded.
@@ -151,6 +153,7 @@ impl Refresh {
             taken: HashMap::new(),
             changed: HashMap::new(),
             stale: HashSet::new(),
+            partial: HashSet::new(),
             removed: HashMap::new(),
             news: HashMap::new(),
             idle_states: HashMap::new(),
@@ -177,6 +180,26 @@ impl Refresh {
 
     fn is_under_way(&self, what: &str, now: Instant) -> bool {
         self.under_way.get(what).is_some_and(|&(_, since)| now < since + LOST)
+    }
+
+    /// Whether TIDAL is still to say what is in this list.
+    pub fn is_awaited(&self, uuid: &str) -> bool {
+        self.is_under_way(uuid, Instant::now())
+    }
+
+    /// Whether the list may have songs that are not known here, for all that TIDAL has said. A request that is still under
+    /// way got no answer.
+    pub fn is_in_doubt(&self, uuid: &str) -> bool {
+        let is_short = self.again.get(uuid).is_some_and(|(_, due)| due.is_some());
+        is_short || self.is_stale(uuid) || self.partial.contains(uuid) || self.under_way.contains_key(uuid)
+    }
+
+    pub fn came(&mut self, uuid: &str, is_whole: bool) {
+        if is_whole {
+            self.partial.remove(uuid);
+        } else {
+            self.partial.insert(uuid.to_string());
+        }
     }
 
     fn sent(&mut self, what: &str, number: u64, now: Instant) {
@@ -361,7 +384,7 @@ impl Refresh {
     }
 
     /// Takes in where the new songs of an open list have moved the rows that are seen.
-    pub fn keep_place(&mut self, uuid: &str, old: &[Track], new: &[Track], filter: &str, sort: ListSort) {
+    pub fn keep_place(&mut self, uuid: &str, old: &[Track], new: &[Track], filter: &str, order: ListOrder) {
         let Some(seen) = self.seen.as_mut().filter(|seen| seen.uuid == uuid) else { return };
         // a cache of an older version has no ids
         let has_ids = old.iter().chain(new).all(|track| track.item_id.is_some());
@@ -375,8 +398,8 @@ impl Refresh {
             };
             rows.iter().map(|&i| key(&tracks[i])).collect::<Vec<_>>()
         };
-        let before = keys(old, &list_rows(old, filter, sort));
-        let after = keys(new, &list_rows(new, filter, sort));
+        let before = keys(old, &list_rows(old, filter, order, uuid == LIKED_UUID));
+        let after = keys(new, &list_rows(new, filter, order, uuid == LIKED_UUID));
         let after: HashMap<RowKey, usize> = after.into_iter().enumerate().map(|(row, key)| (key, row)).collect();
         // a song that goes back to where it was does not take the page along
         let is_moved = |key: &RowKey| matches!(key, RowKey::Entry(id) if self.moved.contains(id));
@@ -392,7 +415,7 @@ impl App {
     /// The songs of the open list were `before`.
     pub(super) fn keep_place(&mut self, before: &[Track]) {
         if let Some(open) = &self.open_playlist {
-            self.refresh.keep_place(&open.uuid, before, &open.tracks, &self.list_filter, self.list_sort);
+            self.refresh.keep_place(&open.uuid, before, &open.tracks, &self.list_filter, self.list_order);
         }
     }
 
@@ -585,7 +608,7 @@ mod tests {
     use eframe::egui::{self, Event, Modifiers, MouseWheelUnit, PointerButton};
 
     use super::super::test_app::{song, Drawn, TestApp};
-    use super::super::{order_of, ListSort, PlAction, View, LIKED_UUID};
+    use super::super::{order_of, ListOrder, ListSort, PlAction, View, LIKED_UUID};
     use super::known_tracks;
     use crate::model::{Entry, LikedStamp, Playlist, SavedKind, Song, Track};
     use crate::net::change_tests::Wire;
@@ -695,6 +718,23 @@ mod tests {
 
     fn open_ids(test: &TestApp) -> Vec<u64> {
         test.app.open_playlist.as_ref().unwrap().tracks.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn a_list_is_in_doubt_until_all_of_it_has_come() {
+        let mut there = There::new(3);
+        let (mut test, start) = started(&there);
+        open(&mut test, &there, "Morning");
+        assert!(!test.app.refresh.is_in_doubt("Morning"));
+        there.lists = vec![list("Morning", "tuesday", 3)];
+        assert_eq!(check(&mut test, &there, start + MINUTE), ["check liked", "check lists", "reload Morning"]);
+        assert!(test.app.refresh.is_in_doubt("Morning"), "two of three songs");
+        assert_eq!(check(&mut test, &there, start + 10 * MINUTE), ["check liked", "check lists", "reload Morning"]);
+        assert!(!test.app.refresh.is_in_doubt("Morning"), "the same songs again, so the count is wrong");
+
+        let long_ago = Instant::now().checked_sub(super::LOST).unwrap();
+        test.app.refresh.sent("Morning", test.app.net.sent(), long_ago);
+        assert!(!test.app.refresh.is_awaited("Morning") && test.app.refresh.is_in_doubt("Morning"), "no answer has come");
     }
 
     #[test]
@@ -1358,22 +1398,25 @@ mod tests {
     #[test]
     fn a_song_added_above_does_not_move_what_is_seen() {
         for (change, sort, filter) in [
-            ("on top", ListSort::Original, ""),
-            ("two on top", ListSort::Original, ""),
-            ("one above gone", ListSort::Original, ""),
-            ("the top rows gone", ListSort::Original, ""),
-            ("on top", ListSort::Title, ""),
-            ("on top", ListSort::Original, "song 1"),
+            ("on top", ListSort::Original.into(), ""),
+            ("two on top", ListSort::Original.into(), ""),
+            ("one above gone", ListSort::Original.into(), ""),
+            ("the top rows gone", ListSort::Original.into(), ""),
+            ("on top", ListSort::Title.into(), ""),
+            ("on top", ListOrder { by: ListSort::Title, is_reversed: true }, ""),
+            ("on top", ListSort::Added.into(), ""),
+            ("on top", ListOrder { by: ListSort::Added, is_reversed: true }, ""),
+            ("on top", ListSort::Original.into(), "song 1"),
         ] {
             let mut there = There::new(80);
             let (mut test, start) = shown(&there);
-            test.app.list_sort = sort;
+            test.app.list_order = sort;
             test.app.list_filter = filter.into();
             let before = titles(&wheel(&mut test, -900.0));
             assert!(before.len() > 4, "{change} {sort:?}: {before:?}");
             let (top, at) = before[1];
             match change {
-                "on top" if sort == ListSort::Title => there.liked.insert(0, 100),
+                "on top" if sort == ListSort::Title.into() => there.liked.insert(0, 100),
                 "on top" if !filter.is_empty() => there.liked.insert(0, 1999),
                 "on top" => there.liked.insert(0, 2000),
                 "two on top" => drop(there.liked.splice(0..0, [2001, 2000])),
@@ -1387,7 +1430,7 @@ mod tests {
             let after = titles(&test.frame(vec![]));
             let now = after.iter().find(|(id, _)| *id == top).unwrap_or_else(|| panic!("{change} {sort:?} {filter}: {top} is gone: {after:?}"));
             assert!((now.1 - at).abs() < 1.0, "{change} {sort:?} {filter}: {top} was at {at}, is at {}", now.1);
-            assert_eq!((test.app.list_sort, test.app.list_filter.as_str()), (sort, filter));
+            assert_eq!((test.app.list_order, test.app.list_filter.as_str()), (sort, filter));
         }
     }
 

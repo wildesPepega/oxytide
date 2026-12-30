@@ -286,6 +286,10 @@ impl App {
         };
         self.open_playlist.iter_mut().for_each(change_page);
         self.selection.iter_mut().for_each(|selection| selection.rename(uuid, ids));
+        let of_jam = self.jam.iter_mut().flat_map(|jam| jam.saved.songs_mut());
+        let songs = self.current.iter_mut().chain(&mut self.queue).chain(self.queue_steps.songs_mut()).chain(of_jam);
+        songs.for_each(|song| change(&mut song.item_id));
+        self.sought.iter_mut().for_each(|sought| change(&mut sought.entry.item_id));
         for loc in self.history.iter_mut().chain(&mut self.forward_history) {
             if let Loc::Playlist(open) = loc {
                 change_page(open);
@@ -1231,7 +1235,7 @@ pub(super) mod undo_tests {
         for (filter, sort, wanted) in [("song 1", ListSort::Original, 11), ("", ListSort::Title, 10), ("song 1", ListSort::Title, 10)] {
             let (mut test, mut there) = with(&(1..=12).collect::<Vec<_>>());
             let before = there.list.clone();
-            (test.app.list_filter, test.app.list_sort) = (filter.into(), sort);
+            (test.app.list_filter, test.app.list_order) = (filter.into(), sort.into());
             choose(&mut test, &format!("Song {wanted}"), PointerButton::Secondary);
             choose(&mut test, "Remove from this playlist", PointerButton::Primary);
             answer(&mut test, &mut there);

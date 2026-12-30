@@ -390,10 +390,15 @@ pub fn with_first(shape: Shape, first: f64, beat: f64) -> Shape {
     Shape { grid: Some(grid), ..shape }
 }
 
+/// 6 and 'B' for B flat major.
+pub fn on_camelot_wheel(key: (u8, bool)) -> (u8, char) {
+    ((mix::major(key) * 7 + 7) % 12 + 1, if key.1 { 'A' } else { 'B' })
+}
+
 /// "6B" for B flat major.
 pub fn camelot(key: (u8, bool)) -> String {
-    let number = (mix::major(key) * 7 + 7) % 12 + 1;
-    format!("{number}{}", if key.1 { 'A' } else { 'B' })
+    let (number, letter) = on_camelot_wheel(key);
+    format!("{number}{letter}")
 }
 
 /// "B flat major", spelled as it is usually written.

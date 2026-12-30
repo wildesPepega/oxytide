@@ -64,7 +64,7 @@ pub use relief::tests::covers_of_a_glide;
 #[cfg(test)]
 pub use seek_line::Line as SeekLine;
 pub use seek_line::LateLine;
-pub use shrink::Shrink;
+pub use shrink::{Shrink, SECONDS as SHRINK_SECONDS};
 pub use stage::Stage;
 #[cfg(test)]
 pub use timeline::tests::started;
@@ -143,6 +143,7 @@ pub enum Want {
     Jump { index: usize, id: u64 },
     Remove { index: usize, id: u64 },
     ClearQueue,
+    ToPlaying,
     LeaveJam,
 }
 
@@ -728,7 +729,9 @@ impl App {
         }
         let Some(track) = &self.menu_song else { return };
         let mut action = None;
-        let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+        let is_open = resp.secondary_clicked() || resp.context_menu_opened();
+        let list = is_open.then(|| self.list_in_menu()).flatten();
+        let ctx = TrackCtx { is_picked: None, playing_list: list.as_deref(), liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
         self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
@@ -779,6 +782,7 @@ impl App {
             Want::Remove { index, id } if self.has_song(index, id) => self.queue_remove(index),
             Want::Jump { .. } | Want::Remove { .. } => {}
             Want::ClearQueue => self.clear_queue(),
+            Want::ToPlaying => self.go_to_playing(),
             Want::LeaveJam => self.jam_leave(Some("You left the jam".into())),
         }
     }
@@ -793,6 +797,7 @@ impl App {
         let id = self.page_id();
         let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).drag_to_scroll(self.drags_page(ui.ctx()));
         self.leave_selection(list.as_deref());
+        self.leave_sought(&ui, list.as_deref());
         let grows = std::mem::take(&mut self.page_grows);
         let kept = self.refresh.take_scroll(list.as_deref(), grows).or_else(|| self.shrink.after_growth(id, grows, page.height()));
         if let Some(offset) = kept.or_else(|| self.shrink.end_of(id, page.height())) {
@@ -810,6 +815,7 @@ impl App {
         });
         self.scroll_song_drag(ui.ctx(), &mut shown);
         self.refresh.scrolled_to(list.as_deref(), shown.state.offset.y);
+        self.sought_scrolled_to(ui.ctx(), shown.state.offset.y);
         self.shrink.report(ui.ctx(), id, &shown);
     }
 }
