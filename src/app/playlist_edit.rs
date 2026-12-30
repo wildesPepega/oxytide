@@ -700,7 +700,9 @@ pub(super) mod undo_tests {
     use super::*;
     use crate::app::test_app::{song, Drawn, TestApp};
     use crate::app::{ListSort, Loc};
+    use crate::net::change_tests::net_at;
     use crate::net::Ev;
+    use crate::tidal::test_server::serve_playlist;
 
     const WINDOW: Vec2 = vec2(1440.0, 900.0);
     const GONE: &str = "Removed from “Morning”";
@@ -843,6 +845,24 @@ pub(super) mod undo_tests {
         (0..8).for_each(|_| drop(test.frame(vec![])));
         let place = test.frame(vec![]).containing(label).last().unwrap_or_else(|| panic!("there is no \"{label}\"")).center();
         test.press(place, button);
+    }
+
+    #[test]
+    fn a_removal_right_before_the_end_reaches_tidal() {
+        let is_old = std::sync::atomic::AtomicBool::new(true);
+        // the sign-in runs out with it
+        let (address, _, held) = serve_playlist(&[1, 2, 3], move |line, _| (line.starts_with("DELETE") && is_old.swap(false, std::sync::atomic::Ordering::Relaxed)).then_some(401));
+        let (mut test, _) = with(&[1, 2, 3]);
+        let open = test.app.open_playlist.as_mut().unwrap();
+        open.uuid = "p".into();
+        for (n, song) in Arc::make_mut(&mut open.tracks).iter_mut().enumerate() {
+            song.item_id = Some(format!("e{}", n + 1).as_str().into());
+        }
+        test.app.net = net_at(&address);
+        assert!(test.app.remove_from_playlist(&[1]));
+        test.app.finish();
+        assert_eq!(held.lock().unwrap().tracks(), [1, 3]);
+        assert_eq!(test.app.cfg.access_token, "new");
     }
 
     #[test]

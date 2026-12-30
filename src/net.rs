@@ -421,7 +421,27 @@ pub struct Net {
     numbered: AtomicU64,
     /// The number of the last sign-out: the worker drops what was asked for before it.
     signed_out: Arc<AtomicU64>,
-    _rt: Runtime,
+    /// `None` where nobody makes changes.
+    waiting: Option<Waiting>,
+    rt: Runtime,
+}
+
+/// The changes of playlists that are asked for and not made yet.
+#[derive(Default)]
+struct Waits {
+    count: usize,
+    is_closing: bool,
+}
+
+type Waiting = Arc<watch::Sender<Waits>>;
+
+/// One of them. It waits until this is dropped.
+struct Wait(Waiting);
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        self.0.send_modify(|waits| waits.count = waits.count.saturating_sub(1));
+    }
 }
 
 impl Cmd {
@@ -440,6 +460,10 @@ impl Cmd {
     /// Changes something in the account: answers asked for before it may no longer hold.
     fn is_change(&self) -> bool {
         self.changed_playlist().is_some() || matches!(self, Self::SetLiked { .. } | Self::SetSaved { .. } | Self::CreatePlaylist { .. } | Self::ImportCreate { .. })
+    }
+
+    fn changes_playlists(&self) -> bool {
+        self.changed_playlist().is_some() || matches!(self, Self::CreatePlaylist { .. } | Self::ImportCreate { .. })
     }
 
     /// The playlist that this changes, unless it makes a new one.
@@ -492,7 +516,7 @@ impl Net {
         if crate::demo::enabled() {
             let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
             rt.spawn(crate::demo::worker(commands, ev_tx));
-            return Ok(Self { tx, word_lyrics: None, rx: ev_rx, prepared: Prepared::default(), numbered: Default::default(), signed_out: Default::default(), _rt: rt });
+            return Ok(Self { tx, word_lyrics: None, rx: ev_rx, prepared: Prepared::default(), numbered: Default::default(), signed_out: Default::default(), waiting: None, rt });
         }
         Ok(Self::with_clients(rt, client, crate::lrclib::Client::new()?, ev_tx, ev_rx))
     }
@@ -503,8 +527,9 @@ impl Net {
         let (wanted, receiver) = watch::channel(Wanted::default());
         rt.spawn(word_lyrics(lrclib, receiver, ev.clone()));
         let signed_out = Arc::<AtomicU64>::default();
-        rt.spawn(worker(tidal, commands, tx.clone(), ev, prepared.clone(), signed_out.clone()));
-        Self { tx, word_lyrics: Some(wanted), rx, prepared, numbered: Default::default(), signed_out, _rt: rt }
+        let waiting = Waiting::default();
+        rt.spawn(worker(tidal, commands, tx.clone(), ev, prepared.clone(), signed_out.clone(), waiting.clone()));
+        Self { tx, word_lyrics: Some(wanted), rx, prepared, numbered: Default::default(), signed_out, waiting: Some(waiting), rt }
     }
 
     /// The next request for the stream of this song gets a new address.
@@ -528,7 +553,7 @@ impl Net {
         let (tx, commands) = tmpsc::channel(QUEUED_COMMANDS);
         let (events, rx) = mpsc::channel();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        (Self { tx, word_lyrics: None, rx, prepared: Prepared::default(), numbered: Default::default(), signed_out: Default::default(), _rt: rt }, commands, events)
+        (Self { tx, word_lyrics: None, rx, prepared: Prepared::default(), numbered: Default::default(), signed_out: Default::default(), waiting: None, rt }, commands, events)
     }
 
     /// Answers whether the request was taken. If not, no event will ever come of it.
@@ -548,7 +573,14 @@ impl Net {
             (_, cmd) => cmd,
         };
         let (is_numbered, is_logout) = (cmd.is_numbered(), matches!(cmd, Cmd::Logout));
+        let waiting = self.waiting.as_ref().filter(|_| cmd.changes_playlists());
+        if let Some(waiting) = waiting {
+            waiting.send_modify(|waits| waits.count += 1);
+        }
         let sent = self.tx.try_send(cmd);
+        if let Some(waiting) = waiting.filter(|_| sent.is_err()) {
+            drop(Wait(waiting.clone()));
+        }
         if let Err(e) = &sent {
             log::warn!("network worker busy, request dropped: {}", match e {
                 tmpsc::error::TrySendError::Full(_) => "queue full",
@@ -568,6 +600,21 @@ impl Net {
         self.numbered.load(Ordering::Relaxed)
     }
 
+    pub fn has_changes(&self) -> bool {
+        self.waiting.as_ref().is_some_and(|waiting| waiting.borrow().count > 0)
+    }
+
+    /// The app ends: waits until TIDAL has the changes of playlists. Lists are no longer read after them.
+    pub fn finish_changes(&self, at_most: Duration) {
+        let Some(waiting) = self.waiting.as_ref().filter(|_| self.has_changes()) else { return };
+        waiting.send_modify(|waits| waits.is_closing = true);
+        let mut waits = waiting.subscribe();
+        let made = self.rt.block_on(async { tokio::time::timeout(at_most, waits.wait_for(|waits| waits.count == 0)).await.is_ok() });
+        if !made {
+            log::warn!("the app ends before all changes of playlists are made");
+        }
+    }
+
     pub fn try_recv(&self) -> Option<Ev> {
         self.rx.try_recv().ok()
     }
@@ -580,6 +627,7 @@ async fn worker(
     ev: Sender<Ev>,
     prepared: Prepared,
     signed_out: Arc<AtomicU64>,
+    waiting: Waiting,
 ) {
     let mut import_job = 0u64;
     let mut number = 0u64;
@@ -588,7 +636,7 @@ async fn worker(
     let right = StreamingRight::spawn(client.clone(), ev.clone());
     let (line, changes) = tmpsc::unbounded_channel();
     let unmade = Arc::<watch::Sender<Vec<Unmade>>>::default();
-    tokio::spawn(playlist_line(changes, ev.clone(), unmade.clone(), signed_out.clone()));
+    tokio::spawn(playlist_line(changes, ev.clone(), unmade.clone(), signed_out.clone(), waiting.clone()));
     // the worker is the only reader of its queue: it must never wait for room in it
     let requeue = |cmd: Cmd| {
         let tx = tx.clone();
@@ -598,6 +646,7 @@ async fn worker(
     };
     while let Some(cmd) = rx.recv().await {
         number += u64::from(cmd.is_numbered());
+        let wait = cmd.changes_playlists().then(|| Wait(waiting.clone()));
         // Reads that only fetch something run side by side on a copy of the client (it shares
         // the sign-in), so starting a song never waits for a slow artist page or an import.
         // Edits stay in this loop, one after the other, in the order they were made. Those of
@@ -617,7 +666,7 @@ async fn worker(
             _ if cmd.changed_playlist().is_some() || matches!(cmd, Cmd::CreatePlaylist { .. }) => {
                 let uuid = cmd.changed_playlist().map(str::to_string);
                 unmade.send_modify(|unmade| unmade.push(Unmade { number, uuid }));
-                if line.send((number, client.clone(), cmd)).is_err() {
+                if line.send((number, client.clone(), cmd, wait)).is_err() {
                     is_over(&unmade, number);
                     let _ = ev.send(Ev::Error(BROKEN_CHANGE.into()));
                 }
@@ -797,7 +846,11 @@ async fn worker(
             // A task of its own: the songs of a long queue go up in many requests, which the next
             // song's address must not wait behind.
             Cmd::ImportCreate { title, songs } => {
-                tokio::spawn(create_filled_playlist(client.clone(), ev.clone(), title, songs, number, signed_out.clone()));
+                let making = create_filled_playlist(client.clone(), ev.clone(), title, songs, number, signed_out.clone());
+                tokio::spawn(async move {
+                    making.await;
+                    drop(wait);
+                });
             }
             Cmd::Share { url, target } => {
                 let http = client.http();
@@ -1550,10 +1603,11 @@ struct Unmade {
 
 /// Makes the changes of playlists one after the other, in the order they were made here. A task of its own: a long
 /// album goes up in many requests, which the next song's address must not wait behind.
-async fn playlist_line(mut changes: tmpsc::UnboundedReceiver<(u64, TidalClient, Cmd)>, ev: Sender<Ev>, unmade: Arc<watch::Sender<Vec<Unmade>>>, signed_out: Arc<AtomicU64>) {
+async fn playlist_line(mut changes: tmpsc::UnboundedReceiver<(u64, TidalClient, Cmd, Option<Wait>)>, ev: Sender<Ev>, unmade: Arc<watch::Sender<Vec<Unmade>>>, signed_out: Arc<AtomicU64>, waiting: Waiting) {
+    let mut waits = waiting.subscribe();
     // playlists whose songs have changed and were not read since
     let mut unread = HashSet::new();
-    while let Some((number, client, cmd)) = changes.recv().await {
+    while let Some((number, client, cmd, wait)) = changes.recv().await {
         let is_signed_out = || number < signed_out.load(Ordering::Relaxed);
         if !is_signed_out() {
             let uuid = cmd.changed_playlist().map(str::to_string);
@@ -1562,6 +1616,7 @@ async fn playlist_line(mut changes: tmpsc::UnboundedReceiver<(u64, TidalClient, 
             }
             // on tasks of their own, so that a panic ends neither the line nor the wait for this number
             let change = tokio::spawn(change_playlist(client.clone(), cmd, ev.clone(), number, signed_out.clone())).await;
+            drop(wait);
             if !is_signed_out() {
                 let is_gone = change.unwrap_or_else(|e| {
                     log::error!("a change of a playlist broke: {e}");
@@ -1571,7 +1626,12 @@ async fn playlist_line(mut changes: tmpsc::UnboundedReceiver<(u64, TidalClient, 
                 // the last of several changes of a playlist reads the lists for all of them
                 if uuid.is_none() || !unmade.borrow().iter().any(|change| change.number > number && change.uuid == uuid) {
                     let uuid = uuid.filter(|uuid| unread.remove(uuid) && !is_gone);
-                    let _ = tokio::spawn(read_again(client.clone(), uuid.clone(), ev.clone(), number, signed_out.clone())).await;
+                    let reading = tokio::spawn(read_again(client.clone(), uuid.clone(), ev.clone(), number, signed_out.clone()));
+                    // (when the app ends, nobody needs the lists)
+                    tokio::select! {
+                        _ = reading => {}
+                        _ = waits.wait_for(|waits| waits.is_closing) => {}
+                    }
                     if let Some(uuid) = uuid {
                         tokio::spawn(settle(client, uuid, ev.clone(), number, signed_out.clone()));
                     }
@@ -2241,7 +2301,7 @@ mod waveform_tests {
             let (sender, events) = mpsc::channel();
             let (commands, queue) = tokio::sync::mpsc::channel(64);
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default(), Default::default()));
+            rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default(), Default::default(), Default::default()));
             if is_dead {
                 assert!(commands.try_send(Cmd::Claim).is_ok());
                 tidal.until("the first claim", |state| state.claims.len() == 1);
@@ -2314,7 +2374,7 @@ mod waveform_tests {
         let (sender, _events) = mpsc::channel();
         let (commands, queue) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default(), Default::default()));
+        rt.spawn(worker(client(&tidal.address), queue, commands.clone(), sender, Prepared::default(), Default::default(), Default::default()));
         assert!(commands.try_send(Cmd::Claim).is_ok());
         tidal.until("the claim", |state| state.claims.len() == 1);
         // an answer that is still to come from TIDAL shows that there is a connection after all
@@ -2348,7 +2408,7 @@ mod waveform_tests {
         let (sender, events) = mpsc::channel();
         let (commands, queue) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client(&address), queue, commands.clone(), sender, Prepared::default(), Default::default()));
+        rt.spawn(worker(client(&address), queue, commands.clone(), sender, Prepared::default(), Default::default(), Default::default()));
         for track_id in 0..super::PARALLEL_READS as u64 {
             assert!(commands.try_send(Cmd::ResolveEnvelope { track_id }).is_ok());
         }
@@ -2575,12 +2635,12 @@ mod word_lyrics_tests {
 
 #[cfg(test)]
 pub(crate) mod change_tests {
-    use super::{worker, Cmd, Ev, Prepared};
+    use super::{worker, Cmd, Ev, Net, Prepared};
     use crate::model::{Brake, Entry, LikedStamp, PutBack, RemovedSong, Saved, SavedKind, Song};
     use crate::tidal::test_server::{client, serve, serve_playlist, writes, Held, Seen};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn page(ids: &[u64], offset: usize, limit: usize) -> String {
         let items: Vec<_> = ids.iter().skip(offset).take(limit).map(|id| serde_json::json!({ "item": { "id": id, "title": "t", "duration": 1 } })).collect();
@@ -2610,7 +2670,7 @@ pub(crate) mod change_tests {
         let (sender, events) = mpsc::channel();
         let (queue, receiver) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default()));
+        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default(), Default::default()));
         let mut told = Vec::new();
         for command in commands {
             assert!(queue.try_send(command).is_ok());
@@ -2650,7 +2710,7 @@ pub(crate) mod change_tests {
             let cache = crate::cache::dir();
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).on_thread_start(move || crate::cache::use_dir(cache.clone())).enable_all().build().unwrap();
             let signed_out = Arc::<AtomicU64>::default();
-            rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), signed_out.clone()));
+            rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), signed_out.clone(), Default::default()));
             Self { queue, events, _rt: rt, sent: AtomicU64::default(), signed_out }
         }
 
@@ -2894,6 +2954,67 @@ pub(crate) mod change_tests {
             let told = std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_secs(1)).ok());
             assert_eq!(told.filter(|event| matches!(event, Ev::Settled { uuid } if uuid == "p")).count(), usize::from(!is_signed_out));
         }
+    }
+
+    /// As the app has it, with the test server in place of TIDAL.
+    pub fn net_at(address: &str) -> Net {
+        let mut client = client(address);
+        client.user_id = Some(1);
+        let (sender, events) = mpsc::channel();
+        client.on_tokens(Arc::new({
+            let sender = sender.clone();
+            move |tokens| drop(sender.send(Ev::Tokens(tokens)))
+        }));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        Net::with_clients(rt, client, crate::lrclib::Client::new().unwrap(), sender, events)
+    }
+
+    /// How long closing the app takes.
+    fn closes(net: &Net, at_most: Duration) -> Duration {
+        let began = Instant::now();
+        net.finish_changes(at_most);
+        began.elapsed()
+    }
+
+    #[test]
+    fn closing_waits_for_changes_and_not_for_the_reading_after_them() {
+        let slow = |line: &str, _: &Held| {
+            std::thread::sleep(Duration::from_millis(if is_change(line) { 200 } else { 3000 }));
+            None
+        };
+        let (address, seen, _) = serve_playlist(&[1, 2, 3], slow);
+        let net = net_at(&address);
+        assert!(closes(&net, Duration::from_secs(3)) < Duration::from_millis(100), "nothing waits");
+        assert!(net.send(remove(vec![entry(1)])));
+        // the list is being read
+        let is_told = || net.rx.recv_timeout(Duration::from_secs(5)).is_ok_and(|event| matches!(event, Ev::Removed { .. }));
+        assert!(is_told());
+        assert!(closes(&net, Duration::from_secs(3)) < Duration::from_millis(100), "a list is only read");
+        assert!(net.send(remove(vec![entry(2)])) && net.send(add([4])));
+        let took = closes(&net, Duration::from_secs(3));
+        assert_eq!(writes(&seen), ["DELETE e1", "DELETE e2", "POST 4 SKIP"]);
+        assert!((400..1500).contains(&took.as_millis()), "{took:?}");
+    }
+
+    #[test]
+    fn closing_waits_for_a_new_playlist() {
+        let (address, seen, _) = serve_playlist(&[], slow_change);
+        let net = net_at(&address);
+        assert!(net.send(Cmd::ImportCreate { title: "Evening".into(), songs: plain([1, 2]) }));
+        closes(&net, Duration::from_secs(3));
+        assert_eq!(writes(&seen), ["POST 1,2 SKIP"]);
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_ever() {
+        let (address, _, _) = serve_playlist(&[1], |_, _| {
+            std::thread::sleep(Duration::from_secs(4));
+            None
+        });
+        let net = net_at(&address);
+        assert!(net.send(add([2])));
+        let took = closes(&net, Duration::from_millis(300));
+        assert!((300..1500).contains(&took.as_millis()), "{took:?}");
     }
 
     #[test]
@@ -3357,7 +3478,7 @@ pub(crate) mod change_tests {
         let (sender, events) = mpsc::channel();
         let (queue, receiver) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default()));
+        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default(), Default::default()));
         for command in [Cmd::LoadFavorites, check(&[2, 1]), Cmd::CheckSaved, Cmd::Logout] {
             assert!(queue.try_send(command).is_ok());
         }
@@ -3532,7 +3653,7 @@ pub(crate) mod change_tests {
         let (sender, events) = mpsc::channel();
         let (queue, receiver) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default()));
+        rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default(), Default::default()));
         for (command, answered) in commands.into_iter().zip([true, false, true, true, true]) {
             assert!(queue.try_send(command).is_ok());
             if !answered {

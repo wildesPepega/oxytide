@@ -159,6 +159,9 @@ const JAM_UNAVAILABLE: &str = "This song isn't available for you, the others kee
 /// So many seconds have to be heard after a break before the same song is loaded again for another one.
 const FURTHER: f64 = 10.0;
 
+/// How long the app waits at its end for changes of playlists at most.
+const CLOSING: Duration = Duration::from_secs(3);
+
 /// The page of a song on the web.
 fn song_page(track: &Track) -> String {
     track.url.clone().unwrap_or_else(|| format!("https://tidal.com/browse/track/{}", track.id))
@@ -1159,12 +1162,7 @@ impl App {
                 }
                 // after a sign-out, a request that was still under way must not sign the user in again
                 Ev::Tokens(_) | Ev::LoggedIn { .. } if self.user.is_none() && !self.login_busy && self.device_code.is_none() => {}
-                Ev::Tokens(tokens) => {
-                    self.cfg.access_token = tokens.access_token;
-                    self.cfg.refresh_token = tokens.refresh_token;
-                    self.cfg.user_id = tokens.user_id;
-                    self.dirty = true;
-                }
+                Ev::Tokens(tokens) => self.keep_tokens(tokens),
                 Ev::LoggedIn {
                     user_id,
                     user_name,
@@ -3627,6 +3625,30 @@ impl App {
         self.finish_queue();
         self.cfg.save();
         self.mixing.save();
+        if self.net.has_changes() {
+            self.audio.send(AudioCmd::Stop);
+            self.net.finish_changes(CLOSING);
+            self.keep_last_tokens();
+        }
+    }
+
+    /// The sign-in can have been renewed while the app was ending.
+    fn keep_last_tokens(&mut self) {
+        while let Some(event) = self.net.try_recv() {
+            if let Ev::Tokens(tokens) = event {
+                if self.user.is_some() {
+                    self.keep_tokens(tokens);
+                    self.cfg.save();
+                }
+            }
+        }
+    }
+
+    fn keep_tokens(&mut self, tokens: crate::tidal::Tokens) {
+        self.cfg.access_token = tokens.access_token;
+        self.cfg.refresh_token = tokens.refresh_token;
+        self.cfg.user_id = tokens.user_id;
+        self.dirty = true;
     }
 
     fn touch(&mut self) {
