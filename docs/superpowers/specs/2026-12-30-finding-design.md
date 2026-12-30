@@ -54,10 +54,11 @@ All three do the same:
 - A song that is in the list twice is found at the copy that plays. Where TIDAL
   gives no id for the entry (liked songs, albums), it is the first copy.
 - If the list is still loading, the page scrolls when the songs are there. Going to
-  another page or scrolling by hand before that calls it off.
+  another page, scrolling by hand or clicking in the list before that calls it off.
 - If the song is not in the list (added to the queue by hand, played by autoplay,
   or removed from the list since), the list opens and a message says "This song is
-  not in “Evening”".
+  not in “Evening”". For a list that could not be loaded completely, the message is
+  "Could not find this song in “Evening”".
 - For the popular tracks of an artist, the page of the artist opens.
 - "Back" returns to where one was.
 

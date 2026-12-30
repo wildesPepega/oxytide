@@ -22,6 +22,8 @@ pub(super) struct SoughtSong {
     filter: String,
     /// Whether the songs known before were in doubt.
     was_in_doubt: bool,
+    /// A look for changes of the list has failed since. The liked songs have no other trace of that.
+    is_unchecked: bool,
     /// Since when it is in the middle of the page. `None` while its list is not there yet.
     found: Option<f64>,
     /// How far the page was scrolled.
@@ -89,7 +91,7 @@ impl App {
         }
         let was_in_doubt = self.refresh.is_in_doubt(&list.uuid);
         // before the list is asked for, which can fail at once
-        self.sought = Some(SoughtSong { list: list.uuid.clone(), entry, filter: String::new(), was_in_doubt, found: None, offset: 0.0 });
+        self.sought = Some(SoughtSong { list: list.uuid.clone(), entry, filter: String::new(), was_in_doubt, is_unchecked: false, found: None, offset: 0.0 });
         // without songs, the last load may have failed
         let is_there = |open: &OpenPlaylist| open.uuid == list.uuid && (open.loading || !open.tracks.is_empty());
         if self.view == View::Playlists && self.open_playlist.as_ref().is_some_and(is_there) {
@@ -129,11 +131,10 @@ impl App {
             if open.loading || is_awaited && !self.offline {
                 return None;
             }
-            let is_in_doubt = if is_awaited { sought.was_in_doubt } else { self.refresh.is_in_doubt(&open.uuid) };
+            let is_in_doubt = sought.is_unchecked || if is_awaited { sought.was_in_doubt } else { self.refresh.is_in_doubt(&open.uuid) };
             self.sought = None;
-            if !is_in_doubt {
-                self.toast(format!("This song is not in “{}”", open.title));
-            }
+            let said = if is_in_doubt { "Could not find this song in" } else { "This song is not in" };
+            self.toast(format!("{said} “{}”", open.title));
             return None;
         };
         if sought.found.is_none() {
@@ -144,6 +145,12 @@ impl App {
             }
         }
         Some(index)
+    }
+
+    pub(super) fn sought_unchecked(&mut self, uuid: &str) {
+        if let Some(sought) = self.sought.as_mut().filter(|sought| sought.list == uuid) {
+            sought.is_unchecked = true;
+        }
     }
 
     /// Its songs could not be loaded.
@@ -719,6 +726,51 @@ mod tests {
     }
 
     #[test]
+    fn a_click_in_the_list_calls_it_off() {
+        for what in ["a row", "a row while selecting", "Play all", "Shuffle", "Select", "Ctrl+A", "a drag"] {
+            let mut test = themed("Glass");
+            plays_at(&mut test, songs(1..1001), 699);
+            // only songs with the id of their entry can be dragged
+            knows(&mut test, entries(1..600));
+            test.app.go_to_playing();
+            rest(&mut test);
+            if what == "a row while selecting" {
+                click(&mut test, "Select");
+                test.app.go_to_playing();
+                rest(&mut test);
+            }
+            assert!(test.app.sought.is_some(), "{what}");
+            let drawn = rest(&mut test);
+            let row = rows(&test, &drawn, "Song 3")[0].center();
+            match what {
+                "a row" => {
+                    test.click(row);
+                    assert_eq!(test.app.current.as_ref().map(|track| track.id), Some(3));
+                }
+                "a row while selecting" => drop(test.click(row)),
+                "Ctrl+A" => test.app.selects_all = true,
+                "a drag" => {
+                    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    let below = row + vec2(0.0, 100.0);
+                    test.frame(vec![Event::PointerMoved(row)]);
+                    test.frame(vec![button(row, true)]);
+                    test.frame(vec![Event::PointerMoved(below)]);
+                    assert!(test.app.song_drag.is_some(), "it is held");
+                    test.frame(vec![button(below, false)]);
+                }
+                _ => click(&mut test, what),
+            }
+            rest(&mut test);
+            assert!(test.app.sought.is_none(), "{what}");
+            test.app.toast = None;
+            answer(&mut test, "Evening", songs(1..1001));
+            let drawn = rest(&mut test);
+            assert!(rows(&test, &drawn, "Song 700").is_empty(), "{what}");
+            assert_eq!(said(&test), None, "{what}");
+        }
+    }
+
+    #[test]
     fn a_song_that_is_not_there_is_told() {
         const NOT_THERE: Option<&str> = Some("This song is not in “Evening”");
         let mut test = themed("Glass");
@@ -812,15 +864,16 @@ mod tests {
     }
 
     #[test]
-    fn without_a_full_answer_nothing_is_said_to_be_missing() {
+    fn a_list_in_doubt_says_that_the_song_could_not_be_found() {
         let tells = |test: &mut TestApp, uuid: &str, event: Option<Ev>| {
             test.app.toast = None;
             test.events.send(event.unwrap_or_else(|| Ev::CheckFailed { what: uuid.into(), is_refused: false })).unwrap();
             rest(test);
-            assert_eq!((said(test), test.app.sought.is_some()), (None, false), "{uuid}: on the way there");
+            assert_eq!((said(test), test.app.sought.is_some()), (Some(NOT_FOUND), false), "{uuid}: on the way there");
+            test.app.toast = None;
             test.app.go_to_playing();
             rest(test);
-            assert_eq!((said(test), test.app.sought.is_some()), (None, false), "{uuid}: the next time");
+            assert_eq!((said(test), test.app.sought.is_some()), (Some(NOT_FOUND), false), "{uuid}: the next time");
         };
         let some = |whole, missing, asked| Ev::PlaylistTracks { uuid: "Evening".into(), tracks: songs(1..600), stamp: None, whole, missing, asked };
         for what in ["a check that fails", "songs that are left out", "a list that ends too soon"] {
@@ -830,7 +883,7 @@ mod tests {
             test.app.look_again("Evening");
             test.app.go_to_playing();
             rest(&mut test);
-            assert!(test.app.sought.is_some(), "{what}");
+            assert_eq!((said(&test), test.app.sought.is_some()), (None, true), "{what}: still awaited");
             let asked = test.app.net.sent();
             tells(&mut test, "Evening", match what {
                 "a check that fails" => None,
@@ -849,18 +902,45 @@ mod tests {
         let mut test = themed("Glass");
         test.app.play_tracks(songs(1..1001), 699, Some(LIKED_UUID.into()));
         test.app.loading = None;
-        open(&mut test, LIKED_UUID, songs(1..600));
+        test.app.open_playlist_from(&list(LIKED_UUID, "Liked Songs"));
+        answer(&mut test, LIKED_UUID, songs(1..600));
+        rest(&mut test);
         test.app.look_at_liked();
         test.app.go_to_playing();
         rest(&mut test);
         assert!(test.app.sought.is_some());
         test.events.send(Ev::CheckFailed { what: LIKED_UUID.into(), is_refused: false }).unwrap();
         rest(&mut test);
-        assert_eq!((said(&test), test.app.sought.is_some()), (None, false));
+        assert_eq!((said(&test), test.app.sought.is_some()), (Some("Could not find this song in “Liked Songs”"), false));
     }
 
     #[test]
-    fn a_list_that_was_old_already_says_nothing_offline() {
+    fn a_failed_load_leaves_the_open_list_in_doubt() {
+        for (uuid, is_offline) in [("Evening", true), ("album:7", false)] {
+            let mut test = themed("Glass");
+            test.app.note_list(&list(uuid, "Evening"));
+            test.app.play_tracks(songs(1..1001), 699, Some(uuid.into()));
+            test.app.loading = None;
+            test.app.open_playlist_from(&list(uuid, "Evening"));
+            answer(&mut test, uuid, songs(1..600));
+            rest(&mut test);
+            test.app.request_collection(uuid);
+            test.app.offline = is_offline;
+            test.app.go_to_playing();
+            rest(&mut test);
+            // offline, no answer is awaited
+            assert_eq!(said(&test), is_offline.then_some(NOT_FOUND), "{uuid}: under way");
+            test.events.send(Ev::TracksFailed { uuid: uuid.into(), message: "Not now".into() }).unwrap();
+            rest(&mut test);
+            test.app.toast = None;
+            test.app.go_to_playing();
+            rest(&mut test);
+            assert_eq!((said(&test), test.app.sought.is_some()), (Some(NOT_FOUND), false), "{uuid}");
+        }
+    }
+
+    #[test]
+    fn offline_a_list_that_was_old_already_may_have_the_song() {
         let mut test = themed("Glass");
         plays_at(&mut test, songs(1..1001), 699);
         knows(&mut test, songs(1..600));
@@ -868,7 +948,7 @@ mod tests {
         test.app.offline = true;
         test.app.go_to_playing();
         let drawn = rest(&mut test);
-        assert_eq!((rows(&test, &drawn, "Song 1").len(), said(&test)), (1, None));
+        assert_eq!((rows(&test, &drawn, "Song 1").len(), said(&test)), (1, Some(NOT_FOUND)));
     }
 
     #[test]
@@ -954,6 +1034,8 @@ mod tests {
         test.app.go_back();
         assert_eq!(test.app.list_filter, "song 7");
     }
+
+    const NOT_FOUND: &str = "Could not find this song in “Evening”";
 
     const ENTRY: &str = "Show in “Evening”";
 
