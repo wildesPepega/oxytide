@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::playlist_edit::Undo;
 use super::selection::RowKey;
 use super::{list_rows, App, ListSort, Sight, LIKED_UUID};
-use crate::model::{Brake, Entry, LikedStamp, Playlist, Track};
+use crate::model::{Brake, Entry, ItemId, LikedStamp, Playlist, Track};
 use crate::net::Cmd;
 
 /// A window that is looked at again is checked at once, but not after every switch back and forth.
@@ -132,6 +132,8 @@ pub(super) struct Refresh {
     /// more.
     again: HashMap<String, (State, Option<Instant>)>,
     pub seen: Option<Seen>,
+    /// Songs of the open list that were moved since it came. What becomes of their moves is not known.
+    moved: HashSet<ItemId>,
     /// How far the page has to scroll to keep its rows where they are.
     shift: f32,
 }
@@ -157,6 +159,7 @@ impl Refresh {
             once: Vec::new(),
             again: HashMap::new(),
             seen: None,
+            moved: HashSet::new(),
             shift: 0.0,
         }
     }
@@ -337,6 +340,11 @@ impl Refresh {
         }
     }
 
+    /// The open list has come with all its songs.
+    pub fn moves_are_known(&mut self) {
+        self.moved.clear();
+    }
+
     /// The offset that keeps the rows of the open list where they are, once after they have changed. The page has grown
     /// by `grows` above them.
     pub fn take_scroll(&mut self, open: Option<&str>, grows: f32) -> Option<f32> {
@@ -370,7 +378,9 @@ impl Refresh {
         let before = keys(old, &list_rows(old, filter, sort));
         let after = keys(new, &list_rows(new, filter, sort));
         let after: HashMap<RowKey, usize> = after.into_iter().enumerate().map(|(row, key)| (key, row)).collect();
-        let stays = before.iter().enumerate().skip(seen.row).find_map(|(was, key)| Some((was, *after.get(key)?)));
+        // a song that goes back to where it was does not take the page along
+        let is_moved = |key: &RowKey| matches!(key, RowKey::Entry(id) if self.moved.contains(id));
+        let stays = before.iter().enumerate().skip(seen.row).filter(|(_, key)| !is_moved(key)).find_map(|(was, key)| Some((was, *after.get(key)?)));
         if let Some((was, is)) = stays {
             self.shift += (is as f32 - was as f32) * seen.pitch;
             seen.row = (seen.row + is).saturating_sub(was);
@@ -471,9 +481,14 @@ impl App {
             Cmd::PutBack { uuid, runs, .. } => Some((uuid.clone(), -(runs.iter().map(|run| run.songs.len()).sum::<usize>() as i64))),
             _ => None,
         };
+        let moved: Vec<ItemId> = match &cmd {
+            Cmd::MoveInPlaylist { entries, .. } => entries.iter().filter_map(|entry| entry.item_id.clone()).collect(),
+            _ => Vec::new(),
+        };
         if !self.net.send(cmd) {
             return false;
         }
+        self.refresh.moved.extend(moved);
         if touched.iter().any(|what| what == PLAYLISTS) {
             self.playlist_step = None;
             self.toast_undoes.take_if(|undo| matches!(undo, Undo::Playlist(_)));

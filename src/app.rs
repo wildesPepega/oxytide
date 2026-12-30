@@ -1280,12 +1280,13 @@ impl App {
                     let kind = collection_kind(&uuid);
                     let shown = self.open_playlist.as_ref().filter(|open| open.uuid == uuid);
                     let known = shown.map(|open| &**open.tracks).filter(|tracks| !tracks.is_empty()).or_else(|| self.downloads.collection(kind, &uuid).map(|kept| &*kept.tracks));
-                    let may_cache = missing.is_empty() || known.is_some();
+                    let is_whole = missing.is_empty();
+                    let may_cache = is_whole || known.is_some();
                     let tracks = keep_shown(tracks, known.unwrap_or_default(), &missing);
                     self.downloads.sync(kind, &uuid, &tracks, whole);
                     let is_same = shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)));
                     let is_short = self.playlists.iter().find(|p| p.uuid == uuid).is_some_and(|p| refresh::length(p) as usize != tracks.len());
-                    if missing.is_empty() {
+                    if is_whole {
                         self.refresh.songs_loaded(&uuid, is_same, is_short);
                     } else {
                         self.refresh.songs_missing(&uuid);
@@ -1307,6 +1308,9 @@ impl App {
                     if let Some(open) = &mut self.open_playlist {
                         if open.uuid == uuid {
                             self.refresh.keep_place(&uuid, &open.tracks, &tracks, &self.list_filter, self.list_sort);
+                            if is_whole {
+                                self.refresh.moves_are_known();
+                            }
                             open.tracks = tracks;
                             open.loading = false;
                             self.selection_follows();
@@ -4993,7 +4997,7 @@ impl App {
                     ListSort::Original => "Sort".to_string(),
                     sort => format!("Sort: {}", ListSort::ALL.iter().find(|(s, _)| *s == sort).map_or("", |(_, l)| *l)),
                 };
-                let button = action_button(ui, icons::SORT_ASCENDING, &label, false);
+                let button = ui::toggle_button_with_id(ui, egui::Id::new(("list_toolbar", "Sort")), icons::SORT_ASCENDING, &label, false);
                 let popup = ui.make_persistent_id("list_sort_menu");
                 if button.clicked() {
                     ui.memory_mut(|m| m.toggle_popup(popup));
@@ -5006,7 +5010,7 @@ impl App {
                         }
                     }
                 });
-                is_clicked = ui::toggle_button(ui, icons::CHECK_SQUARE, "Select", self.is_selecting()).clicked();
+                is_clicked = ui::toggle_button_with_id(ui, egui::Id::new(("list_toolbar", "Select")), icons::CHECK_SQUARE, "Select", self.is_selecting()).clicked();
             });
         });
         ui.add_space(6.0);
@@ -6720,10 +6724,15 @@ fn track_row(
         let handle = pieces::drag_handle(ui, egui::pos2(rect.right() - 122.0, mid), handle_id(&resp));
         for_menu |= handle;
     }
+    let is_new = for_menu.secondary_clicked();
     for_menu.context_menu(|ui| {
         with_look(popup_look(), || {
             let height = (ui.ctx().screen_rect().height() - 32.0).max(0.0);
-            pieces::menu_scroll(height).show(ui, |ui| track_menu(ui, track, liked, ctx, action));
+            let mut scroll = pieces::menu_scroll(height);
+            if is_new {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| track_menu(ui, track, liked, ctx, action));
         });
     });
 

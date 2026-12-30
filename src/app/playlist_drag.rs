@@ -712,6 +712,68 @@ mod tests {
     }
 
     #[test]
+    fn the_page_does_not_follow_a_song_whose_move_is_refused() {
+        for theme in THEMES {
+            for is_undo in [false, true] {
+                let ids: Vec<u64> = (1..=100).collect();
+                let (mut test, mut there) = with_in(theme, &ids);
+                let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -1500.0), modifiers: Modifiers::NONE };
+                test.frame(vec![Event::PointerMoved((test.window / 2.0).to_pos2()), wheel]);
+                (0..5).for_each(|_| drop(settled(&mut test)));
+                let places = |test: &mut TestApp| {
+                    let drawn = settled(test);
+                    ids.iter().filter_map(|id| Some((*id, drawn.texts(&format!("Song {id}")).first()?.center()))).filter(|(_, at)| at.y < 780.0).collect::<Vec<_>>()
+                };
+                let top = test.app.refresh.seen.as_ref().expect("a page that is scrolled").row;
+                assert!(top > 10, "{theme}: {top}");
+                if is_undo {
+                    test.app.move_in_playlist(top, 2);
+                    answer(&mut test, &mut there);
+                    assert_eq!(message(&test), "Moved in “Morning”");
+                }
+                let before = places(&mut test);
+                if is_undo {
+                    presses_undo(&mut test);
+                } else {
+                    test.app.move_in_playlist(2, top);
+                }
+                settled(&mut test);
+                assert_ne!(page(&test), there.list, "{theme}, undo: {is_undo}");
+                changes(&mut test);
+                tell(&mut test, Ev::Error("The playlist was changed elsewhere".into()));
+                arrives(&mut test, there.tracks());
+                assert_eq!(places(&mut test), before, "{theme}, undo: {is_undo}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_opens_at_its_top_again() {
+        for theme in THEMES {
+            let (mut test, _) = with_in(theme, &(1..=30).collect::<Vec<_>>());
+            test.window = vec2(760.0, 440.0);
+            settled(&mut test);
+            let wheel = |down: f32| Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -down), modifiers: Modifiers::NONE };
+            test.frame(vec![Event::PointerMoved((test.window / 2.0).to_pos2()), wheel(700.0)]);
+            (0..5).for_each(|_| drop(settled(&mut test)));
+            let shown = test.frame(vec![]);
+            let at = (3..30).find_map(|id| shown.texts(&format!("Artist {id}")).first().copied()).expect("a row").center() + vec2(60.0, 0.0);
+            let mut top = None;
+            for _ in 0..2 {
+                test.press(at, PointerButton::Secondary);
+                let first = settled(&mut test).containing("Play next")[0];
+                assert_eq!(*top.get_or_insert(first), first, "{theme}");
+                test.frame(vec![Event::PointerMoved(first.center()), wheel(400.0)]);
+                (0..5).for_each(|_| drop(settled(&mut test)));
+                let scrolled = test.frame(vec![]).containing("Play next").first().copied();
+                assert_ne!(scrolled, Some(first), "{theme}: it scrolls");
+                test.frame(vec![escape()]);
+                assert!(!settled(&mut test).contains("Play next"), "{theme}: it is closed");
+            }
+        }
+    }
+
+    #[test]
     fn what_cannot_be_sent_does_not_move() {
         let (mut test, _) = with(&[1, 2, 3, 4]);
         while test.app.net.send(Cmd::CheckPlaylists) {}

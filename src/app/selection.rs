@@ -609,6 +609,23 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_the_toolbar_counts_whatever_comes_beside_it() {
+        for label in ["Select", "Sort"] {
+            let mut test = with(&[1, 2, 3]);
+            let at = place(&mut test, label);
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            test.frame(vec![Event::PointerMoved(at)]);
+            test.frame(vec![button(true)]);
+            // with a button that clears it
+            test.app.list_filter = "song".into();
+            test.frame(vec![]);
+            test.frame(vec![button(false)]);
+            let drawn = settled(&mut test);
+            assert_eq!((test.app.is_selecting(), drawn.contains("Length")), (label == "Select", label == "Sort"), "{label}");
+        }
+    }
+
+    #[test]
     fn a_click_picks_and_plays_nothing() {
         for theme in ["Glass", FLOOD] {
             let mut test = shows(in_theme(theme, WINDOW), entries(&[5, 6, 7, 8]));
