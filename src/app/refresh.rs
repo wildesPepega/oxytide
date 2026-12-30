@@ -1891,7 +1891,7 @@ mod tests {
         test.app.open_playlist.as_mut().unwrap().tracks = Arc::new([(1, "a"), (2, "b"), (1, "c")].map(named).to_vec());
         for uuid in ["Evening", "Morning"] {
             let ids = vec![("c".into(), "C".into()), ("a".into(), "A".into()), ("gone".into(), "x".into())];
-            test.events.send(Ev::PutBack { uuid: uuid.into(), ids, number: 1 }).unwrap();
+            test.events.send(Ev::PutBack { uuid: uuid.into(), ids }).unwrap();
             test.app.handle_net_events();
             let order = order_of(&test.app.open_playlist.as_ref().unwrap().tracks).concat();
             assert_eq!(order, if uuid == "Morning" { "AbC" } else { "abc" });
@@ -1926,7 +1926,7 @@ mod tests {
         test.app.keep_collection("Morning", "Morning", None, named("a c"));
         open(&mut test, &there, "Morning");
         test.app.open_playlist.as_mut().unwrap().tracks = Arc::new(named("a b c d"));
-        test.events.send(Ev::PutBack { uuid: "Morning".into(), ids: vec![("b".into(), "B".into())], number: 1 }).unwrap();
+        test.events.send(Ev::PutBack { uuid: "Morning".into(), ids: vec![("b".into(), "B".into())] }).unwrap();
         // z was added at another place of the app, and e by someone else
         tell(&mut test, "a c e", "B d z");
         let shown = |test: &TestApp| names(&test.app.open_playlist.as_ref().unwrap().tracks);

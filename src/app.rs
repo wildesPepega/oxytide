@@ -1222,10 +1222,7 @@ impl App {
                     self.removed_here(&uuid, entries);
                 }
                 Ev::Moved { title, number } => self.toast_change(format!("Moved in “{title}”"), number),
-                Ev::PutBack { uuid, ids, number } => {
-                    log::debug!("TIDAL has made change {number} of {uuid}");
-                    self.ids_changed(&uuid, &ids.into_iter().collect());
-                }
+                Ev::PutBack { uuid, ids } => self.ids_changed(&uuid, &ids.into_iter().collect()),
                 Ev::Settled { uuid } => self.look_again(&uuid),
                 // not `ask_again_for_playlists`: a look under way may be older than the last songs
                 Ev::PlaylistsChanged => self.check_playlists(Instant::now()),

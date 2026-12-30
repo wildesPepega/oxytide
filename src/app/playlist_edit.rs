@@ -1,4 +1,4 @@
-//! Songs that go into a playlist of the user's own.
+//! Changes of the user's own playlists: adding songs, removing them, and taking that back.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{self, Id, Ui};
 
-use super::{ellipsize, order_of, toast_life, App, Dialog, PlAction, NAME_FIELD};
+use super::{ellipsize, order_of, toast_life, App, Dialog, Loc, OpenPlaylist, PlAction, NAME_FIELD};
 use crate::model::{Entry, ItemId, Playlist, PutBack, RemovedSong, Song, Track};
 use crate::net::Cmd;
 use crate::ui::icons;
@@ -116,14 +116,15 @@ impl App {
         if songs.is_empty() || !self.can_change_playlists() {
             return;
         }
-        match into {
-            Into::New(title) => {
-                self.send_change(Cmd::ImportCreate { title, songs });
-                self.toast("Creating playlist…".into());
-            }
-            Into::Existing { uuid, title } => {
-                self.send_change(Cmd::AddToPlaylist { uuid, title, songs });
-            }
+        let is_new = matches!(into, Into::New(_));
+        let is_sent = self.send_change(match into {
+            Into::New(title) => Cmd::ImportCreate { title, songs },
+            Into::Existing { uuid, title } => Cmd::AddToPlaylist { uuid, title, songs },
+        });
+        if !is_sent {
+            self.toast(BUSY.into());
+        } else if is_new {
+            self.toast("Creating playlist…".into());
         }
     }
 
@@ -228,8 +229,17 @@ impl App {
                 *id = Some(new.clone());
             }
         };
-        if let Some(open) = self.open_playlist.as_mut().filter(|open| open.uuid == uuid) {
-            Arc::make_mut(&mut open.tracks).iter_mut().for_each(|song| change(&mut song.item_id));
+        let change_page = |open: &mut OpenPlaylist| {
+            let is_old = |song: &Track| song.item_id.as_ref().is_some_and(|id| ids.contains_key(id));
+            if open.uuid == uuid && open.tracks.iter().any(is_old) {
+                Arc::make_mut(&mut open.tracks).iter_mut().for_each(|song| change(&mut song.item_id));
+            }
+        };
+        self.open_playlist.iter_mut().for_each(change_page);
+        for loc in self.history.iter_mut().chain(&mut self.forward_history) {
+            if let Loc::Playlist(open) = loc {
+                change_page(open);
+            }
         }
         match self.playlist_step.as_mut().filter(|step| step.uuid == uuid).map(|step| &mut step.change) {
             Some(Change::Removed { songs, runs }) => {
@@ -639,6 +649,7 @@ mod undo_tests {
 
     use super::*;
     use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::app::{ListSort, Loc};
     use crate::net::Ev;
 
     const WINDOW: Vec2 = vec2(1440.0, 900.0);
@@ -688,7 +699,7 @@ mod undo_tests {
                             end = self.list.get(at).map(|(_, id)| id.clone());
                         }
                     }
-                    Ev::PutBack { uuid, ids, number }
+                    Ev::PutBack { uuid, ids }
                 }
                 Cmd::MoveInPlaylist { title, entries, before, .. } => {
                     for entry in &entries {
@@ -1062,6 +1073,53 @@ mod undo_tests {
         changes(&mut test);
         assert!(test.app.undo_playlist(), "it can be tried again");
         assert_eq!(page_ids(&test), [1, 2, 3]);
+    }
+
+    #[test]
+    fn songs_that_cannot_be_sent_are_not_promised() {
+        for into in [Into::New("Mine".into()), Into::Existing { uuid: "Evening".into(), title: "Evening".into() }] {
+            let (mut test, _) = with(&[1, 2, 3]);
+            while test.app.net.send(Cmd::CheckPlaylists) {}
+            test.app.add_songs(vec![Song::from(&song(1))], into);
+            assert_eq!(message(&test), BUSY);
+        }
+    }
+
+    #[test]
+    fn a_page_to_go_back_to_gets_the_new_ids_too() {
+        for by_back in [true, false] {
+            let (mut test, mut there) = with(&[1, 2, 3, 4]);
+            remove(&mut test, &mut there, &[1, 2]);
+            assert!(test.app.undo_playlist());
+            if by_back {
+                test.app.go_home();
+            } else {
+                test.app.history.push(Loc::Home);
+                test.app.go_back();
+            }
+            assert!(test.app.open_playlist.is_none());
+            answer(&mut test, &mut there);
+            if by_back { test.app.go_back() } else { test.app.go_forward() }
+            assert_eq!(page(&test), there.list, "back: {by_back}");
+        }
+    }
+
+    #[test]
+    fn a_removal_from_a_filtered_or_sorted_page_is_undone() {
+        for (filter, sort, wanted) in [("song 1", ListSort::Original, 11), ("", ListSort::Title, 10), ("song 1", ListSort::Title, 10)] {
+            let (mut test, mut there) = with(&(1..=12).collect::<Vec<_>>());
+            let before = there.list.clone();
+            (test.app.list_filter, test.app.list_sort) = (filter.into(), sort);
+            choose(&mut test, &format!("Song {wanted}"), PointerButton::Secondary);
+            choose(&mut test, "Remove from this playlist", PointerButton::Primary);
+            answer(&mut test, &mut there);
+            let left: Vec<u64> = (1..=12).filter(|id| *id != wanted).collect();
+            assert_eq!((there.ids(), page_ids(&test)), (left.clone(), left), "{filter:?}, {sort:?}");
+            presses_undo(&mut test);
+            assert_eq!(page(&test), before, "{filter:?}, {sort:?}");
+            answer(&mut test, &mut there);
+            assert_eq!((there.ids(), page(&test)), ((1..=12).collect(), there.list.clone()), "{filter:?}, {sort:?}");
+        }
     }
 
     /// The songs of the first undo have new ids when the second one names them.

@@ -272,7 +272,7 @@ pub enum Ev {
     Moved { title: String, number: u64 },
     /// Songs were put back into a playlist, and TIDAL has given them new ids: each old one with its new one. It takes a
     /// removal by an old id without a word and does nothing.
-    PutBack { uuid: String, ids: Vec<(ItemId, ItemId)>, number: u64 },
+    PutBack { uuid: String, ids: Vec<(ItemId, ItemId)> },
     /// So long after the last change made here, TIDAL's list of a playlist counts as it is again, also where it looks
     /// like an old one.
     Settled { uuid: String },
@@ -1672,7 +1672,7 @@ async fn make_change(client: &mut TidalClient, cmd: Cmd, number: u64, half: &mut
             let mut ids = Vec::new();
             let result = client.put_back(&uuid, &runs, &order, &mut back, &mut ids).await;
             if !ids.is_empty() {
-                also.push(Ev::PutBack { uuid, ids, number });
+                also.push(Ev::PutBack { uuid, ids });
             }
             *half = (back.sent > 0).then(|| format!("Only {} of {} are back in “{title}”", back.taken, tracks(back.asked)));
             result?;
@@ -3084,7 +3084,7 @@ pub(crate) mod change_tests {
             let (address, _, held) = serve_playlist(&[1, 2, 3], move |line, _| (is_change(line) && changes.fetch_add(1, Ordering::Relaxed) == refused).then_some(429));
             held.lock().unwrap().gone = vec![90];
             let told = answers(&address, vec![put_back(Some(entry(2)), ids)], |event| matches!(event, Ev::Playlists(..)));
-            told.into_iter().find_map(|event| if let Ev::PutBack { ids, number: 1, .. } = event { Some(ids) } else { None })
+            told.into_iter().find_map(|event| if let Ev::PutBack { ids, .. } = event { Some(ids) } else { None })
         };
         let pairs = |from: u64, to: u64, first: u64| (from..=to).map(|id| (format!("old{id}").into(), format!("e{}", id - from + first).into())).collect::<Vec<_>>();
         assert_eq!(new_ids(9, vec![90, 20, 21]), Some(pairs(20, 21, 4)));
