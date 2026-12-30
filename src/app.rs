@@ -2659,14 +2659,7 @@ impl App {
         if pressed(Modifiers::NONE, Key::Space) {
             self.toggle_play();
         }
-        // with Ctrl first, so the plain arrows below don't fire as well
-        if pressed(Modifiers::COMMAND, Key::ArrowRight) {
-            self.advance(false);
-        }
-        if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
-            self.previous();
-        }
-        // before the plain arrows, which would take them too
+        // before all other arrows, which would take these too
         if takes_key(ctx, Key::ArrowLeft, Modifiers::ALT) && shows_view {
             self.go_back();
         }
@@ -2677,6 +2670,13 @@ impl App {
         ctx.input_mut(|i| {
             i.events.retain(|event| !matches!(event, egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, modifiers, .. } if modifiers.alt));
         });
+        // with Ctrl first, so the plain arrows below don't fire as well
+        if pressed(Modifiers::COMMAND, Key::ArrowRight) {
+            self.advance(false);
+        }
+        if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
+            self.previous();
+        }
         if pressed(Modifiers::NONE, Key::ArrowRight) {
             self.seek_by(10.0);
         }
@@ -2709,8 +2709,8 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::Comma) {
             self.open_settings();
         }
-        // Some keyboards need Shift for it, others do not.
-        if takes_key(ctx, Key::Questionmark, Modifiers::NONE) | takes_key(ctx, Key::Questionmark, Modifiers::SHIFT) {
+        // Not `takes_key`: with Shift let go first the key comes up as "/", and egui calls the next press a repeat.
+        if pressed(Modifiers::NONE, Key::Questionmark) {
             self.settings_tab = SettingsTab::Shortcuts;
             self.open_settings();
         }

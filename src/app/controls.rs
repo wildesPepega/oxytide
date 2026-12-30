@@ -156,13 +156,17 @@ mod tests {
         }
         assert_eq!(state(&test), (1, true, RepeatMode::All, true));
         assert_eq!(likes_sent(&mut test), [(2, true)]);
+
+        hold(&mut test, Key::Questionmark, Modifiers::SHIFT);
+        assert!(test.app.settings_open && test.app.settings_tab == SettingsTab::Shortcuts);
+        assert_eq!(state(&test), (1, true, RepeatMode::All, true));
     }
 
     #[test]
     fn letters_with_ctrl_alt_or_command_do_nothing() {
         let mac = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
-        let alt_gr = Modifiers { alt: true, ..CTRL };
-        for modifiers in [CTRL, Modifiers::ALT, Modifiers::COMMAND, mac, alt_gr] {
+        let ctrl_alt = Modifiers { alt: true, ..CTRL };
+        for modifiers in [CTRL, Modifiers::ALT, Modifiers::COMMAND, mac, ctrl_alt] {
             let mut test = app();
             for key in [Key::L, Key::S, Key::R, Key::Q] {
                 tap(&mut test, key, modifiers);
@@ -300,11 +304,13 @@ mod tests {
         let mut test = on_a_playlist();
         test.app.forward_history = vec![Loc::Home];
         test.app.cfg.volume = 0.5;
-        let before = (place(&test), test.app.position, test.app.cfg.volume);
-        let shifted = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].map(|key| (key, alt_shift));
-        for (key, modifiers) in shifted.into_iter().chain([(Key::ArrowUp, Modifiers::ALT), (Key::ArrowDown, Modifiers::ALT)]) {
+        let now = |test: &TestApp| (place(test), test.app.queue_index, test.app.position, test.app.cfg.volume);
+        let before = now(&test);
+        let arrows = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
+        let with_more = [alt_shift, Modifiers { alt: true, ..CTRL }].into_iter().flat_map(|modifiers| arrows.map(|key| (key, modifiers)));
+        for (key, modifiers) in with_more.chain([(Key::ArrowUp, Modifiers::ALT), (Key::ArrowDown, Modifiers::ALT)]) {
             tap(&mut test, key, modifiers);
-            assert_eq!((place(&test), test.app.position, test.app.cfg.volume), before, "{key:?}, {modifiers:?}");
+            assert_eq!(now(&test), before, "{key:?}, {modifiers:?}");
         }
     }
 
@@ -335,6 +341,21 @@ mod tests {
             }
             test.frame(vec![Event::Text("x".into())]);
             assert_eq!((test.app.search_query.as_str(), test.app.settings_open), ("x", false), "{modifiers:?}");
+        }
+    }
+
+    /// With Shift let go first, the key comes up as "/", and egui still takes "?" for held.
+    #[test]
+    fn a_question_mark_works_again_after_shift_was_let_go_first() {
+        let mut test = app();
+        for attempt in 1..=2 {
+            test.modifiers = Modifiers::SHIFT;
+            test.frame(vec![event(Key::Questionmark, Modifiers::SHIFT, true)]);
+            test.modifiers = Modifiers::NONE;
+            test.frame(vec![event(Key::Slash, Modifiers::NONE, false)]);
+            assert!(test.app.settings_open && test.app.settings_tab == SettingsTab::Shortcuts, "attempt {attempt}");
+            (test.app.settings_open, test.app.settings_tab) = (false, SettingsTab::Playback);
+            test.frame(vec![]);
         }
     }
 
