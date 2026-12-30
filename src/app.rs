@@ -2325,6 +2325,10 @@ impl App {
             self.claim();
         }
         self.from_disk.remove(&track.id);
+        if self.offline {
+            // an address from before the break would pass for a sign of life
+            self.net.forget_stream(track.id);
+        }
         self.asked = (self.asked.0 + 1, by);
         self.net.send(Cmd::ResolveTrack {
             track_id: track.id,
@@ -3804,6 +3808,7 @@ impl App {
         (self.playing_from, self.sought) = (None, None);
         self.noted.clear();
         self.forget_queue();
+        self.radio_for = None;
         // the network side forgets the tokens too, and drops what was asked for until now; first, so that
         // no answer on its way writes to the cache after it is cleared
         self.net.send(Cmd::Logout);
@@ -9600,6 +9605,16 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_song_is_not_started_from_a_known_address_while_offline() {
+        let mut evening = last_session(60.0);
+        evening.test.app.offline = true;
+        evening.test.app.net.know_stream(1);
+        evening.test.app.toggle_play();
+        assert_eq!((evening.now(), evening.requests()), ((1, true, false, 60.0), vec![1]));
+        assert!(!evening.test.app.net.knows_stream(1), "it would be answered without a connection");
+    }
+
+    #[test]
     fn without_a_stream_for_a_song_that_broke_off_the_next_one_comes() {
         let mut evening = Evening::new(RepeatMode::Off, 2);
         evening.begins();
@@ -10058,6 +10073,18 @@ mod tests {
         }
         test.app.handle_net_events();
         assert!(is_forgotten(&test.app) && test.app.home_load == HomeLoad::Waiting);
+    }
+
+    #[test]
+    fn similar_songs_asked_for_before_signing_out_stay_away() {
+        let mut evening = Evening::new(RepeatMode::Off, 1);
+        evening.begins();
+        evening.test.frame(vec![]);
+        assert_eq!(evening.test.app.radio_for, Some(1));
+        evening.test.app.logout();
+        evening.test.events.send(Ev::Radio { track_id: 1, tracks: vec![test_app::song(8)] }).unwrap();
+        evening.test.frame(vec![]);
+        assert_eq!(list(&evening), Vec::<u64>::new());
     }
 
     #[test]

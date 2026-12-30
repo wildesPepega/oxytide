@@ -3125,7 +3125,8 @@ pub(crate) mod change_tests {
         for track_id in 1..=3 {
             assert!(net.send(Cmd::SetLiked { track_id, liked: true }));
         }
-        assert!(closes(&net, Duration::from_secs(3)) < Duration::from_secs(1));
+        // Windows takes about 2 s to refuse each of them
+        assert!(closes(&net, Duration::from_secs(30)) < Duration::from_secs(20));
         assert!(!net.has_changes());
     }
 
