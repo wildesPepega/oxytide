@@ -36,6 +36,7 @@
 - **The queue:** it is still there after a restart. You can drag its songs into another order, take a change back with *Undo* or Ctrl+Z, and save the whole queue as a new playlist. It also names the list you started it from; click the name to go to the current song in that list.
 - **Your playlists:** drag a song to another place, or use its menu to move it to the top or the end. You can select several songs in a playlist, an album, a mix or your liked songs, then play them next, add them to the queue or to a playlist, or remove them from your own. Songs and whole albums can also start a new playlist. *Undo* or Ctrl+Z takes back a move or a removal.
 - **Sorting:** sort a playlist, an album, a mix or your liked songs by title, artist, album, length, date added, tempo or key, in either direction. The list also plays in that order, and Oxytide remembers it for each list on your computer.
+- **Explicit songs:** a small "E" after the title marks them in lists, in the search and on artist pages.
 - **Your library:** save playlists, mixes and albums to it, or take them out again. TIDAL's own apps show the same library.
 - **Downloads:** albums, playlists and songs for offline listening, stored encrypted for your account.
 - **Links:** paste a TIDAL, Spotify or YouTube link into the search and it opens on TIDAL. Public Spotify playlists can be imported as TIDAL playlists.

@@ -1316,6 +1316,23 @@ pub fn heart_font(size: f32, filled: bool) -> FontId {
     FontId::new(size * 1.15, if filled { fill_family() } else { FontFamily::Proportional })
 }
 
+pub fn explicit_mark_width(height: f32) -> f32 {
+    height
+}
+
+/// The "E" of an explicit song. It senses no click, so that one on it is one on what lies below.
+pub fn explicit_mark(ui: &mut Ui, id: egui::Id, left_center: egui::Pos2, height: f32) -> Rect {
+    let l = look();
+    let rect = Rect::from_min_size(left_center - egui::vec2(0.0, height / 2.0), egui::vec2(explicit_mark_width(height), height));
+    let painter = ui.painter();
+    painter.rect_stroke(rect, l.round(3.0), Stroke::new(1.0_f32, l.text_dim), egui::StrokeKind::Inside);
+    let letter = painter.layout_no_wrap("E".into(), FontId::new(height * 0.75, strong_family()), l.text_dim);
+    // centred by its ink, not by the line it stands on
+    painter.galley(rect.center() - letter.mesh_bounds.center().to_vec2(), letter, l.text_dim);
+    ui.interact(rect, id, Sense::hover()).on_hover_text("Explicit");
+    rect
+}
+
 /// A round heart toggle button.
 pub fn heart_button(ui: &mut Ui, liked: bool, size: f32, enabled: bool) -> Response {
     let l = look();

@@ -6954,6 +6954,8 @@ fn opens_artists(ui: &egui::Ui, ctx: &TrackCtx) -> bool {
     ctx.is_picked.is_none() && !ctx.drags && !ui.input(|input| input.modifiers.shift || input.modifiers.command)
 }
 
+const MARK_GAP: f32 = 6.0;
+
 /// The artist beside the title, and the length, in a row with `rows = "covers"`.
 const COVER_ROW_SMALL: f32 = 14.5;
 
@@ -6962,6 +6964,7 @@ const COVER_ROW_SMALL: f32 = 14.5;
 fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &egui::Response, track: &Track, is_current: bool, ctx: &TrackCtx) -> Option<Artist> {
     const TITLE: f32 = 16.5;
     const GAP: f32 = 9.0;
+    const MARK: f32 = 13.0;
     let l = look();
     let (rect, mid) = (row.rect, row.rect.center().y);
     if let Some(is_picked) = ctx.is_picked {
@@ -6975,7 +6978,9 @@ fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &
     let (left, right) = (rect.left() + 50.0, text_end(rect, ctx));
     let room = (right - left).max(1.0);
     let for_artists = links_width(ui, &artists, small);
-    let for_title = (room - GAP - for_artists).max(room * 0.6);
+    let is_explicit = track.explicit == Some(true);
+    let marked = if is_explicit { MARK_GAP + ui::explicit_mark_width(MARK) } else { 0.0 };
+    let for_title = ((room - GAP - for_artists).max(room * 0.6) - marked).max(1.0);
     let title = RichText::new(&track.title).size(TITLE);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title.color(l.text) };
     let title = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Truncate), for_title, egui::TextStyle::Body);
@@ -6986,10 +6991,13 @@ fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &
     if row.hovered() && !ctx.drags {
         underline(ui, title_rect);
     }
+    if is_explicit {
+        ui::explicit_mark(ui, row.id.with("explicit"), egui::pos2(title_rect.right() + MARK_GAP, title_rect.center().y), MARK);
+    }
 
     let name = ui.painter().layout_no_wrap("A".into(), egui::FontId::proportional(COVER_ROW_SMALL), l.text_dim);
     let top = line - baseline(&name);
-    let area = egui::Rect::from_min_max(egui::pos2(title_rect.right() + GAP, top), egui::pos2(right, top + name.size().y));
+    let area = egui::Rect::from_min_max(egui::pos2(title_rect.right() + marked + GAP, top), egui::pos2(right, top + name.size().y));
     if !area.is_positive() {
         return None;
     }
@@ -7015,6 +7023,7 @@ fn text_row(
     hovered: bool,
     ctx: &TrackCtx,
 ) -> Option<Artist> {
+    const MARK: f32 = 12.0;
     let (l, rect) = (look(), row.rect);
     let painter = ui.painter();
     if is_current {
@@ -7066,7 +7075,14 @@ fn text_row(
     child.spacing_mut().item_spacing.y = 1.0;
     let title = RichText::new(&track.title).size(14.5);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
-    child.add(egui::Label::new(title).truncate());
+    let is_explicit = track.explicit == Some(true);
+    let marked = if is_explicit { MARK_GAP + ui::explicit_mark_width(MARK) } else { 0.0 };
+    child.set_max_width((text_rect.width() - marked).max(1.0));
+    let title = child.add(egui::Label::new(title).truncate()).rect;
+    child.set_max_width(text_rect.width());
+    if is_explicit {
+        ui::explicit_mark(&mut child, row.id.with("explicit"), egui::pos2(title.right() + MARK_GAP, title.center().y), MARK);
+    }
     let (artists, small) = (track.artist_list(), |_: &egui::Ui, name: &str| RichText::new(name).size(12.5).color(l.text_dim));
     let top = child.cursor().top();
     let artist = artist_links(&mut child, &artists, false, opens_artists(ui, ctx), small);
@@ -10124,5 +10140,212 @@ mod rewind_view_tests {
         assert_eq!(group_thousands(0), "0");
         assert_eq!(group_thousands(999), "999");
         assert_eq!(group_thousands(1_234_567), "1,234,567");
+    }
+}
+
+#[cfg(test)]
+mod explicit_tests {
+    use eframe::egui::{vec2, Color32, Event, Modifiers, MouseWheelUnit, PointerButton, Rect, Shape, Vec2};
+
+    use super::*;
+    use crate::app::pieces::tests::{flood, place, WINDOW};
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::theme::files::{FLOOD, GLASS};
+
+    fn rated(id: u64, explicit: Option<bool>) -> Track {
+        Track { explicit, ..song(id) }
+    }
+
+    fn themed(theme: &str, window: Vec2) -> TestApp {
+        if theme == FLOOD { flood(window) } else { TestApp::new(window) }
+    }
+
+    /// "Morning", open, with these songs.
+    fn opened(theme: &str, window: Vec2, tracks: Vec<Track>) -> TestApp {
+        let mut test = themed(theme, window);
+        test.open_songs(0);
+        *test.songs() = tracks;
+        test
+    }
+
+    fn rest(test: &mut TestApp) -> Drawn {
+        for _ in 0..20 {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    /// The small squares with an "E" in them.
+    fn marks(drawn: &Drawn) -> Vec<Rect> {
+        fn squares(shape: &Shape, clip: Rect, found: &mut Vec<Rect>) {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| squares(shape, clip, found)),
+                Shape::Rect(shape) if (shape.rect.width() - shape.rect.height()).abs() < 0.1 && shape.rect.width() < 20.0 && clip.contains(shape.rect.center()) => found.push(shape.rect),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        drawn.shapes.iter().for_each(|clipped| squares(&clipped.shape, clipped.clip_rect, &mut found));
+        let letters = drawn.texts("E");
+        found.retain(|square| letters.iter().any(|letter| square.contains(letter.center())));
+        found
+    }
+
+    #[track_caller]
+    fn colour(drawn: &Drawn, text: &str) -> Color32 {
+        fn find(shape: &Shape, text: &str) -> Option<Color32> {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, text)),
+                Shape::Text(shape) if shape.galley.text() == text => Some(shape.galley.job.sections[0].format.color),
+                _ => None,
+            }
+        }
+        drawn.shapes.iter().find_map(|clipped| find(&clipped.shape, text)).unwrap_or_else(|| panic!("no {text}"))
+    }
+
+    /// What can be clicked in the window, with its place.
+    fn clickable(test: &TestApp) -> Vec<(egui::Id, Rect)> {
+        test.ctx.viewport(|view| view.prev_pass.widgets.layers().flat_map(|(_, all)| all).filter(|widget| widget.sense.senses_click()).map(|widget| (widget.id, widget.rect)).collect())
+    }
+
+    fn wheel(test: &mut TestApp, at: egui::Pos2, by: f32) {
+        test.frame(vec![Event::PointerMoved(at)]);
+        test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -by), modifiers: Modifiers::NONE }]);
+    }
+
+    #[test]
+    fn explicit_songs_have_a_mark() {
+        for theme in [GLASS, FLOOD] {
+            for page in ["list", "search", "artist"] {
+                let what = format!("{theme}, {page}");
+                let songs = vec![rated(1, Some(true)), rated(3, Some(false)), rated(4, None)];
+                let mut test = opened(theme, WINDOW, songs.clone());
+                // neither the player nor the queue shows it
+                test.app.current = Some(rated(2, Some(true)));
+                test.app.queue = vec![rated(2, Some(true)); 3];
+                test.app.queue_open = theme == GLASS;
+                match page {
+                    "search" => {
+                        test.app.go_search();
+                        test.app.results = Some(crate::model::SearchResults { tracks: songs, ..Default::default() });
+                    }
+                    "artist" => {
+                        test.app.view = View::Artist;
+                        test.app.current_artist = Some(9);
+                        test.app.artist_pages.insert(9, ArtistPage { top_tracks: songs, done: true, ..Default::default() }, 1);
+                    }
+                    _ => {}
+                }
+                let drawn = rest(&mut test);
+                let found = marks(&drawn);
+                assert_eq!(found.len(), 1, "{what}: {found:?}");
+                let (mark, title) = (found[0], drawn.texts("Song 1")[0]);
+                assert!(mark.left() >= title.right() && title.y_range().contains(mark.center().y), "{what}: {mark:?} by {title:?}");
+                let letter = drawn.texts("E")[0];
+                assert!((letter.center() - mark.center()).length() < 0.75, "{what}: {letter:?} in {mark:?}");
+                assert_eq!(colour(&drawn, "E"), colour(&drawn, "Artist 1"), "{what}");
+
+                assert!(drawn.texts("Explicit").is_empty(), "{what}");
+                test.frame(vec![Event::PointerMoved(mark.center())]);
+                assert_eq!(rest(&mut test).texts("Explicit").len(), 1, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_title_is_cut_before_the_mark() {
+        let title = "A rather long title ".repeat(12);
+        for window in [vec2(480.0, 300.0), vec2(760.0, 440.0), WINDOW] {
+            for theme in [GLASS, FLOOD] {
+                for artist in ["Artist 1".to_string(), "Artist with a long name ".repeat(8)] {
+                    let what = format!("{theme} at {window}, {} letters of artist", artist.len());
+                    // one without a mark above, to compare with
+                    let tracks = [(3, None), (1, Some(true))].map(|(id, is)| {
+                        let mut track = Track { title: title.clone(), ..rated(id, is) };
+                        track.artist.as_mut().unwrap().name.clone_from(&artist);
+                        track
+                    });
+                    let mut test = opened(theme, window, tracks.into());
+                    test.app.liked_ids.insert(1);
+                    // room to scroll the row into a low window
+                    test.songs().extend((4..20).map(song));
+                    let mut drawn = rest(&mut test);
+                    for _ in 0..20 {
+                        let page = place(&test, "content");
+                        // all of its row, not the upper half only
+                        if marks(&drawn).first().is_some_and(|mark| mark.center().y < page.bottom() - 30.0) {
+                            break;
+                        }
+                        wheel(&mut test, page.center(), 30.0);
+                        drawn = rest(&mut test);
+                    }
+                    // else the tooltip of the title under it is found too
+                    test.frame(vec![Event::PointerGone]);
+                    drawn = rest(&mut test);
+                    let found = marks(&drawn);
+                    assert_eq!(found.len(), 1, "{what}: {found:?}");
+                    let mark = found[0];
+                    let row = clickable(&test).into_iter().map(|(_, rect)| rect).find(|rect| [46.0, 54.0].contains(&rect.height()) && rect.contains(mark.center()));
+                    let row = row.unwrap_or_else(|| panic!("{what}: no row around {mark:?}"));
+                    assert!(row.contains_rect(mark), "{what}: {mark:?} in {row:?}");
+                    let [unmarked, title] = drawn.texts(&title)[..] else { panic!("{what}: not both titles") };
+                    assert!(title.right() <= mark.left(), "{what}: {title:?} before {mark:?}");
+                    // a title is cut at a letter, so it may end that much before its room does
+                    assert!(mark.right() <= unmarked.right() + 10.0, "{what}: {mark:?} takes more than the room of {unmarked:?}");
+                    for artist in drawn.texts(&artist) {
+                        assert!(!mark.intersects(artist), "{what}: {mark:?} on {artist:?}");
+                    }
+                    let heart = drawn.texts(icons::HEART).into_iter().find(|heart| row.contains(heart.center())).unwrap_or_else(|| panic!("{what}: no heart"));
+                    assert!(mark.right() < heart.left(), "{what}: {mark:?} before {heart:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_mark_is_one_on_the_row() {
+        for theme in [GLASS, FLOOD] {
+            for button in [PointerButton::Primary, PointerButton::Secondary] {
+                let mut test = opened(theme, WINDOW, vec![rated(1, Some(true)), rated(3, None)]);
+                let found = marks(&rest(&mut test));
+                assert_eq!(found.len(), 1, "{theme}: {found:?}");
+                test.frame(vec![Event::PointerMoved(found[0].center())]);
+                // the heart of a song that is not liked shows while its row is pointed at
+                let drawn = rest(&mut test);
+                assert!(drawn.texts(icons::HEART).iter().any(|heart| (heart.center().y - found[0].center().y).abs() < 20.0), "{theme}: the row is not pointed at");
+                test.press(found[0].center(), button);
+                let drawn = rest(&mut test);
+                if button == PointerButton::Primary {
+                    assert_eq!((test.app.queue[test.app.queue_index].id, test.app.playing_from.as_deref()), (1, Some("Morning")), "{theme}");
+                } else {
+                    assert!(drawn.contains("Go to album"), "{theme}: no menu");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_keep_their_ids_with_the_mark() {
+        for theme in [GLASS, FLOOD] {
+            let [with, without] = [true, false].map(|is| {
+                let mut test = opened(theme, WINDOW, (1..=4).map(|id| rated(id, Some(is))).collect());
+                assert_eq!(marks(&rest(&mut test)).len(), if is { 4 } else { 0 }, "{theme}");
+                let page = place(&test, "content");
+                let mut ids: Vec<egui::Id> = clickable(&test).into_iter().filter(|(_, rect)| page.contains(rect.center())).map(|(id, _)| id).collect();
+                ids.sort_by_key(|id| id.value());
+                ids
+            });
+            assert_eq!(with, without, "{theme}");
+
+            let mut test = opened(theme, WINDOW, (1..=100).map(|id| rated(id, Some(id % 2 == 1))).collect());
+            let title = rest(&mut test).texts("Song 5")[0];
+            test.press(title.center(), PointerButton::Secondary);
+            assert!(rest(&mut test).contains("Go to album"), "{theme}");
+            let page = place(&test, "content");
+            wheel(&mut test, egui::pos2(page.right() - 30.0, page.center().y), 120.0);
+            let drawn = rest(&mut test);
+            assert!(drawn.texts("Song 5").first().is_none_or(|now| now.top() < title.top() - 60.0), "{theme}: the page did not scroll");
+            assert!(!marks(&drawn).is_empty() && drawn.contains("Go to album"), "{theme}: the menu is gone");
+        }
     }
 }
