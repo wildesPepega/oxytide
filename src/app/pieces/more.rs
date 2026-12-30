@@ -1,7 +1,7 @@
 //! What the drawing on the screen has no room for, and the "…" menu that has it instead.
 
 use eframe::egui::menu::{BarState, MenuRoot};
-use eframe::egui::{self, pos2, vec2, Button as Entry, Rect, RichText, Ui, UiBuilder, Vec2};
+use eframe::egui::{self, pos2, vec2, Button as Entry, Event, Key, PointerButton, RawInput, Rect, RichText, Ui, UiBuilder, Vec2};
 
 use super::header::top_tile;
 use super::player::{gap, side};
@@ -500,6 +500,40 @@ impl App {
         BarState::default().store(ctx, egui::Id::new(CONTEXT_MENU));
     }
 
+    /// A left press beside a context menu only closes it: egui would also give the click to what lies there. The wheel
+    /// does not move the covers below the menu of the queue either.
+    pub(in crate::app) fn shield_menu(&mut self, ctx: &egui::Context, input: &mut RawInput) {
+        let bar = BarState::load(ctx, egui::Id::new(CONTEXT_MENU));
+        let mut root = bar.as_ref().filter(|_| shows_context_menu(ctx));
+        let holds_row = self.queue_menu_holds_row(ctx);
+        let mut pointer = ctx.pointer_latest_pos();
+        input.events.retain(|event| match event {
+            Event::PointerMoved(at) => {
+                pointer = Some(*at);
+                true
+            }
+            // egui closes the menu itself, and what comes after is not about it any more
+            Event::Key { key: Key::Escape, pressed: true, .. } => {
+                root = None;
+                true
+            }
+            Event::PointerButton { pos, button, pressed: true, .. } => {
+                let is_closed = root.take_if(|root| !root.menu_state.read().area_contains(*pos)).is_some();
+                if is_closed {
+                    Self::close_context_menu(ctx);
+                }
+                if *button != PointerButton::Primary {
+                    return true;
+                }
+                self.is_press_spent = is_closed;
+                !is_closed
+            }
+            Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => !std::mem::take(&mut self.is_press_spent),
+            Event::MouseWheel { .. } if holds_row => root.is_none_or(|root| pointer.is_some_and(|at| root.menu_state.read().area_contains(at))),
+            _ => true,
+        });
+    }
+
     /// Whether the settings menu has the entries that no `controls` have room for.
     pub(in crate::app) fn extras_in_settings(&self) -> bool {
         self.rects.extras == Extras::Homeless && !self.rects.missing.settings
@@ -643,4 +677,237 @@ fn free_corner(area: Rect, taken: &[Rect]) -> Rect {
         top += size + TILE_GAP;
     }
     at(room.right(), room.top())
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{pos2, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect};
+
+    use super::super::queue_level::tests::frames;
+    use super::super::tests::{flood, glass, only, place, WINDOW};
+    use super::super::wall::WallKind;
+    use super::{icons, shows_context_menu, BarState, CONTEXT_MENU};
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::model::Playlist;
+    use crate::theme::parts::Rows;
+    use crate::theme::read::read;
+
+    const BOARD: &str = include_str!("../../../examples/themes/board.toml");
+
+    /// Where a right click opens a menu, and a place beside it with something else to click on.
+    struct Scene {
+        what: String,
+        test: TestApp,
+        menu: Pos2,
+        beside: Pos2,
+        /// What is open and what loads after a click beside the menu.
+        wanted: (Option<String>, Option<u64>),
+        /// The entry of a menu that does the same.
+        entry: String,
+    }
+
+    fn lists(prefix: &str, name: &str) -> Vec<Playlist> {
+        (1..=9).map(|n| Playlist { uuid: format!("{prefix}{n}"), title: format!("{name} {n}"), ..Default::default() }).collect()
+    }
+
+    /// `text`, if it lies in `area`.
+    #[track_caller]
+    fn within(drawn: &Drawn, area: Rect, text: &str) -> Pos2 {
+        let all = drawn.texts(text);
+        let found: Vec<Pos2> = all.iter().map(Rect::center).filter(|at| area.y_range().contains(at.y) && area.expand(200.0).contains(*at)).collect();
+        assert_eq!(found.len(), 1, "\"{text}\" in {area:?}: {all:?}");
+        found[0]
+    }
+
+    fn scenes() -> Vec<Scene> {
+        let board = || {
+            let mut test = TestApp::new(WINDOW);
+            test.pick(read(BOARD).unwrap_or_else(|problem| panic!("{problem}")));
+            test.wait_for_fonts();
+            test
+        };
+        let themes: [(&str, &dyn Fn() -> TestApp); 3] = [("Glass", &glass), ("Flood", &|| flood(WINDOW)), ("Board", &board)];
+        let play = format!("{}  Play", icons::PLAY);
+        let open_it = format!("{}  Open", icons::FOLDER_OPEN);
+        let mut scenes = Vec::new();
+        for (theme, open) in themes {
+            let mut test = open();
+            // not the songs of the page
+            (test.app.queue, test.app.queue_index, test.app.current) = (vec![song(21)], 0, Some(song(21)));
+            test.open_songs(9);
+            let drawn = frames(&mut test, 20);
+            let [menu, beside] = ["Song 3", "Song 1"].map(|name| only(&drawn, name).center());
+            scenes.push(Scene { what: format!("{theme}: songs"), test, menu, beside, wanted: (Some("Morning".into()), Some(1)), entry: play.clone() });
+
+            let mut test = open();
+            test.app.playlists = lists("p", "List");
+            test.open_songs(9);
+            let drawn = frames(&mut test, 20);
+            let nav = place(&test, "nav");
+            let [menu, beside] = ["List 5", "List 3"].map(|name| pos2(nav.center().x, within(&drawn, nav, name).y));
+            scenes.push(Scene { what: format!("{theme}: library"), test, menu, beside, wanted: (Some("p3".into()), None), entry: open_it.clone() });
+
+            let mut test = open();
+            test.app.home = vec![("Popular".into(), lists("c", "Card"))];
+            let drawn = frames(&mut test, 20);
+            let [menu, beside] = ["Card 2", "Card 1"].map(|name| drawn.texts(name)[0].center());
+            scenes.push(Scene { what: format!("{theme}: cards"), test, menu, beside, wanted: (Some("c1".into()), None), entry: open_it.clone() });
+
+            if theme != "Glass" {
+                let mut test = open();
+                test.app.playlists = lists("p", "List");
+                test.app.open_wall(WallKind::Playlists);
+                let drawn = frames(&mut test, 20);
+                let wall = place(&test, "wall");
+                let [menu, beside] = ["List 3", "List 2"].map(|name| drawn.texts(name).iter().map(Rect::center).find(|at| wall.contains(*at)).unwrap());
+                scenes.push(Scene { what: format!("{theme}: wall"), test, menu, beside, wanted: (Some("p2".into()), None), entry: open_it.clone() });
+            }
+        }
+        scenes
+    }
+
+    fn menu_id(test: &TestApp) -> Option<Id> {
+        let bar = BarState::load(&test.ctx, Id::new(CONTEXT_MENU));
+        bar.as_ref().map(|root| root.id).filter(|_| shows_context_menu(&test.ctx))
+    }
+
+    fn click(test: &mut TestApp, at: Pos2, is_quick: bool) {
+        if is_quick {
+            test.frame(vec![Event::PointerMoved(at)]);
+            test.frame(vec![button(at, true), button(at, false)]);
+        } else {
+            test.click(at);
+        }
+        frames(test, 3);
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    impl Scene {
+        #[track_caller]
+        fn open_menu(&mut self) {
+            self.test.press(self.menu, PointerButton::Secondary);
+            frames(&mut self.test, 3);
+            assert!(menu_id(&self.test).is_some(), "{}", self.what);
+            let bar = BarState::load(&self.test.ctx, Id::new(CONTEXT_MENU));
+            assert!(!bar.as_ref().unwrap().menu_state.read().area_contains(self.beside), "{}: it is not beside the menu", self.what);
+        }
+
+        fn choose(&mut self, entry: &str) {
+            let at = *frames(&mut self.test, 3).containing(entry).first().unwrap_or_else(|| panic!("{}: no {entry}", self.what));
+            self.test.click(at.center());
+        }
+
+        fn state(&self) -> (Option<String>, Option<u64>) {
+            let app = &self.test.app;
+            assert!(app.pending.is_empty() && app.dialog.is_none(), "{}", self.what);
+            (app.open_playlist.as_ref().map(|open| open.uuid.clone()), app.loading)
+        }
+    }
+
+    #[test]
+    fn a_click_beside_a_menu_only_closes_it() {
+        let mut rows = Vec::new();
+        for mut scene in scenes() {
+            rows.push(scene.test.app.rows);
+            let before = (scene.state(), scene.test.app.wall.is_open);
+            for is_quick in [false, true] {
+                scene.open_menu();
+                click(&mut scene.test, scene.beside, is_quick);
+                let what = format!("{}, quick: {is_quick}", scene.what);
+                assert_eq!((menu_id(&scene.test), (scene.state(), scene.test.app.wall.is_open)), (None, before.clone()), "{what}");
+            }
+            click(&mut scene.test, scene.beside, false);
+            assert_eq!(scene.state(), scene.wanted, "{}: the next click counts", scene.what);
+        }
+        assert!(rows.contains(&Rows::Text) && rows.contains(&Rows::Covers));
+    }
+
+    #[test]
+    fn a_right_click_beside_a_menu_opens_the_other() {
+        for mut scene in scenes() {
+            let before = scene.state();
+            scene.open_menu();
+            let first = menu_id(&scene.test);
+            scene.test.press(scene.beside, PointerButton::Secondary);
+            frames(&mut scene.test, 3);
+            let other = menu_id(&scene.test);
+            assert!(other.is_some() && other != first && scene.state() == before, "{}", scene.what);
+            let entry = scene.entry.clone();
+            scene.choose(&entry);
+            assert_eq!(scene.state(), scene.wanted, "{}", scene.what);
+        }
+    }
+
+    #[test]
+    fn a_click_in_the_menu_works() {
+        for mut scene in scenes() {
+            scene.open_menu();
+            let add_to = scene.test.frame(vec![]).containing("  Add to playlist")[0].center();
+            scene.test.frame(vec![Event::PointerMoved(add_to)]);
+            scene.choose("New playlist…");
+            assert!(menu_id(&scene.test).is_none() && scene.test.app.dialog.is_some(), "{}: the submenu", scene.what);
+        }
+        for mut scene in scenes() {
+            // the menu of what lies beside in the other tests
+            (scene.menu, scene.beside) = (scene.beside, pos2(1.0, 1.0));
+            scene.open_menu();
+            let entry = scene.entry.clone();
+            scene.choose(&entry);
+            assert_eq!((menu_id(&scene.test), scene.state()), (None, scene.wanted.clone()), "{}", scene.what);
+        }
+    }
+
+    #[test]
+    fn a_release_that_never_comes_costs_no_click() {
+        for (how, after) in [("the focus is lost", vec![]), ("a finger is taken back", vec![Event::PointerGone])] {
+            for in_menu in [false, true] {
+                for mut scene in scenes() {
+                    let what = format!("{}, {how}, in a menu: {in_menu}", scene.what);
+                    let before = scene.state();
+                    scene.open_menu();
+                    scene.test.frame(vec![Event::PointerMoved(scene.beside)]);
+                    scene.test.frame(vec![button(scene.beside, true)]);
+                    scene.test.frame(after.clone());
+                    frames(&mut scene.test, 3);
+                    assert_eq!((menu_id(&scene.test), scene.state()), (None, before.clone()), "{what}");
+                    if in_menu {
+                        scene.open_menu();
+                        let entry = scene.entry.clone();
+                        scene.choose(&entry);
+                        assert_ne!(scene.state(), before, "{what}");
+                    } else {
+                        click(&mut scene.test, scene.beside, false);
+                        assert_eq!(scene.state(), scene.wanted, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_that_closes_by_itself_costs_no_click() {
+        for mut scene in scenes() {
+            scene.open_menu();
+            let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            scene.test.frame(vec![Event::PointerMoved(scene.beside)]);
+            scene.test.frame(vec![escape, button(scene.beside, true)]);
+            scene.test.frame(vec![button(scene.beside, false)]);
+            assert_eq!((menu_id(&scene.test), scene.state()), (None, scene.wanted.clone()), "{}: Escape", scene.what);
+        }
+        // what the menu belongs to goes away with it
+        let mut test = glass();
+        test.open_songs(9);
+        let song = frames(&mut test, 20).texts("Song 3")[0].center();
+        test.press(song, PointerButton::Secondary);
+        assert!(menu_id(&test).is_some());
+        test.app.home = vec![("Popular".into(), lists("c", "Card"))];
+        test.app.open_playlist = None;
+        let card = test.frame(vec![]).texts("Card 1")[0].center();
+        test.frame(vec![Event::PointerMoved(card), button(card, true)]);
+        test.frame(vec![button(card, false)]);
+        assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("c1"));
+    }
 }

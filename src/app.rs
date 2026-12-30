@@ -568,7 +568,7 @@ pub struct App {
     /// The song that the menu of the title was opened for.
     menu_song: Option<Track>,
     queue_menu: Option<pieces::QueueMenu>,
-    /// The press closed that menu, so letting go does nothing either.
+    /// The press closed a menu, so letting go does nothing either.
     is_press_spent: bool,
     wall: pieces::Wall,
     pointed: Option<pieces::Pointed>,
@@ -6002,7 +6002,7 @@ impl eframe::App for App {
                 }
             }
         });
-        self.shield_queue_menu(ctx, input);
+        self.shield_menu(ctx, input);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
