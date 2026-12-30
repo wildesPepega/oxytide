@@ -66,7 +66,7 @@ use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 #[cfg(test)]
 pub use pieces::covers_of_a_glide;
 use controls::Control;
-use elsewhere::By;
+use elsewhere::{By, Pause};
 use list_order::{list_rows, ListOrder, ListSort, ShownRows};
 use pieces::{beside, WallKind, HEADER_HEIGHT};
 use playlist_edit::{add_to_playlist_menu, Chosen, PlaylistStep, Songs, Undo};
@@ -685,6 +685,8 @@ pub struct App {
     sleep: Option<Sleep>,
     /// The music fades out for the timer. A song that would begin by itself now waits for Play instead.
     fades_to_sleep: bool,
+    /// The pause that is there or on its way to the engine.
+    pause: Option<Pause>,
     liked_count: Option<usize>,
 
     eq_shared: Arc<EqShared>,
@@ -1026,6 +1028,7 @@ impl App {
             sleep_list_open: false,
             sleep: None,
             fades_to_sleep: false,
+            pause: None,
             liked_count: None,
             eq_shared,
             eq_selected: 0,
@@ -1629,7 +1632,7 @@ impl App {
                         playing: self.playing,
                         position: self.position,
                     });
-                    if !goes_on {
+                    if !goes_on || self.listen.is_unannounced() {
                         self.listen_begins();
                     }
                 }
@@ -1660,16 +1663,23 @@ impl App {
                         self.duration = duration;
                     }
                 }
-                AudioEv::Paused(paused) if self.in_jam() => self.jam_paused(paused),
+                AudioEv::Paused(paused) if self.in_jam() => {
+                    self.jam_paused(paused);
+                    if !paused {
+                        self.paused_song_begins();
+                    }
+                }
                 AudioEv::Paused(paused) => {
                     if paused && self.ends_sleep() {
                         self.net.send(Cmd::DropClaim);
                     }
                     self.unanswered_seek.take_if(|_| !paused);
                     self.playing = !paused;
-                    if !paused && self.loading.is_none() && self.listen.is_unheard() {
-                        // it was paused before it began
-                        self.listen_begins();
+                    if self.loading.is_none() {
+                        self.pause = paused.then(|| self.pause.unwrap_or(Pause::Holds));
+                    }
+                    if !paused {
+                        self.paused_song_begins();
                     }
                     self.remember_position();
                     self.discord.send(DiscordCmd::SetPlaying {
@@ -1723,8 +1733,19 @@ impl App {
     fn listen_begins(&mut self) {
         let Some(track) = &self.current else { return };
         self.listen.start(track.id, self.position);
-        if self.playing && self.cfg.scrobble_accounts().any() {
+        if !self.playing {
+            return;
+        }
+        self.listen.announce();
+        if self.cfg.scrobble_accounts().any() {
             self.scrobbler.send(ScrobbleCmd::NowPlaying(crate::scrobble::Song::of(track, self.duration)));
+        }
+    }
+
+    /// The engine plays. If its song was paused when it began, it sounds only now.
+    fn paused_song_begins(&mut self) {
+        if self.playing && self.loading.is_none() && self.listen.is_unannounced() {
+            self.listen_begins();
         }
     }
 
@@ -2286,9 +2307,10 @@ impl App {
         if by == By::Hand {
             self.wakes();
             self.end_listening();
-        } else if self.fades_to_sleep {
-            return self.sleeps_on();
+        } else if self.holds_next() {
+            return self.comes_up_waiting();
         }
+        self.pause = None;
         // a song that begins by itself would be cut off by the preview after a moment
         let play = play && !self.is_listening();
         let track = self.queue[self.queue_index].clone();
@@ -2577,7 +2599,7 @@ impl App {
             // the user pressing "next" on the last track: keep playing it
             None if !auto && !self.finished => self.toast("That was the last track in the queue".into()),
             None if self.waits_for_play() => {}
-            None if self.fades_to_sleep => self.sleeps_on(),
+            None if self.holds_next() => self.comes_up_waiting(),
             None => self.stop_at_end(),
         }
     }
@@ -2650,7 +2672,11 @@ impl App {
         } else {
             self.claim_if_streamed();
         }
-        if self.loading.is_some() {
+        let is_loading = self.loading.is_some();
+        // the engine may not have answered the last press yet
+        let pauses = if is_loading { self.autoplay } else { self.playing && self.pause != Some(Pause::Holds) };
+        self.pause = pauses.then_some(Pause::Holds);
+        if is_loading {
             // nothing plays yet: only decide whether the song starts once it has loaded
             self.autoplay = !self.autoplay;
             self.playing = self.autoplay;
@@ -8396,6 +8422,8 @@ mod debug_shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::mix_tests::{Second, Stage, MODES};
+    use crate::transition::TransitionMode;
 
     #[test]
     fn a_frame_copies_no_songs_of_the_open_playlist() {
@@ -8446,6 +8474,10 @@ mod tests {
         }
 
         pub fn starts(&mut self, id: u64, auto: bool) {
+            self.starts_as(id, auto, auto || self.test.app.autoplay);
+        }
+
+        fn starts_as(&mut self, id: u64, auto: bool, playing: bool) {
             let start = self.test.app.start_seek.filter(|_| !auto).unwrap_or(0.0);
             self.say(vec![AudioEv::Started {
                 track: Box::new(test_app::song(id)),
@@ -8453,7 +8485,7 @@ mod tests {
                 quality: String::new(),
                 auto,
                 fade: 0.0,
-                playing: auto || self.test.app.autoplay,
+                playing,
                 start,
                 codec: None,
                 rate: 44100,
@@ -8702,25 +8734,26 @@ mod tests {
         }
     }
 
+    /// The engine and its mixer under the app.
+    fn runs(evening: &mut Evening, stage: &mut Stage) -> test_app::Drawn {
+        for cmd in evening.asked.try_iter() {
+            stage.ask(cmd);
+        }
+        stage.tick();
+        evening.test.frame(vec![])
+    }
+
     #[test]
     fn one_press_goes_on_with_a_song_that_was_paused_before_it_began() {
         use crate::ui::icons;
-        // the engine and its mixer under the app
-        fn runs(evening: &mut Evening, stage: &mut crate::audio::mix_tests::Stage) -> test_app::Drawn {
-            for cmd in evening.asked.try_iter() {
-                stage.ask(cmd);
-            }
-            stage.tick();
-            evening.test.frame(vec![])
-        }
         for is_there in [false, true] {
             let mut evening = Evening::new(RepeatMode::Off, 3);
             evening.begins();
             evening.asked.try_iter().for_each(drop);
-            let (scrobbler, told) = crate::scrobble::Scrobbler::watched();
-            (evening.test.app.scrobbler, evening.test.app.cfg.lastfm_session) = (scrobbler, "session".into());
-            let is_told = || told.try_iter().filter(|cmd| matches!(cmd, ScrobbleCmd::NowPlaying(_))).count();
-            let (mut stage, gate) = crate::audio::mix_tests::Stage::between_two_songs(is_there, evening.said.clone());
+            let is_told = announced(&mut evening.test);
+            let is_told = || is_told().len();
+            let second = if is_there { Second::IsThere } else { Second::Loads };
+            let (mut stage, gate) = Stage::between_two_songs(TransitionMode::Off, second, evening.said.clone());
 
             evening.test.app.toggle_play();
             runs(&mut evening, &mut stage);
@@ -8749,6 +8782,244 @@ mod tests {
             assert!((id, is_playing) == (2, true) && position > 0.2, "{is_there}: {position}");
             assert!(!drawn.texts(icons::PAUSE).is_empty(), "{is_there}");
             assert_eq!(is_told(), 1, "{is_there}");
+        }
+    }
+
+    /// The songs that the services were told to be playing.
+    pub(super) fn announced(test: &mut test_app::TestApp) -> impl Fn() -> Vec<u64> {
+        let (scrobbler, told) = crate::scrobble::Scrobbler::watched();
+        (test.app.scrobbler, test.app.cfg.lastfm_session) = (scrobbler, "session".into());
+        move || told.try_iter().filter_map(|cmd| if let ScrobbleCmd::NowPlaying(song) = cmd { Some(song.id) } else { None }).collect()
+    }
+
+    fn no_song() -> AudioEv {
+        AudioEv::Error { message: "none".into(), is_lost: false }
+    }
+
+    impl Evening {
+        /// Nothing loads by itself, and Play begins with this song.
+        #[track_caller]
+        fn waits_for_play(&mut self, id: u64, at: f64, what: &str) {
+            (0..3).for_each(|_| drop(self.test.frame(vec![])));
+            assert_eq!((self.now(), self.requests()), ((id, false, true, at), vec![]), "{what}");
+            self.test.app.toggle_play();
+            assert_eq!((self.now(), self.requests()), ((id, true, false, at), vec![id]), "{what}: Play");
+            self.is_answered(id);
+            self.begins();
+            assert_eq!(self.now(), (id, true, false, at), "{what}: Play");
+        }
+    }
+
+    #[test]
+    fn a_pause_at_the_end_of_a_song_holds_without_a_next_one() {
+        for mode in MODES {
+            for (second, repeat, next) in [
+                (Second::Fails, RepeatMode::Off, 2),
+                (Second::Fails, RepeatMode::All, 2),
+                (Second::Missing, RepeatMode::Off, 2),
+                (Second::Missing, RepeatMode::One, 1),
+                (Second::Missing, RepeatMode::All, 2),
+            ] {
+                let what = format!("{mode:?}, {second:?}, {repeat:?}");
+                let mut evening = Evening::new(repeat, 3);
+                evening.test.app.cfg.set_transition(mode);
+                evening.begins();
+                evening.requests();
+                evening.asked.try_iter().for_each(drop);
+                let (mut stage, gate) = Stage::between_two_songs(mode, second, evening.said.clone());
+                evening.test.app.toggle_play();
+                runs(&mut evening, &mut stage);
+                if let Some(gate) = gate {
+                    assert_eq!(evening.now(), (1, false, false, 0.0), "{what}: the next song still loads");
+                    gate.wait();
+                }
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while evening.test.app.loading.is_none() && !evening.test.app.finished {
+                    assert!(Instant::now() < deadline, "{what}");
+                    runs(&mut evening, &mut stage);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                evening.waits_for_play(next, 0.0, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_comes_up_during_a_pause_waits_at_its_start() {
+        type Said = (&'static str, fn() -> Vec<AudioEv>);
+        let endings: [Said; 3] = [
+            ("it ends", || vec![AudioEv::Paused(true), AudioEv::Ended]),
+            ("the next one fails", || vec![AudioEv::Paused(true), no_song(), AudioEv::Ended]),
+            ("it had ended before the press", || vec![AudioEv::Ended]),
+        ];
+        let places = [(RepeatMode::Off, 1, 3), (RepeatMode::Off, 3, 4), (RepeatMode::One, 1, 2), (RepeatMode::One, 3, 4), (RepeatMode::All, 1, 3), (RepeatMode::All, 3, 1)];
+        for (when, said) in endings {
+            for (repeat, index, next) in places {
+                let what = format!("{when}, {repeat:?}, song {}", index + 1);
+                let mut evening = Evening::under_way();
+                evening.test.app.cfg.repeat = repeat;
+                evening.test.app.queue_jump(index);
+                evening.is_answered(index as u64 + 1);
+                evening.begins();
+                evening.plays_to(199.9);
+                evening.requests();
+                let timer = Some(sleep::Sleep::At(Instant::now() + Duration::from_secs(1800)));
+                evening.test.app.set_sleep(timer);
+                evening.test.app.toggle_play();
+                evening.say(said());
+                assert_eq!(evening.test.app.sleep, timer, "{what}");
+                evening.waits_for_play(next, 0.0, &what);
+                assert_eq!(evening.test.app.sleep, timer, "{what}: after Play");
+                // the pause is over with it
+                evening.test.app.cfg.repeat = RepeatMode::All;
+                evening.say(vec![AudioEv::Ended]);
+                assert!(evening.now().1 && evening.test.app.loading.is_some(), "{what}: the song after it");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_press_counts_at_the_end_of_a_song() {
+        type Presses = (&'static str, bool, fn(&mut Evening));
+        let presses: [Presses; 6] = [
+            ("pause and play, both too late", true, |evening| (0..2).for_each(|_| evening.test.app.toggle_play())),
+            ("play, too late", true, |evening| {
+                evening.test.app.toggle_play();
+                evening.say(vec![AudioEv::Paused(true)]);
+                evening.test.app.toggle_play();
+            }),
+            ("pause and play", true, |evening| {
+                (0..2).for_each(|_| evening.test.app.toggle_play());
+                evening.say(vec![AudioEv::Paused(true), AudioEv::Paused(false)]);
+            }),
+            ("pause, play and pause", false, |evening| {
+                evening.test.app.toggle_play();
+                evening.say(vec![AudioEv::Paused(true)]);
+                (0..2).for_each(|_| evening.test.app.toggle_play());
+                evening.say(vec![AudioEv::Paused(false), AudioEv::Paused(true)]);
+            }),
+            ("pause, and the timer runs out", false, |evening| {
+                evening.test.app.set_sleep(Some(sleep::Sleep::At(Instant::now())));
+                evening.test.app.look_at_sleep(Instant::now());
+                evening.say(vec![AudioEv::Paused(true)]);
+            }),
+            // its answer comes when the next song loads already
+            ("pause and next", true, |evening| {
+                evening.test.app.queue_jump(0);
+                evening.is_answered(1);
+                evening.begins();
+                evening.test.app.toggle_play();
+                evening.test.app.advance(false);
+                evening.say(vec![AudioEv::Paused(true)]);
+                evening.is_answered(2);
+                evening.begins();
+                evening.requests();
+            }),
+        ];
+        for (what, goes_on, press) in presses {
+            let mut evening = Evening::under_way();
+            press(&mut evening);
+            evening.say(vec![no_song(), AudioEv::Ended]);
+            if goes_on {
+                assert_eq!((evening.now(), evening.requests()), ((3, true, false, 0.0), vec![3]), "{what}");
+            } else {
+                evening.waits_for_play(3, 0.0, what);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pause_holds_for_a_song_that_fails() {
+        // while it loads
+        let mut evening = Evening::under_way();
+        evening.test.app.advance(false);
+        evening.test.app.toggle_play();
+        evening.requests();
+        evening.is_refused(false);
+        evening.waits_for_play(4, 0.0, "it does not load");
+        // it has broken off, which the app does not know yet
+        let mut evening = Evening::under_way();
+        evening.test.app.toggle_play();
+        let told = announced(&mut evening.test);
+        let since = evening.test.app.track_changed;
+        evening.breaks_off(100.0);
+        evening.waits_for_play(2, 100.0, "it breaks off");
+        assert!(told().is_empty() && evening.test.app.track_changed == since, "the same listen");
+    }
+
+    #[test]
+    fn a_pause_for_another_device_does_not_hold_the_next_song() {
+        for said in [vec![AudioEv::Paused(true), no_song(), AudioEv::Ended], vec![AudioEv::Ended]] {
+            let mut evening = Evening::under_way();
+            evening.is_taken_over(Some("phone"));
+            evening.say(said);
+            assert_eq!((evening.now(), evening.claims()), ((3, true, false, 0.0), (vec![(3, false)], 0)));
+        }
+        // the user was there first
+        let mut evening = Evening::under_way();
+        evening.test.app.toggle_play();
+        evening.is_taken_over(Some("phone"));
+        evening.say(vec![AudioEv::Paused(true), AudioEv::Paused(true), AudioEv::Ended]);
+        evening.waits_for_play(3, 0.0, "the user was there first");
+    }
+
+    #[test]
+    fn a_song_is_announced_once_when_it_begins_to_sound() {
+        type Begin = (&'static str, usize, fn(&mut Evening));
+        const PAUSE_AND_PLAY: fn() -> Vec<AudioEv> = || vec![AudioEv::Paused(true), AudioEv::Paused(false)];
+        let begins: [Begin; 9] = [
+            ("it plays", 1, |evening| evening.starts(3, true)),
+            ("pause and play in the first moment", 1, |evening| {
+                evening.starts(3, true);
+                evening.say(PAUSE_AND_PLAY());
+                evening.say(PAUSE_AND_PLAY());
+            }),
+            ("it begins paused", 0, |evening| evening.starts_as(3, true, false)),
+            ("it begins paused, then play", 1, |evening| {
+                evening.starts_as(3, true, false);
+                evening.say(vec![AudioEv::Paused(false)]);
+                evening.say(PAUSE_AND_PLAY());
+            }),
+            ("a short way on before play", 1, |evening| {
+                evening.starts_as(3, true, false);
+                evening.test.app.seek(1.5);
+                evening.plays_to(1.5);
+                evening.say(vec![AudioEv::Paused(false)]);
+            }),
+            ("a long way on before play", 1, |evening| {
+                evening.starts_as(3, true, false);
+                evening.test.app.seek(60.0);
+                evening.plays_to(60.0);
+                evening.say(vec![AudioEv::Paused(false)]);
+            }),
+            ("the output fails before play", 1, |evening| {
+                evening.starts_as(3, true, false);
+                evening.say(vec![AudioEv::OutputFailed]);
+                evening.test.app.toggle_play();
+                evening.is_answered(3);
+                evening.begins();
+            }),
+            ("it breaks off and goes on", 1, |evening| {
+                evening.starts(3, true);
+                evening.breaks_off(50.0);
+                evening.is_answered(3);
+                evening.begins();
+                evening.say(PAUSE_AND_PLAY());
+            }),
+            ("it repeats", 2, |evening| {
+                evening.starts(3, true);
+                evening.test.app.cfg.repeat = RepeatMode::One;
+                evening.say(vec![AudioEv::Ended]);
+                evening.is_answered(3);
+                evening.begins();
+                evening.say(PAUSE_AND_PLAY());
+            }),
+        ];
+        for (what, times, begin) in begins {
+            let mut evening = Evening::under_way();
+            let told = announced(&mut evening.test);
+            begin(&mut evening);
+            assert_eq!(told(), vec![3; times], "{what}");
         }
     }
 

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Rect};
 
+use super::elsewhere::Pause;
 use super::pieces::menu_scroll;
 use super::{menu_item, App};
 use crate::audio::AudioCmd;
@@ -95,8 +96,13 @@ impl App {
         self.fades_to_sleep |= self.sleep == Some(Sleep::AfterSong);
     }
 
+    /// Whether a song that comes up by itself waits for Play.
+    pub(super) fn holds_next(&self) -> bool {
+        self.fades_to_sleep || self.pause == Some(Pause::Holds)
+    }
+
     /// The song of the queue is put in where it was to begin, and waits for Play.
-    pub(super) fn sleeps_on(&mut self) {
+    pub(super) fn comes_up_waiting(&mut self) {
         if self.offline && self.resume.is_none() {
             // as it would be if it began now
             let count = self.queue.len();
@@ -105,11 +111,13 @@ impl App {
             }
         }
         let Some(track) = self.queue.get(self.queue_index).cloned() else { return self.stop_at_end() };
-        let at = self.resume.filter(|(id, _)| *id == track.id).map_or(0.0, |(_, at)| at);
+        let place = self.resume.filter(|(id, _)| *id == track.id);
+        let interrupted = self.interrupted.filter(|id| place.is_some_and(|(song, _)| song == *id));
         self.duration = f64::from(track.duration);
         self.current = Some(track);
         self.forget_seek();
-        self.waits_at(at);
+        self.waits_at(place.map_or(0.0, |(_, at)| at));
+        self.interrupted = interrupted;
     }
 
     pub(super) fn sleep_label(&self) -> String {
@@ -614,7 +622,7 @@ mod tests {
             ("a song that waited at its start", |app| {
                 app.go_to(2);
                 app.fades_to_sleep = true;
-                app.sleeps_on();
+                app.comes_up_waiting();
                 app.set_sleep(Some(Sleep::AfterSong));
                 app.toggle_play();
             }),
