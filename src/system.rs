@@ -223,8 +223,16 @@ impl System {
         if !on {
             self.tray = None;
         } else if self.tray.is_none() && !wait {
-            self.tray = tray::Tray::start(self.notifier.clone());
-            self.push_like();
+            self.put_up_tray(tray::Tray::start(self.notifier.clone()));
+        }
+    }
+
+    /// A new icon knows nothing yet.
+    fn put_up_tray(&mut self, tray: Option<tray::Tray>) {
+        self.tray = tray;
+        self.push_like();
+        if let (Some(tray), Some((playing, _))) = (&self.tray, self.playback) {
+            tray.set_playing(playing);
         }
     }
 
@@ -316,6 +324,18 @@ mod tests {
             system.set_like(liked);
         }
         assert_eq!(system.likes, [Some(false), Some(true), None]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tray_switched_on_again_hears_what_is_playing_and_liked() {
+        let mut system = System::new();
+        system.set_playback(true, 3.0);
+        system.set_like(Some(true));
+        let (tray, mut told) = tray::Tray::unseen();
+        system.put_up_tray(Some(tray));
+        let told: Vec<_> = std::iter::from_fn(|| told.try_recv().ok()).collect();
+        assert!(told.contains(&tray::Change::Playing(true)) && told.contains(&tray::Change::Liked(Some(true))), "{told:?}");
     }
 
     #[test]
@@ -565,7 +585,8 @@ mod tray {
         }
     }
 
-    enum Change {
+    #[derive(Debug, PartialEq)]
+    pub(super) enum Change {
         Playing(bool),
         Liked(Option<bool>),
     }
@@ -633,6 +654,13 @@ mod tray {
             });
             spawned.ok()?;
             Some(Self { changes: changes_tx, stop: Some(stop_tx) })
+        }
+
+        /// An icon that is not there, with what it is told.
+        #[cfg(test)]
+        pub(super) fn unseen() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Change>) {
+            let (changes, told) = tokio::sync::mpsc::unbounded_channel();
+            (Self { changes, stop: None }, told)
         }
 
         pub fn set_playing(&self, playing: bool) {
