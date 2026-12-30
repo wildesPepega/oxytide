@@ -1,12 +1,13 @@
 //! Persisted user settings and session tokens.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::eq::EqSettings;
-use crate::model::Track;
+use crate::model::{Playlist, Track};
 use crate::scrobble::ListenHost;
 use crate::transition::{Transition, TransitionMode};
 
@@ -112,6 +113,9 @@ pub struct Settings {
     /// Playlists and mixes whose songs are mixed whatever `transition` says.
     #[serde(deserialize_with = "or_default")]
     pub mix_lists: Vec<String>,
+    /// How lists are sorted that are not in their original order.
+    #[serde(deserialize_with = "or_default")]
+    pub list_orders: BTreeMap<String, String>,
     /// Crossfade length in seconds.
     pub crossfade_secs: f32,
     /// Make songs about equally loud (TIDAL's `ReplayGain` values).
@@ -148,6 +152,9 @@ pub struct Settings {
     pub last_position: f64,
     /// Playlist/album/mix the last track was played from (`None` for single songs).
     pub last_source: Option<String>,
+    /// That list with its name.
+    #[serde(deserialize_with = "or_default")]
+    pub last_list: Option<Playlist>,
     /// Where that track is in the kept queue, and in its shuffled order.
     pub last_index: usize,
     pub last_shuffle_pos: usize,
@@ -304,6 +311,7 @@ impl Default for Settings {
             transition: TransitionMode::Off,
             mix: false,
             mix_lists: Vec::new(),
+            list_orders: BTreeMap::new(),
             crossfade_secs: 6.0,
             normalize: true,
             normalize_album: false,
@@ -326,6 +334,7 @@ impl Default for Settings {
             last_track: None,
             last_position: 0.0,
             last_source: None,
+            last_list: None,
             last_index: 0,
             last_shuffle_pos: 0,
             last_search_hint: usize::MAX,
@@ -656,6 +665,36 @@ mod tests {
             assert_eq!(read(&format!(r#"{{"transition": "Crossfade", "mix": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Crossfade);
             assert_eq!(read(&format!(r#"{{"transition": "Crossfade", "mix_lists": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Crossfade);
         }
+    }
+
+    #[test]
+    fn odd_list_orders_cost_no_other_setting() {
+        let read = |text: &str| {
+            let settings: Settings = serde_json::from_str(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(settings.refresh_token, "r", "{text}");
+            settings.list_orders
+        };
+        assert!(read(r#"{"refresh_token": "r"}"#).is_empty());
+        for odd in ["3", "null", r#"["added"]"#, r#"{"a": "added", "b": 3}"#] {
+            assert!(read(&format!(r#"{{"list_orders": {odd}, "refresh_token": "r"}}"#)).is_empty(), "{odd}");
+        }
+        let orders: BTreeMap<String, String> = [("a".into(), "-added".into()), ("b".into(), "of a later version".into())].into();
+        let settings = Settings { list_orders: orders.clone(), refresh_token: "r".into(), ..Settings::default() };
+        assert_eq!(read(&serde_json::to_string(&settings).unwrap()), orders);
+    }
+
+    #[test]
+    fn an_odd_last_list_costs_no_other_setting() {
+        let read = |list: &str| {
+            let settings: Settings = serde_json::from_str(&format!(r#"{{"last_list": {list}, "refresh_token": "r"}}"#)).unwrap_or_else(|error| panic!("{list}: {error}"));
+            assert_eq!(settings.refresh_token, "r", "{list}");
+            settings.last_list
+        };
+        for odd in ["3", "null", "[]", r#""Evening""#, r#"{"uuid": 3}"#] {
+            assert!(read(odd).is_none_or(|list| list.uuid.is_empty()), "{odd}");
+        }
+        let list = Playlist { uuid: "a".into(), title: "Evening".into(), ..Playlist::default() };
+        assert_eq!(read(&serde_json::to_string(&list).unwrap()).map(|list| (list.uuid, list.title)), Some(("a".into(), "Evening".into())));
     }
 
     #[test]

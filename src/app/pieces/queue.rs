@@ -5,7 +5,7 @@ use std::time::Duration;
 use eframe::egui::scroll_area::ScrollAreaOutput;
 use eframe::egui::{self, pos2, vec2, CursorIcon, Id, Key, Pos2, Rangef, Rect, RichText, Sense, TextStyle, TextWrapMode, UiBuilder, WidgetText};
 
-use crate::app::{paint_cover, want_cover_ahead, App, Textures, COVERS_AHEAD, COVER_ROW};
+use crate::app::{paint_cover, underline, want_cover_ahead, App, Textures, COVERS_AHEAD, COVER_ROW};
 use crate::jam::room::EntryId;
 use crate::model::Track;
 use crate::theme::look;
@@ -20,6 +20,7 @@ const GAP: f32 = 2.0;
 const EDGE: f32 = 40.0;
 const FASTEST: f32 = 600.0;
 pub const FADED: f32 = 0.4;
+pub(super) const PLAYING_FROM: &str = "Playing from";
 
 /// The mouse button went down on a song of the list. It is dragged once the pointer has moved away from there.
 pub struct RowDrag {
@@ -115,6 +116,7 @@ impl App {
             Remove(usize),
             Press(usize),
             Clear,
+            ToPlaying,
             Menu(egui::Response, Option<usize>),
         }
         let mut act: Option<Act> = None;
@@ -193,6 +195,13 @@ impl App {
                 ui.spacing_mut().item_spacing.y = GAP;
                 if let Some(track) = &self.current {
                     queue_heading(ui, "Now playing", None);
+                    if let Some(list) = self.playing_list() {
+                        if playing_from(ui, &list.title) {
+                            act = Some(Act::ToPlaying);
+                        }
+                    } else {
+                        ui.skip_ahead_auto_ids(1);
+                    }
                     let added_by = self.jam_added_now();
                     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), if added_by.is_some() { JAM_ROW } else { ROW }));
                     queue_row(ui, &self.textures, rect, track, None, added_by.as_deref(), &mut want);
@@ -279,6 +288,7 @@ impl App {
                 self.row_drag = Some(RowDrag { entry, from: row, songs, held: Held::new(&ctx) });
             }
             Some(Act::Clear) => self.clear_queue(),
+            Some(Act::ToPlaying) => self.go_to_playing(),
             Some(Act::Menu(resp, index)) if self.row_drag.as_ref().is_none_or(|drag| !drag.held.is_moving) => {
                 // a finger that rests on the handle would lift the song next
                 self.row_drag = None;
@@ -376,6 +386,25 @@ fn queue_heading(ui: &mut egui::Ui, title: &str, action: Option<&str>) -> bool {
     });
     ui.add_space(2.0);
     clicked
+}
+
+/// The answer is whether the name of the list was clicked.
+fn playing_from(ui: &mut egui::Ui, list: &str) -> bool {
+    let line = vec2(ui.available_width(), 18.0);
+    let resp = ui.allocate_ui_with_layout(line, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add_space(8.0);
+        ui.label(quiet(PLAYING_FROM));
+        let room = (ui.available_width() - 8.0).max(0.0);
+        let name = WidgetText::from(quiet(list).color(look().text)).into_galley(ui, Some(TextWrapMode::Truncate), room, TextStyle::Body);
+        ui.add(egui::Label::new(name).sense(Sense::click()))
+    });
+    let resp = resp.inner;
+    pointer_on_hover(&resp);
+    if resp.hovered() {
+        underline(ui, resp.rect);
+    }
+    ui.add_space(6.0);
+    resp.clicked()
 }
 
 /// One compact queue entry; the current track is not clickable.
@@ -991,5 +1020,58 @@ pub(super) mod tests {
         let last = row(&mut test, 10_000);
         test.click(last);
         assert_eq!(test.app.queue_index, 9_999);
+    }
+
+    /// The link beside "Playing from", and that text.
+    fn playing_from(drawn: &Drawn, name: &str) -> Option<(Rect, Rect)> {
+        let label = drawn.texts("Playing from").first().copied()?;
+        let is_beside = |link: &Rect| (link.center().y - label.center().y).abs() < 6.0 && link.left() > label.right();
+        Some((drawn.texts(name).into_iter().find(is_beside)?, label))
+    }
+
+    #[test]
+    fn the_queue_names_the_list() {
+        for open in BOTH {
+            let mut test = open(vec![1, 2, 3]);
+            assert!(!test.frame(vec![]).contains("Playing from"), "without a list");
+            test.app.playing_from = Some("Evening".into());
+            let drawn = settled(&mut test);
+            let (link, label) = playing_from(&drawn, "Evening").expect("a link");
+            let heading = only(&drawn, "Now playing");
+            assert!(label.top() > heading.bottom() && (label.left() - heading.left()).abs() < 1.5, "{label:?} below {heading:?}");
+            assert!(drawn.texts("Song 1").iter().any(|song| song.top() > label.bottom() && song.left() < link.right()), "over the song");
+            test.click(link.center());
+            assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("Evening"));
+            assert!(test.app.drawer.is_none() && test.app.sought.is_some());
+        }
+    }
+
+    #[test]
+    fn a_long_name_ends_where_the_queue_does() {
+        let name = "Songs for a very long evening ".repeat(8);
+        for (open, window) in BOTH.into_iter().flat_map(|open| [WINDOW, vec2(480.0, 600.0)].map(|window| (open, window))) {
+            let mut test = open(vec![1, 2, 3]);
+            test.window = window;
+            (test.app.playing_from, test.app.playlists[1].title) = (Some("Evening".into()), name.clone());
+            let drawn = settled(&mut test);
+            let (link, _) = playing_from(&drawn, &name).expect("a link");
+            let clear = only(&drawn, "Clear");
+            assert!(link.width() > 100.0 && link.right() <= clear.right() + 1.0, "{window}: {link:?}, but Clear at {clear:?}");
+            test.click(link.center());
+            assert!(test.app.sought.is_some(), "{window}");
+        }
+    }
+
+    #[test]
+    fn nothing_in_the_queue_is_another_one_with_a_list() {
+        for open in BOTH {
+            let [without, with] = [None, Some("Evening")].map(|list| {
+                let mut test = open(vec![1, 2, 3]);
+                test.app.playing_from = list.map(Into::into);
+                settled(&mut test);
+                test.ctx.viewport(|view| view.prev_pass.widgets.layers().flat_map(|(_, all)| all).filter(|widget| widget.sense.senses_click()).map(|widget| widget.id).collect::<Vec<_>>())
+            });
+            assert!(without.len() > 3 && without.iter().all(|id| with.contains(id)), "{} of {} are left", without.iter().filter(|id| with.contains(id)).count(), without.len());
+        }
     }
 }

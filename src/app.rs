@@ -8,10 +8,12 @@ mod heard;
 mod jam;
 mod jam_view;
 mod kept_queue;
+mod list_order;
 mod mix_view;
 mod mixing;
 mod own_mixes;
 mod pieces;
+mod playing_list;
 mod playlist_drag;
 mod playlist_edit;
 mod queue_edit;
@@ -50,7 +52,7 @@ use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
 use crate::eq::EqShared;
 use crate::link;
 use crate::nav::shuffle_with;
-use crate::model::{total_length, Album, Artist, ArtistPage, CreditGroup, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
+use crate::model::{total_length, Album, Artist, ArtistPage, CreditGroup, Entry, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
 use crate::own_changes::keep_shown;
 use crate::pulse::Pulse;
@@ -64,6 +66,7 @@ use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 pub use pieces::covers_of_a_glide;
 use controls::Control;
 use elsewhere::By;
+use list_order::{list_rows, ListOrder, ListSort, ShownRows};
 use pieces::{beside, WallKind, HEADER_HEIGHT};
 use playlist_edit::{add_to_playlist_menu, Chosen, PlaylistStep, Songs, Undo};
 use queue_edit::Step;
@@ -406,12 +409,16 @@ pub struct App {
     radio_for: Option<u64>,
     /// The open list shows only the songs with these words, in this order.
     list_filter: String,
-    list_sort: ListSort,
+    list_order: ListOrder,
+    shown_rows: ShownRows,
     liked_ids: HashSet<u64>,
     /// The changes of hearts sent to TIDAL: only a failure is answered.
     like_changes: Vec<controls::LikeChange>,
     refresh: refresh::Refresh,
     playing_from: Option<String>,
+    /// The lists that `playing_from` is or can be again, with their names.
+    noted: Vec<Playlist>,
+    sought: Option<playing_list::SoughtSong>,
     /// What to do with playlists as soon as their songs are there, in the order it was chosen.
     pending: Vec<(Playlist, PlAction)>,
     /// Saved songs, for playing without a connection.
@@ -838,11 +845,14 @@ impl App {
             home_load: HomeLoad::default(),
             radio_for: None,
             list_filter: String::new(),
-            list_sort: ListSort::Original,
+            list_order: ListOrder::default(),
+            shown_rows: ShownRows::default(),
             liked_ids: HashSet::new(),
             like_changes: Vec::new(),
             refresh: refresh::Refresh::new(Instant::now()),
             playing_from: None,
+            noted: Vec::new(),
+            sought: None,
             pending: Vec::new(),
             downloads,
             offline: false,
@@ -1082,6 +1092,7 @@ impl App {
             }
             app.queue = vec![track.clone()];
             app.queue_index = 0;
+            app.noted.extend(app.cfg.last_list.clone());
             if !app.restore_queue(track.id) {
                 // Restore the playlist/album the track came from, positioned at that track.
                 let restored = app.cfg.last_source.clone().and_then(|src| {
@@ -1263,6 +1274,9 @@ impl App {
                             self.ask_again_for_songs(&what);
                         }
                     }
+                    if !self.refresh.is_awaited(&what) {
+                        self.sought_unchecked(&what);
+                    }
                 }
                 Ev::Playlists(playlists, asked) => {
                     if !self.refresh.arrived(refresh::PLAYLISTS, asked) {
@@ -1293,6 +1307,8 @@ impl App {
                     let may_cache = is_whole || known.is_some();
                     let tracks = keep_shown(tracks, known.unwrap_or_default(), &missing);
                     self.downloads.sync(kind, &uuid, &tracks, whole);
+                    // new likes put on top of the known ones come as not whole, although none may be left out
+                    self.refresh.came(&uuid, whole || stamp.is_some_and(|stamp| stamp.total == tracks.len() as u64));
                     let is_same = shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)));
                     let is_short = self.playlists.iter().find(|p| p.uuid == uuid).is_some_and(|p| refresh::length(p) as usize != tracks.len());
                     if is_whole {
@@ -1316,7 +1332,7 @@ impl App {
                     }
                     if let Some(open) = &mut self.open_playlist {
                         if open.uuid == uuid {
-                            self.refresh.keep_place(&uuid, &open.tracks, &tracks, &self.list_filter, self.list_sort);
+                            self.refresh.keep_place(&uuid, &open.tracks, &tracks, &self.list_filter, self.list_order);
                             if is_whole {
                                 self.refresh.moves_are_known();
                             }
@@ -1557,7 +1573,7 @@ impl App {
                         // nothing of a jam goes to disk
                         if self.jam.is_none() {
                             self.cfg.last_track = Some((*track).clone());
-                            self.cfg.last_source = self.playing_from.clone();
+                            self.keep_source();
                             self.cfg.last_position = 0.0;
                             self.dirty = true;
                         }
@@ -1950,6 +1966,7 @@ impl App {
             }
             TrackAction::OpenArtist(artist) => self.open_artist(artist.id, Some(artist)),
             TrackAction::OpenAlbum(album) => self.open_playlist_from(&album.as_playlist()),
+            TrackAction::ShowInList => self.show_in_list(Entry::from(&track)),
             TrackAction::PlayNext => {
                 self.queue_insert(track, true);
                 self.toast("Playing next".into());
@@ -2241,7 +2258,7 @@ impl App {
         // nothing of a jam goes to disk
         if self.jam.is_none() {
             self.cfg.last_track = Some(track.clone());
-            self.cfg.last_source = self.playing_from.clone();
+            self.keep_source();
             self.cfg.last_position = self.resume.filter(|(id, _)| *id == track.id).map_or(0.0, |(_, at)| at);
             self.dirty = true;
         }
@@ -2716,6 +2733,9 @@ impl App {
         if !shows_view {
             return;
         }
+        if takes_key(ctx, Key::J, Modifiers::NONE) {
+            self.go_to_playing();
+        }
         for (key, control) in [(Key::L, Control::Like), (Key::S, Control::Shuffle), (Key::R, Control::Repeat), (Key::Q, Control::Queue)] {
             // Without a song L says nothing: "Nothing is playing" is for those who cannot see the window.
             if takes_key(ctx, key, Modifiers::NONE) && (key != Key::L || self.current.is_some()) {
@@ -2855,6 +2875,10 @@ impl App {
             }
             Loc::Playlist(open) => {
                 let uuid = open.uuid.clone();
+                if !self.shown_rows.are_of(&uuid) {
+                    self.list_filter.clear();
+                }
+                self.list_order = self.order_of_list(&uuid);
                 self.open_playlist = Some(open);
                 self.view = View::Playlists;
                 self.request_collection(&uuid);
@@ -3711,6 +3735,7 @@ impl App {
     /// It is deleted at TIDAL: nothing of it stays here.
     fn forget_playlist(&mut self, uuid: &str) {
         self.set_mixes(uuid, false);
+        self.set_list_order(uuid, ListOrder::default());
         self.forget_transitions_of(uuid);
         self.downloads.forget(collection_kind(uuid), uuid);
     }
@@ -3759,7 +3784,9 @@ impl App {
         self.cfg.user_name.clear();
         self.cfg.user_picture.clear();
         self.cfg.last_track = None;
-        self.cfg.last_source = None;
+        (self.cfg.last_source, self.cfg.last_list) = (None, None);
+        (self.playing_from, self.sought) = (None, None);
+        self.noted.clear();
         self.forget_queue();
         // the network side forgets the tokens too, and drops what was asked for until now; first, so that
         // no answer on its way writes to the cache after it is cleared
@@ -4206,7 +4233,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+                let ctx = TrackCtx { is_picked: None, playing_list: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -4384,9 +4411,8 @@ impl App {
         self.playlists_of_all(0..self.playlists.len() + 1)
     }
 
-    /// These rows of the library: the liked songs, the user's own playlists, then what is saved to it.
-    fn playlists_of_all(&self, rows: Range<usize>) -> Vec<Playlist> {
-        let liked = Playlist {
+    fn liked_songs(&self) -> Playlist {
+        Playlist {
             uuid: LIKED_UUID.to_string(),
             title: "Liked Songs".to_string(),
             number_of_tracks: self.liked_count.map(|n| n as u32),
@@ -4395,8 +4421,12 @@ impl App {
                 name: self.user.as_ref().map(|u| u.name.clone()),
             }),
             ..Default::default()
-        };
-        let first = (rows.start == 0 && rows.end > 0).then_some(liked);
+        }
+    }
+
+    /// These rows of the library: the liked songs, the user's own playlists, then what is saved to it.
+    fn playlists_of_all(&self, rows: Range<usize>) -> Vec<Playlist> {
+        let first = (rows.start == 0 && rows.end > 0).then(|| self.liked_songs());
         let others = rows.start.saturating_sub(1)..rows.end.saturating_sub(1);
         let all = self.playlists.iter().chain(self.saved.iter().map(|saved| &saved.list));
         first.into_iter().chain(all.skip(others.start).take(others.len()).cloned()).collect()
@@ -4433,6 +4463,7 @@ impl App {
     fn tracks_failed(&mut self, uuid: &str, message: String) {
         let waiting = self.take_pending(uuid);
         self.refresh.load_failed(uuid);
+        self.sought_failed(uuid);
         self.request_failed(match waiting.first() {
             Some((pl, _)) => format!("Could not load “{}”: {message}", pl.title),
             None => message,
@@ -4501,6 +4532,11 @@ impl App {
             return;
         }
         let source = Some(pl.uuid.clone());
+        let is_played = matches!(action, PlAction::Play | PlAction::Shuffle | PlAction::Queue);
+        if is_played {
+            self.note_list(pl);
+        }
+        let tracks = if is_played { self.in_order_of_list(&pl.uuid, tracks) } else { tracks };
         match action {
             PlAction::Shuffle => self.shuffle_tracks(tracks, source),
             PlAction::Queue => {
@@ -4812,6 +4848,7 @@ impl App {
         if self.playing_from.as_deref() == Some(uuid.as_str()) {
             self.playing_from = None;
         }
+        self.forget_list(&uuid);
         self.send_change(Cmd::DeletePlaylist { uuid });
     }
 
@@ -4845,7 +4882,7 @@ impl App {
         if !same {
             self.push_history();
             self.list_filter.clear();
-            self.list_sort = ListSort::Original;
+            self.list_order = self.order_of_list(&pl.uuid);
         }
         self.view = View::Playlists;
         let creator = pl
@@ -4875,8 +4912,9 @@ impl App {
             return;
         };
         let selects_all = std::mem::take(&mut self.selects_all);
+        let sought = self.find_sought(ui, &open);
         // the songs as shown (filtered, sorted): playing starts there and follows that order
-        let rows = list_rows(&open.tracks, &self.list_filter, self.list_sort);
+        let rows = self.shown_rows.of(&open, &self.list_filter, self.list_order);
         let shown = || rows.iter().filter_map(|&i| open.tracks.get(i).cloned()).collect::<Vec<Track>>();
 
         ui.horizontal(|ui| {
@@ -4916,9 +4954,13 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
+                        self.sought = None;
+                        self.note_list(&open.as_playlist());
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
                     }
                     if !rows.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
+                        self.sought = None;
+                        self.note_list(&open.as_playlist());
                         self.shuffle_tracks(shown(), Some(open.uuid.clone()));
                     }
                     if let Some(is_on) = self.asks_for_mix(&open.uuid) {
@@ -4966,7 +5008,7 @@ impl App {
         if let Some(url) = &open.cover {
             self.request_cover(url);
         }
-        let has_button_clicked = self.list_toolbar(ui);
+        let has_button_clicked = self.list_toolbar(ui, &open);
         let bar = self.place_bar(ui);
         if rows.is_empty() {
             ui.add_space(8.0);
@@ -5008,7 +5050,7 @@ impl App {
             let next = editable.and_then(|_| open.tracks.get(*rows.get(pos + 1)?)).filter(|next| next.id != track.id);
             let is_picked = self.selection.as_ref().map(|selection| selection.has(&selection::RowKey::of(track, *nth)));
             count_picked += usize::from(is_picked == Some(true));
-            let ctx = TrackCtx { is_picked, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), can_move: can_move && track.item_id.is_some(), last: open.tracks.len() - 1, drags: dragged.is_some(), list: Some(&open.uuid), in_queue: None, nth: Some(*nth), next, notes: notes.as_deref(), rows: self.rows };
+            let ctx = TrackCtx { is_picked, playing_list: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), can_move: can_move && track.item_id.is_some(), last: open.tracks.len() - 1, drags: dragged.is_some(), list: Some(&open.uuid), in_queue: None, nth: Some(*nth), next, notes: notes.as_deref(), rows: self.rows };
             let opacity = (dragged == Some(pos)).then(|| ui.opacity());
             if opacity.is_some() {
                 ui.multiply_opacity(pieces::FADED);
@@ -5019,6 +5061,9 @@ impl App {
             }
             if ctx.can_move && press.as_ref().is_some_and(|press| lifts_row(ui, press, &resp)) {
                 pressed = Some(pos);
+            }
+            if sought == Some(i) {
+                Self::scroll_to_sought(ui, resp.rect);
             }
             let row = between_rows::Row { song: track, nth: *nth, rect: resp.rect };
             if let Some((notes, above)) = editable.zip(above.replace(row)).filter(|(_, above)| is_picked.is_none() && dragged.is_none() && above.song.id != track.id) {
@@ -5054,6 +5099,9 @@ impl App {
             self.show_song_drag(ui, pieces::RowPlaces { list, height: first_row.height(), gap: pitch - first_row.height(), count: rows.len() });
         }
         ui.set_clip_rect(page);
+        if clicked.is_some() {
+            self.sought = None;
+        }
         let act = bar.and_then(|bar| self.selection_bar(ui, &bar, rows.len(), count_picked));
         let modifiers = ui.input(|input| input.modifiers);
         if let Some(act) = act {
@@ -5067,49 +5115,50 @@ impl App {
         } else if let Some(row) = clicked.filter(|_| self.is_selecting() || modifiers.shift || modifiers.command) {
             self.select_row(ui, &rows, head, row, modifiers.shift);
         } else if let Some(row) = clicked {
+            self.note_list(&open.as_playlist());
             self.play_tracks(shown(), row, Some(open.uuid.clone()));
         }
     }
 
     /// Above the songs of a playlist or album: a field that keeps only the songs with its words,
     /// and the order they are shown in. The answer is whether "Select" was clicked.
-    fn list_toolbar(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut is_clicked = false;
+    fn list_toolbar(&mut self, ui: &mut egui::Ui, open: &OpenPlaylist) -> bool {
+        let (mut is_clicked, mut has_room) = (false, true);
+        let mut buttons = |ui: &mut egui::Ui, app: &mut Self| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                app.sort_button(ui, open);
+                is_clicked = ui::toggle_button_with_id(ui, egui::Id::new(("list_toolbar", "Select")), icons::CHECK_SQUARE, "Select", app.is_selecting()).clicked();
+            });
+        };
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let hint = format!("{}  Filter songs", icons::MAGNIFYING_GLASS);
-            // "Sort: Length", "Select" and the button that clears the field.
-            let beside = 180.0 + ui::action_button_size(ui, icons::CHECK_SQUARE, "Select").x + ui.spacing().item_spacing.x;
-            let width = self.up_to(ui, 280.0, beside);
-            ui::glass_input(ui, egui::Id::new("list_filter"), &mut self.list_filter, &hint, width, 1, 14.0);
+            // the button that clears the field has its room before it is there
+            let clear = egui::WidgetText::from(RichText::new(icons::X).size(15.0).color(look().text_dim)).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+            let gap = ui.spacing().item_spacing.x;
+            let room = ui.available_width() - clear.size().x - gap;
+            let [sort, select] = [(icons::SORT_ASCENDING, self.list_order.label()), (icons::CHECK_SQUARE, "Select".into())].map(|(icon, label)| ui::action_button_size(ui, icon, &label).x);
+            let beside = room - sort - select - 2.0 * gap;
+            has_room = beside >= 80.0;
+            let width = if has_room { beside } else { room };
+            ui::glass_input(ui, egui::Id::new("list_filter"), &mut self.list_filter, &hint, width.clamp(80.0, 280.0), 1, 14.0);
             if !self.list_filter.is_empty() {
-                let clear = ui.add(egui::Button::new(RichText::new(icons::X).size(15.0).color(look().text_dim)).frame(false));
+                let clear = ui.add(egui::Button::new(clear).frame(false));
                 pointer_on_hover(&clear);
                 if clear.on_hover_text("Show all songs").clicked() {
                     self.list_filter.clear();
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = match self.list_sort {
-                    ListSort::Original => "Sort".to_string(),
-                    sort => format!("Sort: {}", ListSort::ALL.iter().find(|(s, _)| *s == sort).map_or("", |(_, l)| *l)),
-                };
-                let button = ui::toggle_button_with_id(ui, egui::Id::new(("list_toolbar", "Sort")), icons::SORT_ASCENDING, &label, false);
-                let popup = ui.make_persistent_id("list_sort_menu");
-                if button.clicked() {
-                    ui.memory_mut(|m| m.toggle_popup(popup));
-                }
-                egui::popup_below_widget(ui, popup, &button, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                    ui.set_min_width(170.0);
-                    for (sort, name) in ListSort::ALL {
-                        if ui.selectable_label(self.list_sort == sort, name).clicked() {
-                            self.list_sort = sort;
-                        }
-                    }
-                });
-                is_clicked = ui::toggle_button_with_id(ui, egui::Id::new(("list_toolbar", "Select")), icons::CHECK_SQUARE, "Select", self.is_selecting()).clicked();
-            });
+            if has_room {
+                buttons(ui, self);
+            }
         });
+        if has_room {
+            // As many as the second line takes, or the ids of the rows would change with it.
+            ui.skip_ahead_auto_ids(1);
+        } else {
+            ui.horizontal(|ui| buttons(ui, self));
+        }
         ui.add_space(6.0);
         is_clicked
     }
@@ -5525,7 +5574,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+                let ctx = TrackCtx { is_picked: None, playing_list: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -5593,6 +5642,9 @@ impl App {
         }
 
         self.request_all(want);
+        if play_top || shuffle_top || play.is_some() {
+            self.note_list(&Playlist { uuid: format!("artist:{}", artist.id), title: artist.name.clone(), ..Default::default() });
+        }
         if play_top {
             self.play_collection_tracks(page.top_tracks.clone(), Some(format!("artist:{}", artist.id)));
         }
@@ -6419,6 +6471,7 @@ enum TrackAction {
     Share(ShareTarget),
     OpenArtist(Artist),
     OpenAlbum(Album),
+    ShowInList,
     /// Keep the song downloaded (true) or let it go.
     Download(bool),
     /// Take it out of the open playlist, at this place in it.
@@ -6447,6 +6500,8 @@ struct InQueue {
 }
 
 struct TrackCtx<'a> {
+    /// The name of the list that the song was started from, in the menu of the current one.
+    playing_list: Option<&'a str>,
     liked: &'a HashSet<u64>,
     playlists: &'a [Playlist],
     playing: bool,
@@ -6704,6 +6759,14 @@ fn track_menu(
         }
     }
     ui.separator();
+    if let Some(list) = ctx.playing_list {
+        if ui.button(item(icons::CROSSHAIR_SIMPLE, &format!("Show in “{list}”"))).clicked() {
+            *action = Some((track.clone(), TrackAction::ShowInList));
+            ui.close_menu();
+        }
+    } else {
+        ui.skip_ahead_auto_ids(1);
+    }
     if let Some(album) = album_of(track) {
         if ui.button(item(icons::VINYL_RECORD, "Go to album")).clicked() {
             *action = Some((track.clone(), TrackAction::OpenAlbum(album)));
@@ -6897,6 +6960,8 @@ fn opens_artists(ui: &egui::Ui, ctx: &TrackCtx) -> bool {
     ctx.is_picked.is_none() && !ctx.drags && !ui.input(|input| input.modifiers.shift || input.modifiers.command)
 }
 
+const MARK_GAP: f32 = 6.0;
+
 /// The artist beside the title, and the length, in a row with `rows = "covers"`.
 const COVER_ROW_SMALL: f32 = 14.5;
 
@@ -6905,6 +6970,7 @@ const COVER_ROW_SMALL: f32 = 14.5;
 fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &egui::Response, track: &Track, is_current: bool, ctx: &TrackCtx) -> Option<Artist> {
     const TITLE: f32 = 16.5;
     const GAP: f32 = 9.0;
+    const MARK: f32 = 13.0;
     let l = look();
     let (rect, mid) = (row.rect, row.rect.center().y);
     if let Some(is_picked) = ctx.is_picked {
@@ -6918,7 +6984,9 @@ fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &
     let (left, right) = (rect.left() + 50.0, text_end(rect, ctx));
     let room = (right - left).max(1.0);
     let for_artists = links_width(ui, &artists, small);
-    let for_title = (room - GAP - for_artists).max(room * 0.6);
+    let is_explicit = track.explicit == Some(true);
+    let marked = if is_explicit { MARK_GAP + MARK } else { 0.0 };
+    let for_title = ((room - GAP - for_artists).max(room * 0.6) - marked).max(1.0);
     let title = RichText::new(&track.title).size(TITLE);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title.color(l.text) };
     let title = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Truncate), for_title, egui::TextStyle::Body);
@@ -6929,10 +6997,13 @@ fn cover_row(ui: &mut egui::Ui, textures: &Textures, cover: Option<&str>, row: &
     if row.hovered() && !ctx.drags {
         underline(ui, title_rect);
     }
+    if is_explicit {
+        ui::explicit_mark(ui, row.id.with("explicit"), egui::pos2(title_rect.right() + MARK_GAP, title_rect.center().y), MARK);
+    }
 
     let name = ui.painter().layout_no_wrap("A".into(), egui::FontId::proportional(COVER_ROW_SMALL), l.text_dim);
     let top = line - baseline(&name);
-    let area = egui::Rect::from_min_max(egui::pos2(title_rect.right() + GAP, top), egui::pos2(right, top + name.size().y));
+    let area = egui::Rect::from_min_max(egui::pos2(title_rect.right() + marked + GAP, top), egui::pos2(right, top + name.size().y));
     if !area.is_positive() {
         return None;
     }
@@ -6958,6 +7029,7 @@ fn text_row(
     hovered: bool,
     ctx: &TrackCtx,
 ) -> Option<Artist> {
+    const MARK: f32 = 12.0;
     let (l, rect) = (look(), row.rect);
     let painter = ui.painter();
     if is_current {
@@ -7009,7 +7081,14 @@ fn text_row(
     child.spacing_mut().item_spacing.y = 1.0;
     let title = RichText::new(&track.title).size(14.5);
     let title = if is_current { ui::strong(title.color(l.accent)) } else { title };
-    child.add(egui::Label::new(title).truncate());
+    let is_explicit = track.explicit == Some(true);
+    let marked = if is_explicit { MARK_GAP + MARK } else { 0.0 };
+    child.set_max_width((text_rect.width() - marked).max(1.0));
+    let title = child.add(egui::Label::new(title).truncate()).rect;
+    child.set_max_width(text_rect.width());
+    if is_explicit {
+        ui::explicit_mark(&mut child, row.id.with("explicit"), egui::pos2(title.right() + MARK_GAP, title.center().y), MARK);
+    }
     let (artists, small) = (track.artist_list(), |_: &egui::Ui, name: &str| RichText::new(name).size(12.5).color(l.text_dim));
     let top = child.cursor().top();
     let artist = artist_links(&mut child, &artists, false, opens_artists(ui, ctx), small);
@@ -7632,47 +7711,6 @@ fn shot_clicks(input: &mut egui::RawInput) {
         _ => {}
     }
     STEP.store(step + 1, Ordering::Relaxed);
-}
-
-/// How the songs of an open playlist or album are ordered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ListSort {
-    /// As the playlist or album has them.
-    Original,
-    Title,
-    Artist,
-    Album,
-    Length,
-}
-
-impl ListSort {
-    const ALL: [(Self, &'static str); 5] =
-        [(Self::Original, "Original order"), (Self::Title, "Title"), (Self::Artist, "Artist"), (Self::Album, "Album"), (Self::Length, "Length")];
-}
-
-/// The songs of a list as they are shown: the ones with every word of `filter` in their title,
-/// artist or album, in the order `sort` (songs that are equal there keep their order).
-/// Indices into `tracks`.
-fn list_rows(tracks: &[Track], filter: &str, sort: ListSort) -> Vec<usize> {
-    let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
-    let album = |t: &Track| t.album.as_ref().map_or_else(String::new, |a| a.title.to_lowercase());
-    let mut rows: Vec<usize> = (0..tracks.len())
-        .filter(|&i| {
-            words.is_empty() || {
-                let t = &tracks[i];
-                let text = format!("{} {} {}", t.title.to_lowercase(), t.artist_name().to_lowercase(), album(t));
-                words.iter().all(|w| text.contains(w.as_str()))
-            }
-        })
-        .collect();
-    match sort {
-        ListSort::Original => {}
-        ListSort::Title => rows.sort_by_cached_key(|&i| (tracks[i].title.to_lowercase(), i)),
-        ListSort::Artist => rows.sort_by_cached_key(|&i| (tracks[i].artist_name().to_lowercase(), album(&tracks[i]), i)),
-        ListSort::Album => rows.sort_by_cached_key(|&i| (album(&tracks[i]), i)),
-        ListSort::Length => rows.sort_by_key(|&i| (tracks[i].duration, i)),
-    }
-    rows
 }
 
 /// A pseudo-random number in `0..n` (`0` for `n <= 1`).
@@ -9874,32 +9912,6 @@ mod tests {
     }
 
     #[test]
-    fn a_list_shows_the_songs_with_every_word_in_the_order_picked() {
-        let song = |title: &str, artist: &str, album: &str, duration: u32| -> Track {
-            serde_json::from_value(serde_json::json!({"id": duration, "title": title, "duration": duration, "artist": {"id": 1, "name": artist}, "album": {"id": 1, "title": album}})).unwrap()
-        };
-        let tracks = [
-            song("Night Drive", "Marlow", "Blue Hours", 200),
-            song("afterglow", "Kite Harbor", "Night Bloom", 150),
-            song("Echo", "marlow", "Afterglow", 300),
-            song("Static", "Velvet", "Blue Hours", 150),
-        ];
-        assert_eq!(list_rows(&tracks, "", ListSort::Original), [0, 1, 2, 3]);
-        // any case, in title, artist or album; every word has to be there
-        assert_eq!(list_rows(&tracks, "NIGHT", ListSort::Original), [0, 1]);
-        assert_eq!(list_rows(&tracks, "marlow afterglow", ListSort::Original), [2]);
-        assert_eq!(list_rows(&tracks, "  blue   hours ", ListSort::Original), [0, 3]);
-        assert_eq!(list_rows(&tracks, "nothing", ListSort::Original), Vec::<usize>::new());
-        assert_eq!(list_rows(&tracks, "", ListSort::Title), [1, 2, 0, 3]);
-        // the same artist: by album
-        assert_eq!(list_rows(&tracks, "", ListSort::Artist), [1, 2, 0, 3]);
-        assert_eq!(list_rows(&tracks, "", ListSort::Album), [2, 0, 3, 1]);
-        // equal lengths keep their order
-        assert_eq!(list_rows(&tracks, "", ListSort::Length), [1, 3, 0, 2]);
-        assert_eq!(list_rows(&tracks, "blue", ListSort::Length), [3, 0]);
-    }
-
-    #[test]
     fn a_long_list_draws_only_the_songs_in_view() {
         const SONGS: u32 = 2000;
         let tracks: Vec<Track> = (0..SONGS)
@@ -9907,7 +9919,7 @@ mod tests {
             .collect();
         let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
         let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
-        let row_ctx = TrackCtx { is_picked: None, liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: Rows::Text };
+        let row_ctx = TrackCtx { is_picked: None, playing_list: None, liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: Rows::Text };
         let ctx = egui::Context::default();
         ui::setup_fonts(&ctx);
         let draw = |offset: f32| {
@@ -10134,5 +10146,212 @@ mod rewind_view_tests {
         assert_eq!(group_thousands(0), "0");
         assert_eq!(group_thousands(999), "999");
         assert_eq!(group_thousands(1_234_567), "1,234,567");
+    }
+}
+
+#[cfg(test)]
+mod explicit_tests {
+    use eframe::egui::{vec2, Color32, Event, Modifiers, MouseWheelUnit, PointerButton, Rect, Shape, Vec2};
+
+    use super::*;
+    use crate::app::pieces::tests::{flood, place, WINDOW};
+    use crate::app::test_app::{song, Drawn, TestApp};
+    use crate::theme::files::{FLOOD, GLASS};
+
+    fn rated(id: u64, explicit: Option<bool>) -> Track {
+        Track { explicit, ..song(id) }
+    }
+
+    fn themed(theme: &str, window: Vec2) -> TestApp {
+        if theme == FLOOD { flood(window) } else { TestApp::new(window) }
+    }
+
+    /// "Morning", open, with these songs.
+    fn opened(theme: &str, window: Vec2, tracks: Vec<Track>) -> TestApp {
+        let mut test = themed(theme, window);
+        test.open_songs(0);
+        *test.songs() = tracks;
+        test
+    }
+
+    fn rest(test: &mut TestApp) -> Drawn {
+        for _ in 0..20 {
+            test.frame(vec![]);
+        }
+        test.frame(vec![])
+    }
+
+    /// The small squares with an "E" in them.
+    fn marks(drawn: &Drawn) -> Vec<Rect> {
+        fn squares(shape: &Shape, clip: Rect, found: &mut Vec<Rect>) {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| squares(shape, clip, found)),
+                Shape::Rect(shape) if (shape.rect.width() - shape.rect.height()).abs() < 0.1 && shape.rect.width() < 20.0 && clip.contains(shape.rect.center()) => found.push(shape.rect),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        drawn.shapes.iter().for_each(|clipped| squares(&clipped.shape, clipped.clip_rect, &mut found));
+        let letters = drawn.texts("E");
+        found.retain(|square| letters.iter().any(|letter| square.contains(letter.center())));
+        found
+    }
+
+    #[track_caller]
+    fn colour(drawn: &Drawn, text: &str) -> Color32 {
+        fn find(shape: &Shape, text: &str) -> Option<Color32> {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, text)),
+                Shape::Text(shape) if shape.galley.text() == text => Some(shape.galley.job.sections[0].format.color),
+                _ => None,
+            }
+        }
+        drawn.shapes.iter().find_map(|clipped| find(&clipped.shape, text)).unwrap_or_else(|| panic!("no {text}"))
+    }
+
+    /// What can be clicked in the window, with its place.
+    fn clickable(test: &TestApp) -> Vec<(egui::Id, Rect)> {
+        test.ctx.viewport(|view| view.prev_pass.widgets.layers().flat_map(|(_, all)| all).filter(|widget| widget.sense.senses_click()).map(|widget| (widget.id, widget.rect)).collect())
+    }
+
+    fn wheel(test: &mut TestApp, at: egui::Pos2, by: f32) {
+        test.frame(vec![Event::PointerMoved(at)]);
+        test.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -by), modifiers: Modifiers::NONE }]);
+    }
+
+    #[test]
+    fn explicit_songs_have_a_mark() {
+        for theme in [GLASS, FLOOD] {
+            for page in ["list", "search", "artist"] {
+                let what = format!("{theme}, {page}");
+                let songs = vec![rated(1, Some(true)), rated(3, Some(false)), rated(4, None)];
+                let mut test = opened(theme, WINDOW, songs.clone());
+                // neither the player nor the queue shows it
+                test.app.current = Some(rated(2, Some(true)));
+                test.app.queue = vec![rated(2, Some(true)); 3];
+                test.app.queue_open = theme == GLASS;
+                match page {
+                    "search" => {
+                        test.app.go_search();
+                        test.app.results = Some(crate::model::SearchResults { tracks: songs, ..Default::default() });
+                    }
+                    "artist" => {
+                        test.app.view = View::Artist;
+                        test.app.current_artist = Some(9);
+                        test.app.artist_pages.insert(9, ArtistPage { top_tracks: songs, done: true, ..Default::default() }, 1);
+                    }
+                    _ => {}
+                }
+                let drawn = rest(&mut test);
+                let found = marks(&drawn);
+                assert_eq!(found.len(), 1, "{what}: {found:?}");
+                let (mark, title) = (found[0], drawn.texts("Song 1")[0]);
+                assert!(mark.left() >= title.right() && title.y_range().contains(mark.center().y), "{what}: {mark:?} by {title:?}");
+                let letter = drawn.texts("E")[0];
+                assert!((letter.center() - mark.center()).length() < 0.75, "{what}: {letter:?} in {mark:?}");
+                assert_eq!(colour(&drawn, "E"), colour(&drawn, "Artist 1"), "{what}");
+
+                assert!(drawn.texts("Explicit").is_empty(), "{what}");
+                test.frame(vec![Event::PointerMoved(mark.center())]);
+                assert_eq!(rest(&mut test).texts("Explicit").len(), 1, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_title_is_cut_before_the_mark() {
+        let title = "A rather long title ".repeat(12);
+        for window in [vec2(480.0, 300.0), vec2(760.0, 440.0), WINDOW] {
+            for theme in [GLASS, FLOOD] {
+                for artist in ["Artist 1".to_string(), "Artist with a long name ".repeat(8)] {
+                    let what = format!("{theme} at {window}, {} letters of artist", artist.len());
+                    // one without a mark above, to compare with
+                    let tracks = [(3, None), (1, Some(true))].map(|(id, is)| {
+                        let mut track = Track { title: title.clone(), ..rated(id, is) };
+                        track.artist.as_mut().unwrap().name.clone_from(&artist);
+                        track
+                    });
+                    let mut test = opened(theme, window, tracks.into());
+                    test.app.liked_ids.insert(1);
+                    // room to scroll the row into a low window
+                    test.songs().extend((4..20).map(song));
+                    let mut drawn = rest(&mut test);
+                    for _ in 0..20 {
+                        let page = place(&test, "content");
+                        // all of its row, not the upper half only
+                        if marks(&drawn).first().is_some_and(|mark| mark.center().y < page.bottom() - 30.0) {
+                            break;
+                        }
+                        wheel(&mut test, page.center(), 30.0);
+                        drawn = rest(&mut test);
+                    }
+                    // else the tooltip of the title under it is found too
+                    test.frame(vec![Event::PointerGone]);
+                    drawn = rest(&mut test);
+                    let found = marks(&drawn);
+                    assert_eq!(found.len(), 1, "{what}: {found:?}");
+                    let mark = found[0];
+                    let row = clickable(&test).into_iter().map(|(_, rect)| rect).find(|rect| [46.0, 54.0].contains(&rect.height()) && rect.contains(mark.center()));
+                    let row = row.unwrap_or_else(|| panic!("{what}: no row around {mark:?}"));
+                    assert!(row.contains_rect(mark), "{what}: {mark:?} in {row:?}");
+                    let [unmarked, title] = drawn.texts(&title)[..] else { panic!("{what}: not both titles") };
+                    assert!(title.right() <= mark.left(), "{what}: {title:?} before {mark:?}");
+                    // a title is cut at a letter, so it may end that much before its room does
+                    assert!(mark.right() <= unmarked.right() + 10.0, "{what}: {mark:?} takes more than the room of {unmarked:?}");
+                    for artist in drawn.texts(&artist) {
+                        assert!(!mark.intersects(artist), "{what}: {mark:?} on {artist:?}");
+                    }
+                    let heart = drawn.texts(icons::HEART).into_iter().find(|heart| row.contains(heart.center())).unwrap_or_else(|| panic!("{what}: no heart"));
+                    assert!(mark.right() < heart.left(), "{what}: {mark:?} before {heart:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_mark_is_one_on_the_row() {
+        for theme in [GLASS, FLOOD] {
+            for button in [PointerButton::Primary, PointerButton::Secondary] {
+                let mut test = opened(theme, WINDOW, vec![rated(1, Some(true)), rated(3, None)]);
+                let found = marks(&rest(&mut test));
+                assert_eq!(found.len(), 1, "{theme}: {found:?}");
+                test.frame(vec![Event::PointerMoved(found[0].center())]);
+                // the heart of a song that is not liked shows while its row is pointed at
+                let drawn = rest(&mut test);
+                assert!(drawn.texts(icons::HEART).iter().any(|heart| (heart.center().y - found[0].center().y).abs() < 20.0), "{theme}: the row is not pointed at");
+                test.press(found[0].center(), button);
+                let drawn = rest(&mut test);
+                if button == PointerButton::Primary {
+                    assert_eq!((test.app.queue[test.app.queue_index].id, test.app.playing_from.as_deref()), (1, Some("Morning")), "{theme}");
+                } else {
+                    assert!(drawn.contains("Go to album"), "{theme}: no menu");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_keep_their_ids_with_the_mark() {
+        for theme in [GLASS, FLOOD] {
+            let [with, without] = [true, false].map(|is| {
+                let mut test = opened(theme, WINDOW, (1..=4).map(|id| rated(id, Some(is))).collect());
+                assert_eq!(marks(&rest(&mut test)).len(), if is { 4 } else { 0 }, "{theme}");
+                let page = place(&test, "content");
+                let mut ids: Vec<egui::Id> = clickable(&test).into_iter().filter(|(_, rect)| page.contains(rect.center())).map(|(id, _)| id).collect();
+                ids.sort_by_key(|id| id.value());
+                ids
+            });
+            assert_eq!(with, without, "{theme}");
+
+            let mut test = opened(theme, WINDOW, (1..=100).map(|id| rated(id, Some(id % 2 == 1))).collect());
+            let title = rest(&mut test).texts("Song 5")[0];
+            test.press(title.center(), PointerButton::Secondary);
+            assert!(rest(&mut test).contains("Go to album"), "{theme}");
+            let page = place(&test, "content");
+            wheel(&mut test, egui::pos2(page.right() - 30.0, page.center().y), 120.0);
+            let drawn = rest(&mut test);
+            assert!(drawn.texts("Song 5").first().is_none_or(|now| now.top() < title.top() - 60.0), "{theme}: the page did not scroll");
+            assert!(!marks(&drawn).is_empty() && drawn.contains("Go to album"), "{theme}: the menu is gone");
+        }
     }
 }

@@ -17,7 +17,7 @@ use crate::ui;
 /// The rows get low when the page is scrolled further than this, and high again when it is closer to its top than `UP`.
 pub(super) const DOWN: f32 = 24.0;
 pub(super) const UP: f32 = 1.0;
-pub(super) const SECONDS: f32 = 0.25;
+pub const SECONDS: f32 = 0.25;
 
 /// How far the scroll area in front is scrolled, and how far it can be.
 #[derive(Clone, Copy, PartialEq, Debug)]

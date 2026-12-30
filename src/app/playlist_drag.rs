@@ -20,12 +20,13 @@ pub(super) struct SongDrag {
 impl App {
     /// Whether the open list is a playlist of the user's own, shown in its own order.
     pub(super) fn can_move_songs(&self, open: &OpenPlaylist) -> bool {
-        let is_whole = self.list_sort == ListSort::Original && self.list_filter.trim().is_empty() && open.tracks.len() > 1;
+        let is_whole = self.list_order.by == ListSort::Original && self.list_filter.trim().is_empty() && open.tracks.len() > 1;
         is_whole && !self.offline && !self.is_selecting() && open.uuid != LIKED_UUID && self.owns(&open.uuid)
     }
 
     pub(super) fn press_song(&mut self, ctx: &egui::Context, open: &OpenPlaylist, from: usize) {
         self.song_drag = Some(SongDrag { uuid: open.uuid.clone(), from, tracks: open.tracks.clone(), held: Held::new(ctx) });
+        self.sought = None;
     }
 
     /// Before the rows are drawn. The answer is the place of the song that is dragged.
@@ -312,7 +313,7 @@ mod tests {
             }),
             ("a removal", true, |test, _| assert!(test.app.remove_from_playlist(&[4]))),
             ("a filter", true, |test, _| test.app.list_filter = "song".into()),
-            ("a sorting", true, |test, _| test.app.list_sort = ListSort::Length),
+            ("a sorting", true, |test, _| test.app.list_order = ListSort::Length.into()),
             ("no connection", true, |test, _| test.app.offline = true),
             ("another list", true, |test, _| test.app.open_playlist.as_mut().unwrap().uuid = "Evening".into()),
         ];
@@ -469,7 +470,7 @@ mod tests {
             ("an own playlist", true, |_| {}),
             ("a filter of blanks", true, |test| test.app.list_filter = "  ".into()),
             ("a filter", false, |test| test.app.list_filter = "song".into()),
-            ("a sorting", false, |test| test.app.list_sort = ListSort::Title),
+            ("a sorting", false, |test| test.app.list_order = ListSort::Title.into()),
             ("a selection", false, |test| test.app.selects_all = true),
             ("no connection", false, |test| test.app.offline = true),
             ("an album", false, |test| test.app.open_playlist.as_mut().unwrap().uuid = "album:22".into()),
