@@ -392,10 +392,9 @@ impl TidalClient {
         let status = resp.status();
         let body = crate::http::text(resp, crate::http::MAX_API).await.unwrap_or_default();
         if !status.is_success() {
-            // the refresh token itself was refused: only a new sign-in helps
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || (status == reqwest::StatusCode::BAD_REQUEST && body.contains("invalid_grant"))
-            {
+            // the refresh token itself was refused: only a new sign-in helps, unless there has been one meanwhile
+            let is_refused = status == reqwest::StatusCode::UNAUTHORIZED || (status == reqwest::StatusCode::BAD_REQUEST && body.contains("invalid_grant"));
+            if is_refused && self.refresh_token() == refresh_token {
                 return Err(anyhow::Error::new(SessionExpired));
             }
             return Err(failed(status, format!("token refresh failed ({status}): {}", truncate(&body, 200))));
@@ -405,13 +404,14 @@ impl TidalClient {
             return Err(anyhow!("token refresh returned no access token"));
         }
         let merged = Tokens {
-            refresh_token: if tokens.refresh_token.is_empty() { refresh_token } else { tokens.refresh_token.clone() },
+            refresh_token: if tokens.refresh_token.is_empty() { refresh_token.clone() } else { tokens.refresh_token.clone() },
             user_id: tokens.user_id.or(self.user_id),
             ..tokens
         };
         if let Ok(mut auth) = self.auth.write() {
-            // signed out while the refresh was under way: don't bring the old sign-in back
-            if auth.refresh.is_empty() {
+            // signed out while the refresh was under way: don't bring the old sign-in back, nor put it in place of
+            // the next one
+            if auth.refresh != refresh_token {
                 return Err(anyhow!("signed out"));
             }
             auth.access.clone_from(&merged.access_token);
@@ -2342,6 +2342,34 @@ mod waveform_tests {
             let (address, _) = serve(move |_| (status, body.into()));
             let error = wait(client(&address).refresh()).unwrap_err();
             assert!(is_session_expired(&error) && refusal(&error).is_none(), "{status}");
+        }
+    }
+
+    #[test]
+    fn an_old_renewal_does_not_replace_a_new_sign_in() {
+        for (status, body) in [(200, r#"{"access_token":"late","refresh_token":"late"}"#), (400, "invalid_grant")] {
+            let (arrived, is_asked) = std::sync::mpsc::channel();
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            let gate = std::sync::Mutex::new(gate);
+            let (address, _) = serve(move |_| {
+                arrived.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv();
+                (status, body.into())
+            });
+            let mut client = client(&address);
+            let (sink, told) = std::sync::mpsc::channel();
+            client.on_tokens(Arc::new(move |tokens| drop(sink.send(tokens))));
+            let mut old = client.clone();
+            let renewal = std::thread::spawn(move || wait(old.refresh()));
+            is_asked.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            client.clear_tokens();
+            client.set_tokens(&Tokens { access_token: "next".into(), refresh_token: "next renewal".into(), ..Tokens::default() });
+            drop(open);
+            let error = renewal.join().unwrap().unwrap_err();
+            assert!(!is_session_expired(&error), "{status}: the new sign-in has not expired");
+            let now = client.current_tokens();
+            assert_eq!((now.access_token.as_str(), now.refresh_token.as_str()), ("next", "next renewal"), "{status}");
+            assert!(told.try_recv().is_err(), "{status}: the old one would be saved");
         }
     }
 

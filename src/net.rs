@@ -663,8 +663,8 @@ async fn worker(
             }
             // takes no turn from the reads: a song to play may be waiting for one
             Cmd::ResolveEnvelope { .. } => {
-                let (client, ev, prepared, right) = (client.clone(), ev.clone(), prepared.clone(), right.clone());
-                tokio::spawn(async move { read_only(client, cmd, ev, &prepared, &right).await });
+                let (client, ev, prepared, right, signed_out) = (client.clone(), ev.clone(), prepared.clone(), right.clone(), signed_out.clone());
+                tokio::spawn(async move { read_only(client, cmd, ev, &prepared, &right, number, &signed_out).await });
                 continue;
             }
             _ if cmd.changed_playlist().is_some() || matches!(cmd, Cmd::CreatePlaylist { .. }) => {
@@ -701,10 +701,10 @@ async fn worker(
             | Cmd::Prepare { .. }
             | Cmd::LoadHome
             | Cmd::Search(_) => {
-                let (client, ev, reads, prepared, right) = (client.clone(), ev.clone(), reads.clone(), prepared.clone(), right.clone());
+                let (client, ev, reads, prepared, right, signed_out) = (client.clone(), ev.clone(), reads.clone(), prepared.clone(), right.clone(), signed_out.clone());
                 tokio::spawn(async move {
                     let Ok(_turn) = reads.acquire_owned().await else { return };
-                    read_only(client, cmd, ev, &prepared, &right).await;
+                    read_only(client, cmd, ev, &prepared, &right, number, &signed_out).await;
                 });
                 continue;
             }
@@ -715,6 +715,8 @@ async fn worker(
             Cmd::Logout => {
                 signed_out.fetch_max(number, Ordering::Relaxed);
                 right.end();
+                // (the app gives no import this number)
+                import_job = u64::MAX;
                 client.clear_tokens();
                 // the app has cleared it already; a write that was under way then has ended by now
                 crate::cache::clear();
@@ -1100,15 +1102,16 @@ fn check_failed(ev: &Sender<Ev>, error: &anyhow::Error, what: String) {
     let _ = ev.send(Ev::CheckFailed { what, is_refused: crate::tidal::refusal(error).is_some() });
 }
 
-/// The commands that only read: each runs on its own copy of the client.
-async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: &Prepared, right: &StreamingRight) {
+/// The commands that only read: each runs on its own copy of the client. `asked`: the number of the last command before
+/// it that has one.
+async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: &Prepared, right: &StreamingRight, asked: u64, signed_out: &AtomicU64) {
     let no_right = |track_id, purpose| {
         log::info!("no stream for {track_id} ({purpose:?}): TIDAL is playing on another device");
         let _ = ev.send(Ev::NoRight { track_id, purpose });
     };
     match cmd {
         Cmd::OpenLink { link, show } => open_link(&mut client, &ev, link, show).await,
-        Cmd::LoadHome => load_home(&mut client, &ev).await,
+        Cmd::LoadHome => load_home(&mut client, &ev, asked, signed_out).await,
         Cmd::Prepare { track_id } => {
             let info = match prepared.get(track_id) {
                 Some(info) => info,
@@ -1187,6 +1190,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             });
         }
         Cmd::LoadRewind { year } => match client.rewind(year).await {
+            _ if asked < signed_out.load(Ordering::Relaxed) => {}
             Ok(rewind) => {
                 crate::cache::write(&format!("rewind-{}", rewind.year), &rewind);
                 let _ = ev.send(Ev::Rewind(Box::new(rewind)));
@@ -1221,7 +1225,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             let groups = groups.inspect_err(|e| log::warn!("credits failed: {}", crate::http::describe(e))).ok();
             let _ = ev.send(Ev::Credits { track_id, groups });
         }
-        Cmd::LoadArtist { id } => load_artist(&mut client, &ev, id).await,
+        Cmd::LoadArtist { id } => load_artist(&mut client, &ev, id, asked, signed_out).await,
         Cmd::Radio { track_id } => match client.track_radio(track_id).await {
             Ok(tracks) => {
                 let _ = ev.send(Ev::Radio { track_id, tracks });
@@ -1468,7 +1472,7 @@ fn urlencode(text: &str) -> String {
 
 /// An artist page: its five parts are asked for at once (each on a copy of the client) and the
 /// page is sent when all are there; the finished page is kept on disk for the next visit.
-async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
+async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64, asked: u64, signed_out: &AtomicU64) {
     let warn = |what: &str, e: &anyhow::Error| log::warn!("artist {what} failed: {}", crate::http::describe(e));
     let (mut a, mut b, mut c, mut d) = (client.clone(), client.clone(), client.clone(), client.clone());
     let top = format!("artist:{id}");
@@ -1479,6 +1483,9 @@ async fn load_artist(client: &mut TidalClient, ev: &Sender<Ev>, id: u64) {
         c.artist_albums(id, "EPSANDSINGLES"),
         d.artist_albums(id, "COMPILATIONS"),
     );
+    if asked < signed_out.load(Ordering::Relaxed) {
+        return;
+    }
     let mut page = ArtistPage {
         artist: artist.unwrap_or_else(|e| {
             warn("info", &e);
@@ -1572,10 +1579,13 @@ async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed
             let (mut client, ev, signed_out) = (client.clone(), ev.clone(), signed_out.clone());
             tokio::spawn(async move {
                 let (user_name, picture) = client.user_profile(user_id).await.unwrap_or_default();
+                if asked < signed_out.load(Ordering::Relaxed) {
+                    return;
+                }
                 let _ = ev.send(Ev::LoggedIn { user_id, user_name, picture, country_code });
                 let (mut home_client, saved_client) = (client.clone(), client.clone());
                 let (playlists, (), ()) =
-                    tokio::join!(client.user_playlists(user_id), load_home(&mut home_client, &ev), read_saved(&saved_client, &ev, asked, &signed_out));
+                    tokio::join!(client.user_playlists(user_id), load_home(&mut home_client, &ev, asked, &signed_out), read_saved(&saved_client, &ev, asked, &signed_out));
                 match playlists {
                     Ok(playlists) => send_playlists(&ev, playlists, asked, &signed_out),
                     Err(e) => send_error(&ev, &e),
@@ -1849,8 +1859,9 @@ fn send_saved(ev: &Sender<Ev>, kinds: Vec<(SavedKind, Vec<Saved>)>, asked: u64, 
     let _ = ev.send(Ev::Saved(kinds, asked));
 }
 
-async fn load_home(client: &mut TidalClient, ev: &Sender<Ev>) {
+async fn load_home(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed_out: &AtomicU64) {
     match client.home_sections().await {
+        _ if asked < signed_out.load(Ordering::Relaxed) => {}
         Ok(sections) => {
             crate::cache::write("home", &sections);
             let _ = ev.send(Ev::Home(sections));
@@ -2039,7 +2050,7 @@ mod failure_tests {
 
 #[cfg(test)]
 mod lyrics_tests {
-    use super::{load_user, read_only, Cmd, Ev, Net, Prepared, Wanted};
+    use super::{load_user, read_only, AtomicU64, Cmd, Ev, Net, Prepared, Wanted};
     use crate::streaming_right::StreamingRight;
     use crate::tidal::test_server::{client, serve};
 
@@ -2049,7 +2060,7 @@ mod lyrics_tests {
             let (address, _) = serve(move |_| (status, "{}".into()));
             let (sender, events) = std::sync::mpsc::channel();
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            runtime.block_on(read_only(client(&address), Cmd::LoadTrackInfo { track_id: 7 }, sender, &Prepared::default(), &StreamingRight::none()));
+            runtime.block_on(read_only(client(&address), Cmd::LoadTrackInfo { track_id: 7 }, sender, &Prepared::default(), &StreamingRight::none(), 0, &AtomicU64::default()));
             let told = events.try_iter().map(|ev| match ev {
                 Ev::Lyrics { lyrics, .. } => ("lyrics", lyrics.is_some()),
                 Ev::Credits { groups, .. } => ("credits", groups.is_some()),
@@ -2068,7 +2079,7 @@ mod lyrics_tests {
             let mut client = client(&address);
             match command {
                 Cmd::LoadUser => runtime.block_on(load_user(&mut client, &sender, 1, &Default::default())),
-                other => runtime.block_on(read_only(client, other, sender, &Prepared::default(), &StreamingRight::none())),
+                other => runtime.block_on(read_only(client, other, sender, &Prepared::default(), &StreamingRight::none(), 0, &AtomicU64::default())),
             }
             events.try_iter().collect::<Vec<Ev>>()
         };
@@ -2091,7 +2102,7 @@ mod lyrics_tests {
 
 #[cfg(test)]
 mod waveform_tests {
-    use super::{read_only, worker, Cmd, Ev, Prepared, Purpose};
+    use super::{read_only, worker, AtomicU64, Cmd, Ev, Prepared, Purpose};
     use crate::manifest::Source;
     use crate::model::StreamInfo;
     use crate::streaming_right::second_device::{Do, State, Tidal};
@@ -2111,7 +2122,7 @@ mod waveform_tests {
         client.on_tokens(std::sync::Arc::new(move |new| {
             let _ = tokens.send(Ev::Tokens(new));
         }));
-        runtime().block_on(read_only(client, Cmd::ResolveEnvelope { track_id: 7 }, sender, prepared, &StreamingRight::none()));
+        runtime().block_on(read_only(client, Cmd::ResolveEnvelope { track_id: 7 }, sender, prepared, &StreamingRight::none(), 0, &AtomicU64::default()));
         events.try_iter().collect()
     }
 
@@ -2120,7 +2131,7 @@ mod waveform_tests {
         let failure = |address: &str| {
             let (sender, events) = mpsc::channel();
             let resolve = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
-            runtime().block_on(read_only(client(address), resolve, sender, &Prepared::default(), &StreamingRight::none()));
+            runtime().block_on(read_only(client(address), resolve, sender, &Prepared::default(), &StreamingRight::none(), 0, &AtomicU64::default()));
             match events.try_iter().last() {
                 Some(Ev::StreamFailed { track_id: 7, is_lost, .. }) => is_lost,
                 _ => panic!("no failure"),
@@ -2205,8 +2216,8 @@ mod waveform_tests {
         let (sender, events) = mpsc::channel();
         runtime().block_on(async {
             let right = StreamingRight::none();
-            read_only(client.clone(), Cmd::ResolveEnvelope { track_id: 7 }, sender.clone(), &prepared, &right).await;
-            read_only(client.clone(), Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false }, sender, &prepared, &right).await;
+            read_only(client.clone(), Cmd::ResolveEnvelope { track_id: 7 }, sender.clone(), &prepared, &right, 0, &AtomicU64::default()).await;
+            read_only(client.clone(), Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false }, sender, &prepared, &right, 0, &AtomicU64::default()).await;
         });
         let told: Vec<Ev> = events.try_iter().collect();
         assert!(matches!(&told[..], [Ev::EnvelopeFailed { is_refused: false, .. }, Ev::SessionExpired, Ev::StreamFailed { track_id: 7, .. }]));
@@ -2237,7 +2248,7 @@ mod waveform_tests {
             if by_hand {
                 right.claim();
             }
-            read_only(client(&tidal.address), cmd, sender, prepared, &right).await;
+            read_only(client(&tidal.address), cmd, sender, prepared, &right, 0, &AtomicU64::default()).await;
             // nobody has waited for these
             for _ in 0..1000 {
                 if tidal.get(|state| is_there(state)) {
@@ -2354,7 +2365,7 @@ mod waveform_tests {
             tidal.goes_deaf();
             right.claim();
             let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand: false };
-            read_only(client(&tidal.address), song, sender, &Prepared::default(), &right).await;
+            read_only(client(&tidal.address), song, sender, &Prepared::default(), &right, 0, &AtomicU64::default()).await;
         });
         let told: Vec<Ev> = events.try_iter().collect();
         assert!(matches!(&told[..], [Ev::Stream { track_id: 7, .. }]), "no stream");
@@ -2380,7 +2391,7 @@ mod waveform_tests {
                     state.next.push(Do::HangUp);
                 });
                 let song = Cmd::ResolveTrack { track_id: 7, preload: false, request: 1, by_hand };
-                read_only(client(&tidal.address), song, sender, &Prepared::default(), &right).await;
+                read_only(client(&tidal.address), song, sender, &Prepared::default(), &right, 0, &AtomicU64::default()).await;
             });
             let told: Vec<Ev> = events.try_iter().collect();
             assert_eq!((matches!(told[..], [Ev::Stream { .. }]), tidal.get(|state| state.claims.len())), (by_hand, claims), "by hand: {by_hand}");
@@ -3601,6 +3612,93 @@ pub(crate) mod change_tests {
         drop(closed);
         let later = events.recv_timeout(Duration::from_secs(1));
         assert!(later.is_err(), "an answer of the old sign-in came");
+    }
+
+    /// TIDAL with a home page, a month of listening activity and an artist, for anybody who signs in.
+    fn activity(status: impl Fn(&str) -> u16 + Send + Sync + 'static) -> (String, Seen) {
+        serve(move |line| {
+            let body = match line.split([' ', '?']).nth(1).unwrap_or_default() {
+                "/v1/oauth2/device_authorization" => r#"{"deviceCode":"d","userCode":"u","verificationUri":"link.example","expiresIn":60,"interval":1}"#,
+                "/v1/oauth2/token" => r#"{"access_token":"next","refresh_token":"next"}"#,
+                "/v1/sessions" => r#"{"userId":2,"countryCode":"DE"}"#,
+                "/v2/my-activity/timeline" => r#"{"timeline":[{"year":2026,"month":11,"title":"November"}]}"#,
+                "/v1/artists/9" => r#"{"id":9,"name":"Nova"}"#,
+                _ => r#"{"items":[],"totalNumberOfItems":0}"#,
+            };
+            (status(line), body.into())
+        })
+    }
+
+    fn activity_files() -> [bool; 3] {
+        ["home", "rewind-2026", "artist-9"].map(|name| crate::cache::read::<serde_json::Value>(name).is_some())
+    }
+
+    #[test]
+    fn what_was_asked_before_signing_out_is_dropped() {
+        for status in [200, 500] {
+            let _cache = crate::cache::test_dir();
+            let gate = Arc::new(std::sync::RwLock::new(()));
+            let closed = gate.write().unwrap();
+            let waiting = gate.clone();
+            let (address, seen) = activity(move |line| {
+                if line.contains("/sessions") {
+                    return 200;
+                }
+                drop(waiting.read());
+                status
+            });
+            let wire = Wire::new(&address);
+            for command in [Cmd::LoadHome, Cmd::LoadRewind { year: None }, Cmd::LoadArtist { id: 9 }, Cmd::LoadUser] {
+                assert!(wire.queue.try_send(command).is_ok());
+            }
+            assert!(matches!(wire.events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Tokens(_))));
+            let began = Instant::now();
+            let asked = |path: &str| seen.lock().unwrap().iter().any(|line| line.contains(path));
+            while !["/pages/for_you", "/my-activity/timeline", "/artists/9?", "/users/2?"].into_iter().all(asked) {
+                assert!(began.elapsed() < Duration::from_secs(10), "not everything was asked for");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // as `Net::send` does with a sign-out. The worker does not have it yet, so the requests still succeed.
+            wire.signed_out.store(1, Ordering::Relaxed);
+            drop(closed);
+            assert!(wire.events.recv_timeout(Duration::from_secs(1)).is_err(), "{status}: an answer of the old sign-in came");
+            assert_eq!(activity_files(), [false; 3], "{status}");
+        }
+    }
+
+    #[test]
+    fn a_sign_out_ends_an_import() {
+        let (address, _) = activity(|_| 200);
+        let wire = Wire::new(&address);
+        let tracks = Arc::new(vec![crate::model::ImportTrack { title: "Rain".into(), artists: "Nova".into(), duration: 200 }; 3]);
+        for command in [Cmd::ImportStep { job: 0, tracks, index: 0 }, Cmd::Logout] {
+            assert!(wire.queue.try_send(command).is_ok());
+        }
+        let is_match = |event: &Ev| matches!(event, Ev::ImportMatch { .. });
+        assert!(is_match(&wire.events.recv_timeout(Duration::from_secs(10)).unwrap()));
+        assert!(wire.events.recv_timeout(Duration::from_secs(3)).is_err(), "the next song was looked for");
+    }
+
+    #[test]
+    fn the_next_account_gets_its_answers() {
+        let _cache = crate::cache::test_dir();
+        let (address, _) = activity(|_| 200);
+        let wire = Wire::new(&address);
+        let until = |is_last: &dyn Fn(&Ev) -> bool| while !is_last(&wire.events.recv_timeout(Duration::from_secs(10)).expect("an answer")) {};
+        wire.signed_out.store(1, Ordering::Relaxed);
+        for command in [Cmd::Logout, Cmd::Login] {
+            assert!(wire.queue.try_send(command).is_ok());
+        }
+        until(&|event| matches!(event, Ev::LoggedIn { user_id: 2, .. }));
+        until(&|event| matches!(event, Ev::Home(_)));
+        crate::cache::clear();
+        assert!(wire.queue.try_send(Cmd::LoadHome).is_ok());
+        until(&|event| matches!(event, Ev::Home(_)));
+        assert!(wire.queue.try_send(Cmd::LoadRewind { year: None }).is_ok());
+        until(&|event| matches!(event, Ev::Rewind(_)));
+        assert!(wire.queue.try_send(Cmd::LoadArtist { id: 9 }).is_ok());
+        until(&|event| matches!(event, Ev::Artist(_)));
+        assert_eq!(activity_files(), [true; 3]);
     }
 
     /// TIDAL with one saved list of each kind and no own playlists. `status` answers for the first line of a

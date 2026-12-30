@@ -1148,6 +1148,7 @@ impl App {
                 Ev::PlaysElsewhere { device } => self.taken_over(device.as_deref()),
                 Ev::NoRight { track_id, purpose } => self.no_right(track_id, purpose),
                 Ev::DownloadStream { track_id, info } => self.downloads.resolved(track_id, info),
+                Ev::Rewind(_) | Ev::RewindFailed(_) if self.user.is_none() => {}
                 Ev::Rewind(rewind) => {
                     if self.rewind.as_ref().is_none_or(|r| r.year != rewind.year) {
                         self.rewind_since = Instant::now();
@@ -1201,7 +1202,7 @@ impl App {
                     self.request_collection(LIKED_UUID);
                 }
                 // after a sign-out, lists that were still under way belong to nobody
-                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Moved { .. } | Ev::PutBack { .. } | Ev::Settled { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::HomeFailed
+                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Moved { .. } | Ev::PutBack { .. } | Ev::Settled { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::Home(_) | Ev::HomeFailed | Ev::Artist(_)
                     if self.user.is_none() => {}
                 Ev::Saved(_, asked) if self.is_outdated(refresh::SAVED, asked) => {
                     self.refresh.arrived(refresh::SAVED, asked);
@@ -3760,6 +3761,11 @@ impl App {
         self.cfg.user_picture.clear();
         self.cfg.last_track = None;
         self.cfg.last_source = None;
+        self.cfg.recent_searches.clear();
+        (self.rewind, self.rewind_month, self.rewind_loading) = (None, None, false);
+        // with a new number, what still comes of the import belongs to none
+        self.import = None;
+        self.import_job += 1;
         self.forget_queue();
         // the network side forgets the tokens too, and drops what was asked for until now; first, so that
         // no answer on its way writes to the cache after it is cleared
@@ -9746,6 +9752,34 @@ mod tests {
             press_key(&mut test, egui::Key::Escape, egui::Modifiers::NONE);
             assert!(!test.app.settings_open, "{name}: Esc does not close the settings");
         }
+    }
+
+    #[test]
+    fn signing_out_forgets_what_the_account_did() {
+        let rewind = || Box::new(crate::model::Rewind { year: 2026, ..Default::default() });
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.app.cfg.recent_searches = vec!["neon".into()];
+        test.app.open_rewind(None);
+        test.app.start_import("abc".into());
+        let job = test.app.import_job;
+        let import = || Ev::ImportStart { job, name: "Evening".into(), cover: None, tracks: Vec::new() };
+        for event in [Ev::Rewind(rewind()), import()] {
+            test.events.send(event).unwrap();
+        }
+        test.app.handle_net_events();
+        test.app.rewind_month = Some(6);
+        test.app.rewind_loading = true;
+        assert!(test.app.rewind.is_some() && test.app.import.as_ref().is_some_and(|state| state.loaded));
+
+        test.app.logout();
+        let is_forgotten = |app: &App| app.rewind.is_none() && app.rewind_month.is_none() && !app.rewind_loading && app.import.is_none() && app.home.is_empty() && app.artist_pages.get(&9).is_none();
+        assert!(is_forgotten(&test.app) && test.app.cfg.recent_searches.is_empty());
+        let page = ArtistPage { artist: Artist { id: 9, ..Default::default() }, ..Default::default() };
+        for event in [Ev::Home(vec![("Mixes".into(), Vec::new())]), Ev::Rewind(rewind()), import(), Ev::Artist(Box::new(page))] {
+            test.events.send(event).unwrap();
+        }
+        test.app.handle_net_events();
+        assert!(is_forgotten(&test.app) && test.app.home_load == HomeLoad::Waiting);
     }
 
     #[test]
