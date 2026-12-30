@@ -26,6 +26,7 @@ pub struct Brief {
     pub cover: String,
     pub duration: f64,
     pub url: String,
+    pub liked: bool,
 }
 
 impl Brief {
@@ -39,6 +40,7 @@ impl Brief {
             "duration": self.duration,
             "cover": self.cover,
             "url": self.url,
+            "liked": self.liked,
         })
     }
 
@@ -477,6 +479,9 @@ mod tests {
         o.set(Some(Song { now: brief(1, "T"), next: Some(brief(2, "N")) }), false, 12.0, None, 1.0);
         let json = get(27231, "/api/now");
         assert!(json.contains("\"title\":\"T\"") && json.contains("\"position\":12.0"), "{json}");
+        o.set(Some(Song { now: Brief { liked: true, ..brief(1, "T") }, next: Some(brief(2, "N")) }), false, 12.0, None, 1.0);
+        let liked = body(&get(27231, "/api/now"));
+        assert_eq!((&liked["track"]["liked"], &liked["next"]["liked"]), (&true.into(), &false.into()));
         assert!(json.contains("\"next\":{") && json.contains("\"title\":\"N\"") && json.contains("\"progress\":0.12"), "{json}");
         assert!(get(27231, "/api/cover").starts_with("HTTP/1.1 404"), "no cover without url");
         assert!(get(27231, "/card.rgba").starts_with("HTTP/1.1 404"), "the recorder card is gone");

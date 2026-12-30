@@ -25,6 +25,8 @@ pub enum SysEvent {
     Next,
     Previous,
     Stop,
+    /// Likes the current song, or takes the like back.
+    Like,
     /// Jump by this many seconds (negative = back).
     SeekBy(f64),
     SeekTo(f64),
@@ -94,8 +96,11 @@ pub struct System {
     controls: Option<Controls>,
     /// The desktop has asked for other controls and shows them already, whether the app follows or not.
     controls_asked: bool,
+    like: Option<bool>,
     #[cfg(test)]
     pub announced: Vec<f64>,
+    #[cfg(test)]
+    pub likes: Vec<Option<bool>>,
 }
 
 impl System {
@@ -115,8 +120,11 @@ impl System {
             playback_at: Instant::now(),
             controls: None,
             controls_asked: false,
+            like: None,
             #[cfg(test)]
             announced: Vec::new(),
+            #[cfg(test)]
+            likes: Vec::new(),
         }
     }
 
@@ -215,7 +223,16 @@ impl System {
         if !on {
             self.tray = None;
         } else if self.tray.is_none() && !wait {
-            self.tray = tray::Tray::start(self.notifier.clone());
+            self.put_up_tray(tray::Tray::start(self.notifier.clone()));
+        }
+    }
+
+    /// A new icon knows nothing yet.
+    fn put_up_tray(&mut self, tray: Option<tray::Tray>) {
+        self.tray = tray;
+        self.push_like();
+        if let (Some(tray), Some((playing, _))) = (&self.tray, self.playback) {
+            tray.set_playing(playing);
         }
     }
 
@@ -235,6 +252,23 @@ impl System {
         self.push_playback();
         if let Some(tray) = &self.tray {
             tray.set_playing(playing);
+        }
+    }
+
+    /// Whether the current song is liked, `None` without a song.
+    pub fn set_like(&mut self, liked: Option<bool>) {
+        if self.like == liked {
+            return;
+        }
+        self.like = liked;
+        #[cfg(test)]
+        self.likes.push(liked);
+        self.push_like();
+    }
+
+    fn push_like(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_like(self.like);
         }
     }
 
@@ -267,9 +301,42 @@ impl System {
     }
 }
 
+/// The label of the tray's entry for the like, and whether it can be picked.
+fn like_entry(liked: Option<bool>) -> (&'static str, bool) {
+    (if liked == Some(true) { "Remove from liked songs" } else { "Like this song" }, liked.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tray_entry_says_what_it_would_do_and_rests_without_a_song() {
+        assert_eq!(like_entry(None), ("Like this song", false));
+        assert_eq!(like_entry(Some(false)), ("Like this song", true));
+        assert_eq!(like_entry(Some(true)), ("Remove from liked songs", true));
+    }
+
+    #[test]
+    fn the_tray_hears_of_the_like_only_when_it_changes() {
+        let mut system = System::new();
+        for liked in [None, Some(false), Some(false), Some(true), None, None] {
+            system.set_like(liked);
+        }
+        assert_eq!(system.likes, [Some(false), Some(true), None]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tray_switched_on_again_hears_what_is_playing_and_liked() {
+        let mut system = System::new();
+        system.set_playback(true, 3.0);
+        system.set_like(Some(true));
+        let (tray, mut told) = tray::Tray::unseen();
+        system.put_up_tray(Some(tray));
+        let told: Vec<_> = std::iter::from_fn(|| told.try_recv().ok()).collect();
+        assert!(told.contains(&tray::Change::Playing(true)) && told.contains(&tray::Change::Liked(Some(true))), "{told:?}");
+    }
 
     #[test]
     fn a_song_at_another_tempo_is_corrected_sooner() {
@@ -456,11 +523,12 @@ mod tray {
     use ksni::menu::{MenuItem, StandardItem};
     use ksni::TrayMethods;
 
-    use super::{icon_rgba, Notifier, SysEvent};
+    use super::{icon_rgba, like_entry, Notifier, SysEvent};
 
     struct Item {
         notifier: Notifier,
         playing: bool,
+        liked: Option<bool>,
     }
 
     impl ksni::Tray for Item {
@@ -498,41 +566,46 @@ mod tray {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            let entry = |label: &str, event: SysEvent| {
-                StandardItem {
-                    label: label.into(),
-                    activate: Box::new(move |this: &mut Self| this.notifier.send(event.clone())),
-                    ..Default::default()
-                }
-                .into()
+            let entry = |label: &str, event: SysEvent| StandardItem {
+                label: label.into(),
+                activate: Box::new(move |this: &mut Self| this.notifier.send(event.clone())),
+                ..Default::default()
             };
+            let (like, can_like) = like_entry(self.liked);
             vec![
-                entry("Show / hide window", SysEvent::ToggleWindow),
+                entry("Show / hide window", SysEvent::ToggleWindow).into(),
                 MenuItem::Separator,
-                entry(if self.playing { "Pause" } else { "Play" }, SysEvent::Toggle),
-                entry("Next track", SysEvent::Next),
-                entry("Previous track", SysEvent::Previous),
+                entry(if self.playing { "Pause" } else { "Play" }, SysEvent::Toggle).into(),
+                entry("Next track", SysEvent::Next).into(),
+                entry("Previous track", SysEvent::Previous).into(),
+                StandardItem { enabled: can_like, ..entry(like, SysEvent::Like) }.into(),
                 MenuItem::Separator,
-                entry("Quit", SysEvent::Quit),
+                entry("Quit", SysEvent::Quit).into(),
             ]
         }
     }
 
+    #[derive(Debug, PartialEq)]
+    pub(super) enum Change {
+        Playing(bool),
+        Liked(Option<bool>),
+    }
+
     /// The tray icon lives on its own thread with its own async runtime.
     pub struct Tray {
-        playing: tokio::sync::mpsc::UnboundedSender<bool>,
+        changes: tokio::sync::mpsc::UnboundedSender<Change>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
     impl Tray {
         pub fn start(notifier: Notifier) -> Option<Self> {
-            let (playing_tx, mut playing_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+            let (changes_tx, mut changes_rx) = tokio::sync::mpsc::unbounded_channel::<Change>();
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
             let spawned = std::thread::Builder::new().name("oxytide-tray".into()).spawn(move || {
                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                 runtime.block_on(async move {
                     let forced_xembed = cfg!(debug_assertions) && std::env::var_os("OXYTIDE_XEMBED").is_some();
-                    let tray = Item { notifier: notifier.clone(), playing: false };
+                    let tray = Item { notifier: notifier.clone(), playing: false, liked: None };
                     let spawned = if forced_xembed { Err("XEmbed forced".to_string()) } else { tray.spawn().await.map_err(|e| e.to_string()) };
                     let handle = match spawned {
                         Ok(handle) => handle,
@@ -565,8 +638,13 @@ mod tray {
                     loop {
                         tokio::select! {
                             _ = &mut stop_rx => break,
-                            state = playing_rx.recv() => match state {
-                                Some(playing) => { handle.update(|t| t.playing = playing).await; }
+                            change = changes_rx.recv() => match change {
+                                Some(change) => {
+                                    handle.update(|t| match change {
+                                        Change::Playing(playing) => t.playing = playing,
+                                        Change::Liked(liked) => t.liked = liked,
+                                    }).await;
+                                }
                                 None => break,
                             },
                         }
@@ -575,11 +653,22 @@ mod tray {
                 });
             });
             spawned.ok()?;
-            Some(Self { playing: playing_tx, stop: Some(stop_tx) })
+            Some(Self { changes: changes_tx, stop: Some(stop_tx) })
+        }
+
+        /// An icon that is not there, with what it is told.
+        #[cfg(test)]
+        pub(super) fn unseen() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Change>) {
+            let (changes, told) = tokio::sync::mpsc::unbounded_channel();
+            (Self { changes, stop: None }, told)
         }
 
         pub fn set_playing(&self, playing: bool) {
-            let _ = self.playing.send(playing);
+            let _ = self.changes.send(Change::Playing(playing));
+        }
+
+        pub fn set_like(&self, liked: Option<bool>) {
+            let _ = self.changes.send(Change::Liked(liked));
         }
     }
 
@@ -602,11 +691,12 @@ mod tray {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    use super::{icon_rgba, Notifier, SysEvent};
+    use super::{icon_rgba, like_entry, Notifier, SysEvent};
 
     pub struct Tray {
         _icon: TrayIcon,
         toggle: MenuItem,
+        like: MenuItem,
     }
 
     impl Tray {
@@ -616,8 +706,10 @@ mod tray {
             let toggle = MenuItem::new("Play", true, None);
             let next = MenuItem::new("Next track", true, None);
             let previous = MenuItem::new("Previous track", true, None);
+            let (label, enabled) = like_entry(None);
+            let like = MenuItem::new(label, enabled, None);
             let quit = MenuItem::new("Quit", true, None);
-            menu.append_items(&[&show, &PredefinedMenuItem::separator(), &toggle, &next, &previous, &PredefinedMenuItem::separator(), &quit])
+            menu.append_items(&[&show, &PredefinedMenuItem::separator(), &toggle, &next, &previous, &like, &PredefinedMenuItem::separator(), &quit])
                 .ok()?;
 
             let actions = [
@@ -625,6 +717,7 @@ mod tray {
                 (toggle.id().clone(), SysEvent::Toggle),
                 (next.id().clone(), SysEvent::Next),
                 (previous.id().clone(), SysEvent::Previous),
+                (like.id().clone(), SysEvent::Like),
                 (quit.id().clone(), SysEvent::Quit),
             ];
             let menu_notifier = notifier.clone();
@@ -658,11 +751,17 @@ mod tray {
                 .build()
                 .map_err(|e| log::warn!("tray icon unavailable: {e}"))
                 .ok()?;
-            Some(Self { _icon: tray, toggle })
+            Some(Self { _icon: tray, toggle, like })
         }
 
         pub fn set_playing(&self, playing: bool) {
             self.toggle.set_text(if playing { "Pause" } else { "Play" });
+        }
+
+        pub fn set_like(&self, liked: Option<bool>) {
+            let (label, enabled) = like_entry(liked);
+            self.like.set_text(label);
+            self.like.set_enabled(enabled);
         }
     }
 
@@ -692,5 +791,7 @@ mod tray {
         }
 
         pub fn set_playing(&self, _playing: bool) {}
+
+        pub fn set_like(&self, _liked: Option<bool>) {}
     }
 }

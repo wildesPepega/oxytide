@@ -1266,7 +1266,7 @@ impl App {
 // ----------------------------------------------------------------------- shortcuts
 
 fn shortcuts_page(ui: &mut Ui) {
-    page_header(ui, "Keyboard shortcuts", "They work anywhere in the window, except while you type in a field.");
+    page_header(ui, "Keyboard shortcuts", "They work anywhere in the window, except while you type in a field. The Winamp look has its own keys.");
     // arrows come from the icon font; the text font has none
     let (l, r, u, d) = (icons::ARROW_LEFT, icons::ARROW_RIGHT, icons::ARROW_UP, icons::ARROW_DOWN);
     let groups: [(&str, Vec<(String, &str)>); 3] = [
@@ -1278,6 +1278,9 @@ fn shortcuts_page(ui: &mut Ui) {
                 (format!("{r} / {l}"), "Seek 10 seconds forward / back"),
                 (format!("{u} / {d}"), "Volume up / down"),
                 ("M".to_string(), "Mute"),
+                ("L".to_string(), "Like the current song, or take the like back"),
+                ("S".to_string(), "Shuffle on / off"),
+                ("R".to_string(), "Repeat: off, all, this track"),
                 ("W".to_string(), "LRCLIB lyrics for this song on / off"),
                 ("Ctrl+Z".to_string(), "Undo a change of the queue or of a playlist"),
             ],
@@ -1296,6 +1299,9 @@ fn shortcuts_page(ui: &mut Ui) {
                 ("Ctrl+F / /".to_string(), "Search"),
                 ("Ctrl+,".to_string(), "Settings"),
                 ("F".to_string(), "Open or leave the full-screen player"),
+                ("Q".to_string(), "Open or close the queue"),
+                (format!("Alt+{l} / Alt+{r}"), "Back / forward"),
+                ("?".to_string(), "Show this list"),
                 ("Esc".to_string(), "Close what is on top, or end the selection of songs"),
             ],
         ),

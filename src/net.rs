@@ -265,6 +265,8 @@ pub enum Ev {
     LikedNothingNew { stamp: LikedStamp, asked: u64 },
     /// What TIDAL has of the hearts is not known: a change failed, and reading them back did too.
     LikedUnknown,
+    /// `liked` is what was asked for, `number` that of the command.
+    LikeFailed { track_id: u64, liked: bool, number: u64 },
     /// TIDAL has taken a removal made here. It does not say if some of the entries were gone already. `number`,
     /// here and below: that of the command.
     Removed { uuid: String, title: String, entries: Vec<Entry>, number: u64 },
@@ -778,6 +780,7 @@ async fn worker(
                     send_removal(&ev, Ev::Removed { uuid: "liked".into(), title: "Liked Songs".into(), entries, number }, number, &signed_out);
                 }
                 if let Err(e) = result {
+                    let _ = ev.send(Ev::LikeFailed { track_id, liked, number });
                     send_error(&ev, &e);
                     // resync the liked list so the hearts show the real state
                     if let Some(id) = client.user_id {
@@ -3595,7 +3598,23 @@ pub(crate) mod change_tests {
     fn a_refused_heart_that_cannot_be_read_back_is_told() {
         let (address, _) = serve(|_| (500, "{}".into()));
         let told = answers(&address, vec![Cmd::SetLiked { track_id: 7, liked: true }], |event| matches!(event, Ev::LikedUnknown));
-        assert!(matches!(&told[..], [Ev::Error(_), Ev::LikedUnknown]));
+        // (the song first: the app takes the heart back before the list is read, which takes its time)
+        assert!(matches!(&told[..], [Ev::LikeFailed { track_id: 7, liked: true, number: 1 }, Ev::Error(_), Ev::LikedUnknown]));
+    }
+
+    #[test]
+    fn a_refused_heart_is_told_and_the_list_is_read_back() {
+        let (address, _) = serve(|line| if line.starts_with("DELETE ") { (500, "{}".into()) } else { (200, page(&[1], 0, 100)) });
+        let told = answers(&address, vec![Cmd::SetLiked { track_id: 7, liked: false }], |event| matches!(event, Ev::PlaylistTracks { .. }));
+        assert!(matches!(&told[..], [Ev::LikeFailed { track_id: 7, liked: false, number: 1 }, Ev::Error(_), Ev::PlaylistTracks { .. }]));
+    }
+
+    #[test]
+    fn a_heart_without_a_connection_is_told_as_failed() {
+        // nothing listens there
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let told = answers(&format!("http://{closed}"), vec![Cmd::SetLiked { track_id: 7, liked: true }], |event| matches!(event, Ev::LikedUnknown));
+        assert!(matches!(&told[..], [Ev::LikeFailed { .. }, Ev::Offline, Ev::Error(_), Ev::LikedUnknown]));
     }
 
     #[test]

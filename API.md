@@ -822,13 +822,15 @@ A song is loaded:
     "album": "Album",
     "duration": 215.0,
     "cover": "https://resources.tidal.com/images/…/640x640.jpg",
-    "url": "https://tidal.com/browse/track/123456789"
+    "url": "https://tidal.com/browse/track/123456789",
+    "liked": true
   },
-  "next": { "id": 987654321, "title": "…", "artist": "…", "artists": ["…"], "album": "…", "duration": 180.0, "cover": "…", "url": "…" }
+  "next": { "id": 987654321, "title": "…", "artist": "…", "artists": ["…"], "album": "…", "duration": 180.0, "cover": "…", "url": "…", "liked": false }
 }
 ```
 
 - `position` and `duration` are seconds; `position` keeps counting between updates while `playing` is true. `progress` is `position / duration` (0 when the length is unknown).
+- `liked` says whether the song is among your liked songs. It follows within a second when a heart is changed, in the app or on another device once Oxytide has noticed. Until Oxytide has a list of your likes, from TIDAL or from its cache, it says `false` for every song.
 - `next` is `null` when nothing follows.
 - New fields may be added; existing ones keep their meaning.
 

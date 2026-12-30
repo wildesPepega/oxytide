@@ -55,7 +55,7 @@ pub use font_texture::{empty as empty_texture, used_rows, FULL, TEXTURE_LIMIT};
 pub use header::HEADER_HEIGHT;
 pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
-pub use player::SeekDrag;
+pub use player::{repeat_tip, SeekDrag};
 pub use queue::{close_button, drag_handle, scroll_at_edges, title_before, Held, RowDrag, Rows as RowPlaces, CLOSE, FADED};
 pub use queue_menu::QueueMenu;
 pub use relief::has_stage;
@@ -748,7 +748,7 @@ impl App {
         self.jam_tab = true;
     }
 
-    fn carry_out(&mut self, want: Want) {
+    pub(super) fn carry_out(&mut self, want: Want) {
         match want {
             Want::Play => self.toggle_play(),
             Want::Previous => self.previous(),

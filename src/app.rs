@@ -1,6 +1,7 @@
 //! The egui application: login, library, search, player, equaliser and settings.
 
 mod between_rows;
+mod controls;
 mod elsewhere;
 mod eq_view;
 mod heard;
@@ -61,6 +62,7 @@ use crate::transition::Transition;
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 #[cfg(test)]
 pub use pieces::covers_of_a_glide;
+use controls::Control;
 use elsewhere::By;
 use pieces::{beside, WallKind, HEADER_HEIGHT};
 use playlist_edit::{add_to_playlist_menu, Chosen, PlaylistStep, Songs, Undo};
@@ -168,7 +170,7 @@ fn song_page(track: &Track) -> String {
 }
 
 /// A track as the overlay API describes it.
-fn overlay_brief(t: &Track) -> crate::overlay::Brief {
+fn overlay_brief(t: &Track, liked: &HashSet<u64>) -> crate::overlay::Brief {
     crate::overlay::Brief {
         id: t.id,
         title: t.title.clone(),
@@ -178,6 +180,7 @@ fn overlay_brief(t: &Track) -> crate::overlay::Brief {
         cover: t.cover_url(COVER_NOW).unwrap_or_default(),
         duration: f64::from(t.duration),
         url: song_page(t),
+        liked: liked.contains(&t.id),
     }
 }
 
@@ -405,6 +408,8 @@ pub struct App {
     list_filter: String,
     list_sort: ListSort,
     liked_ids: HashSet<u64>,
+    /// The changes of hearts sent to TIDAL: only a failure is answered.
+    like_changes: Vec<controls::LikeChange>,
     refresh: refresh::Refresh,
     playing_from: Option<String>,
     /// What to do with playlists as soon as their songs are there, in the order it was chosen.
@@ -710,6 +715,9 @@ pub struct App {
     toast: Option<(String, Instant)>,
     /// What the button in the message takes back.
     toast_undoes: Option<Undo>,
+    /// What would have gone to the desktop as notifications.
+    #[cfg(test)]
+    notified: Vec<(String, String)>,
     /// The last change of a playlist, until another one is sent.
     playlist_step: Option<PlaylistStep>,
     /// Of the open list.
@@ -832,6 +840,7 @@ impl App {
             list_filter: String::new(),
             list_sort: ListSort::Original,
             liked_ids: HashSet::new(),
+            like_changes: Vec::new(),
             refresh: refresh::Refresh::new(Instant::now()),
             playing_from: None,
             pending: Vec::new(),
@@ -1023,6 +1032,8 @@ impl App {
             wall_tried: HashSet::new(),
             toast: None,
             toast_undoes: None,
+            #[cfg(test)]
+            notified: Vec::new(),
             playlist_step: None,
             selection: None,
             selects_all: false,
@@ -1227,6 +1238,7 @@ impl App {
                 }
                 Ev::SavedUnknown => self.refresh.saved_unknown(),
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
+                Ev::LikeFailed { track_id, liked, number } => self.like_failed(track_id, liked, number),
                 Ev::Removed { uuid, title, entries, number } => {
                     match entries.len() {
                         _ if uuid == LIKED_UUID => {}
@@ -1897,14 +1909,22 @@ impl App {
         if self.shuffle_on() { random_below(count) } else { 0 }
     }
 
-    fn set_liked(&mut self, track_id: u64, liked: bool) {
+    fn mark_liked(&mut self, track_id: u64, liked: bool) {
         if liked {
             self.liked_ids.insert(track_id);
         } else {
             self.liked_ids.remove(&track_id);
         }
         self.liked_count = Some(self.liked_ids.len());
-        self.send_change(Cmd::SetLiked { track_id, liked });
+    }
+
+    fn set_liked(&mut self, track_id: u64, liked: bool) {
+        let before = self.liked_ids.contains(&track_id);
+        self.mark_liked(track_id, liked);
+        if self.send_change(Cmd::SetLiked { track_id, liked }) {
+            let number = self.net.sent();
+            self.like_changes.push(controls::LikeChange { track_id, number, before, outside: None });
+        }
         if self
             .open_playlist
             .as_ref()
@@ -2657,6 +2677,17 @@ impl App {
         if pressed(Modifiers::NONE, Key::Space) {
             self.toggle_play();
         }
+        // before all other arrows, which would take these too
+        if takes_key(ctx, Key::ArrowLeft, Modifiers::ALT) && shows_view {
+            self.go_back();
+        }
+        if takes_key(ctx, Key::ArrowRight, Modifiers::ALT) && shows_view {
+            self.go_forward();
+        }
+        // `consume_key` overlooks an extra Alt: with it, the arrows do nothing else.
+        ctx.input_mut(|i| {
+            i.events.retain(|event| !matches!(event, egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, modifiers, .. } if modifiers.alt));
+        });
         // with Ctrl first, so the plain arrows below don't fire as well
         if pressed(Modifiers::COMMAND, Key::ArrowRight) {
             self.advance(false);
@@ -2671,10 +2702,10 @@ impl App {
             self.seek_by(-10.0);
         }
         if pressed(Modifiers::NONE, Key::ArrowUp) {
-            self.set_volume(self.cfg.volume + 0.05);
+            self.step_volume(5);
         }
         if pressed(Modifiers::NONE, Key::ArrowDown) {
-            self.set_volume(self.cfg.volume - 0.05);
+            self.step_volume(-5);
         }
         if pressed(Modifiers::NONE, Key::M) {
             self.toggle_mute();
@@ -2685,7 +2716,20 @@ impl App {
         if !shows_view {
             return;
         }
+        for (key, control) in [(Key::L, Control::Like), (Key::S, Control::Shuffle), (Key::R, Control::Repeat), (Key::Q, Control::Queue)] {
+            // Without a song L says nothing: "Nothing is playing" is for those who cannot see the window.
+            if takes_key(ctx, key, Modifiers::NONE) && (key != Key::L || self.current.is_some()) {
+                if let Some(message) = self.control(control) {
+                    self.toast(message);
+                }
+            }
+        }
         if pressed(Modifiers::COMMAND, Key::Comma) {
+            self.open_settings();
+        }
+        // Not `takes_key`: with Shift let go first the key comes up as "/", and egui calls the next press a repeat.
+        if pressed(Modifiers::NONE, Key::Questionmark) {
+            self.settings_tab = SettingsTab::Shortcuts;
             self.open_settings();
         }
         if pressed(Modifiers::NONE, Key::F) && self.current.is_some() {
@@ -2716,11 +2760,15 @@ impl App {
     }
 
     fn cycle_repeat(&mut self) {
-        self.set_repeat(match self.repeat_mode() {
+        self.set_repeat(self.next_repeat_mode());
+    }
+
+    fn next_repeat_mode(&self) -> RepeatMode {
+        match self.repeat_mode() {
             RepeatMode::Off => RepeatMode::All,
             RepeatMode::All => RepeatMode::One,
             RepeatMode::One => RepeatMode::Off,
-        });
+        }
     }
 
     /// The repeat mode (in a jam: the room's).
@@ -2871,7 +2919,14 @@ impl App {
             "next" => self.advance(false),
             "previous" => self.previous(),
             "quit" => self.quit(),
+            "like" => self.control_from_outside(controls::Control::Like),
+            "shuffle" => self.control_from_outside(controls::Control::Shuffle),
+            "repeat" => self.control_from_outside(controls::Control::Repeat),
+            "mute" => self.toggle_mute(),
             _ => {
+                if let Some(value) = text.strip_prefix("volume ") {
+                    return self.volume_command(value);
+                }
                 if let Some(token) = text.strip_prefix("activate ") {
                     #[cfg(target_os = "linux")]
                     if crate::activation::valid_token(token) {
@@ -3258,13 +3313,18 @@ impl App {
         };
         self.overlay.apply(features.any(), self.cfg.overlay_port, self.cfg.overlay_lan);
         self.overlay.set_features(features);
-        let song = self.current.as_ref().map(|t| crate::overlay::Song {
-            now: overlay_brief(t),
-            next: self.peek_next().and_then(|(i, _)| self.queue.get(i)).map(overlay_brief),
-        });
+        let song = self.overlay_song();
         let place = self.heard_position();
         let speed = self.mixing.speed(place);
         self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed);
+    }
+
+    fn overlay_song(&self) -> Option<crate::overlay::Song> {
+        let brief = |t| overlay_brief(t, &self.liked_ids);
+        self.current.as_ref().map(|t| crate::overlay::Song {
+            now: brief(t),
+            next: self.peek_next().and_then(|(i, _)| self.queue.get(i)).map(brief),
+        })
     }
 
     fn start_update_install(&mut self) {
@@ -3297,6 +3357,7 @@ impl App {
                 SysEvent::Toggle => self.toggle_play(),
                 SysEvent::Next => self.advance(false),
                 SysEvent::Previous => self.previous(),
+                SysEvent::Like => self.control_from_outside(controls::Control::Like),
                 SysEvent::SeekBy(secs) => self.seek_by(secs),
                 SysEvent::SeekTo(pos) => {
                     if self.current.is_some() && !self.finished && self.duration > 0.0 {
@@ -3350,6 +3411,8 @@ impl App {
             self.discord.send(DiscordCmd::Settled { position: self.position });
         }
         self.system.set_controls(Controls { volume: self.cfg.volume, shuffle: self.shuffle_on(), repeat: self.repeat_mode() });
+        let song = self.current.as_ref().filter(|_| self.user.is_some());
+        self.system.set_like(song.map(|track| self.liked_ids.contains(&track.id)));
     }
 
     fn show_window(&mut self) {
@@ -3405,7 +3468,7 @@ impl App {
                 // no icon to come back through: say once how to get the window back
                 self.cfg.no_tray_noted = true;
                 self.touch();
-                notify("Oxytide keeps playing", "There is no tray icon on this desktop. Start Oxytide again to open its window; the media controls work as before.");
+                notify("Oxytide keeps playing", "There is no tray icon on this desktop. Start Oxytide again to open its window; the media controls work as before.", None);
             }
             self.hide_window();
         } else {
@@ -3594,15 +3657,16 @@ impl App {
         self.jam_follow();
         self.tell_silence();
         self.handle_scrobbling();
+        // before the desktop and the API are told, or they hear of a command a frame later
+        while let Ok(text) = self.link_rx.try_recv() {
+            self.ipc_message(&text);
+        }
         self.handle_system();
         self.handle_updates();
         self.handle_overlay();
         self.handle_downloads();
         self.keep_queue_going();
         self.refresh_preload();
-        while let Ok(text) = self.link_rx.try_recv() {
-            self.ipc_message(&text);
-        }
         if crate::wake::quit_requested() && !self.quitting {
             self.quit();
         }
@@ -3705,6 +3769,7 @@ impl App {
         self.home.clear();
         self.home_load = HomeLoad::Waiting;
         self.liked_ids.clear();
+        self.like_changes.clear();
         self.liked_count = None;
         self.refresh = refresh::Refresh::new(Instant::now());
         self.cfg.save();
@@ -6413,22 +6478,43 @@ struct TrackCtx<'a> {
     rows: Rows,
 }
 
-/// A desktop notification (Linux: `notify-send`, its arguments one by one).
-fn notify(title: &str, body: &str) {
+/// A desktop notification (Linux: `notify-send`, its arguments one by one). One with a `slot` takes the place of
+/// the last one in that slot, where the desktop can do that.
+fn notify(title: &str, body: &str, slot: Option<&str>) {
     #[cfg(target_os = "linux")]
     {
-        let (title, body) = (title.to_string(), body.to_string());
-        let _ = std::thread::Builder::new().name("oxytide-notify".into()).spawn(move || {
-            let _ = std::process::Command::new("notify-send")
-                .args(["--app-name=Oxytide", "--icon=oxytide", "--", &title, &body])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
+        static NOTES: std::sync::LazyLock<std::sync::mpsc::Sender<Vec<String>>> = std::sync::LazyLock::new(|| in_turn(send_notification));
+        let mut args: Vec<String> = slot.map(|slot| format!("--hint=string:x-canonical-private-synchronous:{slot}")).into_iter().collect();
+        args.extend(["--".to_string(), title.to_string(), notify_body(body)]);
+        let _ = NOTES.send(args);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (title, body);
+    let _ = (title, body, slot);
+}
+
+/// One thread for all of them, so that the notification made last is the one that stays. It is not waited for.
+#[cfg(target_os = "linux")]
+fn in_turn<T: Send + 'static>(run: impl Fn(T) + Send + 'static) -> std::sync::mpsc::Sender<T> {
+    let (sender, items) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("oxytide-notify".into()).spawn(move || items.into_iter().for_each(run));
+    sender
+}
+
+#[cfg(target_os = "linux")]
+fn send_notification(args: Vec<String>) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=Oxytide", "--icon=oxytide"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Notification daemons read markup in the body, and `notify-send` reads backslash escapes there.
+#[cfg(target_os = "linux")]
+fn notify_body(body: &str) -> String {
+    body.replace('\\', r"\\").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// The entries of an open playlist, for a change of it. Empty if not all of them are known by id.
@@ -7069,6 +7155,22 @@ fn takes_undo(ctx: &egui::Context) -> bool {
             let egui::Event::Key { key: egui::Key::Z, pressed: true, repeat, modifiers, .. } = event else { return true };
             is_pressed |= modifiers.command && !modifiers.shift && !repeat;
             !modifiers.command
+        });
+    });
+    is_pressed
+}
+
+/// Not with `consume_key`: that counts a key that is held down, and ignores an extra Shift or Alt.
+fn takes_key(ctx: &egui::Context, key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    let mut is_pressed = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key { key: of, pressed: true, repeat, modifiers: held, .. } = event else { return true };
+            if *of != key || *held != modifiers {
+                return true;
+            }
+            is_pressed |= !repeat;
+            false
         });
     });
     is_pressed
@@ -7724,6 +7826,38 @@ mod open_tests {
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "smb://host/share", "tidal://x", "https://", "relative/dir", "/no/such/folder/here"] {
             assert!(!super::openable(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod notify_tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::{in_turn, notify_body};
+
+    /// The last one stays on the screen, so a slow one must not be overtaken.
+    #[test]
+    fn one_leaves_after_the_other_and_nobody_waits_for_it() {
+        let (done, left) = mpsc::channel();
+        let queue = in_turn(move |(name, takes): (u8, u64)| {
+            std::thread::sleep(Duration::from_millis(takes));
+            done.send(name).unwrap();
+        });
+        let began = Instant::now();
+        for item in [(1, 300), (2, 100), (3, 0)] {
+            queue.send(item).unwrap();
+        }
+        assert!(began.elapsed() < Duration::from_millis(100), "the sender waited");
+        let order: Vec<_> = (0..3).map(|_| left.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+        assert_eq!(order, [1, 2, 3]);
+    }
+
+    /// The body is markup to notification daemons, and `notify-send` reads backslash escapes in it.
+    #[test]
+    fn a_title_in_the_body_stays_as_it_is_written() {
+        assert_eq!(notify_body(r"Tom & Jerry <Live> AC\DC"), r"Tom &amp; Jerry &lt;Live&gt; AC\\DC");
+        assert_eq!(notify_body("Song 2 – Artist 2"), "Song 2 – Artist 2");
     }
 }
 

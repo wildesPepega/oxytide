@@ -1469,6 +1469,87 @@ pub(super) mod tests {
         assert!(!is_lit(&rest(&mut test)));
     }
 
+    const DESIGNS: [&str; 3] = ["glass", "flood", "board"];
+
+    fn started(design: &str, window: Vec2, now_open: bool) -> TestApp {
+        let mut test = if design == "flood" { flood(window) } else { TestApp::new(window) };
+        if design == "board" {
+            test.pick(read(include_str!("../../../examples/themes/board.toml")).unwrap());
+        }
+        test.step = 1.0 / 60.0;
+        test.app.stage.painter.set_state(State::Works);
+        test.frame(vec![]);
+        test.wait_for_fonts();
+        test.app.now_open = now_open;
+        rest(&mut test);
+        test
+    }
+
+    fn tap_q(test: &mut TestApp) {
+        let key = |pressed| Event::Key { key: eframe::egui::Key::Q, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        test.frame(vec![key(true), key(false)]);
+        rest(test);
+    }
+
+    /// The panel, the drawer and the level of the covers.
+    fn queue_shown(test: &TestApp) -> (bool, Option<Drawer>, bool) {
+        (test.app.queue_open, test.app.drawer, test.app.now_open && test.app.is_on_queue_level())
+    }
+
+    const NO_QUEUE: (bool, Option<Drawer>, bool) = (false, None, false);
+
+    #[test]
+    fn q_opens_the_queue_and_closes_it() {
+        for design in DESIGNS {
+            for window in [WINDOW, vec2(760.0, 440.0)] {
+                for now_open in [false, true] {
+                    let what = format!("{design}, {window}, full-screen: {now_open}");
+                    let mut like_the_button = started(design, window, now_open);
+                    like_the_button.app.carry_out(Want::Queue);
+                    rest(&mut like_the_button);
+
+                    let mut test = started(design, window, now_open);
+                    assert_eq!(queue_shown(&test), NO_QUEUE, "{what}");
+                    tap_q(&mut test);
+                    assert_eq!(queue_shown(&test), queue_shown(&like_the_button), "{what}");
+                    assert_ne!(queue_shown(&test), NO_QUEUE, "{what}");
+                    tap_q(&mut test);
+                    assert_eq!(queue_shown(&test), NO_QUEUE, "{what}, again");
+                }
+            }
+        }
+    }
+
+    /// Also if the queue is open beneath that drawer, where it is not seen.
+    #[test]
+    fn q_puts_the_queue_in_place_of_another_drawer() {
+        for design in DESIGNS {
+            for window in [WINDOW, vec2(760.0, 440.0)] {
+                for now_open in [false, true] {
+                    let mut opened = started(design, window, now_open);
+                    tap_q(&mut opened);
+                    let opened = queue_shown(&opened);
+                    for other in [Drawer::Text, Drawer::Credits, Drawer::Jam] {
+                        for was_open in [false, true] {
+                            let what = format!("{design}, {window}, full-screen: {now_open}, {other:?}, was open: {was_open}");
+                            let mut test = started(design, window, now_open);
+                            if was_open {
+                                tap_q(&mut test);
+                            }
+                            test.app.open_drawer(other);
+                            rest(&mut test);
+                            assert_eq!(test.app.drawer, Some(other), "{what}");
+                            tap_q(&mut test);
+                            assert_eq!((queue_shown(&test), test.app.jam_tab), (opened, false), "{what}");
+                            tap_q(&mut test);
+                            assert_eq!(queue_shown(&test), NO_QUEUE, "{what}, again");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn without_a_song_it_opens_the_drawer() {
         let mut test = in_flood();
