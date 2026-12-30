@@ -1128,8 +1128,14 @@ fn without_an_output_nothing_plays_on() {
 
 /// A song whose server says nothing until it is told to; it takes the place of a slow network.
 fn waits(id: u64) -> (Request, Arc<std::sync::Barrier>) {
-    use std::io::{Read as _, Write as _};
     let file = test_flac(87, level(0.125));
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len());
+    answers(id, [head.into_bytes(), file].concat())
+}
+
+/// A song for which the server has only this answer, once the barrier lets it.
+fn answers(id: u64, answer: Vec<u8>) -> (Request, Arc<std::sync::Barrier>) {
+    use std::io::{Read as _, Write as _};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/t", server.local_addr().unwrap());
     let gate = Arc::new(std::sync::Barrier::new(2));
@@ -1146,11 +1152,8 @@ fn waits(id: u64) -> (Request, Arc<std::sync::Barrier>) {
             if std::mem::take(&mut is_first) {
                 opens.wait();
             }
-            let file = file.clone();
-            std::thread::spawn(move || {
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len()).as_bytes());
-                let _ = stream.write_all(&file);
-            });
+            let answer = answer.clone();
+            std::thread::spawn(move || drop(stream.write_all(&answer)));
         }
     });
     (at(id, &url, 8.0), gate)
@@ -2023,7 +2026,7 @@ fn the_next_song_goes_on_with_a_fade_out() {
     }
 }
 
-const MODES: [TransitionMode; 3] = [TransitionMode::Off, TransitionMode::Crossfade, TransitionMode::Mix];
+pub const MODES: [TransitionMode; 3] = [TransitionMode::Off, TransitionMode::Crossfade, TransitionMode::Mix];
 
 /// Song 1 (0.25) plays up to so many buffers before the end of the one in which song 2 (0.125) takes over.
 fn just_before_the_takeover(mode: TransitionMode, buffers: usize) -> Stage {
@@ -2059,10 +2062,16 @@ fn a_fade_out_that_ends_with_a_takeover_is_a_pause_of_the_new_song() {
 /// it come.
 fn ends_before_the_next(mode: TransitionMode) -> (Stage, Arc<std::sync::Barrier>) {
     let (second, gate) = waits(2);
+    (ends_before(mode, Some(second)), gate)
+}
+
+fn ends_before(mode: TransitionMode, second: Option<Request>) -> Stage {
     let mut stage = Stage::new(mode);
     stage.engine.load(song(1, 2.0, level(0.25)), true, 0.0);
     stage.until("song 1 begins", |stage| stage.count("started") == 1);
-    stage.preload(second, if mode == TransitionMode::Mix { Follow::Gapless } else { Follow::AsSet });
+    if let Some(second) = second {
+        stage.preload(second, if mode == TransitionMode::Mix { Follow::Gapless } else { Follow::AsSet });
+    }
     loop {
         stage.hear(BUFFER);
         if stage.engine.output.as_ref().unwrap().events.slots() > 0 {
@@ -2073,20 +2082,38 @@ fn ends_before_the_next(mode: TransitionMode) -> (Stage, Arc<std::sync::Barrier>
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(stage.names(), ["started 1"], "{mode:?}");
-    (stage, gate)
+    stage
+}
+
+/// The song that the engine was given to follow.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Second {
+    IsThere,
+    Loads,
+    /// It loads, and that will fail.
+    Fails,
+    Missing,
 }
 
 impl Stage {
-    /// Song 1 has just ended, or gone over into song 2, which still loads or not. The engine does not know yet, and
-    /// from here on it talks to `app`. The barrier, if any, lets song 2 come.
-    pub fn between_two_songs(is_there: bool, app: Sender<AudioEv>) -> (Self, Option<Arc<std::sync::Barrier>>) {
-        let (mut stage, gate) = if is_there {
-            let mut stage = just_before_the_takeover(TransitionMode::Off, 1);
-            stage.hear(BUFFER);
-            (stage, None)
-        } else {
-            let (stage, gate) = ends_before_the_next(TransitionMode::Off);
-            (stage, Some(gate))
+    /// Song 1 has just ended, or gone over into song 2. The engine does not know yet, and from here on it talks to
+    /// `app`. The barrier, if any, lets song 2 come.
+    pub fn between_two_songs(mode: TransitionMode, second: Second, app: Sender<AudioEv>) -> (Self, Option<Arc<std::sync::Barrier>>) {
+        let (mut stage, gate) = match second {
+            Second::IsThere => {
+                let mut stage = just_before_the_takeover(mode, 1);
+                stage.hear(BUFFER);
+                (stage, None)
+            }
+            Second::Loads => {
+                let (stage, gate) = ends_before_the_next(mode);
+                (stage, Some(gate))
+            }
+            Second::Fails => {
+                let (second, gate) = answers(2, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+                (ends_before(mode, Some(second)), Some(gate))
+            }
+            Second::Missing => (ends_before(mode, None), None),
         };
         stage.tx = Events(app);
         (stage, gate)

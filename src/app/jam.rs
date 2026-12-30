@@ -711,7 +711,7 @@ impl App {
     fn jam_opened(&mut self, jam: Jam, code: Code, server: Option<String>, me: SenderId, opening: bool) {
         self.look_before_jam();
         self.wakes();
-        self.sleep = None;
+        (self.sleep, self.pause) = (None, None);
         let saved = SavedQueue::of(self);
         self.mixing.sought();
         self.radio_for = None;
@@ -1025,6 +1025,7 @@ pub(super) mod tests {
     use super::*;
     use crate::app::pieces::started;
     use crate::app::test_app::{song, TestApp};
+    use crate::app::tests::announced;
     use crate::app::PlAction;
     use crate::audio::{Audio, AudioEv};
     use crate::jam::clock::Clock;
@@ -1123,6 +1124,53 @@ pub(super) mod tests {
         assert!(test.app.loading.is_none() && test.app.toast.is_none());
         breaks_off(&mut test, &said);
         assert_eq!(test.app.loading, Some(2));
+    }
+
+    #[test]
+    fn a_song_that_begins_while_the_room_is_paused_is_announced_once_it_plays() {
+        let (mut test, _ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        let told = announced(&mut test);
+        let says = |test: &mut TestApp, event| {
+            said.send(event).unwrap();
+            test.frame(vec![]);
+        };
+        room_plays(&mut test, |entry, _| Play::Paused { entry, pos: 1.0 }, 2);
+        let mut event = started(test.app.loading.expect("a song to load"));
+        if let AudioEv::Started { auto, playing, .. } = &mut event {
+            (*auto, *playing) = (false, false);
+        }
+        says(&mut test, event);
+        says(&mut test, AudioEv::Paused(true));
+        assert!(!test.app.playing && told().is_empty());
+        room_plays(&mut test, plays, 2);
+        says(&mut test, AudioEv::Paused(true));
+        assert!(told().is_empty(), "the room plays, and here it is still to begin");
+        says(&mut test, AudioEv::Paused(false));
+        assert_eq!((test.app.playing, told()), (true, vec![2]));
+        // the engine is put right, and the room pauses
+        for is_paused in [true, false, true, false] {
+            says(&mut test, AudioEv::Paused(is_paused));
+        }
+        assert!(told().is_empty());
+    }
+
+    #[test]
+    fn a_pause_from_before_the_jam_does_not_hold_its_songs() {
+        let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        test.app.play_tracks(vec![song(1), song(2)], 0, None);
+        begins(&mut test, &said);
+        test.app.toggle_play();
+        said.send(AudioEv::Paused(true)).unwrap();
+        test.frame(vec![]);
+        let _ops = joins(&mut test, &[3, 4], None);
+        // not by hand
+        test.app.jam.as_mut().unwrap().by_hand_at = None;
+        room_plays(&mut test, plays, 4);
+        assert_eq!((test.app.loading, test.app.playing), (Some(4), true));
     }
 
     #[test]
