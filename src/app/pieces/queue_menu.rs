@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use eframe::egui::menu::{BarState, MenuRoot};
-use eframe::egui::{self, Event, Id, PointerButton, RawInput, Response};
+use eframe::egui::{self, Id, Response};
 
 use super::more::{shows_context_menu, CONTEXT_MENU};
 use super::Drawer;
@@ -124,41 +124,14 @@ impl App {
             }
             None => None,
         };
-        let tracks = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue, nth: None, next: None, notes: None, rows: self.rows };
+        let list = in_queue.is_none().then(|| self.list_in_menu()).flatten();
+        let tracks = TrackCtx { is_picked: None, playing_list: list.as_deref(), liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue, nth: None, next: None, notes: None, rows: self.rows };
         let liked = self.liked_ids.contains(&menu.song.id);
         let (answer, _) = root.show(&menu.resp, |ui| with_look(popup_look(), || track_menu(ui, &menu.song, liked, &tracks, action)));
         if answer.is_close() {
             Self::close_context_menu(ctx);
         }
         !answer.is_close()
-    }
-
-    /// A press beside the menu only closes it: egui would also give the click to what lies there. The wheel does not
-    /// move the covers below either.
-    pub(in crate::app) fn shield_queue_menu(&mut self, ctx: &egui::Context, input: &mut RawInput) {
-        let mut root = self.queue_menu.as_ref().and_then(|menu| open_root(ctx, menu.resp.id));
-        let is_on_cover = self.queue_menu.as_ref().is_some_and(|menu| menu.is_on_cover);
-        let mut pointer = ctx.pointer_latest_pos();
-        input.events.retain(|event| match event {
-            Event::PointerMoved(at) => {
-                pointer = Some(*at);
-                true
-            }
-            Event::PointerButton { pos, button, pressed: true, .. } => {
-                let is_closed = root.take_if(|root| !root.menu_state.read().area_contains(*pos)).is_some();
-                if is_closed {
-                    Self::close_context_menu(ctx);
-                }
-                if *button != PointerButton::Primary {
-                    return true;
-                }
-                self.is_press_spent = is_closed;
-                !is_closed
-            }
-            Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } => !std::mem::take(&mut self.is_press_spent),
-            Event::MouseWheel { .. } if is_on_cover => root.as_ref().is_none_or(|root| pointer.is_some_and(|at| root.menu_state.read().area_contains(at))),
-            _ => true,
-        });
     }
 }
 

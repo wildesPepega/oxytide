@@ -33,8 +33,10 @@
 
 - **Hi-Res Lossless:** the best quality TIDAL has for each song, up to 24-bit/192 kHz. Songs start while they are still loading. *High* and *Data saver* are there for slow connections.
 - **Gapless, crossfade or Mix**, volume normalization from TIDAL's loudness data, and a 10-band parametric equalizer with presets. With Mix, songs change like in a DJ set: on the beat where the tempo allows it. You can have it everywhere or only in the playlists you pick. In your own playlists you can also change each transition by hand; these stay on your computer because TIDAL has no place for them, so others do not hear them.
-- **The queue:** it is still there after a restart. You can drag its songs into another order, take a change back with *Undo* or Ctrl+Z, and save the whole queue as a new playlist.
+- **The queue:** it is still there after a restart. You can drag its songs into another order, take a change back with *Undo* or Ctrl+Z, and save the whole queue as a new playlist. It also names the list you started it from; click the name to go to the current song in that list.
 - **Your playlists:** drag a song to another place, or use its menu to move it to the top or the end. You can select several songs in a playlist, an album, a mix or your liked songs, then play them next, add them to the queue or to a playlist, or remove them from your own. Songs and whole albums can also start a new playlist. *Undo* or Ctrl+Z takes back a move or a removal.
+- **Sorting:** sort a playlist, an album, a mix or your liked songs by title, artist, album, length, date added, tempo or key, in either direction. The list also plays in that order, and Oxytide remembers it for each list on your computer.
+- **Explicit songs:** a small "E" after the title marks them in lists, in the search and on artist pages.
 - **Your library:** save playlists, mixes and albums to it, or take them out again. TIDAL's own apps show the same library.
 - **Downloads:** albums, playlists and songs for offline listening, stored encrypted for your account.
 - **Links:** paste a TIDAL, Spotify or YouTube link into the search and it opens on TIDAL. Public Spotify playlists can be imported as TIDAL playlists.
@@ -103,6 +105,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | Ctrl + , | Settings |
 | F | Open or leave the full-screen player |
 | Q | Open or close the queue |
+| J | Go to the song that plays in its list |
 | Alt + ← / Alt + → | Back / forward |
 | ? | The list of shortcuts in the settings |
 | Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists or mixes. Then end the selection of songs |

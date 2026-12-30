@@ -188,7 +188,7 @@ mod tests {
         assert!(button(&test, 3, 4).is_some());
         assert!(button(&test, 2, 3).is_none() && button(&test, 4, 5).is_none());
         // the two are no longer in a row
-        test.app.list_sort = ListSort::Title;
+        test.app.list_order = ListSort::Title.into();
         test.app.list_filter = "Song 1".into();
         test.frame(vec![]);
         test.frame(vec![]);

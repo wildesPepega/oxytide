@@ -3,12 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, Event, FontFamily, FontId, Galley, Id, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rangef, Rect, Response,
     Sense, TextureId, UiBuilder, Vec2,
 };
 
 use super::drawer::Drawer;
+use super::queue::PLAYING_FROM;
 use super::stage::Scene;
 use super::timeline::{lay_out, pressed_at, Inks, BESIDE_PLAYHEAD, HALF, NOTCH, REACH, TIME};
 use super::Want;
@@ -40,6 +42,8 @@ const TEXT: f32 = 14.0;
 const NOTHING_LEFT: &str = "No more tracks in the queue.";
 /// Between "List" and "Clear".
 const TEXT_GAP: f32 = 16.0;
+/// For "Playing from" and the first letters of the name.
+const LEAST_ROOM: f32 = 140.0;
 /// Takes clicks as well.
 const AROUND_TEXT: Vec2 = vec2(8.0, 4.0);
 
@@ -491,8 +495,22 @@ impl App {
         }
         if !has_more {
             let place = if is_behind { Rect::from_min_size(behind, note.size()) } else { before(end, note.size()) };
+            if !is_behind {
+                end = place.left() - TEXT_GAP;
+            }
             let inks = Inks::new();
             paint_text(ui, place, note, inks.text.gamma_multiply(0.75 * far), if is_behind { 0.0 } else { shade });
+        }
+        let left = area.left() + scene.now.margins[0];
+        let room = end - left;
+        if let Some(list) = self.playing_list().filter(|_| room >= LEAST_ROOM) {
+            let mut job = LayoutJob::simple(format!("{PLAYING_FROM} {}", list.title), font, Color32::PLACEHOLDER, room);
+            job.wrap = TextWrapping::truncate_at_width(room);
+            let text = ui.painter().layout_job(job);
+            let place = Align2::LEFT_BOTTOM.anchor_size(pos2(left, bottom), text.size());
+            if text_button(ui, "go to the list", place, text, far, shade).clicked() {
+                self.wants.push(Want::ToPlaying);
+            }
         }
     }
 
@@ -1971,5 +1989,73 @@ pub(super) mod tests {
         test.app.play_from(2, 4, 50.0);
         let asked = ops();
         assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    const LINK: &str = "Playing from Evening";
+
+    /// The queue of covers of Flood, started from this list.
+    fn covers_from(window: Vec2, list: Option<&str>) -> TestApp {
+        let mut test = started("flood", window, true);
+        test.app.playing_from = list.map(Into::into);
+        test.app.stage.view.wish(Wish::Level(Level::Queue));
+        rest(&mut test);
+        assert_eq!(level(&test), Some(Level::Queue), "{window}");
+        test
+    }
+
+    #[test]
+    fn the_covers_name_the_list() {
+        for window in [WINDOW, vec2(760.0, 600.0), vec2(760.0, 440.0)] {
+            assert!(!covers_from(window, None).frame(vec![]).contains("Playing from"), "{window}");
+            let mut test = covers_from(window, Some("Evening"));
+            let drawn = test.frame(vec![]);
+            let [link, list] = [LINK, "List"].map(|text| *drawn.texts(text).first().unwrap_or_else(|| panic!("{window}: no {text}")));
+            let scene = test.app.stage.scene.as_ref().unwrap();
+            assert!((link.left() - scene.area.left() - scene.now.margins[0]).abs() < 2.0, "{window}: {link:?} in {:?}", scene.area);
+            assert!((link.center().y - list.center().y).abs() < 2.0 && link.right() < list.left(), "{window}: {link:?}, {list:?}");
+            test.click(link.center());
+            assert_eq!(test.app.open_playlist.as_ref().map(|open| open.uuid.as_str()), Some("Evening"), "{window}");
+            assert!(!test.app.now_open);
+        }
+    }
+
+    #[test]
+    fn a_long_name_leaves_room_for_the_others_on_the_line() {
+        for width in (300..=1440).step_by(60) {
+            let mut test = covers_from(vec2(1440.0, 600.0), Some("Evening"));
+            test.window.x = width as f32;
+            test.app.playlists[1].title = "Songs for a very long evening ".repeat(8);
+            let has_more = width % 120 == 0;
+            test.app.queue.truncate(if has_more { 4 } else { 2 });
+            let drawn = rest(&mut test);
+            let Some(link) = drawn.containing("Playing from").first().copied() else {
+                assert!(width < 700, "{width}: there is room");
+                continue;
+            };
+            let others: Vec<Rect> = ["List", "Clear", NOTHING_LEFT].iter().flat_map(|text| drawn.texts(text)).filter(|other| (other.center().y - link.center().y).abs() < 10.0).collect();
+            assert!(!others.is_empty() || !has_more, "{width}");
+            assert!(link.width() > 90.0 && others.iter().all(|other| link.right() + super::TEXT_GAP - 2.0 <= other.left()), "{width}: {link:?} and {others:?}");
+        }
+        let mut test = covers_from(WINDOW, Some("Evening"));
+        test.window.x = 240.0;
+        assert!(!rest(&mut test).contains("Playing from"), "there is no room");
+    }
+
+    #[test]
+    fn the_covers_below_the_name_keep_their_clicks() {
+        for window in [WINDOW, vec2(760.0, 600.0), vec2(760.0, 440.0)] {
+            for place in [0, 2, 3] {
+                let mut test = covers_from(window, Some("Evening"));
+                let id = bodies(&test)[place].0;
+                let at = on_cover(&test, place);
+                test.click(at);
+                assert_eq!(test.app.current.as_ref().unwrap().id, id, "{window}, {place}");
+
+                let mut test = covers_from(window, Some("Evening"));
+                let at = remover(&mut test, place);
+                test.click(at);
+                assert!(!queue(&test).contains(&id), "{window}, the button on {place}");
+            }
+        }
     }
 }

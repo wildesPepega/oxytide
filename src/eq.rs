@@ -956,8 +956,21 @@ impl EqChain {
         self.buffer = (index, heard_at);
     }
 
-    /// Process one stereo frame in place, the output's frame `index`. Frames of a pause are left out.
-    pub fn process(&mut self, frame: &mut [f32; 2], index: u64) {
+    /// So many frames the limiter holds back.
+    pub fn held_back(&self) -> u32 {
+        (self.limiter.delay.len() / self.limiter.channels) as u32
+    }
+
+    /// The next frame of the filters while they ring in a pause. The meters and the analyser are left out:
+    /// they would stop on their way down.
+    pub fn rest(&mut self) -> [f32; 2] {
+        let mut frame = [0.0; 2];
+        self.shape(&mut frame);
+        frame
+    }
+
+    /// Equalizer, balance and limiter for one frame in place.
+    fn shape(&mut self, frame: &mut [f32; 2]) {
         if self.check == 0 {
             self.refresh();
             let balance = f32::from_bits(self.shared.balance.load(Ordering::Relaxed));
@@ -996,12 +1009,15 @@ impl EqChain {
         frame[1] *= self.sides[1];
         // the limiter delays the frame by a couple of milliseconds
         self.limiter.process(frame, self.limiter_active || self.is_limited);
-
-        let mut peak = 0.0_f32;
-        for s in frame.iter_mut() {
+        for s in frame {
             *s = s.clamp(-1.0, 1.0);
-            peak = peak.max(s.abs());
         }
+    }
+
+    /// Process one stereo frame in place, the output's frame `index`. Frames of a pause are left out.
+    pub fn process(&mut self, frame: &mut [f32; 2], index: u64) {
+        self.shape(frame);
+        let peak = frame.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
         if self.next.is_some_and(|next| next != index) {
             self.analyzer.pause();
         }

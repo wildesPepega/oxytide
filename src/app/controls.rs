@@ -709,11 +709,12 @@ mod tests {
         test.frame(vec![Event::PointerMoved(pos2(900.0, 450.0))]);
         let down = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -40.0), modifiers: Modifiers::NONE };
         let (left, right) = (icons::ARROW_LEFT, icons::ARROW_RIGHT);
-        let rows: [(&str, &[(&str, usize)]); 6] = [
+        let rows: [(&str, &[(&str, usize)]); 7] = [
             ("Like the current song, or take the like back", &[("L", 1)]),
             ("Shuffle on / off", &[("S", 1)]),
             ("Repeat: off, all, this track", &[("R", 1)]),
             ("Open or close the queue", &[("Q", 1)]),
+            ("Go to the song that plays in its list", &[("J", 1)]),
             ("Back / forward", &[("Alt", 2), (left, 1), (right, 1), ("+", 2), ("or", 1)]),
             ("Show this list", &[("?", 1)]),
         ];
@@ -731,6 +732,87 @@ mod tests {
                 let found = drawn.texts(key).into_iter().filter(|text| (text.center().y - label.center().y).abs() < 10.0 && text.left() > label.right());
                 assert_eq!(found.count(), count, "{what}: {key}");
             }
+        }
+    }
+
+    /// The third song of "Evening" plays.
+    fn from_a_list() -> TestApp {
+        let mut test = app();
+        test.app.play_tracks((1..=60).map(song).collect(), 2, Some("Evening".into()));
+        test.frame(vec![]);
+        test
+    }
+
+    fn opened(test: &TestApp) -> Option<&str> {
+        test.app.open_playlist.as_ref().map(|open| open.uuid.as_str())
+    }
+
+    #[test]
+    fn j_goes_to_the_song() {
+        let mut test = from_a_list();
+        tap(&mut test, Key::J, Modifiers::NONE);
+        assert_eq!((opened(&test), said(&test)), (Some("Evening"), None));
+        test.app.now_open = true;
+        tap(&mut test, Key::J, Modifiers::NONE);
+        assert!(!test.app.now_open, "from the full-screen player");
+
+        let mut test = app();
+        tap(&mut test, Key::J, Modifiers::NONE);
+        assert_eq!((opened(&test), said(&test)), (None, Some("This song was not started from a list")));
+        let mut test = from_a_list();
+        test.app.current = None;
+        tap(&mut test, Key::J, Modifiers::NONE);
+        assert_eq!((opened(&test), said(&test)), (None, None), "nothing plays");
+    }
+
+    #[test]
+    fn j_counts_once_while_it_is_held_down() {
+        let mut test = from_a_list();
+        test.app.open_playlist_from(&crate::model::Playlist { uuid: "Evening".into(), title: "Evening".into(), ..Default::default() });
+        test.events.send(Ev::PlaylistTracks { uuid: "Evening".into(), tracks: (1..=60).map(song).collect(), stamp: None, whole: true, missing: Vec::new(), asked: test.app.net.sent() }).unwrap();
+        for _ in 0..20 {
+            test.frame(vec![event(Key::J, Modifiers::NONE, true)]);
+        }
+        test.frame(vec![Event::PointerMoved(pos2(700.0, 400.0))]);
+        for _ in 0..20 {
+            test.frame(vec![event(Key::J, Modifiers::NONE, true), Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -60.0), modifiers: Modifiers::NONE }]);
+        }
+        for _ in 0..20 {
+            test.frame(vec![event(Key::J, Modifiers::NONE, true)]);
+        }
+        let on_page = test.frame(vec![]).texts("Song 3").into_iter().filter(|at| at.top() < 760.0).count();
+        assert_eq!(on_page, 0, "it is scrolled away and stays there");
+    }
+
+    #[test]
+    fn j_with_other_keys_or_under_something_else_does_nothing() {
+        let mac = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+        for modifiers in [CTRL, Modifiers::ALT, Modifiers::SHIFT, mac] {
+            let mut test = from_a_list();
+            tap(&mut test, Key::J, modifiers);
+            assert_eq!(opened(&test), None, "{modifiers:?}");
+        }
+        type Cover = (&'static str, fn(&mut TestApp));
+        let covers: [Cover; 6] = [
+            ("a dialog", |test| test.app.dialog = Some(Dialog::Create { text: String::new() })),
+            ("the settings", |test| test.app.settings_open = true),
+            ("signed out", |test| test.app.user = None),
+            ("the editor of a transition", |test| test.app.open_mix_editor("Morning", &song(1), &song(2))),
+            ("the search", |test| tap(test, Key::F, CTRL)),
+            ("Winamp", |test| {
+                let ctx = test.ctx.clone();
+                test.app.enter_winamp(&ctx);
+            }),
+        ];
+        for (name, cover) in covers {
+            let mut test = from_a_list();
+            cover(&mut test);
+            for _ in 0..3 {
+                test.frame(vec![]);
+            }
+            test.frame(vec![event(Key::J, Modifiers::NONE, true), Event::Text("j".into()), event(Key::J, Modifiers::NONE, false)]);
+            test.frame(vec![]);
+            assert_eq!((opened(&test), test.app.sought.is_none()), (None, true), "{name}");
         }
     }
 }
