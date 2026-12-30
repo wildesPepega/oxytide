@@ -3720,7 +3720,7 @@ impl App {
     fn keep_tokens(&mut self, tokens: crate::tidal::Tokens) {
         self.cfg.access_token = tokens.access_token;
         self.cfg.refresh_token = tokens.refresh_token;
-        self.cfg.user_id = tokens.user_id;
+        self.cfg.user_id = tokens.user_id.or(self.cfg.user_id);
         self.dirty = true;
     }
 
@@ -9757,6 +9757,21 @@ mod tests {
             press_key(&mut test, egui::Key::Escape, egui::Modifiers::NONE);
             assert!(!test.app.settings_open, "{name}: Esc does not close the settings");
         }
+    }
+
+    #[test]
+    fn a_renewal_that_names_no_user_keeps_the_id() {
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.app.cfg.user_id = Some(1);
+        let mut renewed = |user_id| {
+            test.events.send(Ev::Tokens(crate::tidal::Tokens { access_token: "new".into(), refresh_token: "new".into(), user_id, ..Default::default() })).unwrap();
+            test.app.handle_net_events();
+            (test.app.cfg.refresh_token.clone(), test.app.cfg.user_id)
+        };
+        assert_eq!(renewed(None), ("new".into(), Some(1)));
+        assert_eq!(renewed(Some(2)), ("new".into(), Some(2)));
+        test.app.logout();
+        assert!(test.app.cfg.user_id.is_none());
     }
 
     #[test]

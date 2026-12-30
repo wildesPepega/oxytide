@@ -3649,8 +3649,9 @@ pub(crate) mod change_tests {
         }
     }
 
-    /// What is told after a sign-out that is sent while the request for `path` is under way.
-    fn told_after_signing_out(path: &'static str, status: u16, command: Cmd) -> Vec<Ev> {
+    /// What is told after a sign-out that is sent while the request for `path` is under way. `before`: so many events
+    /// come without its answer.
+    fn told_after_signing_out(path: &'static str, status: u16, command: Cmd, before: usize) -> Vec<Ev> {
         let gate = Arc::new(std::sync::RwLock::new(()));
         let closed = gate.write().unwrap();
         let waiting = gate.clone();
@@ -3664,8 +3665,9 @@ pub(crate) mod change_tests {
         let wire = Wire::new(&address);
         assert!(wire.queue.try_send(command).is_ok());
         until_asked(&seen, &[path]);
-        // what belongs to the time before
-        while wire.events.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        for _ in 0..before {
+            wire.events.recv_timeout(Duration::from_secs(10)).expect("an event before the sign-out");
+        }
         wire.signed_out.store(2, Ordering::Relaxed);
         drop(closed);
         std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_millis(500)).ok()).collect()
@@ -3675,14 +3677,15 @@ pub(crate) mod change_tests {
     fn a_failure_from_before_signing_out_does_not_disturb_the_next_sign_in() {
         let like = |liked| Cmd::SetLiked { track_id: 7, liked };
         let cases = [
-            ("/sessions", 200, Cmd::LoadUser),
-            ("/sessions", 500, Cmd::LoadUser),
-            ("/users/2/playlists", 500, Cmd::LoadUser),
-            ("/favorites/tracks", 500, like(true)),
-            ("/favorites/albums", 500, set_saved("album:7", true)),
-            ("/search", 500, Cmd::Search("neon".into())),
+            ("/sessions", 200, Cmd::LoadUser, 0),
+            ("/sessions", 500, Cmd::LoadUser, 0),
+            // the user, the tokens, the home page and what is saved
+            ("/users/2/playlists", 500, Cmd::LoadUser, 4),
+            ("/favorites/tracks", 500, like(true), 0),
+            ("/favorites/albums", 500, set_saved("album:7", true), 0),
+            ("/search", 500, Cmd::Search("neon".into()), 0),
         ];
-        let told: Vec<_> = cases.into_iter().map(|(path, status, command)| (path, status, told_after_signing_out(path, status, command).len())).filter(|(_, _, count)| *count > 0).collect();
+        let told: Vec<_> = cases.into_iter().map(|(path, status, command, before)| (path, status, told_after_signing_out(path, status, command, before).len())).filter(|(_, _, count)| *count > 0).collect();
         assert!(told.is_empty(), "{told:?}");
     }
 
