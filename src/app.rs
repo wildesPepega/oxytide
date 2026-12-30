@@ -4903,6 +4903,7 @@ impl App {
         let mut above: Option<between_rows::Row> = None;
         let can_move = self.can_move_songs(&open);
         let dragged = self.follow_song_drag(ui.ctx(), &open, can_move);
+        let press = Press::new(ui).filter(|_| can_move);
         let mut pressed = None;
         let mut first_row = egui::Rect::NOTHING;
         for (pos, &i) in rows.iter().enumerate() {
@@ -4914,13 +4915,15 @@ impl App {
             let is_picked = self.selection.as_ref().map(|selection| selection.has(&selection::RowKey::of(track, *nth)));
             count_picked += usize::from(is_picked == Some(true));
             let ctx = TrackCtx { is_picked, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), can_move: can_move && track.item_id.is_some(), last: open.tracks.len() - 1, drags: dragged.is_some(), list: Some(&open.uuid), in_queue: None, nth: Some(*nth), next, notes: notes.as_deref(), rows: self.rows };
-            let opacity = ui.opacity();
-            if dragged == Some(pos) {
+            let opacity = (dragged == Some(pos)).then(|| ui.opacity());
+            if opacity.is_some() {
                 ui.multiply_opacity(pieces::FADED);
             }
             let resp = track_row(ui, &self.textures, pos + 1, track, is_current, &mut want, &ctx, &mut menu_action);
-            ui.set_opacity(opacity);
-            if ctx.can_move && lifts_row(ui, &resp) {
+            if let Some(opacity) = opacity {
+                ui.set_opacity(opacity);
+            }
+            if ctx.can_move && press.as_ref().is_some_and(|press| lifts_row(ui, press, &resp)) {
                 pressed = Some(pos);
             }
             let row = between_rows::Row { song: track, nth: *nth, rect: resp.rect };
@@ -6746,16 +6749,27 @@ fn handle_id(row: &egui::Response) -> egui::Id {
     row.id.with("handle")
 }
 
+/// The button that went down in this frame.
+struct Press {
+    at: Option<egui::Pos2>,
+    is_touch: bool,
+}
+
+impl Press {
+    fn new(ui: &egui::Ui) -> Option<Self> {
+        ui.input(|input| input.pointer.primary_pressed().then(|| Self { at: input.pointer.interact_pos(), is_touch: input.any_touches() }))
+    }
+}
+
 /// Whether the button went down where the row can be dragged. A finger scrolls the page, except at the handle.
-fn lifts_row(ui: &egui::Ui, row: &egui::Response) -> bool {
-    let (is_pressed, touches, at) = ui.input(|input| (input.pointer.primary_pressed(), input.any_touches(), input.pointer.interact_pos()));
-    if !is_pressed || !ui::is_pointed_at(ui, row.rect) {
+fn lifts_row(ui: &egui::Ui, press: &Press, row: &egui::Response) -> bool {
+    if !ui::is_pointed_at(ui, row.rect) {
         return false;
     }
     let is_on_handle = ui.ctx().read_response(handle_id(row)).is_some_and(|handle| handle.is_pointer_button_down_on());
     // the names of the artists are links, but a drag may start there as well
     let text = row.rect.x_range().min + 50.0..=row.rect.right() - 118.0;
-    is_on_handle || !touches && (row.is_pointer_button_down_on() || at.is_some_and(|at| text.contains(&at.x)))
+    is_on_handle || !press.is_touch && (row.is_pointer_button_down_on() || press.at.is_some_and(|at| text.contains(&at.x)))
 }
 
 /// The end of the text in a row, with room for the handle.
