@@ -3099,7 +3099,7 @@ pub(crate) mod change_tests {
             (remove(vec![entry(2)]), "removed 1 of X, 1"),
             // (TIDAL does not say that one of them was gone)
             (remove(vec![entry(2), entry(9), entry(3)]), "removed 3 of X, 1"),
-            (remove(vec![nameless()]), "This playlist cannot be changed"),
+            (remove(vec![nameless()]), "The playlist is still loading, try again in a moment"),
             (shift(vec![entry(3), entry(2)], Some(entry(1))), "moved in X, 1"),
             (shift(vec![entry(9)], None), "The playlist was changed elsewhere"),
             (shift(vec![entry(1)], Some(entry(9))), "The playlist was changed elsewhere"),

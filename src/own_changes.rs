@@ -126,6 +126,11 @@ impl OwnChanges {
         known.is_page_wrong = true;
     }
 
+    /// Lists without these songs are no longer old for that.
+    pub fn may_be_gone(&self, uuid: &str, ids: &[ItemId]) {
+        self.with(uuid, |known| known.added.retain(|id| !ids.contains(id)));
+    }
+
     /// What this entry is called now.
     pub fn newest(&self, uuid: &str, id: &ItemId) -> ItemId {
         self.with(uuid, |known| known.newest(id)).unwrap_or_else(|| id.clone())

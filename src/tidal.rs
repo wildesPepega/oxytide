@@ -149,10 +149,21 @@ pub fn refusal(error: &anyhow::Error) -> Option<u16> {
     error.chain().find_map(|e| e.downcast_ref::<Refused>()).map(|refused| refused.0)
 }
 
-/// TIDAL answered a change with 400, which it also does if an entry that the change names is gone.
+/// TIDAL answered a change with this status, one that says it has made none of it.
 #[derive(Debug, thiserror::Error)]
-#[error("TIDAL cannot make this change")]
-struct Invalid;
+#[error("TIDAL does not make this change")]
+struct Declined(u16);
+
+/// TIDAL also answers 400 if an entry that the change names is gone.
+fn is_invalid(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Declined>().is_some_and(|declined| declined.0 == 400)
+}
+
+/// Whether it is certain that nothing came of the request that ended with this error.
+fn is_unmade(error: &anyhow::Error) -> bool {
+    // (the last two: the sign-in had run out, and was not renewed)
+    error.is::<Declined>() || error.is::<ChangedElsewhere>() || error.is::<Nameless>() || is_session_expired(error) || refusal(error).is_some()
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("The playlist was changed elsewhere")]
@@ -160,7 +171,7 @@ struct ChangedElsewhere;
 
 /// An entry has no id: its list is from the cache of an older version.
 #[derive(Debug, thiserror::Error)]
-#[error("This playlist cannot be changed")]
+#[error("The playlist is still loading, try again in a moment")]
 struct Nameless;
 
 /// Another device of the account plays now (see `streaming_right`), whatever song was asked for.
@@ -667,7 +678,9 @@ impl TidalClient {
                 let answer: Value = serde_json::from_str(&text).unwrap_or_default();
                 let detail = answer.pointer("/errors/0/detail").and_then(Value::as_str).filter(|detail| !detail.is_empty());
                 let message = format!("HTTP {status}: {}", truncate(detail.unwrap_or(&text), 300));
-                return Err(if status == reqwest::StatusCode::BAD_REQUEST { anyhow::Error::new(Invalid).context(message) } else { anyhow!(message) });
+                // a 408 can also come from something in between that has passed the request on
+                let is_declined = status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT;
+                return Err(if is_declined { anyhow::Error::new(Declined(status.as_u16())).context(message) } else { anyhow!(message) });
             }
             // 204 answers have no body
             return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
@@ -808,7 +821,11 @@ impl TidalClient {
         let result = async {
             let ids = self.item_ids(uuid, entries)?;
             for (part, ids) in entries.chunks(AT_ONCE).zip(ids.chunks(AT_ONCE)) {
-                self.change_items(reqwest::Method::DELETE, uuid, &named(part, ids), serde_json::Map::new(), None).await?;
+                let answer = self.change_items(reqwest::Method::DELETE, uuid, &named(part, ids), serde_json::Map::new(), None).await;
+                if answer.as_ref().is_err_and(|e| !is_unmade(e)) {
+                    self.own_changes.may_be_gone(uuid, ids);
+                }
+                answer?;
                 *removed += part.len();
                 self.own_changes.note(uuid, order, |known| known.remove(ids));
             }
@@ -825,7 +842,7 @@ impl TidalClient {
             let before = before.map(|entry| self.item_id(uuid, entry)).transpose()?;
             for (part, ids) in entries.chunks(MOVED_AT_ONCE).zip(ids.chunks(MOVED_AT_ONCE)) {
                 let answer = self.change_items(reqwest::Method::PATCH, uuid, &named(part, ids), serde_json::Map::new(), before.as_ref()).await;
-                answer.map_err(|e| if e.is::<Invalid>() { ChangedElsewhere.into() } else { e })?;
+                answer.map_err(|e| if is_invalid(&e) { ChangedElsewhere.into() } else { e })?;
                 *moved += part.len();
                 self.own_changes.note(uuid, order, |known| known.shift(ids, before.as_ref()));
             }
@@ -863,7 +880,7 @@ impl TidalClient {
                     let added = |date: &Option<String>| date.as_deref().and_then(rfc3339).map_or(Value::Null, |date| serde_json::json!({ "addedAt": date }));
                     let data: Vec<Value> = part.iter().map(|song| resource(song.entry.track_id, song.is_video, added(&song.date_added))).collect();
                     let mut answer = self.insert(uuid, &data, "ADD", before.as_ref(), done).await;
-                    if target.is_some() && answer.as_ref().is_err_and(anyhow::Error::is::<Invalid>) {
+                    if target.is_some() && answer.as_ref().is_err_and(is_invalid) {
                         target = None;
                         before.clone_from(&end);
                         answer = self.insert(uuid, &data, "ADD", before.as_ref(), done).await;
@@ -901,7 +918,7 @@ impl TidalClient {
     fn or_failed(&self, uuid: &str, result: Result<()>) -> Result<()> {
         match &result {
             Ok(()) => {}
-            Err(e) if e.is::<Invalid>() || e.is::<ChangedElsewhere>() || e.is::<Nameless>() => self.own_changes.refused(uuid),
+            Err(e) if is_unmade(e) => self.own_changes.refused(uuid),
             Err(_) => self.own_changes.failed(uuid),
         }
         result
@@ -2913,7 +2930,7 @@ mod playlist_tests {
             wait(client.put_back("p", &[run], &[], &mut Added::default(), &mut Vec::new())).unwrap_err(),
         ];
         for error in errors {
-            assert_eq!(error.to_string(), "This playlist cannot be changed");
+            assert_eq!(error.to_string(), "The playlist is still loading, try again in a moment");
         }
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -2989,6 +3006,47 @@ mod playlist_tests {
         wait(client.move_entries("p", &[entry("e3")], None, &[], &mut 0)).unwrap_err();
         assert_eq!(there(&held), ["e1", "e2", "e3"]);
         assert_eq!(read(&mut client).0, there(&held));
+    }
+
+    #[test]
+    fn the_order_is_kept_if_tidal_refuses_a_change() {
+        for status in [401, 403, 404, 409, 412, 422, 429] {
+            // the second of three requests is refused
+            let changes = AtomicUsize::new(0);
+            let first = move |line: &str, _: &Held| (is_change(line) && changes.fetch_add(1, Ordering::Relaxed) >= 1).then_some(status);
+            let (address, _, held) = serve_playlist(&(1..=130).collect::<Vec<_>>(), first);
+            let mut client = client(&address);
+            let known = ids(&page(&mut client));
+            held.lock().unwrap().lag = usize::MAX;
+            let asked: Vec<Entry> = (1..=50).map(|n| entry(&format!("e{n}"))).collect();
+            let mut moved = 0;
+            wait(client.move_entries("p", &asked, None, &known, &mut moved)).unwrap_err();
+            assert_eq!((moved, there(&held)[0].as_str()), (20, "e21"));
+            assert_eq!(read(&mut client), (there(&held), true), "{status}");
+        }
+    }
+
+    #[test]
+    fn songs_added_here_go_with_a_removal_whose_answer_is_lost() {
+        for status in [500, 408] {
+            let changes = AtomicUsize::new(0);
+            // three requests add, and TIDAL makes the second of those that remove
+            let (address, _, held) = serve_playlist(&[1], move |line, held| {
+                let is_lost = is_change(line) && changes.fetch_add(1, Ordering::Relaxed) == 4;
+                is_lost.then(|| held.lock().unwrap().change(|kept| kept.items.retain(|item| !(52..=101).contains(&item.track)))).map(|()| status)
+            });
+            let mut client = client(&address);
+            wait(client.add_songs("p", &songs(2..=111), &mut Added::default())).unwrap();
+            let known = ids(&page(&mut client));
+            let asked: Vec<Entry> = (2..=111).map(|n| entry(&format!("e{n}"))).collect();
+            let mut removed = 0;
+            wait(client.remove_entries("p", &asked, &known, &mut removed)).unwrap_err();
+            assert_eq!((removed, held.lock().unwrap().items.len()), (50, 11));
+            assert_eq!(read(&mut client), (there(&held), true), "{status}");
+            // the rest was not asked for, and lists without it are still old
+            held.lock().unwrap().items.truncate(1);
+            assert!(!read(&mut client).1, "{status}");
+        }
     }
 
     #[test]
