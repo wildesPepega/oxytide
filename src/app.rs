@@ -1275,7 +1275,7 @@ impl App {
                         }
                     }
                     if !self.refresh.is_awaited(&what) {
-                        self.sought_failed(&what);
+                        self.sought_unchecked(&what);
                     }
                 }
                 Ev::Playlists(playlists, asked) => {
