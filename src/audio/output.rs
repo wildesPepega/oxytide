@@ -249,6 +249,9 @@ const HELD_BACK: u32 = 512;
 /// How long a [`MixCmd::Hush`] lasts.
 pub(super) const HUSH_FRAMES: u32 = PAUSE_FRAMES + HELD_BACK;
 
+/// -90 dB.
+const INAUDIBLE: f32 = 3.2e-5;
+
 /// So many commands can come between two callbacks, and as many may wait behind a [`MixCmd::Hush`].
 const ROOM: usize = 64;
 
@@ -280,6 +283,10 @@ struct Mixer {
     pause_gain: f32,
     /// Frames that the limiter may still hold once the pause has faded out.
     held_back: u32,
+    /// Frames for which the equalizer may still ring after that fade, a quarter of a second at most.
+    ringing: u32,
+    /// Frames in a row in which nothing of it could be heard.
+    quiet: u32,
     /// Frames for which commands still wait, see [`MixCmd::Hush`].
     hush: u32,
     /// The output frame at which the mixer last looked for commands.
@@ -314,6 +321,8 @@ impl Mixer {
             paused: false,
             pause_gain: 0.0,
             held_back: 0,
+            ringing: 0,
+            quiet: 0,
             hush: 0,
             looked_at: 0,
             volume,
@@ -644,13 +653,21 @@ impl Mixer {
         if self.pause_gain == 0.0 && target == 0.0 {
             // paused: nothing is taken from the decks
             let mut rest = [0.0; 2];
-            if self.held_back > 0 {
-                self.held_back -= 1;
+            if self.held_back > 0 || self.ringing > 0 {
+                self.held_back = self.held_back.saturating_sub(1);
+                self.ringing = self.ringing.saturating_sub(1);
                 self.eq.process(&mut rest, i);
+                self.quiet = if rest.iter().any(|sample| sample.abs() > INAUDIBLE) { 0 } else { self.quiet + 1 };
+                // a low tone also comes near zero twice in each period, but not for 8 ms
+                if self.quiet >= self.eq.sample_rate() as u32 / 125 {
+                    self.ringing = 0;
+                }
             }
             return rest;
         }
         self.held_back = HELD_BACK;
+        self.ringing = self.eq.sample_rate() as u32 / 4;
+        self.quiet = 0;
         self.overlap_turns();
         // a planned crossfade begins on its exact frame
         if let (Some((at, frames)), Some(cur), None) = (self.crossfade, &self.current, &self.running) {
@@ -1384,6 +1401,10 @@ mod tests {
             let mut settings = crate::eq::EqSettings::default();
             settings.apply_gains(&[6.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 3.0, 4.5, 5.5]);
             settings.enabled = is_equalized;
+            Self::with(rate, settings)
+        }
+
+        fn with(rate: u32, settings: crate::eq::EqSettings) -> Self {
             let eq = EqShared::new(settings);
             let (cmds, rx) = rtrb::RingBuffer::new(64);
             let (tx, events) = rtrb::RingBuffer::new(64);
@@ -2173,6 +2194,93 @@ mod tests {
         assert!(stage.done.is_empty());
         stage.play(1);
         assert_eq!(stage.done, [1]);
+    }
+
+    /// An equalizer that is on, with these gains.
+    fn equalizer(gains: [f32; crate::eq::NUM_BANDS]) -> crate::eq::EqSettings {
+        let mut settings = crate::eq::EqSettings { enabled: true, ..Default::default() };
+        settings.apply_gains(&gains);
+        settings
+    }
+
+    /// A deck with a tone of `hz` has played for a while.
+    fn equalized(rate: u32, hz: f32, settings: crate::eq::EqSettings) -> Stage {
+        let mut stage = Stage::with(rate, settings);
+        stage.send(MixCmd::Start(deck(1, 60_000, tone(hz * RATE as f32 / rate as f32, 0.3))));
+        stage.play(30_000);
+        stage
+    }
+
+    fn played(stage: &Stage) -> u64 {
+        stage.mixer.current.as_ref().unwrap().played.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn the_equalizer_rings_out_in_a_pause() {
+        let usual = equalizer([6.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 3.0, 4.5, 5.5]);
+        let most = equalizer([15.0, 15.0, 15.0, 15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let loudest = crate::eq::EqSettings { auto_headroom: false, ..most.clone() };
+        let mut cuts = Vec::new();
+        for (name, settings) in [("usual", usual), ("most bass", most), ("most bass at full level", loudest)] {
+            for (rate, hz) in RATES.into_iter().flat_map(|rate| [(rate, 50.0), (rate, 1000.0)]) {
+                let mut cut = 0.0f32;
+                // a cut where the tone is near zero would not be noticed
+                for part in 0..4 {
+                    let mut stage = equalized(rate, hz, settings.clone());
+                    stage.play((rate as f32 / hz) as usize * part / 8);
+                    let from = stage.heard.len();
+                    stage.send(MixCmd::Pause(true));
+                    stage.play(481);
+                    let faded = played(&stage);
+                    stage.play(rate as usize / 4);
+                    assert_eq!(played(&stage), faded, "{name}, {hz} Hz at {rate}");
+                    assert_eq!(stage.heard[stage.heard.len() - 1], [0.0; 2], "{name}, {hz} Hz at {rate}");
+                    let left: Vec<f32> = stage.heard[from..].iter().map(|frame| frame[0]).collect();
+                    let last = left.iter().rposition(|sample| *sample != 0.0).unwrap();
+                    cut = cut.max(left[last].abs());
+                    stage.send(MixCmd::Pause(false));
+                    stage.play(1000);
+                    assert_eq!(played(&stage), faded + 1000, "{name}, {hz} Hz at {rate}");
+                }
+                if cut > 1e-4 {
+                    cuts.push((name, rate, hz, cut));
+                }
+            }
+        }
+        assert!(cuts.is_empty(), "{cuts:?}");
+    }
+
+    #[test]
+    fn a_filter_that_rings_for_long_is_silent_after_a_quarter_of_a_second() {
+        let mut settings = equalizer([0.0; crate::eq::NUM_BANDS]);
+        settings.bands[1] = crate::eq::Band { gain_db: 15.0, freq: 30.0, q: 10.0, ..settings.bands[1] };
+        for rate in RATES {
+            let mut stage = equalized(rate, 30.0, settings.clone());
+            stage.send(MixCmd::Pause(true));
+            stage.play(481);
+            let faded = played(&stage);
+            stage.play(rate as usize);
+            let end = 30_000 + 480 + rate as usize / 4;
+            let last = stage.heard.iter().rposition(|frame| *frame != [0.0; 2]).unwrap() + 1;
+            assert!(last.abs_diff(end) <= 1, "{last}, not {end} at {rate}");
+            assert_eq!(played(&stage), faded);
+        }
+    }
+
+    #[test]
+    fn what_follows_a_hush_does_not_wait_for_the_equalizer_or_cut_it_off() {
+        for rate in RATES {
+            let mut stage = equalized(rate, 50.0, equalizer([6.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 3.0, 4.5, 5.5]));
+            let step = largest_step(&stage.left()) + PAUSE_RAMP;
+            for cmd in [MixCmd::Hush, MixCmd::Clear, MixCmd::Start(deck(2, 60_000, |_| 0.0)), MixCmd::Pause(false)] {
+                stage.send(cmd);
+            }
+            stage.play(HUSH_FRAMES as usize);
+            assert!(stage.done.is_empty());
+            stage.play(20_000);
+            assert!(stage.done == [1] && played(&stage) == 20_000, "at {rate}");
+            assert!(largest_step(&stage.left()) <= step, "a click of {} at {rate}", largest_step(&stage.left()));
+        }
     }
 
     #[test]

@@ -957,7 +957,7 @@ impl EqChain {
     }
 
     /// Process one stereo frame in place, the output's frame `index`. Frames of a pause are left out
-    /// once the limiter is empty.
+    /// once the limiter is empty and the filters have rung out.
     pub fn process(&mut self, frame: &mut [f32; 2], index: u64) {
         if self.check == 0 {
             self.refresh();
