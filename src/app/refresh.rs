@@ -118,6 +118,8 @@ pub(super) struct Refresh {
     changed: HashMap<String, u64>,
     /// Playlists that are no longer as their songs were loaded.
     stale: HashSet<String>,
+    /// Lists that did not come with all of their songs the last time.
+    partial: HashSet<String>,
     /// How many songs were removed here since the last list of playlists, less those put back. That is no news.
     removed: HashMap<String, i64>,
     /// What a playlist has changed from and to, until its songs are loaded.
@@ -151,6 +153,7 @@ impl Refresh {
             taken: HashMap::new(),
             changed: HashMap::new(),
             stale: HashSet::new(),
+            partial: HashSet::new(),
             removed: HashMap::new(),
             news: HashMap::new(),
             idle_states: HashMap::new(),
@@ -182,6 +185,21 @@ impl Refresh {
     /// Whether TIDAL is still to say what is in this list.
     pub fn is_awaited(&self, uuid: &str) -> bool {
         self.is_under_way(uuid, Instant::now())
+    }
+
+    /// Whether the list may have songs that are not known here, for all that TIDAL has said. A request that is still under
+    /// way got no answer.
+    pub fn is_in_doubt(&self, uuid: &str) -> bool {
+        let is_short = self.again.get(uuid).is_some_and(|(_, due)| due.is_some());
+        is_short || self.is_stale(uuid) || self.partial.contains(uuid) || self.under_way.contains_key(uuid)
+    }
+
+    pub fn came(&mut self, uuid: &str, is_whole: bool) {
+        if is_whole {
+            self.partial.remove(uuid);
+        } else {
+            self.partial.insert(uuid.to_string());
+        }
     }
 
     fn sent(&mut self, what: &str, number: u64, now: Instant) {
@@ -700,6 +718,23 @@ mod tests {
 
     fn open_ids(test: &TestApp) -> Vec<u64> {
         test.app.open_playlist.as_ref().unwrap().tracks.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn a_list_is_in_doubt_until_all_of_it_has_come() {
+        let mut there = There::new(3);
+        let (mut test, start) = started(&there);
+        open(&mut test, &there, "Morning");
+        assert!(!test.app.refresh.is_in_doubt("Morning"));
+        there.lists = vec![list("Morning", "tuesday", 3)];
+        assert_eq!(check(&mut test, &there, start + MINUTE), ["check liked", "check lists", "reload Morning"]);
+        assert!(test.app.refresh.is_in_doubt("Morning"), "two of three songs");
+        assert_eq!(check(&mut test, &there, start + 10 * MINUTE), ["check liked", "check lists", "reload Morning"]);
+        assert!(!test.app.refresh.is_in_doubt("Morning"), "the same songs again, so the count is wrong");
+
+        let long_ago = Instant::now().checked_sub(super::LOST).unwrap();
+        test.app.refresh.sent("Morning", test.app.net.sent(), long_ago);
+        assert!(!test.app.refresh.is_awaited("Morning") && test.app.refresh.is_in_doubt("Morning"), "no answer has come");
     }
 
     #[test]

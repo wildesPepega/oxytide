@@ -17,7 +17,11 @@ const HELD: f64 = 2.0 * SHRINK_SECONDS as f64;
 /// The song that the page is to be scrolled to.
 pub(super) struct SoughtSong {
     list: String,
-    entry: Entry,
+    pub entry: Entry,
+    /// What the page showed only. Another one is what the user wants to see now.
+    filter: String,
+    /// Whether the songs known before were in doubt.
+    was_in_doubt: bool,
     /// Since when it is in the middle of the page. `None` while its list is not there yet.
     found: Option<f64>,
     /// How far the page was scrolled.
@@ -83,6 +87,9 @@ impl App {
         if let Some(id) = list.uuid.strip_prefix("artist:").and_then(|id| id.parse().ok()) {
             return self.open_artist(id, Some(Artist { id, name: list.title, ..Default::default() }));
         }
+        let was_in_doubt = self.refresh.is_in_doubt(&list.uuid);
+        // before the list is asked for, which can fail at once
+        self.sought = Some(SoughtSong { list: list.uuid.clone(), entry, filter: String::new(), was_in_doubt, found: None, offset: 0.0 });
         // without songs, the last load may have failed
         let is_there = |open: &OpenPlaylist| open.uuid == list.uuid && (open.loading || !open.tracks.is_empty());
         if self.view == View::Playlists && self.open_playlist.as_ref().is_some_and(is_there) {
@@ -90,7 +97,9 @@ impl App {
         } else {
             self.open_playlist_from(&list);
         }
-        self.sought = Some(SoughtSong { list: list.uuid, entry, found: None, offset: 0.0 });
+        if let Some(sought) = &mut self.sought {
+            sought.filter.clone_from(&self.list_filter);
+        }
         if let Some(ctx) = &self.egui_ctx {
             ui::repaint_in(ctx, Duration::ZERO);
         }
@@ -113,11 +122,16 @@ impl App {
     /// Which song of the open list the page is to show in its middle.
     pub(super) fn find_sought(&mut self, ui: &Ui, open: &OpenPlaylist) -> Option<usize> {
         let now = ui.input(|input| input.time);
-        self.sought.take_if(|sought| sought.found.is_some_and(|found| now > found + HELD));
+        self.sought.take_if(|sought| sought.filter != self.list_filter || sought.found.is_some_and(|found| now > found + HELD));
         let sought = self.sought.as_mut()?;
         let Some(index) = place_in(&open.tracks, &sought.entry) else {
-            if !open.loading && (self.offline || !self.refresh.is_awaited(&open.uuid)) {
-                self.sought = None;
+            let is_awaited = self.refresh.is_awaited(&open.uuid);
+            if open.loading || is_awaited && !self.offline {
+                return None;
+            }
+            let is_in_doubt = if is_awaited { sought.was_in_doubt } else { self.refresh.is_in_doubt(&open.uuid) };
+            self.sought = None;
+            if !is_in_doubt {
                 self.toast(format!("This song is not in “{}”", open.title));
             }
             return None;
@@ -126,12 +140,13 @@ impl App {
             sought.found = Some(now);
             if !self.shown_rows.of(open, &self.list_filter, self.list_order).contains(&index) {
                 self.list_filter.clear();
+                sought.filter.clear();
             }
         }
         Some(index)
     }
 
-    /// Its songs could not be loaded, which is said already.
+    /// Its songs could not be loaded.
     pub(super) fn sought_failed(&mut self, uuid: &str) {
         self.sought.take_if(|sought| sought.list == uuid && sought.found.is_none());
     }
@@ -143,7 +158,7 @@ impl App {
 
     fn named_list(&self, uuid: &str) -> Option<Playlist> {
         if uuid == LIKED_UUID {
-            return Some(Playlist { uuid: uuid.into(), title: "Liked Songs".into(), ..Default::default() });
+            return Some(self.liked_songs());
         }
         let mut known = self.playlists.iter().chain(self.saved.iter().map(|saved| &saved.list)).chain(&self.noted);
         known.find(|list| list.uuid == uuid && !list.title.is_empty()).cloned()
@@ -164,7 +179,7 @@ mod tests {
     use crate::app::{ListSort, PlAction, View};
     use crate::config::{self, Settings};
     use crate::model::{Artist, ArtistPage, PlaylistCreator, Track};
-    use crate::net::Ev;
+    use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::ui::icons;
 
@@ -518,6 +533,10 @@ mod tests {
         test.app.list_filter = "song 3".into();
         rest(&mut test);
         test.app.go_to_playing();
+        for _ in 0..3 {
+            test.frame(vec![]);
+        }
+        assert!(test.app.sought.is_some(), "the page is still held");
         is_in_the_middle(&mut test, "Song 700", "hidden before");
         assert_eq!(test.app.list_filter, "");
 
@@ -576,6 +595,47 @@ mod tests {
         rest(&mut test);
         test.app.go_to_playing();
         height(&mut test, "Song 501");
+
+        // on the way there
+        let mut test = themed("Glass");
+        plays_at(&mut test, twice(), 500);
+        knows(&mut test, songs(600..1000));
+        test.app.go_to_playing();
+        test.app.ids_changed("Evening", &new);
+        let mut now = twice();
+        now[500].item_id = Some("new 1".into());
+        answer(&mut test, "Evening", now.clone());
+        height(&mut test, "Song 501");
+
+        // in a queue that comes back
+        let mut test = themed("Glass");
+        plays_at(&mut test, twice(), 500);
+        test.app.play_tracks(songs(2000..2010), 0, None);
+        test.app.ids_changed("Evening", &new);
+        assert!(test.app.undo_queue());
+        open(&mut test, "Evening", now);
+        test.app.go_to_playing();
+        height(&mut test, "Song 501");
+        assert_eq!(test.app.queue[500].item_id.as_deref(), Some("new 1"));
+    }
+
+    #[test]
+    fn songs_and_queues_that_come_back_have_the_new_ids() {
+        let new = std::collections::HashMap::from([("entry 2".into(), "new 1".into())]);
+        let mut test = app();
+        plays_at(&mut test, entries(1..5), 0);
+        assert!(test.app.queue_remove_many(&[2]));
+        test.app.ids_changed("Evening", &new);
+        assert!(test.app.undo_queue());
+        assert_eq!(test.app.queue[2].item_id.as_deref(), Some("new 1"), "a song removed from the queue");
+
+        let (mut test, _) = in_jam(3);
+        let saved = &mut test.app.jam.as_mut().unwrap().saved;
+        (saved.queue, saved.current) = (entries(1..5), entries(1..5).pop());
+        saved.current.as_mut().unwrap().item_id = Some("entry 2".into());
+        test.app.ids_changed("Evening", &new);
+        let saved = &test.app.jam.as_ref().unwrap().saved;
+        assert_eq!([&saved.queue[2], saved.current.as_ref().unwrap()].map(|song| song.item_id.as_deref()), [Some("new 1"); 2], "the queue from before a jam");
     }
 
     #[test]
@@ -708,6 +768,122 @@ mod tests {
             answer(&mut test, "Evening", songs(1..1001));
             is_in_the_middle(&mut test, "Song 700", "asked again");
         }
+    }
+
+    #[test]
+    fn a_filter_typed_on_the_way_there_calls_it_off() {
+        for (typed, is_found) in [("song 3", false), ("7", false), ("song 3", true), ("", true)] {
+            let what = format!("\"{typed}\", found before: {is_found}");
+            let mut test = themed("Glass");
+            plays_at(&mut test, songs(1..1001), 699);
+            if is_found {
+                open(&mut test, "Evening", songs(1..1001));
+                test.app.list_filter = "7".into();
+                rest(&mut test);
+            } else {
+                knows(&mut test, songs(1..600));
+            }
+            test.app.go_to_playing();
+            for _ in 0..3 {
+                test.frame(vec![]);
+            }
+            assert!(test.app.sought.is_some(), "{what}");
+            test.app.list_filter = typed.into();
+            test.frame(vec![]);
+            assert!(test.app.sought.is_none(), "{what}");
+            answer(&mut test, "Evening", songs(1..1001));
+            rest(&mut test);
+            assert_eq!((test.app.list_filter.as_str(), said(&test)), (typed, None), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_asked_for_says_only_that() {
+        for uuid in ["Evening", LIKED_UUID] {
+            let mut test = themed("Glass");
+            test.app.play_tracks(songs(1..1001), 699, Some(uuid.into()));
+            test.app.loading = None;
+            while test.app.net.send(Cmd::CheckSaved) {}
+            test.app.go_to_playing();
+            assert!(test.app.sought.is_none(), "{uuid}");
+            rest(&mut test);
+            assert_eq!(said(&test), Some("too much is going on, try again in a moment"), "{uuid}");
+        }
+    }
+
+    #[test]
+    fn without_a_full_answer_nothing_is_said_to_be_missing() {
+        let tells = |test: &mut TestApp, uuid: &str, event: Option<Ev>| {
+            test.app.toast = None;
+            test.events.send(event.unwrap_or_else(|| Ev::CheckFailed { what: uuid.into(), is_refused: false })).unwrap();
+            rest(test);
+            assert_eq!((said(test), test.app.sought.is_some()), (None, false), "{uuid}: on the way there");
+            test.app.go_to_playing();
+            rest(test);
+            assert_eq!((said(test), test.app.sought.is_some()), (None, false), "{uuid}: the next time");
+        };
+        let some = |whole, missing, asked| Ev::PlaylistTracks { uuid: "Evening".into(), tracks: songs(1..600), stamp: None, whole, missing, asked };
+        for what in ["a check that fails", "songs that are left out", "a list that ends too soon"] {
+            let mut test = themed("Glass");
+            plays_at(&mut test, songs(1..1001), 699);
+            open(&mut test, "Evening", songs(1..600));
+            test.app.look_again("Evening");
+            test.app.go_to_playing();
+            rest(&mut test);
+            assert!(test.app.sought.is_some(), "{what}");
+            let asked = test.app.net.sent();
+            tells(&mut test, "Evening", match what {
+                "a check that fails" => None,
+                "songs that are left out" => Some(some(false, vec!["entry 1".into()], asked)),
+                _ => Some(some(false, Vec::new(), asked)),
+            });
+            // all of it, at last
+            test.app.look_again("Evening");
+            test.app.go_to_playing();
+            answer(&mut test, "Evening", songs(1..600));
+            rest(&mut test);
+            assert_eq!(said(&test), Some("This song is not in “Evening”"), "{what}");
+        }
+
+        // the liked songs, which have no mark for that
+        let mut test = themed("Glass");
+        test.app.play_tracks(songs(1..1001), 699, Some(LIKED_UUID.into()));
+        test.app.loading = None;
+        open(&mut test, LIKED_UUID, songs(1..600));
+        test.app.look_at_liked();
+        test.app.go_to_playing();
+        rest(&mut test);
+        assert!(test.app.sought.is_some());
+        test.events.send(Ev::CheckFailed { what: LIKED_UUID.into(), is_refused: false }).unwrap();
+        rest(&mut test);
+        assert_eq!((said(&test), test.app.sought.is_some()), (None, false));
+    }
+
+    #[test]
+    fn a_list_that_was_old_already_says_nothing_offline() {
+        let mut test = themed("Glass");
+        plays_at(&mut test, songs(1..1001), 699);
+        knows(&mut test, songs(1..600));
+        test.app.refresh.songs_missing("Evening");
+        test.app.offline = true;
+        test.app.go_to_playing();
+        let drawn = rest(&mut test);
+        assert_eq!((rows(&test, &drawn, "Song 1").len(), said(&test)), (1, None));
+    }
+
+    #[test]
+    fn the_liked_songs_are_the_same_page_as_from_the_library() {
+        let mut test = themed("Glass");
+        test.app.user = Some(crate::app::User { name: "Alex".into(), country: "US".into() });
+        test.app.liked_count = Some(4);
+        test.app.play_tracks(songs(1..5), 1, Some(LIKED_UUID.into()));
+        let liked = test.app.all_playlists().remove(0);
+        test.app.open_playlist_from(&liked);
+        let page = |test: &TestApp| test.app.open_playlist.as_ref().map(|open| (open.title.clone(), open.creator.clone()));
+        let before = page(&test);
+        test.app.go_home();
+        test.app.go_to_playing();
+        assert_eq!((page(&test), before), (Some(("Liked Songs".into(), "Alex".into())), Some(("Liked Songs".into(), "Alex".into()))));
     }
 
     #[test]

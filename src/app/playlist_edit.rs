@@ -286,7 +286,10 @@ impl App {
         };
         self.open_playlist.iter_mut().for_each(change_page);
         self.selection.iter_mut().for_each(|selection| selection.rename(uuid, ids));
-        self.current.iter_mut().chain(&mut self.queue).for_each(|song| change(&mut song.item_id));
+        let of_jam = self.jam.iter_mut().flat_map(|jam| jam.saved.songs_mut());
+        let songs = self.current.iter_mut().chain(&mut self.queue).chain(self.queue_steps.songs_mut()).chain(of_jam);
+        songs.for_each(|song| change(&mut song.item_id));
+        self.sought.iter_mut().for_each(|sought| change(&mut sought.entry.item_id));
         for loc in self.history.iter_mut().chain(&mut self.forward_history) {
             if let Loc::Playlist(open) = loc {
                 change_page(open);

@@ -1274,6 +1274,9 @@ impl App {
                             self.ask_again_for_songs(&what);
                         }
                     }
+                    if !self.refresh.is_awaited(&what) {
+                        self.sought_failed(&what);
+                    }
                 }
                 Ev::Playlists(playlists, asked) => {
                     if !self.refresh.arrived(refresh::PLAYLISTS, asked) {
@@ -1304,6 +1307,7 @@ impl App {
                     let may_cache = is_whole || known.is_some();
                     let tracks = keep_shown(tracks, known.unwrap_or_default(), &missing);
                     self.downloads.sync(kind, &uuid, &tracks, whole);
+                    self.refresh.came(&uuid, whole);
                     let is_same = shown.is_some_and(|open| open.tracks.iter().map(|t| t.id).eq(tracks.iter().map(|t| t.id)));
                     let is_short = self.playlists.iter().find(|p| p.uuid == uuid).is_some_and(|p| refresh::length(p) as usize != tracks.len());
                     if is_whole {
@@ -4406,9 +4410,8 @@ impl App {
         self.playlists_of_all(0..self.playlists.len() + 1)
     }
 
-    /// These rows of the library: the liked songs, the user's own playlists, then what is saved to it.
-    fn playlists_of_all(&self, rows: Range<usize>) -> Vec<Playlist> {
-        let liked = Playlist {
+    fn liked_songs(&self) -> Playlist {
+        Playlist {
             uuid: LIKED_UUID.to_string(),
             title: "Liked Songs".to_string(),
             number_of_tracks: self.liked_count.map(|n| n as u32),
@@ -4417,8 +4420,12 @@ impl App {
                 name: self.user.as_ref().map(|u| u.name.clone()),
             }),
             ..Default::default()
-        };
-        let first = (rows.start == 0 && rows.end > 0).then_some(liked);
+        }
+    }
+
+    /// These rows of the library: the liked songs, the user's own playlists, then what is saved to it.
+    fn playlists_of_all(&self, rows: Range<usize>) -> Vec<Playlist> {
+        let first = (rows.start == 0 && rows.end > 0).then(|| self.liked_songs());
         let others = rows.start.saturating_sub(1)..rows.end.saturating_sub(1);
         let all = self.playlists.iter().chain(self.saved.iter().map(|saved| &saved.list));
         first.into_iter().chain(all.skip(others.start).take(others.len()).cloned()).collect()

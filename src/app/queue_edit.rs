@@ -63,6 +63,18 @@ impl Steps {
         self.steps.back().map(|kept| kept.number)
     }
 
+    /// Those that an undo can bring back.
+    pub fn songs_mut(&mut self) -> impl Iterator<Item = &mut Track> {
+        self.steps.iter_mut().flat_map(|kept| {
+            let (removed, replaced) = match &mut kept.step {
+                Step::Added { .. } | Step::Moved { .. } => (None, None),
+                Step::Removed { songs } => (Some(songs), None),
+                Step::Replaced { queue, .. } => (None, Some(queue)),
+            };
+            removed.into_iter().flatten().map(|(.., song)| song).chain(replaced.into_iter().flat_map(|queue| queue.songs_mut()))
+        })
+    }
+
     /// Whether an undo can bring back a queue that was started from this list.
     pub fn has_list(&self, uuid: &str) -> bool {
         self.steps.iter().any(|kept| matches!(&kept.step, Step::Replaced { queue, .. } if queue.playing_from.as_deref() == Some(uuid)))
