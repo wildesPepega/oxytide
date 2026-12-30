@@ -218,7 +218,8 @@ pub enum MixCmd {
     /// Stay paused until output frame `at` (see [`OutClock`]), then play: a start on an exact
     /// frame. A `Pause` takes it back.
     ResumeAt(u64),
-    /// Pause, and take the commands behind this one only once nothing is left to be heard.
+    /// Pause, and take the commands behind this one only once the fade is over and the limiter is empty. The
+    /// equalizer may still ring then, under whatever follows.
     Hush,
     /// Stop all decks.
     Clear,
@@ -652,16 +653,22 @@ impl Mixer {
         self.hush = self.hush.saturating_sub(1);
         if self.pause_gain == 0.0 && target == 0.0 {
             // paused: nothing is taken from the decks
+            if self.held_back == 0 && self.ringing == 0 {
+                return [0.0; 2];
+            }
             let mut rest = [0.0; 2];
-            if self.held_back > 0 || self.ringing > 0 {
-                self.held_back = self.held_back.saturating_sub(1);
-                self.ringing = self.ringing.saturating_sub(1);
+            if HELD_BACK - self.held_back < self.eq.held_back() {
+                // still the end of the fade
                 self.eq.process(&mut rest, i);
-                self.quiet = if rest.iter().any(|sample| sample.abs() > INAUDIBLE) { 0 } else { self.quiet + 1 };
-                // a low tone also comes near zero twice in each period, but not for 8 ms
-                if self.quiet >= self.eq.sample_rate() as u32 / 125 {
-                    self.ringing = 0;
-                }
+            } else {
+                rest = self.eq.rest();
+            }
+            self.held_back = self.held_back.saturating_sub(1);
+            self.ringing = self.ringing.saturating_sub(1);
+            self.quiet = if rest.iter().any(|sample| sample.abs() > INAUDIBLE) { 0 } else { self.quiet + 1 };
+            // a low tone also comes near zero twice in each period, but not for 8 ms
+            if self.quiet >= self.eq.sample_rate() as u32 / 125 {
+                self.ringing = 0;
             }
             return rest;
         }
@@ -1210,16 +1217,16 @@ mod tests {
     fn the_meters_know_nothing_of_a_pause() {
         // written down with the analyser that ran every 2048 samples
         let expected = [
-            [-71.4, -68.9, -3.7, -91.8],
-            [-59.1, -44.5, -11.5, -93.3],
-            [-60.6, -33.9, -27.5, -94.5],
-            [-61.8, -29.7, -40.5, -95.5],
-            [-62.9, -28.0, -51.2, -96.3],
-            [-63.7, -27.3, -60.0, -97.0],
-            [-64.4, -27.0, -67.2, -97.5],
-            [-64.9, -26.9, -73.1, -98.0],
-            [-65.4, -26.9, -78.0, -98.3],
-            [-65.8, -26.9, -81.9, -98.6],
+            [-69.8, -63.4, -3.7, -91.8],
+            [-62.0, -41.8, -11.6, -93.3],
+            [-63.0, -32.8, -27.5, -94.5],
+            [-63.8, -29.2, -40.5, -95.5],
+            [-64.5, -27.8, -51.2, -96.3],
+            [-65.0, -27.2, -60.0, -97.0],
+            [-65.5, -27.0, -67.2, -97.5],
+            [-65.8, -26.9, -73.1, -98.0],
+            [-66.1, -26.9, -78.0, -98.3],
+            [-66.4, -26.9, -81.9, -98.6],
         ];
         let meters = meters_after_a_seek_in_a_pause();
         let largest = meters.iter().flatten().zip(expected.iter().flatten()).map(|(now, then): (&f32, &f32)| (now - then).abs()).fold(0.0, f32::max);
@@ -2248,6 +2255,16 @@ mod tests {
             }
         }
         assert!(cuts.is_empty(), "{cuts:?}");
+    }
+
+    #[test]
+    fn the_meters_stand_still_while_the_equalizer_rings() {
+        let mut stage = equalized(RATE, 50.0, equalizer([6.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 3.0, 4.5, 5.5]));
+        stage.send(MixCmd::Pause(true));
+        stage.play(481 + DELAY);
+        let meters = stage.eq.spectrum();
+        stage.play(20_000);
+        assert_eq!(stage.eq.spectrum(), meters);
     }
 
     #[test]
