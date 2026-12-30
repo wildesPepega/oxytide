@@ -82,6 +82,18 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(hangs_up: bool) -> Self {
+        Self {
+            state: Mutex::default(),
+            arrived: Condvar::new(),
+            moved: Notify::new(),
+            cancel: AtomicBool::new(false),
+            hangs_up,
+            cancelled: Notify::new(),
+            is_lost: AtomicBool::new(false),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -96,13 +108,23 @@ impl Shared {
         if self.cancel.load(Ordering::Relaxed) { Err("stopped".into()) } else { Ok(()) }
     }
 
-    /// One more failure in a row: pauses before the next request, or gives up.
+    /// One more failure in a row: pauses before the next request, or gives up. A seek and the end of the
+    /// reader end the pause.
     async fn fail(&self, failures: &mut u32, error: String) -> Result<(), String> {
         *failures += 1;
         if *failures > RETRIES {
             return Err(self.lose(error));
         }
-        tokio::time::sleep(Duration::from_millis(250 << *failures)).await;
+        let called = async {
+            loop {
+                let notified = self.moved.notified();
+                if self.wanted().is_err() || self.lock().want.is_some() {
+                    break;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(250 << *failures), called).await;
         Ok(())
     }
 }
@@ -218,15 +240,7 @@ impl StreamReader {
     }
 
     fn begin(plan: Plan, hangs_up: bool) -> Self {
-        let shared = Arc::new(Shared {
-            state: Mutex::default(),
-            arrived: Condvar::new(),
-            moved: Notify::new(),
-            cancel: AtomicBool::new(false),
-            hangs_up,
-            cancelled: Notify::new(),
-            is_lost: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new(hangs_up));
         let seekable = matches!(plan, Plan::File(_));
         let checked = match &plan {
             Plan::File(url) => std::slice::from_ref(url),
@@ -526,6 +540,7 @@ async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
                 state.base = want;
                 state.buf.clear();
                 state.done = false;
+                failures = 0;
             }
             let all_there = state.reaches_end();
             state.done = all_there;
@@ -575,7 +590,7 @@ async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
         let pass = pump(&http, &mut resp, shared, skip, failures).await;
         let has_more = shared.lock().end() > from;
         match pass {
-            Ok(Pass::Restart) => failures = 0,
+            Ok(Pass::Restart) => {}
             Ok(Pass::End) => {
                 set_len_to_end(shared);
                 // all there now, or the server closed early (a long pause): the loop decides
@@ -1024,17 +1039,62 @@ pub mod tests {
     }
 
     #[test]
+    fn a_seek_ends_the_pause_between_two_tries() {
+        const FAR: usize = 10 * MIB;
+        let (is_asked, asked) = std::sync::mpsc::channel();
+        let (url, _) = answer(move |from| {
+            let _ = is_asked.send(from);
+            let body = vec![7; if from == 0 { 4000 } else { 0 }];
+            (format!("206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{from}/{}", body.len(), 20 * MIB), body)
+        });
+        let mut reader = StreamReader::open(Plan::File(url)).unwrap();
+        assert_eq!(asked.iter().take(4).collect::<Vec<_>>(), [0, 4000, 4000, 4000]);
+        // the pause after the third failure in a row is two seconds long; it begins once the answer is there
+        std::thread::sleep(Duration::from_millis(100));
+        let read = std::thread::spawn(move || {
+            reader.seek(SeekFrom::Start(FAR as u64)).unwrap();
+            reader.read(&mut [0; 10]).is_err()
+        });
+        assert_eq!(asked.recv_timeout(Duration::from_secs(1)), Ok(FAR), "not at once");
+        assert!(read.join().unwrap());
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [FAR; RETRIES as usize], "counted anew");
+    }
+
+    #[test]
     fn a_song_not_wanted_asks_nothing_more() {
         for is_file in [true, false] {
-            let (url, requests) = answer(|_| ("200 OK\r\nContent-Length: 10".into(), Vec::new()));
-            let reader = StreamReader::start(if is_file { Plan::File(url) } else { Plan::Sequence(vec![url]) });
-            until("nobody asked", || requests.load(Ordering::Relaxed) > 0);
-            // into the pause of half a second after the first failure
-            std::thread::sleep(Duration::from_millis(200));
-            drop(reader);
-            std::thread::sleep(Duration::from_millis(800));
-            assert_eq!(requests.load(Ordering::Relaxed), 1, "is a file: {is_file}");
+            let plan = |url: String| if is_file { Plan::File(url) } else { Plan::Sequence(vec![url]) };
+            let (is_read, reader) = std::sync::mpsc::channel::<StreamReader>();
+            let (reader, nth) = (Mutex::new(reader), AtomicUsize::new(0));
+            // no answer at all, and the reader goes away during the second request
+            let (url, requests) = answer(move |_| {
+                if nth.fetch_add(1, Ordering::Relaxed) == 1 {
+                    drop(reader.lock().unwrap().recv());
+                }
+                ("nonsense".into(), Vec::new())
+            });
+            let reader = StreamReader::start(plan(url.clone()));
+            let running = Arc::downgrade(&reader.shared);
+            is_read.send(reader).unwrap();
+            until("the download goes on", || running.strong_count() == 0);
+            assert_eq!(requests.load(Ordering::Relaxed), 2, "is a file: {is_file}");
+
+            // gone before a request
+            let shared = Arc::new(Shared::new(false));
+            Stopper(shared.clone()).stop();
+            runtime().unwrap().block_on(download(plan(url), shared));
+            assert_eq!(requests.load(Ordering::Relaxed), 2, "is a file: {is_file}");
         }
+    }
+
+    #[test]
+    fn a_reader_that_goes_ends_the_pause_between_two_tries() {
+        let shared = Arc::new(Shared::new(false));
+        Stopper(shared.clone()).stop();
+        let began = std::time::Instant::now();
+        // the last pause lasts four seconds
+        assert_eq!(runtime().unwrap().block_on(shared.fail(&mut (RETRIES - 1), String::new())), Ok(()));
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
     }
 
     #[test]
