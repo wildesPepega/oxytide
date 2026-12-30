@@ -54,6 +54,7 @@
 **On your desktop**
 
 - **Media keys and media widgets** (MPRIS on Linux, where volume, shuffle and repeat can be set too; the media overlay on Windows, Now Playing on macOS), a tray or menu bar icon, and `tidal:` / `spotify:` links that open in the app.
+- **A message for each new song** (Linux): switch on *Show each new song* in *Settings → System*. Your desktop then shows title, artists and album of each song that begins while the window is not in front.
 - **Discord Rich Presence** with cover, progress and texts of your own.
 - **Stream overlay:** a now-playing card for OBS and a small local JSON API that also has the lyrics.
 - **Updates itself:** it checks GitHub for new releases and installs them after verifying their checksum.

@@ -26,6 +26,7 @@ mod settings_view;
 mod sight;
 mod silence;
 mod sleep;
+mod song_message;
 #[cfg(test)]
 pub(crate) mod test_app;
 mod theme_folder;
@@ -369,6 +370,8 @@ pub struct App {
     winamp_unsize: Option<(egui::Vec2, Option<winamp_view::SizeAsked>)>,
     /// How long the current song has really played (for scrobbling).
     listen: crate::scrobble::Listen,
+    /// The song has not been heard yet since it began: its message is still to come.
+    is_untold: bool,
     /// Linking Last.fm: the page where the listener allows it, while Oxytide waits.
     lastfm_page: Option<String>,
     /// The `ListenBrainz` token being typed, and whether it is being checked.
@@ -617,6 +620,7 @@ pub struct App {
     system: System,
     /// The window is hidden (in the tray).
     window_hidden: bool,
+    has_focus: bool,
     minimized: sight::Minimized,
     sight: Sight,
     /// When the last frame began.
@@ -731,7 +735,7 @@ pub struct App {
     toast_undoes: Option<Undo>,
     /// What would have gone to the desktop as notifications.
     #[cfg(test)]
-    notified: Vec<(String, String)>,
+    notified: Vec<(&'static str, String, String)>,
     /// The last change of a playlist, until another one is sent.
     playlist_step: Option<PlaylistStep>,
     /// Of the open list.
@@ -823,6 +827,7 @@ impl App {
             winamp_pick: None,
             winamp_unsize: None,
             listen: crate::scrobble::Listen::default(),
+            is_untold: false,
             lastfm_page: None,
             listenbrainz_input: String::new(),
             listenbrainz_checking: false,
@@ -1011,6 +1016,7 @@ impl App {
             cover_preview: None,
             system: System::new(),
             window_hidden: false,
+            has_focus: false,
             minimized: sight::Minimized::default(),
             sight: Sight::Full,
             frame_at: Instant::now(),
@@ -1631,6 +1637,11 @@ impl App {
                     });
                     if !goes_on {
                         self.listen_begins();
+                        self.is_untold |= self.jam_begins(track_id, auto);
+                    }
+                    // paused while it loaded, the engine may still begin it, and is told to stop
+                    if engine_playing && (auto || self.autoplay) {
+                        self.song_sounds();
                     }
                 }
                 AudioEv::Progress { position, duration } => {
@@ -1667,9 +1678,12 @@ impl App {
                     }
                     self.unanswered_seek.take_if(|_| !paused);
                     self.playing = !paused;
-                    if !paused && self.loading.is_none() && self.listen.is_unheard() {
-                        // it was paused before it began
-                        self.listen_begins();
+                    if !paused && self.loading.is_none() {
+                        if self.listen.is_unheard() {
+                            // it was paused before it began
+                            self.listen_begins();
+                        }
+                        self.song_sounds();
                     }
                     self.remember_position();
                     self.discord.send(DiscordCmd::SetPlaying {
@@ -3610,6 +3624,7 @@ impl App {
         }
         crate::wake::set_window(None);
         self.egui_ctx = None;
+        self.has_focus = false;
         // its textures belong to this window; it comes back with the next one
         self.winamp = None;
         self.textures.clear();

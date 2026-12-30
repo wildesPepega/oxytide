@@ -92,6 +92,8 @@ pub(super) struct JamState {
     out_rate: u32,
     /// The song that broke off last, and how often in a row.
     broken: Option<(u64, u8)>,
+    /// The song the engine has begun here, until it is over or the room starts one from the top.
+    begun: Option<u64>,
     /// When the user last started something here that the room has yet to play.
     by_hand_at: Option<Instant>,
     /// The user wants to hear the song that another device kept from playing: it loads anew once the room plays.
@@ -733,6 +735,7 @@ impl App {
             hold_until: None,
             out_rate: 0,
             broken: None,
+            begun: self.current.as_ref().filter(|_| !self.finished && self.loading.is_none()).map(|track| track.id),
             // whoever joins wants to hear it
             by_hand_at: Some(Instant::now()),
             takes_back: false,
@@ -765,6 +768,12 @@ impl App {
 
     pub(super) fn jam_room(&mut self, room: Arc<Room>, clock: ClockView) {
         let Some(state) = &mut self.jam else { return };
+        // a room that only takes a song up again prepares it in the middle
+        if let Play::Preparing { prep, pos, .. } = &room.play {
+            if *pos <= 0.0 && !matches!(&state.room.play, Play::Preparing { prep: before, .. } if before == prep) {
+                state.begun = None;
+            }
+        }
         state.room = room;
         state.clock = clock;
         state.reconnecting = false;
@@ -901,10 +910,20 @@ impl App {
         self.playing = state.plays_here();
     }
 
+    /// Whether the song begins, and is not only loaded again, as after it broke off or on another output. Without a
+    /// jam it always does.
+    pub(super) fn jam_begins(&mut self, track_id: u64, auto: bool) -> bool {
+        let Some(state) = &mut self.jam else { return true };
+        state.begun.replace(track_id) != Some(track_id) || auto
+    }
+
     pub(super) fn jam_paused(&mut self, paused: bool) {
         if let Some(state) = &mut self.jam {
             state.engine.playing = !paused;
             self.playing = state.plays_here();
+        }
+        if !paused && self.loading.is_none() {
+            self.song_sounds();
         }
     }
 
@@ -941,6 +960,9 @@ impl App {
         let Some(state) = &mut self.jam else { return };
         state.engine.idle = true;
         state.engine.playing = false;
+        if !broke_off {
+            state.begun = None;
+        }
         let times = state.broken.take().map_or(0, |(_, times)| times) + 1;
         if broke_off && times < BREAKS {
             state.broken = state.engine.track_id.map(|song| (song, times));
@@ -1037,7 +1059,7 @@ pub(super) mod tests {
     }
 
     /// The room as a member hears it, with a clock that is known.
-    fn room_plays(test: &mut TestApp, play: impl FnOnce((SenderId, u32), u64) -> Play, entry: u32) {
+    pub fn room_plays(test: &mut TestApp, play: impl FnOnce((SenderId, u32), u64) -> Play, entry: u32) {
         let mut clock = Clock::new();
         clock.sample(0, 100_000_000, 0);
         let now = clock.room_now(Instant::now()).unwrap();
@@ -1047,7 +1069,7 @@ pub(super) mod tests {
         test.frame(vec![]);
     }
 
-    fn plays(entry: EntryId, at: u64) -> Play {
+    pub fn plays(entry: EntryId, at: u64) -> Play {
         Play::Playing { entry, pos: 1.0, at }
     }
 

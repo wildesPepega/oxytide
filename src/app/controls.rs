@@ -1,6 +1,8 @@
 use super::pieces::{repeat_tip, Drawer, Want};
 use super::App;
 
+const CONTROL_SLOT: &str = "oxytide-control";
+
 pub(super) enum Control {
     Like,
     Shuffle,
@@ -70,15 +72,15 @@ impl App {
         if let Some(change) = self.like_changes.get_mut(sent) {
             change.outside = Some(about.clone());
         }
-        self.tell_desktop(&message, about);
+        self.tell_desktop(CONTROL_SLOT, &message, about);
         self.toast(message);
     }
 
-    fn tell_desktop(&mut self, title: &str, body: String) {
+    pub(super) fn tell_desktop(&mut self, slot: &'static str, title: &str, body: String) {
         #[cfg(test)]
-        self.notified.push((title.to_owned(), body));
+        self.notified.push((slot, title.to_owned(), body));
         #[cfg(not(test))]
-        super::notify(title, &body, Some("oxytide-control"));
+        super::notify(title, &body, Some(slot));
     }
 
     pub(super) fn like_failed(&mut self, track_id: u64, liked: bool, number: u64) {
@@ -95,7 +97,7 @@ impl App {
         self.mark_liked(track_id, failed.before);
         if let Some(about) = failed.outside {
             let title = if liked { "Could not add to your liked songs" } else { "Could not remove from your liked songs" };
-            self.tell_desktop(title, about);
+            self.tell_desktop(CONTROL_SLOT, title, about);
         }
     }
 
@@ -431,6 +433,12 @@ mod tests {
 
     fn notified(test: &mut TestApp) -> Vec<(String, String)> {
         std::mem::take(&mut test.app.notified)
+            .into_iter()
+            .map(|(slot, title, body)| {
+                assert_eq!(slot, "oxytide-control");
+                (title, body)
+            })
+            .collect()
     }
 
     fn pair(title: &str, body: &str) -> (String, String) {

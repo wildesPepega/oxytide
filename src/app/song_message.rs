@@ -1,0 +1,379 @@
+//! A message of the desktop for each new song, while the window is not in front.
+
+use super::App;
+use crate::model::Track;
+
+impl App {
+    /// The song can be heard. Only the first time counts for each time it begins.
+    pub(super) fn song_sounds(&mut self) {
+        if std::mem::take(&mut self.is_untold) {
+            if let Some(track) = self.current.clone() {
+                self.tell_song(&track);
+            }
+        }
+    }
+
+    pub(super) fn tell_song(&mut self, track: &Track) {
+        if !self.cfg.notify_songs || self.has_focus {
+            return;
+        }
+        let about = [track.artist_name(), track.album_title()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" – ");
+        self.tell_desktop("oxytide-song", &track.title, about);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use eframe::egui::vec2;
+
+    use super::super::jam::tests::{in_jam, joins, plays, room_plays};
+    use super::super::pieces::started;
+    use super::super::pieces::tests::WINDOW;
+    use super::super::sleep::Sleep;
+    use super::super::test_app::{song, TestApp};
+    use super::super::tests::Evening;
+    use crate::app::SettingsTab;
+    use crate::audio::{Audio, AudioEv};
+    use crate::config::RepeatMode;
+    use crate::jam::room::Play;
+    use crate::system::SysEvent;
+
+    /// The switch is on and another window is in front.
+    fn goes_behind(test: &mut TestApp) {
+        test.app.cfg.notify_songs = true;
+        test.viewport.focused = Some(false);
+        test.frame(vec![]);
+    }
+
+    /// The second of four songs plays, and then the window goes behind another one.
+    fn behind() -> Evening {
+        let mut evening = Evening::under_way();
+        goes_behind(&mut evening.test);
+        evening
+    }
+
+    fn messages(test: &mut TestApp) -> Vec<(String, String)> {
+        std::mem::take(&mut test.app.notified)
+            .into_iter()
+            .map(|(slot, title, body)| {
+                assert_eq!(slot, "oxytide-song");
+                (title, body)
+            })
+            .collect()
+    }
+
+    fn told(test: &mut TestApp) -> Vec<String> {
+        messages(test).into_iter().map(|(title, _)| title).collect()
+    }
+
+    fn engine_starts(id: u64, is_playing: bool) -> AudioEv {
+        let mut event = started(id);
+        if let AudioEv::Started { auto, playing, .. } = &mut event {
+            (*auto, *playing) = (false, is_playing);
+        }
+        event
+    }
+
+    #[test]
+    fn a_new_song_is_told_while_the_window_is_not_in_front() {
+        let mut evening = behind();
+        evening.say(vec![AudioEv::Ended]);
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 3"], "behind another window");
+        evening.starts(4, true);
+        assert_eq!(told(&mut evening.test), ["Song 4"], "by itself");
+        evening.test.app.system.ask(SysEvent::Previous);
+        evening.test.frame(vec![]);
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 3"], "by a media key");
+
+        (evening.test.app.window_hidden, evening.test.app.hidden_at) = (true, Instant::now());
+        evening.test.viewport.focused = Some(true);
+        evening.test.frame(vec![]);
+        evening.say(vec![AudioEv::Ended]);
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 4"], "hidden");
+    }
+
+    #[test]
+    fn a_song_is_told_while_there_is_no_window() {
+        let mut test = TestApp::new(WINDOW);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        test.app.cfg.notify_songs = true;
+        test.viewport.focused = Some(true);
+        test.frame(vec![]);
+        // closed to the tray: no frame is drawn any more
+        test.app.hide_window();
+        test.app.detach();
+        said.send(started(3)).unwrap();
+        test.app.turn_closed();
+        assert_eq!(told(&mut test), ["Song 3"]);
+    }
+
+    #[test]
+    fn not_in_front_and_not_when_switched_off() {
+        let mut evening = behind();
+        evening.test.viewport.focused = Some(true);
+        evening.test.frame(vec![]);
+        evening.say(vec![AudioEv::Ended]);
+        evening.begins();
+        assert!(told(&mut evening.test).is_empty(), "in front");
+        // nor later, when another window comes in front of it
+        evening.test.viewport.focused = Some(false);
+        evening.say(vec![AudioEv::Paused(true)]);
+        evening.say(vec![AudioEv::Paused(false)]);
+        assert!(told(&mut evening.test).is_empty(), "it began in front");
+
+        evening.test.app.cfg.notify_songs = false;
+        evening.say(vec![AudioEv::Ended]);
+        evening.begins();
+        assert!(told(&mut evening.test).is_empty(), "switched off");
+
+        evening.test.app.cfg.notify_songs = true;
+        evening.starts(1, true);
+        assert_eq!(told(&mut evening.test), ["Song 1"]);
+    }
+
+    #[test]
+    fn a_song_is_told_once() {
+        let mut evening = behind();
+        evening.say(vec![AudioEv::Ended]);
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 3"]);
+
+        // before the engine has said where the song is
+        evening.say(vec![AudioEv::Paused(true)]);
+        evening.say(vec![AudioEv::Paused(false)]);
+        assert!(told(&mut evening.test).is_empty(), "pause and play at once");
+        evening.plays_to(50.0);
+        evening.say(vec![AudioEv::Paused(true)]);
+        evening.say(vec![AudioEv::Paused(false)]);
+        evening.test.app.seek(20.0);
+        evening.plays_to(20.0);
+        assert!(told(&mut evening.test).is_empty(), "pause, play and a seek");
+
+        evening.breaks_off(20.0);
+        evening.begins();
+        assert!(told(&mut evening.test).is_empty(), "a new stream for it");
+
+        evening.test.app.pick_output("another".into());
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert!(told(&mut evening.test).is_empty(), "another output");
+    }
+
+    #[test]
+    fn a_song_that_began_paused_is_told_once_it_plays() {
+        let mut evening = behind();
+        evening.say(vec![AudioEv::Ended]);
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert!(told(&mut evening.test).is_empty(), "it waits");
+        evening.say(vec![AudioEv::Paused(false)]);
+        assert_eq!(told(&mut evening.test), ["Song 3"]);
+        evening.say(vec![AudioEv::Paused(true)]);
+        evening.say(vec![AudioEv::Paused(false)]);
+        assert!(told(&mut evening.test).is_empty());
+
+        // a new output takes it over before it was heard
+        evening.say(vec![AudioEv::Ended]);
+        evening.test.app.toggle_play();
+        evening.begins();
+        evening.test.app.pick_output("another".into());
+        evening.test.app.toggle_play();
+        assert!(told(&mut evening.test).is_empty(), "it loads");
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 4"]);
+    }
+
+    #[test]
+    fn the_same_song_again_is_told_again() {
+        let mut evening = behind();
+        evening.test.app.cfg.repeat = RepeatMode::One;
+        for round in 1..=2 {
+            evening.say(vec![AudioEv::Ended]);
+            evening.begins();
+            assert_eq!(told(&mut evening.test), ["Song 2"], "repeat one, {round}");
+        }
+
+        evening.test.app.cfg.repeat = RepeatMode::Off;
+        evening.test.app.play_tracks(vec![song(7), song(7)], 0, None);
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 7"]);
+        evening.starts(7, true);
+        assert_eq!(told(&mut evening.test), ["Song 7"], "twice in the queue, without a gap");
+        evening.test.app.play_tracks(vec![song(7), song(7)], 0, None);
+        evening.begins();
+        evening.say(vec![AudioEv::Ended]);
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 7", "Song 7"], "twice in the queue, loaded anew");
+    }
+
+    #[test]
+    fn a_song_that_only_loads_is_not_told() {
+        let mut evening = behind();
+        evening.say(vec![AudioEv::Ended]);
+        evening.is_answered(3);
+        assert!(told(&mut evening.test).is_empty(), "it loads");
+
+        // paused too late for the engine, which began to play and is told to stop at once
+        evening.test.app.toggle_play();
+        evening.say(vec![engine_starts(3, true)]);
+        evening.say(vec![AudioEv::Paused(true)]);
+        assert!(told(&mut evening.test).is_empty(), "paused while it loaded");
+
+        // left before it was heard
+        evening.test.app.advance(false);
+        evening.say(vec![AudioEv::Paused(false)]);
+        assert!(told(&mut evening.test).is_empty(), "what the engine says of the one before");
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 4"]);
+
+        evening.test.app.play_tracks((1..=3).map(song).collect(), 0, None);
+        evening.begins();
+        evening.test.app.set_sleep(Some(Sleep::AfterSong));
+        told(&mut evening.test);
+        evening.say(vec![AudioEv::Ended]);
+        assert_eq!(evening.now().0, 2);
+        assert!(told(&mut evening.test).is_empty(), "put in by the sleep timer");
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert_eq!(told(&mut evening.test), ["Song 2"]);
+    }
+
+    #[test]
+    fn the_songs_of_a_jam_are_told() {
+        let (mut test, _ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        goes_behind(&mut test);
+        let say = |test: &mut TestApp, event| {
+            said.send(event).unwrap();
+            test.frame(vec![]);
+        };
+        room_plays(&mut test, plays, 3);
+        // the engine of a jam loads a song paused and starts it at the time of the room
+        say(&mut test, engine_starts(3, false));
+        assert!(told(&mut test).is_empty(), "it waits");
+        say(&mut test, AudioEv::Paused(false));
+        assert_eq!(told(&mut test), ["Song 3"]);
+        say(&mut test, AudioEv::Paused(true));
+        say(&mut test, AudioEv::Paused(false));
+        assert!(told(&mut test).is_empty(), "the room paused it");
+        say(&mut test, started(1));
+        assert_eq!(told(&mut test), ["Song 1"], "without a gap");
+    }
+
+    /// In a jam that plays the third song, which has been told.
+    fn jam_behind() -> (TestApp, impl FnMut(&mut TestApp, AudioEv)) {
+        let (mut test, _ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        goes_behind(&mut test);
+        let say = move |test: &mut TestApp, event| {
+            said.send(event).unwrap();
+            (0..3).for_each(|_| drop(test.frame(vec![])));
+        };
+        room_plays(&mut test, plays, 3);
+        say(&mut test, engine_starts(3, false));
+        say(&mut test, AudioEv::Paused(false));
+        assert_eq!(told(&mut test), ["Song 3"]);
+        (test, say)
+    }
+
+    /// The engine loads what the jam has it load, and the room starts it.
+    fn loads_and_plays(test: &mut TestApp, say: &mut impl FnMut(&mut TestApp, AudioEv)) {
+        let id = test.app.loading.expect("a song to load");
+        say(test, engine_starts(id, false));
+        say(test, AudioEv::Paused(false));
+    }
+
+    #[test]
+    fn a_jam_that_loads_a_song_again_tells_it_once() {
+        let (mut test, mut say) = jam_behind();
+        say(&mut test, AudioEv::BrokeOff { track_id: 3, at: 30.0, message: "Playback failed: gone".into(), is_saved: false, is_lost: true });
+        loads_and_plays(&mut test, &mut say);
+        assert!(told(&mut test).is_empty(), "a new stream for it");
+        say(&mut test, started(3));
+        assert_eq!(told(&mut test), ["Song 3"], "twice in the queue, without a gap");
+
+        room_plays(&mut test, |entry, _| Play::Preparing { prep: 1, entry, pos: 0.0, play: true, ready: Default::default(), missing: Default::default(), since: 0 }, 3);
+        loads_and_plays(&mut test, &mut say);
+        assert_eq!(told(&mut test), ["Song 3"], "the room starts it anew");
+
+        room_plays(&mut test, plays, 3);
+        say(&mut test, AudioEv::Ended);
+        loads_and_plays(&mut test, &mut say);
+        assert_eq!(told(&mut test), ["Song 3"], "it is over and begins again");
+    }
+
+    #[test]
+    fn a_jam_that_takes_over_the_song_does_not_tell_it_again() {
+        assert!(told_by_a_jam_that_takes_up(false).is_empty());
+    }
+
+    #[test]
+    fn a_song_that_still_loads_when_the_jam_opens_is_told() {
+        assert_eq!(told_by_a_jam_that_takes_up(true), ["Song 2"]);
+    }
+
+    /// What is told when a jam takes up the second song in its middle. The third one is told in any case.
+    fn told_by_a_jam_that_takes_up(is_loading: bool) -> Vec<String> {
+        let mut test = TestApp::new(WINDOW);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        goes_behind(&mut test);
+        let mut say = move |test: &mut TestApp, event| {
+            said.send(event).unwrap();
+            test.frame(vec![]);
+        };
+        // the second song plays here when the jam begins, or is on its way
+        test.app.loading = is_loading.then_some(2);
+        let _ops = joins(&mut test, &[2, 3], None);
+        let prepares = |entry, _| Play::Preparing { prep: 1, entry, pos: 100.0, play: true, ready: Default::default(), missing: Default::default(), since: 0 };
+        room_plays(&mut test, prepares, 2);
+        loads_and_plays(&mut test, &mut say);
+        let taken_up = told(&mut test);
+        room_plays(&mut test, plays, 3);
+        loads_and_plays(&mut test, &mut say);
+        assert_eq!(told(&mut test), ["Song 3"]);
+        taken_up
+    }
+
+    #[test]
+    fn the_message_has_title_artists_and_album() {
+        let mut test = TestApp::new(WINDOW);
+        goes_behind(&mut test);
+        let mut both = song(3);
+        both.artists = Some(vec![song(3).artist.unwrap(), song(2).artist.unwrap()]);
+        let mut unnamed = song(3);
+        unnamed.album.as_mut().unwrap().title.clear();
+        let mut single = song(3);
+        single.album = None;
+        for track in [song(3), both, unnamed, single] {
+            test.app.tell_song(&track);
+        }
+        let message = |body: &str| ("Song 3".to_owned(), body.to_owned());
+        let wanted = ["Artist 3 – Album 3", "Artist 3, Artist 2 – Album 3", "Artist 3", "Artist 3"];
+        assert_eq!(messages(&mut test), wanted.map(message));
+    }
+
+    #[test]
+    fn the_switch_is_only_there_on_linux() {
+        const TITLE: &str = "Show each new song";
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::System);
+        test.frame(vec![]);
+        let drawn = test.frame(vec![]);
+        let count = usize::from(cfg!(target_os = "linux"));
+        assert_eq!(drawn.texts(TITLE).len(), count);
+        assert_eq!(drawn.texts("A message of the desktop with title and artist, while the window is not in front.").len(), count);
+        if let Some(title) = drawn.texts(TITLE).first() {
+            test.click(title.center());
+            assert!(test.app.cfg.notify_songs);
+        }
+    }
+}

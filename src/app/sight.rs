@@ -171,6 +171,7 @@ impl App {
         let is_covered = is_covered.or(self.is_covered);
         let (is_minimized, has_focus) = ctx.input(|input| (input.viewport().minimized == Some(true), input.viewport().focused != Some(false)));
         let is_minimized = self.minimized.update(is_minimized, has_focus);
+        self.has_focus = has_focus && !self.window_hidden;
         let sight = Sight::new(self.window_hidden || is_minimized, is_covered, has_focus);
         // The windows for pictures are on a hidden workspace.
         #[cfg(debug_assertions)]
