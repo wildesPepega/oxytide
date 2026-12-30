@@ -91,6 +91,9 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | → / ← | Seek 10 seconds forward / back |
 | ↑ / ↓ | Volume up / down |
 | M | Mute |
+| L | Like the current song, or take the like back |
+| S | Shuffle on / off |
+| R | Repeat: off, all, this track |
 | W | LRCLIB lyrics for this song on / off |
 | Ctrl + Z | Undo a change of the queue or of a playlist |
 | Ctrl + click | Select a song of a list |
@@ -99,6 +102,9 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | Ctrl + F or / | Search |
 | Ctrl + , | Settings |
 | F | Open or leave the full-screen player |
+| Q | Open or close the queue |
+| Alt + ← / Alt + → | Back / forward |
+| ? | The list of shortcuts in the settings |
 | Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists or mixes. Then end the selection of songs |
 
 The keys work anywhere in the window, except while you type in a field.

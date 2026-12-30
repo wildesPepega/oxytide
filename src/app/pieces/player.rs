@@ -241,6 +241,12 @@ impl App {
         text_size(ui, self.speaker().into(), f32::INFINITY).x
     }
 
+    /// As the panel, the drawer or the level of the covers.
+    pub(in crate::app) fn queue_is_open(&self) -> bool {
+        let is_level = self.has_queue_level() && self.is_on_queue_level();
+        is_level || if self.queue_is_in_drawer() { self.drawer == Some(Drawer::Queue) } else { self.queue_open }
+    }
+
     pub(super) fn plays_liked(&self) -> bool {
         self.current.as_ref().is_some_and(|track| self.liked_ids.contains(&track.id))
     }
@@ -306,7 +312,7 @@ impl App {
             match button {
                 Button::Shuffle => {
                     let shuffle_on = self.shuffle_on();
-                    if flat_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(shuffle_tip(shuffle_on)).clicked() {
+                    if flat_button(ui, Icon::Shuffle, shuffle_on).on_hover_text(format!("{} (S)", shuffle_tip(shuffle_on))).clicked() {
                         self.wants.push(Want::Shuffle);
                     }
                 }
@@ -339,7 +345,7 @@ impl App {
                 Button::Repeat => {
                     let repeat = self.repeat_mode();
                     let icon = Icon::Repeat(repeat == RepeatMode::One);
-                    if flat_button(ui, icon, repeat != RepeatMode::Off).on_hover_text(repeat_tip(repeat)).clicked() {
+                    if flat_button(ui, icon, repeat != RepeatMode::Off).on_hover_text(format!("{} (R)", repeat_tip(repeat))).clicked() {
                         self.wants.push(Want::Repeat);
                     }
                 }
@@ -350,7 +356,8 @@ impl App {
                         ControlsStyle::Round => ui::heart_button(ui, liked, HEART, cur_id.is_some()),
                         ControlsStyle::Plain => ui.add_enabled_ui(cur_id.is_some(), |ui| ui::plain_button(ui, icons::HEART, liked)).inner,
                     };
-                    if heart.clicked() {
+                    let tip = if liked { "Remove from liked songs (L)" } else { "Like (L)" };
+                    if heart.on_hover_text(tip).clicked() {
                         self.wants.extend(cur_id.map(|id| Want::Like(id, !liked)));
                     }
                 }
@@ -363,9 +370,7 @@ impl App {
                     self.volume_slider(ui, slider_w, true);
                 }
                 Button::Queue => {
-                    let is_level = || self.has_queue_level() && self.is_on_queue_level();
-                    let is_open = is_level() || if self.queue_is_in_drawer() { self.drawer == Some(Drawer::Queue) } else { self.queue_open };
-                    let resp = flat_button(ui, Icon::Queue, is_open).on_hover_text("Queue");
+                    let resp = flat_button(ui, Icon::Queue, self.queue_is_open()).on_hover_text("Queue (Q)");
                     if resp.clicked() {
                         self.wants.push(self.queue_want(&resp));
                         self.drawer_button = Some(resp.rect);
@@ -1209,6 +1214,21 @@ pub(super) mod tests {
             _ => None,
         });
         lines.fold(0.0, f32::max).round()
+    }
+
+    #[test]
+    fn the_tooltips_name_their_keys() {
+        let mut test = flood(WINDOW);
+        let buttons = [icons::SHUFFLE, icons::REPEAT, icons::HEART, icons::QUEUE].map(|icon| in_controls(&mut test, icon).center());
+        for (is_on, tips) in [(false, ["Shuffle on (S)", "Repeat: off (R)", "Like (L)", "Queue (Q)"]), (true, ["Shuffle off (S)", "Repeat: all (R)", "Remove from liked songs (L)", "Queue (Q)"])] {
+            if is_on {
+                (test.app.cfg.shuffle, test.app.cfg.repeat) = (true, crate::config::RepeatMode::All);
+                test.app.liked_ids.insert(2);
+            }
+            for (at, tip) in buttons.into_iter().zip(tips) {
+                assert!(hint(&mut test, at).contains(tip), "{tip}");
+            }
+        }
     }
 
     #[test]

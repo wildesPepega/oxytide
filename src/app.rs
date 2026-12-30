@@ -1,6 +1,7 @@
 //! The egui application: login, library, search, player, equaliser and settings.
 
 mod between_rows;
+mod controls;
 mod elsewhere;
 mod eq_view;
 mod heard;
@@ -61,6 +62,7 @@ use crate::transition::Transition;
 use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 #[cfg(test)]
 pub use pieces::covers_of_a_glide;
+use controls::Control;
 use elsewhere::By;
 use pieces::{beside, WallKind, HEADER_HEIGHT};
 use playlist_edit::{add_to_playlist_menu, Chosen, PlaylistStep, Songs, Undo};
@@ -2664,6 +2666,17 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
             self.previous();
         }
+        // before the plain arrows, which would take them too
+        if takes_key(ctx, Key::ArrowLeft, Modifiers::ALT) && shows_view {
+            self.go_back();
+        }
+        if takes_key(ctx, Key::ArrowRight, Modifiers::ALT) && shows_view {
+            self.go_forward();
+        }
+        // `consume_key` overlooks an extra Alt: with it, the arrows do nothing else.
+        ctx.input_mut(|i| {
+            i.events.retain(|event| !matches!(event, egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, modifiers, .. } if modifiers.alt));
+        });
         if pressed(Modifiers::NONE, Key::ArrowRight) {
             self.seek_by(10.0);
         }
@@ -2685,7 +2698,20 @@ impl App {
         if !shows_view {
             return;
         }
+        for (key, control) in [(Key::L, Control::Like), (Key::S, Control::Shuffle), (Key::R, Control::Repeat), (Key::Q, Control::Queue)] {
+            // Without a song L says nothing: "Nothing is playing" is for those who cannot see the window.
+            if takes_key(ctx, key, Modifiers::NONE) && (key != Key::L || self.current.is_some()) {
+                if let Some(message) = self.control(control) {
+                    self.toast(message);
+                }
+            }
+        }
         if pressed(Modifiers::COMMAND, Key::Comma) {
+            self.open_settings();
+        }
+        // Some keyboards need Shift for it, others do not.
+        if takes_key(ctx, Key::Questionmark, Modifiers::NONE) | takes_key(ctx, Key::Questionmark, Modifiers::SHIFT) {
+            self.settings_tab = SettingsTab::Shortcuts;
             self.open_settings();
         }
         if pressed(Modifiers::NONE, Key::F) && self.current.is_some() {
@@ -2716,11 +2742,15 @@ impl App {
     }
 
     fn cycle_repeat(&mut self) {
-        self.set_repeat(match self.repeat_mode() {
+        self.set_repeat(self.next_repeat_mode());
+    }
+
+    fn next_repeat_mode(&self) -> RepeatMode {
+        match self.repeat_mode() {
             RepeatMode::Off => RepeatMode::All,
             RepeatMode::All => RepeatMode::One,
             RepeatMode::One => RepeatMode::Off,
-        });
+        }
     }
 
     /// The repeat mode (in a jam: the room's).
@@ -7069,6 +7099,22 @@ fn takes_undo(ctx: &egui::Context) -> bool {
             let egui::Event::Key { key: egui::Key::Z, pressed: true, repeat, modifiers, .. } = event else { return true };
             is_pressed |= modifiers.command && !modifiers.shift && !repeat;
             !modifiers.command
+        });
+    });
+    is_pressed
+}
+
+/// Not with `consume_key`: that counts a key that is held down, and ignores an extra Shift or Alt.
+fn takes_key(ctx: &egui::Context, key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    let mut is_pressed = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key { key: of, pressed: true, repeat, modifiers: held, .. } = event else { return true };
+            if *of != key || *held != modifiers {
+                return true;
+            }
+            is_pressed |= !repeat;
+            false
         });
     });
     is_pressed
