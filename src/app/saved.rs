@@ -506,7 +506,7 @@ mod tests {
             test.app.apply_pl_action(list.clone(), PlAction::Download(true));
             test.app.apply_pl_action(list.clone(), PlAction::Play);
             let asked = test.app.net.sent();
-            tell(&mut test, Ev::PlaylistTracks { uuid: list.uuid.clone(), tracks: (1..=3).map(song).collect(), stamp: None, whole: true, asked });
+            tell(&mut test, Ev::PlaylistTracks { uuid: list.uuid.clone(), tracks: (1..=3).map(song).collect(), stamp: None, whole: true, missing: Vec::new(), asked });
             assert!(test.app.downloads.collection(kind, &list.uuid).is_some(), "{}", list.uuid);
             assert_eq!(test.app.playing_from.as_deref(), Some(list.uuid.as_str()));
         }

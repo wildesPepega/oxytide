@@ -19,7 +19,7 @@ use crypto::{Key, Writer};
 use store::{Collection, Meta, Segments, Store};
 
 use crate::manifest::Source;
-use crate::model::{StreamInfo, Track};
+use crate::model::{Entry, StreamInfo, Track};
 
 /// Songs downloaded at the same time.
 const PARALLEL: usize = 2;
@@ -266,7 +266,7 @@ impl Downloads {
             missing.collect()
         };
         let next = || tracks.iter().chain(stay.iter().copied());
-        if c.tracks.iter().map(|t| t.id).eq(next().map(|t| t.id)) {
+        if c.tracks.iter().map(Entry::from).eq(next().map(Entry::from)) {
             return;
         }
         c.tracks = next().cloned().collect();
@@ -274,10 +274,10 @@ impl Downloads {
         self.plan();
     }
 
-    /// A removal made here: the `occurrence`-th entry of the song leaves the kept list at once.
-    pub fn take_out(&mut self, kind: &str, id: &str, track_id: u64, occurrence: usize) {
+    /// A removal made here: these entries leave the kept list at once.
+    pub fn take_out(&mut self, kind: &str, id: &str, entries: &[Entry]) {
         let Some(c) = self.collections.iter_mut().find(|c| c.kind == kind && c.id == id) else { return };
-        drop_entry(&mut c.tracks, track_id, occurrence);
+        drop_entries(&mut c.tracks, entries);
         self.store.save_collection(c);
         self.plan();
     }
@@ -582,11 +582,10 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
     Ok(())
 }
 
-/// Takes the `occurrence`-th entry of a song out of a list.
-pub fn drop_entry(tracks: &mut Vec<Track>, track_id: u64, occurrence: usize) {
-    if let Some((at, _)) = tracks.iter().enumerate().filter(|(_, track)| track.id == track_id).nth(occurrence) {
-        tracks.remove(at);
-    }
+/// Takes songs out of a list.
+pub fn drop_entries(tracks: &mut Vec<Track>, entries: &[Entry]) {
+    let gone: HashSet<&Entry> = entries.iter().collect();
+    tracks.retain(|track| !gone.contains(&Entry::from(track)) && !gone.contains(&Entry { track_id: track.id, item_id: None }));
 }
 
 fn gb(v: f32) -> u64 {

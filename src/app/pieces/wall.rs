@@ -224,6 +224,10 @@ impl App {
         self.wall.is_open && self.wall.kind == kind
     }
 
+    pub(in crate::app) fn has_wall(&self) -> bool {
+        self.wall.is_open
+    }
+
     pub fn close_wall(&mut self) {
         self.wall.is_open = false;
         self.move_wall();
@@ -2545,7 +2549,7 @@ mod tests {
     }
 
     fn answer(test: &mut TestApp, name: &str, songs: impl IntoIterator<Item = u64>) {
-        test.events.send(Ev::PlaylistTracks { uuid: name.into(), tracks: songs.into_iter().map(song).collect(), stamp: None, whole: true, asked: 0 }).unwrap();
+        test.events.send(Ev::PlaylistTracks { uuid: name.into(), tracks: songs.into_iter().map(song).collect(), stamp: None, whole: true, missing: Vec::new(), asked: 0 }).unwrap();
         test.frame(vec![]);
     }
 

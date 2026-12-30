@@ -112,6 +112,14 @@ impl Shrink {
         let end = (all - height).max(0.0);
         (offset > end).then_some(end)
     }
+
+    /// Where the scroll area starts when the page has grown by this much above its rows, so that these stay where they
+    /// are. At the top of a page that makes the rows of the drawing low when it is scrolled, nothing could hold them.
+    pub(super) fn after_growth(&self, id: Id, by: f32, height: f32) -> Option<f32> {
+        let (_, all, offset) = self.area.filter(|(area, ..)| *area == id)?;
+        let is_held = by < 0.0 || offset > DOWN || self.gives_up.is_none_or(|gives_up| gives_up <= 0.0);
+        (by != 0.0 && is_held).then(|| (offset + by).clamp(0.0, (all + by - height).max(0.0)))
+    }
 }
 
 impl App {

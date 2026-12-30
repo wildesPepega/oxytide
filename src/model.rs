@@ -1,7 +1,9 @@
 //! Data model shared between the TIDAL API client, the network worker and the UI.
 
+use std::sync::Arc;
+
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A single playable track.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -36,6 +38,75 @@ pub struct Track {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_none")]
     pub key_scale: Option<String>,
+    /// Only in a playlist.
+    #[serde(default, rename = "itemUuid", skip_serializing_if = "Option::is_none", serialize_with = "item_id", deserialize_with = "item_id_or_none")]
+    pub item_id: Option<ItemId>,
+    /// To the playlist, as TIDAL writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_none")]
+    pub date_added: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_video: bool,
+}
+
+/// TIDAL's name for one entry of a playlist. It stays the same when the entry is moved; an entry that is
+/// removed and put back has a new one.
+pub type ItemId = Arc<str>;
+
+/// A song of a playlist, which can be in there more than once. Without an `item_id`, which the liked songs
+/// do not have, it stands for the song wherever it is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Entry {
+    pub track_id: u64,
+    pub item_id: Option<ItemId>,
+}
+
+impl From<&Track> for Entry {
+    fn from(track: &Track) -> Self {
+        Self { track_id: track.id, item_id: track.item_id.clone() }
+    }
+}
+
+/// What goes into a playlist. TIDAL numbers songs and videos apart from each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Song {
+    pub id: u64,
+    pub is_video: bool,
+}
+
+impl From<&Track> for Song {
+    fn from(track: &Track) -> Self {
+        Self { id: track.id, is_video: track.is_video }
+    }
+}
+
+/// A song that was taken out of a playlist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemovedSong {
+    /// As it was called before.
+    pub entry: Entry,
+    pub is_video: bool,
+    pub date_added: Option<String>,
+}
+
+impl From<&Track> for RemovedSong {
+    fn from(track: &Track) -> Self {
+        Self { entry: track.into(), is_video: track.is_video, date_added: track.date_added.clone() }
+    }
+}
+
+/// Songs that go back into a playlist together. `None`: to the end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PutBack {
+    pub before: Option<Entry>,
+    pub songs: Vec<RemovedSong>,
+}
+
+fn item_id<S: Serializer>(id: &Option<ItemId>, to: S) -> Result<S::Ok, S::Error> {
+    id.as_deref().serialize(to)
+}
+
+fn item_id_or_none<'de, D: Deserializer<'de>>(from: D) -> Result<Option<ItemId>, D::Error> {
+    Ok(or_none::<D, String>(from)?.map(ItemId::from))
 }
 
 /// A value of another kind than expected is as good as none: it must not cost the track.
@@ -442,9 +513,25 @@ pub fn format_duration(secs: f64) -> String {
     format!("{m}:{s:02}")
 }
 
+/// How long a whole list lasts, in minutes and never none.
+pub fn total_length(seconds: u64) -> String {
+    let minutes = ((seconds + 30) / 60).max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_length_of_a_list_is_told_in_minutes() {
+        let told = [(0, "1 min"), (29, "1 min"), (90, "2 min"), (3569, "59 min"), (3570, "1 h"), (3600, "1 h"), (6720, "1 h 52 min"), (93_900, "26 h 5 min")];
+        assert_eq!(told.map(|(seconds, _)| total_length(seconds)), told.map(|(_, told)| told));
+    }
 
     #[test]
     fn builds_the_url_from_the_video_id() {
@@ -539,6 +626,18 @@ mod track_tests {
         assert_eq!((track.bpm, track.key.as_deref(), track.key_scale.as_deref()), (Some(111.0), Some("D"), Some("MAJOR")));
         let back: Track = serde_json::from_str(&serde_json::to_string(&track).unwrap()).unwrap();
         assert_eq!((back.bpm, back.key.as_deref(), back.key_scale.as_deref()), (Some(111.0), Some("D"), Some("MAJOR")));
+    }
+
+    #[test]
+    fn what_an_entry_of_a_playlist_has_is_read_and_kept() {
+        let track: Track = serde_json::from_str(r#"{"id":1,"itemUuid":"e1","dateAdded":"2026-12-01T00:00:00.059+0000","isVideo":true}"#).unwrap();
+        let back: Track = serde_json::from_str(&serde_json::to_string(&track).unwrap()).unwrap();
+        for track in [track, back] {
+            let entry = Entry { track_id: 1, item_id: Some("e1".into()) };
+            assert_eq!(RemovedSong::from(&track), RemovedSong { entry, is_video: true, date_added: Some("2026-12-01T00:00:00.059+0000".into()) });
+        }
+        let odd: Track = serde_json::from_str(r#"{"id":1,"itemUuid":7,"dateAdded":8}"#).unwrap();
+        assert_eq!((odd.item_id, odd.date_added), (None, None));
     }
 
     #[test]

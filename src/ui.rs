@@ -830,20 +830,31 @@ pub fn action_button(ui: &mut Ui, icon: &str, label: &str, primary: bool) -> Res
 }
 
 pub fn action_button_with(ui: &mut Ui, sense: Sense, icon: &str, label: &str, primary: bool) -> Response {
-    paint_action_button(ui, sense, icon, label, primary, primary)
+    paint_action_button(ui, None, sense, icon, label, primary, primary)
 }
 
 /// An [`action_button`] for something that is on or off, which its icon shows.
 pub fn toggle_button(ui: &mut Ui, icon: &str, label: &str, is_on: bool) -> Response {
-    paint_action_button(ui, Sense::click(), icon, label, false, is_on)
+    paint_action_button(ui, None, Sense::click(), icon, label, false, is_on)
 }
 
-fn paint_action_button(ui: &mut Ui, sense: Sense, icon: &str, label: &str, primary: bool, is_filled: bool) -> Response {
+/// A [`toggle_button`] that stays the same one whatever is drawn before it.
+pub fn toggle_button_with_id(ui: &mut Ui, id: egui::Id, icon: &str, label: &str, is_on: bool) -> Response {
+    paint_action_button(ui, Some(id), Sense::click(), icon, label, false, is_on)
+}
+
+fn paint_action_button(ui: &mut Ui, id: Option<egui::Id>, sense: Sense, icon: &str, label: &str, primary: bool, is_filled: bool) -> Response {
     let l = look();
     let icon_w = if icon.is_empty() { 0.0 } else { 24.0 };
     let room = ui.max_rect().width() - icon_w - 32.0;
     let size = action_button_in(ui, icon, label, ui.max_rect().width());
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (_, rect) = ui.allocate_space(size);
+            (rect, ui.interact(rect, id, sense))
+        }
+        None => ui.allocate_exact_size(size, sense),
+    };
     let enabled = ui.is_enabled();
     if enabled {
         pointer_on_hover(&resp);

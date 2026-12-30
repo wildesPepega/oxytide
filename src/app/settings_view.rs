@@ -1226,7 +1226,7 @@ impl App {
             self.start_update_install();
         }
         if restart {
-            update::start_new_instance();
+            self.successor = Some(Box::new(update::start_new_instance));
             self.quitting = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1269,7 +1269,7 @@ fn shortcuts_page(ui: &mut Ui) {
     page_header(ui, "Keyboard shortcuts", "They work anywhere in the window, except while you type in a field.");
     // arrows come from the icon font; the text font has none
     let (l, r, u, d) = (icons::ARROW_LEFT, icons::ARROW_RIGHT, icons::ARROW_UP, icons::ARROW_DOWN);
-    let groups: [(&str, Vec<(String, &str)>); 2] = [
+    let groups: [(&str, Vec<(String, &str)>); 3] = [
         (
             "Playback",
             vec![
@@ -1279,7 +1279,15 @@ fn shortcuts_page(ui: &mut Ui) {
                 (format!("{u} / {d}"), "Volume up / down"),
                 ("M".to_string(), "Mute"),
                 ("W".to_string(), "LRCLIB lyrics for this song on / off"),
-                ("Ctrl+Z".to_string(), "Undo a change of the queue"),
+                ("Ctrl+Z".to_string(), "Undo a change of the queue or of a playlist"),
+            ],
+        ),
+        (
+            "Songs of a list",
+            vec![
+                ("Ctrl+Click".to_string(), "Select a song"),
+                ("Shift+Click".to_string(), "Select the songs up to this one"),
+                ("Ctrl+A".to_string(), "Select all songs shown"),
             ],
         ),
         (
@@ -1288,7 +1296,7 @@ fn shortcuts_page(ui: &mut Ui) {
                 ("Ctrl+F / /".to_string(), "Search"),
                 ("Ctrl+,".to_string(), "Settings"),
                 ("F".to_string(), "Open or leave the full-screen player"),
-                ("Esc".to_string(), "Close what is on top"),
+                ("Esc".to_string(), "Close what is on top, or end the selection of songs"),
             ],
         ),
     ];

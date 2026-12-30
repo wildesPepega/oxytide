@@ -322,9 +322,12 @@ impl App {
             .into_iter()
             .map(|mut t| {
                 state.counter += 1;
-                // the stream address is the own account's business
+                // the stream address and the place in a playlist are the own account's business
                 t.url = None;
+                t.item_id = None;
+                t.date_added = None;
                 // a jam has no transitions, and its wire format stays as it is
+                t.is_video = false;
                 t.bpm = None;
                 t.key = None;
                 t.key_scale = None;
@@ -1366,9 +1369,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn tempo_and_key_do_not_travel_into_a_jam() {
+    fn tempo_key_and_the_place_in_a_playlist_do_not_travel_into_a_jam() {
         let (mut test, mut ops) = in_jam(3);
-        let known = Track { bpm: Some(111.0), key: Some("D".into()), key_scale: Some("MAJOR".into()), ..song(9) };
+        let known = Track { bpm: Some(111.0), key: Some("D".into()), key_scale: Some("MAJOR".into()), item_id: Some("e1".into()), date_added: Some("2026-12-01".into()), is_video: true, ..song(9) };
         test.app.jam_insert(vec![known], false);
         let asked = ops();
         let [Op::Add { entries, .. }] = &asked[..] else { panic!("{asked:?}") };
@@ -1402,7 +1405,7 @@ pub(super) mod tests {
             test.app.with_tracks_of(evening(), PlAction::Play);
             step(&mut test);
             ops();
-            test.events.send(Ev::PlaylistTracks { uuid: "Evening".into(), tracks: vec![song(11)], stamp: None, whole: true, asked: 0 }).unwrap();
+            test.events.send(Ev::PlaylistTracks { uuid: "Evening".into(), tracks: vec![song(11)], stamp: None, whole: true, missing: Vec::new(), asked: 0 }).unwrap();
             test.app.handle_net_events();
             assert_eq!(ops().is_empty(), is_other, "{what}");
         }

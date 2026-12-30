@@ -1,14 +1,18 @@
 //! TIDAL API client.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::{Album, Artist, CreditGroup, LikedStamp, Lyrics, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults, StreamInfo, Track};
+use crate::model::{
+    Album, Artist, CreditGroup, Entry, ItemId, LikedStamp, Lyrics, Playlist, PlaylistCreator, PutBack, Saved, SavedKind, SearchResults, Song, StreamInfo, Track,
+};
+use crate::own_changes::OwnChanges;
 
 const AUTH_URL: &str = "https://auth.tidal.com/v1/oauth2";
 const API_URL: &str = "https://api.tidal.com/v1";
@@ -145,6 +149,31 @@ pub fn refusal(error: &anyhow::Error) -> Option<u16> {
     error.chain().find_map(|e| e.downcast_ref::<Refused>()).map(|refused| refused.0)
 }
 
+/// TIDAL answered a change with this status, one that says it has made none of it.
+#[derive(Debug, thiserror::Error)]
+#[error("TIDAL does not make this change")]
+struct Declined(u16);
+
+/// TIDAL also answers 400 if an entry that the change names is gone.
+fn is_invalid(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Declined>().is_some_and(|declined| declined.0 == 400)
+}
+
+/// Whether it is certain that nothing came of the request that ended with this error.
+fn is_unmade(error: &anyhow::Error) -> bool {
+    // (the last two: the sign-in had run out, and was not renewed)
+    error.is::<Declined>() || error.is::<ChangedElsewhere>() || error.is::<Nameless>() || is_session_expired(error) || refusal(error).is_some()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The playlist was changed elsewhere")]
+struct ChangedElsewhere;
+
+/// An entry has no id: its list is from the cache of an older version.
+#[derive(Debug, thiserror::Error)]
+#[error("The playlist is still loading, try again in a moment")]
+struct Nameless;
+
 /// Another device of the account plays now (see `streaming_right`), whatever song was asked for.
 #[derive(Debug, thiserror::Error)]
 #[error("TIDAL is playing on another device")]
@@ -181,6 +210,7 @@ pub struct TidalClient {
     on_tokens: Option<TokenSink>,
     /// How far TIDAL's clock is ahead of this computer's (ms).
     clock_ahead: Arc<AtomicI64>,
+    pub own_changes: Arc<OwnChanges>,
     /// Stands in for every host of TIDAL.
     #[cfg(test)]
     server: Option<String>,
@@ -198,6 +228,7 @@ impl TidalClient {
             max_quality: Arc::new(AtomicUsize::new(0)),
             on_tokens: None,
             clock_ahead: Arc::default(),
+            own_changes: Arc::default(),
             #[cfg(test)]
             server: None,
         })
@@ -255,6 +286,7 @@ impl TidalClient {
         if let Ok(mut auth) = self.auth.write() {
             *auth = Auth::default();
         }
+        self.own_changes.clear();
         self.user_id = None;
     }
 
@@ -537,6 +569,9 @@ impl TidalClient {
                 self.renew(&token).await?;
                 continue;
             }
+            if status == reqwest::StatusCode::PRECONDITION_FAILED && etag.is_some() {
+                return Err(ChangedElsewhere.into());
+            }
             if !status.is_success() {
                 return Err(anyhow!("HTTP {status}: {}", truncate(&body, 200)));
             }
@@ -567,13 +602,8 @@ impl TidalClient {
         Ok(())
     }
 
-    /// The playlist's `ETag`, which TIDAL requires for every edit.
+    /// The playlist's `ETag`, which TIDAL requires to rename or delete it.
     async fn playlist_etag(&mut self, uuid: &str) -> Result<String> {
-        Ok(self.playlist_state(uuid).await?.0)
-    }
-
-    /// The playlist's `ETag` and how many entries it has (songs and videos), read together.
-    async fn playlist_state(&mut self, uuid: &str) -> Result<(String, Option<usize>)> {
         let cc = self.country_code.clone();
         let mut refreshed = false;
         loop {
@@ -593,29 +623,32 @@ impl TidalClient {
             if !resp.status().is_success() {
                 return Err(anyhow!("Could not read playlist ({})", resp.status()));
             }
-            let etag = resp
+            return resp
                 .headers()
                 .get("etag")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
-                .ok_or_else(|| anyhow!("no ETag from TIDAL"))?;
-            let entries = resp.json::<Value>().await.ok().as_ref().and_then(entry_count);
-            return Ok((etag, entries));
+                .ok_or_else(|| anyhow!("no ETag from TIDAL"));
         }
     }
 
     /// Change a playlist's title and description.
     pub async fn update_playlist(&mut self, uuid: &str, title: &str, description: &str) -> Result<()> {
-        let cc = self.country_code.clone();
-        let etag = self.playlist_etag(uuid).await?;
-        self.write(
-            reqwest::Method::POST,
-            &format!("{API_URL}/playlists/{uuid}?countryCode={cc}"),
-            &[("title", title), ("description", description)],
-            Some(&etag),
-        )
-        .await?;
-        Ok(())
+        self.write_playlist(reqwest::Method::POST, uuid, &[("title", title), ("description", description)]).await
+    }
+
+    /// A change of a playlist itself, not of its songs.
+    async fn write_playlist(&mut self, method: reqwest::Method, uuid: &str, form: &[(&str, &str)]) -> Result<()> {
+        let url = format!("{API_URL}/playlists/{uuid}?countryCode={}", self.country_code);
+        let mut is_second = false;
+        loop {
+            let etag = self.playlist_etag(uuid).await?;
+            match self.write(method.clone(), &url, form, Some(&etag)).await {
+                // TIDAL can show an old tag right after a change
+                Err(e) if !is_second && e.is::<ChangedElsewhere>() => is_second = true,
+                result => return result.map(|_| ()),
+            }
+        }
     }
 
     /// One JSON:API request to TIDAL's `OpenAPI` (artworks and relationships).
@@ -641,7 +674,13 @@ impl TidalClient {
                 continue;
             }
             if !status.is_success() {
-                return Err(anyhow!("HTTP {status} for {path}: {}", truncate(&text, 300)));
+                log::debug!("{method} {path}: {status}");
+                let answer: Value = serde_json::from_str(&text).unwrap_or_default();
+                let detail = answer.pointer("/errors/0/detail").and_then(Value::as_str).filter(|detail| !detail.is_empty());
+                let message = format!("HTTP {status}: {}", truncate(detail.unwrap_or(&text), 300));
+                // a 408 can also come from something in between that has passed the request on
+                let is_declined = status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT;
+                return Err(if is_declined { anyhow::Error::new(Declined(status.as_u16())).context(message) } else { anyhow!(message) });
             }
             // 204 answers have no body
             return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
@@ -733,16 +772,7 @@ impl TidalClient {
     }
 
     pub async fn delete_playlist(&mut self, uuid: &str) -> Result<()> {
-        let cc = self.country_code.clone();
-        let etag = self.playlist_etag(uuid).await?;
-        self.write(
-            reqwest::Method::DELETE,
-            &format!("{API_URL}/playlists/{uuid}?countryCode={cc}"),
-            &[],
-            Some(&etag),
-        )
-        .await?;
-        Ok(())
+        self.write_playlist(reqwest::Method::DELETE, uuid, &[]).await
     }
 
     /// Create an empty playlist and return its uuid.
@@ -763,86 +793,178 @@ impl TidalClient {
             .ok_or_else(|| anyhow!("TIDAL returned no playlist ID"))
     }
 
-    /// Append many tracks to a playlist, in order. `added` counts those TIDAL has taken.
-    pub async fn add_tracks(&mut self, uuid: &str, track_ids: &[u64], added: &mut usize) -> Result<()> {
-        let cc = self.country_code.clone();
-        for chunk in track_ids.chunks(50) {
-            let etag = self.playlist_etag(uuid).await?;
-            let ids = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-            self.write(
-                reqwest::Method::POST,
-                &format!("{API_URL}/playlists/{uuid}/items?countryCode={cc}"),
-                &[("trackIds", &ids), ("onDupes", "SKIP"), ("toIndex", &added.to_string())],
-                Some(&etag),
-            )
-            .await?;
-            *added += chunk.len();
+    /// Append songs to one of the user's playlists, in order, without those that are in it already.
+    /// `done` also counts what went up before a failure.
+    pub async fn add_songs(&mut self, uuid: &str, songs: &[Song], done: &mut Added) -> Result<()> {
+        // TIDAL takes a song twice that is in one request twice
+        let mut seen = HashSet::new();
+        let songs: Vec<Song> = songs.iter().copied().filter(|song| seen.insert(*song)).collect();
+        done.asked += songs.len();
+        let result = async {
+            for part in songs.chunks(AT_ONCE) {
+                let data: Vec<Value> = part.iter().map(|song| resource(song.id, song.is_video, Value::Null)).collect();
+                let new: Vec<ItemId> = self.insert(uuid, &data, "SKIP", None, done).await?.into_iter().flatten().collect();
+                if !new.is_empty() {
+                    self.own_changes.note(uuid, &[], |known| known.add(&new, None));
+                }
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        self.or_failed(uuid, result)
     }
 
-    /// Append a track to one of the user's playlists. Returns false if it was
-    /// already in there.
-    pub async fn add_to_playlist(&mut self, uuid: &str, track_id: u64) -> Result<bool> {
-        let cc = self.country_code.clone();
-        let (etag, entries) = self.playlist_state(uuid).await?;
-        let end = match entries {
-            Some(n) => n,
-            // the playlist did not say: its list of entries does
-            None => self
-                .get_value(&format!("{API_URL}/playlists/{uuid}/items"), &[("countryCode", &cc), ("limit", "1")])
-                .await?
-                .get("totalNumberOfItems")
-                .and_then(Value::as_u64)
-                .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
-        };
-        // at the end, after the songs already in there (TIDAL puts it where `toIndex` says)
-        let body = self
-            .write(
-                reqwest::Method::POST,
-                &format!("{API_URL}/playlists/{uuid}/items?countryCode={cc}"),
-                &[
-                    ("trackIds", &track_id.to_string()),
-                    ("onDupes", "SKIP"),
-                    ("toIndex", &end.to_string()),
-                ],
-                Some(&etag),
-            )
-            .await?;
-        let added = serde_json::from_str::<Value>(&body)
-            .ok()
-            .and_then(|v| v.get("addedItemIds").and_then(Value::as_array).map(|a| !a.is_empty()))
-            .unwrap_or(true);
-        Ok(added)
+    /// Take songs out of one of the user's playlists. TIDAL does not say which of them were gone already.
+    /// `order`, here and below: the playlist as the page had it before the change, or nothing. `removed` also counts
+    /// those before a failure.
+    pub async fn remove_entries(&mut self, uuid: &str, entries: &[Entry], order: &[ItemId], removed: &mut usize) -> Result<()> {
+        let result = async {
+            let ids = self.item_ids(uuid, entries)?;
+            for (part, ids) in entries.chunks(AT_ONCE).zip(ids.chunks(AT_ONCE)) {
+                let answer = self.change_items(reqwest::Method::DELETE, uuid, &named(part, ids), serde_json::Map::new(), None).await;
+                if answer.as_ref().is_err_and(|e| !is_unmade(e)) {
+                    self.own_changes.may_be_gone(uuid, ids);
+                }
+                answer?;
+                *removed += part.len();
+                self.own_changes.note(uuid, order, |known| known.remove(ids));
+            }
+            Ok(())
+        }
+        .await;
+        self.or_failed(uuid, result)
     }
 
-    /// Take a track out of one of the user's playlists. The same track can be in there more
-    /// than once: `occurrence` says which of them (0 = the first). Returns false if it was not
-    /// in there (any more).
-    pub async fn remove_from_playlist(&mut self, uuid: &str, track_id: u64, occurrence: usize) -> Result<bool> {
-        let cc = self.country_code.clone();
-        // the tag first: should the playlist change meanwhile, TIDAL refuses the removal
-        let etag = self.playlist_etag(uuid).await?;
-        let mut seen = 0usize;
-        let mut offset = 0usize;
-        let index = loop {
-            let offset_s = offset.to_string();
-            let value = self
-                .get_value(&format!("{API_URL}/playlists/{uuid}/items"), &[("countryCode", &cc), ("limit", "100"), ("offset", &offset_s)])
-                .await?;
-            let items = value.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-            if let Some(k) = find_item(&items, track_id, occurrence, &mut seen) {
-                break offset + k;
+    /// Move songs of one of the user's playlists together, in the order given, before another one (`None`: to the end).
+    pub async fn move_entries(&mut self, uuid: &str, entries: &[Entry], before: Option<&Entry>, order: &[ItemId], moved: &mut usize) -> Result<()> {
+        let result = async {
+            let ids = self.item_ids(uuid, entries)?;
+            let before = before.map(|entry| self.item_id(uuid, entry)).transpose()?;
+            for (part, ids) in entries.chunks(MOVED_AT_ONCE).zip(ids.chunks(MOVED_AT_ONCE)) {
+                let answer = self.change_items(reqwest::Method::PATCH, uuid, &named(part, ids), serde_json::Map::new(), before.as_ref()).await;
+                answer.map_err(|e| if is_invalid(&e) { ChangedElsewhere.into() } else { e })?;
+                *moved += part.len();
+                self.own_changes.note(uuid, order, |known| known.shift(ids, before.as_ref()));
             }
-            let total = value.get("totalNumberOfItems").and_then(Value::as_u64).unwrap_or(0);
-            offset += items.len();
-            if items.is_empty() || offset as u64 >= total {
-                return Ok(false);
+            Ok(())
+        }
+        .await;
+        self.or_failed(uuid, result)
+    }
+
+    /// Put songs that were taken out of a playlist back where they were, or at the end if the song behind them is gone.
+    /// The first run is the one nearest to the top. `new_ids`: each old id of what is back, with its new one.
+    pub async fn put_back(&mut self, uuid: &str, runs: &[PutBack], order: &[ItemId], done: &mut Added, new_ids: &mut Vec<(ItemId, ItemId)>) -> Result<()> {
+        done.asked += runs.iter().map(|run| run.songs.len()).sum::<usize>();
+        let result = async {
+            for entry in runs.iter().flat_map(|run| run.before.iter().chain(run.songs.iter().map(|song| &song.entry))) {
+                self.item_id(uuid, entry)?;
             }
+            // what is now where a song was: the song itself, or what follows it if it is gone (`None`: the end)
+            let mut now: HashMap<ItemId, Option<ItemId>> = HashMap::new();
+            // the first of the songs that had to go to the end
+            let mut end: Option<ItemId> = None;
+            // a run can go before a song of the one after it
+            for run in runs.iter().rev() {
+                let mut target = match &run.before {
+                    Some(entry) => match entry.item_id.as_ref().and_then(|id| now.get(id)) {
+                        Some(now) => now.clone(),
+                        None => Some(self.item_id(uuid, entry)?),
+                    },
+                    None => None,
+                };
+                let mut before = target.clone().or_else(|| end.clone());
+                let mut back = Vec::with_capacity(run.songs.len());
+                let mut first_at_end = None;
+                for part in run.songs.chunks(AT_ONCE) {
+                    let added = |date: &Option<String>| date.as_deref().and_then(rfc3339).map_or(Value::Null, |date| serde_json::json!({ "addedAt": date }));
+                    let data: Vec<Value> = part.iter().map(|song| resource(song.entry.track_id, song.is_video, added(&song.date_added))).collect();
+                    let mut answer = self.insert(uuid, &data, "ADD", before.as_ref(), done).await;
+                    if target.is_some() && answer.as_ref().is_err_and(is_invalid) {
+                        target = None;
+                        before.clone_from(&end);
+                        answer = self.insert(uuid, &data, "ADD", before.as_ref(), done).await;
+                    }
+                    let answer = answer?;
+                    let old: Vec<ItemId> = part.iter().filter_map(|song| song.entry.item_id.clone()).collect();
+                    let new: Vec<ItemId> = answer.iter().flatten().cloned().collect();
+                    let pairs: Vec<(ItemId, ItemId)> = old.iter().zip(&answer).filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect();
+                    self.own_changes.note(uuid, order, |known| {
+                        known.remove(&old);
+                        known.add(&new, before.as_ref());
+                        for (old, new) in &pairs {
+                            known.rename(old.clone(), new.clone());
+                        }
+                    });
+                    if target.is_none() && first_at_end.is_none() {
+                        first_at_end = new.first().cloned();
+                    }
+                    new_ids.extend(pairs);
+                    back.extend(old.into_iter().zip(answer));
+                }
+                let mut next = before;
+                for (old, new) in back.into_iter().rev() {
+                    next = new.or(next);
+                    now.insert(old, next.clone());
+                }
+                end = first_at_end.or(end);
+            }
+            Ok(())
+        }
+        .await;
+        self.or_failed(uuid, result)
+    }
+
+    fn or_failed(&self, uuid: &str, result: Result<()>) -> Result<()> {
+        match &result {
+            Ok(()) => {}
+            Err(e) if is_unmade(e) => self.own_changes.refused(uuid),
+            Err(_) => self.own_changes.failed(uuid),
+        }
+        result
+    }
+
+    fn item_id(&self, uuid: &str, entry: &Entry) -> Result<ItemId> {
+        let id = entry.item_id.as_ref().ok_or(Nameless)?;
+        Ok(self.own_changes.newest(uuid, id))
+    }
+
+    fn item_ids(&self, uuid: &str, entries: &[Entry]) -> Result<Vec<ItemId>> {
+        entries.iter().map(|entry| self.item_id(uuid, entry)).collect()
+    }
+
+    /// Adds up to `AT_ONCE` songs before an entry (`None`: at the end). Gives the id of each one that TIDAL took.
+    async fn insert(&mut self, uuid: &str, data: &[Value], duplicates: &str, before: Option<&ItemId>, done: &mut Added) -> Result<Vec<Option<ItemId>>> {
+        let mut meta = serde_json::Map::new();
+        meta.insert("onDuplicates".into(), duplicates.into());
+        let answer = self.change_items(reqwest::Method::POST, uuid, data, meta, before).await?;
+        done.sent += data.len();
+        let Some(new) = answer["data"].as_array() else {
+            log::warn!("TIDAL does not say what it has added to a playlist");
+            self.own_changes.failed(uuid);
+            done.taken += data.len();
+            return Ok(vec![None; data.len()]);
         };
-        self.write(reqwest::Method::DELETE, &format!("{API_URL}/playlists/{uuid}/items/{index}?countryCode={cc}"), &[], Some(&etag))
-            .await?;
-        Ok(true)
+        let skipped = answer.pointer("/meta/skipped").and_then(Value::as_array);
+        done.gone += skipped.map_or(0, |skipped| skipped.iter().filter(|song| song["reason"] != "ALREADY_PRESENT").count());
+        done.taken += new.len();
+        let mut new = new.iter().peekable();
+        let id = |asked: &Value| {
+            let new = new.next_if(|new| new["id"] == asked["id"] && new["type"] == asked["type"])?;
+            new.pointer("/meta/itemId")?.as_str().map(ItemId::from)
+        };
+        Ok(data.iter().map(id).collect())
+    }
+
+    async fn change_items(&mut self, method: reqwest::Method, uuid: &str, data: &[Value], mut meta: serde_json::Map<String, Value>, before: Option<&ItemId>) -> Result<Value> {
+        if let Some(before) = before {
+            meta.insert("positionBefore".into(), (**before).into());
+        }
+        let mut body = serde_json::json!({ "data": data });
+        if !meta.is_empty() {
+            body["meta"] = meta.into();
+        }
+        self.openapi(method, &format!("/playlists/{uuid}/relationships/items"), Some(&body)).await
     }
 
     pub async fn session_info(&mut self) -> Result<(u64, String)> {
@@ -924,7 +1046,7 @@ impl TidalClient {
                 break;
             }
         }
-        Ok((Listing { tracks, whole: pages.is_whole() }, stamp.unwrap_or(LikedStamp { newest: None, total: 0 })))
+        Ok((Listing { tracks, whole: pages.is_whole(), missing: Vec::new() }, stamp.unwrap_or(LikedStamp { newest: None, total: 0 })))
     }
 
     pub async fn liked_stamp(&mut self, user_id: u64) -> Result<LikedStamp> {
@@ -1106,37 +1228,28 @@ impl TidalClient {
     }
 
     pub async fn playlist_tracks(&mut self, uuid: &str) -> Result<Listing> {
-        let cc = self.country_code.clone();
-        let mut tracks = Vec::new();
-        let mut pages = Pages::default();
-        let page = 100u32;
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut pause = Duration::from_millis(250);
+        let mut last = None;
         loop {
-            let offset_s = pages.sent.to_string();
-            let limit_s = page.to_string();
-            let value = self
-                .get_value(
-                    &format!("{API_URL}/playlists/{uuid}/items"),
-                    &[
-                        ("countryCode", &cc),
-                        ("limit", &limit_s),
-                        ("offset", &offset_s),
-                    ],
-                )
-                .await?;
-            let items = value
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .ok_or_else(|| anyhow!("no list in the answer"))?;
-            let total = value.get("totalNumberOfItems").and_then(Value::as_u64);
-            let before = tracks.len();
-            tracks.extend(items.iter().filter_map(parse_playlist_item));
-            pages.unread |= tracks.len() - before < items.len();
-            if pages.take(items.len(), total, page)? {
-                break;
+            let mut list = match (self.paged_tracks(&format!("{API_URL}/playlists/{uuid}/items"), true, usize::MAX).await, last) {
+                (Ok(list), _) => list,
+                (Err(_), Some(last)) => return Ok(last),
+                (Err(e), None) => return Err(e),
+            };
+            let missing;
+            (list.tracks, missing) = self.own_changes.fit(uuid, list.tracks);
+            let Some(missing) = missing else { return Ok(list) };
+            list.whole = false;
+            list.missing = missing;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(list);
             }
+            last = Some(list);
+            tokio::time::sleep(pause.min(left)).await;
+            pause *= 2;
         }
-        Ok(Listing { tracks, whole: pages.is_whole() })
     }
 
     /// Page through a track list endpoint. `wrapped` lists nest each track in `item`.
@@ -1170,7 +1283,7 @@ impl TidalClient {
                 break;
             }
         }
-        Ok(Listing { tracks, whole: pages.is_whole() })
+        Ok(Listing { tracks, whole: pages.is_whole(), missing: Vec::new() })
     }
 
     /// Tracks of any collection: playlists, `mix:<id>`, `album:<id>`, `artist:<id>`.
@@ -1718,6 +1831,8 @@ pub struct Listing {
     pub tracks: Vec<Track>,
     /// TIDAL sent as many entries as it says the list has, and each could be read.
     pub whole: bool,
+    /// Of a playlist changed here: the songs in it that TIDAL does not list, or not yet.
+    pub missing: Vec<ItemId>,
 }
 
 /// Counts what TIDAL sends of a list page by page, entries that cannot be shown included.
@@ -1788,25 +1903,48 @@ fn parse_playlist(value: &Value) -> Option<Playlist> {
     Some(playlist)
 }
 
-/// How many entries (songs and videos) a playlist has, from its description.
-fn entry_count(playlist: &Value) -> Option<usize> {
-    let count = |key: &str| playlist.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-    Some(count("numberOfTracks")? + count("numberOfVideos").unwrap_or(0))
+/// The most entries of a playlist that TIDAL adds or removes, and moves, in one request.
+const AT_ONCE: usize = 50;
+const MOVED_AT_ONCE: usize = 20;
+
+/// How far adding songs has come.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Added {
+    /// Each song counts once, unless it is put back.
+    pub asked: usize,
+    pub sent: usize,
+    /// Without those that were in the playlist already, and those that are gone.
+    pub taken: usize,
+    /// No longer on TIDAL.
+    pub gone: usize,
 }
 
-/// Where the `occurrence`-th entry of `track_id` stands in a page of playlist items, counting on
-/// from the `seen` ones in earlier pages (which this page's add to). Only entries that are shown
-/// as songs count, the same ones the app numbers.
-fn find_item(items: &[Value], track_id: u64, occurrence: usize, seen: &mut usize) -> Option<usize> {
-    for (k, entry) in items.iter().enumerate() {
-        if parse_playlist_item(entry).is_some_and(|t| t.id == track_id) {
-            if *seen == occurrence {
-                return Some(k);
-            }
-            *seen += 1;
-        }
+/// An entry of a playlist as TIDAL's `OpenAPI` names it.
+fn resource(id: u64, is_video: bool, meta: Value) -> Value {
+    let mut resource = serde_json::json!({ "id": id.to_string(), "type": if is_video { "videos" } else { "tracks" } });
+    if !meta.is_null() {
+        resource["meta"] = meta;
     }
-    None
+    resource
+}
+
+/// Entries to remove or to move. TIDAL takes videos as `tracks` here.
+fn named(entries: &[Entry], ids: &[ItemId]) -> Vec<Value> {
+    entries.iter().zip(ids).map(|(entry, id)| resource(entry.track_id, false, serde_json::json!({ "itemId": **id }))).collect()
+}
+
+/// The lists have `2026-12-01T00:00:00.059+0000`, and a request needs a colon in the offset.
+fn rfc3339(date: &str) -> Option<String> {
+    let (time, zone) = date.split_at_checked("2026-12-01T00:00:00".len())?;
+    let zone = zone.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let fraction = &date[time.len()..date.len() - zone.len()];
+    let zone = match *zone.as_bytes() {
+        [b'Z'] => "Z".to_string(),
+        [b'+' | b'-', _, _, b':', _, _] => zone.to_string(),
+        [b'+' | b'-', _, _, _, _] if zone.is_ascii() => format!("{}:{}", &zone[..3], &zone[3..]),
+        _ => return None,
+    };
+    Some(format!("{time}{fraction}{zone}"))
 }
 
 fn parse_playlist_item(entry: &Value) -> Option<Track> {
@@ -1823,6 +1961,7 @@ fn parse_playlist_item(entry: &Value) -> Option<Track> {
             .and_then(Value::as_str)
             .map(str::to_string);
     }
+    track.is_video = entry.get("type").and_then(Value::as_str) == Some("video");
     backfill_artist(&mut track);
     Some(track)
 }
@@ -1872,15 +2011,218 @@ pub mod test_server {
 
     /// `answer` makes status and body from the first line of a request; each has its own thread.
     pub fn serve(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (String, Seen) {
-        listen(answer, false)
+        listen(always_tagged(answer), false)
     }
 
     /// The same, but what is seen are the whole requests.
     pub fn serve_whole(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (String, Seen) {
-        listen(answer, true)
+        listen(always_tagged(answer), true)
     }
 
-    fn listen(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static, is_whole: bool) -> (String, Seen) {
+    /// `answer` is told the body, too.
+    pub fn serve_bodies(answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> (String, Seen) {
+        let answer = move |head: &str, body: &str| {
+            let (status, answer) = answer(head.lines().next().unwrap_or_default(), body);
+            (status, answer, 1)
+        };
+        listen(answer, false)
+    }
+
+    fn always_tagged(answer: impl Fn(&str) -> (u16, String)) -> impl Fn(&str, &str) -> Reply {
+        move |head, _| {
+            let (status, body) = answer(head.lines().next().unwrap_or_default());
+            (status, body, 1)
+        }
+    }
+
+    /// Status, body and `ETag`.
+    type Reply = (u16, String, u64);
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Item {
+        pub track: u64,
+        pub id: String,
+        pub added: String,
+    }
+
+    /// Numbers of videos start here in the playlist of the test server.
+    pub const VIDEOS: u64 = 1_000_000;
+
+    /// A playlist as TIDAL keeps it.
+    #[derive(Default)]
+    pub struct Kept {
+        pub items: Vec<Item>,
+        /// So many reads after a change still show the list that was shown before it.
+        pub lag: usize,
+        /// What the next reads show in place of the list, and how many of them.
+        pub old: (Vec<Item>, usize),
+        /// Songs TIDAL no longer has.
+        pub gone: Vec<u64>,
+        /// The `ETag`.
+        pub tag: u64,
+        made: usize,
+    }
+
+    impl Kept {
+        /// Puts new entries in before the one with the id `before`, or at the end.
+        pub fn add(&mut self, tracks: &[u64], before: Option<&str>) -> Vec<Item> {
+            let new = |track: &u64| {
+                self.made += 1;
+                Item { track: *track, id: format!("e{}", self.made), added: "2026-12-01T00:00:00.059+0000".into() }
+            };
+            let new: Vec<Item> = tracks.iter().map(new).collect();
+            let at = before.map_or(self.items.len(), |before| self.items.iter().position(|item| item.id == before).unwrap());
+            self.items.splice(at..at, new.iter().cloned());
+            new
+        }
+
+        /// A change here or elsewhere.
+        pub fn change<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+            if self.old.1 == 0 {
+                self.old.0.clone_from(&self.items);
+            }
+            self.old.1 = self.lag;
+            self.tag += 1000;
+            change(self)
+        }
+
+        pub fn tracks(&self) -> Vec<u64> {
+            self.items.iter().map(|item| item.track).collect()
+        }
+
+        fn read(&mut self) -> &[Item] {
+            if self.old.1 == 0 {
+                return &self.items;
+            }
+            self.old.1 -= 1;
+            &self.old.0
+        }
+    }
+
+    pub type Held = Arc<Mutex<Kept>>;
+
+    /// The playlist `p` of user 1 with these songs, whose entries are `e1`, `e2` and so on. `first` sees each request
+    /// before it is answered: it can change the playlist, or refuse with a status.
+    pub fn serve_playlist(tracks: &[u64], first: impl Fn(&str, &Held) -> Option<u16> + Send + Sync + 'static) -> (String, Seen, Held) {
+        let held = Held::default();
+        held.lock().unwrap().add(tracks, None);
+        let there = held.clone();
+        let (address, seen) = listen(
+            move |head, body| match first(head.lines().next().unwrap_or_default(), &there) {
+                Some(status) => (status, "{}".into(), there.lock().unwrap().tag),
+                None => playlist_answer(head, body, &mut there.lock().unwrap()),
+            },
+            true,
+        );
+        (address, seen, held)
+    }
+
+    fn playlist_answer(head: &str, body: &str, kept: &mut Kept) -> Reply {
+        let line = head.lines().next().unwrap_or_default();
+        let number = |name: &str| line.split(['?', '&', ' ']).find_map(|part| part.strip_prefix(name)?.strip_prefix('=')).unwrap().parse::<usize>().unwrap();
+        let mut words = line.split([' ', '?']);
+        let (method, path) = (words.next().unwrap(), words.next().unwrap());
+        let (status, body) = match (method, path) {
+            ("GET", "/v1/playlists/p") => (200, "{}".into()),
+            ("GET", "/v1/playlists/p/items") => {
+                let (offset, limit) = (number("offset"), number("limit"));
+                let entry = |item: &Item| {
+                    let song = serde_json::json!({ "id": item.track, "title": "t", "duration": 1, "itemUuid": item.id, "dateAdded": item.added });
+                    serde_json::json!({ "item": song, "type": if item.track < VIDEOS { "track" } else { "video" } })
+                };
+                let items = kept.read();
+                let page: Vec<_> = items.iter().skip(offset).take(limit).map(entry).collect();
+                (200, serde_json::json!({ "items": page, "totalNumberOfItems": items.len() }).to_string())
+            }
+            ("POST" | "DELETE", "/v1/playlists/p") if !head.contains(&format!("if-none-match: \"{}\"", kept.tag)) => (412, r#"{"status":412,"subStatus":7002}"#.into()),
+            ("POST" | "DELETE", "/v1/playlists/p") => {
+                kept.change(|_| {});
+                (200, "{}".into())
+            }
+            (_, "/v2/playlists/p/relationships/items") => change_items(method, &serde_json::from_str(body).unwrap(), kept).map_or((400, "{}".into()), |answer| (200, answer.to_string())),
+            ("POST", "/v1/users/1/playlists") => (200, r#"{"uuid":"p"}"#.into()),
+            ("GET", "/v1/users/1/playlists") => (200, r#"{"items":[],"totalNumberOfItems":0}"#.into()),
+            ("POST", "/v1/oauth2/token") => (200, r#"{"access_token":"new"}"#.into()),
+            _ => (404, "{}".into()),
+        };
+        (status, body, kept.tag)
+    }
+
+    /// `None`: 400, and nothing changes.
+    fn change_items(method: &str, body: &serde_json::Value, kept: &mut Kept) -> Option<serde_json::Value> {
+        let data = body["data"].as_array()?;
+        let before = body.pointer("/meta/positionBefore").map(|id| id.as_str().unwrap());
+        let is_there = |id: &str| kept.items.iter().any(|item| item.id == id);
+        // a date needs a colon in its offset
+        if data.iter().filter_map(|entry| entry.pointer("/meta/addedAt")).any(|date| !date.as_str().unwrap().ends_with("+00:00")) {
+            return None;
+        }
+        let most = if method == "PATCH" { 20 } else { 50 };
+        if data.is_empty() || data.len() > most || before.is_some_and(|before| !is_there(before)) {
+            return None;
+        }
+        let ids: Vec<&str> = data.iter().filter_map(|entry| entry.pointer("/meta/itemId")?.as_str()).collect();
+        if method == "POST" {
+            let is_skipping = body["meta"]["onDuplicates"] == "SKIP";
+            let there = kept.tracks();
+            let (mut added, mut skipped) = (Vec::new(), Vec::new());
+            kept.change(|kept| {
+                for entry in data {
+                    let track: u64 = entry["id"].as_str().unwrap().parse().unwrap();
+                    let is_of_its_kind = entry["type"] == if track < VIDEOS { "tracks" } else { "videos" };
+                    let reason = if kept.gone.contains(&track) || !is_of_its_kind {
+                        "NOT_FOUND"
+                    } else if is_skipping && there.contains(&track) {
+                        "ALREADY_PRESENT"
+                    } else {
+                        let mut new = kept.add(&[track], before).remove(0);
+                        if let Some(date) = entry.pointer("/meta/addedAt") {
+                            // as TIDAL shows it afterwards
+                            new.added = date.as_str().unwrap().replace("+00:00", "+0000");
+                            *kept.items.iter_mut().find(|item| item.id == new.id).unwrap() = new.clone();
+                        }
+                        added.push(serde_json::json!({ "id": entry["id"], "type": entry["type"], "meta": { "itemId": new.id } }));
+                        continue;
+                    };
+                    skipped.push(serde_json::json!({ "id": entry["id"], "type": entry["type"], "reason": reason }));
+                }
+            });
+            return Some(serde_json::json!({ "data": added, "meta": { "skipped": skipped } }));
+        }
+        if ids.len() < data.len() || method == "PATCH" && !ids.iter().all(|id| is_there(id)) {
+            return None;
+        }
+        kept.change(|kept| {
+            let find = |id: &&str| kept.items.iter().find(|item| item.id == **id).cloned();
+            let taken: Vec<Item> = ids.iter().filter_map(find).collect();
+            kept.items.retain(|item| !taken.contains(item));
+            if method == "PATCH" {
+                let at = before.map_or(kept.items.len(), |before| kept.items.iter().position(|item| item.id == before).unwrap());
+                kept.items.splice(at..at, taken);
+            }
+        });
+        Some(serde_json::Value::Null)
+    }
+
+    /// The requests that change what is in the playlist, as `DELETE e3` or `POST 1,2 SKIP before e4`.
+    pub fn writes(seen: &Seen) -> Vec<String> {
+        let short = |request: &String| {
+            let (head, body) = request.split_once("\r\n\r\n").unwrap();
+            if !head.contains(" /v2/playlists/p/relationships/items?") {
+                return None;
+            }
+            let method = head.split(' ').next().unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let name = |entry: &serde_json::Value| entry.pointer("/meta/itemId").unwrap_or(&entry["id"]).as_str().unwrap().to_string();
+            let names: Vec<String> = body["data"].as_array().unwrap().iter().map(name).collect();
+            let mode = body.pointer("/meta/onDuplicates").map(|mode| format!(" {}", mode.as_str().unwrap())).unwrap_or_default();
+            let before = body.pointer("/meta/positionBefore").map(|id| format!(" before {}", id.as_str().unwrap())).unwrap_or_default();
+            Some(format!("{method} {}{mode}{before}", names.join(",")))
+        };
+        seen.lock().unwrap().iter().filter_map(short).collect()
+    }
+
+    fn listen(answer: impl Fn(&str, &str) -> Reply + Send + Sync + 'static, is_whole: bool) -> (String, Seen) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let (seen, answer) = (Seen::default(), Arc::new(answer));
@@ -1895,15 +2237,21 @@ pub mod test_server {
                     while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
                         request.push(byte[0]);
                     }
+                    // (whoever asks can be gone before it has said all)
+                    if !request.ends_with(b"\r\n\r\n") {
+                        return;
+                    }
                     let request = String::from_utf8_lossy(&request).into_owned();
                     let length = request.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse::<usize>().ok());
                     let mut form = vec![0; length.unwrap_or(0)];
-                    let _ = stream.read_exact(&mut form);
-                    let line = request.lines().next().unwrap_or_default().to_string();
-                    let seen = if is_whole { request + &String::from_utf8_lossy(&form) } else { line.clone() };
+                    if stream.read_exact(&mut form).is_err() {
+                        return;
+                    }
+                    let form = String::from_utf8_lossy(&form).into_owned();
+                    let seen = if is_whole { format!("{request}{form}") } else { request.lines().next().unwrap_or_default().to_string() };
                     requests.lock().unwrap().push(seen);
-                    let (status, body) = answer(&line);
-                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nETag: \"1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let (status, body, tag) = answer(&request, &form);
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nETag: \"{tag}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 });
             }
         });
@@ -1969,7 +2317,7 @@ mod waveform_tests {
             let _ = client.device_authorization().await;
             let _ = client.poll_device_token("d").await;
             let _ = client.set_liked(7, true).await;
-            let _ = client.playlist_state("u").await;
+            let _ = client.playlist_etag("u").await;
             let _ = client.openapi(reqwest::Method::GET, "/artworks/a", None).await;
         });
         let asked: Vec<String> = seen.lock().unwrap()[1..].iter().map(|line| line.split([' ', '?']).take(2).collect::<Vec<_>>().join(" ")).collect();
@@ -2226,6 +2574,528 @@ mod saved_tests {
 }
 
 #[cfg(test)]
+mod playlist_tests {
+    use super::test_server::{client, serve_playlist, writes, Held, Seen, VIDEOS};
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    fn nothing_first(_: &str, _: &Held) -> Option<u16> {
+        None
+    }
+
+    fn is_change(line: &str) -> bool {
+        !line.starts_with("GET ") && line.contains("/v2/")
+    }
+
+    fn songs(ids: impl IntoIterator<Item = u64>) -> Vec<Song> {
+        ids.into_iter().map(|id| Song { id, is_video: id >= VIDEOS }).collect()
+    }
+
+    fn entry(name: &str) -> Entry {
+        Entry { track_id: 0, item_id: Some(name.into()) }
+    }
+
+    fn ids(tracks: &[Track]) -> Vec<ItemId> {
+        tracks.iter().filter_map(|track| track.item_id.clone()).collect()
+    }
+
+    fn there(held: &Held) -> Vec<String> {
+        held.lock().unwrap().items.iter().map(|item| item.id.clone()).collect()
+    }
+
+    fn tracks_there(held: &Held) -> Vec<u64> {
+        held.lock().unwrap().tracks()
+    }
+
+    fn page(client: &mut TidalClient) -> Vec<Track> {
+        wait(client.collection_tracks("p")).unwrap().tracks
+    }
+
+    /// The ids on the page and whether it is whole.
+    fn read(client: &mut TidalClient) -> (Vec<String>, bool) {
+        let list = wait(client.collection_tracks("p")).unwrap();
+        (ids(&list.tracks).iter().map(ToString::to_string).collect(), list.whole)
+    }
+
+    fn list_reads(seen: &Seen) -> usize {
+        seen.lock().unwrap().iter().filter(|request| request.starts_with("GET /v1/playlists/p/items")).count()
+    }
+
+    /// Takes the songs at these places off the page. How they go back is told as `App` tells it.
+    fn take_out(page: &mut Vec<Track>, places: &[usize]) -> (Vec<Entry>, Vec<PutBack>) {
+        let (mut entries, mut runs, mut left) = (Vec::new(), Vec::new(), Vec::new());
+        let mut run: Vec<crate::model::RemovedSong> = Vec::new();
+        for (place, track) in std::mem::take(page).into_iter().enumerate() {
+            if places.contains(&place) {
+                entries.push(Entry::from(&track));
+                run.push((&track).into());
+                continue;
+            }
+            if !run.is_empty() {
+                runs.push(PutBack { before: Some((&track).into()), songs: std::mem::take(&mut run) });
+            }
+            left.push(track);
+        }
+        if !run.is_empty() {
+            runs.push(PutBack { before: None, songs: run });
+        }
+        *page = left;
+        (entries, runs)
+    }
+
+    #[test]
+    fn a_stuck_list_never_changes_another_song() {
+        let mut seed = 7_u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        // (with copies)
+        let start: Vec<u64> = (0..40).map(|n| n % 11).collect();
+        let (address, seen, held) = serve_playlist(&start, nothing_first);
+        let mut client = client(&address);
+        let mut shown = page(&mut client);
+        held.lock().unwrap().lag = usize::MAX;
+        let mut undo: Option<(Vec<Track>, Vec<PutBack>)> = None;
+        for step in 0..150 {
+            let known = ids(&shown);
+            match (below(3), undo.take()) {
+                // the page keeps the old ids until it is read again
+                (0, Some((before, runs))) => {
+                    wait(client.put_back("p", &runs, &known, &mut Added::default(), &mut Vec::new())).unwrap();
+                    shown = before;
+                }
+                (1, _) if shown.len() > 10 => {
+                    let before = shown.clone();
+                    let places: Vec<usize> = (0..1 + below(6)).map(|_| below(before.len())).collect();
+                    let (entries, runs) = take_out(&mut shown, &places);
+                    wait(client.remove_entries("p", &entries, &known, &mut 0)).unwrap();
+                    undo = Some((before, runs));
+                }
+                _ => {
+                    let song = shown.remove(below(shown.len()));
+                    let to = below(shown.len() + 1);
+                    let before = shown.get(to).map(Entry::from);
+                    wait(client.move_entries("p", &[(&song).into()], before.as_ref(), &known, &mut 0)).unwrap();
+                    shown.insert(to, song);
+                }
+            }
+            assert_eq!(tracks_there(&held), shown.iter().map(|track| track.id).collect::<Vec<_>>(), "step {step}");
+        }
+        assert_eq!(list_reads(&seen), 1, "no change reads the list");
+        held.lock().unwrap().old.1 = 0;
+        assert_eq!(read(&mut client), (there(&held), true));
+    }
+
+    #[test]
+    fn the_page_is_right_while_the_list_is_stuck() {
+        let (address, _, held) = serve_playlist(&(0..250).collect::<Vec<_>>(), nothing_first);
+        let mut client = client(&address);
+        let known = ids(&page(&mut client));
+        held.lock().unwrap().lag = usize::MAX;
+        let began = Instant::now();
+        wait(client.move_entries("p", &[entry("e200")], Some(&entry("e3")), &known, &mut 0)).unwrap();
+        assert_eq!(read(&mut client), (there(&held), true));
+        wait(client.remove_entries("p", &[entry("e1"), entry("e200")], &[], &mut 0)).unwrap();
+        wait(client.clone().move_entries("p", &[entry("e2")], None, &[], &mut 0)).unwrap();
+        assert_eq!(read(&mut client), (there(&held), true));
+        assert!(began.elapsed() < Duration::from_secs(2), "nothing has to be waited for: {:?}", began.elapsed());
+
+        // someone else adds a song, and that is seen before the lists are done with being old
+        held.lock().unwrap().change(|kept| kept.add(&[900], None));
+        held.lock().unwrap().old.1 = 0;
+        assert_eq!(read(&mut client), (there(&held), true));
+    }
+
+    #[test]
+    fn a_change_elsewhere_brings_no_removed_song_back() {
+        let (address, _, held) = serve_playlist(&[1, 2, 3], nothing_first);
+        let mut client = client(&address);
+        let known = ids(&page(&mut client));
+        held.lock().unwrap().change(|kept| kept.add(&[9], None));
+        held.lock().unwrap().lag = usize::MAX;
+        wait(client.remove_entries("p", &[entry("e2")], &known, &mut 0)).unwrap();
+        // the state between the two changes
+        assert_eq!(held.lock().unwrap().old.0.len(), 4);
+        assert_eq!(read(&mut client), (there(&held), true));
+    }
+
+    #[test]
+    fn what_tidal_lists_counts_again_after_a_while() {
+        let (address, _, held) = serve_playlist(&[1, 2, 3], nothing_first);
+        let mut client = client(&address);
+        client.own_changes = Arc::new(OwnChanges::lasting(Duration::from_millis(300)));
+        let known = ids(&page(&mut client));
+        wait(client.move_entries("p", &[entry("e3")], Some(&entry("e1")), &known, &mut 0)).unwrap();
+        // someone puts the song back by hand: this cannot be told from an old list
+        held.lock().unwrap().change(|kept| kept.items.rotate_left(1));
+        assert_eq!(read(&mut client).0, ["e3", "e1", "e2"]);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(read(&mut client).0, ["e1", "e2", "e3"]);
+    }
+
+    #[test]
+    fn a_sign_out_forgets_the_changes() {
+        let (address, _, held) = serve_playlist(&[1, 2], nothing_first);
+        let mut client = client(&address);
+        held.lock().unwrap().lag = usize::MAX;
+        wait(client.remove_entries("p", &[entry("e1")], &[], &mut 0)).unwrap();
+        assert_eq!(read(&mut client).0, ["e2"]);
+        client.clone().clear_tokens();
+        assert_eq!(read(&mut client).0, ["e1", "e2"]);
+    }
+
+    #[test]
+    fn the_page_waits_for_songs_that_were_added() {
+        let (address, seen, held) = serve_playlist(&[1, 2], nothing_first);
+        held.lock().unwrap().lag = 3;
+        let mut client = client(&address);
+        wait(client.clone().add_songs("p", &songs([3]), &mut Added::default())).unwrap();
+        assert_eq!(read(&mut client), (there(&held), true));
+        assert_eq!(list_reads(&seen), 4);
+
+        held.lock().unwrap().lag = usize::MAX;
+        wait(client.add_songs("p", &songs([4]), &mut Added::default())).unwrap();
+        let (began, before) = (Instant::now(), list_reads(&seen));
+        assert_eq!(read(&mut client), (vec!["e1".into(), "e2".into(), "e3".into()], false));
+        assert!((5..8).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+        assert_eq!(list_reads(&seen) - before, 6);
+    }
+
+    #[test]
+    fn songs_that_tidal_does_not_list_yet_are_named() {
+        let (address, _, held) = serve_playlist(&[1, 2, 3], nothing_first);
+        let mut client = client(&address);
+        let mut shown = page(&mut client);
+        let known = ids(&shown);
+        let (entries, runs) = take_out(&mut shown, &[0, 1]);
+        wait(client.remove_entries("p", &entries, &known, &mut 0)).unwrap();
+        held.lock().unwrap().lag = usize::MAX;
+        wait(client.put_back("p", &runs, &ids(&shown), &mut Added::default(), &mut Vec::new())).unwrap();
+        assert_eq!(there(&held), ["e4", "e5", "e3"]);
+        let list = wait(client.collection_tracks("p")).unwrap();
+        assert_eq!((ids(&list.tracks), list.whole, list.missing), (vec!["e3".into()], false, vec!["e4".into(), "e5".into()]));
+        held.lock().unwrap().old.1 = 0;
+        let list = wait(client.collection_tracks("p")).unwrap();
+        assert_eq!((list.tracks.len(), list.whole, list.missing), (3, true, vec![]));
+    }
+
+    #[test]
+    fn a_list_that_came_is_shown_if_it_cannot_be_read_again() {
+        for reads in [0, 1] {
+            let asked = AtomicUsize::new(0);
+            let (address, _, held) = serve_playlist(&[1, 2], move |line, _| (line.starts_with("GET ") && asked.fetch_add(1, Ordering::Relaxed) >= reads).then_some(500));
+            held.lock().unwrap().lag = usize::MAX;
+            let mut client = client(&address);
+            wait(client.add_songs("p", &songs([3]), &mut Added::default())).unwrap();
+            let list = wait(client.collection_tracks("p")).ok().map(|list| (list.tracks.len(), list.whole));
+            assert_eq!(list, (reads == 1).then_some((2, false)));
+        }
+    }
+
+    #[test]
+    fn a_refused_change_leaves_what_is_known() {
+        let (address, _, held) = serve_playlist(&[1, 2, 3], nothing_first);
+        let mut client = client(&address);
+        let known = ids(&page(&mut client));
+        held.lock().unwrap().lag = usize::MAX;
+        wait(client.move_entries("p", &[entry("e3")], Some(&entry("e1")), &known, &mut 0)).unwrap();
+        wait(client.move_entries("p", &[entry("e9")], None, &[], &mut 0)).unwrap_err();
+        assert_eq!(read(&mut client), (there(&held), true));
+        wait(client.remove_entries("p", &[Entry { track_id: 1, item_id: None }], &[], &mut 0)).unwrap_err();
+        assert_eq!(read(&mut client), (there(&held), true));
+    }
+
+    #[test]
+    fn what_tidal_says_of_a_refusal_is_told_without_its_wrapping() {
+        for (body, said) in [
+            (r#"{"errors":[{"id":"1","code":"FORBIDDEN","detail":"This is not your playlist"}]}"#, "This is not your playlist"),
+            (r#"{"errors":[{"detail":""}]}"#, r#"{"errors":[{"detail":""}]}"#),
+            (r#"{"errors":[]}"#, r#"{"errors":[]}"#),
+            ("no", "no"),
+        ] {
+            let (address, _) = super::test_server::serve(move |_| (403, body.into()));
+            let error = wait(client(&address).add_songs("p", &songs([1]), &mut Added::default())).unwrap_err();
+            assert_eq!(error.to_string(), format!("HTTP 403 Forbidden: {said}"));
+        }
+    }
+
+    #[test]
+    fn pages_of_two_states_are_read_again() {
+        let (address, _, held) = serve_playlist(&(0..150).collect::<Vec<_>>(), nothing_first);
+        let mut client = client(&address);
+        let known = ids(&page(&mut client));
+        // the first page is old, the second is not
+        held.lock().unwrap().lag = 1;
+        wait(client.move_entries("p", &[entry("e150")], Some(&entry("e1")), &known, &mut 0)).unwrap();
+        assert_eq!(read(&mut client), (there(&held), true));
+    }
+
+    #[test]
+    fn songs_are_added_in_parts() {
+        let (address, seen, held) = serve_playlist(&(1..=20).collect::<Vec<_>>(), nothing_first);
+        held.lock().unwrap().gone = vec![30, 31, 140];
+        let mut added = Added::default();
+        // (the first ten come again at the end)
+        let order: Vec<u64> = (11..=130).chain(136..=145).chain(11..=20).collect();
+        wait(client(&address).add_songs("p", &songs(order), &mut added)).unwrap();
+        assert_eq!(added, Added { asked: 130, sent: 130, taken: 117, gone: 3 });
+        let wanted: Vec<u64> = (1..=130).chain(136..=145).filter(|id| ![30, 31, 140].contains(id)).collect();
+        assert_eq!(tracks_there(&held), wanted);
+        assert_eq!((writes(&seen).len(), seen.lock().unwrap().len()), (3, 3), "nothing is read for it");
+        assert!(writes(&seen)[2].ends_with(",144,145 SKIP"), "{:?}", writes(&seen));
+    }
+
+    #[test]
+    fn a_video_is_added_as_one() {
+        let (address, _, held) = serve_playlist(&[1], nothing_first);
+        let mut client = client(&address);
+        let mut added = Added::default();
+        wait(client.add_songs("p", &songs([VIDEOS, 2]), &mut added)).unwrap();
+        assert_eq!((added.taken, tracks_there(&held)), (2, vec![1, VIDEOS, 2]));
+        let mut shown = page(&mut client);
+        assert_eq!(shown.iter().map(|track| track.is_video).collect::<Vec<_>>(), [false, true, false]);
+
+        let known = ids(&shown);
+        let (entries, runs) = take_out(&mut shown, &[1]);
+        wait(client.remove_entries("p", &entries, &known, &mut 0)).unwrap();
+        assert_eq!(tracks_there(&held), [1, 2]);
+        wait(client.put_back("p", &runs, &known, &mut added, &mut Vec::new())).unwrap();
+        assert_eq!((tracks_there(&held), added.gone), (vec![1, VIDEOS, 2], 0));
+    }
+
+    #[test]
+    fn the_middle_one_of_three_copies_goes_and_comes_back() {
+        let (address, seen, held) = serve_playlist(&[7, 1, 7, 2, 7], nothing_first);
+        let mut client = client(&address);
+        held.lock().unwrap().items[2].added = "2020-02-03T04:05:06.789+0000".into();
+        let mut shown = page(&mut client);
+        let known = ids(&shown);
+        let (entries, runs) = take_out(&mut shown, &[2]);
+        let mut removed = 0;
+        wait(client.remove_entries("p", &entries, &known, &mut removed)).unwrap();
+        assert_eq!((there(&held), removed), (vec!["e1".into(), "e2".into(), "e4".into(), "e5".into()], 1));
+        let mut back = Added::default();
+        let mut names = Vec::new();
+        wait(client.put_back("p", &runs, &known, &mut back, &mut names)).unwrap();
+        assert_eq!(names, [("e3".into(), "e6".into())]);
+        assert_eq!(there(&held), ["e1", "e2", "e6", "e4", "e5"]);
+        assert_eq!(back, Added { asked: 1, sent: 1, taken: 1, gone: 0 });
+        assert_eq!(held.lock().unwrap().items[2].added, "2020-02-03T04:05:06.789+0000");
+        assert_eq!(writes(&seen), ["DELETE e3", "POST 7 ADD before e4"]);
+
+        // the page still has the old id
+        wait(client.remove_entries("p", &[entry("e3")], &known, &mut 0)).unwrap();
+        assert_eq!(there(&held), ["e1", "e2", "e4", "e5"]);
+    }
+
+    #[test]
+    fn a_block_moves_in_its_order() {
+        let (address, seen, held) = serve_playlist(&(1..=60).collect::<Vec<_>>(), nothing_first);
+        let mut client = client(&address);
+        let block: Vec<Entry> = (10..55).map(|n| entry(&format!("e{n}"))).collect();
+        let mut moved = 0;
+        wait(client.move_entries("p", &block, Some(&entry("e2")), &[], &mut moved)).unwrap();
+        assert_eq!((tracks_there(&held), moved), ([1].into_iter().chain(10..55).chain(2..10).chain(55..=60).collect(), 45));
+        assert_eq!(writes(&seen).len(), 3);
+        wait(client.move_entries("p", &block, None, &[], &mut moved)).unwrap();
+        assert_eq!(tracks_there(&held), (1..10).chain(55..=60).chain(10..55).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_move_of_or_to_what_is_gone_is_refused() {
+        let (address, _, held) = serve_playlist(&[1, 2, 3], nothing_first);
+        let mut client = client(&address);
+        for (song, before) in [("e9", Some(entry("e1"))), ("e1", Some(entry("e9")))] {
+            let error = wait(client.move_entries("p", &[entry(song)], before.as_ref(), &[], &mut 0)).unwrap_err();
+            assert_eq!(error.to_string(), "The playlist was changed elsewhere");
+        }
+        assert_eq!(tracks_there(&held), [1, 2, 3]);
+    }
+
+    #[test]
+    fn an_entry_without_an_id_changes_nothing() {
+        let (address, seen, _) = serve_playlist(&[1, 2], nothing_first);
+        let mut client = client(&address);
+        let nameless = Entry { track_id: 1, item_id: None };
+        let run = PutBack { before: Some(nameless.clone()), songs: vec![(&Track { id: 3, ..Track::default() }).into()] };
+        let errors = [
+            wait(client.remove_entries("p", &[entry("e2"), nameless.clone()], &[], &mut 0)).unwrap_err(),
+            wait(client.move_entries("p", std::slice::from_ref(&nameless), None, &[], &mut 0)).unwrap_err(),
+            wait(client.move_entries("p", &[entry("e2")], Some(&nameless), &[], &mut 0)).unwrap_err(),
+            wait(client.put_back("p", &[run], &[], &mut Added::default(), &mut Vec::new())).unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(error.to_string(), "The playlist is still loading, try again in a moment");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_was_done_before_a_refusal_is_counted() {
+        let refuses = |left: usize| move |line: &str, held: &Held| (is_change(line) && held.lock().unwrap().items.len() == left).then_some(429);
+        let many: Vec<u64> = (1..=130).collect();
+        let (address, _, held) = serve_playlist(&many, refuses(80));
+        let asked: Vec<Entry> = (1..=120).map(|n| entry(&format!("e{n}"))).collect();
+        let mut removed = 0;
+        let error = wait(client(&address).remove_entries("p", &asked, &[], &mut removed)).unwrap_err();
+        assert!(error.to_string().starts_with("HTTP 429"), "{error}");
+        assert_eq!((removed, tracks_there(&held)), (50, (51..=130).collect()));
+
+        let (address, _, _) = serve_playlist(&[1, 2], refuses(52));
+        let mut added = Added::default();
+        wait(client(&address).add_songs("p", &songs(3..=120), &mut added)).unwrap_err();
+        assert_eq!(added, Added { asked: 118, sent: 50, taken: 50, gone: 0 });
+
+        let (address, _, _) = serve_playlist(&[1, 2], refuses(52));
+        let mut back = Added::default();
+        wait(client(&address).put_back("p", &[run(Some("e2"), 101..=220)], &[], &mut back, &mut Vec::new())).unwrap_err();
+        assert_eq!(back, Added { asked: 120, sent: 50, taken: 50, gone: 0 });
+    }
+
+    /// Songs with these numbers that were the entries `old101` and so on.
+    fn run(before: Option<&str>, tracks: impl IntoIterator<Item = u64>) -> PutBack {
+        let song = |id: u64| crate::model::RemovedSong { entry: Entry { track_id: id, item_id: Some(format!("old{id}").into()) }, is_video: id >= VIDEOS, date_added: None };
+        PutBack { before: before.map(entry), songs: tracks.into_iter().map(song).collect() }
+    }
+
+    #[test]
+    fn many_songs_return_in_their_order() {
+        let (address, seen, held) = serve_playlist(&[1, 2], nothing_first);
+        wait(client(&address).put_back("p", &[run(Some("e2"), 101..=220)], &[], &mut Added::default(), &mut Vec::new())).unwrap();
+        assert_eq!(tracks_there(&held), [1].into_iter().chain(101..=220).chain([2]).collect::<Vec<_>>());
+        assert_eq!(writes(&seen).len(), 3);
+    }
+
+    #[test]
+    fn runs_return_next_to_each_other() {
+        // each goes before a song of the next one, which has another id by then
+        let runs = [run(Some("old13"), [11, 12]), run(Some("old15"), [13, 14]), run(Some("e2"), [15, 16])];
+        for (gone, wanted) in [(vec![], vec![1, 11, 12, 13, 14, 15, 16, 2]), (vec![13], vec![1, 11, 12, 14, 15, 16, 2]), (vec![13, 14, 15], vec![1, 11, 12, 16, 2])] {
+            let (address, _, held) = serve_playlist(&[1, 2], nothing_first);
+            held.lock().unwrap().gone.clone_from(&gone);
+            let mut back = Added::default();
+            wait(client(&address).put_back("p", &runs, &[], &mut back, &mut Vec::new())).unwrap();
+            assert_eq!(tracks_there(&held), wanted);
+            assert_eq!(back, Added { asked: 6, sent: 6, taken: 6 - gone.len(), gone: gone.len() });
+        }
+    }
+
+    #[test]
+    fn songs_go_to_the_end_if_what_followed_them_is_gone() {
+        let runs = [run(Some("e9"), [11, 12]), run(Some("e2"), [13]), run(Some("e8"), [14]), run(None, [15])];
+        let (address, _, held) = serve_playlist(&[1, 2], nothing_first);
+        wait(client(&address).put_back("p", &runs, &[], &mut Added::default(), &mut Vec::new())).unwrap();
+        assert_eq!(tracks_there(&held), [1, 13, 2, 11, 12, 14, 15]);
+    }
+
+    #[test]
+    fn an_order_that_may_be_wrong_is_not_kept() {
+        let (address, _, held) = serve_playlist(&[1, 2, 3], |line, held| {
+            // TIDAL makes the change, and its answer gets lost
+            let mut held = held.lock().unwrap();
+            (is_change(line) && held.tag == 1000).then(|| held.change(|kept| kept.items.rotate_left(1))).map(|()| 500)
+        });
+        let mut client = client(&address);
+        let known = ids(&page(&mut client));
+        wait(client.move_entries("p", &[entry("e3")], Some(&entry("e1")), &known, &mut 0)).unwrap();
+        wait(client.move_entries("p", &[entry("e3")], None, &[], &mut 0)).unwrap_err();
+        assert_eq!(there(&held), ["e1", "e2", "e3"]);
+        assert_eq!(read(&mut client).0, there(&held));
+    }
+
+    #[test]
+    fn the_order_is_kept_if_tidal_refuses_a_change() {
+        for status in [401, 403, 404, 409, 412, 422, 429] {
+            // the second of three requests is refused
+            let changes = AtomicUsize::new(0);
+            let first = move |line: &str, _: &Held| (is_change(line) && changes.fetch_add(1, Ordering::Relaxed) >= 1).then_some(status);
+            let (address, _, held) = serve_playlist(&(1..=130).collect::<Vec<_>>(), first);
+            let mut client = client(&address);
+            let known = ids(&page(&mut client));
+            held.lock().unwrap().lag = usize::MAX;
+            let asked: Vec<Entry> = (1..=50).map(|n| entry(&format!("e{n}"))).collect();
+            let mut moved = 0;
+            wait(client.move_entries("p", &asked, None, &known, &mut moved)).unwrap_err();
+            assert_eq!((moved, there(&held)[0].as_str()), (20, "e21"));
+            assert_eq!(read(&mut client), (there(&held), true), "{status}");
+        }
+    }
+
+    #[test]
+    fn songs_added_here_go_with_a_removal_whose_answer_is_lost() {
+        for status in [500, 408] {
+            let changes = AtomicUsize::new(0);
+            // three requests add, and TIDAL makes the second of those that remove
+            let (address, _, held) = serve_playlist(&[1], move |line, held| {
+                let is_lost = is_change(line) && changes.fetch_add(1, Ordering::Relaxed) == 4;
+                is_lost.then(|| held.lock().unwrap().change(|kept| kept.items.retain(|item| !(52..=101).contains(&item.track)))).map(|()| status)
+            });
+            let mut client = client(&address);
+            wait(client.add_songs("p", &songs(2..=111), &mut Added::default())).unwrap();
+            let known = ids(&page(&mut client));
+            let asked: Vec<Entry> = (2..=111).map(|n| entry(&format!("e{n}"))).collect();
+            let mut removed = 0;
+            wait(client.remove_entries("p", &asked, &known, &mut removed)).unwrap_err();
+            assert_eq!((removed, held.lock().unwrap().items.len()), (50, 11));
+            assert_eq!(read(&mut client), (there(&held), true), "{status}");
+            // the rest was not asked for, and lists without it are still old
+            held.lock().unwrap().items.truncate(1);
+            assert!(!read(&mut client).1, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_that_runs_out_half_way_is_renewed() {
+        let is_done = AtomicBool::new(false);
+        let (address, _, held) = serve_playlist(&(1..=130).collect::<Vec<_>>(), move |line, held| {
+            (is_change(line) && held.lock().unwrap().items.len() == 80 && !is_done.swap(true, Ordering::Relaxed)).then_some(401)
+        });
+        let asked: Vec<Entry> = (1..=120).map(|n| entry(&format!("e{n}"))).collect();
+        wait(client(&address).remove_entries("p", &asked, &[], &mut 0)).unwrap();
+        assert_eq!(tracks_there(&held), (121..=130).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_new_name_that_is_refused_is_sent_once_more() {
+        // someone else is faster, so many times
+        for (times, is_told) in [(0, false), (1, false), (2, true)] {
+            let tries = AtomicUsize::new(0);
+            let (address, seen, _) = serve_playlist(&[1], move |line, held| {
+                if line.starts_with("POST ") && tries.fetch_add(1, Ordering::Relaxed) < times {
+                    held.lock().unwrap().change(|_| {});
+                }
+                None
+            });
+            let result = wait(client(&address).update_playlist("p", "Title", ""));
+            assert_eq!(result.err().map(|e| e.to_string()), is_told.then(|| "The playlist was changed elsewhere".into()));
+            assert_eq!(seen.lock().unwrap().len(), if times == 0 { 2 } else { 4 });
+        }
+    }
+
+    #[test]
+    fn a_date_is_written_as_a_request_needs_it() {
+        for (date, wanted) in [
+            ("2026-12-01T00:00:00.059+0000", Some("2026-12-01T00:00:00.059+00:00")),
+            ("2026-12-01T00:00:00-0530", Some("2026-12-01T00:00:00-05:30")),
+            ("2026-12-01T00:00:00.059+01:00", Some("2026-12-01T00:00:00.059+01:00")),
+            ("2026-12-01T00:00:00Z", Some("2026-12-01T00:00:00Z")),
+            ("2026-12-01T00:00:00.059GMT", None),
+            ("2026-12-01T00:00:00", None),
+            ("2026-12-01", None),
+            ("", None),
+            ("2026-12-01T00:00:00+ü0", None),
+        ] {
+            assert_eq!(rfc3339(date).as_deref(), wanted, "{date}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod lyrics_tests {
     use super::test_server::{client, serve};
     use super::*;
@@ -2392,23 +3262,25 @@ mod live {
             let mut c = TidalClient::new(cfg.country_code.clone()).unwrap();
             c.set_tokens(&tokens);
             let liked = c.favorite_tracks(cfg.user_id.unwrap()).await.unwrap().0.tracks;
-            let ids: Vec<u64> = liked.iter().map(|t| t.id).take(3).collect();
+            let songs: Vec<Song> = liked.iter().take(3).map(Song::from).collect();
+            let ids: Vec<u64> = songs.iter().map(|song| song.id).collect();
             assert_eq!(ids.len(), 3, "needs three liked songs");
             let uuid = c.create_playlist("oxytide api test (deleted right away)").await.unwrap();
             let result = async {
-                c.add_tracks(&uuid, &ids, &mut 0).await?;
-                let before: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
+                c.add_songs(&uuid, &songs, &mut Added::default()).await?;
+                let there = c.playlist_tracks(&uuid).await?.tracks;
+                let before: Vec<u64> = there.iter().map(|t| t.id).collect();
                 println!("in it: {before:?}");
-                let removed = c.remove_from_playlist(&uuid, ids[1], 0).await?;
+                c.remove_entries(&uuid, &[Entry::from(&there[1])], &[], &mut 0).await?;
                 let after: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
-                println!("removed {removed}, left: {after:?}");
-                let again = c.remove_from_playlist(&uuid, ids[1], 0).await?;
+                println!("left: {after:?}");
                 // a song added later goes at the end
-                let added = c.add_to_playlist(&uuid, ids[1]).await?;
+                let mut added = Added::default();
+                c.add_songs(&uuid, &songs[1..2], &mut added).await?;
                 let last: Vec<u64> = c.playlist_tracks(&uuid).await?.tracks.iter().map(|t| t.id).collect();
-                println!("added {added}, now: {last:?}");
-                anyhow::ensure!(before == ids && removed && after == [ids[0], ids[2]] && !again, "unexpected result");
-                anyhow::ensure!(added && last == [ids[0], ids[2], ids[1]], "not added at the end");
+                println!("{added:?}, now: {last:?}");
+                anyhow::ensure!(before == ids && after == [ids[0], ids[2]], "unexpected result");
+                anyhow::ensure!(added.taken == 1 && last == [ids[0], ids[2], ids[1]], "not added at the end");
                 anyhow::Ok(())
             }
             .await;
@@ -2533,33 +3405,8 @@ mod live {
 
 #[cfg(test)]
 mod history_tests {
-    use super::{entry_count, find_item, parse_history_mix};
+    use super::parse_history_mix;
     use serde_json::json;
-
-    #[test]
-    fn a_new_song_goes_after_every_entry_of_the_playlist() {
-        assert_eq!(entry_count(&json!({"uuid": "x", "numberOfTracks": 12, "numberOfVideos": 2})), Some(14));
-        assert_eq!(entry_count(&json!({"numberOfTracks": 0})), Some(0));
-        assert_eq!(entry_count(&json!({"title": "no counts"})), None);
-    }
-
-    #[test]
-    fn the_song_to_take_out_is_found_also_when_it_is_in_a_playlist_twice() {
-        let song = |id: u64| json!({"type": "track", "item": {"id": id, "title": "t", "duration": 1}});
-        let first = [song(1), song(7), json!({"type": "video", "item": "nothing to show"}), song(7)];
-        let second = [song(3), song(7)];
-        let mut seen = 0;
-        assert_eq!(find_item(&first, 7, 0, &mut seen), Some(1));
-        let mut seen = 0;
-        assert_eq!(find_item(&first, 7, 1, &mut seen), Some(3));
-        // the third one is on the next page
-        let mut seen = 0;
-        assert_eq!(find_item(&first, 7, 2, &mut seen), None);
-        assert_eq!(seen, 2);
-        assert_eq!(find_item(&second, 7, 2, &mut seen), Some(1));
-        let mut seen = 0;
-        assert_eq!(find_item(&first, 99, 0, &mut seen), None);
-    }
 
     #[test]
     fn listening_history_mixes_become_playlists() {

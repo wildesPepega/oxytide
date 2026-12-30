@@ -140,7 +140,7 @@ impl App {
             let note = self.artist_text(ui, piece, &pointed.note);
             ui.horizontal(|ui| ui.add(egui::Label::new(note).truncate()));
         } else if let Some(track) = &self.current {
-            let artist = artist_links(ui, &track.artist_list(), self.front.is_some(), |ui, name| self.artist_text(ui, piece, name));
+            let artist = artist_links(ui, &track.artist_list(), self.front.is_some(), true, |ui, name| self.artist_text(ui, piece, name));
             self.wants.extend(artist.map(Want::Artist));
         }
     }

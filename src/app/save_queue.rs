@@ -1,30 +1,19 @@
 //! The queue as a new playlist.
 
-use std::collections::HashSet;
-
+use super::playlist_edit::Into;
 use super::{App, Dialog};
-use crate::net::Cmd;
+use crate::model::Song;
 
 impl App {
     pub(super) fn ask_to_save_queue(&mut self) {
-        if self.offline {
-            self.toast("You're offline: playlists can't be changed now".into());
-            return;
+        if self.can_change_playlists() {
+            self.dialog = Some(Dialog::SaveQueue { text: String::new() });
         }
-        self.dialog = Some(Dialog::SaveQueue { text: String::new() });
     }
 
     pub(super) fn save_queue(&mut self, title: String) {
-        // each once: TIDAL skips the second, and the message counts what is sent
-        let mut seen = HashSet::new();
         let songs = (0..self.queue.len()).filter_map(|place| self.song_at(place));
-        let track_ids: Vec<u64> = songs.map(|(_, song)| song.id).filter(|id| seen.insert(*id)).collect();
-        // the room of a jam can empty it while the name is typed
-        if track_ids.is_empty() {
-            return;
-        }
-        self.send_change(Cmd::ImportCreate { title, track_ids });
-        self.toast("Creating playlist…".into());
+        self.add_songs(songs.map(|(_, song)| Song::from(song)).collect(), Into::New(title));
     }
 }
 
@@ -68,7 +57,7 @@ mod tests {
     }
 
     fn created(test: &mut TestApp) -> Vec<(String, Vec<u64>)> {
-        std::iter::from_fn(|| test.commands.try_recv().ok()).filter_map(|cmd| if let Cmd::ImportCreate { title, track_ids } = cmd { Some((title, track_ids)) } else { None }).collect()
+        std::iter::from_fn(|| test.commands.try_recv().ok()).filter_map(|cmd| if let Cmd::ImportCreate { title, songs } = cmd { Some((title, songs.iter().map(|song| song.id).collect())) } else { None }).collect()
     }
 
     fn message(test: &TestApp) -> &str {

@@ -56,7 +56,7 @@ pub use header::HEADER_HEIGHT;
 pub use large_text::LargeText;
 pub use more::{menu_scroll, shows_context_menu};
 pub use player::SeekDrag;
-pub use queue::{close_button, title_before, RowDrag, CLOSE};
+pub use queue::{close_button, drag_handle, scroll_at_edges, title_before, Held, RowDrag, Rows as RowPlaces, CLOSE, FADED};
 pub use queue_menu::QueueMenu;
 pub use relief::has_stage;
 #[cfg(test)]
@@ -728,7 +728,7 @@ impl App {
         }
         let Some(track) = &self.menu_song else { return };
         let mut action = None;
-        let ctx = TrackCtx { liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+        let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
         let liked = self.liked_ids.contains(&track.id);
         resp.context_menu(|ui| with_look(popup_look(), || track_menu(ui, track, liked, &ctx, &mut action)));
         self.wants.extend(action.map(|chosen| Want::Track(Box::new(chosen))));
@@ -791,11 +791,14 @@ impl App {
         let mut ui = ui.new_child(UiBuilder::new().max_rect(page + pad));
         let list = self.open_playlist.as_ref().filter(|_| self.view == Page::Playlists).map(|open| open.uuid.clone());
         let id = self.page_id();
-        let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
-        if let Some(offset) = self.refresh.take_scroll(list.as_deref()).or_else(|| self.shrink.end_of(id, page.height())) {
+        let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).drag_to_scroll(self.drags_page(ui.ctx()));
+        self.leave_selection(list.as_deref());
+        let grows = std::mem::take(&mut self.page_grows);
+        let kept = self.refresh.take_scroll(list.as_deref(), grows).or_else(|| self.shrink.after_growth(id, grows, page.height()));
+        if let Some(offset) = kept.or_else(|| self.shrink.end_of(id, page.height())) {
             area = area.vertical_scroll_offset(offset);
         }
-        let shown = area.show(&mut ui, |ui| {
+        let mut shown = area.show(&mut ui, |ui| {
             egui::Frame::new().inner_margin(pad).show(ui, |ui| match self.view {
                 Page::Search => self.search_view(ui),
                 Page::Playlists => self.playlists_view(ui),
@@ -805,6 +808,7 @@ impl App {
             });
             ui.add_space(8.0);
         });
+        self.scroll_song_drag(ui.ctx(), &mut shown);
         self.refresh.scrolled_to(list.as_deref(), shown.state.offset.y);
         self.shrink.report(ui.ctx(), id, &shown);
     }
