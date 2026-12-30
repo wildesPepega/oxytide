@@ -1176,8 +1176,9 @@ impl App {
                     });
                 }
                 // after a sign-out, a request that was still under way must not sign the user in again
-                Ev::Tokens(_) | Ev::LoggedIn { .. } if self.user.is_none() && !self.login_busy && self.device_code.is_none() => {}
-                Ev::Tokens(tokens) => self.keep_tokens(tokens),
+                Ev::Tokens(_) if self.user.is_none() => {}
+                Ev::LoggedIn { .. } if self.user.is_none() && !self.login_busy && self.device_code.is_none() => {}
+                Ev::SignedIn(tokens) | Ev::Tokens(tokens) => self.keep_tokens(tokens),
                 Ev::LoggedIn {
                     user_id,
                     user_name,
@@ -1202,7 +1203,7 @@ impl App {
                     self.request_collection(LIKED_UUID);
                 }
                 // after a sign-out, lists that were still under way belong to nobody
-                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Moved { .. } | Ev::PutBack { .. } | Ev::Settled { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::Home(_) | Ev::HomeFailed | Ev::Artist(_)
+                Ev::Playlists(..) | Ev::Saved(..) | Ev::SavedUnknown | Ev::PlaylistTracks { .. } | Ev::Removed { .. } | Ev::Moved { .. } | Ev::PutBack { .. } | Ev::Settled { .. } | Ev::Deleted { .. } | Ev::PlaylistsChanged | Ev::Home(_) | Ev::HomeFailed | Ev::Artist(_) | Ev::Open(..)
                     if self.user.is_none() => {}
                 Ev::Saved(_, asked) if self.is_outdated(refresh::SAVED, asked) => {
                     self.refresh.arrived(refresh::SAVED, asked);
@@ -3762,6 +3763,10 @@ impl App {
         self.cfg.last_track = None;
         self.cfg.last_source = None;
         self.cfg.recent_searches.clear();
+        self.search_query.clear();
+        self.last_query.clear();
+        self.search_loading = false;
+        self.artist_pages = Lru::new(ARTIST_PAGES);
         (self.rewind, self.rewind_month, self.rewind_loading) = (None, None, false);
         // with a new number, what still comes of the import belongs to none
         self.import = None;
@@ -9755,6 +9760,25 @@ mod tests {
     }
 
     #[test]
+    fn a_late_renewal_does_not_sign_the_old_account_in_again() {
+        let tokens = |name: &str| crate::tidal::Tokens { access_token: name.into(), refresh_token: name.into(), user_id: Some(1), ..Default::default() };
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        let kept = |test: &mut test_app::TestApp, event| {
+            test.events.send(event).unwrap();
+            test.app.handle_net_events();
+            test.app.cfg.refresh_token.clone()
+        };
+        assert_eq!(kept(&mut test, Ev::Tokens(tokens("renewed"))), "renewed");
+        test.app.logout();
+        test.app.login_busy = true;
+        assert_eq!(kept(&mut test, Ev::Tokens(tokens("late"))), "");
+        test.app.device_code = Some(DeviceCode { user_code: "u".into(), uri: "https://link.example".into(), uri_complete: None });
+        assert_eq!(kept(&mut test, Ev::Tokens(tokens("late"))), "");
+        assert!(test.app.cfg.user_id.is_none());
+        assert_eq!(kept(&mut test, Ev::SignedIn(tokens("next"))), "next");
+    }
+
+    #[test]
     fn signing_out_forgets_what_the_account_did() {
         let rewind = || Box::new(crate::model::Rewind { year: 2026, ..Default::default() });
         let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
@@ -9769,13 +9793,18 @@ mod tests {
         test.app.handle_net_events();
         test.app.rewind_month = Some(6);
         test.app.rewind_loading = true;
+        let page = || ArtistPage { artist: Artist { id: 9, ..Default::default() }, ..Default::default() };
+        test.app.artist_pages.insert(9, page(), 1);
+        test.app.search_query = "neon".into();
+        test.app.perform_search(true);
         assert!(test.app.rewind.is_some() && test.app.import.as_ref().is_some_and(|state| state.loaded));
 
         test.app.logout();
-        let is_forgotten = |app: &App| app.rewind.is_none() && app.rewind_month.is_none() && !app.rewind_loading && app.import.is_none() && app.home.is_empty() && app.artist_pages.get(&9).is_none();
+        let is_forgotten = |app: &App| app.rewind.is_none() && app.rewind_month.is_none() && !app.rewind_loading && app.import.is_none() && app.home.is_empty() && app.artist_pages.get(&9).is_none() && app.results.is_none() && app.search_query.is_empty() && !app.search_loading;
         assert!(is_forgotten(&test.app) && test.app.cfg.recent_searches.is_empty());
-        let page = ArtistPage { artist: Artist { id: 9, ..Default::default() }, ..Default::default() };
-        for event in [Ev::Home(vec![("Mixes".into(), Vec::new())]), Ev::Rewind(rewind()), import(), Ev::Artist(Box::new(page))] {
+        let found = || Ev::Search { query: "neon".into(), results: SearchResults::default() };
+        let opened = Ev::Open(Opened::Artist(Box::default()), true);
+        for event in [found(), opened, Ev::Home(vec![("Mixes".into(), Vec::new())]), Ev::Rewind(rewind()), import(), Ev::Artist(Box::new(page()))] {
             test.events.send(event).unwrap();
         }
         test.app.handle_net_events();

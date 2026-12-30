@@ -235,6 +235,9 @@ pub enum Ev {
         uri: String,
         uri_complete: Option<String>,
     },
+    /// The tokens of a finished sign-in.
+    SignedIn(Tokens),
+    /// Those of the user who is signed in, renewed.
     Tokens(Tokens),
     LoggedIn {
         user_id: u64,
@@ -780,7 +783,7 @@ async fn worker(
                     let entries = vec![Entry { track_id, item_id: None }];
                     send_removal(&ev, Ev::Removed { uuid: "liked".into(), title: "Liked Songs".into(), entries, number }, number, &signed_out);
                 }
-                if let Err(e) = result {
+                if let Some(e) = result.err().filter(|_| number >= signed_out.load(Ordering::Relaxed)) {
                     let _ = ev.send(Ev::LikeFailed { track_id, liked, number });
                     send_error(&ev, &e);
                     drop(wait);
@@ -799,7 +802,7 @@ async fn worker(
             Cmd::SetSaved { entry, is_saved } => {
                 let kind = SavedKind::of(&entry.list.uuid);
                 match client.set_saved(&entry.list.uuid, is_saved).await {
-                    Ok(()) if number < signed_out.load(Ordering::Relaxed) => {}
+                    _ if number < signed_out.load(Ordering::Relaxed) => {}
                     Ok(()) => {
                         let mut kept: Vec<Saved> = crate::cache::read(kind.cache_name()).unwrap_or_default();
                         Saved::change(&mut kept, *entry, is_saved);
@@ -1257,6 +1260,7 @@ async fn read_only(mut client: TidalClient, cmd: Cmd, ev: Sender<Ev>, prepared: 
             let _ = ev.send(Ev::ArtistPicture { id, picture });
         }
         Cmd::Search(query) => match client.search(&query).await {
+            _ if asked < signed_out.load(Ordering::Relaxed) => {}
             Ok(results) => {
                 let _ = ev.send(Ev::Search { query, results });
             }
@@ -1557,7 +1561,7 @@ async fn login(client: &mut TidalClient, ev: &Sender<Ev>, number: u64, signed_ou
         tokio::time::sleep(Duration::from_secs(interval)).await;
         match client.poll_device_token(&device.device_code).await {
             Ok(Poll::Done(tokens)) => {
-                let _ = ev.send(Ev::Tokens(*tokens));
+                let _ = ev.send(Ev::SignedIn(*tokens));
                 load_user(client, ev, number, signed_out).await;
                 return;
             }
@@ -1573,20 +1577,23 @@ async fn login(client: &mut TidalClient, ev: &Sender<Ev>, number: u64, signed_ou
 /// commands behind this one do not wait for them.
 async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed_out: &Arc<AtomicU64>) {
     match client.session_info().await {
+        _ if asked < signed_out.load(Ordering::Relaxed) => {}
         Ok((user_id, country_code)) => {
-            // The session call may have refreshed the token; persist the result.
-            let _ = ev.send(Ev::Tokens(client.current_tokens()));
             let (mut client, ev, signed_out) = (client.clone(), ev.clone(), signed_out.clone());
             tokio::spawn(async move {
                 let (user_name, picture) = client.user_profile(user_id).await.unwrap_or_default();
+                let tokens = client.current_tokens();
                 if asked < signed_out.load(Ordering::Relaxed) {
                     return;
                 }
                 let _ = ev.send(Ev::LoggedIn { user_id, user_name, picture, country_code });
+                // They may have been renewed since the sign-in, and the app takes no renewal before it knows the user.
+                let _ = ev.send(Ev::Tokens(tokens));
                 let (mut home_client, saved_client) = (client.clone(), client.clone());
                 let (playlists, (), ()) =
                     tokio::join!(client.user_playlists(user_id), load_home(&mut home_client, &ev, asked, &signed_out), read_saved(&saved_client, &ev, asked, &signed_out));
                 match playlists {
+                    _ if asked < signed_out.load(Ordering::Relaxed) => {}
                     Ok(playlists) => send_playlists(&ev, playlists, asked, &signed_out),
                     Err(e) => send_error(&ev, &e),
                 }
@@ -3597,7 +3604,7 @@ pub(crate) mod change_tests {
         let (queue, receiver) = tokio::sync::mpsc::channel(64);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.spawn(worker(client, receiver, queue.clone(), sender, Prepared::default(), Default::default(), Default::default()));
-        for command in [Cmd::LoadFavorites, check(&[2, 1]), Cmd::CheckSaved, Cmd::Logout] {
+        for command in [Cmd::LoadFavorites, check(&[2, 1]), Cmd::CheckSaved] {
             assert!(queue.try_send(command).is_ok());
         }
         let began = std::time::Instant::now();
@@ -3605,6 +3612,7 @@ pub(crate) mod change_tests {
             assert!(began.elapsed() < Duration::from_secs(10), "the lists were not asked for");
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(queue.try_send(Cmd::Logout).is_ok());
         // the sign-out has been taken in once a command behind it is answered
         assert!(queue.try_send(Cmd::LoadPlaylist { uuid: "a".into() }).is_ok());
         let first = events.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -3633,6 +3641,51 @@ pub(crate) mod change_tests {
         ["home", "rewind-2026", "artist-9"].map(|name| crate::cache::read::<serde_json::Value>(name).is_some())
     }
 
+    fn until_asked(seen: &Seen, paths: &[&str]) {
+        let began = Instant::now();
+        while !paths.iter().all(|path| seen.lock().unwrap().iter().any(|line| line.contains(path))) {
+            assert!(began.elapsed() < Duration::from_secs(10), "not everything was asked for");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What is told after a sign-out that is sent while the request for `path` is under way.
+    fn told_after_signing_out(path: &'static str, status: u16, command: Cmd) -> Vec<Ev> {
+        let gate = Arc::new(std::sync::RwLock::new(()));
+        let closed = gate.write().unwrap();
+        let waiting = gate.clone();
+        let (address, seen) = activity(move |line| {
+            if !line.contains(path) {
+                return 200;
+            }
+            drop(waiting.read());
+            status
+        });
+        let wire = Wire::new(&address);
+        assert!(wire.queue.try_send(command).is_ok());
+        until_asked(&seen, &[path]);
+        // what belongs to the time before
+        while wire.events.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        wire.signed_out.store(2, Ordering::Relaxed);
+        drop(closed);
+        std::iter::from_fn(|| wire.events.recv_timeout(Duration::from_millis(500)).ok()).collect()
+    }
+
+    #[test]
+    fn a_failure_from_before_signing_out_does_not_disturb_the_next_sign_in() {
+        let like = |liked| Cmd::SetLiked { track_id: 7, liked };
+        let cases = [
+            ("/sessions", 200, Cmd::LoadUser),
+            ("/sessions", 500, Cmd::LoadUser),
+            ("/users/2/playlists", 500, Cmd::LoadUser),
+            ("/favorites/tracks", 500, like(true)),
+            ("/favorites/albums", 500, set_saved("album:7", true)),
+            ("/search", 500, Cmd::Search("neon".into())),
+        ];
+        let told: Vec<_> = cases.into_iter().map(|(path, status, command)| (path, status, told_after_signing_out(path, status, command).len())).filter(|(_, _, count)| *count > 0).collect();
+        assert!(told.is_empty(), "{told:?}");
+    }
+
     #[test]
     fn what_was_asked_before_signing_out_is_dropped() {
         for status in [200, 500] {
@@ -3651,13 +3704,7 @@ pub(crate) mod change_tests {
             for command in [Cmd::LoadHome, Cmd::LoadRewind { year: None }, Cmd::LoadArtist { id: 9 }, Cmd::LoadUser] {
                 assert!(wire.queue.try_send(command).is_ok());
             }
-            assert!(matches!(wire.events.recv_timeout(Duration::from_secs(10)), Ok(Ev::Tokens(_))));
-            let began = Instant::now();
-            let asked = |path: &str| seen.lock().unwrap().iter().any(|line| line.contains(path));
-            while !["/pages/for_you", "/my-activity/timeline", "/artists/9?", "/users/2?"].into_iter().all(asked) {
-                assert!(began.elapsed() < Duration::from_secs(10), "not everything was asked for");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            until_asked(&seen, &["/pages/for_you", "/my-activity/timeline", "/artists/9?", "/users/2?"]);
             // as `Net::send` does with a sign-out. The worker does not have it yet, so the requests still succeed.
             wire.signed_out.store(1, Ordering::Relaxed);
             drop(closed);
@@ -3689,7 +3736,9 @@ pub(crate) mod change_tests {
         for command in [Cmd::Logout, Cmd::Login] {
             assert!(wire.queue.try_send(command).is_ok());
         }
+        until(&|event| matches!(event, Ev::SignedIn(tokens) if tokens.access_token == "next"));
         until(&|event| matches!(event, Ev::LoggedIn { user_id: 2, .. }));
+        until(&|event| matches!(event, Ev::Tokens(tokens) if tokens.access_token == "next" && tokens.user_id == Some(2)));
         until(&|event| matches!(event, Ev::Home(_)));
         crate::cache::clear();
         assert!(wire.queue.try_send(Cmd::LoadHome).is_ok());
