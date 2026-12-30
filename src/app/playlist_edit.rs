@@ -1231,7 +1231,7 @@ pub(super) mod undo_tests {
         for (filter, sort, wanted) in [("song 1", ListSort::Original, 11), ("", ListSort::Title, 10), ("song 1", ListSort::Title, 10)] {
             let (mut test, mut there) = with(&(1..=12).collect::<Vec<_>>());
             let before = there.list.clone();
-            (test.app.list_filter, test.app.list_sort) = (filter.into(), sort);
+            (test.app.list_filter, test.app.list_order) = (filter.into(), sort.into());
             choose(&mut test, &format!("Song {wanted}"), PointerButton::Secondary);
             choose(&mut test, "Remove from this playlist", PointerButton::Primary);
             answer(&mut test, &mut there);

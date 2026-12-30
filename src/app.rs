@@ -8,6 +8,7 @@ mod heard;
 mod jam;
 mod jam_view;
 mod kept_queue;
+mod list_order;
 mod mix_view;
 mod mixing;
 mod own_mixes;
@@ -64,6 +65,7 @@ use crate::ui::{self, action_button, icons, pill, pointer_on_hover};
 pub use pieces::covers_of_a_glide;
 use controls::Control;
 use elsewhere::By;
+use list_order::{list_rows, ListOrder, ListSort, ShownRows};
 use pieces::{beside, WallKind, HEADER_HEIGHT};
 use playlist_edit::{add_to_playlist_menu, Chosen, PlaylistStep, Songs, Undo};
 use queue_edit::Step;
@@ -406,7 +408,8 @@ pub struct App {
     radio_for: Option<u64>,
     /// The open list shows only the songs with these words, in this order.
     list_filter: String,
-    list_sort: ListSort,
+    list_order: ListOrder,
+    shown_rows: ShownRows,
     liked_ids: HashSet<u64>,
     /// The changes of hearts sent to TIDAL: only a failure is answered.
     like_changes: Vec<controls::LikeChange>,
@@ -838,7 +841,8 @@ impl App {
             home_load: HomeLoad::default(),
             radio_for: None,
             list_filter: String::new(),
-            list_sort: ListSort::Original,
+            list_order: ListOrder::default(),
+            shown_rows: ShownRows::default(),
             liked_ids: HashSet::new(),
             like_changes: Vec::new(),
             refresh: refresh::Refresh::new(Instant::now()),
@@ -1316,7 +1320,7 @@ impl App {
                     }
                     if let Some(open) = &mut self.open_playlist {
                         if open.uuid == uuid {
-                            self.refresh.keep_place(&uuid, &open.tracks, &tracks, &self.list_filter, self.list_sort);
+                            self.refresh.keep_place(&uuid, &open.tracks, &tracks, &self.list_filter, self.list_order);
                             if is_whole {
                                 self.refresh.moves_are_known();
                             }
@@ -2855,6 +2859,7 @@ impl App {
             }
             Loc::Playlist(open) => {
                 let uuid = open.uuid.clone();
+                self.list_order = self.order_of_list(&uuid);
                 self.open_playlist = Some(open);
                 self.view = View::Playlists;
                 self.request_collection(&uuid);
@@ -3711,6 +3716,7 @@ impl App {
     /// It is deleted at TIDAL: nothing of it stays here.
     fn forget_playlist(&mut self, uuid: &str) {
         self.set_mixes(uuid, false);
+        self.set_list_order(uuid, ListOrder::default());
         self.forget_transitions_of(uuid);
         self.downloads.forget(collection_kind(uuid), uuid);
     }
@@ -4501,6 +4507,8 @@ impl App {
             return;
         }
         let source = Some(pl.uuid.clone());
+        let is_played = matches!(action, PlAction::Play | PlAction::Shuffle | PlAction::Queue);
+        let tracks = if is_played { self.in_order_of_list(&pl.uuid, tracks) } else { tracks };
         match action {
             PlAction::Shuffle => self.shuffle_tracks(tracks, source),
             PlAction::Queue => {
@@ -4845,7 +4853,7 @@ impl App {
         if !same {
             self.push_history();
             self.list_filter.clear();
-            self.list_sort = ListSort::Original;
+            self.list_order = self.order_of_list(&pl.uuid);
         }
         self.view = View::Playlists;
         let creator = pl
@@ -4876,7 +4884,7 @@ impl App {
         };
         let selects_all = std::mem::take(&mut self.selects_all);
         // the songs as shown (filtered, sorted): playing starts there and follows that order
-        let rows = list_rows(&open.tracks, &self.list_filter, self.list_sort);
+        let rows = self.shown_rows.of(&open, &self.list_filter, self.list_order);
         let shown = || rows.iter().filter_map(|&i| open.tracks.get(i).cloned()).collect::<Vec<Track>>();
 
         ui.horizontal(|ui| {
@@ -4966,7 +4974,7 @@ impl App {
         if let Some(url) = &open.cover {
             self.request_cover(url);
         }
-        let has_button_clicked = self.list_toolbar(ui);
+        let has_button_clicked = self.list_toolbar(ui, &open);
         let bar = self.place_bar(ui);
         if rows.is_empty() {
             ui.add_space(8.0);
@@ -5073,43 +5081,40 @@ impl App {
 
     /// Above the songs of a playlist or album: a field that keeps only the songs with its words,
     /// and the order they are shown in. The answer is whether "Select" was clicked.
-    fn list_toolbar(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut is_clicked = false;
+    fn list_toolbar(&mut self, ui: &mut egui::Ui, open: &OpenPlaylist) -> bool {
+        let (mut is_clicked, mut has_room) = (false, true);
+        let mut buttons = |ui: &mut egui::Ui, app: &mut Self| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                app.sort_button(ui, open);
+                is_clicked = ui::toggle_button_with_id(ui, egui::Id::new(("list_toolbar", "Select")), icons::CHECK_SQUARE, "Select", app.is_selecting()).clicked();
+            });
+        };
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let hint = format!("{}  Filter songs", icons::MAGNIFYING_GLASS);
-            // "Sort: Length", "Select" and the button that clears the field.
-            let beside = 180.0 + ui::action_button_size(ui, icons::CHECK_SQUARE, "Select").x + ui.spacing().item_spacing.x;
-            let width = self.up_to(ui, 280.0, beside);
-            ui::glass_input(ui, egui::Id::new("list_filter"), &mut self.list_filter, &hint, width, 1, 14.0);
+            // the button that clears the field has its room before it is there
+            let clear = egui::WidgetText::from(RichText::new(icons::X).size(15.0).color(look().text_dim)).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+            let gap = ui.spacing().item_spacing.x;
+            let room = ui.available_width() - clear.size().x - gap;
+            let [sort, select] = [(icons::SORT_ASCENDING, self.list_order.label()), (icons::CHECK_SQUARE, "Select".into())].map(|(icon, label)| ui::action_button_size(ui, icon, &label).x);
+            let beside = room - sort - select - 2.0 * gap;
+            has_room = beside >= 80.0;
+            let width = if has_room { beside } else { room };
+            ui::glass_input(ui, egui::Id::new("list_filter"), &mut self.list_filter, &hint, width.clamp(80.0, 280.0), 1, 14.0);
             if !self.list_filter.is_empty() {
-                let clear = ui.add(egui::Button::new(RichText::new(icons::X).size(15.0).color(look().text_dim)).frame(false));
+                let clear = ui.add(egui::Button::new(clear).frame(false));
                 pointer_on_hover(&clear);
                 if clear.on_hover_text("Show all songs").clicked() {
                     self.list_filter.clear();
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = match self.list_sort {
-                    ListSort::Original => "Sort".to_string(),
-                    sort => format!("Sort: {}", ListSort::ALL.iter().find(|(s, _)| *s == sort).map_or("", |(_, l)| *l)),
-                };
-                let button = ui::toggle_button_with_id(ui, egui::Id::new(("list_toolbar", "Sort")), icons::SORT_ASCENDING, &label, false);
-                let popup = ui.make_persistent_id("list_sort_menu");
-                if button.clicked() {
-                    ui.memory_mut(|m| m.toggle_popup(popup));
-                }
-                egui::popup_below_widget(ui, popup, &button, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                    ui.set_min_width(170.0);
-                    for (sort, name) in ListSort::ALL {
-                        if ui.selectable_label(self.list_sort == sort, name).clicked() {
-                            self.list_sort = sort;
-                        }
-                    }
-                });
-                is_clicked = ui::toggle_button_with_id(ui, egui::Id::new(("list_toolbar", "Select")), icons::CHECK_SQUARE, "Select", self.is_selecting()).clicked();
-            });
+            if has_room {
+                buttons(ui, self);
+            }
         });
+        if !has_room {
+            ui.horizontal(|ui| buttons(ui, self));
+        }
         ui.add_space(6.0);
         is_clicked
     }
@@ -7634,47 +7639,6 @@ fn shot_clicks(input: &mut egui::RawInput) {
     STEP.store(step + 1, Ordering::Relaxed);
 }
 
-/// How the songs of an open playlist or album are ordered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ListSort {
-    /// As the playlist or album has them.
-    Original,
-    Title,
-    Artist,
-    Album,
-    Length,
-}
-
-impl ListSort {
-    const ALL: [(Self, &'static str); 5] =
-        [(Self::Original, "Original order"), (Self::Title, "Title"), (Self::Artist, "Artist"), (Self::Album, "Album"), (Self::Length, "Length")];
-}
-
-/// The songs of a list as they are shown: the ones with every word of `filter` in their title,
-/// artist or album, in the order `sort` (songs that are equal there keep their order).
-/// Indices into `tracks`.
-fn list_rows(tracks: &[Track], filter: &str, sort: ListSort) -> Vec<usize> {
-    let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
-    let album = |t: &Track| t.album.as_ref().map_or_else(String::new, |a| a.title.to_lowercase());
-    let mut rows: Vec<usize> = (0..tracks.len())
-        .filter(|&i| {
-            words.is_empty() || {
-                let t = &tracks[i];
-                let text = format!("{} {} {}", t.title.to_lowercase(), t.artist_name().to_lowercase(), album(t));
-                words.iter().all(|w| text.contains(w.as_str()))
-            }
-        })
-        .collect();
-    match sort {
-        ListSort::Original => {}
-        ListSort::Title => rows.sort_by_cached_key(|&i| (tracks[i].title.to_lowercase(), i)),
-        ListSort::Artist => rows.sort_by_cached_key(|&i| (tracks[i].artist_name().to_lowercase(), album(&tracks[i]), i)),
-        ListSort::Album => rows.sort_by_cached_key(|&i| (album(&tracks[i]), i)),
-        ListSort::Length => rows.sort_by_key(|&i| (tracks[i].duration, i)),
-    }
-    rows
-}
-
 /// A pseudo-random number in `0..n` (`0` for `n <= 1`).
 /// Where to continue a song from after a restart: not for the first seconds (just start over) and
 /// not for the last ones (it was over).
@@ -9871,32 +9835,6 @@ mod tests {
             assert_eq!(test.app.now_open, !now_open);
             assert!(!test.app.profile_menu_open && !test.frame(vec![]).contains("Sign out"), "over the view that F opens");
         }
-    }
-
-    #[test]
-    fn a_list_shows_the_songs_with_every_word_in_the_order_picked() {
-        let song = |title: &str, artist: &str, album: &str, duration: u32| -> Track {
-            serde_json::from_value(serde_json::json!({"id": duration, "title": title, "duration": duration, "artist": {"id": 1, "name": artist}, "album": {"id": 1, "title": album}})).unwrap()
-        };
-        let tracks = [
-            song("Night Drive", "Marlow", "Blue Hours", 200),
-            song("afterglow", "Kite Harbor", "Night Bloom", 150),
-            song("Echo", "marlow", "Afterglow", 300),
-            song("Static", "Velvet", "Blue Hours", 150),
-        ];
-        assert_eq!(list_rows(&tracks, "", ListSort::Original), [0, 1, 2, 3]);
-        // any case, in title, artist or album; every word has to be there
-        assert_eq!(list_rows(&tracks, "NIGHT", ListSort::Original), [0, 1]);
-        assert_eq!(list_rows(&tracks, "marlow afterglow", ListSort::Original), [2]);
-        assert_eq!(list_rows(&tracks, "  blue   hours ", ListSort::Original), [0, 3]);
-        assert_eq!(list_rows(&tracks, "nothing", ListSort::Original), Vec::<usize>::new());
-        assert_eq!(list_rows(&tracks, "", ListSort::Title), [1, 2, 0, 3]);
-        // the same artist: by album
-        assert_eq!(list_rows(&tracks, "", ListSort::Artist), [1, 2, 0, 3]);
-        assert_eq!(list_rows(&tracks, "", ListSort::Album), [2, 0, 3, 1]);
-        // equal lengths keep their order
-        assert_eq!(list_rows(&tracks, "", ListSort::Length), [1, 3, 0, 2]);
-        assert_eq!(list_rows(&tracks, "blue", ListSort::Length), [3, 0]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Persisted user settings and session tokens.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
@@ -112,6 +113,9 @@ pub struct Settings {
     /// Playlists and mixes whose songs are mixed whatever `transition` says.
     #[serde(deserialize_with = "or_default")]
     pub mix_lists: Vec<String>,
+    /// How lists are sorted that are not in their original order.
+    #[serde(deserialize_with = "or_default")]
+    pub list_orders: BTreeMap<String, String>,
     /// Crossfade length in seconds.
     pub crossfade_secs: f32,
     /// Make songs about equally loud (TIDAL's `ReplayGain` values).
@@ -304,6 +308,7 @@ impl Default for Settings {
             transition: TransitionMode::Off,
             mix: false,
             mix_lists: Vec::new(),
+            list_orders: BTreeMap::new(),
             crossfade_secs: 6.0,
             normalize: true,
             normalize_album: false,
@@ -656,6 +661,22 @@ mod tests {
             assert_eq!(read(&format!(r#"{{"transition": "Crossfade", "mix": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Crossfade);
             assert_eq!(read(&format!(r#"{{"transition": "Crossfade", "mix_lists": {unknown}, "refresh_token": "r"}}"#)), TransitionMode::Crossfade);
         }
+    }
+
+    #[test]
+    fn odd_list_orders_cost_no_other_setting() {
+        let read = |text: &str| {
+            let settings: Settings = serde_json::from_str(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(settings.refresh_token, "r", "{text}");
+            settings.list_orders
+        };
+        assert!(read(r#"{"refresh_token": "r"}"#).is_empty());
+        for odd in ["3", "null", r#"["added"]"#, r#"{"a": "added", "b": 3}"#] {
+            assert!(read(&format!(r#"{{"list_orders": {odd}, "refresh_token": "r"}}"#)).is_empty(), "{odd}");
+        }
+        let orders: BTreeMap<String, String> = [("a".into(), "-added".into()), ("b".into(), "of a later version".into())].into();
+        let settings = Settings { list_orders: orders.clone(), refresh_token: "r".into(), ..Settings::default() };
+        assert_eq!(read(&serde_json::to_string(&settings).unwrap()), orders);
     }
 
     #[test]
