@@ -286,6 +286,7 @@ impl App {
         };
         self.open_playlist.iter_mut().for_each(change_page);
         self.selection.iter_mut().for_each(|selection| selection.rename(uuid, ids));
+        self.current.iter_mut().chain(&mut self.queue).for_each(|song| change(&mut song.item_id));
         for loc in self.history.iter_mut().chain(&mut self.forward_history) {
             if let Loc::Playlist(open) = loc {
                 change_page(open);

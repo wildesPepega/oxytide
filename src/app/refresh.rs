@@ -179,6 +179,11 @@ impl Refresh {
         self.under_way.get(what).is_some_and(|&(_, since)| now < since + LOST)
     }
 
+    /// Whether TIDAL is still to say what is in this list.
+    pub fn is_awaited(&self, uuid: &str) -> bool {
+        self.is_under_way(uuid, Instant::now())
+    }
+
     fn sent(&mut self, what: &str, number: u64, now: Instant) {
         self.under_way.insert(what.to_string(), (number, now));
     }

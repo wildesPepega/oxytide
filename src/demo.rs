@@ -55,6 +55,7 @@ pub fn settings(mut cfg: Settings) -> Settings {
     }
     cfg.last_track = None;
     cfg.last_source = None;
+    cfg.last_list = None;
     cfg
 }
 

@@ -13,6 +13,7 @@ mod mix_view;
 mod mixing;
 mod own_mixes;
 mod pieces;
+mod playing_list;
 mod playlist_drag;
 mod playlist_edit;
 mod queue_edit;
@@ -51,7 +52,7 @@ use crate::scrobble::{ScrobbleCmd, ScrobbleEv, Service};
 use crate::eq::EqShared;
 use crate::link;
 use crate::nav::shuffle_with;
-use crate::model::{total_length, Album, Artist, ArtistPage, CreditGroup, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
+use crate::model::{total_length, Album, Artist, ArtistPage, CreditGroup, Entry, ImportTrack, ItemId, Lyrics, Playlist, Saved, SearchResults, Song, Track};
 use crate::net::{Cmd, Ev, Net, Opened};
 use crate::own_changes::keep_shown;
 use crate::pulse::Pulse;
@@ -415,6 +416,9 @@ pub struct App {
     like_changes: Vec<controls::LikeChange>,
     refresh: refresh::Refresh,
     playing_from: Option<String>,
+    /// The lists that `playing_from` is or can be again, with their names.
+    noted: Vec<Playlist>,
+    sought: Option<playing_list::SoughtSong>,
     /// What to do with playlists as soon as their songs are there, in the order it was chosen.
     pending: Vec<(Playlist, PlAction)>,
     /// Saved songs, for playing without a connection.
@@ -847,6 +851,8 @@ impl App {
             like_changes: Vec::new(),
             refresh: refresh::Refresh::new(Instant::now()),
             playing_from: None,
+            noted: Vec::new(),
+            sought: None,
             pending: Vec::new(),
             downloads,
             offline: false,
@@ -1086,6 +1092,7 @@ impl App {
             }
             app.queue = vec![track.clone()];
             app.queue_index = 0;
+            app.noted.extend(app.cfg.last_list.clone());
             if !app.restore_queue(track.id) {
                 // Restore the playlist/album the track came from, positioned at that track.
                 let restored = app.cfg.last_source.clone().and_then(|src| {
@@ -1561,7 +1568,7 @@ impl App {
                         // nothing of a jam goes to disk
                         if self.jam.is_none() {
                             self.cfg.last_track = Some((*track).clone());
-                            self.cfg.last_source = self.playing_from.clone();
+                            self.keep_source();
                             self.cfg.last_position = 0.0;
                             self.dirty = true;
                         }
@@ -1954,6 +1961,7 @@ impl App {
             }
             TrackAction::OpenArtist(artist) => self.open_artist(artist.id, Some(artist)),
             TrackAction::OpenAlbum(album) => self.open_playlist_from(&album.as_playlist()),
+            TrackAction::ShowInList => self.show_in_list(Entry::from(&track)),
             TrackAction::PlayNext => {
                 self.queue_insert(track, true);
                 self.toast("Playing next".into());
@@ -2245,7 +2253,7 @@ impl App {
         // nothing of a jam goes to disk
         if self.jam.is_none() {
             self.cfg.last_track = Some(track.clone());
-            self.cfg.last_source = self.playing_from.clone();
+            self.keep_source();
             self.cfg.last_position = self.resume.filter(|(id, _)| *id == track.id).map_or(0.0, |(_, at)| at);
             self.dirty = true;
         }
@@ -2720,6 +2728,9 @@ impl App {
         if !shows_view {
             return;
         }
+        if takes_key(ctx, Key::J, Modifiers::NONE) {
+            self.go_to_playing();
+        }
         for (key, control) in [(Key::L, Control::Like), (Key::S, Control::Shuffle), (Key::R, Control::Repeat), (Key::Q, Control::Queue)] {
             // Without a song L says nothing: "Nothing is playing" is for those who cannot see the window.
             if takes_key(ctx, key, Modifiers::NONE) && (key != Key::L || self.current.is_some()) {
@@ -2859,6 +2870,9 @@ impl App {
             }
             Loc::Playlist(open) => {
                 let uuid = open.uuid.clone();
+                if !self.shown_rows.are_of(&uuid) {
+                    self.list_filter.clear();
+                }
                 self.list_order = self.order_of_list(&uuid);
                 self.open_playlist = Some(open);
                 self.view = View::Playlists;
@@ -3765,7 +3779,9 @@ impl App {
         self.cfg.user_name.clear();
         self.cfg.user_picture.clear();
         self.cfg.last_track = None;
-        self.cfg.last_source = None;
+        (self.cfg.last_source, self.cfg.last_list) = (None, None);
+        (self.playing_from, self.sought) = (None, None);
+        self.noted.clear();
         self.forget_queue();
         // the network side forgets the tokens too, and drops what was asked for until now; first, so that
         // no answer on its way writes to the cache after it is cleared
@@ -4212,7 +4228,7 @@ impl App {
             let limit = if all { 5 } else { results.tracks.len() };
             for (i, track) in results.tracks.iter().take(limit).enumerate() {
                 let is_current = current_id == Some(track.id);
-                let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+                let ctx = TrackCtx { is_picked: None, playing_list: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
                 let resp = track_row(ui, &self.textures, i + 1, track, is_current, &mut want, &ctx, &mut menu_action);
                 if resp.clicked() {
                     play_single = Some(track.clone());
@@ -4439,6 +4455,7 @@ impl App {
     fn tracks_failed(&mut self, uuid: &str, message: String) {
         let waiting = self.take_pending(uuid);
         self.refresh.load_failed(uuid);
+        self.sought_failed(uuid);
         self.request_failed(match waiting.first() {
             Some((pl, _)) => format!("Could not load “{}”: {message}", pl.title),
             None => message,
@@ -4508,6 +4525,9 @@ impl App {
         }
         let source = Some(pl.uuid.clone());
         let is_played = matches!(action, PlAction::Play | PlAction::Shuffle | PlAction::Queue);
+        if is_played {
+            self.note_list(pl);
+        }
         let tracks = if is_played { self.in_order_of_list(&pl.uuid, tracks) } else { tracks };
         match action {
             PlAction::Shuffle => self.shuffle_tracks(tracks, source),
@@ -4820,6 +4840,7 @@ impl App {
         if self.playing_from.as_deref() == Some(uuid.as_str()) {
             self.playing_from = None;
         }
+        self.forget_list(&uuid);
         self.send_change(Cmd::DeletePlaylist { uuid });
     }
 
@@ -4883,6 +4904,7 @@ impl App {
             return;
         };
         let selects_all = std::mem::take(&mut self.selects_all);
+        let sought = self.find_sought(ui, &open);
         // the songs as shown (filtered, sorted): playing starts there and follows that order
         let rows = self.shown_rows.of(&open, &self.list_filter, self.list_order);
         let shown = || rows.iter().filter_map(|&i| open.tracks.get(i).cloned()).collect::<Vec<Track>>();
@@ -4924,9 +4946,11 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if !rows.is_empty() && action_button(ui, icons::PLAY, "Play all", true).clicked() {
+                        self.note_list(&open.as_playlist());
                         self.play_collection_tracks(shown(), Some(open.uuid.clone()));
                     }
                     if !rows.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
+                        self.note_list(&open.as_playlist());
                         self.shuffle_tracks(shown(), Some(open.uuid.clone()));
                     }
                     if let Some(is_on) = self.asks_for_mix(&open.uuid) {
@@ -5016,7 +5040,7 @@ impl App {
             let next = editable.and_then(|_| open.tracks.get(*rows.get(pos + 1)?)).filter(|next| next.id != track.id);
             let is_picked = self.selection.as_ref().map(|selection| selection.has(&selection::RowKey::of(track, *nth)));
             count_picked += usize::from(is_picked == Some(true));
-            let ctx = TrackCtx { is_picked, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), can_move: can_move && track.item_id.is_some(), last: open.tracks.len() - 1, drags: dragged.is_some(), list: Some(&open.uuid), in_queue: None, nth: Some(*nth), next, notes: notes.as_deref(), rows: self.rows };
+            let ctx = TrackCtx { is_picked, playing_list: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: own.then_some(i), can_move: can_move && track.item_id.is_some(), last: open.tracks.len() - 1, drags: dragged.is_some(), list: Some(&open.uuid), in_queue: None, nth: Some(*nth), next, notes: notes.as_deref(), rows: self.rows };
             let opacity = (dragged == Some(pos)).then(|| ui.opacity());
             if opacity.is_some() {
                 ui.multiply_opacity(pieces::FADED);
@@ -5027,6 +5051,9 @@ impl App {
             }
             if ctx.can_move && press.as_ref().is_some_and(|press| lifts_row(ui, press, &resp)) {
                 pressed = Some(pos);
+            }
+            if sought == Some(i) {
+                Self::scroll_to_sought(ui, resp.rect);
             }
             let row = between_rows::Row { song: track, nth: *nth, rect: resp.rect };
             if let Some((notes, above)) = editable.zip(above.replace(row)).filter(|(_, above)| is_picked.is_none() && dragged.is_none() && above.song.id != track.id) {
@@ -5075,6 +5102,7 @@ impl App {
         } else if let Some(row) = clicked.filter(|_| self.is_selecting() || modifiers.shift || modifiers.command) {
             self.select_row(ui, &rows, head, row, modifiers.shift);
         } else if let Some(row) = clicked {
+            self.note_list(&open.as_playlist());
             self.play_tracks(shown(), row, Some(open.uuid.clone()));
         }
     }
@@ -5533,7 +5561,7 @@ impl App {
             section_title(ui, "Popular tracks");
             let limit = if self.artist_all_tracks { page.top_tracks.len() } else { 5 };
             for (i, track) in page.top_tracks.iter().take(limit).enumerate() {
-                let ctx = TrackCtx { is_picked: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
+                let ctx = TrackCtx { is_picked: None, playing_list: None, liked: &self.liked_ids, playlists: &self.playlists, playing: self.playing, bars: self.viz, downloads: &self.downloads, offline: self.offline, lrclib_off: self.cfg.songs_without_lrclib(), lrclib_shown: self.song_of_lrclib(), remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: self.rows };
                 let resp = track_row(
                     ui,
                     &self.textures,
@@ -5601,6 +5629,9 @@ impl App {
         }
 
         self.request_all(want);
+        if play_top || shuffle_top || play.is_some() {
+            self.note_list(&Playlist { uuid: format!("artist:{}", artist.id), title: artist.name.clone(), ..Default::default() });
+        }
         if play_top {
             self.play_collection_tracks(page.top_tracks.clone(), Some(format!("artist:{}", artist.id)));
         }
@@ -6427,6 +6458,7 @@ enum TrackAction {
     Share(ShareTarget),
     OpenArtist(Artist),
     OpenAlbum(Album),
+    ShowInList,
     /// Keep the song downloaded (true) or let it go.
     Download(bool),
     /// Take it out of the open playlist, at this place in it.
@@ -6455,6 +6487,8 @@ struct InQueue {
 }
 
 struct TrackCtx<'a> {
+    /// The name of the list that the song was started from, in the menu of the current one.
+    playing_list: Option<&'a str>,
     liked: &'a HashSet<u64>,
     playlists: &'a [Playlist],
     playing: bool,
@@ -6712,6 +6746,14 @@ fn track_menu(
         }
     }
     ui.separator();
+    if let Some(list) = ctx.playing_list {
+        if ui.button(item(icons::CROSSHAIR_SIMPLE, &format!("Show in “{list}”"))).clicked() {
+            *action = Some((track.clone(), TrackAction::ShowInList));
+            ui.close_menu();
+        }
+    } else {
+        ui.skip_ahead_auto_ids(1);
+    }
     if let Some(album) = album_of(track) {
         if ui.button(item(icons::VINYL_RECORD, "Go to album")).clicked() {
             *action = Some((track.clone(), TrackAction::OpenAlbum(album)));
@@ -9848,7 +9890,7 @@ mod tests {
             .collect();
         let downloads = crate::download::Downloads::new(Some(std::env::temp_dir().join("oxytide-row-test")));
         let (liked, textures) = (HashSet::new(), Textures::new(TEXTURE_BYTES));
-        let row_ctx = TrackCtx { is_picked: None, liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: Rows::Text };
+        let row_ctx = TrackCtx { is_picked: None, playing_list: None, liked: &liked, playlists: &[], playing: true, bars: [0.0; VIZ_BARS], downloads: &downloads, offline: false, lrclib_off: &[], lrclib_shown: None, remove_at: None, can_move: false, last: 0, drags: false, list: None, in_queue: None, nth: None, next: None, notes: None, rows: Rows::Text };
         let ctx = egui::Context::default();
         ui::setup_fonts(&ctx);
         let draw = |offset: f32| {

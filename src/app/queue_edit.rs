@@ -63,6 +63,11 @@ impl Steps {
         self.steps.back().map(|kept| kept.number)
     }
 
+    /// Whether an undo can bring back a queue that was started from this list.
+    pub fn has_list(&self, uuid: &str) -> bool {
+        self.steps.iter().any(|kept| matches!(&kept.step, Step::Replaced { queue, .. } if queue.playing_from.as_deref() == Some(uuid)))
+    }
+
     /// The songs play in a new order. A replaced queue has its own, and what came before it counts again with it.
     fn forget_order(&mut self) {
         while self.steps.pop_back_if(|kept| !matches!(kept.step, Step::Replaced { .. })).is_some() {}
@@ -171,7 +176,7 @@ impl App {
         self.now_quality.clear();
         self.now_signal = None;
         self.cfg.last_track.clone_from(&self.current);
-        self.cfg.last_source.clone_from(&self.playing_from);
+        self.keep_source();
         self.wait_for_play(self.position);
         self.tell_transition();
         if let Some(track) = self.current.clone() {

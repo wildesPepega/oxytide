@@ -433,6 +433,9 @@ impl App {
                 if is_next {
                     self.queue_next(songs);
                 } else {
+                    if let Some(open) = &self.open_playlist {
+                        self.note_list(&open.as_playlist());
+                    }
                     self.queue_all(songs, self.open_playlist.as_ref().map(|open| open.uuid.clone()));
                 }
                 true

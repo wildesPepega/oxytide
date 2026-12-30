@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::eq::EqSettings;
-use crate::model::Track;
+use crate::model::{Playlist, Track};
 use crate::scrobble::ListenHost;
 use crate::transition::{Transition, TransitionMode};
 
@@ -152,6 +152,9 @@ pub struct Settings {
     pub last_position: f64,
     /// Playlist/album/mix the last track was played from (`None` for single songs).
     pub last_source: Option<String>,
+    /// That list with its name.
+    #[serde(deserialize_with = "or_default")]
+    pub last_list: Option<Playlist>,
     /// Where that track is in the kept queue, and in its shuffled order.
     pub last_index: usize,
     pub last_shuffle_pos: usize,
@@ -331,6 +334,7 @@ impl Default for Settings {
             last_track: None,
             last_position: 0.0,
             last_source: None,
+            last_list: None,
             last_index: 0,
             last_shuffle_pos: 0,
             last_search_hint: usize::MAX,
@@ -677,6 +681,20 @@ mod tests {
         let orders: BTreeMap<String, String> = [("a".into(), "-added".into()), ("b".into(), "of a later version".into())].into();
         let settings = Settings { list_orders: orders.clone(), refresh_token: "r".into(), ..Settings::default() };
         assert_eq!(read(&serde_json::to_string(&settings).unwrap()), orders);
+    }
+
+    #[test]
+    fn an_odd_last_list_costs_no_other_setting() {
+        let read = |list: &str| {
+            let settings: Settings = serde_json::from_str(&format!(r#"{{"last_list": {list}, "refresh_token": "r"}}"#)).unwrap_or_else(|error| panic!("{list}: {error}"));
+            assert_eq!(settings.refresh_token, "r", "{list}");
+            settings.last_list
+        };
+        for odd in ["3", "null", "[]", r#""Evening""#, r#"{"uuid": 3}"#] {
+            assert!(read(odd).is_none_or(|list| list.uuid.is_empty()), "{odd}");
+        }
+        let list = Playlist { uuid: "a".into(), title: "Evening".into(), ..Playlist::default() };
+        assert_eq!(read(&serde_json::to_string(&list).unwrap()).map(|list| (list.uuid, list.title)), Some(("a".into(), "Evening".into())));
     }
 
     #[test]

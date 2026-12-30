@@ -163,6 +163,11 @@ impl ShownRows {
         }
         self.rows.clone()
     }
+
+    /// Whether this list was the last one on the page.
+    pub fn are_of(&self, uuid: &str) -> bool {
+        self.uuid == uuid
+    }
 }
 
 /// Rows without a value go last whichever way the others are sorted.
