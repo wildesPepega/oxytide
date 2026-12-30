@@ -60,6 +60,10 @@ impl State {
     fn end(&self) -> u64 {
         self.base + self.buf.len() as u64
     }
+
+    fn reaches_end(&self) -> bool {
+        self.len.is_some_and(|len| self.end() >= len)
+    }
 }
 
 struct Shared {
@@ -85,6 +89,21 @@ impl Shared {
     fn lose<E>(&self, error: E) -> E {
         self.is_lost.store(true, Ordering::Relaxed);
         error
+    }
+
+    /// Fails once the reader has gone.
+    fn wanted(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) { Err("stopped".into()) } else { Ok(()) }
+    }
+
+    /// One more failure in a row: pauses before the next request, or gives up.
+    async fn fail(&self, failures: &mut u32, error: String) -> Result<(), String> {
+        *failures += 1;
+        if *failures > RETRIES {
+            return Err(self.lose(error));
+        }
+        tokio::time::sleep(Duration::from_millis(250 << *failures)).await;
+        Ok(())
     }
 }
 
@@ -461,9 +480,7 @@ async fn pump(http: &Http, resp: &mut reqwest::Response, shared: &Shared, mut sk
             let notified = shared.moved.notified();
             {
                 let state = shared.lock();
-                if shared.cancel.load(Ordering::Relaxed) {
-                    return Err("stopped".into());
-                }
+                shared.wanted()?;
                 if state.want.is_some() {
                     return Ok(Pass::Restart);
                 }
@@ -502,6 +519,7 @@ async fn pump(http: &Http, resp: &mut reqwest::Response, shared: &Shared, mut sk
 async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
     let mut failures = 0;
     loop {
+        shared.wanted()?;
         let from = {
             let mut state = shared.lock();
             if let Some(want) = state.want.take() {
@@ -509,7 +527,7 @@ async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
                 state.buf.clear();
                 state.done = false;
             }
-            let all_there = state.len.is_some_and(|l| state.end() >= l);
+            let all_there = state.reaches_end();
             state.done = all_there;
             (!all_there).then(|| state.end())
         };
@@ -518,9 +536,7 @@ async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
             shared.arrived.notify_all();
             loop {
                 let notified = shared.moved.notified();
-                if shared.cancel.load(Ordering::Relaxed) {
-                    return Err("stopped".into());
-                }
+                shared.wanted()?;
                 if shared.lock().want.is_some() {
                     break;
                 }
@@ -535,26 +551,19 @@ async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
         let mut resp = match resp {
             Ok(r) if r.status().is_success() => r,
             Ok(r) if r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
-                // past the end: that is where the stream ends
-                set_len_to_end(shared);
+                // past the end, whatever length was known; one that has this place in it would lead here again
+                let len = len_in_range(&r).filter(|len| *len <= from).unwrap_or(from);
+                shared.lock().len = Some(len);
                 continue;
             }
             Ok(r) => return Err(format!("the stream answered with {}", r.status())),
             Err(e) => {
-                failures += 1;
-                if failures > RETRIES {
-                    return Err(shared.lose(e));
-                }
-                tokio::time::sleep(Duration::from_millis(250 << failures)).await;
+                shared.fail(&mut failures, e).await?;
                 continue;
             }
         };
         let partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let len = if partial {
-            resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|v| v.parse().ok())
-        } else {
-            resp.content_length()
-        };
+        let len = if partial { len_in_range(&resp) } else { resp.content_length() };
         {
             let mut state = shared.lock();
             if len.is_some() {
@@ -563,23 +572,32 @@ async fn fetch_file(url: &str, shared: &Shared) -> Result<(), String> {
         }
         shared.arrived.notify_all();
         let skip = if partial { 0 } else { from };
-        match pump(&http, &mut resp, shared, skip, failures).await {
+        let pass = pump(&http, &mut resp, shared, skip, failures).await;
+        let has_more = shared.lock().end() > from;
+        match pass {
             Ok(Pass::Restart) => failures = 0,
-            // all there now, or the server closed early (a long pause): the loop decides
-            Ok(Pass::End) => set_len_to_end(shared),
-            Err(e) if shared.cancel.load(Ordering::Relaxed) => return Err(e),
-            Err(e) => {
-                if shared.lock().end() > from {
+            Ok(Pass::End) => {
+                set_len_to_end(shared);
+                // all there now, or the server closed early (a long pause): the loop decides
+                if has_more || shared.lock().reaches_end() {
                     failures = 0;
+                } else {
+                    shared.fail(&mut failures, "the answer was empty".into()).await?;
                 }
-                failures += 1;
-                if failures > RETRIES {
-                    return Err(shared.lose(e));
-                }
+            }
+            Err(e) if shared.cancel.load(Ordering::Relaxed) => return Err(e),
+            Err(e) if has_more => {
+                failures = 1;
                 log::debug!("stream interrupted ({e}), going on");
             }
+            Err(e) => shared.fail(&mut failures, e).await?,
         }
     }
+}
+
+/// The length of the whole file as `Content-Range` gives it.
+fn len_in_range(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?.rsplit('/').next()?.parse().ok()
 }
 
 /// Without a length from the server, the stream ends where the bytes ended.
@@ -597,6 +615,7 @@ async fn fetch_sequence(urls: &[String], shared: &Shared) -> Result<(), String> 
         // a segment that breaks off is fetched again from where it stopped
         let mut got: u64 = 0;
         loop {
+            shared.wanted()?;
             let http = Http::get().ok_or("no HTTP client")?;
             let mut req = http.client.get(url);
             if got > 0 {
@@ -621,13 +640,7 @@ async fn fetch_sequence(urls: &[String], shared: &Shared) -> Result<(), String> 
                 Ok(Pass::End) => break,
                 Ok(Pass::Restart) => return Err("cannot jump in this stream".into()),
                 Err(e) if shared.cancel.load(Ordering::Relaxed) => return Err(e),
-                Err(e) => {
-                    failures += 1;
-                    if failures > RETRIES {
-                        return Err(shared.lose(e));
-                    }
-                    tokio::time::sleep(Duration::from_millis(250 << failures)).await;
-                }
+                Err(e) => shared.fail(&mut failures, e).await?,
             }
         }
     }
@@ -638,18 +651,32 @@ async fn fetch_sequence(urls: &[String], shared: &Shared) -> Result<(), String> 
 pub mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::Receiver;
 
-    /// A tiny HTTP server for tests: serves `data` with range support, `delay` per 16 KiB.
-    pub fn serve(data: Arc<Vec<u8>>, ranges: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    /// A tiny HTTP server for tests: serves `data` with range support.
+    pub fn serve(data: Arc<Vec<u8>>, ranges: bool) -> (String, Arc<AtomicUsize>) {
+        answer(move |from| {
+            let head = if ranges && from > 0 {
+                format!("206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}", data.len() - from, data.len() - 1, data.len())
+            } else {
+                format!("200 OK\r\nContent-Length: {}", data.len())
+            };
+            (head, if ranges { data[from..].to_vec() } else { data.to_vec() })
+        })
+    }
+
+    /// Answers each request with the status, headers and body that `with` has for the place it asks for, and
+    /// hangs up. Counts the requests.
+    fn answer(with: impl Fn(usize) -> (String, Vec<u8>) + Send + Sync + 'static) -> (String, Arc<AtomicUsize>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}/t", listener.local_addr().unwrap().port());
-        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = requests.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (count, with) = (requests.clone(), Arc::new(with));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
-                let data = data.clone();
+                let with = with.clone();
                 count.fetch_add(1, Ordering::Relaxed);
                 std::thread::spawn(move || {
                     let mut req = Vec::new();
@@ -659,18 +686,9 @@ pub mod tests {
                     }
                     let text = String::from_utf8_lossy(&req).to_lowercase();
                     let from: usize = text.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()?.trim().parse().ok()).unwrap_or(0);
-                    let head = if ranges && from > 0 {
-                        format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n", data.len() - from, data.len() - 1, data.len())
-                    } else {
-                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len())
-                    };
-                    let body = if ranges { &data[from..] } else { &data[..] };
-                    let _ = s.write_all(head.as_bytes());
-                    for chunk in body.chunks(16 * 1024) {
-                        if s.write_all(chunk).is_err() {
-                            return;
-                        }
-                    }
+                    let (head, body) = with(from);
+                    let _ = s.write_all(format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n").as_bytes());
+                    let _ = s.write_all(&body);
                 });
             }
         });
@@ -938,6 +956,84 @@ pub mod tests {
                 // left alone, the download would be patient for five seconds
                 assert_eq!(gone.recv_timeout(Duration::from_secs(4)), Ok(()));
             }
+        }
+    }
+
+    /// A file of `len` bytes whose server says that they are `said`. Behind its end it answers with 416 and `range`.
+    fn misjudged(len: usize, said: usize, range: Option<String>) -> (String, Arc<AtomicUsize>) {
+        answer(move |from| {
+            if from < len {
+                (format!("206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{said}", len - from, len - 1), vec![7; len - from])
+            } else {
+                let range = range.as_ref().map(|range| format!("\r\nContent-Range: {range}")).unwrap_or_default();
+                (format!("416 Range Not Satisfiable\r\nContent-Length: 0{range}"), Vec::new())
+            }
+        })
+    }
+
+    #[test]
+    fn a_file_shorter_than_said_ends() {
+        // the last one contradicts the answer it comes with
+        for range in [Some("bytes */4000"), None, Some("bytes */*"), Some("4000 bytes"), Some("bytes */9000")] {
+            let (url, requests) = misjudged(4000, 10_000, range.map(str::to_owned));
+            let mut reader = StreamReader::open(Plan::File(url)).unwrap();
+            let mut bytes = Vec::new();
+            let end = reader.read_to_end(&mut bytes).map_err(|e| e.to_string());
+            assert_eq!((end, requests.load(Ordering::Relaxed)), (Ok(4000), 2), "{range:?}");
+            assert!(reader.supply().ahead() == (0, true) && !reader.stopper().is_lost());
+        }
+    }
+
+    #[test]
+    fn a_seek_behind_the_end_reads_nothing() {
+        for (said, range) in [(MIB, None), (20 * MIB, None), (20 * MIB, Some(format!("bytes */{MIB}")))] {
+            let (url, requests) = misjudged(MIB, said, range.clone());
+            let mut reader = StreamReader::open(Plan::File(url)).unwrap();
+            reader.seek(SeekFrom::Start(10 * MIB as u64)).unwrap();
+            assert_eq!(reader.read(&mut [0; 10]).map_err(|e| e.to_string()), Ok(0), "{said}, {range:?}");
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes.len(), MIB, "{said}, {range:?}");
+            assert!(requests.load(Ordering::Relaxed) <= 5, "{requests:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_without_bytes_is_a_failure() {
+        let empty = || ("206 Partial Content\r\nContent-Length: 0\r\nContent-Range: bytes 4000-9999/10000".to_owned(), Vec::new());
+        let (url, requests) = answer(move |from| if from == 0 { ("206 Partial Content\r\nContent-Length: 4000\r\nContent-Range: bytes 0-3999/10000".into(), vec![7; 4000]) } else { empty() });
+        let mut reader = StreamReader::open(Plan::File(url)).unwrap();
+        let mut bytes = Vec::new();
+        assert!(reader.read_to_end(&mut bytes).is_err());
+        assert_eq!((bytes.len(), requests.load(Ordering::Relaxed)), (4000, 1 + 1 + RETRIES as usize));
+        assert!(reader.stopper().is_lost());
+    }
+
+    #[test]
+    fn only_failures_in_a_row_count() {
+        const LEN: usize = RETRIES as usize + 2;
+        let nth = AtomicUsize::new(0);
+        // one byte, nothing, one byte
+        let (url, _) = answer(move |from| {
+            let count = (nth.fetch_add(1, Ordering::Relaxed) + 1) % 2;
+            (format!("206 Partial Content\r\nContent-Length: {count}\r\nContent-Range: bytes {from}-{from}/{LEN}"), vec![7; count])
+        });
+        let mut reader = StreamReader::open(Plan::File(url)).unwrap();
+        assert_eq!(reader.read_to_end(&mut Vec::new()).map_err(|e| e.to_string()), Ok(LEN));
+    }
+
+    #[test]
+    fn a_song_not_wanted_asks_nothing_more() {
+        for is_file in [true, false] {
+            let (url, requests) = answer(|_| ("200 OK\r\nContent-Length: 10".into(), Vec::new()));
+            let reader = StreamReader::start(if is_file { Plan::File(url) } else { Plan::Sequence(vec![url]) });
+            until("nobody asked", || requests.load(Ordering::Relaxed) > 0);
+            // into the pause of half a second after the first failure
+            std::thread::sleep(Duration::from_millis(200));
+            drop(reader);
+            std::thread::sleep(Duration::from_millis(800));
+            assert_eq!(requests.load(Ordering::Relaxed), 1, "is a file: {is_file}");
         }
     }
 
