@@ -74,7 +74,6 @@ impl From<ListSort> for ListOrder {
 }
 
 impl ListOrder {
-    /// What the settings call it.
     pub fn word(self) -> Option<String> {
         let (_, word) = WORDS.iter().find(|(by, _)| *by == self.by)?;
         Some(format!("{}{word}", if self.is_reversed { "-" } else { "" }))
@@ -96,7 +95,6 @@ impl ListOrder {
         if self.is_reversed == (self.by == ListSort::Added) { icons::ARROW_UP } else { icons::ARROW_DOWN }
     }
 
-    /// What the button of the toolbar says.
     pub fn label(self) -> String {
         match ListSort::ALL.iter().find(|(by, _)| *by == self.by) {
             Some((by, name)) if *by != ListSort::Original => format!("Sort: {name} {}", self.arrow()),
@@ -190,7 +188,6 @@ fn key(track: &Track) -> Option<(u8, char)> {
 }
 
 impl App {
-    /// As the user has left it.
     pub(super) fn order_of_list(&self, uuid: &str) -> ListOrder {
         self.cfg.list_orders.get(&self.list_key(uuid)).map(|word| ListOrder::from_word(word)).unwrap_or_default()
     }
@@ -216,7 +213,6 @@ impl App {
         list_rows(&tracks, "", order, uuid == LIKED_UUID).into_iter().map(|place| tracks[place].clone()).collect()
     }
 
-    /// The button of the toolbar and its menu.
     pub(super) fn sort_button(&mut self, ui: &mut Ui, open: &OpenPlaylist) {
         let order = self.list_order;
         let button = ui::toggle_button_with_id(ui, Id::new(("list_toolbar", "Sort")), icons::SORT_ASCENDING, &order.label(), false);
@@ -228,7 +224,7 @@ impl App {
             ui.set_min_width(170.0);
             let height = (ui.ctx().screen_rect().height() - 32.0).max(0.0);
             menu_scroll(height).show(ui, |ui| {
-                for (by, name) in ListSort::ALL.into_iter().filter(|(by, _)| by.sorts(&open.tracks, open.uuid == LIKED_UUID)) {
+                for (by, name) in ListSort::ALL.into_iter().filter(|(by, _)| *by == order.by || by.sorts(&open.tracks, open.uuid == LIKED_UUID)) {
                     let is_chosen = by == order.by;
                     let name = if is_chosen && by != ListSort::Original { format!("{name} {}", order.arrow()) } else { name.into() };
                     if ui.selectable_label(is_chosen, name).clicked() {
@@ -242,7 +238,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{vec2, Event, Modifiers, MouseWheelUnit, Rect};
+    use eframe::egui::{vec2, Event, Key, Modifiers, MouseWheelUnit, Rect};
 
     use super::*;
     use crate::app::pieces::tests::{flood, WINDOW};
@@ -694,6 +690,49 @@ mod tests {
             assert!(["Original order", "Title", "Artist", "Album", "Length"].iter().all(|name| drawn.contains(name)));
             assert_eq!(SOME.map(|name| !drawn.texts(name).is_empty()), offered, "{uuid}");
         }
+    }
+
+    #[test]
+    fn the_chosen_order_is_offered_though_no_song_has_it() {
+        let mut test = TestApp::new(WINDOW);
+        test.open_songs(3);
+        test.app.set_list_order("Morning", ListSort::Tempo.into());
+        let drawn = open_menu(&mut test);
+        assert_eq!(["Tempo ↑", "Key", "Date added"].map(|name| drawn.texts(&name.replace('↑', ARROW_UP)).len()), [1, 0, 0]);
+    }
+
+    #[test]
+    fn an_artist_keeps_the_focus_when_the_toolbar_wraps() {
+        let mut lost = vec![];
+        for theme in [GLASS, FLOOD] {
+            let window = vec2(480.0, 900.0);
+            let mut test = if theme == FLOOD { flood(window) } else { TestApp::new(window) };
+            test.open_songs(6);
+            test.app.open_playlist.as_mut().unwrap().uuid = LIKED_UUID.into();
+            let is_one_line = |test: &TestApp| (part(test, "field").center().y - part(test, "Sort").center().y).abs() < 1.0;
+            let focused = |test: &TestApp| test.ctx.memory(|memory| memory.focused()).and_then(|id| test.ctx.read_response(id)).map(|link| link.rect);
+            let artist = |test: &mut TestApp| settled(test).texts("Artist 3")[0].center();
+            let place = artist(&mut test);
+            assert!(is_one_line(&test), "{theme}");
+            for _ in 0..80 {
+                if focused(&test).is_some_and(|link| link.contains(place) && link.height() < 30.0) {
+                    break;
+                }
+                test.frame(vec![Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+                test.frame(vec![]);
+            }
+            assert!(focused(&test).is_some_and(|link| link.contains(place) && link.height() < 30.0), "{theme}: Tab does not reach the artist");
+
+            // the liked songs are in this order already
+            test.app.set_list_order(LIKED_UUID, ListSort::Added.into());
+            let place = artist(&mut test);
+            assert!(!is_one_line(&test), "{theme}");
+            let link = focused(&test);
+            if !link.is_some_and(|link| link.contains(place) && link.height() < 30.0) {
+                lost.push(format!("{theme}: {link:?}, not at {place:?}"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:?}");
     }
 
     #[test]

@@ -5112,7 +5112,10 @@ impl App {
                 buttons(ui, self);
             }
         });
-        if !has_room {
+        if has_room {
+            // As many as the second line takes, or the ids of the rows would change with it.
+            ui.skip_ahead_auto_ids(1);
+        } else {
             ui.horizontal(|ui| buttons(ui, self));
         }
         ui.add_space(6.0);
