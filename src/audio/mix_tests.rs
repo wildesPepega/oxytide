@@ -2000,6 +2000,8 @@ fn a_pause_in_a_fade_out_is_told_once() {
     assert!(stage.names() == ["started 1", "paused true"] && stage.is_asleep());
     // paused music has nothing to fade
     stage.ask(AudioCmd::FadeOut(Duration::from_secs(1)));
+    stage.play(frames(1.5));
+    assert!(stage.names() == ["started 1", "paused true"] && stage.is_asleep());
     stage.ask(AudioCmd::Toggle);
     let begin = stage.heard.len();
     stage.play(frames(2.0));
@@ -2018,6 +2020,66 @@ fn the_next_song_goes_on_with_a_fade_out() {
         assert!(stage.names().last().unwrap() == "paused true" && stage.is_asleep(), "{:?}", stage.names());
         assert_eq!(stage.count("paused"), 1);
         assert_eq!(stage.engine.cur.as_ref().unwrap().req.track.id, 2);
+    }
+}
+
+const MODES: [TransitionMode; 3] = [TransitionMode::Off, TransitionMode::Crossfade, TransitionMode::Mix];
+
+/// Song 1 (0.25) plays up to so many buffers before the end of the one in which song 2 (0.125) takes over.
+fn just_before_the_takeover(mode: TransitionMode, buffers: usize) -> Stage {
+    let follow = if mode == TransitionMode::Mix { Follow::Gapless } else { Follow::AsSet };
+    let stage = || Stage::within(mode, song(1, 4.0, level(0.25)), song(2, 4.0, level(0.125)), follow);
+    let mut whole = stage();
+    whole.play_until_started(2);
+    let mut stage = stage();
+    stage.play_to(whole.start(2).unwrap().0 - buffers * BUFFER);
+    assert_eq!(stage.names(), ["started 1"], "{mode:?}");
+    stage
+}
+
+#[test]
+fn a_fade_out_that_ends_with_a_takeover_is_a_pause_of_the_new_song() {
+    for mode in MODES {
+        let mut stage = just_before_the_takeover(mode, 10);
+        // one frame before the end of the buffer with the takeover
+        stage.ask(AudioCmd::FadeOut(Duration::from_secs_f64((10 * BUFFER - 1) as f64 / f64::from(RATE) + 1e-6)));
+        stage.play(10 * BUFFER);
+        stage.play(frames(1.0));
+        assert_eq!((stage.count("paused true"), stage.count("started 2")), (1, 1), "{mode:?}: {:?}", stage.said);
+        assert!(matches!(stage.said.last(), Some((_, Said::Started { id: 2, playing: false, .. }))), "{mode:?}: {:?}", stage.said);
+        assert!(stage.engine.paused && *stage.heard.last().unwrap() == [0.0; 2], "{mode:?}");
+        stage.ask(AudioCmd::Toggle);
+        let begin = stage.heard.len();
+        stage.play(frames(1.5));
+        assert!(stage.names().last().unwrap() == "paused false" && stage.is_level(begin + frames(1.0), 0.125), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_song_that_is_taken_back_just_after_it_took_over_is_the_current_one() {
+    type Do = fn(&mut Stage);
+    let commands: [(&str, Do); 2] = [
+        ("taken back", |stage| stage.ask(AudioCmd::ClearPreload)),
+        ("another one instead", |stage| {
+            stage.preload(song(3, 4.0, level(0.5)), Follow::AsSet);
+            stage.ask(AudioCmd::ClearPreload);
+        }),
+    ];
+    for mode in MODES {
+        for (what, command) in commands {
+            let mut stage = just_before_the_takeover(mode, 1);
+            // the engine does not know yet
+            stage.hear(BUFFER);
+            command(&mut stage);
+            stage.tick();
+            assert_eq!(stage.names(), ["started 1", "started 2"], "{mode:?}, {what}");
+            let begin = stage.heard.len();
+            stage.play(frames(2.5));
+            assert!(stage.is_level(begin + frames(1.0), 0.125), "{mode:?}, {what}");
+            stage.play_until_said(&Ended);
+            assert_eq!(stage.names(), ["started 1", "started 2", "ended"], "{mode:?}, {what}");
+            assert!(stage.engine.let_go.is_empty() && stage.engine.fading.is_empty(), "{mode:?}, {what}: nothing is kept");
+        }
     }
 }
 

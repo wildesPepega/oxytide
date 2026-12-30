@@ -721,9 +721,7 @@ impl Engine {
         if let Some(next) = self.next.take() {
             if next.held.is_none() {
                 self.send(MixCmd::Unqueue);
-                if self.transition.mode == TransitionMode::Mix || matches!(next.follow, Follow::Mix(_)) {
-                    self.let_go.push(next);
-                }
+                self.let_go.push(next);
             }
         }
         self.planned = false;
@@ -1112,6 +1110,10 @@ impl Engine {
                 MixEv::Faded => {
                     if std::mem::take(&mut self.fades) {
                         self.paused = true;
+                        // a song that has just taken over is still to be told, and as paused
+                        if let Some((.., playing)) = self.cur.as_mut().and_then(|cur| cur.announce.as_mut()) {
+                            *playing = None;
+                        }
                         ev.send(AudioEv::Paused(true));
                     }
                 }

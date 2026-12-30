@@ -255,6 +255,22 @@ mod tests {
             evening
         }
 
+        /// The song that loads fails: in the engine, or before that at TIDAL.
+        fn is_refused_by(&mut self, is_answered: bool) {
+            let track_id = self.test.app.loading.expect("a song to load");
+            if is_answered {
+                self.is_answered(track_id);
+            }
+            self.commands();
+            self.told();
+            if is_answered {
+                self.say(vec![AudioEv::Error { message: "none".into(), is_lost: false }]);
+            } else {
+                self.test.events.send(Ev::StreamFailed { track_id, message: "none".into(), is_lost: false }).unwrap();
+                self.test.frame(vec![]);
+            }
+        }
+
         fn timer(&self) -> (Option<Sleep>, bool) {
             (self.test.app.sleep, self.test.app.fades_to_sleep)
         }
@@ -579,6 +595,39 @@ mod tests {
             evening.told();
             evening.say(vec![AudioEv::BrokeOff { track_id: 2, at: 150.0, message: "gone".into(), is_saved, is_lost: false }]);
             evening.waits_with(3, 0.0);
+        }
+        // the second try does not even begin
+        for is_answered in [false, true] {
+            let mut evening = Evening::under_way();
+            evening.test.app.set_sleep(Some(Sleep::AfterSong));
+            evening.breaks_off(150.0);
+            evening.is_refused_by(is_answered);
+            evening.waits_with(3, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_song_that_never_began_leaves_the_timer_to_the_next_one() {
+        type Start = (&'static str, fn(&mut App));
+        let starts: [Start; 2] = [
+            ("a song of the queue", |app| app.queue_jump(2)),
+            ("a song that waited at its start", |app| {
+                app.go_to(2);
+                app.fades_to_sleep = true;
+                app.sleeps_on();
+                app.set_sleep(Some(Sleep::AfterSong));
+                app.toggle_play();
+            }),
+        ];
+        for (what, start) in starts {
+            for is_answered in [false, true] {
+                let mut evening = Evening::under_way();
+                evening.test.app.set_sleep(Some(Sleep::AfterSong));
+                start(&mut evening.test.app);
+                assert_eq!(evening.test.app.loading, Some(3), "{what}");
+                evening.is_refused_by(is_answered);
+                assert_eq!((evening.test.app.loading, evening.timer()), (Some(4), (Some(Sleep::AfterSong), false)), "{what}");
+            }
         }
     }
 

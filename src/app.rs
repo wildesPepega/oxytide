@@ -1811,6 +1811,9 @@ impl App {
             self.wait_for_connection(self.position);
             return;
         }
+        if self.interrupted.is_some() {
+            self.song_is_over();
+        }
         if !self.is_last_failure() && self.cfg.repeat != RepeatMode::One && self.nav().next().is_some() {
             self.toast(format!("Can't play “{title}” ({message}), skipping it"));
             self.advance(true);
