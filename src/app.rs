@@ -2680,7 +2680,7 @@ impl App {
 
     /// The engine may not have answered the last press yet.
     fn is_to_play(&self) -> bool {
-        self.playing && self.pause != Some(Pause::Holds)
+        self.playing && self.pause.is_none()
     }
 
     fn toggle_play(&mut self) {
@@ -8875,6 +8875,42 @@ mod tests {
                 let claim = commands.iter().rfind(|cmd| matches!(cmd, Cmd::Claim | Cmd::DropClaim));
                 assert_eq!(matches!(claim, Some(Cmd::Claim)), plays, "{what}");
             }
+        }
+    }
+
+    #[test]
+    fn a_pause_holds_in_the_moment_another_device_takes_over() {
+        use SysEvent::{Pause, Play, Stop, Toggle};
+        let cases: [(&[SysEvent], bool); 7] = [
+            (&[], false),
+            (&[Pause], false),
+            (&[Stop], false),
+            (&[Pause, Pause], false),
+            (&[Play], true),
+            (&[Toggle], true),
+            (&[Play, Pause], false),
+        ];
+        for (events, plays) in cases {
+            let mut evening = Evening::new(RepeatMode::Off, 1);
+            evening.begins();
+            evening.asked.try_iter().for_each(drop);
+            let mut stage = Stage::under_way(evening.said.clone());
+            let mut goes_on = |evening: &mut Evening, buffers| {
+                for _ in 0..buffers {
+                    runs(evening, &mut stage);
+                    stage.play(441);
+                }
+                stage.loudest(441)
+            };
+            goes_on(&mut evening, 20);
+            evening.test.app.claimed_at = None;
+            evening.test.app.taken_over(None);
+            assert_eq!(evening.test.app.pause, Some(super::Pause::Yields));
+            events.iter().for_each(|event| evening.test.app.system.ask(event.clone()));
+            evening.test.frame(vec![]);
+            let level = goes_on(&mut evening, 30);
+            assert_eq!(evening.now().1, plays, "{events:?}");
+            assert!((level - if plays { 0.25 } else { 0.0 }).abs() < 1e-3, "{events:?}: {level}");
         }
     }
 
