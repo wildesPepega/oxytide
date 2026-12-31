@@ -39,7 +39,7 @@
 - **Sorting:** sort a playlist, an album, a mix or your liked songs by title, artist, album, length, date added, tempo or key, in either direction. The list also plays in that order, and Oxytide remembers it for each list on your computer.
 - **Explicit songs:** a small "E" after the title marks them in lists, in the search and on artist pages.
 - **Your library:** save playlists, mixes and albums to it, or take them out again. TIDAL's own apps show the same library.
-- **Following artists:** press *Follow* on the page of an artist, or choose it in the artist's menu. *Following* on the page, or *Stop following* in the menu, takes it back. TIDAL's own apps know about it too.
+- **Following artists:** press *Follow* on the page of an artist, or choose it in the artist's menu. *Following* on the page, or *Stop following* in the menu, takes it back. The artists you follow are in your library, sorted by name: below the playlists in Glass, and in Flood as a wall of round pictures behind the word *Artists*. TIDAL's own apps know whom you follow too.
 - **Downloads:** albums, playlists and songs for offline listening, stored encrypted for your account.
 - **Links:** paste a TIDAL, Spotify or YouTube link into the search and it opens on TIDAL. Public Spotify playlists can be imported as TIDAL playlists.
 - **Jams:** listen to one queue together with friends, everyone can play, pause, skip and add songs. Join with a 16-character code, on your network without any server, or over the internet through the built-in server or a [server you run yourself](docs/jam-server.md). With *Connect directly* (beta), friends connect straight to whoever started the jam and the server only introduces them.
@@ -111,7 +111,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | J | Go to the song that plays in its list |
 | Alt + ← / Alt + → | Back / forward |
 | ? | The list of shortcuts in the settings |
-| Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists or mixes. Then end the selection of songs |
+| Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists, mixes or artists. Then end the selection of songs |
 
 The keys work anywhere in the window, except while you type in a field. The Winamp look has its own keys.
 

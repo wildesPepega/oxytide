@@ -33,9 +33,17 @@ impl App {
         (!is_doubtful).then_some(false)
     }
 
-    /// What of it the library shows: artists have no place there yet.
+    /// What of it counts among the playlists.
     pub(super) fn saved_lists(&self) -> impl Iterator<Item = &Playlist> {
         self.saved.iter().map(|saved| &saved.list).filter(|list| SavedKind::of(&list.uuid) != SavedKind::Artist)
+    }
+
+    /// The artists followed, sorted by name.
+    pub(super) fn followed(&self) -> impl Iterator<Item = &Playlist> {
+        let mut all: Vec<&Playlist> = self.saved.iter().map(|saved| &saved.list).filter(|list| SavedKind::of(&list.uuid) == SavedKind::Artist).collect();
+        // without a new string for each name: this is asked for in every frame
+        all.sort_by(|a, b| a.title.chars().flat_map(char::to_lowercase).cmp(b.title.chars().flat_map(char::to_lowercase)));
+        all.into_iter()
     }
 
     pub(super) fn set_saved(&mut self, mut list: Playlist, is_saved: bool) {
@@ -102,7 +110,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{vec2, Event, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Shape, Vec2};
+    use eframe::egui::{pos2, vec2, Event, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Shape, Vec2};
 
     use super::super::pieces::tests::place;
     use super::super::pieces::WallKind;
@@ -635,7 +643,8 @@ mod tests {
     }
 
     fn menu_of_the_card(test: &mut TestApp) -> Drawn {
-        let card = settled(test).texts("Marlow")[0].center();
+        // (the narrow library has the name too, out of sight)
+        let card = settled(test).texts("Marlow").into_iter().find(|name| name.left() > 100.0).unwrap().center();
         test.press(card, PointerButton::Secondary)
     }
 
@@ -733,13 +742,11 @@ mod tests {
         assert!(drawn.contains("HTTP 403"));
     }
 
-    /// Until the library has a place for them.
     #[test]
-    fn the_library_leaves_artists_out() {
+    fn artists_are_not_among_the_playlists() {
         let mut test = with_library();
-        let follow = |test: &mut TestApp| test.app.set_saved(marlow().as_list(), true);
-        follow(&mut test);
-        assert!(!settled(&mut test).contains("Marlow"), "the list");
+        follows(&mut test, &[marlow()]);
+        assert_eq!(test.app.playlists_of_all(0..100).len(), 6);
         test.app.cfg.theme = FLOOD.into();
         settled(&mut test);
         test.wait_for_fonts();
@@ -749,13 +756,206 @@ mod tests {
             settled(&mut test);
         }
         assert!(!settled(&mut test).contains("Marlow"), "the wall");
-        assert_eq!(test.app.playlists_of_all(0..100).len(), 6);
 
         test.app.playlists.clear();
-        test.app.saved.clear();
-        follow(&mut test);
+        follows(&mut test, &[marlow()]);
+        test.app.saved.retain(|saved| SavedKind::of(&saved.list.uuid) == SavedKind::Artist);
         assert!(settled(&mut test).contains("You have no playlists yet"));
         test.app.offline = true;
         assert!(settled(&mut test).contains("Nothing is downloaded yet"));
+    }
+
+    fn artist(id: u64, name: &str) -> Artist {
+        Artist { id, name: name.into(), picture: Some(format!("pic-{id}")) }
+    }
+
+    /// Added in this order, which is not that of the names.
+    fn three() -> [Artist; 3] {
+        [artist(9, "zoe"), artist(7, "Marlow"), artist(8, "alex")]
+    }
+
+    /// TIDAL says that exactly these are followed.
+    fn follows(test: &mut TestApp, artists: &[Artist]) {
+        let all = artists.iter().enumerate().map(|(n, artist)| at(&format!("2026-01-01T{n:04}"), artist.as_list())).collect();
+        let asked = test.app.net.sent();
+        tell(test, Ev::Saved(vec![(SavedKind::Artist, all)], asked));
+    }
+
+    /// The first text that is exactly this in the library, which is at the left.
+    #[track_caller]
+    fn in_library(drawn: &Drawn, text: &str) -> Rect {
+        let found = drawn.texts(text).into_iter().filter(|found| found.left() < 220.0).min_by(|a, b| a.top().total_cmp(&b.top()));
+        found.unwrap_or_else(|| panic!("no \"{text}\" in the library"))
+    }
+
+    /// Where the picture of the row with this name is.
+    fn picture_beside(name: Rect) -> Pos2 {
+        pos2(name.left() - 33.0, name.center().y + 11.0)
+    }
+
+    #[test]
+    fn artists_come_last_under_their_word() {
+        let mut test = with_library();
+        follows(&mut test, &three());
+        assert_eq!(test.app.followed().map(|artist| artist.title.as_str()).collect::<Vec<_>>(), ["alex", "Marlow", "zoe"]);
+        let drawn = settled(&mut test);
+        let tops = ["Rainy Days", "Artists", "alex", "Marlow", "zoe"].map(|text| in_library(&drawn, text).top());
+        assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
+        assert_eq!(drawn.texts("Artist").iter().filter(|text| text.left() < 220.0).count(), 3);
+    }
+
+    #[test]
+    fn without_any_there_is_no_word() {
+        let mut test = with_library();
+        let word = |test: &mut TestApp| !settled(test).texts("Artists").is_empty();
+        assert!(!word(&mut test), "nobody is followed");
+        follows(&mut test, &three());
+        assert!(word(&mut test));
+        test.app.downloads.sign_in(5);
+        test.app.library_downloads = true;
+        assert!(!word(&mut test) && !settled(&mut test).contains("Marlow"), "they are not downloads");
+        test.app.library_downloads = false;
+        follows(&mut test, &[]);
+        assert!(!word(&mut test));
+    }
+
+    #[test]
+    fn a_row_opens_the_artist_and_plays_the_popular_tracks() {
+        let mut test = with_library();
+        follows(&mut test, &three());
+        let name = in_library(&settled(&mut test), "Marlow");
+        while test.commands.try_recv().is_ok() {}
+        test.click(name.center());
+        assert_eq!((test.app.view == View::Artist, test.app.current_artist), (true, Some(7)));
+        assert!(std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::LoadArtist { id: 7 })));
+
+        // the row of the page that is shown is the heavy one
+        let heavy = |drawn: &Drawn, name: &str| {
+            let at = in_library(drawn, name).center();
+            drawn.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Text(text) if text.galley.text() == name && text.visual_bounding_rect().contains(at) && text.galley.job.sections[0].format.font_id.family == crate::ui::strong_family()))
+        };
+        let drawn = settled(&mut test);
+        assert_eq!(["alex", "Marlow"].map(|name| heavy(&drawn, name)), [false, true]);
+
+        test.click(picture_beside(in_library(&drawn, "Marlow")));
+        let asked = test.app.net.sent();
+        assert!(std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "artist:7")));
+        tell(&mut test, Ev::PlaylistTracks { uuid: "artist:7".into(), tracks: (1..=3).map(song).collect(), stamp: None, whole: true, missing: Vec::new(), asked });
+        assert_eq!(test.app.playing_from.as_deref(), Some("artist:7"));
+    }
+
+    #[test]
+    fn the_menu_of_a_row_is_that_of_an_artist() {
+        let mut test = with_library();
+        test.app.downloads.sign_in(5);
+        follows(&mut test, &three());
+        let row = in_library(&settled(&mut test), "Marlow").center();
+        let menu = test.press(row, PointerButton::Secondary);
+        for entry in ["Add to playlist", "Download", "Turn Mix", "Edit details", "Delete", "from library"] {
+            assert!(!menu.contains(entry), "{entry}");
+        }
+        let entry = menu.texts(&format!("{}  Stop following", icons::HEART))[0].center();
+        sent(&mut test);
+        test.click(entry);
+        assert_eq!(sent(&mut test), ["remove artist:7"]);
+        assert!(!settled(&mut test).contains("Marlow"));
+    }
+
+    fn five_hundred(test: &mut TestApp) {
+        let many: Vec<Artist> = (0..500).map(|n| artist(1000 + n, &format!("Name {n:03}"))).collect();
+        follows(test, &many);
+    }
+
+    #[test]
+    fn five_hundred_artists_ask_only_for_covers_near_the_view() {
+        let mut test = with_library();
+        test.app.home.clear();
+        while test.commands.try_recv().is_ok() {}
+        five_hundred(&mut test);
+        settled(&mut test);
+        let asked = |test: &mut TestApp| std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::Image(url) if url.contains("/images/pic/"))).count();
+        let first = asked(&mut test);
+        assert!((1..60).contains(&first), "{first}");
+        let pointer = place(&test, "nav").center();
+        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -100_000.0), modifiers: Modifiers::NONE };
+        test.frame(vec![Event::PointerMoved(pointer), wheel]);
+        // (egui scrolls there over some frames)
+        for _ in 0..10 {
+            settled(&mut test);
+        }
+        assert!(settled(&mut test).contains("Name 499"));
+        let all = first + asked(&mut test);
+        assert!(all < 200, "{all}");
+    }
+
+    #[test]
+    fn an_artist_keeps_the_keyboard_while_the_list_scrolls() {
+        let mut test = with_library();
+        test.app.home.clear();
+        five_hundred(&mut test);
+        let row = in_library(&settled(&mut test), "Name 000").center();
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let has_focus = |test: &TestApp| test.ctx.memory(|memory| memory.focused()).and_then(|id| test.ctx.read_response(id)).is_some_and(|focused| focused.rect.height() == 58.0 && focused.rect.contains(row));
+        for _ in 0..30 {
+            if !has_focus(&test) {
+                test.frame(vec![key(Key::Tab)]);
+                settled(&mut test);
+            }
+        }
+        assert!(has_focus(&test));
+        // the word above the artists goes out of sight too
+        test.frame(vec![Event::PointerMoved(row), Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -1500.0), modifiers: Modifiers::NONE }]);
+        let drawn = settled(&mut test);
+        assert!(!drawn.contains("Name 000"), "it is out of sight");
+        test.frame(vec![key(Key::Enter)]);
+        assert_eq!(test.app.current_artist, Some(1000));
+    }
+
+    #[test]
+    fn the_narrow_library_shows_round_pictures() {
+        // Board has square corners, and the artists are round there too.
+        for is_board in [false, true] {
+            let mut test = with_library();
+            if is_board {
+                test.pick(read(BOARD).unwrap_or_else(|problem| panic!("{problem}")));
+                test.wait_for_fonts();
+            }
+            test.app.cfg.sidebar_expanded = false;
+            test.app.home.clear();
+            follows(&mut test, &[marlow()]);
+            let drawn = settled(&mut test);
+            assert!(!drawn.contains("Artists"), "covers alone");
+            let nav = place(&test, "nav");
+            let mut pictures: Vec<(Rect, u8)> = drawn.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                Shape::Rect(shape) if shape.rect.size() == vec2(46.0, 46.0) && nav.contains_rect(shape.rect) => Some((shape.rect, shape.corner_radius.nw)),
+                _ => None,
+            }).collect();
+            pictures.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()));
+            let (last, others) = pictures.split_last().unwrap();
+            assert!(last.1 == 23 && others.iter().all(|other| other.1 < 23), "board {is_board}: {pictures:?}");
+
+            let at = last.0.center();
+            test.click(at);
+            assert_eq!(test.app.current_artist, Some(7), "board {is_board}");
+            test.click(at);
+            assert!(matches!(&test.app.pending[..], [(list, PlAction::Play)] if list.uuid == "artist:7"), "the second click plays it");
+        }
+    }
+
+    #[test]
+    fn offline_the_kept_artists_are_there() {
+        let _cache = crate::cache::test_dir();
+        crate::cache::write(SavedKind::Artist.cache_name(), &vec![at("2026-01-01", marlow().as_list())]);
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.cfg.sidebar_expanded = true;
+        test.app.home.clear();
+        test.app.offline = true;
+        test.app.playlists.clear();
+        test.app.downloads.sign_in(5);
+        test.app.downloads.keep(Collection { kind: "playlist".into(), id: "kept".into(), title: "On the disk".into(), cover: None, tracks: (1..=2).map(song).collect() });
+        test.app.read_saved();
+        let drawn = settled(&mut test);
+        let tops = ["On the disk", "Artists", "Marlow"].map(|text| in_library(&drawn, text).top());
+        assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
     }
 }

@@ -50,6 +50,8 @@ pub struct Missing {
     pub nav: bool,
     /// Only if a drawing of the main view has the entry for their wall.
     pub mixes: bool,
+    /// Neither a word nor a library with covers leads to them, or the menu has the playlists anyway.
+    pub artists: bool,
     /// The main view may have them, but a detail view that has neither them nor the settings covers it.
     pub is_home_covered: bool,
     pub is_search_covered: bool,
@@ -303,6 +305,7 @@ impl App {
             queue_has_level,
             nav,
             mixes: offers_mixes && (!words_have(NavPart::Mixes) || nav || is_home_covered),
+            artists: !nav_has(NavPart::Artists) || nav || is_home_covered,
             is_home_covered,
             is_search_covered: is_covered(Element::Search),
             settings: !settings,

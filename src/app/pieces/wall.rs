@@ -11,7 +11,7 @@ use eframe::egui::{
 
 use super::{place_of, points, SCROLL_BAR_REACH};
 use crate::app::{
-    overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, HomeLoad, PlAction, Textures, View,
+    overlay_play, paint_cover_r, paint_liked_art, playing_bars, playlist_menu, App, CardState, Dialog, HomeLoad, PlAction, Textures,
     LIKED_UUID, SEARCH_HINTS,
 };
 use crate::model::Playlist;
@@ -45,6 +45,7 @@ pub(in crate::app) enum WallKind {
     #[default]
     Playlists,
     Mixes,
+    Artists,
 }
 
 #[derive(Default)]
@@ -359,6 +360,7 @@ impl App {
             let text = app.heading(match app.wall.kind {
                 WallKind::Playlists => "Playlists",
                 WallKind::Mixes => "Mixes",
+                WallKind::Artists => "Artists",
             });
             WidgetText::from(size.map_or(text.clone(), |size| text.size(size))).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Heading)
         };
@@ -455,13 +457,14 @@ impl App {
             WallKind::Mixes => self.mixes().into_iter().cloned().collect(),
             WallKind::Playlists if only_downloads => self.downloaded_playlists(0..usize::MAX),
             WallKind::Playlists => self.known_playlists(0..usize::MAX),
+            WallKind::Artists => self.followed().cloned().collect(),
         };
         let (per_row, side) = tiles(room.width(), ui.ctx().screen_rect().height());
         let fonts = [FontId::proportional(NAME), FontId::new(NAME, ui::strong_family())];
         let name_height = ui.fonts(|all| fonts.map(|font| all.row_height(&font))).into_iter().fold(0.0, f32::max);
         let pitch = side + NAME_GAP + name_height + GAP;
         let rows = all.len().div_ceil(per_row);
-        let open = self.open_playlist.as_ref().filter(|_| self.view == View::Playlists).map(|open| open.uuid.as_str());
+        let open = self.list_of_page();
         let takes_clicks = self.wall.has_pointer;
         let (mut chosen, mut want, mut asks_again) = (None, Vec::new(), false);
         let (mut hovered, mut with_menu, mut now_focused) = (None, None, None);
@@ -496,7 +499,7 @@ impl App {
                         id: id(row * per_row + column),
                         cover,
                         rect: cover.with_max_y(cover.bottom() + NAME_GAP + name_height),
-                        is_open: open == Some(playlist.uuid.as_str()),
+                        is_open: open.as_deref() == Some(playlist.uuid.as_str()),
                         takes_clicks,
                     };
                     let response = tile.interact(ui, playlist);
@@ -526,6 +529,13 @@ impl App {
                 WallKind::Playlists => self.wall_note(ui, only_downloads, all.is_empty()),
                 WallKind::Mixes if all.is_empty() => asks_again = self.mixes_note(ui),
                 WallKind::Mixes => {}
+                WallKind::Artists if all.is_empty() => {
+                    ui.horizontal_wrapped(|ui| {
+                        let how = "You do not follow any artists yet. Open the page of an artist and press Follow.";
+                        ui.label(RichText::new(how).color(look().text_dim));
+                    });
+                }
+                WallKind::Artists => {}
             }
         });
         if self.wall.is_open {
@@ -620,13 +630,16 @@ impl Tile {
     fn draw(&self, ui: &mut Ui, response: Response, textures: &Textures, playlist: &Playlist, state: &CardState) -> (Option<PlAction>, bool) {
         let l = look();
         let mut action = None;
+        // artists are round, also where the theme has square corners
+        let is_round = playlist.uuid.starts_with("artist:");
+        let corners = if is_round { egui::CornerRadius::from(self.cover.width() / 2.0) } else { l.round(12.0) };
         if playlist.uuid == LIKED_UUID {
-            paint_liked_art(ui, self.cover, l.round(12.0), 0);
+            paint_liked_art(ui, self.cover, corners, 0);
         } else {
-            paint_cover_r(ui, textures, playlist.cover_url().as_deref(), self.cover, l.round(12.0));
+            paint_cover_r(ui, textures, playlist.cover_url().as_deref(), self.cover, corners);
         }
         if response.has_focus() {
-            ui.painter().rect_stroke(self.cover, l.round(12.0), Stroke::new(2.0_f32, l.accent), StrokeKind::Outside);
+            ui.painter().rect_stroke(self.cover, corners, Stroke::new(2.0_f32, l.accent), StrokeKind::Outside);
         }
 
         let radius = (self.cover.width() * 0.3).min(20.0);
@@ -651,7 +664,8 @@ impl Tile {
         job.wrap = egui::text::TextWrapping::truncate_at_width(self.cover.width());
         let name = ui.painter().layout_job(job);
         let is_cut_off = name.elided;
-        ui.painter().galley(self.cover.left_bottom() + vec2(0.0, NAME_GAP), name, if state.playing_here { l.accent } else { l.text });
+        let indent = if is_round { (self.cover.width() - name.size().x) / 2.0 } else { 0.0 };
+        ui.painter().galley(self.cover.left_bottom() + vec2(indent, NAME_GAP), name, if state.playing_here { l.accent } else { l.text });
 
         let response = if is_cut_off && self.takes_clicks { response.on_hover_text(&playlist.title) } else { response };
         // A context menu makes what it belongs to sense clicks. An open one stays when the pointer leaves the wall.
@@ -680,7 +694,7 @@ mod tests {
     use crate::app::{Dialog, HomeLoad, Loc, PlAction, TrackAction, View as Page, LIKED_UUID, SEARCH_HINTS};
     use crate::demo::home_sections;
     use crate::download::store::Collection;
-    use crate::model::Playlist;
+    use crate::model::{Artist, Playlist, Saved};
     use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::ui::icons;
@@ -2089,7 +2103,7 @@ mod tests {
 
     #[test]
     fn only_the_open_wall_is_heavier_in_the_nav() {
-        for (kind, name) in [(WallKind::Playlists, "Playlists"), (WallKind::Mixes, "Mixes")] {
+        for (kind, name) in [(WallKind::Playlists, "Playlists"), (WallKind::Mixes, "Mixes"), (WallKind::Artists, "Artists")] {
             let mut test = with_mixes(WINDOW);
             test.app.open_wall(kind);
             let drawn = settled(&mut test);
@@ -2145,6 +2159,73 @@ mod tests {
         let album = Playlist { uuid: "album:1".into(), title: "An album".into(), ..Default::default() };
         test.app.home = vec![("a".into(), vec![mix("b"), mix("a")]), ("b".into(), vec![album]), ("c".into(), vec![]), ("d".into(), vec![mix("a"), mix("c")])];
         assert_eq!(test.app.mixes().iter().map(|mix| mix.title.as_str()).collect::<Vec<_>>(), ["Mix b", "Mix a", "Mix c"]);
+    }
+
+    fn with_artists(window: Vec2) -> TestApp {
+        let mut test = flood(window);
+        let followed = |(id, name): (u64, &str)| Saved { added: None, list: Artist { id, name: name.into(), picture: None }.as_list() };
+        test.app.saved = [(9, "zoe"), (7, "Marlow"), (8, "alex")].map(followed).into();
+        test
+    }
+
+    #[test]
+    fn the_word_opens_the_wall_of_artists() {
+        let mut test = with_artists(WINDOW);
+        // The filter of the library has no say here.
+        test.app.downloads.sign_in(1);
+        test.app.library_downloads = true;
+        let tops = ["Mixes", "Artists", "Settings"].map(|label| in_nav::entry(&mut test, label).top());
+        assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
+        in_nav::choose(&mut test, "Artists");
+        settled(&mut test);
+        assert_eq!((test.app.wall.t, test.app.wall.kind), (1.0, WallKind::Artists));
+        let drawn = settled(&mut test);
+        assert_eq!(walls_texts(&test, &drawn), ["Artists", "Close", "alex", "Marlow", "zoe"]);
+
+        // Round pictures, in a theme with square corners too, with the name in the middle below.
+        let name = on_wall(&test, &drawn, "Marlow");
+        let picture = drawn.shapes.iter().find_map(|clipped| match &clipped.shape {
+            Shape::Rect(shape) if shape.rect.width() > 45.0 && shape.rect.bottom() < name.center().y && (shape.rect.center().x - name.center().x).abs() < 1.0 => Some(shape.clone()),
+            _ => None,
+        });
+        let picture = picture.unwrap_or_else(|| panic!("no picture above {name:?}"));
+        assert!((f32::from(picture.corner_radius.nw) - picture.rect.width() / 2.0).abs() <= 1.0, "{:?} on {:?}", picture.corner_radius, picture.rect);
+
+        while test.commands.try_recv().is_ok() {}
+        let drawn = test.frame(vec![Event::PointerMoved(picture.rect.center())]);
+        let play = drawn.texts(icons::PLAY).into_iter().map(|play| play.center()).find(|play| picture.rect.contains(*play));
+        test.click(play.expect("a button to play"));
+        assert!(std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::LoadPlaylist { uuid } if uuid == "artist:7")));
+        assert!(matches!(&test.app.pending[..], [(list, PlAction::Play)] if list.uuid == "artist:7"));
+
+        test.click(picture.rect.left_center() + vec2(20.0, 0.0));
+        assert_eq!((test.app.view == Page::Artist, test.app.current_artist, test.app.wall.is_open), (true, Some(7), false));
+    }
+
+    #[test]
+    fn an_empty_wall_says_how() {
+        const HOW: &str = "You do not follow any artists yet. Open the page of an artist and press Follow.";
+        let mut test = flood(WINDOW);
+        in_nav::choose(&mut test, "Artists");
+        for is_offline in [false, true] {
+            test.app.offline = is_offline;
+            let drawn = settled(&mut test);
+            assert!(drawn.contains(HOW) && !drawn.contains("playlists yet") && !drawn.contains("downloaded"), "{is_offline}");
+        }
+        test.app.saved = with_artists(WINDOW).app.saved;
+        assert!(!settled(&mut test).contains(HOW));
+    }
+
+    #[test]
+    fn of_five_hundred_artists_only_the_tiles_near_the_view_load_their_picture() {
+        let mut test = flood(WINDOW);
+        let followed = |id: u64| Saved { added: None, list: Artist { id, name: format!("Name {id:03}"), picture: Some(format!("pic-{id}")) }.as_list() };
+        test.app.saved = (0..500).map(followed).collect();
+        while test.commands.try_recv().is_ok() {}
+        in_nav::choose(&mut test, "Artists");
+        settled(&mut test);
+        let asked = std::iter::from_fn(|| test.commands.try_recv().ok()).filter(|cmd| matches!(cmd, Cmd::Image(url) if url.contains("/images/pic/"))).count();
+        assert!((1..60).contains(&asked), "{asked}");
     }
 
     #[test]

@@ -4021,6 +4021,9 @@ impl App {
                             if missing.mixes && menu_item(ui, icons::STACK, "Mixes").clicked() {
                                 wall = Some(WallKind::Mixes);
                             }
+                            if missing.artists && menu_item(ui, icons::MICROPHONE_STAGE, "Artists").clicked() {
+                                wall = Some(WallKind::Artists);
+                            }
                             if missing.search_entry || missing.is_search_covered {
                                 search = menu_item(ui, icons::MAGNIFYING_GLASS, "Search").clicked();
                             }

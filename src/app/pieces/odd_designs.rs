@@ -287,6 +287,8 @@ fn a_hundred_odd_designs_can_be_drawn() {
         test.app.cfg.recent_searches = vec!["neon".into()];
         test.open_songs(40);
         test.app.home = home_sections();
+        let artist = |id| crate::model::Artist { id, name: format!("An artist with a rather long name {id}"), picture: None };
+        test.app.saved = (1..=30).map(|id| crate::model::Saved { added: None, list: artist(id).as_list() }).collect();
         for round in 0..6 {
             test.window = random.pick(WINDOWS);
             test.ctx.set_zoom_factor(random.pick(&SCALES).0);
@@ -298,7 +300,7 @@ fn a_hundred_odd_designs_can_be_drawn() {
             if round == 5 {
                 test.app.current = None;
             }
-            let kind = random.pick(&[WallKind::Playlists, WallKind::Mixes]);
+            let kind = random.pick(&[WallKind::Playlists, WallKind::Mixes, WallKind::Artists]);
             test.app.wall = Wall { is_open: random.one_in(2), kind, t: random.pick(&[0.0, 0.5, 1.0]), ..Default::default() };
             test.app.lyrics = Some(Lyrics { word_times: Vec::new(), plain: String::new(), synced: vec![(0.0, "Alpha".into()), (99.0, "Beta".into())] });
             let pointer = pos2(random.below(1 + test.window.x as usize) as f32, random.below(1 + test.window.y as usize) as f32);
@@ -371,7 +373,7 @@ fn in_every_odd_design_the_wall_opens_plays_and_closes() {
         }
         let Some((text, design)) = random.design(number, &mut BTreeSet::new()) else { continue };
         accepted += 1;
-        let kinds = [(WallKind::Playlists, "own"), (WallKind::Mixes, "mix:own")];
+        let kinds = [(WallKind::Playlists, "own"), (WallKind::Mixes, "mix:own"), (WallKind::Artists, "artist:7")];
         for (window, (kind, uuid)) in [WINDOWS[0], vec2(480.0, 300.0)].into_iter().flat_map(|window| kinds.map(|kind| (window, kind))) {
             let mut test = TestApp::new(window);
             test.pick(design.clone());
@@ -380,6 +382,7 @@ fn in_every_odd_design_the_wall_opens_plays_and_closes() {
             match kind {
                 WallKind::Playlists => test.app.playlists = list,
                 WallKind::Mixes => test.app.home = vec![("Mixes for you".into(), list)],
+                WallKind::Artists => test.app.saved = list.into_iter().map(|list| crate::model::Saved { added: None, list }).collect(),
             }
             let settle = |test: &mut TestApp| (0..15).for_each(|_| check(&test.frame(vec![]), &text));
             settle(&mut test);

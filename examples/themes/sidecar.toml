@@ -56,7 +56,7 @@ buttons = ["previous", "play", "next", "queue", "like", "shuffle", "repeat", "vo
 
 [main.nav]
 style = "text"
-show = ["home", "playlists", "mixes", "library"]
+show = ["home", "playlists", "mixes", "artists", "library"]
 padding = [8, 16, 12, 16]
 
 [main.page]
