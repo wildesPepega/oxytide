@@ -134,13 +134,13 @@ variables. When the answer names another version of the theme, it loads the them
 
 **The server** (`src/overlay.rs`) answers new paths, all of them part of the overlay page and
 switched with it: the script and the base style, the fonts, the theme and the files of its
-folder, the covers of the current and the next song, and the waveform. The rules for `Host`
-and `Origin` stay. It serves a file of the folder only by its plain name and with one of the
-endings above, up to 10 MB. Links are treated as the app does it: a theme file may be a link
-to somewhere else, which setups with Nix or dotfiles need, a font or a picture may not.
+folder, and the covers of the current and the next song. The rules for `Host` and `Origin`
+stay. It serves a file of the folder only by its plain name and with one of the endings
+above, up to 10 MB. Links are treated as the app does it: a theme file may be a link to
+somewhere else, which setups with Nix or dotfiles need, a font or a picture may not.
 
 The app looks at its own theme file only while its window is visible, and only at one. The
-overlay therefore looks at its files itself, when a page asks, and at most once a second.
+overlay therefore looks at its files itself, when a page asks, about once a second.
 
 **No code, no network:** the page is sent with a Content Security Policy. Scripts and fonts
 come only from Oxytide. Styles come from Oxytide or stand in the page itself, because OBS
@@ -157,14 +157,15 @@ theme. They belong to the page, and the API makes no promise about them.
 cover of the next song is fetched only while an overlay page is asking.
 
 **The waveform** comes from what the app already loads for the timeline: 240 values for the
-whole song, scaled like there. A page whose theme uses it asks every five seconds. For ten
-seconds after a request, Oxytide loads the waveforms of the current and the next song as if
-the timeline were open, also with the window hidden. That is how it already works for
-lyrics. Playback keeps its precedence on a slow connection. With the switch "Waveform of the
-whole song" off, the overlay causes no loading. With Data saver it only causes that of
-downloaded songs, which come from the disk, also where the timeline would load more to check
-lyrics. A waveform that is there for another reason is shown in any case. It costs about 3 MB for each song, which the help
-text of the switch and of the overlay say.
+whole song, scaled like there. A page whose theme uses it asks for them together with
+`/overlay.json`. For ten seconds after such a request, Oxytide loads the waveforms of the
+current and the next song as if the timeline were open, also with the window hidden. That is
+how it already works for lyrics. Playback keeps its precedence on a slow connection. With
+the switch "Waveform of the whole song" off, the overlay causes no loading. With Data saver
+it only causes that of downloaded songs, which come from the disk, also where the timeline
+would load more to check lyrics. A waveform that is there for another reason is shown in any
+case. It costs about 3 MB for each song, which the help text of the switch and of the
+overlay say.
 
 ## Tests
 
