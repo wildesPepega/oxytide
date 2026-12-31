@@ -22,12 +22,14 @@ pub const BUILTIN: &[(&str, &str, &str)] = &[("builtin:waveform", "Waveform", in
 
 const ENDING: &str = ".css";
 const MAX_BYTES: usize = 256 * 1024;
+/// Names without a file that are remembered.
+const MAX_MISSING: usize = 100;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// A page asks once a second, so each time it asks there is a look.
 const LOOK_EVERY: Duration = Duration::from_millis(800);
 /// A file that is new to the overlay counts at once if nobody has written to it for so long.
 const SETTLED_AFTER: Duration = Duration::from_secs(2);
-/// How long a request waits for a theme of which another version is known, for one that is not known, and for a
+/// How long a request waits for a theme of which something is known, for one of which nothing is, and for a
 /// font or a picture. It counts from when the folder was last seen to do something.
 const LOOK_PATIENCE: Duration = Duration::from_millis(250);
 const FIRST_PATIENCE: Duration = Duration::from_secs(1);
@@ -53,6 +55,19 @@ enum Job {
     Create,
 }
 
+#[derive(Clone)]
+struct Times {
+    /// When the last look ended. `None`: it is time for another one.
+    looked: Option<Instant>,
+    asked: Instant,
+}
+
+impl Times {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.looked.is_some_and(|looked| now.saturating_duration_since(looked) < LOOK_EVERY)
+    }
+}
+
 /// An own theme whose file has been there.
 #[derive(Clone)]
 struct Known {
@@ -61,9 +76,7 @@ struct Known {
     is_read: bool,
     /// The last version that can be used.
     good: Option<Arc<str>>,
-    /// When the last look ended. `None`: it has to be looked at again.
-    looked: Option<Instant>,
-    asked: Instant,
+    times: Times,
 }
 
 /// What can be said of an own theme.
@@ -78,13 +91,16 @@ enum Own {
 enum Seen {
     /// It is not time for another look.
     Nothing,
-    Missing,
+    /// An error counts too: as far as anyone knows, there is no such file.
+    Missing(Instant),
     File(Known),
 }
 
 #[derive(Default)]
 struct State {
     known: HashMap<String, Known>,
+    /// The names that had no file. They stay until there is one that can be told, and never push out a theme.
+    missing: HashMap<String, Times>,
     listed: Vec<(String, Option<Problem>)>,
     news: VecDeque<News>,
     /// The first one is being done.
@@ -100,13 +116,41 @@ impl State {
         patience.saturating_sub(self.begun.map_or_default(|begun| begun.elapsed()))
     }
 
-    fn remember(&mut self, id: String, known: Known) {
-        if self.known.len() >= MAX_FILES && !self.known.contains_key(&id) {
-            let oldest = self.known.iter().min_by_key(|(_, known)| known.asked).map(|(id, _)| id.clone());
-            oldest.and_then(|id| self.known.remove(&id));
-        }
-        self.known.insert(id, known);
+    fn times_mut(&mut self, id: &str) -> Option<&mut Times> {
+        self.known.get_mut(id).map(|known| &mut known.times).or_else(|| self.missing.get_mut(id))
     }
+
+    fn told(&self, id: &str) -> Own {
+        match self.known.get(id) {
+            Some(known) if known.is_read => Own::Found(known.good.clone()),
+            _ if self.missing.contains_key(id) => Own::Missing,
+            _ => Own::Unknown,
+        }
+    }
+
+    fn remember(&mut self, id: String, known: Known) {
+        if known.is_read {
+            self.missing.remove(&id);
+        } else if let Some(times) = self.missing.get_mut(&id) {
+            times.asked = known.times.asked;
+        }
+        insert(&mut self.known, MAX_FILES, id, known, |known| known.times.asked);
+    }
+
+    fn remember_missing(&mut self, id: String, looked: Instant) {
+        self.known.remove(&id);
+        let asked = self.missing.get(&id).map_or(looked, |times| times.asked);
+        insert(&mut self.missing, MAX_MISSING, id, Times { looked: Some(looked), asked }, |times| times.asked);
+    }
+}
+
+/// If there are too many, the one that nobody has asked for the longest goes.
+fn insert<T>(map: &mut HashMap<String, T>, max: usize, id: String, new: T, asked: impl Fn(&T) -> Instant) {
+    if map.len() >= max && !map.contains_key(&id) {
+        let oldest = map.iter().min_by_key(|(_, one)| asked(one)).map(|(id, _)| id.clone());
+        oldest.and_then(|id| map.remove(&id));
+    }
+    map.insert(id, new);
 }
 
 pub struct Looks {
@@ -196,11 +240,11 @@ impl Looks {
         let mut state = self.state();
         let is_idle = state.jobs.is_empty();
         let is_looking = state.jobs.iter().any(|job| matches!(job, Job::Look { id: other, .. } if other == id));
-        let patience = match state.known.get_mut(id) {
-            Some(known) => {
-                known.asked = now;
-                if is_looking || known.is_fresh(now) {
-                    return known.told();
+        let patience = match state.times_mut(id) {
+            Some(times) => {
+                times.asked = now;
+                if is_looking || times.is_fresh(now) {
+                    return state.told(id);
                 }
                 if is_idle { LOOK_PATIENCE } else { Duration::ZERO }
             }
@@ -214,9 +258,10 @@ impl Looks {
         };
         let answer = self.ask(&mut state, |done| Job::Look { id: id.to_owned(), done });
         drop(state);
-        let has_looked = answer.is_some_and(|answer| answer.recv_timeout(patience).is_ok());
-        let state = self.state();
-        state.known.get(id).map_or(if has_looked { Own::Missing } else { Own::Unknown }, Known::told)
+        if let Some(answer) = answer {
+            let _ = answer.recv_timeout(patience);
+        }
+        self.state().told(id)
     }
 
     /// A font or a picture of the folder.
@@ -280,7 +325,7 @@ impl Looks {
                 Box::new(move |state| {
                     match seen {
                         Seen::Nothing => {}
-                        Seen::Missing => drop(state.known.remove(&id)),
+                        Seen::Missing(looked) => state.remember_missing(id, looked),
                         Seen::File(known) => state.remember(id, known),
                     }
                     let _ = done.send(());
@@ -306,16 +351,20 @@ impl Looks {
     }
 
     fn look(&self, id: &str) -> Seen {
-        let known = self.state().known.get(id).cloned();
+        let now = self.now();
+        let known = {
+            let mut state = self.state();
+            if state.times_mut(id).is_some_and(|times| times.is_fresh(now)) {
+                return Seen::Nothing;
+            }
+            state.known.get(id).cloned()
+        };
         let is_first = known.is_none();
-        let new = || Known { file: Watched::new(path_of(&self.dir, id), None), is_read: false, good: None, looked: None, asked: self.now() };
+        let new = || Known { file: Watched::new(path_of(&self.dir, id), None), is_read: false, good: None, times: Times { looked: None, asked: now } };
         let mut known = known.unwrap_or_else(new);
-        if known.is_fresh(self.now()) {
-            return Seen::Nothing;
-        }
         let has_changed = known.file.has_changed();
         if !known.is_read && known.file.is_gone() {
-            return Seen::Missing;
+            return Seen::Missing(self.now());
         }
         if has_changed || is_first && known.file.is_older_than(SETTLED_AFTER, SystemTime::now() + self.ahead()) {
             if let Some(text) = known.file.read(read) {
@@ -327,13 +376,13 @@ impl Looks {
             }
         }
         // Not when it was asked for: a slow folder can have answered much later.
-        known.looked = Some(self.now());
+        known.times.looked = Some(self.now());
         Seen::File(known)
     }
 
     fn search(&self) -> Vec<(String, Option<Problem>)> {
         let found = list(&self.dir, ENDING);
-        let is_used = |known: &Known| self.now().saturating_duration_since(known.asked) < IN_USE_FOR;
+        let is_used = |known: &Known| self.now().saturating_duration_since(known.times.asked) < IN_USE_FOR;
         let used: Vec<String> = self.state().known.iter().filter(|(_, known)| is_used(known)).map(|(id, _)| id.clone()).collect();
         let used = used.into_iter().filter(|id| !found.iter().any(|(other, _)| other == id)).map(|id| (id, None));
         let mut ids: Vec<_> = used.chain(found.iter().cloned()).take(MAX_FILES).collect();
@@ -383,8 +432,11 @@ impl Looks {
         let mut state = self.state();
         state.reloads += 1;
         for known in state.known.values_mut() {
-            known.looked = None;
+            known.times.looked = None;
             known.file.forget();
+        }
+        for times in state.missing.values_mut() {
+            times.looked = None;
         }
         drop(state);
         self.read_folder();
@@ -407,16 +459,6 @@ impl Looks {
 
     pub fn news(&self) -> Option<News> {
         self.state().news.pop_front()
-    }
-}
-
-impl Known {
-    fn told(&self) -> Own {
-        if self.is_read { Own::Found(self.good.clone()) } else { Own::Unknown }
-    }
-
-    fn is_fresh(&self, now: Instant) -> bool {
-        self.looked.is_some_and(|looked| now.saturating_duration_since(looked) < LOOK_EVERY)
     }
 }
 
@@ -476,6 +518,10 @@ impl Looks {
 
     fn jobs(&self) -> usize {
         self.state().jobs.len()
+    }
+
+    fn missing(&self) -> usize {
+        self.state().missing.len()
     }
 
     fn remembered(&self) -> usize {
@@ -623,10 +669,12 @@ mod tests {
         let page = Page::new("appears", &[]);
         assert_eq!((page.css("mine"), page.pick(None, "mine")), (WAVEFORM.into(), Some("mine".into())));
         assert_eq!(page.pick(Some("mine"), ""), Some("builtin:waveform".into()));
-        page.write("mine.css", "");
-        assert_eq!((page.pick(Some("mine"), ""), page.looks.css("mine").0), (None, WAVEFORM.into()));
-        page.write("mine.css", RED);
-        assert_eq!((page.pick(None, "mine"), page.looks.css("mine").0), (None, WAVEFORM.into()));
+        let before = page.looks.pick(None, "mine");
+        for half in ["", ".card {", RED] {
+            page.write("mine.css", half);
+            assert_eq!((page.pick(Some("mine"), ""), page.looks.css("mine").0), (Some("builtin:waveform".into()), WAVEFORM.into()));
+            assert_eq!(page.looks.pick(None, "mine"), before, "what is shown until now stays");
+        }
         assert_eq!((page.pick(Some("mine"), ""), page.looks.css("mine").0), (Some("mine".into()), RED.into()));
 
         for (name, ago) in [("now", 0), ("just-now", 1)] {
@@ -870,6 +918,61 @@ mod tests {
         assert_eq!((page.css("mine"), page.css("mine")), (GREEN.into(), GREEN.into()));
         let news = std::iter::from_fn(|| page.looks.news()).count();
         assert_eq!(news, 2, "clicks do not pile up");
+    }
+
+    #[test]
+    fn that_there_is_no_file_is_known_even_if_the_answer_came_late() {
+        let page = Page::new("late-missing", &[("a-file", RED)]);
+        let no_folder = Looks::new(page.folder.0.join("a-file"));
+        for looks in [&page.looks, &no_folder] {
+            let pick = |asked: Option<&str>, chosen: &str| looks.pick(asked, chosen).map(|(id, _)| id);
+            let hanging = looks.hang();
+            assert_eq!((pick(Some("waveform"), ""), pick(None, "gone")), (None, None), "nobody waits any longer");
+            drop(hanging);
+            settle(looks);
+            looks.pick(None, "gone");
+            settle(looks);
+            let _hanging = looks.hang();
+            let start = Instant::now();
+            for _ in 0..30 {
+                looks.pass(Duration::from_secs(1));
+                assert_eq!(pick(Some("waveform"), "gone"), Some("builtin:waveform".into()));
+                assert_eq!((pick(None, "gone"), looks.css("gone").0), (Some("gone".into()), WAVEFORM.into()));
+            }
+            assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_missing_name_is_looked_at_only_when_it_is_time() {
+        let page = Page::new("missing-time", &[]);
+        assert_eq!(page.pick(Some("mine"), ""), Some("builtin:waveform".into()));
+        page.write("mine.css", RED);
+        page.looks.pass(Duration::from_millis(300));
+        page.looks.css("mine");
+        assert_eq!((page.looks.jobs(), page.looks.remembered()), (0, 0));
+        page.looks.reload();
+        page.css("mine");
+        assert_eq!(page.looks.remembered(), 1);
+    }
+
+    #[test]
+    fn many_missing_names_push_out_no_theme() {
+        let page = Page::new("many-missing", &[("mine.css", RED)]);
+        assert_eq!(page.css("mine"), RED);
+        page.looks.pick(Some("waveform"), "");
+        for i in 0..3000 {
+            page.looks.css(&format!("none{i}"));
+            settle(&page.looks);
+            if i % 50 == 0 {
+                page.looks.pick(Some("waveform"), "");
+            }
+        }
+        assert_eq!((page.looks.missing(), page.looks.remembered()), (MAX_MISSING, 1));
+        let _hanging = page.looks.hang();
+        page.looks.pass(Duration::from_secs(1));
+        assert_eq!(page.looks.css("mine").0, RED);
+        assert_eq!(page.looks.pick(Some("waveform"), "").map(|(id, _)| id), Some("builtin:waveform".into()), "the one in use is kept");
     }
 
     #[test]
