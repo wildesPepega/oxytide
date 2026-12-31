@@ -1387,7 +1387,7 @@ mod tests {
         let slow_tide = || song(2, "Slow Tide", "Mira Voss", "tide", 187.0);
         let long = song(3, "Everything We Said Before the Lights Came Up (Live at Harbour Hall, Second Night)", "Mira Voss, The Harbour Lights, Nordkai, Ada Lindqvist", "tide", 4271.0);
         let long_next = song(4, "Paper Lanterns, Reprise for Two Pianos and a Very Small Orchestra", "The Harbour Lights, Ada Lindqvist", "lantern", 200.0);
-        let japanese = song(5, "\u{591c}\u{306e}\u{6e2f}\u{3067}\u{5f85}\u{3063}\u{3066}\u{3044}\u{308b} \u{1f3ee} \u{6c34}\u{9762}\u{306b}\u{6620}\u{308b}\u{63d0}\u{706f}\u{306e}\u{3046}\u{305f}", "\u{0645}\u{0635}\u{0627}\u{0628}\u{064a}\u{062d} \u{0627}\u{0644}\u{0645}\u{064a}\u{0646}\u{0627}\u{0621} \u{1f30a}", "tide", 214.0);
+        let no_spaces = song(5, "\u{591c}\u{306e}\u{6e2f}\u{3067}\u{5f85}\u{3063}\u{3066}\u{3044}\u{308b}\u{1f3ee}\u{6c34}\u{9762}\u{306b}\u{6620}\u{308b}\u{63d0}\u{706f}\u{306e}\u{3046}\u{305f}\u{304c}\u{805e}\u{3053}\u{3048}\u{308b}\u{307e}\u{3067}\u{7720}\u{3089}\u{306a}\u{3044}\u{8857}\u{306e}\u{9577}\u{3044}\u{7269}\u{8a9e}\u{305d}\u{3057}\u{3066}\u{671d}\u{304c}\u{6765}\u{308b}", "\u{0645}\u{0635}\u{0627}\u{0628}\u{064a}\u{062d} \u{0627}\u{0644}\u{0645}\u{064a}\u{0646}\u{0627}\u{0621} \u{1f30a}", "tide", 214.0);
         let arabic = song(6, "\u{0623}\u{063a}\u{0646}\u{064a}\u{0629} \u{0627}\u{0644}\u{0628}\u{062d}\u{0631} \u{1f319}", "\u{6e2f}\u{306e}\u{706f}", "lantern", 200.0);
         let cd = Quality { bits: Some(16), rate: Some(44_100) };
         let high = Quality { bits: Some(24), rate: Some(96_000) };
@@ -1397,7 +1397,7 @@ mod tests {
         for (port, (name, now, next, share, quality, has_wave)) in (27240..).zip([
             ("usual", lanterns(), Some(slow_tide()), 0.38, high, true),
             ("long", long, Some(long_next), 0.38, cd, true),
-            ("other letters", japanese, Some(arabic), 0.55, high, true),
+            ("other letters, no spaces", no_spaces, Some(arabic), 0.55, high, true),
             ("no next song", lanterns(), None, 0.38, high, true),
             ("no waveform", lanterns(), Some(slow_tide()), 0.7, high, false),
             ("no audio values", lanterns(), Some(slow_tide()), 0.38, Quality::default(), true),

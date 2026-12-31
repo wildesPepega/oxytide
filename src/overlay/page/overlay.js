@@ -8,8 +8,11 @@ const hideAfter = (parseFloat(query.get("hide")) || 0) * 1000;
 
 const ASK_EVERY = 1000;
 const DRAW_EVERY = 250;
-/** For an answer or a file. The card goes when there was no answer for so long. */
+/** An answer that takes longer is given up. The card goes when none came for so long. */
 const PATIENCE = 3000;
+/** An answer waits so long for its covers and its theme, then the card does without them. */
+const FILE_PATIENCE = 1000;
+const FILE_RETRY_AFTER = 5000;
 /** A picture without an address gets a frame from the browser, a transparent one does not. */
 const NO_PICTURE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 const COLORS = ["dark", "deep", "mid", "light", "soft", "mute"];
@@ -19,9 +22,10 @@ const states = document.body.classList;
 const part = name => document.querySelector(`.${name}`);
 const sleep = time => new Promise(done => setTimeout(done, time));
 
-/** The last answer, and when it came. */
+/** The answer in the card and when it came, and when the last one came that could be used. */
 let told = null;
 let toldAt = 0;
+let heard = 0;
 /** The song in the card and since when, and the place that was drawn last. */
 let song = null;
 let songSince = 0;
@@ -29,6 +33,9 @@ let drawn = 0;
 /** The `<link>` of the theme, and how often it was not known which one to use. */
 let sheet = null;
 let unknown = 0;
+let fallback = query.get("theme") || "waveform";
+/** What is on its way or could not be loaded, by its place: the two covers and the theme. */
+const files = {};
 /** The addresses of the covers in the card: empty for none, null before the first answer. */
 const covers = { track: null, next: null };
 /** The song and the theme that the waveform in the card was made for. */
@@ -50,57 +57,81 @@ async function ask() {
   }
 }
 
-/** Whether a picture or a stylesheet arrives in time. */
-function arrives(element) {
-  return new Promise(done => {
-    const end = hasLoaded => {
-      clearTimeout(timer);
-      element.onload = element.onerror = null;
-      done(hasLoaded);
-    };
-    const timer = setTimeout(end, PATIENCE, false);
-    element.onload = () => end(true);
-    element.onerror = () => end(false);
-  });
+function drop(place) {
+  const file = files[place];
+  if (!file) return;
+  delete files[place];
+  file.element.remove();
+  if (file.element.src) file.element.src = NO_PICTURE;
+}
+
+/** The element for the file at `address`, or null as long as it has not loaded. One that is late can come with a
+    later answer, which does not wait for it again. */
+async function load(place, address, make) {
+  const last = files[place];
+  if (last?.address === address && !last.hasLoaded && performance.now() - last.since > FILE_RETRY_AFTER) {
+    // Not again at once: the browser would join the new request to the old one, which it has not ended yet.
+    drop(place);
+    return null;
+  }
+  if (last?.address !== address) {
+    drop(place);
+    const element = make();
+    const file = { address, element, since: performance.now(), hasLoaded: false, hasFailed: false };
+    file.end = new Promise(done => {
+      element.onload = () => done((file.hasLoaded = true));
+      element.onerror = () => done((file.hasFailed = true));
+    });
+    files[place] = file;
+  }
+  const file = files[place];
+  await Promise.race([file.end, sleep(file.since + FILE_PATIENCE - performance.now())]);
+  if (!file.hasLoaded) return null;
+  delete files[place];
+  return file.element;
 }
 
 /** The stylesheet at `address`, not in use yet. It stands before the "Custom CSS" of OBS, which goes on top. */
-async function load(address) {
-  const link = document.createElement("link");
-  link.rel = "stylesheet";
-  link.media = "not all";
-  link.href = address;
-  (sheet || document.querySelector("link[rel=stylesheet]")).after(link);
-  if (await arrives(link)) return link;
-  link.remove();
-  return null;
+function loadSheet(address) {
+  return load("theme", address, () => {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.media = "not all";
+    link.href = address;
+    (sheet || document.querySelector("link[rel=stylesheet]")).after(link);
+    return link;
+  });
 }
 
 /** The stylesheet to change to, if any. Without an address it is not known yet which one that is. */
 async function newSheet(address) {
   if (address) {
     unknown = 0;
-    return sheet?.getAttribute("href") === address ? null : load(address);
+    return sheet?.getAttribute("href") === address ? null : loadSheet(address);
   }
   unknown += 1;
   if (sheet || unknown < 5) return null;
-  const name = encodeURIComponent(query.get("theme") || "waveform");
-  return (await load(`/theme/builtin:${name}.css`)) || load("/theme/builtin:waveform.css");
+  const link = await loadSheet(`/theme/builtin:${encodeURIComponent(fallback)}.css`);
+  if (link || !files.theme?.hasFailed || fallback === "waveform") return link;
+  fallback = "waveform";
+  return loadSheet("/theme/builtin:waveform.css");
+}
+
+function newImage(address) {
+  const image = new Image();
+  image.alt = "";
+  image.decoding = "sync";
+  image.src = address;
+  return image;
 }
 
 /** The cover to change to, if any: an empty picture for a song without one. */
 async function newCover(which, of) {
   // After a restart Oxytide has no covers at first, but the one of the same song can stay.
   if ((of?.cover ?? "") === covers[which]) return null;
-  const address = of?.colors ? of.cover : "";
-  if (address === covers[which]) return null;
-  const image = new Image();
-  image.alt = "";
-  image.decoding = "sync";
-  image.src = address ? `/page/cover/${of.id}` : NO_PICTURE;
-  if (await arrives(image)) return { address, image };
-  image.src = NO_PICTURE;
-  return { address: "", image };
+  const image = of?.colors ? await load(which, of.cover, () => newImage(`/page/cover/${of.id}`)) : drop(which);
+  if (image) return { address: of.cover, image };
+  return covers[which] === "" ? null : { address: "", image: newImage(NO_PICTURE) };
 }
 
 function putCover(which, place, cover) {
@@ -202,16 +233,24 @@ function fitTitle() {
         if (isTooHigh()) tooLong = middle;
         else fits = middle;
       }
-      const words = letters.slice(0, fits + 1).join("").replace(/\s+\S*$/, "");
-      put(`${words.length > fits / 2 ? words : start(fits)}…`);
+      const tooMuch = letters.slice(0, fits + 1).join("");
+      const words = tooMuch.replace(/\s+\S*$/, "");
+      put(`${words !== tooMuch && words.length > fits / 2 ? words : start(fits)}…`);
     }
   }
   box.style.textOverflow = "";
 }
 
-/** Puts an answer into the card, all of it at the same moment. */
+/** Puts an answer into the card, all of it at the same moment: whatever can fail comes before the first change. */
 async function show(answer, at) {
   const { track, next } = answer;
+  const texts = answer.active && {
+    artist: track.artist,
+    "next-title": next?.title ?? "",
+    "next-artist": next?.artist ?? "",
+    quality: qualityText(answer.quality ?? {}),
+    duration: answer.duration > 0 ? clock(answer.duration) : "",
+  };
   const [newLook, cover, nextCover] = await Promise.all([
     newSheet(answer.theme),
     track && newCover("track", track),
@@ -239,13 +278,9 @@ async function show(answer, at) {
     setColors("track", "--", track.colors);
     if (next) setColors("next", "--next-", next.colors);
     else for (const name of COLORS) setVariable(`--next-${name}`, `var(--${name})`);
-    write("artist", track.artist);
-    write("next-title", next?.title ?? "");
-    write("next-artist", next?.artist ?? "");
-    write("quality", qualityText(answer.quality));
-    write("duration", answer.duration > 0 ? clock(answer.duration) : "");
+    for (const [name, text] of Object.entries(texts)) write(name, text);
     states.toggle("no-next", !next);
-    states.toggle("no-quality", !part("quality").textContent);
+    states.toggle("no-quality", !texts.quality);
     const newWave = track.wave ? `${track.id} ${sheet?.href}` : "";
     if (newWave !== wave) {
       wave = newWave;
@@ -258,7 +293,7 @@ async function show(answer, at) {
 
 function draw() {
   const now = performance.now();
-  const isHere = song && now - toldAt < PATIENCE;
+  const isHere = song && now - heard < PATIENCE;
   if (isHere) {
     const length = told.duration;
     let place = Math.min(length, told.position + (told.playing ? (now - toldAt) / 1000 : 0));
@@ -279,10 +314,18 @@ async function run() {
   await Promise.race([Promise.allSettled(fonts.map(font => document.fonts.load(font))), sleep(PATIENCE)]);
   document.fonts.addEventListener("loadingdone", fitTitle);
   setInterval(draw, DRAW_EVERY);
+  const logged = new Set();
   for (;;) {
     const start = performance.now();
-    const answer = await ask();
-    if (answer) await show(answer, performance.now());
+    const before = heard;
+    try {
+      const answer = await ask();
+      if (answer) await show(answer, (heard = performance.now()));
+    } catch (error) {
+      heard = before;
+      if (!logged.has(String(error))) console.error(error);
+      logged.add(String(error));
+    }
     await sleep(Math.max(DRAW_EVERY, ASK_EVERY - (performance.now() - start)));
   }
 }
