@@ -241,7 +241,7 @@ mod tests {
         let step = |_| {
             let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -60.0), modifiers: Modifiers::NONE };
             test.frame(vec![Event::PointerMoved(center), wheel]);
-            test.frame(vec![])
+            wait(test)
         };
         (0..200).map(step).collect()
     }
