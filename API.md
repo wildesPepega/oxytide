@@ -825,13 +825,15 @@ A song is loaded:
     "url": "https://tidal.com/browse/track/123456789",
     "liked": true
   },
-  "next": { "id": 987654321, "title": "…", "artist": "…", "artists": ["…"], "album": "…", "duration": 180.0, "cover": "…", "url": "…", "liked": false }
+  "next": { "id": 987654321, "title": "…", "artist": "…", "artists": ["…"], "album": "…", "duration": 180.0, "cover": "…", "url": "…", "liked": false },
+  "quality": { "bits": 24, "rate": 96000 }
 }
 ```
 
 - `position` and `duration` are seconds; `position` keeps counting between updates while `playing` is true. `progress` is `position / duration` (0 when the length is unknown).
 - `liked` says whether the song is among your liked songs. It follows within a second when a heart is changed, in the app or on another device once Oxytide has noticed. Until Oxytide has a list of your likes, from TIDAL or from its cache, it says `false` for every song.
 - `next` is `null` when nothing follows.
+- `quality` belongs to the song in `track`: `bits` is its bit depth and `rate` its sample rate in Hz. A value Oxytide doesn't know is `null`, and both are while the song is still loading.
 - New fields may be added; existing ones keep their meaning.
 
 ### `/api/lyrics`

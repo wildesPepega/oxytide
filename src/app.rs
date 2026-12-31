@@ -334,6 +334,7 @@ impl OpenPlaylist {
 /// The song that plays as it comes in, and how it goes out to the sound server.
 #[derive(Clone, Debug)]
 struct Signal {
+    song: u64,
     codec: Option<String>,
     rate: u32,
     channels: u16,
@@ -1622,7 +1623,7 @@ impl App {
                     self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
-                    self.now_signal = Some(Signal { codec, rate, channels, bits, decoded_rate, loudness, out_rate, out_format });
+                    self.now_signal = Some(Signal { song: track_id, codec, rate, channels, bits, decoded_rate, loudness, out_rate, out_format });
                     // what the engine really does, not what was meant when the load was sent: a
                     // click on play/pause in between must not leave the button the wrong way round
                     self.playing = engine_playing;
@@ -3451,7 +3452,10 @@ impl App {
         let song = self.overlay_song();
         let place = self.heard_position();
         let speed = self.mixing.speed(place);
-        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed);
+        // until the engine has the current song, the signal is still that of the one before
+        let signal = self.now_signal.as_ref().filter(|signal| self.current.as_ref().is_some_and(|song| song.id == signal.song));
+        let quality = signal.map_or_default(|signal| crate::overlay::Quality { bits: signal.bits, rate: Some(signal.rate) });
+        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed, quality);
     }
 
     fn overlay_song(&self) -> Option<crate::overlay::Song> {
@@ -8346,6 +8350,7 @@ mod debug_shot {
                     self.loading = None;
                     self.now_quality = "HI_RES_LOSSLESS".into();
                     self.now_signal = Some(super::Signal {
+                        song: self.queue[self.queue_index].id,
                         codec: Some("FLAC".into()),
                         rate: 96_000,
                         channels: 2,
@@ -8474,6 +8479,28 @@ mod tests {
         };
         let (few, many) = (of_a_frame(100), of_a_frame(1100));
         assert!(many < few + 100, "{few} allocations with 100 songs, {many} with 1100");
+    }
+
+    #[test]
+    fn the_overlay_never_tells_the_audio_values_of_the_song_before() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        (evening.test.app.cfg.overlay_api, evening.test.app.cfg.overlay_port) = (true, 27256);
+        let told = |evening: &mut Evening| {
+            evening.say(vec![]);
+            let answer = evening.test.app.overlay.told();
+            (answer["track"]["id"].as_u64().unwrap(), answer["quality"].clone())
+        };
+        let values = |rate: Option<u32>| serde_json::json!({ "bits": null, "rate": rate });
+        evening.begins();
+        assert_eq!(told(&mut evening), (1, values(Some(44100))));
+        evening.test.app.queue_jump(1);
+        assert_eq!(told(&mut evening), (2, values(None)), "while it loads");
+        evening.begins();
+        assert_eq!(told(&mut evening), (2, values(Some(44100))));
+        // without a connection it only waits
+        evening.test.app.offline = true;
+        evening.test.app.queue_jump(2);
+        assert_eq!((evening.test.app.loading, told(&mut evening)), (None, (3, values(None))));
     }
 
     /// Plays songs whose streams break off, as the engine would report it.
@@ -10912,7 +10939,7 @@ mod tests {
             (None, 44_100, 22_050, 44_100, "44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
             (Some("MP4A.40.5"), 22_050, 22_050, 44_100, "AAC · 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
         ] {
-            test.app.now_signal = Some(Signal { codec: codec.map(str::to_string), rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
+            test.app.now_signal = Some(Signal { song: 2, codec: codec.map(str::to_string), rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
             test.frame(vec![]);
             let drawn = test.frame(vec![]);
             for text in [song, title, text] {

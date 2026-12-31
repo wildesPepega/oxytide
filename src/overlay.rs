@@ -1,7 +1,7 @@
 //! Optional "now playing" overlay for streaming and recording.
 //!
 //! A tiny HTTP server (localhost, or all interfaces if asked) with two independent parts:
-//! - the overlay page (`/`): a transparent card for a browser source,
+//! - the overlay page (`/`, and what it loads from `/page/`): a transparent card for a browser source,
 //! - the API (`/api/now`, `/api/lyrics`, `/api/cover`): what plays now and next, as JSON.
 
 use std::io::{Read, Write};
@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::Lyrics;
+
+mod colors;
+
+use colors::Colors;
 
 const PAGE: &str = include_str!("overlay.html");
 
@@ -51,6 +55,13 @@ impl Brief {
 pub struct Song {
     pub now: Brief,
     pub next: Option<Brief>,
+}
+
+/// The audio values of the song that plays, each `None` if unknown.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Quality {
+    pub bits: Option<u32>,
+    pub rate: Option<u32>,
 }
 
 /// The lyrics of the song that plays.
@@ -108,10 +119,18 @@ impl Features {
     }
 }
 
-/// A downloaded cover: the file as TIDAL sent it.
+/// A downloaded cover: the file as TIDAL sent it, and its colours.
 struct Cover {
     bytes: Vec<u8>,
+    colors: Colors,
 }
+
+/// A cover, or when it could not be fetched.
+type Fetched = Result<Arc<Cover>, Instant>;
+
+const COVER_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Who asked for the page within this time needs the next cover too.
+const PAGE_WANTED_FOR: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Shared {
@@ -121,8 +140,13 @@ struct Shared {
     since: Option<Instant>,
     speed: f64,
     features: Features,
-    /// The cover being fetched or fetched (url, picture once it arrived).
-    cover: Option<(String, Option<Cover>)>,
+    quality: Quality,
+    /// Those of the current and the next song, by address.
+    covers: Vec<(String, Fetched)>,
+    /// The addresses a thread is fetching.
+    fetching: Vec<String>,
+    /// When somebody asked for `/overlay.json` last.
+    page_asked: Option<Instant>,
     lyrics: Option<Told>,
     /// When somebody asked for lyrics last.
     lyrics_asked: Option<Instant>,
@@ -131,6 +155,40 @@ struct Shared {
 impl Shared {
     fn wants_lyrics(&self) -> bool {
         self.lyrics_asked.is_some_and(|at| at.elapsed() < LYRICS_WANTED_FOR)
+    }
+
+    fn cover_urls(&self) -> [&str; 2] {
+        let Some(song) = &self.song else { return ["", ""] };
+        [&song.now.cover, song.next.as_ref().map_or("", |next| &next.cover)]
+    }
+
+    fn cover(&self, url: &str) -> Option<&Arc<Cover>> {
+        self.covers.iter().find(|(of, _)| of == url)?.1.as_ref().ok()
+    }
+
+    /// Fetch what is missing, and drop the covers of other songs. `shared` is what holds `self`.
+    fn fetch_covers(&mut self, shared: &Arc<Mutex<Self>>) {
+        let [now, next] = self.cover_urls().map(str::to_string);
+        self.covers.retain(|(url, _)| *url == now || *url == next);
+        let is_page_asking = self.page_asked.is_some_and(|at| at.elapsed() < PAGE_WANTED_FOR);
+        for url in [Some(now), is_page_asking.then_some(next)].into_iter().flatten() {
+            let is_settled = self.covers.iter().any(|(of, fetched)| *of == url && fetched.as_ref().err().is_none_or(|at| at.elapsed() < COVER_RETRY_AFTER));
+            if url.is_empty() || is_settled || self.fetching.contains(&url) {
+                continue;
+            }
+            self.fetching.push(url.clone());
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let fetched = fetch_cover(&url).map(Arc::new).ok_or_else(Instant::now);
+                if let Ok(mut s) = shared.lock() {
+                    s.fetching.retain(|of| *of != url);
+                    if s.cover_urls().contains(&url.as_str()) {
+                        s.covers.retain(|(of, _)| *of != url);
+                        s.covers.push((url, fetched));
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -198,7 +256,7 @@ impl Overlay {
 
     /// Tell the overlay what plays now (cheap; call every frame). The song runs on from `position`
     /// since `since` at `speed`, or stands there.
-    pub fn set(&self, song: Option<Song>, playing: bool, position: f64, since: Option<Instant>, speed: f64) {
+    pub fn set(&self, song: Option<Song>, playing: bool, position: f64, since: Option<Instant>, speed: f64, quality: Quality) {
         if self.server.is_none() {
             return;
         }
@@ -208,21 +266,8 @@ impl Overlay {
             s.position = position;
             s.since = since;
             s.speed = speed;
-            let url = s.song.as_ref().map_or_default(|x| x.now.cover.clone());
-            if url.is_empty() {
-                s.cover = None;
-            } else if s.cover.as_ref().map(|(u, _)| u) != Some(&url) {
-                s.cover = Some((url.clone(), None));
-                let shared = self.shared.clone();
-                std::thread::spawn(move || {
-                    let image = fetch_cover(&url);
-                    if let Ok(mut s) = shared.lock() {
-                        if s.cover.as_ref().map(|(u, _)| u) == Some(&url) {
-                            s.cover = Some((url, image));
-                        }
-                    }
-                });
-            }
+            s.quality = quality;
+            s.fetch_covers(&self.shared);
         }
     }
 }
@@ -248,9 +293,25 @@ impl Overlay {
         self.shared.lock().unwrap().lyrics_asked = Instant::now().checked_sub(ago);
     }
 
+    pub fn is_fetching_covers(&self) -> bool {
+        !self.shared.lock().unwrap().fetching.is_empty()
+    }
+
+    pub fn ask_as_page(&self, ago: Duration) {
+        self.shared.lock().unwrap().page_asked = Instant::now().checked_sub(ago);
+    }
+
+    pub fn age_cover_failures(&self, ago: Duration) {
+        for (_, fetched) in &mut self.shared.lock().unwrap().covers {
+            if let Err(at) = fetched {
+                *at = Instant::now().checked_sub(ago).unwrap();
+            }
+        }
+    }
+
     /// The answer to `/api/now`.
     pub fn told(&self) -> serde_json::Value {
-        snapshot(&self.shared)
+        snapshot(&self.shared, false)
     }
 
     pub fn told_place(&self) -> f64 {
@@ -296,7 +357,7 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
     }
 }
 
-fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -331,6 +392,7 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> 
     let cors = cors.as_deref();
     let allowed = match path {
         "/" | "/index.html" | "/overlay.json" => features.page,
+        p if p.starts_with("/page/") => features.page,
         p if p.starts_with("/api/") => features.api,
         _ => true,
     };
@@ -339,25 +401,39 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) -> std::io::Result<()> 
     }
     match path {
         "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE, cors),
-        "/overlay.json" | "/api/now" => {
-            let body = snapshot(shared).to_string();
-            respond(&mut stream, "200 OK", "application/json", &body, cors)
+        "/overlay.json" => {
+            if let Ok(mut s) = shared.lock() {
+                s.page_asked = Some(Instant::now());
+                s.fetch_covers(shared);
+            }
+            respond(&mut stream, "200 OK", "application/json", &snapshot(shared, true).to_string(), cors)
         }
+        "/api/now" => respond(&mut stream, "200 OK", "application/json", &snapshot(shared, false).to_string(), cors),
         "/api/lyrics" => {
             let body = lyrics_answer(shared).to_string();
             respond(&mut stream, "200 OK", "application/json", &body, cors)
         }
-        "/api/cover" => {
-            let cover = shared.lock().ok().and_then(|s| s.cover.as_ref().and_then(|(_, c)| c.as_ref().map(|c| c.bytes.clone())));
-            match cover {
-                Some(bytes) => {
-                    let kind = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" } else { "image/jpeg" };
-                    respond_bytes(&mut stream, "200 OK", kind, cors, &bytes)
-                }
-                None => respond(&mut stream, "404 Not Found", "application/json", r#"{"error":"no cover"}"#, cors),
-            }
+        "/api/cover" => respond_cover(&mut stream, shared, None, cors),
+        p => match p.strip_prefix("/page/cover/").and_then(|id| id.parse().ok()) {
+            Some(song) => respond_cover(&mut stream, shared, Some(song), cors),
+            None => respond(&mut stream, "404 Not Found", "text/plain", "not found", cors),
+        },
+    }
+}
+
+/// The cover of the current song, or of the one of the current and the next with the id `song`.
+fn respond_cover(stream: &mut TcpStream, shared: &Mutex<Shared>, song: Option<u64>, cors: Option<&str>) -> std::io::Result<()> {
+    let cover = shared.lock().ok().and_then(|s| {
+        let told = s.song.as_ref()?;
+        let of = [Some(&told.now), told.next.as_ref()].into_iter().flatten().find(|of| song.is_none_or(|id| of.id == id))?;
+        s.cover(&of.cover).cloned()
+    });
+    match cover {
+        Some(cover) => {
+            let kind = if cover.bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" } else { "image/jpeg" };
+            respond_bytes(stream, "200 OK", kind, cors, &cover.bytes)
         }
-        _ => respond(&mut stream, "404 Not Found", "text/plain", "not found", cors),
+        None => respond(stream, "404 Not Found", "application/json", r#"{"error":"no cover"}"#, cors),
     }
 }
 
@@ -381,14 +457,16 @@ fn fetch_cover(url: &str) -> Option<Cover> {
     let bytes = crate::http::body_blocking(resp, crate::http::MAX_IMAGE).ok()?;
     // a picture, not an error page
     image::guess_format(&bytes).ok()?;
-    Some(Cover { bytes: bytes.clone() })
+    let colors = Colors::of_cover(&bytes);
+    Some(Cover { bytes, colors })
 }
 
 fn position_now(s: &Shared) -> f64 {
     s.position + s.since.map_or(0.0, |since| since.elapsed().as_secs_f64() * s.speed)
 }
 
-fn snapshot(shared: &Mutex<Shared>) -> serde_json::Value {
+/// The answer to `/api/now`; `for_page`: to `/overlay.json`, which tells the colours too.
+fn snapshot(shared: &Mutex<Shared>, for_page: bool) -> serde_json::Value {
     let Ok(s) = shared.lock() else {
         return serde_json::json!({ "active": false, "playing": false, "track": null, "next": null });
     };
@@ -397,14 +475,22 @@ fn snapshot(shared: &Mutex<Shared>) -> serde_json::Value {
     };
     let duration = song.now.duration.max(0.0);
     let position = position_now(&s).min(duration);
+    let track = |of: &Brief| {
+        let mut told = of.json();
+        if for_page {
+            told["colors"] = serde_json::json!(s.cover(&of.cover).map(|cover| cover.colors.json()));
+        }
+        told
+    };
     serde_json::json!({
         "active": true,
         "playing": s.playing,
         "position": position,
         "duration": duration,
         "progress": if duration > 0.0 { position / duration } else { 0.0 },
-        "track": song.now.json(),
-        "next": song.next.as_ref().map(Brief::json),
+        "track": track(&song.now),
+        "next": song.next.as_ref().map(track),
+        "quality": { "bits": s.quality.bits, "rate": s.quality.rate },
     })
 }
 
@@ -473,13 +559,13 @@ mod tests {
         assert!(o.running(), "{:?}", o.error);
         assert!(get(27231, "/").contains("<title>"));
         assert!(get(27231, "/api/now").contains("\"active\":false"));
-        o.set(Some(Song { now: brief(1, "T"), next: None }), true, 12.0, Instant::now().checked_sub(Duration::from_secs(10)), 0.92);
+        o.set(Some(Song { now: brief(1, "T"), next: None }), true, 12.0, Instant::now().checked_sub(Duration::from_secs(10)), 0.92, Quality::default());
         let place = o.told_place();
         assert!((21.2..21.4).contains(&place), "it runs at its speed: {place}");
-        o.set(Some(Song { now: brief(1, "T"), next: Some(brief(2, "N")) }), false, 12.0, None, 1.0);
+        o.set(Some(Song { now: brief(1, "T"), next: Some(brief(2, "N")) }), false, 12.0, None, 1.0, Quality::default());
         let json = get(27231, "/api/now");
         assert!(json.contains("\"title\":\"T\"") && json.contains("\"position\":12.0"), "{json}");
-        o.set(Some(Song { now: Brief { liked: true, ..brief(1, "T") }, next: Some(brief(2, "N")) }), false, 12.0, None, 1.0);
+        o.set(Some(Song { now: Brief { liked: true, ..brief(1, "T") }, next: Some(brief(2, "N")) }), false, 12.0, None, 1.0, Quality::default());
         let liked = body(&get(27231, "/api/now"));
         assert_eq!((&liked["track"]["liked"], &liked["next"]["liked"]), (&true.into(), &false.into()));
         assert!(json.contains("\"next\":{") && json.contains("\"title\":\"N\"") && json.contains("\"progress\":0.12"), "{json}");
@@ -508,7 +594,7 @@ mod tests {
         o.apply(true, 27232, false);
         let mut b = brief(1, "T");
         b.cover = "https://resources.tidal.com/images/bdc3106f/c00d/4ff6/8df2/7139ec2ca491/320x320.jpg".into();
-        o.set(Some(Song { now: b, next: None }), true, 0.0, None, 1.0);
+        o.set(Some(Song { now: b, next: None }), true, 0.0, None, 1.0, Quality::default());
         for _ in 0..40 {
             if get(27232, "/api/cover").starts_with("HTTP/1.1 200") {
                 return;
@@ -591,7 +677,7 @@ mod tests {
         assert_eq!(ask(), serde_json::json!({ "id": null, "status": "none", "source": null, "offset": 0.0, "text": "", "lines": [] }));
         assert!(o.wants_lyrics());
 
-        o.set(Some(Song { now: brief(1, "T"), next: None }), false, 0.0, None, 1.0);
+        o.set(Some(Song { now: brief(1, "T"), next: None }), false, 0.0, None, 1.0, Quality::default());
         assert_eq!((&ask()["id"], &ask()["status"]), (&1.into(), &"loading".into()));
         let lyrics = Lyrics { plain: "Hey you\n\nBye".into(), synced: vec![(1.0, "Hey you".into()), (3.0, String::new()), (5.0, "Bye".into())], word_times: vec![vec![(1.0, 1.2 + 0.3), (1.5, 0.1 + 0.2 + 1.7)], vec![], vec![]] };
         o.set_lyrics(&SongLyrics { song: 1, lyrics: Some(&lyrics), is_of_lrclib: true, rev: 1, duration: 100.0, offset_ms: -250 });
@@ -603,9 +689,188 @@ mod tests {
 
         o.set_lyrics(&SongLyrics { song: 1, lyrics: Some(&Lyrics::default()), is_of_lrclib: false, rev: 2, duration: 100.0, offset_ms: 0 });
         assert_eq!((&ask()["status"], &ask()["source"]), (&"none".into(), &serde_json::Value::Null));
-        o.set(Some(Song { now: brief(2, "N"), next: None }), false, 0.0, None, 1.0);
+        o.set(Some(Song { now: brief(2, "N"), next: None }), false, 0.0, None, 1.0, Quality::default());
         assert_eq!((&ask()["id"], &ask()["status"]), (&2.into(), &"loading".into()), "not those of the song before");
         o.apply(false, 27235, false);
+    }
+
+    fn png(pixel: [u8; 3]) -> Vec<u8> {
+        let mut file = Vec::new();
+        let [r, g, b] = pixel;
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([r, g, b, 255])).write_to(&mut std::io::Cursor::new(&mut file), image::ImageFormat::Png).unwrap();
+        file
+    }
+
+    const RED: [u8; 3] = [200, 40, 40];
+    const BLUE: [u8; 3] = [40, 60, 200];
+
+    /// A server for pictures, in place of TIDAL. `answer` is told the path and how often it was asked for
+    /// before. The paths asked for are kept.
+    fn pictures(answer: impl Fn(&str, usize) -> (u16, Vec<u8>) + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("").to_string();
+                let before = seen.lock().unwrap().iter().filter(|p| **p == path).count();
+                seen.lock().unwrap().push(path.clone());
+                let (status, body) = answer(&path, before);
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (address, asked)
+    }
+
+    fn red_and_blue(path: &str, _: usize) -> (u16, Vec<u8>) {
+        (200, png(if path == "/red.png" { RED } else { BLUE }))
+    }
+
+    fn with_cover(id: u64, pictures: &str, name: &str) -> Brief {
+        Brief { cover: format!("{pictures}/{name}.png"), ..brief(id, name) }
+    }
+
+    fn server(port: u16) -> Overlay {
+        let mut o = Overlay::new();
+        o.set_features(Features { page: true, api: true, any_origin: false });
+        o.apply(true, port, false);
+        assert!(o.running(), "{:?}", o.error);
+        o
+    }
+
+    fn tell(o: &Overlay, now: Brief, next: Option<Brief>) {
+        o.set(Some(Song { now, next }), false, 0.0, None, 1.0, Quality::default());
+    }
+
+    #[track_caller]
+    fn until(is_done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !is_done() {
+            assert!(start.elapsed() < Duration::from_secs(30), "still not there");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn get_bytes(port: u16, path: &str) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (String::from_utf8_lossy(&out[..end]).into_owned(), out.split_off(end + 4))
+    }
+
+    fn sorted(asked: &Mutex<Vec<String>>) -> Vec<String> {
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        asked
+    }
+
+    #[test]
+    fn the_page_gets_the_covers_of_both_songs() {
+        let (address, asked) = pictures(red_and_blue);
+        let o = server(27250);
+        tell(&o, with_cover(1, &address, "red"), Some(with_cover(2, &address, "blue")));
+        get(27250, "/overlay.json");
+        until(|| !o.is_fetching_covers());
+        assert_eq!(sorted(&asked), ["/blue.png", "/red.png"]);
+        let told = body(&get(27250, "/overlay.json"));
+        let colors = |pixel| colors::Colors::of_cover(&png(pixel)).json();
+        assert_ne!(colors(RED), colors(BLUE));
+        assert_eq!((&told["track"]["colors"], &told["next"]["colors"]), (&colors(RED), &colors(BLUE)));
+        for (id, pixel) in [(1, RED), (2, BLUE)] {
+            let (head, file) = get_bytes(27250, &format!("/page/cover/{id}"));
+            assert!(head.starts_with("HTTP/1.1 200") && head.contains("Content-Type: image/png"), "{head}");
+            assert_eq!(file, png(pixel), "{id}");
+        }
+        for path in ["/page/cover/3", "/page/cover/", "/page/cover/x"] {
+            assert!(get(27250, path).starts_with("HTTP/1.1 404"), "{path}");
+        }
+        o.set_features(Features { page: false, api: true, any_origin: false });
+        assert!(get(27250, "/page/cover/1").contains("switched off"));
+        assert_eq!(get_bytes(27250, "/api/cover").1, png(RED));
+    }
+
+    #[test]
+    fn the_next_cover_is_fetched_only_for_a_page() {
+        let (address, asked) = pictures(red_and_blue);
+        let o = server(27251);
+        let song = || (with_cover(1, &address, "red"), Some(with_cover(2, &address, "blue")));
+        tell(&o, song().0, song().1);
+        until(|| !o.is_fetching_covers());
+        get(27251, "/api/now");
+        tell(&o, song().0, song().1);
+        assert!(!o.is_fetching_covers());
+        assert_eq!(sorted(&asked), ["/red.png"]);
+        for (seconds, is_fetched) in [(11, false), (9, true)] {
+            o.ask_as_page(Duration::from_secs(seconds));
+            tell(&o, song().0, song().1);
+            assert_eq!(o.is_fetching_covers(), is_fetched, "{seconds}");
+        }
+        until(|| !o.is_fetching_covers());
+        assert_eq!(sorted(&asked), ["/blue.png", "/red.png"]);
+    }
+
+    #[test]
+    fn a_cover_that_failed_is_tried_again() {
+        let (address, asked) = pictures(|path, before| if before == 0 { (500, png(RED)) } else { red_and_blue(path, before) });
+        let o = server(27252);
+        tell(&o, with_cover(1, &address, "red"), None);
+        until(|| !o.is_fetching_covers());
+        assert!(get(27252, "/api/cover").starts_with("HTTP/1.1 404"));
+        assert_eq!(body(&get(27252, "/overlay.json"))["track"].get("colors"), Some(&serde_json::Value::Null));
+        for (seconds, is_fetched) in [(9, false), (11, true)] {
+            o.age_cover_failures(Duration::from_secs(seconds));
+            tell(&o, with_cover(1, &address, "red"), None);
+            assert_eq!(o.is_fetching_covers(), is_fetched, "{seconds}");
+        }
+        until(|| !o.is_fetching_covers());
+        assert_eq!(get_bytes(27252, "/api/cover").1, png(RED));
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_next_cover_is_kept_when_its_song_begins() {
+        let (address, asked) = pictures(red_and_blue);
+        let o = server(27253);
+        tell(&o, with_cover(1, &address, "red"), Some(with_cover(2, &address, "blue")));
+        get(27253, "/overlay.json");
+        until(|| !o.is_fetching_covers());
+        tell(&o, with_cover(2, &address, "blue"), None);
+        assert!(!o.is_fetching_covers());
+        assert_eq!(get_bytes(27253, "/api/cover").1, png(BLUE));
+        assert!(get(27253, "/page/cover/1").starts_with("HTTP/1.1 404"), "that song is over");
+        assert_eq!(sorted(&asked), ["/blue.png", "/red.png"]);
+    }
+
+    #[test]
+    fn the_audio_values_are_told() {
+        let o = server(27254);
+        for (quality, told) in [
+            (Quality { bits: Some(24), rate: Some(96_000) }, serde_json::json!({ "bits": 24, "rate": 96_000 })),
+            (Quality::default(), serde_json::json!({ "bits": null, "rate": null })),
+        ] {
+            o.set(Some(Song { now: brief(1, "T"), next: None }), false, 0.0, None, 1.0, quality);
+            for path in ["/api/now", "/overlay.json"] {
+                assert_eq!(body(&get(27254, path))["quality"], told, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn colours_are_no_part_of_the_api() {
+        let (address, _) = pictures(red_and_blue);
+        let o = server(27255);
+        tell(&o, with_cover(1, &address, "red"), Some(with_cover(2, &address, "blue")));
+        get(27255, "/overlay.json");
+        until(|| !o.is_fetching_covers());
+        let told = body(&get(27255, "/api/now"));
+        assert!(told["track"].get("colors").is_none() && told["next"].get("colors").is_none(), "{told}");
+        assert!(body(&get(27255, "/overlay.json"))["next"]["colors"].is_object());
     }
 
     #[test]
