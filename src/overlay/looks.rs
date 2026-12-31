@@ -46,7 +46,6 @@ const MAX_JOBS: usize = 12;
 /// A lost file is only worth a word while a page shows it.
 const IN_USE_FOR: Duration = Duration::from_secs(10);
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the settings of the themes come next"))]
 pub enum News {
     /// The id of the copy, or why there is none.
     Copied(Result<String, String>),
@@ -108,7 +107,8 @@ struct State {
     known: HashMap<String, Known>,
     /// The names that had no file. They stay until there is one that can be told, and never push out a theme.
     missing: HashMap<String, Times>,
-    listed: Vec<(String, Option<Problem>)>,
+    /// `None` until the folder has been read.
+    listed: Option<Vec<(String, Option<Problem>)>>,
     news: VecDeque<News>,
     /// The first one is being done.
     jobs: VecDeque<Job>,
@@ -344,11 +344,16 @@ impl Looks {
             }
             Job::Read => {
                 let listed = self.search();
-                Box::new(move |state| state.listed = listed)
+                Box::new(move |state| state.listed = Some(listed))
             }
             Job::Copy(id) => {
                 let copy = self.write_copy_of(&id);
-                Box::new(move |state| state.news.push_back(News::Copied(copy)))
+                // the new file is listed as soon as it is told
+                let listed = self.search();
+                Box::new(move |state| {
+                    state.listed = Some(listed);
+                    state.news.push_back(News::Copied(copy));
+                })
             }
             Job::Create => {
                 let created = fsx::create_private_dir(&self.dir).map_err(|error| error.to_string());
@@ -419,14 +424,19 @@ impl Looks {
 }
 
 /// For the settings.
-#[cfg_attr(not(test), expect(dead_code, reason = "the settings of the themes come next"))]
 impl Looks {
-    /// One at a time: clicks do not pile up before a folder that does not answer.
-    fn start_once(self: &Arc<Self>, job: Job) {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// One at a time: clicks do not pile up before a folder that does not answer. False if one is still waiting.
+    fn start_once(self: &Arc<Self>, job: Job) -> bool {
         let mut state = self.state();
-        if !state.jobs.iter().any(|other| discriminant(other) == discriminant(&job)) {
+        let is_free = !state.jobs.iter().any(|other| discriminant(other) == discriminant(&job));
+        if is_free {
             self.start(&mut state, job);
         }
+        is_free
     }
 
     /// Looks for what [`Self::listed`] tells.
@@ -450,18 +460,18 @@ impl Looks {
     }
 
     /// The own files by their ids, and what is wrong with them now. One whose name does not end as it has to
-    /// comes with its whole name.
-    pub fn listed(&self) -> Vec<(String, Option<Problem>)> {
+    /// comes with its whole name. `None` until the folder has been read.
+    pub fn listed(&self) -> Option<Vec<(String, Option<Problem>)>> {
         self.state().listed.clone()
     }
 
     /// Writes a copy of this theme into the folder.
-    pub fn copy(self: &Arc<Self>, id: &str) {
-        self.start_once(Job::Copy(id.to_owned()));
+    pub fn copy(self: &Arc<Self>, id: &str) -> bool {
+        self.start_once(Job::Copy(id.to_owned()))
     }
 
-    pub fn create_folder(self: &Arc<Self>) {
-        self.start_once(Job::Create);
+    pub fn create_folder(self: &Arc<Self>) -> bool {
+        self.start_once(Job::Create)
     }
 
     pub fn news(&self) -> Option<News> {
@@ -472,6 +482,11 @@ impl Looks {
 /// The built-in theme with this id, or else the default.
 fn builtin(id: &str) -> &'static (&'static str, &'static str, &'static str) {
     BUILTIN.iter().find(|(other, ..)| *other == id).unwrap_or(&BUILTIN[0])
+}
+
+/// The id of the theme that stands for this choice.
+pub fn chosen(id: &str) -> &str {
+    if is_valid(id) { id } else { builtin(id).0 }
 }
 
 /// Whether a theme can have this id.
@@ -523,7 +538,7 @@ impl Looks {
         *self.ahead.lock().unwrap() += time;
     }
 
-    fn jobs(&self) -> usize {
+    pub fn jobs(&self) -> usize {
         self.state().jobs.len()
     }
 
@@ -592,7 +607,7 @@ mod tests {
         fn listed(&self) -> Vec<(String, String)> {
             self.looks.read_folder();
             settle(&self.looks);
-            self.looks.listed().into_iter().map(|(id, problem)| (id, problem.map_or_default(|problem| problem.to_string()))).collect()
+            self.looks.listed().unwrap_or_default().into_iter().map(|(id, problem)| (id, problem.map_or_default(|problem| problem.to_string()))).collect()
         }
 
         fn copy(&self, id: &str) -> Result<String, String> {
@@ -915,7 +930,7 @@ mod tests {
             page.looks.copy("mine");
             page.looks.create_folder();
             page.looks.reload();
-            assert!(page.looks.listed().is_empty() && page.looks.news().is_none());
+            assert!(page.looks.listed().is_none() && page.looks.news().is_none());
         }
         assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         assert!(page.looks.jobs() <= MAX_JOBS + 3, "{}", page.looks.jobs());
@@ -989,7 +1004,7 @@ mod tests {
         page.write("new.css", GREEN);
         page.looks.reload();
         settle(&page.looks);
-        assert_eq!(page.looks.listed().len(), 2);
+        assert_eq!(page.looks.listed().unwrap().len(), 2);
         let after = page.ask("mine");
         assert!(after.0 == RED && after.1 != before.1, "its fonts and pictures are to be loaded again");
         assert_eq!(page.ask("mine"), after);

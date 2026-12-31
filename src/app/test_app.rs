@@ -24,6 +24,7 @@ use crate::scrobble::Scrobbler;
 use crate::theme::files::tests::Folder;
 use crate::theme::files::{Found, Watch};
 use crate::theme::fonts::{are_of_a_theme, Family, FontChoice, Fonts};
+use crate::theme::popup_look;
 use crate::theme::read::Design;
 
 thread_local! {
@@ -356,6 +357,14 @@ impl Drawn {
 
     pub fn contains(&self, text: &str) -> bool {
         !self.containing(text).is_empty()
+    }
+
+    /// Whether the pill behind `label` carries the mark, which is the accent colour.
+    #[track_caller]
+    pub fn is_marked(&self, label: &str) -> bool {
+        let name = *self.texts(label).first().unwrap_or_else(|| panic!("there is no \"{label}\""));
+        let accent = popup_look().accent;
+        self.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Rect(pill) if pill.fill == accent && pill.rect.height() == 24.0 && pill.rect.contains_rect(name)))
     }
 
     fn find(&self, wanted: impl Fn(&str) -> bool) -> Vec<Rect> {

@@ -131,11 +131,9 @@ impl App {
                     choose = Some(GLASS.to_owned());
                 }
                 for (id, theme) in self.themes.usable() {
-                    let width = 28.0 + theme.name.chars().count() as f32 * 8.0;
                     let by = if theme.author.is_empty() { String::new() } else { format!(" (by {})", theme.author) };
                     let about = format!("{}{by}\n{id}.toml", theme.description);
-                    let width = width.min(ui.max_rect().width());
-                    if pill(ui, &theme.name, own == Some(id), width).on_hover_text(about.trim_start()).clicked() {
+                    if name_pill(ui, &theme.name, own == Some(id)).on_hover_text(about.trim_start()).clicked() {
                         choose = Some(id.to_owned());
                     }
                 }
@@ -157,19 +155,14 @@ impl App {
             n => format!("{n} theme files found. Save a change in the one in use to see it here."),
         };
         let mut is_taken = true;
-        row_below(ui, "Theme files", &found, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui::glass_button(ui, icons::COPY, "Copy this theme").clicked() {
-                    let shown = self.shown_theme_id().to_owned();
-                    is_taken = self.themes.copy(&shown);
-                }
-                if ui::glass_button(ui, icons::ARROW_CLOCKWISE, "Reload").clicked() {
-                    is_taken = self.themes.read(files::chosen(&self.cfg.theme));
-                }
-                if ui::glass_button(ui, icons::FOLDER_OPEN, "Open folder").clicked() {
-                    is_taken = self.themes.create_folder();
-                }
-            });
+        row_below(ui, "Theme files", &found, |ui| match file_buttons(ui) {
+            Some(FileButton::Copy) => {
+                let shown = self.shown_theme_id().to_owned();
+                is_taken = self.themes.copy(&shown);
+            }
+            Some(FileButton::Reload) => is_taken = self.themes.read(files::chosen(&self.cfg.theme)),
+            Some(FileButton::Open) => is_taken = self.themes.create_folder(),
+            None => {}
         });
         if !is_taken {
             self.toast("Still waiting for the themes folder to answer…".to_owned());
@@ -183,31 +176,65 @@ impl App {
         let of_fonts = self.fonts.problems(&self.design);
         let hidden = (self.design.warnings.len() + of_fonts.len()).saturating_sub(MOST_LINES);
         let warnings = self.design.warnings.iter().map(ToString::to_string).chain(of_fonts).take(MOST_LINES);
-        let warnings = warnings.map(|text| (about_file(own, &text), l.warn));
-        let problems = self.themes.problems().map(|(id, why)| (about_file(id, why), l.danger));
+        let warnings = warnings.map(|text| (about_file(own, files::ending(own, ".toml"), &text), l.warn));
+        let problems = self.themes.problems().map(|(id, why)| (about_file(id, files::ending(id, ".toml"), why), l.danger));
         let more = (hidden > 0).then(|| (format!("… and {hidden} more"), l.warn));
         let flood = self.lacks_flood().then(|| {
             let instead = if self.theme_id() == FLOOD { "Flood looks like Glass here" } else { "this theme goes without it here" };
             (format!("The graphics driver cannot draw the flood, so {instead}."), l.warn)
         });
         let id = self.theme_id();
-        let gone = self.themes.lacks(id).then(|| (about_file(id, files::NO_FILE), l.danger));
-        let lines: Vec<_> = flood.into_iter().chain(gone).chain(warnings).chain(more).chain(problems).collect();
-        if lines.is_empty() {
-            return;
-        }
-        egui::ScrollArea::vertical().id_salt("theme_messages").max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
-            for (text, color) in lines {
-                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
-            }
-        });
+        let gone = self.themes.lacks(id).then(|| (about_file(id, files::ending(id, ".toml"), files::NO_FILE), l.danger));
+        message_lines(ui, "theme_messages", flood.into_iter().chain(gone).chain(warnings).chain(more).chain(problems).collect());
     }
 }
 
+/// A pill as wide as its name needs.
+pub(super) fn name_pill(ui: &mut egui::Ui, name: &str, is_on: bool) -> egui::Response {
+    let width = 28.0 + name.chars().count() as f32 * 8.0;
+    let width = width.min(ui.max_rect().width());
+    pill(ui, name, is_on, width)
+}
+
+pub(super) enum FileButton {
+    Copy,
+    Reload,
+    Open,
+}
+
+/// The buttons below a picker of theme files.
+pub(super) fn file_buttons(ui: &mut egui::Ui) -> Option<FileButton> {
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        for (button, icon, label) in [
+            (FileButton::Copy, icons::COPY, "Copy this theme"),
+            (FileButton::Reload, icons::ARROW_CLOCKWISE, "Reload"),
+            (FileButton::Open, icons::FOLDER_OPEN, "Open folder"),
+        ] {
+            if ui::glass_button(ui, icon, label).clicked() {
+                clicked = Some(button);
+            }
+        }
+    });
+    clicked
+}
+
+/// What there is to say about theme files, in a box that scrolls when it is much.
+pub(super) fn message_lines(ui: &mut egui::Ui, id: &str, lines: Vec<(String, egui::Color32)>) {
+    if lines.is_empty() {
+        return;
+    }
+    egui::ScrollArea::vertical().id_salt(id).max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
+        for (text, color) in lines {
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+        }
+    });
+}
+
 /// Both can come from strangers, with line breaks and as long as they like.
-fn about_file(id: &str, text: &str) -> String {
+pub(super) fn about_file(id: &str, ending: &str, text: &str) -> String {
     let line = |text: &str, most| ellipsize(&text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>(), most);
-    format!("{}{}: {}", line(id, 60), files::ending(id), line(text, 220))
+    format!("{}{ending}: {}", line(id, 60), line(text, 220))
 }
 
 #[cfg(test)]
@@ -228,7 +255,6 @@ mod tests {
     use crate::flood_gl::State;
     use crate::theme::color;
     use crate::theme::files::tests::Folder;
-    use crate::theme::popup_look;
     use crate::theme::read::{read, Colors, Design, FLOOD_TEXT, GLASS_TEXT};
 
     const OWN: &str = "format = 2\nname = \"No library\"\n[shape]\ngap = 20\n[main]\nlayout = \"\"\"\ncontent\ncontrols\nsettings\n\"\"\"\n";
@@ -263,12 +289,7 @@ mod tests {
     /// Which built-in pills carry the mark, a pill in the accent colour behind the name.
     fn marked(test: &mut TestApp) -> Vec<&'static str> {
         let drawn = test.frame(vec![]);
-        let accent = popup_look().accent;
-        let is_marked = |name: &&str| {
-            let name = drawn.texts(name)[0];
-            drawn.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Rect(pill) if pill.fill == accent && pill.rect.height() == 24.0 && pill.rect.contains_rect(name)))
-        };
-        ["Flood", "Glass"].into_iter().filter(is_marked).collect()
+        ["Flood", "Glass"].into_iter().filter(|name| drawn.is_marked(name)).collect()
     }
 
     #[test]
@@ -811,7 +832,7 @@ mod tests {
 
     #[test]
     fn a_line_about_a_file_is_short_and_one_line() {
-        let line = about_file(&"x\n".repeat(500), &"y\r\u{7}".repeat(5000));
+        let line = about_file(&"x\n".repeat(500), ".toml", &"y\r\u{7}".repeat(5000));
         assert!(line.chars().count() < 300 && !line.contains(char::is_control), "{line}");
     }
 

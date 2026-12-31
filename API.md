@@ -3,6 +3,7 @@
 Everything you need to make **themes** for Oxytide and to read what it plays from other programs.
 
 - [Themes](#themes): small text files, no code. A [whole design](#whole-designs) arranges everything itself, a [colour theme](#colour-themes) takes five minutes.
+- [Overlay themes](#overlay-themes): the look of the stream overlay, one CSS file each.
 - [Overlay API](#overlay-api): what plays now and next, and the lyrics, as JSON from a small local web server, for stream overlays and other tools.
 
 Example themes to copy from are in [`examples/themes/`](examples/themes/).
@@ -778,14 +779,162 @@ A file that cannot be used (a typo in a colour, a missing `accent`, …) is list
 
 ---
 
+## Overlay themes
+
+The look of the [overlay page](#overlay-api) is one CSS file. Six themes come with Oxytide, and you can write your own if you know a little CSS.
+
+| Theme | Look |
+| --- | --- |
+| Waveform | A card with cover, title, artist and the waveform of the song, its played part bright. The default. |
+| Fill | A large title that fills with the light colour as the song goes on. |
+| Handover | The lower bar has the colours of the next song and grows towards its cover. |
+| Outline | No card: cover and outlined text, the progress rises beside the cover. |
+| Sleeve | A large cover, the progress runs around it as a frame. |
+| Classic | The card Oxytide had before, with its own colours and font. It grows when there is a next song. |
+
+### Your own theme
+
+1. In *Settings → Overlay & API*, switch on *Overlay web page* and pick the theme under *Look* that is closest to what you want.
+2. Press *Copy this theme*. Oxytide writes a copy such as `fill-copy.css`, picks it and opens the folder.
+3. Open the file in a text editor, change something and save. The overlay shows it within about two seconds, even while Oxytide's window is hidden.
+
+The folder:
+
+| System | Folder |
+| --- | --- |
+| Linux | `~/.config/oxytide/themes/overlay/` |
+| Windows | `%APPDATA%\oxytide\themes\overlay\` |
+| macOS | `~/Library/Application Support/oxytide/themes/overlay/` |
+
+A file name may only have small letters, digits, `-` and `_`, at most 40 of them, and ends in `.css`.
+
+`?theme=<name>` in the address picks a theme for one browser source, so two sources can look different. The name is `waveform`, `fill`, `handover`, `outline`, `sleeve`, `classic` or the name of your file without `.css`. A file of yours that is called like a built-in theme, such as `fill.css`, is the one `?theme=fill` shows. `?scale`, `?hide` and `?bar=0` work with every theme. `?bar=0` hides the part `progress` and changes nothing in a theme that shows the progress in another way.
+
+"Custom CSS" of OBS goes on top of the theme. Rules written for the card Oxytide had before (`#card`, `#title`) no longer match anything, so use the classes below.
+
+### Parts
+
+| Class | What it is |
+| --- | --- |
+| `card` | Holds all the others. It sits in the bottom left corner and is invisible until `body` has `shown`. |
+| `cover` | The cover, as an `img` inside. |
+| `title` | The title, in a `span` inside. |
+| `artist` | All artists of the song. |
+| `progress` | Empty. Give it a look that shows how far the song has come. |
+| `time` | Holds `position` and `duration`. |
+| `position` | The time that has passed, such as `1:21`. |
+| `duration` | The length of the song. The base style puts ` / ` before it. |
+| `quality` | Bit depth and sample rate, such as `24-bit / 96 kHz`. |
+| `next` | The next song. Holds a `b` with the word "Next" and the three parts below. |
+| `next-title` | Its title. |
+| `next-artist` | Its artists. |
+| `next-cover` | Its cover. This one is the `img` itself. |
+
+Before your theme, the page loads a base style. It places the card, fades it in and out, lets a picture fill its box, and cuts text that does not fit with "…". Your theme can change all of it.
+
+### States
+
+`body` has these classes while they apply.
+
+| Class | Meaning |
+| --- | --- |
+| `shown` | Music plays and the card is meant to be seen. It goes when the music pauses, when Oxytide stops answering, and after `?hide`. |
+| `has-wave` | The waveform is there. |
+| `no-next` | No song follows. The base style keeps the space of `next` and hides what is in it. |
+| `no-quality` | Bit depth and sample rate are unknown. |
+
+### Variables
+
+| Variable | Meaning |
+| --- | --- |
+| `--progress` | How far the song has come, `0%` to `100%`. Set 4 times a second. |
+| `--dark`, `--mid`, `--light` | Colours of the cover. A grey cover or none gives Flood's violet ones. |
+| `--soft` | For lesser text, readable on `--dark` (contrast 4.5). |
+| `--mute` | For the part of the song still to come, visible on `--dark` (contrast 3). |
+| `--deep` | A ground a little lighter than `--dark` that `--light` can be read on. |
+| `--next-dark`, `--next-mid`, `--next-light`, `--next-soft`, `--next-mute`, `--next-deep` | The same six for the next song. Without one, those of the current song. |
+| `--wave` | The waveform as a picture, to be used as a `mask`. Only there with `has-wave`. |
+
+### Settings of a theme
+
+A theme can set these on `.card`.
+
+| Property | Meaning |
+| --- | --- |
+| `--wave-bars` | The waveform in so many bars, at most 240. Without it, no waveform is loaded. |
+| `--wave-bar` | The width of a bar as a share of its place, `0.05` to `1`. `0.65` if you leave it out. |
+| `--title-min` | A title that does not fit gets smaller, down to this size in pixels, before it is cut. |
+| `--title-lines` | If it still does not fit, it may take this many lines. |
+
+A theme with `--wave-bars` loads the current and the next song once more for their waveforms, about 3 MB each. *Settings → Appearance → Waveform of the whole song* switches that off.
+
+### An example
+
+```css
+/* Strip: cover, title and the waveform in a low card. */
+.card {
+  --wave-bars: 48;
+  display: grid;
+  grid-template: "cover title" 18px "cover artist" 15px "cover progress" 18px / 51px 1fr;
+  column-gap: 8px;
+  width: 300px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--dark);
+}
+.cover { grid-area: cover; }
+.title { grid-area: title; font-size: 13px; font-weight: 700; }
+.artist { grid-area: artist; color: var(--soft); }
+.progress { grid-area: progress; align-self: end; height: 4px; background: linear-gradient(90deg, var(--light) var(--progress), var(--mute) var(--progress)); }
+.has-wave .progress { height: 16px; -webkit-mask: var(--wave) 0 0 / 100% 100%; mask: var(--wave) 0 0 / 100% 100%; }
+.time, .quality, .next { display: none; }
+```
+
+### Good to know
+
+- Give `cover` and `next-cover` a size, or hide them with `display: none`. Without one the picture is as wide as the card.
+- Where a theme fills the letters with a background (`background-clip: text`), colour emoji turn into shapes of one colour.
+- Keep everything inside the card. Some people crop their source to it.
+- A card that keeps its size from song to song is easier to place.
+
+### Fonts and pictures
+
+`"Onest"` (400, 600, 700) and `"Unbounded"` (700) are there. Your own fonts (`.ttf`, `.otf`, `.woff2`) and pictures (`.png`, `.jpg`, `.webp`) go into the same folder, and `url()` finds them by their name:
+
+```css
+@font-face { font-family: Mine; src: url("my-font.woff2"); }
+.title { font-family: Mine; }
+```
+
+A name may not start with a dot, and there are no subfolders. A font or a picture may be up to 10 MB. It can be a link only if the link stays inside the folder. A theme file may be a link to anywhere, for setups with Nix or dotfiles. After you change a font or a picture, press *Reload*.
+
+### What is not allowed
+
+A theme cannot run code and cannot reach the network, so a file from someone else cannot report what you play. The browser blocks every other address, also in `@import`. `url()` reaches the files of the folder, and `data:` for pictures. Fonts have to be files.
+
+Keep a theme in one file. A change in a file you `@import` goes unnoticed until you press *Reload*.
+
+### When a file is wrong
+
+Oxytide checks one kind of mistake: a brace, a bracket, a comment or a string that is never closed, which breaks everything after it. *Settings → Overlay & API* then names the line, for example `my-card.css: line 12: this "{" is never closed`, and the overlay keeps the last version that worked.
+
+The same happens when a file is gone, is larger than 256 KB or is no text. The last good version stays until Oxytide is closed, so a recording does not change its look in the middle. If there was no good version since the start, the overlay shows Waveform.
+
+A browser skips any other mistake, such as a misspelt property, without a word. To find one, open the address of the overlay in a browser while music plays and use its developer tools.
+
+The settings list the first 100 theme files.
+
+---
+
 ## Overlay API
 
 *Settings → Overlay* starts a small web server on `127.0.0.1` (port `7788` unless you pick another one; "all interfaces" makes it reachable from other devices on your network). It has two parts that are switched on separately:
 
 | Path | Part | What it answers |
 | --- | --- | --- |
-| `/` (also `/index.html`) | overlay page | A transparent page with cover, title, artist and progress, for a browser source in OBS and similar programs. |
-| `/overlay.json` | overlay page | The same JSON as `/api/now` (the page reads it). |
+| `/` (also `/index.html`) | overlay page | A transparent page with the song that plays, for a browser source in OBS and similar programs. Its look is a [theme](#overlay-themes). |
+| `/overlay.json` | overlay page | What the page reads: the data of `/api/now`, the colours of the covers, the theme to show and, on request, the waveform (`track.wave`). It may change at any time, so use `/api/now` for your own programs. |
+| `/page/…`, `/theme/…` | overlay page | What the page loads: its script, base style, fonts and covers, and the themes with their files. |
 | `/api/now` | API | What plays now and next, as JSON (below). |
 | `/api/lyrics` | API | The lyrics of the current song, with the times of lines and words, as JSON ([below](#apilyrics)). |
 | `/api/cover` | API | The cover of the current song (`image/jpeg` or `image/png`), `404` when there is none. |

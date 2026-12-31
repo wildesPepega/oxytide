@@ -554,7 +554,7 @@ impl App {
 
         section(ui, "Timeline", |ui| {
             let mut is_on = self.cfg.whole_waveform;
-            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words, and with Mix between songs to find the beat. Only in designs with a timeline.";
+            let help = "Loads a small version of the current and the next song (about 3 MB each) to draw them ahead. With Data saver, only downloaded songs are loaded. With the lyrics from LRCLIB on, songs are loaded all the same to check the words, and with Mix between songs to find the beat. In the window, only designs with a timeline draw it. The overlay uses it too, with any design.";
             if switch_row(ui, &mut is_on, "Waveform of the whole song", help) {
                 self.cfg.whole_waveform = is_on;
                 self.touch();
@@ -1000,7 +1000,8 @@ impl App {
 
         section(ui, "What to offer", |ui| {
             let mut on = self.cfg.overlay;
-            if switch_row(ui, &mut on, "Overlay web page", "A browser source for OBS and other streaming apps: width and height of your canvas.") {
+            let help = "A browser source for OBS and other streaming apps: width and height of your canvas. A theme with a waveform loads each song once more, about 3 MB.";
+            if switch_row(ui, &mut on, "Overlay web page", help) {
                 self.cfg.overlay = on;
                 self.touch();
             }
@@ -1011,6 +1012,8 @@ impl App {
                 self.touch();
             }
         });
+
+        self.overlay_look_settings(ui);
 
         section(ui, "Who may see it", |ui| {
             let mut lan = self.cfg.overlay_lan;
@@ -1067,7 +1070,7 @@ impl App {
         }
 
         section(ui, "How to use it", |ui| {
-            note(ui, "Overlay: add the address as a browser source (OBS: Browser, width and height of your canvas). Options in the address: ?scale=1.5 for a bigger card, ?bar=0 without progress bar, ?hide=30 hides the card after 30 seconds.");
+            note(ui, "Overlay: add the address as a browser source (OBS: Browser, width and height of your canvas). Options in the address: ?theme=fill for another look (also the name of your own file without .css), ?scale=1.5 for a bigger card, ?bar=0 without progress bar, ?hide=30 hides the card after 30 seconds.");
             ui.add_space(8.0);
             note(ui, "API, read-only: GET /api/now returns {playing, position, duration, progress, track, next} (each track with id, title, artist, artists, album, duration, cover, url); GET /api/cover returns the current cover picture.");
         });

@@ -127,8 +127,8 @@ pub fn path_of(dir: &Path, id: &str) -> PathBuf {
 }
 
 /// What the name of a file has after its `id`.
-pub fn ending(id: &str) -> &'static str {
-    if misnamed(id, ".toml").is_some() { "" } else { ".toml" }
+pub fn ending(id: &str, of: &'static str) -> &'static str {
+    if misnamed(id, of).is_some() { "" } else { of }
 }
 
 pub fn is_valid(id: &str) -> bool {
@@ -528,7 +528,7 @@ pub mod tests {
                 rename("twice.toml.toml", "twice"),
             ]
         );
-        assert_eq!(["good", "Bad Name", "mine.toml.txt", "Other.TOML"].map(ending), [".toml", ".toml", "", ""]);
+        assert_eq!(["good", "Bad Name", "mine.toml.txt", "Other.TOML"].map(|id| ending(id, ".toml")), [".toml", ".toml", "", ""]);
 
         for i in 0..MAX_FILES {
             fs::write(folder.0.join(format!("a{i}.toml.txt")), OLD).unwrap();

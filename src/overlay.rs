@@ -229,7 +229,6 @@ impl Overlay {
         Self { shared: Arc::default(), looks: Looks::new(dir), server: None, error: None }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the settings of the themes come next"))]
     pub fn looks(&self) -> &Arc<Looks> {
         &self.looks
     }
@@ -341,6 +340,10 @@ impl Overlay {
 
 #[cfg(test)]
 impl Overlay {
+    pub fn chosen_theme(&self) -> String {
+        self.shared.lock().unwrap().theme.clone()
+    }
+
     pub fn ask_for_lyrics(&self, ago: Duration) {
         self.shared.lock().unwrap().lyrics_asked = Instant::now().checked_sub(ago);
     }
@@ -1298,6 +1301,17 @@ mod tests {
             assert_eq!(unpromised(css), None, "{id}");
             assert!(css.starts_with("/*") && css.contains("--progress"), "{id}");
         }
+    }
+
+    #[test]
+    fn the_example_in_the_docs_works() {
+        let docs = include_str!("../API.md").replace("\r\n", "\n");
+        let chapter = docs.split_once("\n## Overlay themes\n").expect("there is no chapter").1;
+        let chapter = chapter.split("\n## ").next().unwrap();
+        let css = chapter.split_once("```css\n").expect("there is no example").1.split_once("```").unwrap().0;
+        assert_eq!(unpromised(css), None, "{css}");
+        assert!(css.starts_with("/*") && css.contains("--progress"), "{css}");
+        assert!(looks::BUILTIN.iter().all(|(.., own)| *own != css));
     }
 
     #[test]

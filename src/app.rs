@@ -11,6 +11,7 @@ mod kept_queue;
 mod list_order;
 mod mix_view;
 mod mixing;
+mod overlay_look;
 mod own_mixes;
 mod pieces;
 mod playing_list;
@@ -605,6 +606,7 @@ pub struct App {
     updater: Updater,
     update: UpdateState,
     overlay: crate::overlay::Overlay,
+    overlay_look: overlay_look::State,
     /// The cover of the full-screen player and how long the next flood of it should take.
     cover3d: crate::cover3d::Cover3d,
     /// Animated covers (the looping videos some albums have).
@@ -1013,6 +1015,7 @@ impl App {
             themes,
             lib_click: None,
             overlay,
+            overlay_look: overlay_look::State::default(),
             cover3d: crate::cover3d::Cover3d::default(),
             animated: crate::animcover::Covers::default(),
             cover_flood_secs: 1.4,
@@ -6156,6 +6159,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.follow_chosen_theme(ctx);
+        self.follow_overlay_looks();
         self.tell_new_look(ctx);
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
