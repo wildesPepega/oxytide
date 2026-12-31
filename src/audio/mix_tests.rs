@@ -319,7 +319,7 @@ impl Stage {
 
     /// So many frames more, with a tick after each callback.
     #[track_caller]
-    fn play(&mut self, frames: usize) {
+    pub fn play(&mut self, frames: usize) {
         self.play_to(self.heard.len() + frames);
     }
 
@@ -2096,6 +2096,20 @@ pub enum Second {
 }
 
 impl Stage {
+    /// Song 1 (0.25) plays, and from here on the engine talks to `app`.
+    pub fn under_way(app: Sender<AudioEv>) -> Self {
+        let mut stage = Self::new(TransitionMode::Off);
+        stage.engine.load(song(1, 8.0, level(0.25)), true, 0.0);
+        stage.until("song 1 begins", |stage| stage.count("started") == 1);
+        stage.tx = Events(app);
+        stage
+    }
+
+    /// The loudest of the last so many frames.
+    pub fn loudest(&self, frames: usize) -> f32 {
+        self.heard[self.heard.len() - frames..].iter().fold(0.0, |loudest, frame| frame[0].abs().max(loudest))
+    }
+
     /// Song 1 has just ended, or gone over into song 2. The engine does not know yet, and from here on it talks to
     /// `app`. The barrier, if any, lets song 2 come.
     pub fn between_two_songs(mode: TransitionMode, second: Second, app: Sender<AudioEv>) -> (Self, Option<Arc<std::sync::Barrier>>) {

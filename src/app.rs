@@ -2669,6 +2669,11 @@ impl App {
         }
     }
 
+    /// The engine may not have answered the last press yet.
+    fn is_to_play(&self) -> bool {
+        self.playing && self.pause != Some(Pause::Holds)
+    }
+
     fn toggle_play(&mut self) {
         if self.in_jam() {
             return self.jam_toggle();
@@ -2677,20 +2682,20 @@ impl App {
         if self.current.is_none() {
             return;
         }
-        if !self.playing {
+        let is_to_play = self.is_to_play();
+        if !is_to_play {
             self.forget_pending_music();
         }
         if self.finished {
             return self.start_current(By::Hand);
         }
-        if self.playing {
+        if is_to_play {
             self.net.send(Cmd::DropClaim);
         } else {
             self.claim_if_streamed();
         }
         let is_loading = self.loading.is_some();
-        // the engine may not have answered the last press yet
-        let pauses = if is_loading { self.autoplay } else { self.playing && self.pause != Some(Pause::Holds) };
+        let pauses = if is_loading { self.autoplay } else { is_to_play };
         self.pause = pauses.then_some(Pause::Holds);
         if is_loading {
             // nothing plays yet: only decide whether the song starts once it has loaded
@@ -3471,8 +3476,8 @@ impl App {
 
         for event in self.system.poll() {
             match event {
-                SysEvent::Play if !self.playing => self.toggle_play(),
-                SysEvent::Pause | SysEvent::Stop if self.playing => self.toggle_play(),
+                SysEvent::Play if !self.is_to_play() => self.toggle_play(),
+                SysEvent::Pause | SysEvent::Stop if self.is_to_play() => self.toggle_play(),
                 // the song is as it is to be, and a preview is not what was asked for
                 SysEvent::Play | SysEvent::Pause | SysEvent::Stop => {
                     self.wakes();
@@ -8808,6 +8813,59 @@ mod tests {
             assert_eq!((id, is_playing), (2, true), "{is_there}");
             assert!(!drawn.texts(icons::PAUSE).is_empty(), "{is_there}");
             assert_eq!(is_told(), 1, "{is_there}");
+        }
+    }
+
+    #[test]
+    fn a_pause_that_comes_twice_from_outside_holds() {
+        use SysEvent::{Pause, Play, Stop, Toggle};
+        // each list comes in one look, before the engine has answered
+        let cases: [(&[&[SysEvent]], bool); 11] = [
+            (&[&[Pause]], false),
+            (&[&[Pause, Pause]], false),
+            (&[&[Pause, Stop]], false),
+            (&[&[Stop, Pause, Pause]], false),
+            (&[&[Toggle, Pause]], false),
+            (&[&[Pause], &[Pause]], false),
+            (&[&[Pause, Pause], &[Play]], true),
+            (&[&[Pause, Stop], &[Play]], true),
+            (&[&[Pause, Play]], true),
+            (&[&[Pause, Pause, Play]], true),
+            (&[&[Toggle, Toggle]], true),
+        ];
+        for falls_asleep in [false, true] {
+            for (looks, plays) in cases {
+                let what = format!("{looks:?}, during the fade: {falls_asleep}");
+                let mut evening = Evening::new(RepeatMode::Off, 1);
+                evening.begins();
+                evening.asked.try_iter().for_each(drop);
+                let mut stage = Stage::under_way(evening.said.clone());
+                let mut goes_on = |evening: &mut Evening, buffers| {
+                    for _ in 0..buffers {
+                        runs(evening, &mut stage);
+                        stage.play(441);
+                    }
+                    stage.loudest(441)
+                };
+                goes_on(&mut evening, 20);
+                if falls_asleep {
+                    evening.test.app.set_sleep(Some(sleep::Sleep::At(Instant::now())));
+                    let level = goes_on(&mut evening, 100);
+                    assert!(evening.test.app.fades_to_sleep && (0.2..0.24).contains(&level), "{what}: {level}");
+                }
+                evening.commands();
+                for events in looks {
+                    events.iter().for_each(|event| evening.test.app.system.ask(event.clone()));
+                    evening.test.frame(vec![]);
+                    goes_on(&mut evening, 1);
+                }
+                let level = goes_on(&mut evening, 30);
+                assert_eq!((evening.now().1, evening.test.app.sleep), (plays, None), "{what}");
+                assert!((level - if plays { 0.25 } else { 0.0 }).abs() < 1e-3, "{what}: {level}");
+                let commands = evening.commands();
+                let claim = commands.iter().rfind(|cmd| matches!(cmd, Cmd::Claim | Cmd::DropClaim));
+                assert_eq!(matches!(claim, Some(Cmd::Claim)), plays, "{what}");
+            }
         }
     }
 
