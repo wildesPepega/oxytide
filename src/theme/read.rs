@@ -157,7 +157,7 @@ const MOTION_KEYS: &[&str] = &["amount"];
 const VIEW_KEYS: &[&str] = &["narrow", "background", "padding", "align", "valign"];
 const NARROW_KEYS: &[&str] = &["below", "layout", "columns", "rows"];
 /// Used where a file leaves all to the cover, and there is none.
-const DEFAULT_DUO: Duo = Duo {
+pub const DEFAULT_DUO: Duo = Duo {
     dark: Color32::from_rgb(0x1b, 0x10, 0x30),
     mid: Color32::from_rgb(0x5b, 0x3f, 0x9e),
     light: Color32::from_rgb(0xd9, 0xc8, 0xff),

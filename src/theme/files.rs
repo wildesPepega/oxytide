@@ -15,7 +15,7 @@ pub const MAX_FILES: usize = 100;
 /// Letters in a name.
 pub(super) const MAX_NAME: usize = 40;
 pub const NO_FILE: &str = "there is no such file";
-const TOO_LARGE: &str = "the file is larger than 64 KB";
+pub(crate) const WRONG_NAME: &str = "the file name may only have small letters, digits, - and _";
 /// A file's id has no colon, so the two never clash.
 pub const GLASS: &str = "builtin:glass";
 pub const FLOOD: &str = "builtin:flood";
@@ -33,12 +33,24 @@ pub fn themes_dir() -> PathBuf {
 /// All themes in a folder by their ids, which are the file names without `.toml`. A file with another ending
 /// that was meant to be this one has its whole name as its id.
 pub fn discover(dir: &Path) -> Vec<(String, Found)> {
+    let one = |(id, wrong_name): (String, Option<String>)| {
+        let found = wrong_name.map_or_else(|| find(dir, &id), Found::Problem);
+        (id, found)
+    };
+    let mut found: Vec<_> = list(dir, ".toml").into_iter().map(one).collect();
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    found
+}
+
+/// The files with this ending by their ids, at most [`MAX_FILES`]. One with another ending that was meant to be
+/// this one comes with its whole name, and with what is wrong with that.
+pub(crate) fn list(dir: &Path, ending: &str) -> Vec<(String, Option<String>)> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut ids: Vec<(bool, String)> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let (is_misnamed, id) = match (misnamed(&name), name.strip_suffix(".toml")) {
+            let (is_misnamed, id) = match (misnamed(&name, ending), name.strip_suffix(ending)) {
                 (Some(_), _) => (true, name),
                 (None, Some(id)) if !id.is_empty() => (false, id.to_owned()),
                 _ => return None,
@@ -50,27 +62,25 @@ pub fn discover(dir: &Path) -> Vec<(String, Found)> {
     ids.sort();
     ids.truncate(MAX_FILES);
     let one = |(is_misnamed, id): (bool, String)| {
-        let found = if is_misnamed { Found::Problem(right_name(&id)) } else { find(dir, &id) };
-        (id, found)
+        let wrong_name = is_misnamed.then(|| right_name(&id, ending));
+        (id, wrong_name)
     };
-    let mut found: Vec<_> = ids.into_iter().map(one).collect();
-    found.sort_by(|(a, _), (b, _)| a.cmp(b));
-    found
+    ids.into_iter().map(one).collect()
 }
 
-/// What a file name has before an ending that only looks like `.toml`. Windows hides the last one of two.
-fn misnamed(name: &str) -> Option<&str> {
+/// What a file name has before an end that only looks like `ending`. Windows hides the last one of two.
+fn misnamed<'a>(name: &'a str, ending: &str) -> Option<&'a str> {
     let small = name.to_ascii_lowercase();
-    let end = [".toml.txt", ".toml.toml", ".toml"].into_iter().find(|end| small.ends_with(end))?;
+    let end = [format!("{ending}.txt"), ending.repeat(2), ending.to_owned()].into_iter().find(|end| small.ends_with(end.as_str()))?;
     let (start, own_end) = name.split_at(name.len() - end.len());
-    (own_end != ".toml" && !start.is_empty()).then_some(start)
+    (own_end != ending && !start.is_empty()).then_some(start)
 }
 
-fn right_name(name: &str) -> String {
-    let start = misnamed(name).unwrap_or(name);
+fn right_name(name: &str, ending: &str) -> String {
+    let start = misnamed(name, ending).unwrap_or(name);
     let id = if is_valid(start) { start.to_owned() } else { id_for(&old::clip(start, MAX_NAME)) };
     let id = if id.is_empty() { "my-theme" } else { &id };
-    format!("a theme file has to end in \".toml\" and nothing else, rename it to \"{id}.toml\"")
+    format!("a theme file has to end in \"{ending}\" and nothing else, rename it to \"{id}{ending}\"")
 }
 
 /// The theme with this id.
@@ -86,9 +96,9 @@ pub fn find(dir: &Path, id: &str) -> Found {
 
 pub fn load(dir: &Path, id: &str) -> Result<(Design, String), Problem> {
     if !is_valid(id) {
-        return Err(Problem::of_file("the file name may only have small letters, digits, - and _"));
+        return Err(Problem::of_file(WRONG_NAME));
     }
-    let text = read_text(&path_of(dir, id)).map_err(Problem::of_file)?;
+    let text = read_text(&path_of(dir, id), MAX_BYTES).map_err(Problem::of_file)?;
     let mut design = parse(id, &text)?;
     design.fonts.versions = design.fonts.file_names().into_iter().map(|name| Stamp::of(&dir.join(name))).collect();
     Ok((design, text))
@@ -96,7 +106,7 @@ pub fn load(dir: &Path, id: &str) -> Result<(Design, String), Problem> {
 
 pub(super) fn parse(id: &str, text: &str) -> Result<Design, Problem> {
     if text.len() > MAX_BYTES {
-        return Err(Problem::of_file(TOO_LARGE));
+        return Err(Problem::of_file(too_large(MAX_BYTES)));
     }
     let (file, _) = reader::parse(text)?;
     if file.contains_key("format") {
@@ -117,8 +127,8 @@ pub fn path_of(dir: &Path, id: &str) -> PathBuf {
 }
 
 /// What the name of a file has after its `id`.
-pub fn ending(id: &str) -> &'static str {
-    if misnamed(id).is_some() { "" } else { ".toml" }
+pub fn ending(id: &str, of: &'static str) -> &'static str {
+    if misnamed(id, of).is_some() { "" } else { of }
 }
 
 pub fn is_valid(id: &str) -> bool {
@@ -126,20 +136,24 @@ pub fn is_valid(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_NAME && id.chars().all(allowed)
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
+fn too_large(max: usize) -> String {
+    format!("the file is larger than {} KB", max / 1024)
+}
+
+pub(crate) fn read_text(path: &Path, max: usize) -> Result<String, String> {
     let file = fs::metadata(path).map_err(|error| error.to_string())?;
     // Opening a pipe can wait forever.
     if !file.is_file() {
         return Err("it is not a file".to_owned());
     }
-    if file.len() > MAX_BYTES as u64 {
-        return Err(TOO_LARGE.to_owned());
+    if file.len() > max as u64 {
+        return Err(too_large(max));
     }
     let mut text = String::new();
     let file = File::open(path).map_err(|error| error.to_string())?;
     // It can have grown since.
-    file.take(MAX_BYTES as u64 + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
-    if text.len() > MAX_BYTES { Err(TOO_LARGE.to_owned()) } else { Ok(text) }
+    file.take(max as u64 + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
+    if text.len() > max { Err(too_large(max)) } else { Ok(text) }
 }
 
 /// Where a file is, and as much of it as can be seen without reading it.
@@ -152,15 +166,15 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    fn of(path: &Path) -> Option<Self> {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let place = path.canonicalize().ok()?;
         let file = fs::metadata(&place).ok().filter(fs::Metadata::is_file)?;
         Some(Self { place, changed: file.modified().ok(), size: file.len() })
     }
 }
 
-#[derive(Debug)]
-struct Watched {
+#[derive(Clone, Debug)]
+pub(crate) struct Watched {
     path: PathBuf,
     /// The version in use, if that is known.
     seen: Option<Stamp>,
@@ -168,13 +182,13 @@ struct Watched {
 }
 
 impl Watched {
-    fn new(path: PathBuf, seen: Option<Stamp>) -> Self {
+    pub(crate) fn new(path: PathBuf, seen: Option<Stamp>) -> Self {
         Self { path, last: seen.clone(), seen }
     }
 
     /// Whether there is another version, and it was already there at the last check: some editors write in
     /// two steps. A file that is gone changes nothing.
-    fn has_changed(&mut self) -> bool {
+    pub(crate) fn has_changed(&mut self) -> bool {
         let now = Stamp::of(&self.path);
         let has_changed = now.is_some() && now == self.last && now != self.seen;
         if has_changed {
@@ -182,6 +196,38 @@ impl Watched {
         }
         self.last = now;
         has_changed
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.last.is_none()
+    }
+
+    /// Looks at the file. Whether there is another version than the one in use, which this does not replace.
+    pub(crate) fn is_other(&mut self) -> bool {
+        self.last = Stamp::of(&self.path);
+        self.last.is_some() && self.last != self.seen
+    }
+
+    /// Whether the version of the last check was as old as this at the time `now`.
+    pub(crate) fn is_older_than(&self, age: Duration, now: SystemTime) -> bool {
+        let changed = self.last.as_ref().and_then(|last| last.changed);
+        changed.and_then(|changed| now.duration_since(changed).ok()).is_some_and(|old| old >= age)
+    }
+
+    /// What `read` makes of the version of the last check, which is then the one in use. `None` if the file has
+    /// changed since: then that has to be there at two checks as well.
+    pub(crate) fn read<T>(&mut self, read: impl FnOnce(&Path) -> T) -> Option<T> {
+        let made = read(&self.path);
+        let now = Stamp::of(&self.path);
+        let is_same = now == self.last;
+        self.seen = now.clone().filter(|_| is_same);
+        self.last = now;
+        is_same.then_some(made)
+    }
+
+    /// The version in use counts as another one at the next check.
+    pub(crate) fn forget(&mut self) {
+        self.seen = None;
     }
 }
 
@@ -309,6 +355,15 @@ impl Watch {
 
 /// Writes `text`, the theme `name`, under another name into the folder. The answer is the new id.
 pub fn copy(dir: &Path, name: &str, text: &str) -> io::Result<String> {
+    write_copy(dir, name, ".toml", |name, id| {
+        let text = renamed(text, name).map_err(io::Error::other)?;
+        parse(id, &text).map_err(|problem| io::Error::other(problem.to_string()))?;
+        Ok(text)
+    })
+}
+
+/// Writes a copy of the theme `name` under the first name that is free. `text` is told that name and its id.
+pub(crate) fn write_copy(dir: &Path, name: &str, ending: &str, text: impl Fn(&str, &str) -> io::Result<String>) -> io::Result<String> {
     // Far more than anyone has, and fewer than would take long.
     const MOST: usize = 1000;
     fsx::create_private_dir(dir)?;
@@ -316,13 +371,11 @@ pub fn copy(dir: &Path, name: &str, text: &str) -> io::Result<String> {
         let end = if number == 1 { " copy".to_owned() } else { format!(" copy {number}") };
         let name = old::clip(name, MAX_NAME - end.len()) + &end;
         let id = id_for(&name);
-        let path = path_of(dir, &id);
+        let path = dir.join(format!("{id}{ending}"));
         if fs::symlink_metadata(&path).is_ok() {
             continue;
         }
-        let text = renamed(text, &name).map_err(io::Error::other)?;
-        parse(&id, &text).map_err(|problem| io::Error::other(problem.to_string()))?;
-        match fsx::write_new(&path, text.as_bytes()) {
+        match fsx::write_new(&path, text(&name, &id)?.as_bytes()) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             written => return written.map(|()| id),
         }
@@ -481,7 +534,7 @@ pub mod tests {
                 rename("twice.toml.toml", "twice"),
             ]
         );
-        assert_eq!(["good", "Bad Name", "mine.toml.txt", "Other.TOML"].map(ending), [".toml", ".toml", "", ""]);
+        assert_eq!(["good", "Bad Name", "mine.toml.txt", "Other.TOML"].map(|id| ending(id, ".toml")), [".toml", ".toml", "", ""]);
 
         for i in 0..MAX_FILES {
             fs::write(folder.0.join(format!("a{i}.toml.txt")), OLD).unwrap();
@@ -757,6 +810,28 @@ pub mod tests {
         assert_eq!(lead_to("one").expect("nothing has changed").unwrap().shape.gap, 30.0);
         assert_eq!(lead_to("two").expect("nothing has changed").unwrap().shape.gap, 31.0);
         assert_eq!(lead_to("nothing"), None);
+    }
+
+    #[test]
+    fn a_save_that_begins_while_a_file_is_read_is_noticed() {
+        let folder = Folder::new("read-between", &[("a", "one")]);
+        let path = folder.0.join("a");
+        let mut file = Watched::new(path.clone(), None);
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        assert_eq!((file.has_changed(), file.has_changed()), (false, true));
+        assert_eq!(file.read(read), Some("one".to_owned()));
+        assert!(!file.has_changed());
+        fs::write(&path, "three").unwrap();
+        assert_eq!((file.has_changed(), file.has_changed()), (false, true));
+        let cut_off = file.read(|path| {
+            fs::write(path, "").unwrap();
+            read(path)
+        });
+        assert_eq!(cut_off, None);
+        fs::write(&path, "whole again").unwrap();
+        assert_eq!((file.has_changed(), file.has_changed()), (false, true));
+        assert_eq!(file.read(read), Some("whole again".to_owned()));
+        assert_eq!(file.read(|path| fs::remove_file(path).unwrap()), None);
     }
 
     #[test]

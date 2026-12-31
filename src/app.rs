@@ -11,6 +11,7 @@ mod kept_queue;
 mod list_order;
 mod mix_view;
 mod mixing;
+mod overlay_look;
 mod own_mixes;
 mod pieces;
 mod playing_list;
@@ -334,6 +335,7 @@ impl OpenPlaylist {
 /// The song that plays as it comes in, and how it goes out to the sound server.
 #[derive(Clone, Debug)]
 struct Signal {
+    song: u64,
     codec: Option<String>,
     rate: u32,
     channels: u16,
@@ -604,6 +606,7 @@ pub struct App {
     updater: Updater,
     update: UpdateState,
     overlay: crate::overlay::Overlay,
+    overlay_look: overlay_look::State,
     /// The cover of the full-screen player and how long the next flood of it should take.
     cover3d: crate::cover3d::Cover3d,
     /// Animated covers (the looping videos some albums have).
@@ -764,6 +767,7 @@ struct Parts {
     downloads: crate::download::Downloads,
     link_rx: std::sync::mpsc::Receiver<String>,
     themes: theme_folder::Themes,
+    overlay: crate::overlay::Overlay,
 }
 
 impl App {
@@ -807,12 +811,13 @@ impl App {
             crate::ipc::listen()
         };
         let themes = theme_folder::Themes::load(&cfg.theme);
-        let app = Self::from_parts(cfg, user, Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes });
+        let overlay = crate::overlay::Overlay::new(crate::theme::files::themes_dir().join("overlay"));
+        let app = Self::from_parts(cfg, user, Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes, overlay });
         Ok(app.begin(start_link))
     }
 
     fn from_parts(cfg: Settings, user: Option<User>, parts: Parts) -> Self {
-        let Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes } = parts;
+        let Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes, overlay } = parts;
         Self {
             playlists_loading: user.is_some(),
             listenbrainz_server_input: Some(cfg.listenbrainz_server.clone()).filter(|server| server != crate::scrobble::TIDALWAVE).unwrap_or_default(),
@@ -1009,7 +1014,8 @@ impl App {
             settings_tab: SettingsTab::Playback,
             themes,
             lib_click: None,
-            overlay: crate::overlay::Overlay::new(),
+            overlay,
+            overlay_look: overlay_look::State::default(),
             cover3d: crate::cover3d::Cover3d::default(),
             animated: crate::animcover::Covers::default(),
             cover_flood_secs: 1.4,
@@ -1622,7 +1628,7 @@ impl App {
                     self.forget_seek();
                     self.now_quality = quality;
                     self.now_format = (rate, channels);
-                    self.now_signal = Some(Signal { codec, rate, channels, bits, decoded_rate, loudness, out_rate, out_format });
+                    self.now_signal = Some(Signal { song: track_id, codec, rate, channels, bits, decoded_rate, loudness, out_rate, out_format });
                     // what the engine really does, not what was meant when the load was sent: a
                     // click on play/pause in between must not leave the button the wrong way round
                     self.playing = engine_playing;
@@ -3448,10 +3454,15 @@ impl App {
         };
         self.overlay.apply(features.any(), self.cfg.overlay_port, self.cfg.overlay_lan);
         self.overlay.set_features(features);
+        self.overlay.set_theme(&self.cfg.overlay_theme);
         let song = self.overlay_song();
         let place = self.heard_position();
         let speed = self.mixing.speed(place);
-        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed);
+        // until the engine has the current song, the signal is still that of the one before
+        let signal = self.now_signal.as_ref().filter(|signal| self.current.as_ref().is_some_and(|song| song.id == signal.song));
+        let quality = signal.map_or_default(|signal| crate::overlay::Quality { bits: signal.bits, rate: Some(signal.rate) });
+        self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed, quality);
+        self.tell_wave();
     }
 
     fn overlay_song(&self) -> Option<crate::overlay::Song> {
@@ -3812,6 +3823,7 @@ impl App {
             self.quit();
         }
         self.load_waveforms();
+        self.tell_wave();
         self.plan_transition();
         self.tell_if_not_written();
         self.choose_lyrics();
@@ -6147,6 +6159,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.follow_chosen_theme(ctx);
+        self.follow_overlay_looks();
         self.tell_new_look(ctx);
         if self.follow_theme_fonts(ctx) {
             self.draw(ctx);
@@ -8346,6 +8359,7 @@ mod debug_shot {
                     self.loading = None;
                     self.now_quality = "HI_RES_LOSSLESS".into();
                     self.now_signal = Some(super::Signal {
+                        song: self.queue[self.queue_index].id,
                         codec: Some("FLAC".into()),
                         rate: 96_000,
                         channels: 2,
@@ -8474,6 +8488,28 @@ mod tests {
         };
         let (few, many) = (of_a_frame(100), of_a_frame(1100));
         assert!(many < few + 100, "{few} allocations with 100 songs, {many} with 1100");
+    }
+
+    #[test]
+    fn the_overlay_never_tells_the_audio_values_of_the_song_before() {
+        let mut evening = Evening::new(RepeatMode::Off, 3);
+        (evening.test.app.cfg.overlay_api, evening.test.app.cfg.overlay_port) = (true, 27256);
+        let told = |evening: &mut Evening| {
+            evening.say(vec![]);
+            let answer = evening.test.app.overlay.told();
+            (answer["track"]["id"].as_u64().unwrap(), answer["quality"].clone())
+        };
+        let values = |rate: Option<u32>| serde_json::json!({ "bits": null, "rate": rate });
+        evening.begins();
+        assert_eq!(told(&mut evening), (1, values(Some(44100))));
+        evening.test.app.queue_jump(1);
+        assert_eq!(told(&mut evening), (2, values(None)), "while it loads");
+        evening.begins();
+        assert_eq!(told(&mut evening), (2, values(Some(44100))));
+        // without a connection it only waits
+        evening.test.app.offline = true;
+        evening.test.app.queue_jump(2);
+        assert_eq!((evening.test.app.loading, told(&mut evening)), (None, (3, values(None))));
     }
 
     /// Plays songs whose streams break off, as the engine would report it.
@@ -10912,7 +10948,7 @@ mod tests {
             (None, 44_100, 22_050, 44_100, "44.1 kHz, decoded at 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
             (Some("MP4A.40.5"), 22_050, 22_050, 44_100, "AAC · 22.1 kHz · stereo", "Changed by Oxytide", "Converted from 22.1 kHz to 44.1 kHz."),
         ] {
-            test.app.now_signal = Some(Signal { codec: codec.map(str::to_string), rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
+            test.app.now_signal = Some(Signal { song: 2, codec: codec.map(str::to_string), rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
             test.frame(vec![]);
             let drawn = test.frame(vec![]);
             for text in [song, title, text] {

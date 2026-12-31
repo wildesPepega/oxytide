@@ -1,0 +1,116 @@
+/* Waveform: the whole song as bars, the played part bright, on the blurred cover, which turns slowly.
+   Without a waveform a plain bar takes its place.
+   Uses cover, title, artist, progress, time, quality and next. */
+
+.card {
+  --wave-bars: 76;
+  --wave-bar: 0.667;
+  --title-min: 12;
+  display: grid;
+  grid-template:
+    "cover title title" 17px
+    "cover artist artist" 15px
+    "cover progress progress" 30px
+    "time next quality" 20px
+    / 62px 1fr auto;
+  column-gap: 10px;
+  width: 320px;
+  padding: 10px;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--dark);
+  color: #fff;
+}
+
+/* Two copies of the cover that turn against each other. They hang on --played, as some programs switch animations off. */
+.card::before,
+.card::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 50%;
+  top: 50%;
+  width: 115%;
+  aspect-ratio: 1;
+  background: var(--blur, linear-gradient(90deg, var(--deep), var(--dark))) 0 0 / 100% 100%;
+  transform: translate(-50%, -50%) rotate(calc(var(--played) * 5deg));
+}
+
+.card::after {
+  -webkit-mask: radial-gradient(closest-side, #000, transparent);
+  mask: radial-gradient(closest-side, #000, transparent);
+  transform: translate(-50%, -50%) rotate(calc(var(--played) * -8deg)) translateX(30%);
+}
+
+.cover {
+  grid-area: cover;
+  overflow: hidden;
+  border-radius: 7px;
+}
+
+.title {
+  grid-area: title;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 17px;
+}
+
+.artist {
+  grid-area: artist;
+  font-size: 10.5px;
+  line-height: 15px;
+  opacity: 0.8;
+}
+
+.progress {
+  grid-area: progress;
+  align-self: end;
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #fff var(--progress), rgb(255 255 255 / 0.4) var(--progress));
+}
+
+.has-wave .progress {
+  height: 27px;
+  border-radius: 0;
+  -webkit-mask: var(--wave) 0 0 / 100% 100%;
+  mask: var(--wave) 0 0 / 100% 100%;
+}
+
+.time,
+.next,
+.quality {
+  align-self: end;
+  font-size: 10px;
+  line-height: 13px;
+  white-space: nowrap;
+}
+
+/* One line, from which the length drops out when a very long song leaves no room for it. */
+.time {
+  grid-area: time;
+  display: flex;
+  flex-wrap: wrap;
+  height: 13px;
+  margin-right: -8px;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+.next {
+  grid-area: next;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.next-artist::before {
+  content: "· ";
+}
+
+.next-cover {
+  display: none;
+}
+
+.quality {
+  grid-area: quality;
+}

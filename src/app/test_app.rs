@@ -19,10 +19,12 @@ use crate::download::Downloads;
 use crate::eq::EqShared;
 use crate::model::{Playlist, Track};
 use crate::net::{Cmd, Ev, Net};
+use crate::overlay::Overlay;
 use crate::scrobble::Scrobbler;
 use crate::theme::files::tests::Folder;
 use crate::theme::files::{Found, Watch};
 use crate::theme::fonts::{are_of_a_theme, Family, FontChoice, Fonts};
+use crate::theme::popup_look;
 use crate::theme::read::Design;
 
 thread_local! {
@@ -98,8 +100,8 @@ pub struct TestApp {
     pub modifiers: Modifiers,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
-    /// Goes away with the app.
-    _downloads: Folder,
+    /// They go away with the app.
+    _folders: [Folder; 2],
     /// Kept as long as the app, or a font that is picked a second time would not be there.
     font_folder: Option<Folder>,
 }
@@ -131,8 +133,9 @@ impl TestApp {
         let cfg = Settings { check_updates: false, discord: false, media_keys: false, theme, ..Settings::default() };
         let (net, commands, events) = Net::silent();
         static APPS: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("oxytide-downloads-{}-{}", std::process::id(), APPS.fetch_add(1, Ordering::Relaxed));
-        let downloads = Folder(std::env::temp_dir().join(name));
+        let number = APPS.fetch_add(1, Ordering::Relaxed);
+        let folder = |what: &str| Folder(std::env::temp_dir().join(format!("oxytide-{what}-{}-{number}", std::process::id())));
+        let [downloads, overlay] = ["downloads", "overlay"].map(folder);
         let parts = Parts {
             net,
             audio: Audio::silent(),
@@ -142,6 +145,7 @@ impl TestApp {
             downloads: Downloads::new(Some(downloads.0.clone())),
             link_rx: std::sync::mpsc::channel().1,
             themes: Themes::new(std::env::temp_dir().join("oxytide-no-themes")),
+            overlay: Overlay::new(overlay.0.clone()),
         };
         let user = User { name: "Alex".into(), country: "US".into() };
         let mut app = App::from_parts(cfg, Some(user), parts);
@@ -175,7 +179,7 @@ impl TestApp {
             discards: false,
             modifiers: Modifiers::NONE,
             looked: Instant::now() + Duration::from_secs(3600),
-            _downloads: downloads,
+            _folders: [downloads, overlay],
             font_folder: None,
         }
     }
@@ -353,6 +357,14 @@ impl Drawn {
 
     pub fn contains(&self, text: &str) -> bool {
         !self.containing(text).is_empty()
+    }
+
+    /// Whether the pill behind `label` carries the mark, which is the accent colour.
+    #[track_caller]
+    pub fn is_marked(&self, label: &str) -> bool {
+        let name = *self.texts(label).first().unwrap_or_else(|| panic!("there is no \"{label}\""));
+        let accent = popup_look().accent;
+        self.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Rect(pill) if pill.fill == accent && pill.rect.height() == 24.0 && pill.rect.contains_rect(name)))
     }
 
     fn find(&self, wanted: impl Fn(&str) -> bool) -> Vec<Rect> {

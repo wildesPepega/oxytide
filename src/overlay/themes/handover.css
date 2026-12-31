@@ -1,0 +1,90 @@
+/* Handover: the lower bar has the colours of the next song and grows towards its cover.
+   Uses cover, title, artist, quality and next, with the colours of both songs. */
+
+.card {
+  --title-min: 11;
+  display: grid;
+  grid-template:
+    "cover title title" 30px
+    "cover artist quality" 30px
+    "next next next" 30px
+    / 60px 1fr auto;
+  width: 300px;
+  background: var(--dark);
+}
+
+.cover {
+  grid-area: cover;
+}
+
+.title {
+  grid-area: title;
+  align-self: end;
+  margin: 0 12px;
+  font: 700 20px/24px Unbounded, Onest, sans-serif;
+}
+
+.artist,
+.quality {
+  margin-top: 1px;
+  line-height: 15px;
+}
+
+.artist {
+  grid-area: artist;
+  margin-left: 12px;
+  margin-right: 12px;
+}
+
+.quality {
+  grid-area: quality;
+  margin-right: 12px;
+}
+
+/* The bar ends where the next cover begins. Its text changes colour where the bar does. */
+.next {
+  grid-area: next;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 30px;
+  padding: 0 12px;
+  background: linear-gradient(90deg, var(--next-dark) var(--progress), var(--light) var(--progress));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.next::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(90deg, var(--next-light) var(--progress), var(--deep) var(--progress));
+}
+
+.next b {
+  flex: none;
+}
+
+.next-artist::before {
+  content: "· ";
+}
+
+.next-cover {
+  position: absolute;
+  left: 100%;
+  top: 0;
+  width: 30px;
+  height: 30px;
+}
+
+.no-next .next {
+  margin-right: 0;
+}
+
+.progress,
+.time {
+  display: none;
+}

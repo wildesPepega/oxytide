@@ -98,6 +98,10 @@ pub struct Settings {
     pub overlay_any_origin: bool,
     /// Serve the JSON API (`/api/now`, `/api/cover`).
     pub overlay_api: bool,
+    /// The theme of the overlay page: the id of a built-in one or the name of an own file; empty = none picked,
+    /// which is Waveform.
+    #[serde(deserialize_with = "or_default")]
+    pub overlay_theme: String,
     /// Look for a new version at startup (and every few hours).
     pub check_updates: bool,
     /// Download and install new versions without asking.
@@ -307,6 +311,7 @@ impl Default for Settings {
             overlay_lan: false,
             overlay_any_origin: false,
             overlay_api: false,
+            overlay_theme: String::new(),
             check_updates: true,
             auto_update: false,
             close_to_tray: false,
@@ -778,6 +783,18 @@ mod tests {
         let s = Settings::load_from(&path);
         assert!(s.close_to_tray && !s.notify_songs);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_theme_of_the_overlay_costs_no_other_setting() {
+        for (field, theme) in [("", ""), (r#", "overlay_theme": 5"#, ""), (r#", "overlay_theme": null"#, ""), (r#", "overlay_theme": ["x"]"#, ""), (r#", "overlay_theme": "mine""#, "mine")] {
+            let dir = test_dir();
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let path = dir.0.join(FILE);
+            std::fs::write(&path, format!(r#"{{"refresh_token": "r", "overlay_port": 7790{field}}}"#)).unwrap();
+            let s = Settings::load_from(&path);
+            assert_eq!((s.refresh_token.as_str(), s.overlay_port, s.overlay_theme.as_str()), ("r", 7790, theme), "{field}");
+        }
     }
 
     #[test]

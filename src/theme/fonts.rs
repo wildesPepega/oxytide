@@ -139,22 +139,27 @@ pub fn set(ctx: &Context, definitions: FontDefinitions) -> bool {
 
 pub fn check_name(name: &str) -> Result<(), String> {
     let ends = [".ttf", ".otf"].iter().any(|end| name.len() > end.len() && name.to_ascii_lowercase().ends_with(end));
-    let has_path = name.starts_with('.') || name.contains(['/', '\\', ':']) || name.contains(char::is_control);
-    if ends && !has_path {
+    if ends && is_plain(name) {
         return Ok(());
     }
     let name = old::clip(name, 60);
     Err(format!("\"{name}\" is not a font, use \"Default\", \"Onest\", \"Unbounded\" or the name of a .ttf or .otf file in the themes folder"))
 }
 
+/// Whether this is the name of a file and no path, stream or hidden file.
+pub(crate) fn is_plain(name: &str) -> bool {
+    !name.starts_with('.') && !name.contains(['/', '\\', ':']) && !name.contains(char::is_control)
+}
+
 /// The font in the file `name`, as far as egui may see it, and what is missing in it.
 pub fn load(dir: &Path, name: &str) -> Result<(Vec<u8>, Option<String>), String> {
     check_name(name)?;
-    let file = read_file(dir, name)?;
+    let file = read_file(dir, name, MAX_BYTES)?;
     quietly(|| font_file::clean(&file)).unwrap_or_else(|| Err("it is damaged".to_owned()))
 }
 
-fn read_file(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+/// The file `name` of the folder, for a name that [`is_plain`].
+pub(crate) fn read_file(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
     let text = |error: io::Error| error.to_string();
     let path = dir.join(name);
     if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
@@ -169,8 +174,8 @@ fn read_file(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
         return Err("it is not a file".to_owned());
     }
     let mut data = Vec::new();
-    File::open(&path).map_err(text)?.take(MAX_BYTES + 1).read_to_end(&mut data).map_err(text)?;
-    if data.len() as u64 > MAX_BYTES { Err("the file is larger than 5 MB".to_owned()) } else { Ok(data) }
+    File::open(&path).map_err(text)?.take(max + 1).read_to_end(&mut data).map_err(text)?;
+    if data.len() as u64 > max { Err(format!("the file is larger than {} MB", max / (1024 * 1024))) } else { Ok(data) }
 }
 
 /// `None` if `work` panics, and then without a word about it on the terminal.

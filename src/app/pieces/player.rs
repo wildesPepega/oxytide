@@ -1072,7 +1072,7 @@ pub(super) mod tests {
         let status = |rate, decoded_rate, out_rate| {
             let mut test = TestApp::new(WINDOW);
             test.app.now_signal =
-                Some(Signal { codec: None, rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
+                Some(Signal { song: 2, codec: None, rate, channels: 2, bits: None, decoded_rate, loudness: None, out_rate, out_format: "f32".into() });
             test.app.status(&[Note::Rate]).map(|(_, text)| text)
         };
         assert_eq!(status(44_100, 44_100, 44_100).as_deref(), Some("44.1 kHz"));
@@ -1084,7 +1084,7 @@ pub(super) mod tests {
         let mut test = TestApp::new(WINDOW);
         assert_eq!(test.app.status(&[Note::Rate]), None);
         test.app.now_signal =
-            Some(Signal { codec: None, rate: 44_100, channels: 2, bits: None, decoded_rate: 44_100, loudness: None, out_rate: 44_100, out_format: "f32".into() });
+            Some(Signal { song: 2, codec: None, rate: 44_100, channels: 2, bits: None, decoded_rate: 44_100, loudness: None, out_rate: 44_100, out_format: "f32".into() });
         test.app.current = None;
         assert_eq!(test.app.status(&[Note::Rate]), None);
     }

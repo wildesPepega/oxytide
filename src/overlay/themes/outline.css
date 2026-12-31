@@ -1,0 +1,77 @@
+/* Outline: no card, only the cover and outlined text. The progress rises beside the cover.
+   Uses progress, cover, title, artist and next. */
+
+/* The ground cannot be seen. It gives programs that cut the picture to what is there the same size for every song. */
+.card {
+  --title-min: 12;
+  display: grid;
+  grid-template:
+    "progress cover title" 26px
+    "progress cover artist" 17px
+    "progress cover next" 17px
+    / 8px 60px 1fr;
+  column-gap: 7px;
+  width: 340px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.004);
+}
+
+.progress {
+  grid-area: progress;
+  border: 2px solid var(--dark);
+  background: linear-gradient(0deg, var(--light) var(--progress), var(--dark) var(--progress));
+}
+
+.cover {
+  grid-area: cover;
+  border: 2px solid var(--dark);
+}
+
+.title,
+.artist,
+.next {
+  padding: 0 2px;
+  text-shadow:
+    1.5px 0 var(--dark),
+    1.1px 1.1px var(--dark),
+    0 1.5px var(--dark),
+    -1.1px 1.1px var(--dark),
+    -1.5px 0 var(--dark),
+    -1.1px -1.1px var(--dark),
+    0 -1.5px var(--dark),
+    1.1px -1.1px var(--dark);
+}
+
+.title {
+  grid-area: title;
+  font: 700 17px/26px Unbounded, Onest, sans-serif;
+}
+
+.artist {
+  grid-area: artist;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 17px;
+  color: #fff;
+}
+
+.next {
+  grid-area: next;
+  overflow: hidden;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 17px;
+  color: #fff;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.next-artist::before {
+  content: "· ";
+}
+
+.time,
+.quality,
+.next-cover {
+  display: none;
+}
