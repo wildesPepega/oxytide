@@ -82,7 +82,19 @@ struct Known {
     is_read: bool,
     /// The last version that can be used.
     good: Option<Arc<str>>,
+    reload: AfterReload,
     times: Times,
+}
+
+/// What a reload has still to do with a theme.
+#[derive(Clone, Copy, PartialEq)]
+enum AfterReload {
+    Nothing,
+    /// A changed file counts at the next look, if nobody has just written to it.
+    Look,
+    /// It was being written then. A page does not ask again for an imported file, so once this one counts, the
+    /// version has to change.
+    Wait,
 }
 
 /// What can be said of an own theme.
@@ -99,7 +111,8 @@ enum Seen {
     Nothing,
     /// An error counts too: as far as anyone knows, there is no such file.
     Missing(Instant),
-    File(Known),
+    /// And whether the pages have to ask again.
+    File(Known, bool),
 }
 
 #[derive(Default)]
@@ -217,6 +230,25 @@ impl Looks {
     /// The id and the version of the theme for a page: the one it asks for by name, if there is one, or else the
     /// chosen one. `None` while that is not known.
     pub fn pick(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> Option<(String, u64)> {
+        let picked = self.wanted(asked, chosen);
+        self.look_again();
+        picked
+    }
+
+    /// Nobody waits for these looks: they are for files that were being written at a reload.
+    fn look_again(self: &Arc<Self>) {
+        let now = self.now();
+        let mut state = self.state();
+        let is_due = |(_, known): &(&String, &Known)| known.reload == AfterReload::Wait && !known.times.is_fresh(now);
+        let due: Vec<String> = state.known.iter().filter(is_due).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            if !state.jobs.iter().any(|job| matches!(job, Job::Look { id: other, .. } if *other == id)) {
+                self.ask(&mut state, |done| Job::Look { id, done });
+            }
+        }
+    }
+
+    fn wanted(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> Option<(String, u64)> {
         let shown = |id: &str, good: Option<Arc<str>>| Some((id.to_owned(), self.version(good.as_deref().unwrap_or(builtin(id).2))));
         if let Some(name) = asked.filter(|name| is_valid(name)) {
             match self.own(name) {
@@ -333,7 +365,10 @@ impl Looks {
                     match seen {
                         Seen::Nothing => {}
                         Seen::Missing(looked) => state.remember_missing(id, looked),
-                        Seen::File(known) => state.remember(id, known),
+                        Seen::File(known, is_late) => {
+                            state.reloads += u64::from(is_late);
+                            state.remember(id, known);
+                        }
                     }
                     let _ = done.send(());
                 })
@@ -372,24 +407,35 @@ impl Looks {
             state.known.get(id).cloned()
         };
         let is_first = known.is_none();
-        let new = || Known { file: Watched::new(path_of(&self.dir, id), None), is_read: false, good: None, times: Times { looked: None, asked: now } };
+        let new = || Known { file: Watched::new(path_of(&self.dir, id), None), is_read: false, good: None, reload: AfterReload::Nothing, times: Times { looked: None, asked: now } };
         let mut known = known.unwrap_or_else(new);
         let has_changed = known.file.has_changed();
         if !known.is_read && known.file.is_gone() {
             return Seen::Missing(self.now());
         }
-        if has_changed || is_first && known.file.is_older_than(SETTLED_AFTER, SystemTime::now() + self.ahead()) {
+        let counts_at_once = is_first || known.reload == AfterReload::Look;
+        let mut is_late = false;
+        if has_changed || counts_at_once && known.file.is_older_than(SETTLED_AFTER, SystemTime::now() + self.ahead()) {
             if let Some(text) = known.file.read(read) {
                 known.is_read = true;
+                let was_waited_for = std::mem::replace(&mut known.reload, AfterReload::Nothing) == AfterReload::Wait;
                 match text {
-                    Ok(text) => known.good = Some(text.into()),
+                    Ok(text) => {
+                        is_late = was_waited_for && known.good.as_deref() != Some(text.as_str());
+                        known.good = Some(text.into());
+                    }
                     Err(_) => known.file.forget(),
                 }
             }
         }
+        if known.file.is_gone() {
+            known.reload = AfterReload::Nothing;
+        } else if known.reload == AfterReload::Look {
+            known.reload = AfterReload::Wait;
+        }
         // Not when it was asked for: a slow folder can have answered much later.
         known.times.looked = Some(self.now());
-        Seen::File(known)
+        Seen::File(known, is_late)
     }
 
     fn search(&self) -> Vec<(String, Option<Problem>)> {
@@ -451,6 +497,7 @@ impl Looks {
         for known in state.known.values_mut() {
             known.times.looked = None;
             known.file.forget();
+            known.reload = AfterReload::Look;
         }
         for times in state.missing.values_mut() {
             times.looked = None;
@@ -995,6 +1042,59 @@ mod tests {
         page.looks.pass(Duration::from_secs(1));
         assert_eq!(page.looks.css("mine").0, RED);
         assert_eq!(page.looks.pick(Some("waveform"), "").map(|(id, _)| id), Some("builtin:waveform".into()), "the one in use is kept");
+    }
+
+    #[test]
+    fn after_reload_a_changed_file_counts_at_the_first_look() {
+        let page = Page::new("reload-first", &[("mine.css", RED), ("part.css", RED)]);
+        page.css("mine");
+        page.css("part");
+        page.write("part.css", GREEN);
+        page.looks.pass(Duration::from_secs(3));
+        page.looks.reload();
+        settle(&page.looks);
+        // a page asks for an imported file once per version
+        page.looks.css("part");
+        settle(&page.looks);
+        assert_eq!(page.looks.css("part").0, GREEN);
+    }
+
+    #[test]
+    fn a_file_saved_just_before_reload_makes_another_version_once_it_counts() {
+        let page = Page::new("reload-fresh", &[("mine.css", RED), ("part.css", RED)]);
+        page.css("mine");
+        page.css("part");
+        page.write("part.css", GREEN);
+        page.looks.reload();
+        settle(&page.looks);
+        let asked = || {
+            page.looks.pick(None, "mine");
+            settle(&page.looks);
+            page.looks.pick(None, "mine")
+        };
+        let told = asked();
+        page.looks.css("part");
+        settle(&page.looks);
+        assert_eq!(page.looks.css("part").0, RED, "it may still be half saved");
+
+        page.looks.pass(Duration::from_secs(1));
+        let after = asked();
+        assert_ne!(after, told, "the page has to ask for the imported file again");
+        assert_eq!(page.looks.css("part").0, GREEN);
+        page.looks.pass(Duration::from_secs(1));
+        assert_eq!(asked(), after);
+    }
+
+    #[test]
+    fn an_import_from_elsewhere_keeps_the_last_good_version() {
+        const OUTSIDE: &str = "@import url(\"https://fonts.example/css\");\n.card { color: blue; }";
+        let page = Page::new("import", &[("mine.css", RED), ("other.css", OUTSIDE)]);
+        let good = page.ask("mine");
+        page.write("mine.css", OUTSIDE);
+        assert_eq!([(); 3].map(|()| page.ask("mine")), [(); 3].map(|()| good.clone()));
+        assert_eq!(page.css("other"), WAVEFORM);
+        let fault = "line 1: a theme cannot @import from another address";
+        assert_eq!(page.listed(), pairs(&[("mine", fault), ("other", fault)]));
     }
 
     #[test]

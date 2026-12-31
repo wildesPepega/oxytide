@@ -808,7 +808,7 @@ The folder:
 
 A file name may only have small letters, digits, `-` and `_`, at most 40 of them, and ends in `.css`.
 
-`?theme=<name>` in the address picks a theme for one browser source, so two sources can look different. The name is `waveform`, `fill`, `handover`, `outline`, `sleeve`, `classic` or the name of your file without `.css`. A file of yours that is called like a built-in theme, such as `fill.css`, is the one `?theme=fill` shows. `?scale`, `?hide` and `?bar=0` work with every theme. `?bar=0` hides the part `progress` and changes nothing in a theme that shows the progress in another way.
+`?theme=<name>` in the address picks a theme for one browser source, so two sources can look different. The name is `waveform`, `fill`, `handover`, `outline`, `sleeve`, `classic` or the name of your file without `.css`. A file of yours that is called like a built-in theme, such as `fill.css`, is the one `?theme=fill` shows. With a name that no theme and no file has, the source shows the theme chosen in the settings. `?scale`, `?hide` and `?bar=0` work with every theme. `?bar=0` hides the part `progress` and changes nothing in a theme that shows the progress in another way.
 
 "Custom CSS" of OBS goes on top of the theme. Rules written for the card Oxytide had before (`#card`, `#title`) no longer match anything, so use the classes below.
 
@@ -830,7 +830,7 @@ A file name may only have small letters, digits, `-` and `_`, at most 40 of them
 | `next-artist` | Its artists. |
 | `next-cover` | Its cover. This one is the `img` itself. |
 
-Before your theme, the page loads a base style. It places the card, fades it in and out, lets a picture fill its box, and cuts text that does not fit with "…". Your theme can change all of it.
+Before your theme, the page loads a base style. It places the card, fades it in and out, lets a picture fill its box, and cuts a title or artist that does not fit with "…". The two names of the next song stand in one line of text, where the base style cannot cut them: give `next` `display: flex`, or cut `next` as a whole. Your theme can change all of the base style.
 
 ### States
 
@@ -910,13 +910,13 @@ A name may not start with a dot, and there are no subfolders. A font or a pictur
 
 ### What is not allowed
 
-A theme cannot run code and cannot reach the network, so a file from someone else cannot report what you play. The browser blocks every other address, also in `@import`. `url()` reaches the files of the folder, and `data:` for pictures. Fonts have to be files.
+A theme cannot run code and cannot reach the network, so a file from someone else cannot report what you play. The browser blocks every other address. `url()` reaches the files of the folder, and `data:` for pictures. Fonts have to be files. An address outside of the folder in `url()` only costs that picture or font. In `@import` it would cost the whole theme, so Oxytide reports it as a fault. For a font from Google Fonts or a similar service, download the font file, put it into the folder and use `@font-face` as above.
 
-Keep a theme in one file. A change in a file you `@import` goes unnoticed until you press *Reload*.
+You can `@import` a file of the folder. A change in that file goes unnoticed until you press *Reload*, so a theme in one file is easier to work on.
 
 ### When a file is wrong
 
-Oxytide checks one kind of mistake: a brace, a bracket, a comment or a string that is never closed, which breaks everything after it. *Settings → Overlay & API* then names the line, for example `my-card.css: line 12: this "{" is never closed`, and the overlay keeps the last version that worked.
+Oxytide checks for two mistakes that cost more than the line they are in: a brace, a bracket, a comment or a string that is never closed, which breaks everything after it, and an `@import` of another address, with which a browser drops the whole theme. *Settings → Overlay & API* then names the line, for example `my-card.css: line 12: this "{" is never closed` or `my-card.css: line 3: a theme cannot @import from another address`, and the overlay keeps the last version that worked.
 
 The same happens when a file is gone, is larger than 256 KB or is no text. The last good version stays until Oxytide is closed, so a recording does not change its look in the middle. If there was no good version since the start, the overlay shows Waveform.
 

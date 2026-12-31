@@ -489,7 +489,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
             if let Some((kind, file)) = p.strip_prefix("/page/").and_then(page_file) {
                 return respond_bytes(&mut stream, "200 OK", kind, cors, file);
             }
-            match p.strip_prefix("/theme/").and_then(decode).and_then(|name| theme_file(looks, &name)) {
+            match p.strip_prefix("/theme/").map(unversioned).and_then(decode).and_then(|name| theme_file(looks, &name)) {
                 Some((kind, file)) => respond_bytes(&mut stream, "200 OK", kind, cors, &file),
                 None => respond(&mut stream, "404 Not Found", "text/plain", "not found", cors),
             }
@@ -508,11 +508,22 @@ fn page_file(name: &str) -> Option<(&'static str, &'static [u8])> {
 
 /// Where the theme for a page is. The address changes with each version of it. `None` while it is not known what
 /// to show: the page keeps what it has.
+///
+/// The version is a part of the path, so that a relative `url()` changes with it: a browser keeps a picture for as
+/// long as its address is the same.
 fn theme_address(shared: &Mutex<Shared>, looks: &Arc<Looks>, query: &str) -> Option<String> {
     let asked = query.split('&').find_map(|part| part.strip_prefix("theme=")).and_then(decode);
     let chosen = shared.lock().map_or_default(|s| s.theme.clone());
     let (id, version) = looks.pick(asked.as_deref(), &chosen)?;
-    Some(format!("/theme/{id}.css?v={version}"))
+    Some(format!("/theme/{version}/{id}.css"))
+}
+
+/// Without the version that stands before the name of a file in a theme's address.
+fn unversioned(path: &str) -> &str {
+    match path.split_once('/') {
+        Some((version, name)) if !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => path,
+    }
 }
 
 /// The type and the content of a theme, or of a font or a picture beside the themes.
@@ -1088,11 +1099,12 @@ mod tests {
     /// The address without the version, and the theme that is there.
     fn css_of(port: u16, query: &str) -> (String, String) {
         let address = theme_of(port, query);
-        let (path, version) = address.split_once("?v=").unwrap();
-        assert!(version.parse::<u64>().is_ok(), "{address}");
+        let parts = address.strip_prefix("/theme/").and_then(|rest| rest.split_once('/'));
+        let (version, name) = parts.unwrap_or_else(|| panic!("{address} has no version in its path"));
+        assert!(version.parse::<u64>().is_ok() && !name.contains(['/', '?']), "{address}");
         let (head, css) = get_bytes(port, &address);
         assert!(head.starts_with("HTTP/1.1 200") && head.contains("Content-Type: text/css; charset=utf-8"), "{head}");
-        (path.to_string(), String::from_utf8(css).unwrap())
+        (format!("/theme/{name}"), String::from_utf8(css).unwrap())
     }
 
     #[test]
@@ -1152,10 +1164,14 @@ mod tests {
             ("100%25.png", "100%.png", "image/png"),
             ("%C3%A4.png", "\u{e4}.png", "image/png"),
         ] {
-            let (head, file) = get_bytes(27261, &format!("/theme/{path}"));
-            assert!(head.starts_with("HTTP/1.1 200") && head.contains(&format!("Content-Type: {kind}\r\n")), "{path}: {head}");
-            assert_eq!(file, name.as_bytes(), "{path}");
+            // a relative `url()` of a theme has the version of the theme before it
+            for path in [path.to_string(), format!("18446744073709551615/{path}")] {
+                let (head, file) = get_bytes(27261, &format!("/theme/{path}"));
+                assert!(head.starts_with("HTTP/1.1 200") && head.contains(&format!("Content-Type: {kind}\r\n")), "{path}: {head}");
+                assert_eq!(file, name.as_bytes(), "{path}");
+            }
         }
+        assert_eq!(get_bytes(27261, "/theme/7/builtin:waveform.css").1, looks::BUILTIN[0].2.as_bytes());
         assert_eq!(get_bytes(27261, "/theme/edge.png").1.len() as u64, MOST);
         let absolute = outside.0.join("secret.png");
         let absolute = absolute.to_str().unwrap();
@@ -1171,8 +1187,15 @@ mod tests {
             if ["out.png", "pipe.png"].contains(&path) {
                 continue;
             }
+            for path in [path.to_string(), format!("1/{path}")] {
+                let answer = get(27261, &format!("/theme/{path}"));
+                assert!(answer.starts_with("HTTP/1.1 404") && !answer.contains("secret"), "{path}: {}", &answer[..answer.len().min(300)]);
+            }
+        }
+        // only one part of digits is a version
+        for path in ["1/2/p.png", "1a/p.png", "-1/p.png", "%31/p.png", "1%2fp.png", "/1/p.png", "1//p.png", "1/", "x/p.png"] {
             let answer = get(27261, &format!("/theme/{path}"));
-            assert!(answer.starts_with("HTTP/1.1 404") && !answer.contains("secret"), "{path}: {}", &answer[..answer.len().min(300)]);
+            assert!(answer.starts_with("HTTP/1.1 404"), "{path}");
         }
     }
 

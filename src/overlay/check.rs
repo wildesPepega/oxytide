@@ -1,4 +1,5 @@
-//! Looks for the one kind of fault that breaks all of a CSS file after it: something that is never closed.
+//! Looks for the faults that cost more than their line: something that is never closed, which breaks all of a CSS
+//! file after it, and an `@import` of another address, with which the page gets no theme at all.
 
 use crate::theme::reader::Problem;
 
@@ -32,6 +33,24 @@ impl Text<'_> {
         name.is_some_and(|name| name.eq_ignore_ascii_case(b"url")) && !matches!(after.trim_ascii_start().first(), Some(b'"' | b'\''))
     }
 
+    /// Whether the `@` just read begins an import of an address outside of the page's own server. The page's
+    /// policy blocks that, and a browser then drops the whole theme.
+    fn is_outside_import(&self) -> bool {
+        let is_of_a_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'\\' | 0x80..);
+        let rest = &self.bytes[self.at..];
+        let Some(rest) = after_word(rest, b"import").filter(|rest| !rest.first().is_some_and(is_of_a_name)) else { return false };
+        let mut rest = rest.trim_ascii_start();
+        while let Some(comment) = rest.strip_prefix(b"/*") {
+            let end = comment.windows(2).position(|end| end == b"*/");
+            rest = end.map_or_default(|end| comment[end + 2..].trim_ascii_start());
+        }
+        let rest = after_word(rest, b"url(").map_or(rest, <[u8]>::trim_ascii_start);
+        let address = rest.strip_prefix(b"\"").or_else(|| rest.strip_prefix(b"'")).unwrap_or(rest).trim_ascii_start();
+        let scheme = address.iter().take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')).count();
+        let has_scheme = address.first().is_some_and(u8::is_ascii_alphabetic) && address.get(scheme) == Some(&b':');
+        has_scheme || address.starts_with(b"//")
+    }
+
     /// Goes on behind `end`, over all that is escaped. False if the text ends before, or the line with `in_line`.
     fn skip_to(&mut self, end: u8, in_line: bool) -> bool {
         while let Some(byte) = self.next() {
@@ -44,6 +63,12 @@ impl Text<'_> {
         }
         false
     }
+}
+
+/// What follows `word`, in any case of letters.
+fn after_word<'a>(text: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
+    let (start, rest) = text.split_at_checked(word.len())?;
+    start.eq_ignore_ascii_case(word).then_some(rest)
 }
 
 /// The rules are those of <https://www.w3.org/TR/css-syntax-3/>.
@@ -63,6 +88,7 @@ pub fn check(css: &str) -> Result<(), Problem> {
                     text.next();
                 }
             }
+            b'@' if text.is_outside_import() => return Err(Problem { line, text: "a theme cannot @import from another address".into() }),
             b'(' if text.is_in_bare_url() => {
                 if !text.skip_to(b')', false) {
                     return unclosed(line, "this \"(\"");
@@ -136,8 +162,41 @@ mod tests {
     }
 
     #[test]
+    fn an_import_of_another_address_is_found_with_its_line() {
+        for (css, line) in [
+            ("@import \"https://fonts.example/css\";", 1),
+            ("@import url(\"https://fonts.example/css?family=X\");", 1),
+            ("@import url(https://fonts.example/css);", 1),
+            ("@IMPORT URL( 'HTTP://fonts.example' );", 1),
+            ("@import \"//fonts.example/css\";", 1),
+            ("@import url(//fonts.example/css);", 1),
+            ("@import\"https://x\";", 1),
+            ("@import/* a */ /* b */\"https://x\";", 1),
+            ("@import \" \thttps://x\";", 1),
+            ("@import url(data:text/css,);", 1),
+            (".a { }\r\n\r\n@import\n\nurl( \n \"ftp://x\");", 3),
+            ("/* @import \"a.css\"; */\n@import \"a.css\";\n@import \"https://x\";", 3),
+        ] {
+            let text = "a theme cannot @import from another address".to_owned();
+            assert_eq!(check(css), Err(Problem { line, text }), "{css:?}");
+        }
+        for css in [
+            "@import \"part.css\";",
+            "@import url(\"part.css\"); @import url(part.css); @import './part.css' screen; @import url(\"/page/base.css\");",
+            "@import \"https.css\"; @import \"a/https://x\";",
+            "@import part.css; @import; @import url(); @import",
+            "/* @import \"https://x\"; */",
+            ".a::before { content: \"@import 'https://x'\"; }",
+            ".a { background: url(https://x/a.png); } @font-face { src: url(\"//x/f.woff2\"); }",
+            "@imports \"https://x\"; @import-x \"https://x\"; .\\@import{}",
+        ] {
+            assert_eq!(check(css), Ok(()), "{css:?}");
+        }
+    }
+
+    #[test]
     fn a_large_file_is_checked_quickly() {
-        for piece in ["{", "/*", "'", "url(", "\\", "(]", "ä"] {
+        for piece in ["{", "/*", "'", "url(", "\\", "(]", "ä", "@import ", "@import/**/"] {
             let _ = check(&piece.repeat(256 * 1024 / piece.len()));
         }
     }

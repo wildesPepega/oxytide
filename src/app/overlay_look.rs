@@ -52,7 +52,6 @@ impl App {
     }
 
     pub(super) fn overlay_look_settings(&mut self, ui: &mut egui::Ui) {
-        self.read_overlay_folder(ui.ctx());
         let looks = self.overlay.looks().clone();
         let listed = looks.listed();
         let chosen = looks::chosen(&self.cfg.overlay_theme).to_owned();
@@ -74,7 +73,7 @@ impl App {
 
         let mut choose = None;
         let mut clicked = None;
-        section(ui, "Look", |ui| {
+        let is_in_view = section(ui, "Look", |ui| {
             let help = "How the overlay page looks. A theme of your own is a CSS file (see API.md to make one).";
             row_below(ui, "Theme", help, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -94,7 +93,11 @@ impl App {
             });
             divider(ui);
             row_below(ui, "Theme files", &found, |ui| clicked = file_buttons(ui));
+            ui.is_rect_visible(ui.min_rect())
         });
+        if is_in_view && self.is_window_up(ui.ctx()) {
+            self.read_overlay_folder(ui.ctx());
+        }
         if let Some(id) = choose {
             self.cfg.overlay_theme = id;
             self.touch();
@@ -119,7 +122,7 @@ impl App {
         }
     }
 
-    /// Every two seconds while the section is drawn, so that new files and faults appear without a click.
+    /// Every two seconds while the section can be seen, so that new files and faults appear without a click.
     fn read_overlay_folder(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|input| input.time);
         // a window that comes back from the tray starts its clock anew
@@ -188,6 +191,8 @@ mod tests {
     fn settings<T: AsRef<[u8]>>(name: &str, files: &[(&str, T)], chosen: &str) -> (TestApp, Folder) {
         let folder = Folder::new(name, files);
         let mut test = open(vec2(1440.0, 900.0), &folder.0, chosen);
+        // the first frame of a new window only measures it
+        test.frame(vec![]);
         test.frame(vec![]);
         wait(&mut test);
         (test, folder)
@@ -402,17 +407,48 @@ mod tests {
         assert_eq!(listed(&test), 1);
         assert_eq!(wait(&mut test).texts("late.css").len(), 1);
 
-        let leave: [fn(&mut TestApp); 2] = [|test| test.app.settings_tab = SettingsTab::System, |test| test.app.settings_open = false];
+        let leave: [fn(&mut TestApp); 4] = [
+            |test| test.app.settings_tab = SettingsTab::System,
+            |test| test.app.settings_open = false,
+            |test| test.app.window_hidden = true,
+            |test| test.viewport.minimized = Some(true),
+        ];
         for (i, leave) in leave.into_iter().enumerate() {
             leave(&mut test);
             pass(&mut test, 1);
             save(&format!("other{i}.css"));
             pass(&mut test, 10);
-            assert_eq!(listed(&test), i + 1, "nobody looks at the section");
+            assert_eq!(listed(&test), i + 1, "nobody looks at the section: {i}");
             (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Overlay);
+            (test.app.window_hidden, test.viewport.minimized) = (false, None);
             pass(&mut test, 2);
-            assert_eq!(listed(&test), i + 2);
+            assert_eq!(listed(&test), i + 2, "{i}");
         }
+    }
+
+    #[test]
+    fn the_folder_is_not_read_for_a_section_that_is_scrolled_away() {
+        let folder = Folder::new("overlay-scrolled", &[("mine.css", RED)]);
+        let mut test = open(vec2(700.0, 500.0), &folder.0, "");
+        test.step = 0.5;
+        test.frame(vec![]);
+        wait(&mut test);
+        let listed = |test: &TestApp| test.app.overlay.looks().listed().unwrap().len();
+        let wheel = |test: &mut TestApp, by: f32| {
+            let at = Rect::from_min_size(Default::default(), test.window).center();
+            let turn = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, by), modifiers: Modifiers::NONE };
+            (0..20).for_each(|_| drop(test.frame(vec![Event::PointerMoved(at), turn.clone()])));
+            (0..5).for_each(|_| drop(wait(test)));
+        };
+
+        wheel(&mut test, -400.0);
+        assert!(!wait(&mut test).contains("Theme files"), "the section has to be out of sight");
+        fs::write(folder.0.join("late.css"), RED).unwrap();
+        (0..10).for_each(|_| drop(wait(&mut test)));
+        assert_eq!(listed(&test), 1);
+
+        wheel(&mut test, 400.0);
+        assert_eq!(listed(&test), 2);
     }
 
     #[test]

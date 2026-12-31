@@ -41,10 +41,14 @@ impl App {
         if id == FLOOD && self.lacks_flood() {
             self.design = glass().clone();
         }
-        let is_visible = !self.window_hidden && ctx.input(|input| input.viewport().minimized) != Some(true);
-        if is_visible {
+        if self.is_window_up(ctx) {
             self.themes.watch(id, Instant::now());
         }
+    }
+
+    /// Neither hidden nor minimised: somebody can see the window.
+    pub(super) fn is_window_up(&self, ctx: &egui::Context) -> bool {
+        !self.window_hidden && ctx.input(|input| input.viewport().minimized) != Some(true)
     }
 
     /// The theme in use has a flood, and the graphics driver cannot draw it.
