@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::{App, LIKED_UUID};
-use crate::model::{Playlist, Saved, SavedKind};
+use crate::model::{Artist, Playlist, Saved, SavedKind};
 use crate::net::Cmd;
 
 impl App {
@@ -52,6 +52,25 @@ impl App {
         self.send_change(Cmd::SetSaved { entry: Box::new(entry), is_saved });
     }
 
+    /// A follow keeps what was known of the artist then, which can be less than their page says.
+    pub(super) fn artist_known(&mut self, artist: &Artist) {
+        let page = artist.as_list();
+        let Some(saved) = self.saved.iter_mut().find(|saved| saved.list.uuid == page.uuid) else { return };
+        let list = &mut saved.list;
+        let is_renamed = !artist.name.is_empty() && list.title != artist.name;
+        let is_pictured = page.square_image.is_some() && list.square_image != page.square_image;
+        if is_renamed {
+            (list.title, list.creator) = (page.title, page.creator);
+        }
+        if is_pictured {
+            list.square_image = page.square_image;
+        }
+        if is_renamed || is_pictured {
+            let entry = Box::new(saved.clone());
+            self.net.send(Cmd::KeepSaved { entry });
+        }
+    }
+
     /// What was known at the end of the last session.
     pub(super) fn read_saved(&mut self) {
         self.saved = SavedKind::ALL.into_iter().filter_map(|kind| crate::cache::read::<Vec<Saved>>(kind.cache_name())).flatten().collect();
@@ -90,8 +109,7 @@ mod tests {
     use super::super::test_app::{song, Drawn, TestApp};
     use super::super::{PlAction, View, LIKED_UUID};
     use crate::download::store::Collection;
-    use crate::model::{Artist, ArtistPage, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults};
-    use crate::net::{Cmd, Ev};
+    use crate::model::{Artist, ArtistPage, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults};    use crate::net::{Cmd, Ev};
     use crate::relief_gl::State;
     use crate::theme::files::FLOOD;
     use crate::theme::read::read;
@@ -161,6 +179,7 @@ mod tests {
             .filter_map(|cmd| match cmd {
                 Cmd::SetSaved { entry, is_saved } => Some(format!("{} {}", if is_saved { "save" } else { "remove" }, entry.list.uuid)),
                 Cmd::CheckSaved => Some("check".into()),
+                Cmd::KeepSaved { entry } => Some(format!("keep {} {}", entry.list.uuid, entry.list.title)),
                 _ => None,
             })
             .collect()
@@ -620,10 +639,56 @@ mod tests {
         test.press(card, PointerButton::Secondary)
     }
 
+    /// What TIDAL says about the artist, as far as it did.
+    fn page_arrives(test: &mut TestApp, name: &str, picture: Option<&str>) {
+        let artist = Artist { id: 7, name: name.into(), picture: picture.map(str::to_owned) };
+        tell(test, Ev::Artist(Box::new(ArtistPage { artist, done: true, ..Default::default() })));
+    }
+
+    /// The name, the artist of it and the picture that are kept of the first saved entry.
+    fn kept_of(test: &TestApp) -> (&str, &str, Option<String>) {
+        let list = &test.app.saved[0].list;
+        (&list.title, list.creator.as_ref().unwrap().name.as_deref().unwrap(), list.cover_url())
+    }
+
+    #[test]
+    fn the_page_of_a_followed_artist_gives_its_name_and_picture() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        // followed before TIDAL has said anything about the artist
+        test.app.set_saved(Artist { id: 7, ..Default::default() }.as_list(), true);
+        sent(&mut test);
+        page_arrives(&mut test, "Marlow", Some("a-b"));
+        assert_eq!(kept_of(&test), ("Marlow", "Marlow", marlow().picture_url(320)));
+        assert_eq!(sent(&mut test), ["keep artist:7 Marlow"]);
+        page_arrives(&mut test, "Marlow", Some("a-b"));
+        assert_eq!(sent(&mut test), Vec::<String>::new(), "there is nothing new");
+    }
+
+    #[test]
+    fn an_artist_page_that_lacks_something_takes_nothing_away() {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.set_saved(marlow().as_list(), true);
+        sent(&mut test);
+        page_arrives(&mut test, "", None);
+        assert_eq!(kept_of(&test), ("Marlow", "Marlow", marlow().picture_url(320)));
+        assert_eq!(sent(&mut test), Vec::<String>::new());
+        page_arrives(&mut test, "Marlowe", None);
+        assert_eq!(kept_of(&test), ("Marlowe", "Marlowe", marlow().picture_url(320)));
+    }
+
+    #[test]
+    fn the_page_of_an_artist_who_is_not_followed_adds_nothing() {
+        let mut test = with_library();
+        sent(&mut test);
+        page_arrives(&mut test, "Marlow", Some("a-b"));
+        assert_eq!(uuids(&test), ["album:7", "mix:1", "theirs"]);
+        assert_eq!(sent(&mut test), Vec::<String>::new());
+    }
+
     #[test]
     fn the_menu_of_an_artist_follows() {
         let mut test = searched();
-        for (label, change) in [("Follow", "save artist:7"), ("Following", "remove artist:7")] {
+        for (label, change) in [("Follow", "save artist:7"), ("Stop following", "remove artist:7")] {
             let menu = menu_of_the_card(&mut test);
             let entry = menu.texts(&format!("{}  {label}", icons::HEART))[0].center();
             sent(&mut test);
@@ -645,7 +710,7 @@ mod tests {
                 test.app.set_saved(marlow().as_list(), true);
             }
             let menu = menu_of_the_card(&mut test);
-            assert!(menu.contains("Add to queue") && menu.contains(if is_followed { "Following" } else { "Follow" }), "{is_followed}");
+            assert!(menu.contains("Add to queue") && menu.contains(if is_followed { "Stop following" } else { "Follow" }), "{is_followed}");
             for entry in ["Add to playlist", "Download", "Turn Mix", "Edit details", "Delete", "to library", "from library"] {
                 assert!(!menu.contains(entry), "{is_followed}: {entry}");
             }

@@ -1419,6 +1419,7 @@ impl App {
                 }
                 Ev::Artist(page) => {
                     let id = page.artist.id;
+                    self.artist_known(&page.artist);
                     self.artist_pages.insert(id, *page, 1);
                 }
                 Ev::ImportStart { job, name, cover, tracks } => {
@@ -7672,7 +7673,7 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
         Some(false) => entry(ui, action, icons::VINYL_RECORD, "Turn Mix on", PlAction::Mix(true)),
         None => {}
     }
-    let (add, remove) = if st.uuid.starts_with("artist:") { ("Follow", "Following") } else { ("Add to library", "Remove from library") };
+    let (add, remove) = if st.uuid.starts_with("artist:") { ("Follow", "Stop following") } else { ("Add to library", "Remove from library") };
     match st.saved {
         Some(true) => entry(ui, action, icons::HEART, remove, PlAction::Save(false)),
         Some(false) => entry(ui, action, icons::HEART, add, PlAction::Save(true)),

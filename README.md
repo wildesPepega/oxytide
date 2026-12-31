@@ -39,7 +39,7 @@
 - **Sorting:** sort a playlist, an album, a mix or your liked songs by title, artist, album, length, date added, tempo or key, in either direction. The list also plays in that order, and Oxytide remembers it for each list on your computer.
 - **Explicit songs:** a small "E" after the title marks them in lists, in the search and on artist pages.
 - **Your library:** save playlists, mixes and albums to it, or take them out again. TIDAL's own apps show the same library.
-- **Following artists:** press *Follow* on the page of an artist, or choose it in the artist's menu. *Following* takes it back. TIDAL's own apps know about it too.
+- **Following artists:** press *Follow* on the page of an artist, or choose it in the artist's menu. *Following* on the page, or *Stop following* in the menu, takes it back. TIDAL's own apps know about it too.
 - **Downloads:** albums, playlists and songs for offline listening, stored encrypted for your account.
 - **Links:** paste a TIDAL, Spotify or YouTube link into the search and it opens on TIDAL. Public Spotify playlists can be imported as TIDAL playlists.
 - **Jams:** listen to one queue together with friends, everyone can play, pause, skip and add songs. Join with a 16-character code, on your network without any server, or over the internet through the built-in server or a [server you run yourself](docs/jam-server.md). With *Connect directly* (beta), friends connect straight to whoever started the jam and the server only introduces them.

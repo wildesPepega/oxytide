@@ -47,8 +47,9 @@ by default and only there on Linux, where Oxytide can send such messages.
 
 The page of an artist gets the button **Follow** beside "Shuffle", which says **Following**
 once it is on. A second click takes it back. The heart is the one that "Save" has on other
-pages. The menu of an artist (search, library) gets the same entry. If TIDAL refuses the
-change, the button goes back and a message says why.
+pages. The menu of an artist (search, library) gets the same entry; once the artist is
+followed it says **Stop following**. If TIDAL refuses the change, the button goes back and a
+message says why.
 
 The artists followed are part of the library:
 

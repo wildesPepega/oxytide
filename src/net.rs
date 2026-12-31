@@ -39,6 +39,8 @@ pub enum Cmd {
         entry: Box<Saved>,
         is_saved: bool,
     },
+    /// What the cache has of one that is saved takes over this name and picture.
+    KeepSaved { entry: Box<Saved> },
     /// Songs go to the end of an own playlist, without those that are in it already.
     AddToPlaylist {
         uuid: String,
@@ -460,7 +462,7 @@ impl Cmd {
     /// asked for.
     pub fn is_numbered(&self) -> bool {
         // (what is kept in the cache is numbered to be held against the last sign-out)
-        self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSongs { .. } | Self::Logout)
+        self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSongs { .. } | Self::KeepSaved { .. } | Self::Logout)
     }
 
     /// Changes something in the account: answers asked for before it may no longer hold, and the app waits for it
@@ -739,6 +741,16 @@ async fn worker(
                     }
                 }
             }
+            // here, behind the changes sent before it: one of them may just have put it there
+            Cmd::KeepSaved { entry } if number >= signed_out.load(Ordering::Relaxed) => {
+                let name = SavedKind::of(&entry.list.uuid).cache_name();
+                let mut kept: Vec<Saved> = crate::cache::read(name).unwrap_or_default();
+                if let Some(old) = kept.iter_mut().find(|old| old.list.uuid == entry.list.uuid) {
+                    old.list = entry.list;
+                    crate::cache::write(name, &kept);
+                }
+            }
+            Cmd::KeepSaved { .. } => {}
             Cmd::Claim => right.claim(),
             Cmd::DropClaim => right.drop_claim(),
             Cmd::Online(is_online) => right.set_online(is_online),
@@ -3839,6 +3851,22 @@ pub(crate) mod change_tests {
         wire.signed_out.store(8, Ordering::Relaxed);
         wire.run(vec![set_saved("mix:y", true)]);
         assert_eq!(kept(SavedKind::Mix).unwrap(), ["mix:x", "mix:m"]);
+    }
+
+    #[test]
+    fn what_is_learned_about_a_kept_one_is_written_behind_the_change() {
+        let _cache = crate::cache::test_dir();
+        let (address, seen) = library(|_| 200);
+        let keep = |uuid: &str, title: &str| {
+            let mut entry = saved(uuid);
+            entry.list.title = title.into();
+            Cmd::KeepSaved { entry: Box::new(entry) }
+        };
+        let wire = Wire::new(&address);
+        wire.run(vec![set_saved("artist:4", true), keep("artist:4", "Four"), keep("artist:5", "Five")]);
+        let kept: Vec<Saved> = crate::cache::read(SavedKind::Artist.cache_name()).unwrap();
+        assert_eq!(kept.iter().map(|saved| (saved.list.uuid.as_str(), saved.list.title.as_str())).collect::<Vec<_>>(), [("artist:4", "Four")]);
+        assert_eq!(seen.lock().unwrap().iter().filter(|line| line.starts_with("POST ")).count(), 1, "TIDAL hears of the follow alone");
     }
 
     #[test]
