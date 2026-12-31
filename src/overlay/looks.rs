@@ -57,6 +57,8 @@ enum Job {
     Look { id: String, done: Sender<()> },
     File { name: String, send: Sender<Option<Vec<u8>>> },
     Read,
+    /// All that pages have asked for is read at once, or `is_again` what was being written then.
+    Reload { is_again: bool },
     Copy(String),
     Create,
 }
@@ -82,19 +84,28 @@ struct Known {
     is_read: bool,
     /// The last version that can be used.
     good: Option<Arc<str>>,
-    reload: AfterReload,
     times: Times,
 }
 
-/// What a reload has still to do with a theme.
-#[derive(Clone, Copy, PartialEq)]
-enum AfterReload {
-    Nothing,
-    /// A changed file counts at the next look, if nobody has just written to it.
-    Look,
-    /// It was being written then. A page does not ask again for an imported file, so once this one counts, the
-    /// version has to change.
-    Wait,
+impl Known {
+    fn new(path: PathBuf, times: Times) -> Self {
+        Self { file: Watched::new(path, None), is_read: false, good: None, times }
+    }
+
+    fn take(&mut self, text: Result<String, Problem>) {
+        self.is_read = true;
+        match text {
+            Ok(text) => self.good = Some(text.into()),
+            Err(_) => self.file.forget(),
+        }
+    }
+}
+
+/// The files that somebody had just written to at a reload.
+struct Unsettled {
+    due: Instant,
+    /// Their ids, and the texts that the pages were told of.
+    files: Vec<(String, Option<Arc<str>>)>,
 }
 
 /// What can be said of an own theme.
@@ -111,8 +122,7 @@ enum Seen {
     Nothing,
     /// An error counts too: as far as anyone knows, there is no such file.
     Missing(Instant),
-    /// And whether the pages have to ask again.
-    File(Known, bool),
+    File(Known),
 }
 
 #[derive(Default)]
@@ -128,6 +138,7 @@ struct State {
     /// When the first one was begun.
     begun: Option<Instant>,
     reloads: u64,
+    unsettled: Option<Unsettled>,
 }
 
 impl State {
@@ -231,21 +242,8 @@ impl Looks {
     /// chosen one. `None` while that is not known.
     pub fn pick(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> Option<(String, u64)> {
         let picked = self.wanted(asked, chosen);
-        self.look_again();
+        self.read_unsettled();
         picked
-    }
-
-    /// Nobody waits for these looks: they are for files that were being written at a reload.
-    fn look_again(self: &Arc<Self>) {
-        let now = self.now();
-        let mut state = self.state();
-        let is_due = |(_, known): &(&String, &Known)| known.reload == AfterReload::Wait && !known.times.is_fresh(now);
-        let due: Vec<String> = state.known.iter().filter(is_due).map(|(id, _)| id.clone()).collect();
-        for id in due {
-            if !state.jobs.iter().any(|job| matches!(job, Job::Look { id: other, .. } if *other == id)) {
-                self.ask(&mut state, |done| Job::Look { id, done });
-            }
-        }
     }
 
     fn wanted(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> Option<(String, u64)> {
@@ -267,6 +265,16 @@ impl Looks {
             Own::Unknown => None,
             Own::Found(good) => shown(chosen, good),
             Own::Missing => shown(chosen, None),
+        }
+    }
+
+    /// No page asks again for an imported file, so the request for the theme has to start this.
+    fn read_unsettled(self: &Arc<Self>) {
+        let now = self.now();
+        let mut state = self.state();
+        let is_due = state.unsettled.as_ref().is_some_and(|unsettled| unsettled.due <= now);
+        if is_due && !state.jobs.iter().any(|job| matches!(job, Job::Reload { .. })) {
+            self.start(&mut state, Job::Reload { is_again: true });
         }
     }
 
@@ -342,7 +350,7 @@ impl Looks {
         while let Some(job) = next {
             #[cfg(test)]
             drop(self.hang());
-            let is_for_the_app = matches!(job, Job::Read | Job::Copy(_) | Job::Create);
+            let is_for_the_app = matches!(job, Job::Read | Job::Reload { .. } | Job::Copy(_) | Job::Create);
             let tell = self.work_on(job);
             let mut state = self.state();
             tell(&mut state);
@@ -365,10 +373,7 @@ impl Looks {
                     match seen {
                         Seen::Nothing => {}
                         Seen::Missing(looked) => state.remember_missing(id, looked),
-                        Seen::File(known, is_late) => {
-                            state.reloads += u64::from(is_late);
-                            state.remember(id, known);
-                        }
+                        Seen::File(known) => state.remember(id, known),
                     }
                     let _ = done.send(());
                 })
@@ -381,6 +386,7 @@ impl Looks {
                 let listed = self.search();
                 Box::new(move |state| state.listed = Some(listed))
             }
+            Job::Reload { is_again } => self.read_all(is_again),
             Job::Copy(id) => {
                 let copy = self.write_copy_of(&id);
                 // the new file is listed as soon as it is told
@@ -407,35 +413,91 @@ impl Looks {
             state.known.get(id).cloned()
         };
         let is_first = known.is_none();
-        let new = || Known { file: Watched::new(path_of(&self.dir, id), None), is_read: false, good: None, reload: AfterReload::Nothing, times: Times { looked: None, asked: now } };
+        let new = || Known::new(path_of(&self.dir, id), Times { looked: None, asked: now });
         let mut known = known.unwrap_or_else(new);
         let has_changed = known.file.has_changed();
         if !known.is_read && known.file.is_gone() {
             return Seen::Missing(self.now());
         }
-        let counts_at_once = is_first || known.reload == AfterReload::Look;
-        let mut is_late = false;
-        if has_changed || counts_at_once && known.file.is_older_than(SETTLED_AFTER, SystemTime::now() + self.ahead()) {
+        if has_changed || is_first && known.file.is_older_than(SETTLED_AFTER, SystemTime::now() + self.ahead()) {
             if let Some(text) = known.file.read(read) {
-                known.is_read = true;
-                let was_waited_for = std::mem::replace(&mut known.reload, AfterReload::Nothing) == AfterReload::Wait;
-                match text {
-                    Ok(text) => {
-                        is_late = was_waited_for && known.good.as_deref() != Some(text.as_str());
-                        known.good = Some(text.into());
-                    }
-                    Err(_) => known.file.forget(),
-                }
+                known.take(text);
             }
-        }
-        if known.file.is_gone() {
-            known.reload = AfterReload::Nothing;
-        } else if known.reload == AfterReload::Look {
-            known.reload = AfterReload::Wait;
         }
         // Not when it was asked for: a slow folder can have answered much later.
         known.times.looked = Some(self.now());
-        Seen::File(known, is_late)
+        Seen::File(known)
+    }
+
+    /// The version changes only when all are read: a page asks for all files of a theme at once, and only once for
+    /// each version.
+    fn read_all(&self, is_again: bool) -> Box<dyn FnOnce(&mut State)> {
+        let files: Vec<(Option<Arc<str>>, String, Known)> = {
+            let now = self.now();
+            let mut state = self.state();
+            let ids: Vec<(String, Option<Arc<str>>)> = if is_again {
+                // another reload can have come first
+                let Some(unsettled) = state.unsettled.take_if(|unsettled| unsettled.due <= now) else { return Box::new(|_| {}) };
+                unsettled.files
+            } else {
+                state.unsettled = None;
+                let missing = state.missing.keys().filter(|id| !state.known.contains_key(*id));
+                state.known.keys().chain(missing).map(|id| (id.clone(), None)).collect()
+            };
+            let known = |id: &str| {
+                let new = || state.missing.get(id).map(|times| Known::new(path_of(&self.dir, id), times.clone()));
+                state.known.get(id).cloned().or_else(new)
+            };
+            ids.into_iter().filter_map(|(id, told)| known(&id).map(|known| (told, id, known))).collect()
+        };
+        let mut read = Vec::new();
+        let mut waiting = Vec::new();
+        let mut has_new_text = false;
+        for (told, id, mut known) in files {
+            let is_written = self.read_anew(&mut known, is_again);
+            if known.file.is_gone() && !known.is_read {
+                continue;
+            }
+            has_new_text |= is_again && known.good != told;
+            if is_written {
+                waiting.push((id.clone(), known.good.clone()));
+            }
+            read.push((id, known));
+        }
+        let listed = (!is_again).then(|| self.search());
+        let due = self.now() + SETTLED_AFTER;
+        Box::new(move |state| {
+            for (id, mut known) in read {
+                // a page can have asked meanwhile
+                if let Some(times) = state.times_mut(&id) {
+                    known.times = times.clone();
+                }
+                state.remember(id, known);
+            }
+            // fonts and pictures are not watched, so the first time it changes in any case
+            state.reloads += u64::from(!is_again || has_new_text);
+            if let Some(listed) = listed {
+                state.listed = Some(listed);
+            }
+            state.unsettled = (!waiting.is_empty()).then_some(Unsettled { due, files: waiting });
+        })
+    }
+
+    /// True if somebody has just written to the file: then it may be half saved, and is not read.
+    fn read_anew(&self, known: &mut Known, is_again: bool) -> bool {
+        // the second time, a file that has stayed as it was counts, whatever its date says
+        let is_still = is_again && known.file.has_changed();
+        let is_other = !is_still && known.file.is_other();
+        if !is_still && !known.file.is_older_than(SETTLED_AFTER, SystemTime::now() + self.ahead()) {
+            return is_other;
+        }
+        match known.file.read(read) {
+            Some(text) => {
+                known.take(text);
+                false
+            }
+            None => true,
+        }
     }
 
     fn search(&self) -> Vec<(String, Option<Problem>)> {
@@ -493,17 +555,10 @@ impl Looks {
     /// Everything is read again, by the pages too: fonts and pictures can have changed.
     pub fn reload(self: &Arc<Self>) {
         let mut state = self.state();
-        state.reloads += 1;
-        for known in state.known.values_mut() {
-            known.times.looked = None;
-            known.file.forget();
-            known.reload = AfterReload::Look;
+        // the one that is running may have read a file before its last change
+        if !state.jobs.iter().skip(1).any(|job| matches!(job, Job::Reload { is_again: false })) {
+            self.start(&mut state, Job::Reload { is_again: false });
         }
-        for times in state.missing.values_mut() {
-            times.looked = None;
-        }
-        drop(state);
-        self.read_folder();
     }
 
     /// The own files by their ids, and what is wrong with them now. One whose name does not end as it has to
@@ -1059,30 +1114,138 @@ mod tests {
         assert_eq!(page.looks.css("part").0, GREEN);
     }
 
+    /// The version a page is told once the folder has nothing more to do.
+    fn told(page: &Page) -> Option<(String, u64)> {
+        page.looks.pick(None, "mine");
+        settle(&page.looks);
+        page.looks.pick(None, "mine")
+    }
+
+    #[test]
+    fn a_page_that_is_told_of_a_reload_gets_all_new_texts_at_once() {
+        let page = Page::new("reload-many", &[("mine.css", RED), ("a.css", RED), ("b.css", RED)]);
+        for id in ["mine", "a", "b", "later"] {
+            page.css(id);
+        }
+        let before = told(&page);
+        for name in ["a.css", "b.css", "later.css"] {
+            page.write(name, GREEN);
+        }
+        page.looks.pass(Duration::from_secs(3));
+        page.looks.reload();
+        let start = Instant::now();
+        while page.looks.pick(None, "mine") == before {
+            assert!(start.elapsed() < Duration::from_secs(30), "no new version");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // the worker is busy with whatever comes first, as when a page asks for several files at once
+        let _hanging = page.looks.hang();
+        page.looks.pass(Duration::from_secs(1));
+        assert_eq!(["a", "b", "later"].map(|id| page.looks.css(id).0), [GREEN, GREEN, GREEN].map(String::from));
+    }
+
     #[test]
     fn a_file_saved_just_before_reload_makes_another_version_once_it_counts() {
         let page = Page::new("reload-fresh", &[("mine.css", RED), ("part.css", RED)]);
         page.css("mine");
         page.css("part");
         page.write("part.css", GREEN);
+        page.looks.pass(Duration::from_secs(1));
+        let before = told(&page);
         page.looks.reload();
         settle(&page.looks);
-        let asked = || {
-            page.looks.pick(None, "mine");
-            settle(&page.looks);
-            page.looks.pick(None, "mine")
-        };
-        let told = asked();
-        page.looks.css("part");
-        settle(&page.looks);
-        assert_eq!(page.looks.css("part").0, RED, "it may still be half saved");
+        let reloaded = told(&page);
+        assert_ne!(reloaded, before);
+        assert_eq!(page.looks.state().known["part"].good.as_deref(), Some(RED), "it may still be half saved");
 
-        page.looks.pass(Duration::from_secs(1));
-        let after = asked();
-        assert_ne!(after, told, "the page has to ask for the imported file again");
+        // nobody asks for the file, only for the theme
+        page.looks.pass(Duration::from_secs(2));
+        let after = told(&page);
+        settle(&page.looks);
+        let after = told(&page).or(after);
+        assert_ne!(after, reloaded, "the page has to ask for the imported file again");
         assert_eq!(page.looks.css("part").0, GREEN);
-        page.looks.pass(Duration::from_secs(1));
-        assert_eq!(asked(), after);
+        for _ in 0..5 {
+            page.looks.pass(Duration::from_secs(1));
+            assert_eq!(told(&page), after);
+        }
+    }
+
+    #[test]
+    fn a_file_dated_ahead_counts_two_seconds_after_the_reload() {
+        let page = Page::new("reload-ahead", &[("mine.css", RED), ("part.css", RED)]);
+        page.css("mine");
+        page.css("part");
+        page.write("part.css", GREEN);
+        let file = fs::File::options().write(true).open(page.folder.0.join("part.css")).unwrap();
+        file.set_modified(SystemTime::now() + page.looks.ahead() + Duration::from_secs(86400)).unwrap();
+        page.looks.reload();
+        settle(&page.looks);
+        let reloaded = told(&page);
+        page.looks.pass(Duration::from_secs(2));
+        told(&page);
+        assert_ne!(told(&page), reloaded);
+        assert_eq!(page.looks.css("part").0, GREEN);
+    }
+
+    #[test]
+    fn a_reload_that_changes_nothing_makes_one_new_version() {
+        let page = Page::new("reload-nothing", &[("mine.css", RED), ("broken.css", RED), ("gone.css", RED)]);
+        for id in ["mine", "broken", "gone"] {
+            page.css(id);
+        }
+        page.write("broken.css", BROKEN);
+        fs::remove_file(page.folder.0.join("gone.css")).unwrap();
+        page.looks.pass(Duration::from_secs(3));
+        let before = told(&page);
+        page.looks.reload();
+        settle(&page.looks);
+        let reloaded = told(&page);
+        assert_ne!(reloaded, before, "pictures and fonts are not watched");
+        for _ in 0..5 {
+            page.looks.pass(Duration::from_secs(1));
+            assert_eq!(told(&page), reloaded);
+        }
+        assert_eq!(["mine", "broken", "gone"].map(|id| page.css(id)), [RED, RED, RED].map(String::from));
+    }
+
+    #[test]
+    fn reloads_in_a_row_leave_one_waiting() {
+        let page = Page::new("reload-often", &[("mine.css", RED)]);
+        page.css("mine");
+        let before = told(&page);
+        let hanging = page.looks.hang();
+        for _ in 0..5 {
+            page.looks.reload();
+        }
+        assert_eq!(page.looks.jobs(), 2, "one is running and one waits");
+        drop(hanging);
+        settle(&page.looks);
+        let after = told(&page);
+        assert_ne!(after, before);
+        page.looks.pass(Duration::from_secs(5));
+        assert_eq!(told(&page), after);
+    }
+
+    #[test]
+    fn a_reload_of_a_folder_that_hangs_changes_nothing_yet() {
+        let page = Page::new("reload-hangs", &[("mine.css", RED)]);
+        page.css("mine");
+        let before = told(&page);
+        page.write("mine.css", GREEN);
+        page.looks.pass(Duration::from_secs(3));
+        let hanging = page.looks.hang();
+        let start = Instant::now();
+        page.looks.reload();
+        for _ in 0..30 {
+            page.looks.pass(Duration::from_secs(1));
+            assert_eq!((page.looks.pick(None, "mine"), page.looks.css("mine").0), (before.clone(), RED.into()));
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        drop(hanging);
+        settle(&page.looks);
+        assert_ne!(told(&page), before);
+        assert_eq!(page.looks.css("mine").0, GREEN);
     }
 
     #[test]

@@ -202,6 +202,12 @@ impl Watched {
         self.last.is_none()
     }
 
+    /// Looks at the file. Whether there is another version than the one in use, which this does not replace.
+    pub(crate) fn is_other(&mut self) -> bool {
+        self.last = Stamp::of(&self.path);
+        self.last.is_some() && self.last != self.seen
+    }
+
     /// Whether the version of the last check was as old as this at the time `now`.
     pub(crate) fn is_older_than(&self, age: Duration, now: SystemTime) -> bool {
         let changed = self.last.as_ref().and_then(|last| last.changed);

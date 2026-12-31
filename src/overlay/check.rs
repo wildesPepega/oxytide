@@ -33,13 +33,19 @@ impl Text<'_> {
         name.is_some_and(|name| name.eq_ignore_ascii_case(b"url")) && !matches!(after.trim_ascii_start().first(), Some(b'"' | b'\''))
     }
 
+    /// Whether this word stands right after the byte just read, in any case of letters.
+    fn is_followed_by(&self, word: &[u8]) -> bool {
+        let is_of_a_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'\\' | 0x80..);
+        after_word(&self.bytes[self.at..], word).is_some_and(|rest| !rest.first().is_some_and(is_of_a_name))
+    }
+
     /// Whether the `@` just read begins an import of an address outside of the page's own server. The page's
     /// policy blocks that, and a browser then drops the whole theme.
     fn is_outside_import(&self) -> bool {
-        let is_of_a_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'\\' | 0x80..);
-        let rest = &self.bytes[self.at..];
-        let Some(rest) = after_word(rest, b"import").filter(|rest| !rest.first().is_some_and(is_of_a_name)) else { return false };
-        let mut rest = rest.trim_ascii_start();
+        if !self.is_followed_by(b"import") {
+            return false;
+        }
+        let mut rest = self.bytes[self.at + b"import".len()..].trim_ascii_start();
         while let Some(comment) = rest.strip_prefix(b"/*") {
             let end = comment.windows(2).position(|end| end == b"*/");
             rest = end.map_or_default(|end| comment[end + 2..].trim_ascii_start());
@@ -73,11 +79,29 @@ fn after_word<'a>(text: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
 
 /// The rules are those of <https://www.w3.org/TR/css-syntax-3/>.
 pub fn check(css: &str) -> Result<(), Problem> {
-    let mut text = Text { bytes: css.as_bytes(), at: 0, line: 1 };
+    let bytes = css.as_bytes();
+    let byte_order_mark = b"\xef\xbb\xbf";
+    let mut text = Text { bytes: bytes.strip_prefix(byte_order_mark).unwrap_or(bytes), at: 0, line: 1 };
+    // A browser ignores an `@import` that a rule has come before.
+    let (mut may_import, mut in_statement) = (true, false);
     let mut open = Vec::new();
     let unclosed = |line, what: &str| Err(Problem { line, text: format!("{what} is never closed") });
     while let Some(byte) = text.next() {
         let line = text.line;
+        let is_comment = byte == b'/' && text.peek() == Some(b'*');
+        if may_import && open.is_empty() && !is_comment && !byte.is_ascii_whitespace() {
+            if in_statement {
+                (may_import, in_statement) = (byte != b'{', byte != b';');
+            } else if byte == b'@' {
+                if text.is_outside_import() {
+                    return Err(Problem { line, text: "a theme cannot @import from another address".into() });
+                }
+                in_statement = [b"charset".as_slice(), b"import", b"layer"].iter().any(|word| text.is_followed_by(word));
+                may_import = in_statement;
+            } else {
+                may_import = false;
+            }
+        }
         match byte {
             b'\\' => drop(text.next()),
             b'"' | b'\'' if !text.skip_to(byte, true) => return unclosed(line, "this string"),
@@ -88,7 +112,6 @@ pub fn check(css: &str) -> Result<(), Problem> {
                     text.next();
                 }
             }
-            b'@' if text.is_outside_import() => return Err(Problem { line, text: "a theme cannot @import from another address".into() }),
             b'(' if text.is_in_bare_url() => {
                 if !text.skip_to(b')', false) {
                     return unclosed(line, "this \"(\"");
@@ -174,7 +197,9 @@ mod tests {
             ("@import/* a */ /* b */\"https://x\";", 1),
             ("@import \" \thttps://x\";", 1),
             ("@import url(data:text/css,);", 1),
-            (".a { }\r\n\r\n@import\n\nurl( \n \"ftp://x\");", 3),
+            ("/* a */\r\n\r\n@import\n\nurl( \n \"ftp://x\");", 3),
+            ("\u{feff}@import \"https://x\";", 1),
+            ("@charset \"utf-8\";\n@layer a, b;\n@import url(\"a;b.css\");\n@import \"c.css\" layer(x) supports(display: grid) screen;\n@import \"https://x\";", 5),
             ("/* @import \"a.css\"; */\n@import \"a.css\";\n@import \"https://x\";", 3),
         ] {
             let text = "a theme cannot @import from another address".to_owned();
@@ -189,6 +214,14 @@ mod tests {
             ".a::before { content: \"@import 'https://x'\"; }",
             ".a { background: url(https://x/a.png); } @font-face { src: url(\"//x/f.woff2\"); }",
             "@imports \"https://x\"; @import-x \"https://x\"; .\\@import{}",
+            // a browser ignores it in these places
+            ".a { } @import \"https://x\";",
+            "@font-face { } @import \"https://x\";",
+            "@media print { @import \"https://x\"; }",
+            "@layer a { } @import \"https://x\";",
+            "@namespace url(x); @import \"https://x\";",
+            "; @import \"https://x\";",
+            ".a { @import \"https://x\"; }",
         ] {
             assert_eq!(check(css), Ok(()), "{css:?}");
         }
