@@ -120,17 +120,27 @@ API.md gets a chapter with these tables and a small example.
 
 - A brace, a comment or a string that is never closed breaks everything after it. Oxytide
   looks for that, names the line in the settings and keeps the last good version in the
-  overlay. This is the only check of the CSS itself.
+  overlay.
+- An `@import` of another address costs the whole theme as well, because a browser then drops
+  the stylesheet. It is named with its line in the same way. Oxytide checks nothing else in
+  the CSS.
 - The same goes for a file that disappears, is too large (over 256 KB) or is no text: the
   settings say why, and the last good version stays until Oxytide is closed. A recording must
   not change its look in the middle.
 - Without a good version since the start, the overlay shows Waveform.
+- A file that a theme brings in with `@import` is empty if it is missing or broken, and never
+  the text of another theme. While nothing is known of it yet, the answer is `404`: the
+  browser drops the theme, and the page keeps its look and asks again 5 seconds later.
 
 ## How it works
 
 **The page** gets a stylesheet of its own with the basics, then the theme, then the script.
 The script asks for `/overlay.json` once a second, as today, fills in the parts and sets the
-variables. When the answer names another version of the theme, it loads the theme again.
+variables. When the answer names another version of the theme, it loads the theme again. The
+version is a part of the path, `/theme/<version>/<id>.css`, so the pictures and fonts of the
+theme get new addresses with it. The theme is `null` while Oxytide does not know which one to
+show, for example right after a start. The page then keeps the one it has. If it has none, it
+loads the built-in one after five such answers.
 
 **The server** (`src/overlay.rs`) answers new paths, all of them part of the overlay page and
 switched with it: the script and the base style, the fonts, the theme and the files of its
@@ -140,14 +150,23 @@ above, up to 10 MB. Links are treated as the app does it: a theme file may be a 
 somewhere else, which setups with Nix or dotfiles need, a font or a picture may not.
 
 The app looks at its own theme file only while its window is visible, and only at one. The
-overlay therefore looks at its files itself, when a page asks, about once a second.
+overlay therefore looks at its files itself, when a page asks, about once a second. A new
+version counts once it was the same at two looks, and a new file at once if nobody has written
+to it for 2 seconds. **Reload** reads all files that pages have asked for and changes the
+version only then, because a page asks for an imported file once for each version.
 
 **No code, no network:** the page is sent with a Content Security Policy. Scripts and fonts
 come only from Oxytide. Styles come from Oxytide or stand in the page itself, because OBS
 adds its "Custom CSS" that way. Pictures come from Oxytide or are `data:` pictures, which the
 waveform is. No other address can be reached, so the covers come from Oxytide too, not from
-TIDAL as now. If a cover cannot be fetched, Oxytide tries again after a while, since the page
-has no other source for it.
+TIDAL as now. Oxytide takes a cover from its disk if it is there. If one cannot be fetched, it
+tries again after 10 seconds, since the page has no other source for it, and doubles the wait
+after each failure up to 10 minutes.
+
+**Other websites** cannot embed the files of the page, its covers or `/overlay.json`
+(`Cross-Origin-Resource-Policy: same-origin`), unless "Allow any website to read the API" is
+on. Otherwise one could try the covers of songs to find out which of them plays. `/api/…` stays
+as it was.
 
 **The answer** of `/overlay.json` and `/api/now` gains `quality` (`bits` and `rate` in Hz, each
 `null` if unknown). Only `/overlay.json` gets the colours of both songs and the version of the
@@ -171,10 +190,13 @@ overlay say.
 
 - Server: every new path, switched off, foreign `Host` and `Origin`, names with `..`, `/` and
   other endings, linked themes, fonts and pictures, files that are too large, the policy
-  header, a cover that arrives only at the second attempt.
+  headers, a cover that arrives only at the second attempt, one that never arrives, and one
+  that is on the disk. No test asks an outside server for a cover.
 - Themes: found, copied, broken and repaired, gone; the last good version stays; broken or
   missing at the start; two pages with different themes; a change with the window hidden; the line of
-  an open brace, comment or string, also with braces inside strings and comments.
+  an open brace, comment or string, also with braces inside strings and comments, and of an
+  `@import` of another address; an imported file that has just been saved, is missing or is
+  broken.
 - The six themes pass that check, use only parts and variables that exist, and name no
   address outside.
 - Colours: `--soft`, `--mute` and `--deep` keep their contrast for the covers that Flood's

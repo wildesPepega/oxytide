@@ -810,7 +810,7 @@ A file name may only have small letters, digits, `-` and `_`, at most 40 of them
 
 `?theme=<name>` in the address picks a theme for one browser source, so two sources can look different. The name is `waveform`, `fill`, `handover`, `outline`, `sleeve`, `classic` or the name of your file without `.css`. A file of yours that is called like a built-in theme, such as `fill.css`, is the one `?theme=fill` shows. With a name that no theme and no file has, the source shows the theme chosen in the settings. `?scale`, `?hide` and `?bar=0` work with every theme. `?bar=0` hides the part `progress` and changes nothing in a theme that shows the progress in another way.
 
-"Custom CSS" of OBS goes on top of the theme. Rules written for the card Oxytide had before (`#card`, `#title`) no longer match anything, so use the classes below.
+"Custom CSS" of OBS goes on top of the theme. Rules written for the card Oxytide had before (`#card`, `#title`) no longer match anything, so use the classes below. A web font from outside does not load there either.
 
 ### Parts
 

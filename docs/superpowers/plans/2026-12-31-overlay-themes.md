@@ -90,11 +90,13 @@ use, so the app works after every commit.
 - `Shared::cover` becomes a list of at most two covers by address: current and next. The cover
   that was next stays when its song begins. The next one is only fetched while `page_asked` is
   less than 10 s ago.
-- A cover that could not be fetched is tried again after 10 s, as long as its song is still
-  current or next. One fetch at a time for each address.
+- A cover that Oxytide has on its disk is taken from there. One that could not be fetched is
+  tried again after 10 s, then after twice the wait each time, up to 10 minutes, as long as its
+  song is still current or next. One fetch at a time for each address.
 - `quality` holds the values of the song that plays. Between two songs both are `null`, never
   those of the song before.
-- `/page/…` belongs to the feature `page`, as `/overlay.json` does.
+- `/page/…` belongs to the feature `page`, as `/overlay.json` does. Both and `/theme/…` are sent
+  with `Cross-Origin-Resource-Policy: same-origin`, unless any website may read the API.
 
 - [ ] **Step 1: Write the failing tests.** In `colors.rs`:
   `every_colour_can_be_read_on_its_ground` (the 500 random covers of the test in
@@ -132,32 +134,45 @@ use, so the app works after every commit.
   `builtin:classic`. Everything else is the name of an own file.
 - `pub const BUILTIN: &[(&str, &str, &str)]`: id, name, CSS.
 - `Looks::new(dir: PathBuf) -> Arc<Looks>`, shared by the server and the settings:
-  - `css(&self, id: &str) -> (String, u64)`: the text to be shown for this theme and its version. It
-    looks at the file at most every 800 ms, so that a page that asks once a second never skips a look.
+  - `pick(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> Option<(String, u64)>`: the id and
+    the version of the theme for a page, `None` while that is not known. An own theme without a good
+    version is `builtin:waveform`. It looks at the file at most every 800 ms, so that a page that asks
+    once a second never skips a look.
+  - `text(self: &Arc<Self>, id: &str) -> Option<String>`: the text of a theme or an imported file.
+    Empty if there is no good version, `None` while it is not known.
   - `read_folder(self: &Arc<Self>)`: on a thread of its own, one at a time.
-  - `listed(&self) -> Vec<(String, Option<Problem>)>`: all own files, sorted, at most 100, with
-    what is wrong with them now.
+  - `listed(&self) -> Option<Vec<(String, Option<Problem>)>>`: all own files, sorted, at most 100, with
+    what is wrong with them now. `None` until the folder has been read.
   - `copy(self: &Arc<Self>, id: &str)`, `create_folder(self: &Arc<Self>)`, on that thread too, and
     `news(&self) -> Option<News>` with
     `News::Copied(Result<String, String>)` and `News::Created(Result<(), String>)`.
 - `Overlay::set_theme(&self, id: &str)`, and `Overlay::looks(&self) -> &Arc<Looks>`.
-- `/overlay.json?theme=<name>`: the answer has `"theme": "/theme/<id>.css?v=<version>"`.
-  `/theme/<id>.css`: the text. `/theme/<file name>`: a font or picture of the folder.
+- `/overlay.json?theme=<name>`: the answer has `"theme": "/theme/<version>/<id>.css"`, or `null`
+  while it is not known which theme to show.
+  `/theme/<id>.css`: the text, `404` while it is not known. `/theme/<file name>`: a font or picture
+  of the folder. Both with or without the version in front of the name.
 
 **Decisions:**
 - `?theme=fill` means the own file `fill.css` if there is one, else the built-in one. A name that is
   neither, or no valid one, means the theme of the settings.
 - The version is a hash of the text and of a number that **Reload** raises, so changed fonts and
-  pictures are loaded again too. It is the same after a restart of Oxytide.
+  pictures are loaded again too. It is the same after a restart of Oxytide. It stands in the path,
+  because a browser keeps a picture for as long as its address is the same.
+- **Reload** is one job that reads all files that pages have asked for and then raises the number. A
+  file that was written less than 2 s before is read later and raises it again if its text differs.
 - If one request is looking at the folder, others answer at once with what is known. Only if
   nothing is known yet do they wait, at most one second.
 - A new version counts when it was the same at two looks in a row, as for the app's themes: a file
-  that is just being saved can be empty for a moment. Only the very first look counts at once.
-- Only themes that have been read once are remembered, at most 100.
+  that is just being saved can be empty for a moment. The very first look counts at once if the file
+  was not written within the last 2 s.
+- Themes that have been read once are remembered, at most 100, and apart from them at most 100 names
+  without a file.
+- A panic in the thread that reads the folder costs only the job it happened in.
 - `check` knows comments, strings with escapes, `url(` without quotes, and the three kinds of
   brackets. It names the line where the open one begins: `line 12: this "{" is never closed`, and
   the same for `"("`, `"["`, `this comment` and `this string`. A string ends at the end of its
-  line, so one without its closing quote there is a fault of that line. It reports nothing else.
+  line, so one without its closing quote there is a fault of that line. It also reports an
+  `@import` of another address where a browser would follow it, and nothing else.
 - Copies are named like those of the app's themes: `waveform-copy.css`, `waveform-copy-2.css`.
   A broken or lost file is copied in its last good version.
 - Fonts and pictures: `.ttf`, `.otf`, `.woff2`, `.png`, `.jpg`, `.webp`, a plain name without `/`,
