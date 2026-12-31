@@ -1,13 +1,93 @@
-.card { --wave-bars: 86; width: 320px; padding: 10px; border-radius: 14px; background: var(--dark);
-  display: grid; grid-template: "cover title title" 17px "cover artist artist" 15px "cover progress progress" 30px "time next quality" auto / 62px 1fr auto; column-gap: 10px; }
-.cover { grid-area: cover; width: 62px; height: 62px; border-radius: 7px; overflow: hidden; }
-.title { grid-area: title; font-weight: 700; font-size: 14px; line-height: 1.15; }
-.artist { grid-area: artist; font-size: 10.5px; color: var(--soft); }
-.progress { grid-area: progress; align-self: end; height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--light) var(--progress), var(--mute) var(--progress)); }
-.has-wave .progress { height: 27px; border-radius: 0; -webkit-mask: var(--wave) 0 0 / 100% 100%; mask: var(--wave) 0 0 / 100% 100%; }
-.time { grid-area: time; font-variant-numeric: tabular-nums; }
-.quality { grid-area: quality; }
-.time, .next, .quality { margin-top: 7px; font-size: 10px; white-space: nowrap; }
-.next { grid-area: next; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.next-title { margin: 0 4px; } .next-title, .next-artist { overflow: visible; } .next-artist::before { content: "· "; }
-.next-cover { display: none; }
+/* Waveform: the whole song as bars, the played part bright. Without a waveform a plain bar takes its place.
+   Uses cover, title, artist, progress, time, quality and next. */
+
+.card {
+  --wave-bars: 76;
+  --wave-bar: 0.667;
+  --title-min: 12;
+  display: grid;
+  grid-template:
+    "cover title title" 17px
+    "cover artist artist" 15px
+    "cover progress progress" 30px
+    "time next quality" 20px
+    / 62px 1fr auto;
+  column-gap: 10px;
+  width: 320px;
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--dark);
+}
+
+.cover {
+  grid-area: cover;
+  overflow: hidden;
+  border-radius: 7px;
+}
+
+.title {
+  grid-area: title;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 17px;
+}
+
+.artist {
+  grid-area: artist;
+  font-size: 10.5px;
+  line-height: 15px;
+  color: var(--soft);
+}
+
+.progress {
+  grid-area: progress;
+  align-self: end;
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--light) var(--progress), var(--mute) var(--progress));
+}
+
+.has-wave .progress {
+  height: 27px;
+  border-radius: 0;
+  -webkit-mask: var(--wave) 0 0 / 100% 100%;
+  mask: var(--wave) 0 0 / 100% 100%;
+}
+
+.time,
+.next,
+.quality {
+  align-self: end;
+  font-size: 10px;
+  line-height: 13px;
+  white-space: nowrap;
+}
+
+/* One line, from which the length drops out when a very long song leaves no room for it. */
+.time {
+  grid-area: time;
+  display: flex;
+  flex-wrap: wrap;
+  height: 13px;
+  margin-right: -8px;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+.next {
+  grid-area: next;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.next-artist::before {
+  content: "· ";
+}
+
+.next-cover {
+  display: none;
+}
+
+.quality {
+  grid-area: quality;
+}

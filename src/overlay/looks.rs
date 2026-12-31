@@ -18,7 +18,14 @@ use crate::theme::fonts::{is_plain, read_file};
 use crate::theme::reader::Problem;
 
 /// Id, name and CSS. The first one is the default. A file's id has no colon, so the two never clash.
-pub const BUILTIN: &[(&str, &str, &str)] = &[("builtin:waveform", "Waveform", include_str!("themes/waveform.css"))];
+pub const BUILTIN: &[(&str, &str, &str)] = &[
+    ("builtin:waveform", "Waveform", include_str!("themes/waveform.css")),
+    ("builtin:fill", "Fill", include_str!("themes/fill.css")),
+    ("builtin:handover", "Handover", include_str!("themes/handover.css")),
+    ("builtin:outline", "Outline", include_str!("themes/outline.css")),
+    ("builtin:sleeve", "Sleeve", include_str!("themes/sleeve.css")),
+    ("builtin:classic", "Classic", include_str!("themes/classic.css")),
+];
 
 const ENDING: &str = ".css";
 const MAX_BYTES: usize = 256 * 1024;
@@ -783,7 +790,7 @@ mod tests {
         for asked in [None, Some("none"), Some(""), Some("../mine"), Some("mine.css"), Some("builtin:waveform"), Some("C:mine"), Some(&too_long)] {
             assert_eq!(pick(asked, "mine"), "mine", "{asked:?}");
         }
-        for chosen in ["", "builtin:waveform", "builtin:fill", "a/../b", "My Card"] {
+        for chosen in ["", "builtin:waveform", "builtin:none", "a/../b", "My Card"] {
             assert_eq!(pick(None, chosen), "builtin:waveform", "{chosen}");
         }
         assert_eq!(pick(None, "gone"), "gone", "it can come back");

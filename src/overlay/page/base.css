@@ -1,0 +1,97 @@
+/* What every theme of the overlay starts from. A theme is loaded after it and can change all of it. */
+
+@font-face { font-family: Onest; font-weight: 400; src: url("Onest-Regular.ttf"); }
+@font-face { font-family: Onest; font-weight: 600; src: url("Onest-SemiBold.ttf"); }
+@font-face { font-family: Onest; font-weight: 700; src: url("Onest-Bold.ttf"); }
+@font-face { font-family: Unbounded; font-weight: 700; src: url("Unbounded-Bold.ttf"); }
+
+/* The colours of a song whose cover is grey or not there. */
+:root {
+  --progress: 0%;
+  --dark: #1b1030;
+  --deep: #2e2245;
+  --mid: #5b3f9e;
+  --light: #d9c8ff;
+  --soft: #aa9acb;
+  --mute: #7a6c98;
+  --next-dark: #1b1030;
+  --next-deep: #2e2245;
+  --next-mid: #5b3f9e;
+  --next-light: #d9c8ff;
+  --next-soft: #aa9acb;
+  --next-mute: #7a6c98;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+.card {
+  position: fixed;
+  left: 10px;
+  bottom: 10px;
+  isolation: isolate;
+  font: 400 11px/1.25 Onest, sans-serif;
+  color: var(--light);
+  opacity: 0;
+  transition: opacity 0.5s;
+}
+
+.shown .card {
+  opacity: 1;
+}
+
+img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.cover {
+  background: var(--deep);
+}
+
+.next-cover {
+  background: var(--next-deep);
+}
+
+.title,
+.artist,
+.next-title,
+.next-artist {
+  min-width: 0;
+  overflow: clip visible;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title {
+  overflow-wrap: anywhere;
+}
+
+.duration::before {
+  content: " / ";
+  white-space: pre;
+}
+
+.duration:empty::before {
+  content: none;
+}
+
+.next-artist:empty {
+  display: none;
+}
+
+.no-next .next > * {
+  visibility: hidden;
+}

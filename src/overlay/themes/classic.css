@@ -1,0 +1,100 @@
+/* Classic: the card as it was before there were themes, with colours and a font of its own.
+   Uses cover, title, artist, progress and next. It grows when there is a next song. */
+
+.card {
+  display: grid;
+  grid-template:
+    "cover ." 1fr
+    "cover title" auto
+    "cover artist" auto
+    "cover progress" auto
+    "cover ." 1fr
+    "next next" auto
+    / 72px 1fr;
+  column-gap: 14px;
+  width: 320px;
+  padding: 12px;
+  border-radius: 16px;
+  background: rgba(12, 14, 18, 0.78);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  line-height: normal;
+  color: #fff;
+  transform: translateY(12px);
+  transition:
+    opacity 0.5s,
+    transform 0.5s;
+}
+
+.shown .card {
+  transform: none;
+}
+
+.cover {
+  grid-area: cover;
+  height: 72px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: #222;
+}
+
+.title {
+  grid-area: title;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.artist {
+  grid-area: artist;
+  margin-top: 2px;
+  font-size: 14px;
+  color: #c4c9d4;
+}
+
+.progress {
+  grid-area: progress;
+  height: 4px;
+  margin-top: 10px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.progress::before {
+  content: "";
+  display: block;
+  width: var(--progress);
+  height: 100%;
+  border-radius: 4px;
+  background: #fff;
+}
+
+.next {
+  grid-area: next;
+  margin-top: 16px;
+  padding-top: 8px;
+  overflow: hidden;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 12px;
+  color: #c4c9d4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.next b {
+  font-weight: 400;
+  text-transform: uppercase;
+}
+
+.next-artist::before {
+  content: "— ";
+}
+
+.no-next .next,
+.next-cover,
+.time,
+.quality {
+  display: none;
+}

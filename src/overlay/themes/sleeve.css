@@ -1,0 +1,71 @@
+/* Sleeve: a large cover with the progress as a frame around it, clockwise from the top left.
+   Uses cover, title, artist, quality and next. */
+
+.card {
+  --title-min: 10;
+  display: flex;
+  flex-direction: column;
+  width: 132px;
+  height: 208px;
+  background: var(--dark);
+}
+
+/* The frame has four sides, and each one grows during a quarter of the song. */
+.cover {
+  flex: none;
+  width: 132px;
+  height: 132px;
+  padding: 5px;
+  background-color: var(--deep);
+  background-image:
+    linear-gradient(var(--light), var(--light)),
+    linear-gradient(var(--light), var(--light)),
+    linear-gradient(var(--light), var(--light)),
+    linear-gradient(var(--light), var(--light));
+  background-position: left top, right top, right bottom, left bottom;
+  background-repeat: no-repeat;
+  background-size:
+    clamp(0%, var(--progress) * 4, 100%) 5px,
+    5px clamp(0%, var(--progress) * 4 - 100%, 100%),
+    clamp(0%, var(--progress) * 4 - 200%, 100%) 5px,
+    5px clamp(0%, var(--progress) * 4 - 300%, 100%);
+}
+
+/* Title, artist and quality stand in the middle of what the cover and the next song leave. */
+.title,
+.artist,
+.quality {
+  flex: none;
+  padding: 0 8px;
+  font-size: 10px;
+  line-height: 13px;
+}
+
+.title {
+  margin-top: auto;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 16px;
+}
+
+.next {
+  margin-top: auto;
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  overflow: hidden;
+  background: var(--light);
+  font-size: 9.5px;
+  line-height: 22px;
+  color: var(--dark);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.no-quality .quality,
+.next-artist,
+.next-cover,
+.progress,
+.time {
+  display: none;
+}

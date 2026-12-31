@@ -11,7 +11,7 @@ pub mod parts;
 pub mod read;
 pub mod reader;
 pub mod room;
-mod shipped_fonts;
+pub mod shipped_fonts;
 #[cfg(test)]
 pub mod test_fonts;
 

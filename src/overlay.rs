@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::Lyrics;
+use crate::theme::shipped_fonts;
 
 mod check;
 mod colors;
@@ -20,7 +21,10 @@ pub mod looks;
 use colors::Colors;
 use looks::Looks;
 
-const PAGE: &str = include_str!("overlay.html");
+const PAGE: &str = include_str!("overlay/page/index.html");
+/// No code but its own, and no other address.
+const PAGE_POLICY: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+    font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'\r\n";
 
 /// One track as the API describes it.
 #[derive(Clone, Default, PartialEq)]
@@ -456,7 +460,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
         return respond(&mut stream, "404 Not Found", "application/json", r#"{"error":"switched off in Oxytide's settings"}"#, cors);
     }
     match path {
-        "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE, cors),
+        "/" | "/index.html" => respond_with(&mut stream, "200 OK", "text/html; charset=utf-8", cors, PAGE_POLICY, PAGE.as_bytes()),
         "/overlay.json" => {
             if let Ok(mut s) = shared.lock() {
                 s.page_asked = Some(Instant::now());
@@ -479,11 +483,23 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
             if let Some(song) = p.strip_prefix("/page/cover/").and_then(|id| id.parse().ok()) {
                 return respond_cover(&mut stream, shared, Some(song), cors);
             }
+            if let Some((kind, file)) = p.strip_prefix("/page/").and_then(page_file) {
+                return respond_bytes(&mut stream, "200 OK", kind, cors, file);
+            }
             match p.strip_prefix("/theme/").and_then(decode).and_then(|name| theme_file(looks, &name)) {
                 Some((kind, file)) => respond_bytes(&mut stream, "200 OK", kind, cors, &file),
                 None => respond(&mut stream, "404 Not Found", "text/plain", "not found", cors),
             }
         }
+    }
+}
+
+/// The type and the content of a file that the page itself needs.
+fn page_file(name: &str) -> Option<(&'static str, &'static [u8])> {
+    match name {
+        "base.css" => Some(("text/css; charset=utf-8", include_bytes!("overlay/page/base.css"))),
+        "overlay.js" => Some(("text/javascript; charset=utf-8", include_bytes!("overlay/page/overlay.js"))),
+        _ => Some(("font/ttf", shipped_fonts::data(name.strip_suffix(".ttf")?)?)),
     }
 }
 
@@ -627,12 +643,17 @@ fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str, cors: O
 
 /// `cors`: the origin that may read the answer (none: only pages from this server, OBS and tools).
 fn respond_bytes(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, body: &[u8]) -> std::io::Result<()> {
+    respond_with(stream, status, kind, cors, "", body)
+}
+
+/// `more`: further lines of the head.
+fn respond_with(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, more: &str, body: &[u8]) -> std::io::Result<()> {
     // the origin came from the request: keep it to one header line
     let cors = cors
         .filter(|o| o.bytes().all(|b| b.is_ascii_graphic())).map_or_else(|| "Vary: Origin\r\n".to_string(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"));
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
-         X-Content-Type-Options: nosniff\r\n{cors}Connection: close\r\n\r\n",
+         X-Content-Type-Options: nosniff\r\n{more}{cors}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -1156,7 +1177,10 @@ mod tests {
     fn nothing_of_the_page_is_there_when_it_is_off() {
         let folder = Folder::new("overlay-off", &[("mine.css", RED_CARD), ("p.png", "p")]);
         let o = server_with(27262, folder.0.clone());
-        let paths = ["/", "/index.html", "/overlay.json", "/overlay.json?theme=mine", "/theme/mine.css", "/theme/builtin:waveform.css", "/theme/p.png"];
+        let paths = [
+            "/", "/index.html", "/overlay.json", "/overlay.json?theme=mine", "/theme/mine.css", "/theme/builtin:waveform.css", "/theme/p.png",
+            "/page/base.css", "/page/overlay.js", "/page/Onest-Regular.ttf",
+        ];
         for path in paths {
             assert!(get(27262, path).starts_with("HTTP/1.1 200"), "{path}");
         }
@@ -1209,5 +1233,192 @@ mod tests {
         drop(waiting);
         drop(hanging);
         until(|| get(27263, "/theme/p.png").starts_with("HTTP/1.1 200"));
+    }
+
+    /// What a theme can use, as the design lists it: the parts, the classes of the body, the colours, and the
+    /// properties it can set.
+    const PARTS: &[&str] =
+        &["card", "cover", "title", "artist", "progress", "time", "position", "duration", "quality", "next", "next-title", "next-artist", "next-cover"];
+    const STATES: &[&str] = &["shown", "has-wave", "no-next", "no-quality"];
+    const COLORS: &[&str] = &["dark", "mid", "light", "soft", "mute", "deep"];
+    const PROPERTIES: &[&str] = &["wave-bars", "wave-bar", "title-min", "title-lines"];
+
+    fn is_variable(name: &str) -> bool {
+        ["progress", "wave"].contains(&name) || COLORS.contains(&name.strip_prefix("next-").unwrap_or(name))
+    }
+
+    /// The names that stand in `css` behind each `start`.
+    fn names<'a>(css: &'a str, start: &'a str) -> impl Iterator<Item = &'a str> {
+        let is_of_a_name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let found = css.match_indices(start).filter(move |(at, _)| !(start == "--" && css[..*at].ends_with(is_of_a_name)));
+        let found = found.map(move |(at, _)| css[at + start.len()..].split(|c| !is_of_a_name(c)).next().unwrap());
+        found.filter(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+    }
+
+    /// CSS without its comments and with empty strings.
+    fn bare(css: &str) -> String {
+        let without_comments: String = css.split("/*").enumerate().map(|(i, part)| if i == 0 { part } else { part.split_once("*/").unwrap().1 }).collect();
+        without_comments.split('"').step_by(2).collect::<Vec<_>>().join("\"\"")
+    }
+
+    /// The first thing in a theme that is not promised to work.
+    fn unpromised(css: &str) -> Option<String> {
+        if let Err(problem) = check::check(css) {
+            return Some(problem.to_string());
+        }
+        let lower = css.to_ascii_lowercase();
+        let addresses = lower.match_indices("url(").map(|(at, start)| lower[at + start.len()..].trim_start().trim_start_matches(['"', '\'']));
+        if lower.contains("@import") || addresses.into_iter().any(|address| !address.starts_with("data:")) {
+            return Some("an address".to_string());
+        }
+        let bare = bare(css);
+        let class = names(&bare, ".").find(|name| !PARTS.contains(name) && !STATES.contains(name));
+        let variable = || names(&bare, "--").find(|name| !is_variable(name) && !PROPERTIES.contains(name));
+        class.or_else(variable).map(str::to_string)
+    }
+
+    #[test]
+    fn the_built_in_themes_keep_to_what_is_promised() {
+        for (css, what) in [
+            (".card { color: var(--dark); opacity: .5; } .has-wave .next-title::before { content: \".none --none\"; } /* .none */", None),
+            (".crad { }", Some("crad")),
+            (".card { color: var(--next-soft, var( --drak)); }", Some("drak")),
+            (".card { --mine: 1; }", Some("mine")),
+            (".card { background: url( 'data:image/png;base64,AA==' ); }", None),
+            (".card { background: URL(a.png); }", Some("an address")),
+            ("@import \"a.css\";", Some("an address")),
+            (".card {", Some("line 1: this \"{\" is never closed")),
+        ] {
+            assert_eq!(unpromised(css).as_deref(), what, "{css}");
+        }
+        let themes = [("waveform", "Waveform"), ("fill", "Fill"), ("handover", "Handover"), ("outline", "Outline"), ("sleeve", "Sleeve"), ("classic", "Classic")];
+        let told: Vec<_> = looks::BUILTIN.iter().map(|(id, name, _)| (id.strip_prefix("builtin:").unwrap(), *name)).collect();
+        assert_eq!(told, themes);
+        for (id, _, css) in looks::BUILTIN {
+            assert_eq!(unpromised(css), None, "{id}");
+            assert!(css.starts_with("/*") && css.contains("--progress"), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_page_and_its_files_are_served() {
+        let _o = server(27280);
+        let file = |path: &str, kind: &str| {
+            let (head, file) = get_bytes(27280, path);
+            assert!(head.starts_with("HTTP/1.1 200") && head.contains(&format!("Content-Type: {kind}\r\n")), "{path}: {head}");
+            (head, file)
+        };
+        let text = |path: &str, kind: &str| String::from_utf8(file(path, kind).1).unwrap();
+        for path in ["/", "/index.html"] {
+            let policy = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; \
+                img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'\r\n";
+            let (head, _) = file(path, "text/html; charset=utf-8");
+            assert!(head.contains(policy), "{head}");
+        }
+        for (path, data) in [
+            ("/page/Onest-Regular.ttf", &include_bytes!("../assets/fonts/Onest-Regular.ttf")[..]),
+            ("/page/Onest-SemiBold.ttf", include_bytes!("../assets/fonts/Onest-SemiBold.ttf")),
+            ("/page/Onest-Bold.ttf", include_bytes!("../assets/fonts/Onest-Bold.ttf")),
+            ("/page/Unbounded-Bold.ttf", include_bytes!("../assets/fonts/Unbounded-Bold.ttf")),
+        ] {
+            assert!(file(path, "font/ttf").1 == data, "{path}");
+        }
+        for path in ["/page/", "/page/index.html", "/page/base", "/page/Onest-Regular", "/page/None.ttf", "/page/../base.css", "/page/waveform.css"] {
+            assert!(get(27280, path).starts_with("HTTP/1.1 404"), "{path}");
+        }
+
+        let page = text("/", "text/html; charset=utf-8");
+        let base = text("/page/base.css", "text/css; charset=utf-8");
+        let script = text("/page/overlay.js", "text/javascript; charset=utf-8");
+        for text in [&page, &base, &script].into_iter().map(String::as_str).chain(looks::BUILTIN.iter().map(|(_, _, css)| *css)) {
+            assert!(!text.contains("http://") && !text.contains("https://"), "{text}");
+        }
+        assert_eq!(page.matches("<script").count(), page.matches("<script src=\"/page/overlay.js\"").count());
+        let is_handler = |word: &str| word.to_ascii_lowercase().starts_with("on") && word.contains('=');
+        assert!(!page.split(|c: char| c.is_whitespace() || matches!(c, '<' | '"' | '\'')).any(is_handler), "{page}");
+        for part in PARTS {
+            assert_eq!(page.matches(&format!("class=\"{part}\"")).count(), 1, "{part}");
+        }
+        assert!(!script.contains("requestAnimationFrame") && !script.contains("innerHTML"));
+        assert_eq!(check::check(&base), Ok(()));
+        let duo = colors::Colors::of(crate::theme::read::DEFAULT_DUO).json();
+        for name in COLORS {
+            for name in [(*name).to_string(), format!("next-{name}")] {
+                let color = duo[name.trim_start_matches("next-")].as_str().unwrap();
+                assert!(base.contains(&format!("  --{name}: {color};\n")), "--{name}: {color}");
+            }
+        }
+    }
+
+    /// A cover for the scenes: a sun over waves.
+    fn drawn_cover(sky: [u8; 3], sun: [u8; 3], waves: [[u8; 3]; 2]) -> Vec<u8> {
+        let picture = image::RgbImage::from_fn(320, 320, |x, y| {
+            let [x, y] = [x, y].map(|at| at as f32 / 320.0);
+            let is_in_wave = |top: f32, length: f32| y > top + 0.03 * (x * length).sin();
+            image::Rgb(if is_in_wave(0.82, 18.0) {
+                sky
+            } else if is_in_wave(0.68, 14.0) {
+                waves[1]
+            } else if is_in_wave(0.54, 11.0) {
+                waves[0]
+            } else if (x - 0.66).hypot(y - 0.32) < 0.18 {
+                sun
+            } else {
+                sky
+            })
+        });
+        let mut file = Vec::new();
+        picture.write_to(&mut std::io::Cursor::new(&mut file), image::ImageFormat::Png).unwrap();
+        file
+    }
+
+    /// The page with invented songs, one scene on each port. An own theme can be tried in the folder it names.
+    #[test]
+    #[ignore = "serves until it is stopped"]
+    fn serves_scenes_to_look_at() {
+        let (address, _) = pictures(|path, _| match path {
+            "/lantern.png" => (200, drawn_cover([58, 17, 24], [255, 224, 174], [[226, 87, 47], [255, 154, 77]])),
+            "/tide.png" => (200, drawn_cover([11, 59, 65], [233, 247, 216], [[31, 122, 120], [63, 174, 157]])),
+            "/grey.png" => (200, drawn_cover([40; 3], [230; 3], [[110; 3], [170; 3]])),
+            _ => (404, Vec::new()),
+        });
+        let song = |id: u64, title: &str, artist: &str, cover: &str, duration: f64| Brief { artist: artist.into(), duration, title: title.into(), ..with_cover(id, &address, cover) };
+        let lanterns = || song(1, "Paper Lanterns", "The Harbour Lights", "lantern", 214.0);
+        let slow_tide = || song(2, "Slow Tide", "Mira Voss", "tide", 187.0);
+        let long = song(3, "Everything We Said Before the Lights Came Up (Live at Harbour Hall, Second Night)", "Mira Voss, The Harbour Lights, Nordkai, Ada Lindqvist", "tide", 4271.0);
+        let long_next = song(4, "Paper Lanterns, Reprise for Two Pianos and a Very Small Orchestra", "The Harbour Lights, Ada Lindqvist", "lantern", 200.0);
+        let japanese = song(5, "\u{591c}\u{306e}\u{6e2f}\u{3067}\u{5f85}\u{3063}\u{3066}\u{3044}\u{308b} \u{1f3ee} \u{6c34}\u{9762}\u{306b}\u{6620}\u{308b}\u{63d0}\u{706f}\u{306e}\u{3046}\u{305f}", "\u{0645}\u{0635}\u{0627}\u{0628}\u{064a}\u{062d} \u{0627}\u{0644}\u{0645}\u{064a}\u{0646}\u{0627}\u{0621} \u{1f30a}", "tide", 214.0);
+        let arabic = song(6, "\u{0623}\u{063a}\u{0646}\u{064a}\u{0629} \u{0627}\u{0644}\u{0628}\u{062d}\u{0631} \u{1f319}", "\u{6e2f}\u{306e}\u{706f}", "lantern", 200.0);
+        let cd = Quality { bits: Some(16), rate: Some(44_100) };
+        let high = Quality { bits: Some(24), rate: Some(96_000) };
+        let folder = std::env::temp_dir().join("oxytide-overlay-scenes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut servers = Vec::new();
+        for (port, (name, now, next, share, quality, has_wave)) in (27240..).zip([
+            ("usual", lanterns(), Some(slow_tide()), 0.38, high, true),
+            ("long", long, Some(long_next), 0.38, cd, true),
+            ("other letters", japanese, Some(arabic), 0.55, high, true),
+            ("no next song", lanterns(), None, 0.38, high, true),
+            ("no waveform", lanterns(), Some(slow_tide()), 0.7, high, false),
+            ("no audio values", lanterns(), Some(slow_tide()), 0.38, Quality::default(), true),
+            ("no cover", song(7, "Paper Lanterns", "The Harbour Lights", "none", 214.0), Some(song(8, "Slow Tide", "Mira Voss", "none", 187.0)), 0.38, high, true),
+            ("a grey cover", song(9, "\u{c5}ngstr\u{f6}m Ypsilon", "The Harbour Lights", "grey", 214.0), Some(slow_tide()), 0.38, high, true),
+            ("at the start", slow_tide(), Some(lanterns()), 0.0, high, true),
+            ("at the end", slow_tide(), Some(lanterns()), 1.0, high, true),
+        ]) {
+            let o = server_with(port, folder.clone());
+            let (id, place) = (now.id, now.duration * share);
+            o.set(Some(Song { now, next }), true, place, None, 1.0, quality);
+            if has_wave {
+                let loud = |part: usize| [30.0, 55.0, 90.0, 60.0, 95.0, 70.0, 40.0][part * 7 / WAVE_PARTS];
+                o.set_wave(id, || (0..WAVE_PARTS).map(|part| (loud(part) * (0.75 + 0.25 * (part as f32 * 2.3).sin() * (part as f32 * 0.7).cos())) as u8).collect());
+            }
+            println!("http://127.0.0.1:{port}/?theme=fill  {name}");
+            servers.push(o);
+        }
+        println!("own themes: {}", folder.display());
+        loop {
+            std::thread::park();
+        }
     }
 }
