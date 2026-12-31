@@ -576,6 +576,13 @@ impl Wave {
     }
 }
 
+/// The heights of a song of so many `seconds` in `parts` equal parts, 0 to 100, as the timeline draws them at rest.
+pub fn heights(envelope: &Envelope, seconds: f64, parts: usize) -> Vec<u8> {
+    let wave = Wave::new(Some(envelope));
+    let at = |part: usize| part as f64 * seconds / parts as f64;
+    (0..parts).map(|part| (wave.share(envelope, at(part), at(part + 1)).unwrap_or(0.0) * 100.0).round() as u8).collect()
+}
+
 /// The bars between two `x`, for one song.
 pub fn bars<'a>(
     span: &'a Span,

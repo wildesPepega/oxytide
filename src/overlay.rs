@@ -108,6 +108,10 @@ type Told = ((u64, u64, i32), serde_json::Value);
 /// Who asked for lyrics within this time wants those of the next song too.
 const LYRICS_WANTED_FOR: Duration = Duration::from_secs(10);
 
+/// Who asked for a waveform within this time wants that of the next song too.
+const WAVE_WANTED_FOR: Duration = Duration::from_secs(10);
+pub const WAVE_PARTS: usize = 240;
+
 /// Which parts of the server answer.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Features {
@@ -156,11 +160,19 @@ struct Shared {
     lyrics: Option<Told>,
     /// When somebody asked for lyrics last.
     lyrics_asked: Option<Instant>,
+    /// The waveform that was told last, and its song.
+    wave: Option<(u64, Vec<u8>)>,
+    /// When somebody asked for a waveform last.
+    wave_asked: Option<Instant>,
 }
 
 impl Shared {
     fn wants_lyrics(&self) -> bool {
         self.lyrics_asked.is_some_and(|at| at.elapsed() < LYRICS_WANTED_FOR)
+    }
+
+    fn wants_wave(&self) -> bool {
+        self.wave_asked.is_some_and(|at| at.elapsed() < WAVE_WANTED_FOR)
     }
 
     fn cover_urls(&self) -> [&str; 2] {
@@ -307,12 +319,34 @@ impl Overlay {
             s.lyrics = Some((key, new.json()));
         }
     }
+
+    /// Somebody asks for the waveform, which nothing else may load.
+    pub fn wants_wave(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.wants_wave())
+    }
+
+    /// `wave`: the heights of the [`WAVE_PARTS`] parts of the whole song, 0 to 100. Worked out only if the one of
+    /// this song was not told last.
+    pub fn set_wave(&self, song: u64, wave: impl FnOnce() -> Vec<u8>) {
+        let Ok(mut s) = self.shared.lock() else { return };
+        if s.wave.as_ref().is_none_or(|(told, _)| *told != song) {
+            s.wave = Some((song, wave()));
+        }
+    }
 }
 
 #[cfg(test)]
 impl Overlay {
     pub fn ask_for_lyrics(&self, ago: Duration) {
         self.shared.lock().unwrap().lyrics_asked = Instant::now().checked_sub(ago);
+    }
+
+    pub fn ask_for_wave(&self, ago: Duration) {
+        self.shared.lock().unwrap().wave_asked = Instant::now().checked_sub(ago);
+    }
+
+    pub fn told_wave(&self) -> Option<(u64, Vec<u8>)> {
+        self.shared.lock().unwrap().wave.clone()
     }
 
     pub fn is_fetching_covers(&self) -> bool {
@@ -430,6 +464,9 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
             }
             let mut told = snapshot(shared, true);
             told["theme"] = theme_address(shared, looks, query).into();
+            if query.split('&').any(|part| part == "wave=1") {
+                add_wave(shared, &mut told["track"]);
+            }
             respond(&mut stream, "200 OK", "application/json", &told.to_string(), cors)
         }
         "/api/now" => respond(&mut stream, "200 OK", "application/json", &snapshot(shared, false).to_string(), cors),
@@ -550,6 +587,21 @@ fn snapshot(shared: &Mutex<Shared>, for_page: bool) -> serde_json::Value {
         "next": song.next.as_ref().map(track),
         "quality": { "bits": s.quality.bits, "rate": s.quality.rate },
     })
+}
+
+/// Adds the waveform to the song `track` of an answer: `null` until it is there.
+fn add_wave(shared: &Mutex<Shared>, track: &mut serde_json::Value) {
+    let Ok(mut s) = shared.lock() else { return };
+    let was_wanted = s.wants_wave();
+    s.wave_asked = Some(Instant::now());
+    if track.is_object() {
+        let wave = s.wave.as_ref().filter(|(song, _)| track["id"] == *song);
+        track["wave"] = serde_json::json!(wave.map(|(_, wave)| wave));
+    }
+    drop(s);
+    if !was_wanted {
+        crate::wake::wake();
+    }
 }
 
 fn lyrics_answer(shared: &Mutex<Shared>) -> serde_json::Value {
@@ -948,6 +1000,58 @@ mod tests {
         for (seconds, wants) in [(0, true), (9, true), (11, false)] {
             o.ask_for_lyrics(Duration::from_secs(seconds));
             assert_eq!(o.wants_lyrics(), wants, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn the_wave_is_told_only_to_who_asks() {
+        let o = server(27270);
+        let wave = |query: &str| body(&get(27270, &format!("/overlay.json{query}")))["track"].get("wave").cloned();
+        assert!(body(&get(27270, "/overlay.json?wave=1"))["track"].is_null(), "nothing plays");
+        o.ask_for_wave(Duration::from_secs(11));
+        tell(&o, brief(1, "T"), Some(brief(2, "N")));
+        o.set_wave(1, || vec![7; WAVE_PARTS]);
+        for query in ["", "?wave", "?wave=", "?wave=0", "?wave=11", "?waves=1", "?theme=wave=1"] {
+            assert_eq!(wave(query), None, "{query}");
+        }
+        get(27270, "/api/now?wave=1");
+        assert!(!o.wants_wave());
+        for query in ["?wave=1", "?theme=waveform&wave=1"] {
+            o.ask_for_wave(Duration::from_secs(11));
+            assert_eq!(wave(query), Some(vec![7; WAVE_PARTS].into()), "{query}");
+            assert!(o.wants_wave(), "{query}");
+        }
+        let told = body(&get(27270, "/overlay.json?wave=1"));
+        assert!(told["next"].is_object() && told["next"].get("wave").is_none());
+        assert!(body(&get(27270, "/api/now?wave=1"))["track"].get("wave").is_none());
+
+        o.ask_for_wave(Duration::from_secs(11));
+        o.set_features(Features { page: false, api: true, any_origin: false });
+        assert!(get(27270, "/overlay.json?wave=1").contains("switched off") && !o.wants_wave());
+    }
+
+    #[test]
+    fn the_wave_of_another_song_is_not_told() {
+        let o = server(27271);
+        let wave = || body(&get(27271, "/overlay.json?wave=1"))["track"]["wave"].clone();
+        tell(&o, brief(1, "T"), Some(brief(2, "N")));
+        let told = body(&get(27271, "/overlay.json?wave=1"));
+        assert_eq!(told["track"].get("wave"), Some(&serde_json::Value::Null), "it is not there yet");
+        o.set_wave(1, || vec![7; WAVE_PARTS]);
+        assert_eq!(wave(), serde_json::json!(vec![7; WAVE_PARTS]));
+        tell(&o, brief(2, "N"), None);
+        assert_eq!(wave(), serde_json::Value::Null);
+        o.set_wave(2, || vec![9; WAVE_PARTS]);
+        assert_eq!(wave(), serde_json::json!(vec![9; WAVE_PARTS]));
+    }
+
+    #[test]
+    fn who_stops_asking_wants_no_wave() {
+        let o = Overlay::new(no_themes());
+        assert!(!o.wants_wave());
+        for (seconds, wants) in [(0, true), (9, true), (11, false)] {
+            o.ask_for_wave(Duration::from_secs(seconds));
+            assert_eq!(o.wants_wave(), wants, "{seconds}");
         }
     }
 

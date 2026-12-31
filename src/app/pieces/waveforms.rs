@@ -6,7 +6,8 @@ use crate::envelope::{Arrived, Besides, Whole, AHEAD, LONGEST};
 use crate::model::{StreamInfo, Track};
 use crate::nav::Nav;
 use crate::net::Cmd;
-use crate::timeline::Level;
+use crate::overlay::WAVE_PARTS;
+use crate::timeline::{self, Level};
 use crate::transition::TransitionMode;
 
 /// The song whose waveform is next.
@@ -20,7 +21,8 @@ struct Turn {
 
 impl App {
     /// Loads the waveforms that the timeline shows ahead of the music, one after the other, as long as somebody
-    /// can see them or a mix needs them, and playback does not need the connection. Once in each tick.
+    /// can see them, an overlay asks for them or a mix needs them, and playback does not need the connection. Once in
+    /// each tick.
     pub(in crate::app) fn load_waveforms(&mut self) {
         self.take_waveform();
         let current = self.current.as_ref().map(|song| song.id);
@@ -29,7 +31,8 @@ impl App {
         let arrived = self.waveforms.take_arrived();
         let is_mix = self.transition().mode == TransitionMode::Mix;
         let lacks_shapes = is_mix && self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.lacks_shape(song.id));
-        if !lacks_shapes && !self.is_waveform_needed() && self.songs_to_edit().next().is_none() {
+        let is_for_overlay = self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.is_for_overlay(song.id));
+        if !lacks_shapes && !is_for_overlay && !self.is_waveform_needed() && self.songs_to_edit().next().is_none() {
             self.waveforms.stop();
             return;
         }
@@ -102,6 +105,23 @@ impl App {
         self.is_drawn() && self.cfg.whole_waveform && self.shows_detail() && self.stage.scene.is_some()
     }
 
+    /// An overlay asks for it, and the settings allow it to load this song.
+    fn is_for_overlay(&self, song: u64) -> bool {
+        let is_for_overlay = self.overlay.wants_wave() && self.cfg.whole_waveform && (self.cfg.stream_quality != StreamQuality::Low || self.downloads.is_saved(song));
+        // nobody would answer there
+        #[cfg(debug_assertions)]
+        let is_for_overlay = is_for_overlay && !crate::demo::is_silent();
+        is_for_overlay
+    }
+
+    /// Right after the overlay was told what plays, and again once waveforms have arrived.
+    pub(in crate::app) fn tell_wave(&mut self) {
+        let Some(song) = self.current.as_ref().filter(|song| self.overlay.wants_wave() && self.envelopes.has_whole(song.id)) else { return };
+        if let Some(envelope) = self.envelopes.get(song.id) {
+            self.overlay.set_wave(song.id, || timeline::heights(envelope, song.duration.into(), WAVE_PARTS));
+        }
+    }
+
     fn may_fetch_waveforms(&self) -> bool {
         self.cfg.stream_quality != StreamQuality::Low || self.cfg.word_lyrics && self.is_waveform_needed()
     }
@@ -131,7 +151,7 @@ impl App {
 
     fn wants_waveform(&self, id: u64) -> bool {
         let is_needed = self.is_waveform_needed();
-        self.is_to_edit(id) || self.waveform_songs().any(|(song, plays_soon)| song.id == id && (is_needed || plays_soon && self.lacks_shape(id)))
+        self.is_to_edit(id) || self.waveform_songs().any(|(song, plays_soon)| song.id == id && (is_needed || plays_soon && (self.lacks_shape(id) || self.is_for_overlay(id))))
     }
 
     /// The songs that play after the current one.
@@ -185,7 +205,8 @@ impl App {
             let has_enough = self.envelopes.has_whole(song.id) || !self.shows_waveforms();
             let is_seen = has_enough && (!with_onsets || self.envelopes.has_whole(song.id) && self.waveforms.was_loaded_again(song.id));
             let lacks_shape = plays_soon && self.lacks_shape(song.id);
-            if is_seen && !lacks_shape || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
+            let is_for_overlay = plays_soon && !self.envelopes.has_whole(song.id) && self.is_for_overlay(song.id);
+            if is_seen && !lacks_shape && !is_for_overlay || !(seconds > 0.0 && seconds <= LONGEST) || !self.waveforms.may_try(song.id) {
                 continue;
             }
             let may_fetch = self.may_fetch_waveforms() && (!is_seen || self.cfg.stream_quality != StreamQuality::Low);
@@ -221,7 +242,7 @@ pub mod tests {
     use crate::app::SettingsTab;
     use crate::audio::{test_server, test_silent_server, test_wav, Audio, AudioEv, TEST_NOBODY};
     use crate::config::{RepeatMode, StreamQuality};
-    use crate::envelope::{Envelope, GIVE_WAY, LONGEST, REFUSED};
+    use crate::envelope::{value, Envelope, GIVE_WAY, LONGEST, REFUSED};
     use crate::manifest::Source;
     use crate::model::{StreamInfo, Track};
     use crate::net::{Cmd, Ev};
@@ -1223,6 +1244,204 @@ pub mod tests {
         (0..200).for_each(|_| drop(test.frame(vec![])));
         let (high, flat) = ahead(&mut test);
         assert!(high > 20 && flat == 0, "{high} {flat}");
+    }
+
+    /// As `listening`, with the detail view closed.
+    fn unseen() -> TestApp {
+        let (mut test, _) = listening();
+        test.app.now_open = false;
+        (0..5).for_each(|_| drop(test.frame(vec![])));
+        test
+    }
+
+    /// An overlay with a waveform asks, again and again.
+    fn pass_asked(test: &mut TestApp, seconds: f64) {
+        test.app.overlay.ask_for_wave(Duration::ZERO);
+        pass(test, seconds);
+    }
+
+    #[test]
+    fn an_overlay_that_asks_gets_the_waveforms_of_this_song_and_the_next() {
+        let mut test = unseen();
+        let (url, _) = served();
+        pass_asked(&mut test, 1.9);
+        assert!(asked(&mut test).is_empty(), "the song has just begun");
+        pass_asked(&mut test, 0.2);
+        for id in [2, 3] {
+            assert_eq!(asked(&mut test), [id]);
+            answer(&mut test, id, &url);
+            until_idle(&mut test);
+            assert_eq!(test.app.overlay.told_wave().map(|(song, wave)| (song, wave.len())), Some((2, 240)), "in the tick that took it");
+        }
+        pass_asked(&mut test, 100.0);
+        assert!(asked(&mut test).is_empty());
+        assert_eq!(known(&test), [2, 3]);
+    }
+
+    #[test]
+    fn the_same_with_the_window_hidden() {
+        let (mut test, _) = listening();
+        test.app.playing = false;
+        test.app.stage.view.wish(Wish::Level(Level::Queue));
+        (0..400).for_each(|_| drop(test.frame(vec![])));
+        for id in [1, 4] {
+            test.app.downloads.save(&short(id), &wav());
+        }
+        test.app.window_hidden = true;
+        assert!(test.app.waveform_songs().any(|(_, plays_soon)| !plays_soon), "the row is still there");
+        let (url, _) = served();
+        pass_asked(&mut test, 2.1);
+        for id in [2, 3] {
+            assert_eq!(asked(&mut test), [id]);
+            answer(&mut test, id, &url);
+            until_idle(&mut test);
+        }
+        pass_asked(&mut test, 100.0);
+        assert_eq!(known(&test), [2, 3], "nobody sees the row");
+
+        let mut test = unseen();
+        test.reopen(|test| {
+            test.app.waveforms.clock += Duration::from_secs(3);
+            test.app.overlay.ask_for_wave(Duration::ZERO);
+            test.app.tick();
+            assert_eq!(asked(test), [2], "without a window");
+        });
+    }
+
+    #[test]
+    fn nobody_asks_nothing_is_loaded() {
+        let mut test = unseen();
+        test.app.overlay.ask_for_wave(Duration::from_secs(11));
+        pass(&mut test, 10.0);
+        assert!(asked(&mut test).is_empty());
+        pass_asked(&mut test, 0.0);
+        endless(&mut test, 2);
+        test.app.overlay.ask_for_wave(Duration::from_secs(9));
+        pass(&mut test, 0.0);
+        assert_eq!(test.app.waveforms.loads(), Some(2));
+        test.app.overlay.ask_for_wave(Duration::from_secs(11));
+        pass(&mut test, 0.0);
+        assert_eq!(test.app.waveforms.loads(), None);
+    }
+
+    #[test]
+    fn the_overlay_loads_nothing_with_the_setting_off() {
+        let mut test = unseen();
+        test.app.cfg.whole_waveform = false;
+        for id in [2, 3] {
+            test.app.downloads.save(&short(id), &wav());
+        }
+        pass_asked(&mut test, 10.0);
+        assert!(asked(&mut test).is_empty() && test.app.waveforms.loads().is_none());
+        test.app.cfg.whole_waveform = true;
+        pass_asked(&mut test, 0.0);
+        assert_eq!(test.app.waveforms.loads(), Some(2));
+        test.app.cfg.whole_waveform = false;
+        pass_asked(&mut test, 0.0);
+        assert_eq!(test.app.waveforms.loads(), None);
+    }
+
+    #[test]
+    fn with_data_saver_the_overlay_gets_only_downloaded_songs() {
+        for word_lyrics in [false, true] {
+            let mut test = unseen();
+            (test.app.cfg.stream_quality, test.app.cfg.word_lyrics) = (StreamQuality::Low, word_lyrics);
+            test.app.downloads.save(&short(3), &wav());
+            pass_asked(&mut test, 2.1);
+            assert_eq!([2, 3].map(|id| test.app.is_for_overlay(id)), [false, true], "{word_lyrics}");
+            assert_eq!(test.app.waveforms.loads(), Some(3), "{word_lyrics}");
+            until_idle(&mut test);
+            pass_asked(&mut test, 10.0);
+            assert!(asked(&mut test).is_empty() && test.app.waveforms.loads().is_none(), "{word_lyrics}");
+            assert_eq!(known(&test), [3], "{word_lyrics}");
+        }
+
+        // somebody reads the lyrics, but these songs have none to check
+        let mut test = unseen();
+        (test.app.cfg.stream_quality, test.app.cfg.word_lyrics, test.app.cfg.word_lyrics_off) = (StreamQuality::Low, true, vec![2, 3]);
+        test.app.overlay.ask_for_lyrics(Duration::ZERO);
+        pass_asked(&mut test, 2.1);
+        assert!(test.app.may_fetch_waveforms() && asked(&mut test).is_empty());
+
+        // Data saver comes on while a song is fetched
+        let mut test = unseen();
+        pass_asked(&mut test, 2.1);
+        endless(&mut test, 2);
+        test.app.cfg.stream_quality = StreamQuality::Low;
+        pass_asked(&mut test, 0.0);
+        assert_eq!(test.app.waveforms.loads(), None);
+    }
+
+    #[test]
+    fn lyrics_still_load_with_data_saver_beside_an_overlay() {
+        let mut test = unseen();
+        (test.app.cfg.stream_quality, test.app.cfg.word_lyrics) = (StreamQuality::Low, true);
+        test.app.overlay.ask_for_lyrics(Duration::ZERO);
+        pass_asked(&mut test, 2.1);
+        endless(&mut test, 2);
+        test.app.overlay.ask_for_lyrics(Duration::from_secs(11));
+        pass_asked(&mut test, 0.0);
+        assert_eq!(test.app.waveforms.loads(), None, "the overlay alone may not fetch it");
+        pass_asked(&mut test, 10.0);
+        assert!(asked(&mut test).is_empty() && test.app.waveforms.loads().is_none());
+    }
+
+    #[test]
+    fn an_overlay_does_not_get_past_the_other_rules() {
+        type Change = (&'static str, fn(&mut TestApp));
+        let ways: [Change; 3] = [("offline", |test| test.app.offline = true), ("another device plays", |test| test.app.is_elsewhere = true), ("playback is not ahead", |test| test.app.fed = false)];
+        for (what, change) in ways {
+            let mut test = unseen();
+            change(&mut test);
+            pass_asked(&mut test, 10.0);
+            assert!(asked(&mut test).is_empty() && test.app.waveforms.loads().is_none(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_waveform_that_is_there_is_told_in_any_case() {
+        let mut test = unseen();
+        (test.app.cfg.stream_quality, test.app.cfg.whole_waveform) = (StreamQuality::Low, false);
+        let half = LENGTH as usize * 50;
+        test.app.envelopes.set_whole(2, Envelope::whole([vec![value(0.4); half], vec![value(0.1); half]].concat()).unwrap());
+        pass(&mut test, 0.0);
+        assert_eq!(test.app.overlay.told_wave(), None, "nobody asks");
+        pass_asked(&mut test, 0.0);
+        let (song, wave) = test.app.overlay.told_wave().unwrap();
+        assert_eq!((song, wave.len()), (2, 240));
+        assert!(wave[..119].iter().all(|height| *height == 100), "{wave:?}");
+        assert!(wave[121..].iter().all(|height| (24..=26).contains(height)), "{wave:?}");
+
+        // what was heard is not the whole song
+        test.app.envelopes.put(3, 0.0, &[200; 100]);
+        for (id, told) in [(3, 2), (4, 4)] {
+            if id == 4 {
+                know(&mut test, 4);
+            }
+            play(&mut test, id);
+            test.app.current = Some(short(id));
+            pass_asked(&mut test, 0.0);
+            assert_eq!(test.app.overlay.told_wave().unwrap().0, told);
+        }
+    }
+
+    #[test]
+    fn a_waveform_is_worked_out_once() {
+        let mut test = unseen();
+        for id in [2, 3] {
+            know(&mut test, id);
+        }
+        pass_asked(&mut test, 3.0);
+        let told = test.app.overlay.told_wave();
+        assert_eq!(told.as_ref().unwrap().0, 2);
+        test.app.overlay.set_wave(2, || panic!("it was told"));
+        let before = allocations();
+        for _ in 0..100 {
+            test.app.load_waveforms();
+            test.app.tell_wave();
+        }
+        assert_eq!(allocations() - before, 0);
+        assert_eq!(test.app.overlay.told_wave(), told);
     }
 
     #[test]

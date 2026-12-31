@@ -3459,6 +3459,7 @@ impl App {
         let signal = self.now_signal.as_ref().filter(|signal| self.current.as_ref().is_some_and(|song| song.id == signal.song));
         let quality = signal.map_or_default(|signal| crate::overlay::Quality { bits: signal.bits, rate: Some(signal.rate) });
         self.overlay.set(song, self.playing && !self.finished, place, self.runs().then_some(self.frame_at), speed, quality);
+        self.tell_wave();
     }
 
     fn overlay_song(&self) -> Option<crate::overlay::Song> {
@@ -3819,6 +3820,7 @@ impl App {
             self.quit();
         }
         self.load_waveforms();
+        self.tell_wave();
         self.plan_transition();
         self.tell_if_not_written();
         self.choose_lyrics();
