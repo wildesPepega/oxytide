@@ -25,6 +25,8 @@ const PAGE: &str = include_str!("overlay/page/index.html");
 /// No code but its own, and no other address.
 const PAGE_POLICY: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'\r\n";
+/// Another website could find out what plays by trying which covers load.
+const ONLY_FOR_THE_PAGE: &str = "Cross-Origin-Resource-Policy: same-origin\r\n";
 
 /// One track as the API describes it.
 #[derive(Clone, Default, PartialEq)]
@@ -345,7 +347,7 @@ impl Overlay {
         }
     }
 
-    /// Somebody asks for the waveform, which nothing else may load.
+    /// An overlay asks for the waveform of the song that plays, and so wants that of the next one too.
     pub fn wants_wave(&self) -> bool {
         self.shared.lock().is_ok_and(|s| s.wants_wave())
     }
@@ -453,7 +455,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if method != "GET" && method != "HEAD" {
-        return respond(&mut stream, "405 Method Not Allowed", "text/plain", "", None);
+        return respond(&mut stream, "405 Method Not Allowed", "text/plain", None, "", "");
     }
     let features = shared.lock().map_or_default(|s| s.features);
     let header = |name: &str| {
@@ -464,7 +466,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
     };
     // a name that is not an address could point at us through someone else's DNS (rebinding)
     let Some(host) = header("Host").filter(|h| host_allowed(h)) else {
-        return respond(&mut stream, "421 Misdirected Request", "text/plain", "use the address, not a name", None);
+        return respond(&mut stream, "421 Misdirected Request", "text/plain", None, "", "use the address, not a name");
     };
     let origin = header("Origin");
     let cors = match origin.as_deref() {
@@ -472,20 +474,22 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
         Some(o) if features.any_origin => Some(o.to_string()),
         Some("null") => Some("null".to_string()),
         Some(o) if o.strip_prefix("http://") == Some(host.as_str()) => Some(o.to_string()),
-        Some(_) => return respond(&mut stream, "403 Forbidden", "application/json", r#"{"error":"other websites may not read this (see Oxytide's settings)"}"#, None),
+        Some(_) => return respond(&mut stream, "403 Forbidden", "application/json", None, "", r#"{"error":"other websites may not read this (see Oxytide's settings)"}"#),
     };
     let cors = cors.as_deref();
+    let is_for_the_page = path == "/overlay.json" || path.starts_with("/page/") || path.starts_with("/theme/");
+    let more = if is_for_the_page && !features.any_origin { ONLY_FOR_THE_PAGE } else { "" };
     let allowed = match path {
-        "/" | "/index.html" | "/overlay.json" => features.page,
-        p if p.starts_with("/page/") || p.starts_with("/theme/") => features.page,
+        "/" | "/index.html" => features.page,
+        _ if is_for_the_page => features.page,
         p if p.starts_with("/api/") => features.api,
         _ => true,
     };
     if !allowed {
-        return respond(&mut stream, "404 Not Found", "application/json", r#"{"error":"switched off in Oxytide's settings"}"#, cors);
+        return respond(&mut stream, "404 Not Found", "application/json", cors, more, r#"{"error":"switched off in Oxytide's settings"}"#);
     }
     match path {
-        "/" | "/index.html" => respond_with(&mut stream, "200 OK", "text/html; charset=utf-8", cors, PAGE_POLICY, PAGE.as_bytes()),
+        "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", cors, PAGE_POLICY, PAGE),
         "/overlay.json" => {
             if let Ok(mut s) = shared.lock() {
                 s.page_asked = Some(Instant::now());
@@ -496,24 +500,24 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
             if query.split('&').any(|part| part == "wave=1") {
                 add_wave(shared, &mut told["track"]);
             }
-            respond(&mut stream, "200 OK", "application/json", &told.to_string(), cors)
+            respond(&mut stream, "200 OK", "application/json", cors, more, &told.to_string())
         }
-        "/api/now" => respond(&mut stream, "200 OK", "application/json", &snapshot(shared, false).to_string(), cors),
+        "/api/now" => respond(&mut stream, "200 OK", "application/json", cors, more, &snapshot(shared, false).to_string()),
         "/api/lyrics" => {
             let body = lyrics_answer(shared).to_string();
-            respond(&mut stream, "200 OK", "application/json", &body, cors)
+            respond(&mut stream, "200 OK", "application/json", cors, more, &body)
         }
-        "/api/cover" => respond_cover(&mut stream, shared, None, cors),
+        "/api/cover" => respond_cover(&mut stream, shared, None, cors, more),
         p => {
             if let Some(song) = p.strip_prefix("/page/cover/").and_then(|id| id.parse().ok()) {
-                return respond_cover(&mut stream, shared, Some(song), cors);
+                return respond_cover(&mut stream, shared, Some(song), cors, more);
             }
             if let Some((kind, file)) = p.strip_prefix("/page/").and_then(page_file) {
-                return respond_bytes(&mut stream, "200 OK", kind, cors, file);
+                return respond_bytes(&mut stream, "200 OK", kind, cors, more, file);
             }
             match p.strip_prefix("/theme/").map(unversioned).and_then(decode).and_then(|name| theme_file(looks, &name)) {
-                Some((kind, file)) => respond_bytes(&mut stream, "200 OK", kind, cors, &file),
-                None => respond(&mut stream, "404 Not Found", "text/plain", "not found", cors),
+                Some((kind, file)) => respond_bytes(&mut stream, "200 OK", kind, cors, more, &file),
+                None => respond(&mut stream, "404 Not Found", "text/plain", cors, more, "not found"),
             }
         }
     }
@@ -569,7 +573,7 @@ fn decode(text: &str) -> Option<String> {
 }
 
 /// The cover of the current song, or of the one of the current and the next with the id `song`.
-fn respond_cover(stream: &mut TcpStream, shared: &Mutex<Shared>, song: Option<u64>, cors: Option<&str>) -> std::io::Result<()> {
+fn respond_cover(stream: &mut TcpStream, shared: &Mutex<Shared>, song: Option<u64>, cors: Option<&str>, more: &str) -> std::io::Result<()> {
     let cover = shared.lock().ok().and_then(|s| {
         let told = s.song.as_ref()?;
         let of = [Some(&told.now), told.next.as_ref()].into_iter().flatten().find(|of| song.is_none_or(|id| of.id == id))?;
@@ -578,9 +582,9 @@ fn respond_cover(stream: &mut TcpStream, shared: &Mutex<Shared>, song: Option<u6
     match cover {
         Some(cover) => {
             let kind = if cover.bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" } else { "image/jpeg" };
-            respond_bytes(stream, "200 OK", kind, cors, &cover.bytes)
+            respond_bytes(stream, "200 OK", kind, cors, more, &cover.bytes)
         }
-        None => respond(stream, "404 Not Found", "application/json", r#"{"error":"no cover"}"#, cors),
+        None => respond(stream, "404 Not Found", "application/json", cors, more, r#"{"error":"no cover"}"#),
     }
 }
 
@@ -684,17 +688,13 @@ fn lyrics_answer(shared: &Mutex<Shared>) -> serde_json::Value {
     answer
 }
 
-fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str, cors: Option<&str>) -> std::io::Result<()> {
-    respond_bytes(stream, status, kind, cors, body.as_bytes())
+fn respond(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, more: &str, body: &str) -> std::io::Result<()> {
+    respond_bytes(stream, status, kind, cors, more, body.as_bytes())
 }
 
-/// `cors`: the origin that may read the answer (none: only pages from this server, OBS and tools).
-fn respond_bytes(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, body: &[u8]) -> std::io::Result<()> {
-    respond_with(stream, status, kind, cors, "", body)
-}
-
-/// `more`: further lines of the head.
-fn respond_with(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, more: &str, body: &[u8]) -> std::io::Result<()> {
+/// `cors`: the origin that may read the answer (none: only pages from this server, OBS and tools). `more`: further
+/// lines of the head.
+fn respond_bytes(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, more: &str, body: &[u8]) -> std::io::Result<()> {
     // the origin came from the request: keep it to one header line
     let cors = cors
         .filter(|o| o.bytes().all(|b| b.is_ascii_graphic())).map_or_else(|| "Vary: Origin\r\n".to_string(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"));
@@ -1055,6 +1055,40 @@ mod tests {
         let elsewhere = address.replace("127.0.0.1", "localhost");
         assert!(fetch_cover(&format!("{elsewhere}/red.png"), |_| None).is_none());
         assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn other_websites_cannot_embed_what_belongs_to_the_page() {
+        const ONLY_HERE: &str = "\r\nCross-Origin-Resource-Policy: same-origin\r\n";
+        let (address, _) = pictures(red_and_blue);
+        let folder = Folder::new("overlay-embed", &[("mine.css", RED_CARD), ("p.png", "p")]);
+        let o = server_with(27295, folder.0.clone());
+        tell(&o, with_cover(1, &address, "red"), None);
+        until(|| !o.is_fetching_covers());
+        // what is not there has to look the same from outside
+        let of_the_page = [
+            "/overlay.json", "/overlay.json?wave=1", "/page/base.css", "/page/overlay.js", "/page/Onest-Regular.ttf", "/page/cover/1", "/page/cover/9", "/page/none",
+            "/theme/builtin:waveform.css", "/theme/1/mine.css", "/theme/1/p.png", "/theme/none.png", "/theme/",
+        ];
+        let api = ["/api/now", "/api/lyrics", "/api/cover", "/api/none"];
+        let head = |path: &str| format!("{}\r\n", get_bytes(27295, path).0);
+        for has_page in [true, false] {
+            o.set_features(Features { page: has_page, api: true, any_origin: false });
+            for path in of_the_page {
+                assert!(head(path).contains(ONLY_HERE), "{path}: {}", head(path));
+            }
+            for path in api {
+                assert!(!head(path).contains("Cross-Origin"), "{path}: {}", head(path));
+            }
+        }
+        assert_eq!(
+            head("/api/cover"),
+            format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nVary: Origin\r\nConnection: close\r\n", png(RED).len())
+        );
+        o.set_features(Features { page: true, api: true, any_origin: true });
+        for path in of_the_page.into_iter().chain(api) {
+            assert!(!head(path).contains("Cross-Origin"), "{path}: {}", head(path));
+        }
     }
 
     #[test]

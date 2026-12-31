@@ -1072,7 +1072,7 @@ impl App {
         section(ui, "How to use it", |ui| {
             note(ui, "Overlay: add the address as a browser source (OBS: Browser, width and height of your canvas). Options in the address: ?theme=fill for another look (also the name of your own file without .css), ?scale=1.5 for a bigger card, ?bar=0 without progress bar, ?hide=30 hides the card after 30 seconds.");
             ui.add_space(8.0);
-            note(ui, "API, read-only: GET /api/now returns {playing, position, duration, progress, track, next} (each track with id, title, artist, artists, album, duration, cover, url); GET /api/cover returns the current cover picture.");
+            note(ui, "API, read-only: GET /api/now returns {playing, position, duration, progress, track, next, quality} (each track with id, title, artist, artists, album, duration, cover, url); GET /api/cover returns the current cover picture.");
         });
     }
 

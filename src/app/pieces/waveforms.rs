@@ -31,7 +31,7 @@ impl App {
         let arrived = self.waveforms.take_arrived();
         let is_mix = self.transition().mode == TransitionMode::Mix;
         let lacks_shapes = is_mix && self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.lacks_shape(song.id));
-        let is_for_overlay = self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.is_for_overlay(song.id));
+        let is_for_overlay = self.overlay.wants_wave() && self.waveform_songs().any(|(song, plays_soon)| plays_soon && self.is_for_overlay(song.id));
         if !lacks_shapes && !is_for_overlay && !self.is_waveform_needed() && self.songs_to_edit().next().is_none() {
             self.waveforms.stop();
             return;
@@ -1395,6 +1395,30 @@ pub mod tests {
             change(&mut test);
             pass_asked(&mut test, 10.0);
             assert!(asked(&mut test).is_empty() && test.app.waveforms.loads().is_none(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_and_a_length_that_does_not_fit_count_for_the_overlay_too() {
+        let mut test = unseen();
+        pass_asked(&mut test, 2.1);
+        assert_eq!(asked(&mut test), [2]);
+        fail(&mut test, 2, true, false);
+        pass_asked(&mut test, REFUSED.as_secs_f64() - 1.0);
+        assert!(asked(&mut test).is_empty());
+        pass_asked(&mut test, 1.0);
+        assert_eq!(asked(&mut test), [3], "not the song that was refused");
+        pass_asked(&mut test, 10.0);
+        assert!(asked(&mut test).is_empty());
+        test.app.downloads.save(&short(2), &wav());
+        pass_asked(&mut test, 0.0);
+        assert_eq!(test.app.waveforms.loads(), Some(2), "from disk");
+
+        for (duration, is_loaded) in [(0, false), (LONGEST as u32 + 1, false), (LONGEST as u32, true)] {
+            let mut test = unseen();
+            test.app.current = Some(Track { duration, ..song(2) });
+            pass_asked(&mut test, 2.1);
+            assert_eq!(asked(&mut test), [if is_loaded { 2 } else { 3 }], "{duration} s");
         }
     }
 

@@ -452,6 +452,13 @@ mod tests {
     }
 
     #[test]
+    fn the_help_names_all_that_the_api_tells() {
+        let (mut test, _folder) = settings::<&str>("overlay-look-help", &[], "");
+        let page = scrolled_through(&mut test);
+        assert!(page.iter().any(|drawn| drawn.contains("{playing, position, duration, progress, track, next, quality}")));
+    }
+
+    #[test]
     fn the_section_fits_into_a_small_window() {
         let own: Vec<String> = (0..30).map(|i| format!("a-theme-with-a-very-long-file-name-{i:02}.css")).collect();
         let mut files: Vec<(&str, &str)> = own.iter().map(|name| (name.as_str(), RED)).collect();
