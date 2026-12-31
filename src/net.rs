@@ -1614,6 +1614,7 @@ async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed
         Err(e) => {
             send_error(ev, &e);
             let _ = ev.send(Ev::HomeFailed);
+            let _ = ev.send(Ev::SavedUnknown);
         }
     }
 }
@@ -2104,7 +2105,7 @@ mod lyrics_tests {
         };
         assert!(matches!(&told(500, Cmd::LoadHome)[..], [Ev::HomeFailed]));
         assert!(matches!(&told(200, Cmd::LoadHome)[..], [Ev::Home(sections)] if sections.is_empty()));
-        assert!(matches!(&told(500, Cmd::LoadUser)[..], [Ev::Error(_), Ev::HomeFailed]), "without a session nobody asks for Home");
+        assert!(matches!(&told(500, Cmd::LoadUser)[..], [Ev::Error(_), Ev::HomeFailed, Ev::SavedUnknown]), "without a session nobody asks for Home or what is saved");
     }
 
     #[test]

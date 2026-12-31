@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 
-use super::{App, LIKED_UUID};
+use super::refresh::SAVED;
+use super::{App, HomeLoad, LIKED_UUID};
 use crate::model::{Artist, Playlist, Saved, SavedKind};
 use crate::net::Cmd;
 
@@ -80,7 +81,12 @@ impl App {
 
     /// What was known at the end of the last session.
     pub(super) fn read_saved(&mut self) {
-        self.saved = SavedKind::ALL.into_iter().filter_map(|kind| crate::cache::read::<Vec<Saved>>(kind.cache_name())).flatten().collect();
+        self.saved.clear();
+        for kind in SavedKind::ALL {
+            let Some(kept) = crate::cache::read::<Vec<Saved>>(kind.cache_name()) else { continue };
+            self.kind_known(kind);
+            self.saved.extend(kept);
+        }
         self.settle_saved();
     }
 
@@ -92,8 +98,31 @@ impl App {
         for (kind, all) in kinds {
             self.saved.retain(|saved| SavedKind::of(&saved.list.uuid) != kind);
             self.saved.extend(all);
+            self.kind_known(kind);
         }
         self.settle_saved();
+    }
+
+    fn kind_known(&mut self, kind: SavedKind) {
+        if kind == SavedKind::Artist {
+            self.artists_load = HomeLoad::Done;
+        }
+    }
+
+    pub(super) fn artists_failed(&mut self) {
+        if self.artists_load != HomeLoad::Done {
+            self.artists_load = HomeLoad::Failed;
+        }
+    }
+
+    /// Why no artists are there.
+    pub(super) fn artists_state(&self) -> HomeLoad {
+        match self.artists_load {
+            HomeLoad::Done => HomeLoad::Done,
+            _ if self.offline => HomeLoad::Failed,
+            _ if self.refresh.is_awaited(SAVED) => HomeLoad::Waiting,
+            load => load,
+        }
     }
 
     /// Puts the lists in order, the artists by name behind the others, each once, without those that turn out to be the

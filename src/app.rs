@@ -128,7 +128,7 @@ enum SearchTab {
     Playlists,
 }
 
-/// How the last request for the page Home went. What is known of it stays, whatever this says.
+/// How the last request for the page Home went, or that for the artists followed. What is known stays, whatever this says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum HomeLoad {
     #[default]
@@ -411,6 +411,8 @@ pub struct App {
     link_rx: std::sync::mpsc::Receiver<String>,
     home: Vec<(String, Vec<Playlist>)>,
     home_load: HomeLoad,
+    /// `Done` as soon as they are known, also if a later request fails.
+    artists_load: HomeLoad,
     radio_for: Option<u64>,
     /// The open list shows only the songs with these words, in this order.
     list_filter: String,
@@ -857,6 +859,7 @@ impl App {
             link_rx,
             home: Vec::new(),
             home_load: HomeLoad::default(),
+            artists_load: HomeLoad::default(),
             radio_for: None,
             list_filter: String::new(),
             list_order: ListOrder::default(),
@@ -1266,7 +1269,10 @@ impl App {
                         self.saved_arrived(kinds);
                     }
                 }
-                Ev::SavedUnknown => self.refresh.saved_unknown(),
+                Ev::SavedUnknown => {
+                    self.refresh.saved_unknown();
+                    self.artists_failed();
+                }
                 Ev::LikedUnknown => self.refresh.forget_stamp(),
                 Ev::LikeFailed { track_id, liked, number } => self.like_failed(track_id, liked, number),
                 Ev::Removed { uuid, title, entries, number } => {
@@ -1284,6 +1290,9 @@ impl App {
                 Ev::PlaylistsChanged => self.check_playlists(Instant::now()),
                 Ev::Deleted { uuid } => self.forget_playlist(&uuid),
                 Ev::CheckFailed { what, is_refused } => {
+                    if what == refresh::SAVED {
+                        self.artists_failed();
+                    }
                     if self.refresh.check_failed(&what, is_refused) {
                         if what == refresh::PLAYLISTS {
                             self.ask_again_for_playlists();
@@ -3913,7 +3922,7 @@ impl App {
         self.mixing.forget();
         crate::cache::clear();
         self.home.clear();
-        self.home_load = HomeLoad::Waiting;
+        (self.home_load, self.artists_load) = (HomeLoad::Waiting, HomeLoad::Waiting);
         self.liked_ids.clear();
         self.like_changes.clear();
         self.liked_count = None;

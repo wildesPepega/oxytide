@@ -40,6 +40,11 @@ const REST_SECONDS: f64 = 0.1;
 /// What two edges can differ by and still be the same one.
 const HAIR: f32 = 0.5;
 
+/// While they load, without a connection, after a failure, and if there are none.
+const MIXES_NOTES: [&str; 4] = ["Loading mixes…", "Mixes need a connection.", "The mixes could not be loaded.", "No mixes yet. TIDAL makes them from what you listen to."];
+const ARTISTS_NOTES: [&str; 4] =
+    ["Loading artists…", "Artists need a connection.", "The artists could not be loaded.", "You do not follow any artists yet. Open the page of an artist and press Follow."];
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub(in crate::app) enum WallKind {
     #[default]
@@ -527,14 +532,9 @@ impl App {
             }
             match kind {
                 WallKind::Playlists => self.wall_note(ui, only_downloads, all.is_empty()),
-                WallKind::Mixes if all.is_empty() => asks_again = self.mixes_note(ui),
+                WallKind::Mixes if all.is_empty() => asks_again = self.load_note(ui, self.home_load, MIXES_NOTES),
                 WallKind::Mixes => {}
-                WallKind::Artists if all.is_empty() => {
-                    ui.horizontal_wrapped(|ui| {
-                        let how = "You do not follow any artists yet. Open the page of an artist and press Follow.";
-                        ui.label(RichText::new(how).color(look().text_dim));
-                    });
-                }
+                WallKind::Artists if all.is_empty() => asks_again = self.load_note(ui, self.artists_state(), ARTISTS_NOTES),
                 WallKind::Artists => {}
             }
         });
@@ -547,7 +547,9 @@ impl App {
         if let Some((playlist, action)) = chosen {
             self.apply_pl_action(playlist, action);
         }
-        if asks_again && self.net.send(Cmd::LoadHome) {
+        if asks_again && kind == WallKind::Artists {
+            self.ask_again_for_saved();
+        } else if asks_again && self.net.send(Cmd::LoadHome) {
             self.home_load = HomeLoad::Waiting;
         }
     }
@@ -576,21 +578,21 @@ impl App {
         });
     }
 
-    /// Why there are no mixes. Answers whether to ask for them again.
-    fn mixes_note(&self, ui: &mut Ui) -> bool {
-        let note = match self.home_load {
-            HomeLoad::Waiting => "Loading mixes…",
-            HomeLoad::Failed if self.offline => "Mixes need a connection.",
-            HomeLoad::Failed => "The mixes could not be loaded.",
-            HomeLoad::Done => "No mixes yet. TIDAL makes them from what you listen to.",
+    /// Why nothing is there. Answers whether to ask for it again.
+    fn load_note(&self, ui: &mut Ui, load: HomeLoad, [waits, needs_connection, failed, is_empty]: [&str; 4]) -> bool {
+        let note = match load {
+            HomeLoad::Waiting => waits,
+            HomeLoad::Failed if self.offline => needs_connection,
+            HomeLoad::Failed => failed,
+            HomeLoad::Done => is_empty,
         };
         ui.horizontal_wrapped(|ui| {
-            if self.home_load == HomeLoad::Waiting {
+            if load == HomeLoad::Waiting {
                 ui::spinner(ui);
             }
             ui.label(RichText::new(note).color(look().text_dim));
         });
-        if self.home_load != HomeLoad::Failed || self.offline {
+        if load != HomeLoad::Failed || self.offline {
             return false;
         }
         ui.add_space(BUTTON_GAP);
@@ -694,7 +696,7 @@ mod tests {
     use crate::app::{Dialog, HomeLoad, Loc, PlAction, TrackAction, View as Page, LIKED_UUID, SEARCH_HINTS};
     use crate::demo::home_sections;
     use crate::download::store::Collection;
-    use crate::model::{Artist, Playlist, Saved};
+    use crate::model::{Artist, Playlist, Saved, SavedKind};
     use crate::net::{Cmd, Ev};
     use crate::theme::read::read;
     use crate::ui::icons;
@@ -2203,18 +2205,88 @@ mod tests {
         assert_eq!((test.app.view == Page::Artist, test.app.current_artist, test.app.wall.is_open), (true, Some(7), false));
     }
 
-    #[test]
-    fn an_empty_wall_says_how() {
-        const HOW: &str = "You do not follow any artists yet. Open the page of an artist and press Follow.";
+    const ARTIST_NOTES: [&str; 4] =
+        ["Loading artists…", "Artists need a connection.", "The artists could not be loaded.", "You do not follow any artists yet. Open the page of an artist and press Follow."];
+
+    /// Which of the notes stands on the wall.
+    #[track_caller]
+    fn artist_note(test: &mut TestApp) -> Option<usize> {
+        let drawn = settled(test);
+        let there: Vec<usize> = (0..ARTIST_NOTES.len()).filter(|i| drawn.contains(ARTIST_NOTES[*i])).collect();
+        assert!(there.len() <= 1 && drawn.contains("Try again") == (there == [2]), "{there:?}");
+        there.first().copied()
+    }
+
+    fn with_open_artists() -> TestApp {
         let mut test = flood(WINDOW);
+        test.app.offline_probe = std::time::Instant::now() + std::time::Duration::from_secs(600);
         in_nav::choose(&mut test, "Artists");
-        for is_offline in [false, true] {
-            test.app.offline = is_offline;
-            let drawn = settled(&mut test);
-            assert!(drawn.contains(HOW) && !drawn.contains("playlists yet") && !drawn.contains("downloaded"), "{is_offline}");
+        test
+    }
+
+    #[test]
+    fn the_wall_of_artists_says_why_it_is_empty() {
+        let none_of = |kinds: &[SavedKind]| Ev::Saved(kinds.iter().map(|kind| (*kind, Vec::new())).collect(), 0);
+        let failed = |is_refused| Ev::CheckFailed { what: "saved".into(), is_refused };
+        let others = [SavedKind::Playlist, SavedKind::Mix, SavedKind::Album];
+        for (what, events, wanted) in [
+            ("nothing has come", vec![], 0),
+            ("the look has failed", vec![failed(false)], 2),
+            ("TIDAL refuses", vec![failed(true)], 2),
+            ("only the artists are refused", vec![failed(true), none_of(&others)], 2),
+            ("only the others have failed", vec![failed(false), none_of(&[SavedKind::Artist])], 3),
+            ("the user could not be loaded", vec![Ev::HomeFailed, Ev::SavedUnknown], 2),
+            ("only Home has failed", vec![Ev::HomeFailed], 0),
+            ("there are none", vec![none_of(&SavedKind::ALL)], 3),
+            ("there were none before the look failed", vec![none_of(&SavedKind::ALL), failed(false)], 3),
+        ] {
+            let mut test = with_open_artists();
+            events.into_iter().for_each(|event| test.events.send(event).unwrap());
+            assert_eq!(artist_note(&mut test), Some(wanted), "{what}");
+            test.app.offline = true;
+            assert_eq!(artist_note(&mut test), Some(if wanted == 3 { 3 } else { 1 }), "{what}, offline");
+            test.app.saved = with_artists(WINDOW).app.saved;
+            assert_eq!(artist_note(&mut test), None, "{what}");
+            test.app.offline = false;
+            test.app.logout();
+            assert_eq!(test.app.artists_load, HomeLoad::Waiting, "{what}: another account");
         }
-        test.app.saved = with_artists(WINDOW).app.saved;
-        assert!(!settled(&mut test).contains(HOW));
+    }
+
+    #[test]
+    fn a_kept_list_without_artists_is_known() {
+        for (kept, wanted) in [(None, 1), (Some(Vec::<Saved>::new()), 3)] {
+            let _cache = crate::cache::test_dir();
+            if let Some(kept) = &kept {
+                crate::cache::write(SavedKind::Artist.cache_name(), kept);
+            }
+            let mut test = with_open_artists();
+            test.app.read_saved();
+            test.app.offline = true;
+            assert_eq!(artist_note(&mut test), Some(wanted), "{kept:?}");
+        }
+    }
+
+    #[test]
+    fn try_again_asks_once_for_the_artists() {
+        let mut test = with_open_artists();
+        let fails = |test: &mut TestApp| {
+            test.events.send(Ev::CheckFailed { what: "saved".into(), is_refused: false }).unwrap();
+            assert_eq!(artist_note(test), Some(2));
+            asked(test);
+        };
+        for _ in 0..2 {
+            fails(&mut test);
+            let drawn = settled(&mut test);
+            test.click(on_wall(&test, &drawn, "Try again").center());
+            assert_eq!(artist_note(&mut test), Some(0));
+            assert_eq!(asked(&mut test).iter().filter(|cmd| matches!(cmd, Cmd::CheckSaved)).count(), 1);
+        }
+        fails(&mut test);
+        while test.app.net.send(Cmd::LoadFavorites) {}
+        let drawn = settled(&mut test);
+        test.click(on_wall(&test, &drawn, "Try again").center());
+        assert_eq!(artist_note(&mut test), Some(2), "nobody takes the request");
     }
 
     #[test]
