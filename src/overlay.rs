@@ -1,20 +1,24 @@
 //! Optional "now playing" overlay for streaming and recording.
 //!
 //! A tiny HTTP server (localhost, or all interfaces if asked) with two independent parts:
-//! - the overlay page (`/`, and what it loads from `/page/`): a transparent card for a browser source,
+//! - the overlay page (`/`, and what it loads from `/page/` and `/theme/`): a transparent card for a browser source,
 //! - the API (`/api/now`, `/api/lyrics`, `/api/cover`): what plays now and next, as JSON.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::Lyrics;
 
+mod check;
 mod colors;
+pub mod looks;
 
 use colors::Colors;
+use looks::Looks;
 
 const PAGE: &str = include_str!("overlay.html");
 
@@ -140,6 +144,8 @@ struct Shared {
     since: Option<Instant>,
     speed: f64,
     features: Features,
+    /// The id of the chosen one.
+    theme: String,
     quality: Quality,
     /// Those of the current and the next song, by address.
     covers: Vec<(String, Fetched)>,
@@ -195,14 +201,21 @@ impl Shared {
 /// The running server (or nothing, while the overlay is off).
 pub struct Overlay {
     shared: Arc<Mutex<Shared>>,
+    looks: Arc<Looks>,
     server: Option<(u16, bool, Arc<AtomicBool>)>,
     /// Why the last start failed.
     pub error: Option<String>,
 }
 
 impl Overlay {
-    pub fn new() -> Self {
-        Self { shared: Arc::default(), server: None, error: None }
+    /// `dir`: the folder of the themes.
+    pub fn new(dir: PathBuf) -> Self {
+        Self { shared: Arc::default(), looks: Looks::new(dir), server: None, error: None }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "the settings of the themes come next"))]
+    pub fn looks(&self) -> &Arc<Looks> {
+        &self.looks
     }
 
     /// Start, stop or move the server so it matches the setting.
@@ -235,8 +248,8 @@ impl Overlay {
         match bound.and_then(|l| l.set_nonblocking(true).map(|()| l)) {
             Ok(listener) => {
                 let stop = Arc::new(AtomicBool::new(false));
-                let (shared, flag) = (self.shared.clone(), stop.clone());
-                std::thread::spawn(move || serve(listener, shared, flag));
+                let (shared, looks, flag) = (self.shared.clone(), self.looks.clone(), stop.clone());
+                std::thread::spawn(move || serve(listener, shared, looks, flag));
                 self.server = Some((port, all_interfaces, stop));
                 self.error = None;
             }
@@ -247,6 +260,15 @@ impl Overlay {
     pub fn set_features(&self, features: Features) {
         if let Ok(mut s) = self.shared.lock() {
             s.features = features;
+        }
+    }
+
+    /// The theme of the pages that ask for none, by its id (cheap; call every frame).
+    pub fn set_theme(&self, id: &str) {
+        if let Ok(mut s) = self.shared.lock() {
+            if s.theme != id {
+                id.clone_into(&mut s.theme);
+            }
         }
     }
 
@@ -336,7 +358,7 @@ impl Drop for Overlay {
 const MAX_CONNECTIONS: usize = 16;
 
 #[allow(clippy::needless_pass_by_value, reason = "the server thread owns what it serves")]
-fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>) {
+fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, looks: Arc<Looks>, stop: Arc<AtomicBool>) {
     let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -346,9 +368,9 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
                     drop(stream);
                     continue;
                 }
-                let (shared, open) = (shared.clone(), open.clone());
+                let (shared, looks, open) = (shared.clone(), looks.clone(), open.clone());
                 std::thread::spawn(move || {
-                    let _ = handle(stream, &shared);
+                    let _ = handle(stream, &shared, &looks);
                     open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -357,7 +379,7 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
     }
 }
 
-fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -366,7 +388,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result
     let request = String::from_utf8_lossy(&buf[..n]);
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let path = target.split('?').next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if method != "GET" && method != "HEAD" {
         return respond(&mut stream, "405 Method Not Allowed", "text/plain", "", None);
     }
@@ -392,7 +414,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result
     let cors = cors.as_deref();
     let allowed = match path {
         "/" | "/index.html" | "/overlay.json" => features.page,
-        p if p.starts_with("/page/") => features.page,
+        p if p.starts_with("/page/") || p.starts_with("/theme/") => features.page,
         p if p.starts_with("/api/") => features.api,
         _ => true,
     };
@@ -406,7 +428,9 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result
                 s.page_asked = Some(Instant::now());
                 s.fetch_covers(shared);
             }
-            respond(&mut stream, "200 OK", "application/json", &snapshot(shared, true).to_string(), cors)
+            let mut told = snapshot(shared, true);
+            told["theme"] = theme_address(shared, looks, query).into();
+            respond(&mut stream, "200 OK", "application/json", &told.to_string(), cors)
         }
         "/api/now" => respond(&mut stream, "200 OK", "application/json", &snapshot(shared, false).to_string(), cors),
         "/api/lyrics" => {
@@ -414,11 +438,45 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result
             respond(&mut stream, "200 OK", "application/json", &body, cors)
         }
         "/api/cover" => respond_cover(&mut stream, shared, None, cors),
-        p => match p.strip_prefix("/page/cover/").and_then(|id| id.parse().ok()) {
-            Some(song) => respond_cover(&mut stream, shared, Some(song), cors),
-            None => respond(&mut stream, "404 Not Found", "text/plain", "not found", cors),
-        },
+        p => {
+            if let Some(song) = p.strip_prefix("/page/cover/").and_then(|id| id.parse().ok()) {
+                return respond_cover(&mut stream, shared, Some(song), cors);
+            }
+            match p.strip_prefix("/theme/").and_then(decode).and_then(|name| theme_file(looks, &name)) {
+                Some((kind, file)) => respond_bytes(&mut stream, "200 OK", kind, cors, &file),
+                None => respond(&mut stream, "404 Not Found", "text/plain", "not found", cors),
+            }
+        }
     }
+}
+
+/// Where the theme for a page is. The address changes with each version of it.
+fn theme_address(shared: &Mutex<Shared>, looks: &Arc<Looks>, query: &str) -> String {
+    let asked = query.split('&').find_map(|part| part.strip_prefix("theme=")).and_then(decode);
+    let chosen = shared.lock().map_or_default(|s| s.theme.clone());
+    let id = looks.pick(asked.as_deref(), &chosen);
+    let (_, version) = looks.css(&id);
+    format!("/theme/{id}.css?v={version}")
+}
+
+/// The type and the content of a theme, or of a font or a picture beside the themes.
+fn theme_file(looks: &Arc<Looks>, name: &str) -> Option<(&'static str, Vec<u8>)> {
+    match name.strip_suffix(".css") {
+        Some(id) => looks::is_id(id).then(|| ("text/css; charset=utf-8", looks.css(id).0.into_bytes())),
+        None => Some((looks::kind(name)?, looks.file(name)?)),
+    }
+}
+
+/// A part of an address in which `%20` and the like stand for bytes.
+fn decode(text: &str) -> Option<String> {
+    let mut parts = text.split('%');
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let (code, rest) = part.split_at_checked(2).filter(|(code, _)| code.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        bytes.push(u8::from_str_radix(code, 16).ok()?);
+        bytes.extend_from_slice(rest.as_bytes());
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// The cover of the current song, or of the one of the current and the next with the id `song`.
@@ -533,6 +591,7 @@ fn respond_bytes(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::files::tests::Folder;
 
     fn get(port: u16, path: &str) -> String {
         raw(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"))
@@ -553,7 +612,7 @@ mod tests {
     // Ports below 32768: from there on Linux gives them to outgoing connections.
     #[test]
     fn serves_page_and_api_independently() {
-        let mut o = Overlay::new();
+        let mut o = Overlay::new(no_themes());
         o.set_features(Features { page: true, api: true, any_origin: false });
         o.apply(true, 27231, false);
         assert!(o.running(), "{:?}", o.error);
@@ -589,7 +648,7 @@ mod tests {
     #[test]
     #[ignore = "needs the network"]
     fn serves_the_cover() {
-        let mut o = Overlay::new();
+        let mut o = Overlay::new(no_themes());
         o.set_features(Features { page: false, api: true, any_origin: false });
         o.apply(true, 27232, false);
         let mut b = brief(1, "T");
@@ -615,7 +674,7 @@ mod tests {
         if lan.starts_with("127.") {
             return;
         }
-        let mut o = Overlay::new();
+        let mut o = Overlay::new(no_themes());
         o.set_features(Features { page: true, api: false, any_origin: false });
         o.apply(true, 27233, false);
         assert!(TcpStream::connect((lan.as_str(), 27233)).is_err(), "closed to the network by default");
@@ -636,7 +695,7 @@ mod tests {
 
     #[test]
     fn other_websites_may_not_read_the_api() {
-        let mut o = Overlay::new();
+        let mut o = Overlay::new(no_themes());
         o.set_features(Features { page: true, api: true, any_origin: false });
         o.apply(true, 27234, false);
         let ask = |host: &str, origin: Option<&str>| {
@@ -666,7 +725,7 @@ mod tests {
 
     #[test]
     fn lyrics_are_told_to_who_asks() {
-        let mut o = Overlay::new();
+        let mut o = Overlay::new(no_themes());
         o.set_features(Features { page: true, api: false, any_origin: false });
         o.apply(true, 27235, false);
         let ask = || body(&get(27235, "/api/lyrics"));
@@ -734,8 +793,16 @@ mod tests {
         Brief { cover: format!("{pictures}/{name}.png"), ..brief(id, name) }
     }
 
+    fn no_themes() -> PathBuf {
+        std::env::temp_dir().join("oxytide-no-overlay-themes")
+    }
+
     fn server(port: u16) -> Overlay {
-        let mut o = Overlay::new();
+        server_with(port, no_themes())
+    }
+
+    fn server_with(port: u16, themes: PathBuf) -> Overlay {
+        let mut o = Overlay::new(themes);
         o.set_features(Features { page: true, api: true, any_origin: false });
         o.apply(true, port, false);
         assert!(o.running(), "{:?}", o.error);
@@ -875,10 +942,150 @@ mod tests {
 
     #[test]
     fn who_stops_asking_wants_no_lyrics() {
-        let o = Overlay::new();
+        let o = Overlay::new(no_themes());
         for (seconds, wants) in [(0, true), (9, true), (11, false)] {
             o.ask_for_lyrics(Duration::from_secs(seconds));
             assert_eq!(o.wants_lyrics(), wants, "{seconds}");
         }
+    }
+
+    const RED_CARD: &str = ".card { color: red; }";
+
+    fn theme_of(port: u16, query: &str) -> String {
+        body(&get(port, &format!("/overlay.json{query}")))["theme"].as_str().unwrap().to_string()
+    }
+
+    /// The address without the version, and the theme that is there.
+    fn css_of(port: u16, query: &str) -> (String, String) {
+        let address = theme_of(port, query);
+        let (path, version) = address.split_once("?v=").unwrap();
+        assert!(version.parse::<u64>().is_ok(), "{address}");
+        let (head, css) = get_bytes(port, &address);
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("Content-Type: text/css; charset=utf-8"), "{head}");
+        (path.to_string(), String::from_utf8(css).unwrap())
+    }
+
+    #[test]
+    fn two_pages_can_have_different_themes() {
+        let folder = Folder::new("overlay-two", &[("mine.css", RED_CARD), ("my-2nd_card.css", ".card { color: blue; }")]);
+        let o = server_with(27260, folder.0.clone());
+        let waveform = ("/theme/builtin:waveform.css".to_string(), looks::BUILTIN[0].2.to_string());
+        let mine = ("/theme/mine.css".to_string(), RED_CARD.to_string());
+        assert_eq!(css_of(27260, ""), waveform, "also while nothing plays");
+        assert_eq!(css_of(27260, "?theme=mine"), mine);
+        assert_eq!(css_of(27260, "?wave=1&theme=my-2nd%5Fcard&theme=mine").0, "/theme/my-2nd_card.css");
+        o.set_theme("mine");
+        tell(&o, brief(1, "T"), None);
+        for query in ["", "?theme=", "?theme", "?themes=waveform", "?theme=none", "?theme=../mine", "?theme=%2e%2e%2Fmine", "?theme=%6", "?theme=%ff", "?theme=C:x"] {
+            assert_eq!(css_of(27260, query), mine, "{query}");
+        }
+        assert_eq!(css_of(27260, "?theme=waveform"), waveform);
+        assert_eq!(theme_of(27260, ""), theme_of(27260, "?theme=mine"));
+        assert!(body(&get(27260, "/api/now")).get("theme").is_none());
+        o.set_theme("");
+        assert_eq!(css_of(27260, ""), waveform);
+    }
+
+    #[test]
+    fn only_plain_files_of_the_folder_are_served() {
+        const MOST: u64 = 10 * 1024 * 1024;
+        let outside = Folder::new("overlay-files", &[("secret.png", "secret"), ("secret.css", RED_CARD)]);
+        let dir = outside.0.join("overlay");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        for name in ["font.ttf", "font.otf", "My Font.woff2", "p.png", "P.JPG", "p.webp", "100%.png", "\u{e4}.png"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        for name in ["notes.toml", "notes.txt", "page.html", "p.svg", ".hidden.png", "a/b.png", "png", ".png", "My.css", "mine.css.txt"] {
+            std::fs::write(dir.join(name), "no").unwrap();
+        }
+        for (name, size) in [("edge.png", MOST), ("large.png", MOST + 1)] {
+            std::fs::File::create(dir.join(name)).unwrap().set_len(size).unwrap();
+        }
+        std::fs::create_dir(dir.join("folder.png")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../secret.png", dir.join("out.png")).unwrap();
+            std::os::unix::fs::symlink("p.png", dir.join("in.png")).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(dir.join("pipe.png")).status().unwrap().success());
+        }
+        let _o = server_with(27261, dir.clone());
+        #[cfg(unix)]
+        assert_eq!(get_bytes(27261, "/theme/in.png").1, b"p.png");
+        for (path, name, kind) in [
+            ("font.ttf", "font.ttf", "font/ttf"),
+            ("font.otf", "font.otf", "font/otf"),
+            ("My%20Font.woff2?v=1", "My Font.woff2", "font/woff2"),
+            ("p.png", "p.png", "image/png"),
+            ("%70.png", "p.png", "image/png"),
+            ("P.JPG", "P.JPG", "image/jpeg"),
+            ("p.webp", "p.webp", "image/webp"),
+            ("100%25.png", "100%.png", "image/png"),
+            ("%C3%A4.png", "\u{e4}.png", "image/png"),
+        ] {
+            let (head, file) = get_bytes(27261, &format!("/theme/{path}"));
+            assert!(head.starts_with("HTTP/1.1 200") && head.contains(&format!("Content-Type: {kind}\r\n")), "{path}: {head}");
+            assert_eq!(file, name.as_bytes(), "{path}");
+        }
+        assert_eq!(get_bytes(27261, "/theme/edge.png").1.len() as u64, MOST);
+        let absolute = outside.0.join("secret.png");
+        let absolute = absolute.to_str().unwrap();
+        let long = "x".repeat(1500);
+        for path in [
+            "../secret.png", "%2e%2e%2fsecret.png", "%2E%2E/secret.png", "..%2fsecret.png", "%252e%252e%252fsecret.png", "..\\secret.png", "..%5csecret.png",
+            "../secret.css", "%2e%2e%2fsecret.css", "a/b.png", "a%2fb.png", "a\\b.png", "./p.png", "p.png/", "/p.png", absolute, &absolute.replace('/', "%2f"),
+            "notes.toml", "notes.txt", "page.html", "p.svg", ".hidden.png", "%2ehidden.png", ".png", "png", "", "%", "%2", "%zz.png", "%ff.png", "100%.png", "p.png%00", "p.png%00.png", "%00.png",
+            "C:p.png", "p.png:x.png", "p.png::$DATA", "none.png", "folder.png", "out.png", "pipe.png", "large.png",
+            "My.css", "mine.css.txt", ".css", "%2e.css", "builtin:none.css", "builtin%3awaveform.css.css", &format!("{long}.png"), &format!("{long}.css"),
+        ] {
+            #[cfg(not(unix))]
+            if ["out.png", "pipe.png"].contains(&path) {
+                continue;
+            }
+            let answer = get(27261, &format!("/theme/{path}"));
+            assert!(answer.starts_with("HTTP/1.1 404") && !answer.contains("secret"), "{path}: {}", &answer[..answer.len().min(300)]);
+        }
+    }
+
+    #[test]
+    fn nothing_of_the_page_is_there_when_it_is_off() {
+        let folder = Folder::new("overlay-off", &[("mine.css", RED_CARD), ("p.png", "p")]);
+        let o = server_with(27262, folder.0.clone());
+        let paths = ["/", "/index.html", "/overlay.json", "/overlay.json?theme=mine", "/theme/mine.css", "/theme/builtin:waveform.css", "/theme/p.png"];
+        for path in paths {
+            assert!(get(27262, path).starts_with("HTTP/1.1 200"), "{path}");
+        }
+        o.set_features(Features { page: false, api: true, any_origin: true });
+        for path in paths.into_iter().chain(["/page/cover/1", "/theme/none.png", "/theme/"]) {
+            let answer = get(27262, path);
+            assert!(answer.starts_with("HTTP/1.1 404") && answer.contains("switched off"), "{path}: {answer}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_hangs_does_not_stop_the_server() {
+        let folder = Folder::new("overlay-hangs", &[("mine.css", RED_CARD), ("p.png", "p")]);
+        let o = server_with(27263, folder.0.clone());
+        o.set_theme("mine");
+        assert_eq!(css_of(27263, "").1, RED_CARD);
+        let hanging = o.looks().hang();
+        // more than there are connections
+        let waiting: Vec<_> = (0..20)
+            .map(|_| {
+                let mut stream = TcpStream::connect(("127.0.0.1", 27263)).unwrap();
+                stream.write_all(b"GET /theme/p.png HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+                stream
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(900));
+        let start = Instant::now();
+        for _ in 0..2 {
+            assert_eq!(css_of(27263, "").1, RED_CARD);
+            assert!(get(27263, "/api/now").starts_with("HTTP/1.1 200"));
+        }
+        // each request can take 100 ms, until the server looks for it
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+        drop(waiting);
+        drop(hanging);
+        until(|| get(27263, "/theme/p.png").starts_with("HTTP/1.1 200"));
     }
 }

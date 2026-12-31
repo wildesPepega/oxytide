@@ -1,0 +1,720 @@
+//! The themes of the overlay: those that come with it, and the CSS files in its folder. All that happens in the
+//! folder happens on one thread, which nobody waits for longer than a moment: it can lie on a network that does
+//! not answer.
+
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::io::ErrorKind;
+use std::mem::discriminant;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::check::check;
+use crate::fsx;
+use crate::theme::files::{is_valid, list, read_text, write_copy, Stamp, Watched, MAX_FILES, NO_FILE, WRONG_NAME};
+use crate::theme::fonts::{is_plain, read_file};
+use crate::theme::reader::Problem;
+
+/// Id, name and CSS. The first one is the default. A file's id has no colon, so the two never clash.
+pub const BUILTIN: &[(&str, &str, &str)] = &[("builtin:waveform", "Waveform", include_str!("themes/waveform.css"))];
+
+const ENDING: &str = ".css";
+const MAX_BYTES: usize = 256 * 1024;
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// A page asks once a second, so each time it asks there is a look.
+const LOOK_EVERY: Duration = Duration::from_millis(800);
+/// How long a request waits for a theme of which another version is known, for one that is not known, and for a
+/// font or a picture. It counts from when the folder was last seen to do something.
+const LOOK_PATIENCE: Duration = Duration::from_millis(250);
+const FIRST_PATIENCE: Duration = Duration::from_secs(1);
+const FILE_PATIENCE: Duration = Duration::from_secs(3);
+/// Fewer than the server has connections: some have to be left when all these wait for the folder.
+const MAX_JOBS: usize = 12;
+/// A lost file is only worth a word while a page shows it.
+const IN_USE_FOR: Duration = Duration::from_secs(10);
+
+#[cfg_attr(not(test), expect(dead_code, reason = "the settings of the themes come next"))]
+pub enum News {
+    /// The id of the copy, or why there is none.
+    Copied(Result<String, String>),
+    Created(Result<(), String>),
+}
+
+#[derive(Clone)]
+enum Job {
+    Look { id: String, now: Instant, done: Sender<()> },
+    File { name: String, send: Sender<Option<Vec<u8>>> },
+    Read,
+    Copy(String),
+    Create,
+}
+
+/// An own theme whose file has been there.
+#[derive(Clone)]
+struct Known {
+    file: Watched,
+    /// The last version that can be used.
+    good: Option<Arc<str>>,
+    /// `None`: it has to be looked at again.
+    looked: Option<Instant>,
+    asked: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    known: HashMap<String, Known>,
+    listed: Vec<(String, Option<Problem>)>,
+    news: VecDeque<News>,
+    /// The first one is being done.
+    jobs: VecDeque<Job>,
+    /// When the first one was begun.
+    begun: Option<Instant>,
+    reloads: u64,
+}
+
+impl State {
+    /// What is left of `patience` with the folder.
+    fn left(&self, patience: Duration) -> Duration {
+        patience.saturating_sub(self.begun.map_or_default(|begun| begun.elapsed()))
+    }
+
+    fn remember(&mut self, id: String, known: Known) {
+        if self.known.len() >= MAX_FILES && !self.known.contains_key(&id) {
+            let oldest = self.known.iter().min_by_key(|(_, known)| known.asked).map(|(id, _)| id.clone());
+            oldest.and_then(|id| self.known.remove(&id));
+        }
+        self.known.insert(id, known);
+    }
+}
+
+pub struct Looks {
+    dir: PathBuf,
+    state: Mutex<State>,
+    /// Whoever holds it keeps the folder from answering.
+    #[cfg(test)]
+    gate: Mutex<()>,
+}
+
+impl Looks {
+    pub fn new(dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            state: Mutex::default(),
+            #[cfg(test)]
+            gate: Mutex::default(),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The text to be shown for the theme with this id, and its version.
+    pub fn css(self: &Arc<Self>, id: &str) -> (String, u64) {
+        self.css_at(id, Instant::now())
+    }
+
+    fn css_at(self: &Arc<Self>, id: &str, now: Instant) -> (String, u64) {
+        let own = self.own(id, now).and_then(|known| known.good);
+        let text = own.as_deref().unwrap_or_else(|| builtin(id).2);
+        let mut version = DefaultHasher::new();
+        (text, self.state().reloads).hash(&mut version);
+        (text.to_owned(), version.finish())
+    }
+
+    /// The id of the theme for a page: the one it asks for by name, if there is one, or else the chosen one.
+    pub fn pick(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> String {
+        if let Some(name) = asked.filter(|name| is_valid(name)) {
+            if self.own(name, Instant::now()).is_some() {
+                return name.to_owned();
+            }
+            if let Some((id, ..)) = BUILTIN.iter().find(|(id, ..)| name_of(id) == name) {
+                return (*id).to_owned();
+            }
+        }
+        if is_valid(chosen) { chosen.to_owned() } else { builtin(chosen).0.to_owned() }
+    }
+
+    /// What is known of this own theme, after a look at its file if it is time for one.
+    fn own(self: &Arc<Self>, id: &str, now: Instant) -> Option<Known> {
+        if !is_valid(id) {
+            return None;
+        }
+        let mut state = self.state();
+        let is_idle = state.jobs.is_empty();
+        let is_looking = state.jobs.iter().any(|job| matches!(job, Job::Look { id: other, .. } if other == id));
+        let patience = match state.known.get_mut(id) {
+            Some(known) => {
+                known.asked = now;
+                if is_looking || known.is_fresh(now) {
+                    return Some(known.clone());
+                }
+                if is_idle { LOOK_PATIENCE } else { Duration::ZERO }
+            }
+            None => {
+                let left = state.left(FIRST_PATIENCE);
+                if left.is_zero() {
+                    return None;
+                }
+                left
+            }
+        };
+        let answer = self.ask(&mut state, |done| Job::Look { id: id.to_owned(), now, done });
+        drop(state);
+        if let Some(answer) = answer {
+            let _ = answer.recv_timeout(patience);
+        }
+        self.state().known.get(id).cloned()
+    }
+
+    /// A font or a picture of the folder.
+    pub fn file(self: &Arc<Self>, name: &str) -> Option<Vec<u8>> {
+        kind(name)?;
+        let mut state = self.state();
+        let patience = state.left(FILE_PATIENCE);
+        if patience.is_zero() {
+            return None;
+        }
+        let answer = self.ask(&mut state, |send| Job::File { name: name.to_owned(), send });
+        drop(state);
+        answer?.recv_timeout(patience).ok()?
+    }
+
+    /// `None` if too much is waiting already.
+    fn ask<T>(self: &Arc<Self>, state: &mut State, job: impl FnOnce(Sender<T>) -> Job) -> Option<Receiver<T>> {
+        let (send, answer) = channel();
+        (state.jobs.len() < MAX_JOBS).then(|| self.start(state, job(send)))?;
+        Some(answer)
+    }
+
+    fn start(self: &Arc<Self>, state: &mut State, job: Job) {
+        state.jobs.push_back(job);
+        if state.jobs.len() > 1 {
+            return;
+        }
+        state.begun = Some(Instant::now());
+        let looks = self.clone();
+        if let Err(error) = std::thread::Builder::new().name("overlay-themes".into()).spawn(move || looks.work()) {
+            log::warn!("overlay themes: {error}");
+            state.jobs.clear();
+            state.begun = None;
+        }
+    }
+
+    fn work(&self) {
+        let mut next = self.state().jobs.front().cloned();
+        while let Some(job) = next {
+            #[cfg(test)]
+            drop(self.hang());
+            let is_for_the_app = matches!(job, Job::Read | Job::Copy(_) | Job::Create);
+            let tell = self.work_on(job);
+            let mut state = self.state();
+            tell(&mut state);
+            state.jobs.pop_front();
+            next = state.jobs.front().cloned();
+            state.begun = next.as_ref().map(|_| Instant::now());
+            drop(state);
+            if is_for_the_app {
+                crate::wake::wake();
+            }
+        }
+    }
+
+    /// The answer tells what has come of it.
+    fn work_on(&self, job: Job) -> Box<dyn FnOnce(&mut State)> {
+        match job {
+            Job::Look { id, now, done } => {
+                let known = self.look(&id, now);
+                Box::new(move |state| {
+                    if let Some(known) = known {
+                        state.remember(id, known);
+                    }
+                    let _ = done.send(());
+                })
+            }
+            Job::File { name, send } => {
+                let file = read_file(&self.dir, &name, MAX_FILE_BYTES).ok();
+                Box::new(move |_| drop(send.send(file)))
+            }
+            Job::Read => {
+                let listed = self.search();
+                Box::new(move |state| state.listed = listed)
+            }
+            Job::Copy(id) => {
+                let copy = self.write_copy_of(&id);
+                Box::new(move |state| state.news.push_back(News::Copied(copy)))
+            }
+            Job::Create => {
+                let created = fsx::create_private_dir(&self.dir).map_err(|error| error.to_string());
+                Box::new(move |state| state.news.push_back(News::Created(created)))
+            }
+        }
+    }
+
+    /// `None` if there is nothing to be remembered.
+    fn look(&self, id: &str, now: Instant) -> Option<Known> {
+        let path = path_of(&self.dir, id);
+        let known = self.state().known.get(id).cloned();
+        let mut known = match known {
+            Some(known) if known.is_fresh(now) => return None,
+            Some(mut known) => {
+                known.looked = Some(now);
+                if !known.file.has_changed() {
+                    return Some(known);
+                }
+                known
+            }
+            None => Known { file: Watched::new(path.clone(), Some(Stamp::of(&path)?)), good: None, looked: Some(now), asked: now },
+        };
+        match read(&path) {
+            Ok(text) => known.good = Some(text.into()),
+            Err(_) => known.file.forget(),
+        }
+        Some(known)
+    }
+
+    fn search(&self) -> Vec<(String, Option<Problem>)> {
+        let found = list(&self.dir, ENDING);
+        let is_used = |known: &Known| Instant::now().saturating_duration_since(known.asked) < IN_USE_FOR;
+        let used: Vec<String> = self.state().known.iter().filter(|(_, known)| is_used(known)).map(|(id, _)| id.clone()).collect();
+        let used = used.into_iter().filter(|id| !found.iter().any(|(other, _)| other == id)).map(|id| (id, None));
+        let mut ids: Vec<_> = used.chain(found.iter().cloned()).take(MAX_FILES).collect();
+        ids.sort();
+        let one = |(id, wrong_name): (String, Option<String>)| {
+            let why = match wrong_name {
+                Some(why) => Some(Problem::of_file(why)),
+                None if !is_valid(&id) => Some(Problem::of_file(WRONG_NAME)),
+                None => read(&path_of(&self.dir, &id)).err(),
+            };
+            (id, why)
+        };
+        ids.into_iter().map(one).collect()
+    }
+
+    fn write_copy_of(&self, id: &str) -> Result<String, String> {
+        let (name, text) = if is_valid(id) {
+            let good = || self.state().known.get(id).and_then(|known| known.good.clone());
+            let text = read(&path_of(&self.dir, id)).or_else(|problem| good().map(|text| text.to_string()).ok_or_else(|| problem.to_string()))?;
+            (id, text)
+        } else {
+            let (id, _, css) = builtin(id);
+            (name_of(id), (*css).to_owned())
+        };
+        write_copy(&self.dir, name, ENDING, |_, _| Ok(text.clone())).map_err(|error| error.to_string())
+    }
+}
+
+/// For the settings.
+#[cfg_attr(not(test), expect(dead_code, reason = "the settings of the themes come next"))]
+impl Looks {
+    /// One at a time: clicks do not pile up before a folder that does not answer.
+    fn start_once(self: &Arc<Self>, job: Job) {
+        let mut state = self.state();
+        if !state.jobs.iter().any(|other| discriminant(other) == discriminant(&job)) {
+            self.start(&mut state, job);
+        }
+    }
+
+    /// Looks for what [`Self::listed`] tells.
+    pub fn read_folder(self: &Arc<Self>) {
+        self.start_once(Job::Read);
+    }
+
+    /// Everything is read again, by the pages too: fonts and pictures can have changed.
+    pub fn reload(self: &Arc<Self>) {
+        let mut state = self.state();
+        state.reloads += 1;
+        for known in state.known.values_mut() {
+            known.looked = None;
+            known.file.forget();
+        }
+        drop(state);
+        self.read_folder();
+    }
+
+    /// The own files by their ids, and what is wrong with them now. One whose name does not end as it has to
+    /// comes with its whole name.
+    pub fn listed(&self) -> Vec<(String, Option<Problem>)> {
+        self.state().listed.clone()
+    }
+
+    /// Writes a copy of this theme into the folder.
+    pub fn copy(self: &Arc<Self>, id: &str) {
+        self.start_once(Job::Copy(id.to_owned()));
+    }
+
+    pub fn create_folder(self: &Arc<Self>) {
+        self.start_once(Job::Create);
+    }
+
+    pub fn news(&self) -> Option<News> {
+        self.state().news.pop_front()
+    }
+}
+
+impl Known {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.looked.is_some_and(|looked| now.saturating_duration_since(looked) < LOOK_EVERY)
+    }
+}
+
+/// The built-in theme with this id, or else the default.
+fn builtin(id: &str) -> &'static (&'static str, &'static str, &'static str) {
+    BUILTIN.iter().find(|(other, ..)| *other == id).unwrap_or(&BUILTIN[0])
+}
+
+/// Whether a theme can have this id.
+pub fn is_id(id: &str) -> bool {
+    is_valid(id) || BUILTIN.iter().any(|(other, ..)| *other == id)
+}
+
+fn name_of(builtin: &str) -> &str {
+    builtin.trim_start_matches("builtin:")
+}
+
+fn path_of(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}{ENDING}"))
+}
+
+fn read(path: &Path) -> Result<String, Problem> {
+    if path.metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        return Err(Problem::of_file(NO_FILE));
+    }
+    let text = read_text(path, MAX_BYTES).map_err(Problem::of_file)?;
+    check(&text)?;
+    Ok(text)
+}
+
+/// The type of a font or a picture that a theme can use, by its name.
+pub fn kind(name: &str) -> Option<&'static str> {
+    let (start, ending) = name.rsplit_once('.')?;
+    let kind = match ending.to_ascii_lowercase().as_str() {
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "woff2" => "font/woff2",
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    (!start.is_empty() && is_plain(name)).then_some(kind)
+}
+
+#[cfg(test)]
+impl Looks {
+    /// The folder does not answer until this is dropped.
+    pub fn hang(&self) -> MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn jobs(&self) -> usize {
+        self.state().jobs.len()
+    }
+
+    fn remembered(&self) -> usize {
+        self.state().known.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::theme::files::tests::Folder;
+
+    const RED: &str = ".card { color: red; }";
+    const GREEN: &str = ".card { color: green; }";
+    const BROKEN: &str = ".card {\n  color: blue;\n";
+    const WAVEFORM: &str = BUILTIN[0].2;
+
+    /// A folder, and a page that asks for its themes as if the seconds went by.
+    struct Page {
+        folder: Folder,
+        looks: Arc<Looks>,
+        now: Instant,
+    }
+
+    impl Page {
+        fn new(name: &str, files: &[(&str, &str)]) -> Self {
+            let folder = Folder::new(&format!("looks-{name}"), files);
+            Self { looks: Looks::new(folder.0.clone()), folder, now: Instant::now() }
+        }
+
+        fn write(&self, name: &str, text: impl AsRef<[u8]>) {
+            fs::write(self.folder.0.join(name), text).unwrap();
+        }
+
+        /// What is known a second later, when the look of that second has ended.
+        fn ask(&mut self, id: &str) -> (String, u64) {
+            self.now += Duration::from_secs(1);
+            self.looks.css_at(id, self.now);
+            settle(&self.looks);
+            self.looks.css_at(id, self.now)
+        }
+
+        fn css(&mut self, id: &str) -> String {
+            self.ask(id).0
+        }
+
+        fn listed(&self) -> Vec<(String, String)> {
+            self.looks.read_folder();
+            settle(&self.looks);
+            self.looks.listed().into_iter().map(|(id, problem)| (id, problem.map_or_default(|problem| problem.to_string()))).collect()
+        }
+
+        fn copy(&self, id: &str) -> Result<String, String> {
+            self.looks.copy(id);
+            settle(&self.looks);
+            match self.looks.news() {
+                Some(News::Copied(copy)) => copy,
+                _ => panic!("no news of the copy"),
+            }
+        }
+
+        fn read(&self, id: &str) -> String {
+            fs::read_to_string(self.folder.0.join(format!("{id}.css"))).unwrap()
+        }
+    }
+
+    #[track_caller]
+    fn settle(looks: &Looks) {
+        let start = Instant::now();
+        while looks.jobs() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(30), "the folder does not answer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+        of.iter().map(|(id, problem)| ((*id).into(), (*problem).into())).collect()
+    }
+
+    #[test]
+    fn a_saved_change_is_seen() {
+        let mut page = Page::new("change", &[("mine.css", RED)]);
+        let (css, version) = page.ask("mine");
+        assert_eq!(css, RED, "the first look counts at once");
+        assert_eq!(page.ask("mine"), (css, version));
+        page.write("mine.css", GREEN);
+        assert_eq!(page.looks.css_at("mine", page.now + Duration::from_millis(700)).0, RED, "too early for a look");
+        assert_eq!(page.css("mine"), RED, "it may still be half saved");
+        let (css, changed) = page.ask("mine");
+        assert!(css == GREEN && changed != version);
+
+        page.write("mine.css", "");
+        assert_eq!(page.css("mine"), GREEN);
+        page.write("mine.css", RED);
+        assert_eq!((page.css("mine"), page.css("mine")), (GREEN.into(), RED.into()), "the empty moment is never shown");
+        assert_eq!(page.ask("mine").1, version);
+        assert_eq!(Looks::new(page.folder.0.clone()).css("mine").1, version, "the same after a restart");
+    }
+
+    #[test]
+    fn the_last_good_version_stays_while_a_file_is_broken_or_gone() {
+        let mut page = Page::new("broken", &[("mine.css", RED)]);
+        let good = page.ask("mine");
+        page.write("mine.css", BROKEN);
+        assert_eq!([(); 3].map(|()| page.ask("mine")), [(); 3].map(|()| good.clone()));
+        assert_eq!(page.listed(), pairs(&[("mine", "line 1: this \"{\" is never closed")]));
+        fs::remove_file(page.folder.0.join("mine.css")).unwrap();
+        assert_eq!([(); 3].map(|()| page.ask("mine")), [(); 3].map(|()| good.clone()));
+        assert_eq!(page.listed(), pairs(&[("mine", "there is no such file")]));
+        fs::remove_dir_all(&page.folder.0).unwrap();
+        assert_eq!([(); 3].map(|()| page.ask("mine")), [(); 3].map(|()| good.clone()));
+    }
+
+    #[test]
+    fn a_file_broken_from_the_start_shows_waveform() {
+        let mut page = Page::new("broken-first", &[("mine.css", BROKEN)]);
+        for id in ["mine", "none", "", "builtin:waveform", "builtin:none", "../mine", "My Card"] {
+            assert_eq!(page.css(id), WAVEFORM, "{id}");
+        }
+        page.write("mine.css", RED);
+        assert_eq!((page.css("mine"), page.css("mine")), (WAVEFORM.into(), RED.into()));
+        page.write("none.css", GREEN);
+        assert_eq!(page.css("none"), GREEN);
+    }
+
+    #[test]
+    fn a_file_that_comes_back_is_used_again() {
+        let mut page = Page::new("back", &[("mine.css", RED)]);
+        page.css("mine");
+        let [file, away] = ["mine.css", "away"].map(|name| page.folder.0.join(name));
+        fs::rename(&file, &away).unwrap();
+        assert_eq!((page.css("mine"), page.css("mine")), (RED.into(), RED.into()));
+        fs::rename(&away, &file).unwrap();
+        assert_eq!(page.css("mine"), RED);
+        assert_eq!(page.listed(), pairs(&[("mine", "")]));
+        fs::remove_file(&file).unwrap();
+        page.css("mine");
+        page.write("mine.css", GREEN);
+        assert_eq!((page.css("mine"), page.css("mine")), (RED.into(), GREEN.into()));
+    }
+
+    #[test]
+    fn an_own_file_goes_before_the_built_in_one_of_its_name() {
+        let page = Page::new("own-first", &[("mine.css", RED)]);
+        let pick = |asked: Option<&str>, chosen: &str| page.looks.pick(asked, chosen);
+        assert_eq!(pick(Some("waveform"), "mine"), "builtin:waveform");
+        page.write("waveform.css", GREEN);
+        assert_eq!(pick(Some("waveform"), "mine"), "waveform");
+        assert_eq!(page.looks.css("waveform").0, GREEN);
+        assert_eq!(page.looks.css("builtin:waveform").0, WAVEFORM);
+        assert_eq!(pick(Some("mine"), ""), "mine");
+        let too_long = "x".repeat(5000);
+        for asked in [None, Some("none"), Some(""), Some("../mine"), Some("mine.css"), Some("builtin:waveform"), Some("C:mine"), Some(&too_long)] {
+            assert_eq!(pick(asked, "mine"), "mine", "{asked:?}");
+        }
+        for chosen in ["", "builtin:waveform", "builtin:fill", "a/../b", "My Card"] {
+            assert_eq!(pick(None, chosen), "builtin:waveform", "{chosen}");
+        }
+        assert_eq!(pick(None, "gone"), "gone", "it can come back");
+    }
+
+    #[test]
+    fn a_copy_gets_a_new_name_each_time() {
+        let page = Page::new("copies", &[("waveform-copy-2.css", "mine"), ("my_card.css", RED)]);
+        assert_eq!(["", "builtin:waveform"].map(|id| page.copy(id)), ["waveform-copy", "waveform-copy-3"].map(|id| Ok(id.into())));
+        assert_eq!((page.read("waveform-copy"), page.read("waveform-copy-2")), (WAVEFORM.into(), "mine".into()));
+        assert_eq!(page.copy("my_card"), Ok("my-card-copy".into()));
+        assert_eq!(page.read("my-card-copy"), RED);
+        assert_eq!(page.copy("gone"), Err("there is no such file".into()));
+
+        let looks = Looks::new(page.folder.0.join("not/there"));
+        looks.create_folder();
+        settle(&looks);
+        assert!(matches!(looks.news(), Some(News::Created(Ok(())))) && looks.news().is_none());
+        assert!(page.folder.0.join("not/there").is_dir());
+        let looks = Looks::new(page.folder.0.join("my_card.css"));
+        looks.create_folder();
+        looks.copy("");
+        settle(&looks);
+        assert!(matches!(looks.news(), Some(News::Created(Err(why))) if !why.is_empty()));
+        assert!(matches!(looks.news(), Some(News::Copied(Err(why))) if !why.is_empty()));
+    }
+
+    #[test]
+    fn a_copy_of_a_broken_file_is_its_last_good_version() {
+        let mut page = Page::new("copy-broken", &[("mine.css", RED), ("other.css", BROKEN)]);
+        page.css("mine");
+        page.write("mine.css", GREEN);
+        assert_eq!((page.copy("mine"), page.read("mine-copy")), (Ok("mine-copy".into()), GREEN.into()), "the file as it is now");
+        page.write("mine.css", BROKEN);
+        assert_eq!((page.copy("mine"), page.read("mine-copy-2")), (Ok("mine-copy-2".into()), RED.into()));
+        fs::remove_file(page.folder.0.join("mine.css")).unwrap();
+        assert_eq!((page.copy("mine"), page.read("mine-copy-3")), (Ok("mine-copy-3".into()), RED.into()));
+        assert_eq!(page.copy("other"), Err("line 1: this \"{\" is never closed".into()));
+    }
+
+    #[test]
+    fn too_large_or_no_text_is_reported() {
+        let mut page = Page::new("large", &[("a.css", RED), ("b.css", RED), ("c.css", RED), ("notes.txt", "")]);
+        for id in ["a", "b", "c"] {
+            page.css(id);
+        }
+        let full = format!("{RED}{}", " ".repeat(MAX_BYTES - RED.len()));
+        page.write("a.css", format!("{full} "));
+        page.write("b.css", [0xff, 0xfe, 0x2e, 0x00]);
+        page.write("c.css", &full);
+        page.write("My Card.css", RED);
+        page.write("d.css.txt", RED);
+        fs::create_dir(page.folder.0.join("e.css")).unwrap();
+        assert_eq!(page.listed(), pairs(&[
+            ("My Card", "the file name may only have small letters, digits, - and _"),
+            ("a", "the file is larger than 256 KB"),
+            ("b", "stream did not contain valid UTF-8"),
+            ("c", ""),
+            ("d.css.txt", "a theme file has to end in \".css\" and nothing else, rename it to \"d.css\""),
+        ]));
+        for id in ["a", "b", "c", "a", "b"] {
+            page.css(id);
+        }
+        assert_eq!((page.css("a"), page.css("b"), page.css("c")), (RED.into(), RED.into(), full));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_theme_works() {
+        let store = Folder::new("looks-store", &[("one", RED), ("two", GREEN)]);
+        let mut page = Page::new("linked", &[]);
+        let link = page.folder.0.join("mine.css");
+        std::os::unix::fs::symlink(store.0.join("one"), &link).unwrap();
+        assert_eq!(page.css("mine"), RED);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(store.0.join("two"), &link).unwrap();
+        assert_eq!((page.css("mine"), page.css("mine")), (RED.into(), GREEN.into()));
+        assert!(std::process::Command::new("mkfifo").arg(page.folder.0.join("pipe.css")).status().unwrap().success());
+        assert_eq!((page.css("pipe"), page.listed()), (WAVEFORM.into(), pairs(&[("mine", "")])));
+    }
+
+    #[test]
+    fn many_names_do_not_stay_in_memory() {
+        let mut page = Page::new("many", &[]);
+        for i in 0..150 {
+            page.write(&format!("t{i:03}.css"), RED);
+        }
+        for i in 0..150 {
+            assert_eq!(page.css(&format!("t{i:03}")), RED);
+            page.css(&format!("none{i}"));
+            assert_eq!(page.css("t000"), RED);
+        }
+        assert_eq!(page.looks.remembered(), 100);
+        assert_eq!(page.listed().len(), 100);
+        fs::remove_dir_all(&page.folder.0).unwrap();
+        assert_eq!(page.css("t000"), RED, "the one in use is kept");
+        assert_eq!(page.css("t001"), WAVEFORM);
+    }
+
+    #[test]
+    fn a_folder_that_hangs_costs_no_answer() {
+        let mut page = Page::new("hangs", &[("mine.css", RED), ("late.css", GREEN), ("a.png", "a picture")]);
+        page.css("mine");
+        page.write("mine.css", GREEN);
+        let looks = page.looks.clone();
+        let hanging = looks.hang();
+        let start = Instant::now();
+        for _ in 0..50 {
+            page.now += Duration::from_secs(1);
+            assert_eq!(page.looks.css_at("mine", page.now).0, RED);
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        assert_eq!(page.looks.css("late").0, WAVEFORM);
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        std::thread::sleep(FILE_PATIENCE.saturating_sub(start.elapsed()));
+        let start = Instant::now();
+        for i in 0..1000 {
+            assert_eq!(page.looks.css(&format!("late{i}")).0, WAVEFORM);
+            assert_eq!(page.looks.file("a.png"), None);
+            page.looks.read_folder();
+            page.looks.copy("mine");
+            page.looks.create_folder();
+            page.looks.reload();
+            assert!(page.looks.listed().is_empty() && page.looks.news().is_none());
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        assert!(page.looks.jobs() <= MAX_JOBS + 3, "{}", page.looks.jobs());
+        drop(hanging);
+        settle(&page.looks);
+        assert_eq!((page.css("late"), page.looks.file("a.png")), (GREEN.into(), Some(b"a picture".to_vec())));
+        assert_eq!((page.css("mine"), page.css("mine")), (GREEN.into(), GREEN.into()));
+        let news = std::iter::from_fn(|| page.looks.news()).count();
+        assert_eq!(news, 2, "clicks do not pile up");
+    }
+
+    #[test]
+    fn reload_makes_another_version() {
+        let mut page = Page::new("reload", &[("mine.css", RED)]);
+        let before = page.ask("mine");
+        page.write("new.css", GREEN);
+        page.looks.reload();
+        settle(&page.looks);
+        assert_eq!(page.looks.listed().len(), 2);
+        let after = page.ask("mine");
+        assert!(after.0 == RED && after.1 != before.1, "its fonts and pictures are to be loaded again");
+        assert_eq!(page.ask("mine"), after);
+    }
+}

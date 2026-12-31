@@ -765,6 +765,7 @@ struct Parts {
     downloads: crate::download::Downloads,
     link_rx: std::sync::mpsc::Receiver<String>,
     themes: theme_folder::Themes,
+    overlay: crate::overlay::Overlay,
 }
 
 impl App {
@@ -808,12 +809,13 @@ impl App {
             crate::ipc::listen()
         };
         let themes = theme_folder::Themes::load(&cfg.theme);
-        let app = Self::from_parts(cfg, user, Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes });
+        let overlay = crate::overlay::Overlay::new(crate::theme::files::themes_dir().join("overlay"));
+        let app = Self::from_parts(cfg, user, Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes, overlay });
         Ok(app.begin(start_link))
     }
 
     fn from_parts(cfg: Settings, user: Option<User>, parts: Parts) -> Self {
-        let Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes } = parts;
+        let Parts { net, audio, eq_shared, discord, scrobbler, downloads, link_rx, themes, overlay } = parts;
         Self {
             playlists_loading: user.is_some(),
             listenbrainz_server_input: Some(cfg.listenbrainz_server.clone()).filter(|server| server != crate::scrobble::TIDALWAVE).unwrap_or_default(),
@@ -1010,7 +1012,7 @@ impl App {
             settings_tab: SettingsTab::Playback,
             themes,
             lib_click: None,
-            overlay: crate::overlay::Overlay::new(),
+            overlay,
             cover3d: crate::cover3d::Cover3d::default(),
             animated: crate::animcover::Covers::default(),
             cover_flood_secs: 1.4,
@@ -3449,6 +3451,7 @@ impl App {
         };
         self.overlay.apply(features.any(), self.cfg.overlay_port, self.cfg.overlay_lan);
         self.overlay.set_features(features);
+        self.overlay.set_theme(&self.cfg.overlay_theme);
         let song = self.overlay_song();
         let place = self.heard_position();
         let speed = self.mixing.speed(place);

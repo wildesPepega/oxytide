@@ -19,6 +19,7 @@ use crate::download::Downloads;
 use crate::eq::EqShared;
 use crate::model::{Playlist, Track};
 use crate::net::{Cmd, Ev, Net};
+use crate::overlay::Overlay;
 use crate::scrobble::Scrobbler;
 use crate::theme::files::tests::Folder;
 use crate::theme::files::{Found, Watch};
@@ -98,8 +99,8 @@ pub struct TestApp {
     pub modifiers: Modifiers,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
-    /// Goes away with the app.
-    _downloads: Folder,
+    /// They go away with the app.
+    _folders: [Folder; 2],
     /// Kept as long as the app, or a font that is picked a second time would not be there.
     font_folder: Option<Folder>,
 }
@@ -131,8 +132,9 @@ impl TestApp {
         let cfg = Settings { check_updates: false, discord: false, media_keys: false, theme, ..Settings::default() };
         let (net, commands, events) = Net::silent();
         static APPS: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("oxytide-downloads-{}-{}", std::process::id(), APPS.fetch_add(1, Ordering::Relaxed));
-        let downloads = Folder(std::env::temp_dir().join(name));
+        let number = APPS.fetch_add(1, Ordering::Relaxed);
+        let folder = |what: &str| Folder(std::env::temp_dir().join(format!("oxytide-{what}-{}-{number}", std::process::id())));
+        let [downloads, overlay] = ["downloads", "overlay"].map(folder);
         let parts = Parts {
             net,
             audio: Audio::silent(),
@@ -142,6 +144,7 @@ impl TestApp {
             downloads: Downloads::new(Some(downloads.0.clone())),
             link_rx: std::sync::mpsc::channel().1,
             themes: Themes::new(std::env::temp_dir().join("oxytide-no-themes")),
+            overlay: Overlay::new(overlay.0.clone()),
         };
         let user = User { name: "Alex".into(), country: "US".into() };
         let mut app = App::from_parts(cfg, Some(user), parts);
@@ -175,7 +178,7 @@ impl TestApp {
             discards: false,
             modifiers: Modifiers::NONE,
             looked: Instant::now() + Duration::from_secs(3600),
-            _downloads: downloads,
+            _folders: [downloads, overlay],
             font_folder: None,
         }
     }
