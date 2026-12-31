@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::ErrorKind;
 use std::mem::discriminant;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -193,6 +194,9 @@ pub struct Looks {
     /// How far the clock is ahead of the real one.
     #[cfg(test)]
     ahead: Mutex<Duration>,
+    /// The next job panics.
+    #[cfg(test)]
+    panics: std::sync::atomic::AtomicBool,
 }
 
 impl Looks {
@@ -204,6 +208,8 @@ impl Looks {
             gate: Mutex::default(),
             #[cfg(test)]
             ahead: Mutex::default(),
+            #[cfg(test)]
+            panics: std::sync::atomic::AtomicBool::default(),
         })
     }
 
@@ -222,14 +228,18 @@ impl Looks {
         Instant::now() + self.ahead()
     }
 
-    /// The text to be shown for the theme with this id, and its version.
-    pub fn css(self: &Arc<Self>, id: &str) -> (String, u64) {
-        let good = match self.own(id) {
-            Own::Found(good) => good,
-            Own::Unknown | Own::Missing => None,
-        };
-        let text = good.as_deref().unwrap_or(builtin(id).2);
-        (text.to_owned(), self.version(text))
+    /// The text of the theme with this id: empty without a version that can be used, as only an `@import` asks for
+    /// that. `None` while it is not known: a browser then drops the whole theme, and the page asks again.
+    pub fn text(self: &Arc<Self>, id: &str) -> Option<String> {
+        if let Some((.., css)) = BUILTIN.iter().find(|(other, ..)| *other == id) {
+            return Some((*css).to_owned());
+        }
+        match self.own(id) {
+            Own::Found(good) => Some(good.map_or_default(|good| good.to_string())),
+            // one that has just appeared can still be half saved
+            Own::Missing if !self.state().known.contains_key(id) => Some(String::new()),
+            Own::Missing | Own::Unknown => None,
+        }
     }
 
     fn version(&self, text: &str) -> u64 {
@@ -239,7 +249,7 @@ impl Looks {
     }
 
     /// The id and the version of the theme for a page: the one it asks for by name, if there is one, or else the
-    /// chosen one. `None` while that is not known.
+    /// chosen one. An own one without a version that can be used is Waveform. `None` while that is not known.
     pub fn pick(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> Option<(String, u64)> {
         let picked = self.wanted(asked, chosen);
         self.read_unsettled();
@@ -247,24 +257,28 @@ impl Looks {
     }
 
     fn wanted(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> Option<(String, u64)> {
-        let shown = |id: &str, good: Option<Arc<str>>| Some((id.to_owned(), self.version(good.as_deref().unwrap_or(builtin(id).2))));
+        let built_in = |id: &str| {
+            let (id, _, css) = builtin(id);
+            Some(((*id).to_owned(), self.version(css)))
+        };
+        let own = |id: &str, good: Option<Arc<str>>| good.map_or_else(|| built_in(id), |good| Some((id.to_owned(), self.version(&good))));
         if let Some(name) = asked.filter(|name| is_valid(name)) {
             match self.own(name) {
                 Own::Unknown => return None,
-                Own::Found(good) => return shown(name, good),
+                Own::Found(good) => return own(name, good),
                 Own::Missing => {}
             }
             if let Some((id, ..)) = BUILTIN.iter().find(|(id, ..)| name_of(id) == name) {
-                return shown(id, None);
+                return built_in(id);
             }
         }
         if !is_valid(chosen) {
-            return shown(builtin(chosen).0, None);
+            return built_in(chosen);
         }
         match self.own(chosen) {
             Own::Unknown => None,
-            Own::Found(good) => shown(chosen, good),
-            Own::Missing => shown(chosen, None),
+            Own::Found(good) => own(chosen, good),
+            Own::Missing => built_in(chosen),
         }
     }
 
@@ -290,10 +304,16 @@ impl Looks {
         let patience = match state.times_mut(id) {
             Some(times) => {
                 times.asked = now;
-                if is_looking || times.is_fresh(now) {
-                    return state.told(id);
+                let is_fresh = times.is_fresh(now);
+                let told = state.told(id);
+                if is_looking || is_fresh {
+                    return told;
                 }
-                if is_idle { LOOK_PATIENCE } else { Duration::ZERO }
+                match told {
+                    Own::Unknown => state.left(FIRST_PATIENCE),
+                    _ if is_idle => LOOK_PATIENCE,
+                    _ => Duration::ZERO,
+                }
             }
             None => {
                 let left = state.left(FIRST_PATIENCE);
@@ -351,9 +371,12 @@ impl Looks {
             #[cfg(test)]
             drop(self.hang());
             let is_for_the_app = matches!(job, Job::Read | Job::Reload { .. } | Job::Copy(_) | Job::Create);
-            let tell = self.work_on(job);
+            // whoever waits for a job that panics is let go when it leaves the queue
+            let tell = catch_unwind(AssertUnwindSafe(|| self.work_on(job)));
             let mut state = self.state();
-            tell(&mut state);
+            if let Ok(tell) = tell {
+                tell(&mut state);
+            }
             state.jobs.pop_front();
             next = state.jobs.front().cloned();
             state.begun = next.as_ref().map(|_| Instant::now());
@@ -366,6 +389,8 @@ impl Looks {
 
     /// The answer tells what has come of it.
     fn work_on(&self, job: Job) -> Box<dyn FnOnce(&mut State)> {
+        #[cfg(test)]
+        assert!(!self.panics.swap(false, std::sync::atomic::Ordering::Relaxed), "the test wants it");
         match job {
             Job::Look { id, done } => {
                 let seen = self.look(&id);
@@ -455,6 +480,7 @@ impl Looks {
         let mut has_new_text = false;
         for (told, id, mut known) in files {
             let is_written = self.read_anew(&mut known, is_again);
+            known.times.looked = Some(self.now());
             if known.file.is_gone() && !known.is_read {
                 continue;
             }
@@ -470,7 +496,7 @@ impl Looks {
             for (id, mut known) in read {
                 // a page can have asked meanwhile
                 if let Some(times) = state.times_mut(&id) {
-                    known.times = times.clone();
+                    known.times.asked = times.asked;
                 }
                 state.remember(id, known);
             }
@@ -630,6 +656,13 @@ pub fn kind(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 impl Looks {
+    /// What a page shows that has this theme, and its version.
+    pub fn css(self: &Arc<Self>, id: &str) -> (String, u64) {
+        let text = self.text(id).filter(|text| !text.is_empty()).unwrap_or_else(|| builtin(id).2.to_owned());
+        let version = self.version(&text);
+        (text, version)
+    }
+
     /// The folder does not answer until this is dropped.
     pub fn hang(&self) -> MutexGuard<'_, ()> {
         self.gate.lock().unwrap_or_else(PoisonError::into_inner)
@@ -791,7 +824,7 @@ mod tests {
     #[test]
     fn a_file_that_appears_is_never_shown_half_saved() {
         let page = Page::new("appears", &[]);
-        assert_eq!((page.css("mine"), page.pick(None, "mine")), (WAVEFORM.into(), Some("mine".into())));
+        assert_eq!((page.css("mine"), page.pick(None, "mine")), (WAVEFORM.into(), Some("builtin:waveform".into())));
         assert_eq!(page.pick(Some("mine"), ""), Some("builtin:waveform".into()));
         let before = page.looks.pick(None, "mine");
         for half in ["", ".card {", RED] {
@@ -826,7 +859,48 @@ mod tests {
         assert_eq!(page.pick(Some("gone"), ""), Some("builtin:waveform".into()));
         page.write("broken.css", BROKEN);
         assert_eq!(page.pick(None, "broken"), None);
-        assert_eq!((page.pick(None, "broken"), page.looks.css("broken").0), (Some("broken".into()), WAVEFORM.into()));
+        assert_eq!((page.pick(None, "broken"), page.looks.css("broken").0), (Some("builtin:waveform".into()), WAVEFORM.into()));
+    }
+
+    #[test]
+    fn an_import_gets_the_whole_file_or_nothing() {
+        let page = Page::new("import-text", &[("old.css", RED), ("broken.css", BROKEN)]);
+        let text = |id: &str| page.looks.text(id);
+        assert_eq!(["old", "broken", "part"].map(text), [RED, "", ""].map(|css| Some(css.to_owned())));
+        assert_eq!(["builtin:fill", "builtin:none", "../old"].map(text), [BUILTIN[1].2, "", ""].map(|css| Some(css.to_owned())));
+        for (name, time) in [("part", 1), ("new", 0)] {
+            page.write(&format!("{name}.css"), GREEN);
+            page.looks.pass(Duration::from_secs(time));
+            assert_eq!(text(name), None, "{name}: it can still be half saved");
+            page.looks.pass(Duration::from_secs(1));
+            assert_eq!(text(name), Some(GREEN.into()), "{name}");
+        }
+        page.looks.pass(Duration::from_secs(1));
+        let _hanging = page.looks.hang();
+        assert_eq!((text("other"), text("old")), (None, Some(RED.into())));
+    }
+
+    #[test]
+    fn imported_files_that_have_just_been_saved_count_together() {
+        let page = Page::new("import-many", &[]);
+        for name in ["a", "b", "c"] {
+            page.write(&format!("{name}.css"), GREEN);
+            assert_eq!(page.looks.text(name), None);
+        }
+        page.looks.pass(Duration::from_secs(1));
+        let hanging = page.looks.hang();
+        let waiting: Vec<_> = ["a", "b", "c"].into_iter().map(|name| {
+            let looks = page.looks.clone();
+            std::thread::spawn(move || looks.text(name))
+        }).collect();
+        let start = Instant::now();
+        while page.looks.jobs() < 3 && start.elapsed() < Duration::from_millis(100) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(hanging);
+        for answer in waiting {
+            assert_eq!(answer.join().unwrap().as_deref(), Some(GREEN));
+        }
     }
 
     #[test]
@@ -866,7 +940,7 @@ mod tests {
         settle(&page.looks);
         assert_eq!((pick(Some("mine"), ""), pick(None, "mine")), (Some("mine".into()), Some("mine".into())));
         assert_eq!((pick(Some("none"), "mine"), pick(Some("none"), ""), pick(Some("waveform"), "mine")), (Some("mine".into()), waveform(), waveform()));
-        assert_eq!((pick(None, "none"), pick(None, "broken")), (Some("none".into()), Some("broken".into())));
+        assert_eq!((pick(None, "none"), pick(None, "broken")), (waveform(), waveform()));
 
         let told = page.looks.pick(None, "mine");
         let _hanging = page.looks.hang();
@@ -910,7 +984,7 @@ mod tests {
         for chosen in ["", "builtin:waveform", "builtin:none", "a/../b", "My Card"] {
             assert_eq!(pick(None, chosen), "builtin:waveform", "{chosen}");
         }
-        assert_eq!(pick(None, "gone"), "gone", "it can come back");
+        assert_eq!(pick(None, "gone"), "builtin:waveform");
     }
 
     #[test]
@@ -1061,7 +1135,7 @@ mod tests {
             for _ in 0..30 {
                 looks.pass(Duration::from_secs(1));
                 assert_eq!(pick(Some("waveform"), "gone"), Some("builtin:waveform".into()));
-                assert_eq!((pick(None, "gone"), looks.css("gone").0), (Some("gone".into()), WAVEFORM.into()));
+                assert_eq!((pick(None, "gone"), looks.css("gone").0), (Some("builtin:waveform".into()), WAVEFORM.into()));
             }
             assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         }
@@ -1246,6 +1320,40 @@ mod tests {
         settle(&page.looks);
         assert_ne!(told(&page), before);
         assert_eq!(page.looks.css("mine").0, GREEN);
+    }
+
+    #[test]
+    fn a_file_that_is_being_written_at_a_reload_is_not_taken_right_after_it() {
+        let page = Page::new("reload-half", &[("mine.css", RED)]);
+        page.css("mine");
+        page.looks.pass(Duration::from_secs(1));
+        page.write("mine.css", "");
+        page.looks.reload();
+        settle(&page.looks);
+        page.looks.css("mine");
+        settle(&page.looks);
+        assert_eq!(page.looks.css("mine").0, RED, "both looks came at the same moment");
+        page.write("mine.css", GREEN);
+        assert_eq!((page.css("mine"), page.css("mine")), (RED.into(), GREEN.into()));
+    }
+
+    #[test]
+    fn a_panic_costs_only_its_own_job() {
+        let page = Page::new("panic", &[("mine.css", RED), ("a.png", "a picture")]);
+        page.css("mine");
+        page.write("mine.css", GREEN);
+        page.looks.panics.store(true, std::sync::atomic::Ordering::Relaxed);
+        let hanging = page.looks.hang();
+        let start = Instant::now();
+        let waiting: Vec<_> = (0..3).map(|_| page.looks.clone()).map(|looks| std::thread::spawn(move || looks.file("a.png"))).collect();
+        while page.looks.jobs() < 3 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(hanging);
+        let answers: Vec<_> = waiting.into_iter().map(|answer| answer.join().unwrap()).collect();
+        assert_eq!(answers.iter().filter(|answer| answer.is_some()).count(), 2);
+        assert!(start.elapsed() < FILE_PATIENCE, "{:?}", start.elapsed());
+        assert_eq!((page.css("mine"), page.css("mine")), (RED.into(), GREEN.into()));
     }
 
     #[test]

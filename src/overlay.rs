@@ -551,7 +551,7 @@ fn unversioned(path: &str) -> &str {
 /// The type and the content of a theme, or of a font or a picture beside the themes.
 fn theme_file(looks: &Arc<Looks>, name: &str) -> Option<(&'static str, Vec<u8>)> {
     match name.strip_suffix(".css") {
-        Some(id) => looks::is_id(id).then(|| ("text/css; charset=utf-8", looks.css(id).0.into_bytes())),
+        Some(id) => looks::is_id(id).then(|| looks.text(id))?.map(|css| ("text/css; charset=utf-8", css.into_bytes())),
         None => Some((looks::kind(name)?, looks.file(name)?)),
     }
 }
@@ -1265,6 +1265,39 @@ mod tests {
             let answer = get(27261, &format!("/theme/{path}"));
             assert!(answer.starts_with("HTTP/1.1 404"), "{path}");
         }
+    }
+
+    #[test]
+    fn an_import_never_gets_another_theme() {
+        let folder = Folder::new("overlay-import", &[("mine.css", "@import \"part.css\";"), ("broken.css", ".card {")]);
+        let mut o = Overlay::new(folder.0.clone());
+        o.set_features(Features { page: true, api: false, any_origin: false });
+        o.apply(true, 27290, false);
+        // The clock is the real one here: this is about files that have just been saved.
+        std::fs::write(folder.0.join("part.css"), RED_CARD).unwrap();
+        let start = Instant::now();
+        let mut was_unknown = false;
+        loop {
+            let (head, css) = get_bytes(27290, "/theme/1/part.css");
+            if head.starts_with("HTTP/1.1 200") {
+                assert_eq!(String::from_utf8(css).unwrap(), RED_CARD);
+                break;
+            }
+            assert!(head.starts_with("HTTP/1.1 404") && start.elapsed() < Duration::from_secs(30), "{head}");
+            was_unknown = true;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(was_unknown, "it could still have been half saved");
+        for name in ["none", "broken"] {
+            until(|| get(27290, &format!("/theme/1/{name}.css")).starts_with("HTTP/1.1 200"));
+            assert_eq!(get_bytes(27290, &format!("/theme/1/{name}.css")).1, b"", "{name}");
+            assert_eq!(css_of(27290, &format!("?theme={name}")).0, "/theme/builtin:waveform.css");
+            o.set_theme(name);
+            assert_eq!(css_of(27290, ""), ("/theme/builtin:waveform.css".to_string(), looks::BUILTIN[0].2.to_string()), "{name}");
+        }
+        // what the page itself falls back to
+        assert_eq!(get_bytes(27290, "/theme/builtin:fill.css").1, looks::BUILTIN[1].2.as_bytes());
+        assert!(get(27290, "/theme/builtin:none.css").starts_with("HTTP/1.1 404"));
     }
 
     #[test]

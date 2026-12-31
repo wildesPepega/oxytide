@@ -912,7 +912,7 @@ A name may not start with a dot, and there are no subfolders. A font or a pictur
 
 A theme cannot run code and cannot reach the network, so a file from someone else cannot report what you play. The browser blocks every other address. `url()` reaches the files of the folder, and `data:` for pictures. Fonts have to be files. An address outside of the folder in `url()` only costs that picture or font. In `@import` it would cost the whole theme, so Oxytide reports it as a fault. For a font from Google Fonts or a similar service, download the font file, put it into the folder and use `@font-face` as above.
 
-You can `@import` a file of the folder. A change in that file goes unnoticed until you press *Reload*, so a theme in one file is easier to work on.
+You can `@import` a file of the folder. A change in that file goes unnoticed until you press *Reload*, so a theme in one file is easier to work on. An imported file that is missing or broken counts as empty. If it has only just been saved, the overlay keeps its look for a few more seconds and then shows the whole theme.
 
 ### When a file is wrong
 
