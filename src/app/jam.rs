@@ -774,6 +774,12 @@ impl App {
                 self.listen.end();
             }
         }
+        // the engine says nothing about a song that the room begins again while there is no sound here; with
+        // sound it may have gone on to that song by itself, and its listen has begun
+        let is_silent = self.loading.is_some() || state.engine.failed || state.hold_until.is_some();
+        if is_silent && state.room.play != room.play && matches!(room.play, Play::Playing { pos, .. } if pos <= 0.0) {
+            self.listen.end();
+        }
         state.room = room;
         state.clock = clock;
         state.reconnecting = false;

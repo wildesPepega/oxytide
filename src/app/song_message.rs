@@ -37,7 +37,7 @@ mod tests {
     use crate::app::{App, SettingsTab};
     use crate::audio::{Audio, AudioEv};
     use crate::config::RepeatMode;
-    use crate::jam::room::Play;
+    use crate::jam::room::{EntryId, Play};
     use crate::net::Ev;
     use crate::scrobble::{ScrobbleCmd, Scrobbler};
     use crate::system::SysEvent;
@@ -372,6 +372,72 @@ mod tests {
             plays(&mut test, &mut say, 60, 199);
             assert_eq!(services(), [], "{what}: twice");
         }
+    }
+
+    fn from_the_top(entry: EntryId, at: u64) -> Play {
+        Play::Playing { entry, pos: 0.0, at }
+    }
+
+    fn hears_up_to(test: &mut TestApp, say: &mut impl FnMut(&mut TestApp, AudioEv), from: u32, to: u32) {
+        (from..=to).for_each(|at| say(test, AudioEv::Progress { position: at.into(), duration: 200.0 }));
+    }
+
+    #[test]
+    fn a_song_that_the_room_begins_again_without_sound_here_is_a_new_listen() {
+        for is_output in [true, false] {
+            let what = if is_output { "a failed output" } else { "another device" };
+            let (mut test, mut say) = jam_behind();
+            let services = services(&mut test);
+            hears_up_to(&mut test, &mut say, 0, 101);
+            assert_eq!(services(), [("heard", 3)]);
+            if is_output {
+                say(&mut test, AudioEv::OutputFailed);
+                room_plays(&mut test, from_the_top, 3);
+                output_is_due(&mut test);
+            } else {
+                // the other device's claim is not one that crossed this app's own
+                test.app.claimed_at = None;
+                test.events.send(Ev::PlaysElsewhere { device: None }).unwrap();
+                test.frame(vec![]);
+                assert!(!test.app.playing);
+                room_plays(&mut test, from_the_top, 3);
+                test.app.toggle_play();
+                test.frame(vec![]);
+            }
+            loads_and_plays(&mut test, &mut say);
+            assert_eq!((told(&mut test), services()), (vec!["Song 3".to_owned()], vec![("now", 3)]), "{what}");
+            hears_up_to(&mut test, &mut say, 0, 101);
+            assert_eq!(services(), [("heard", 3)], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_room_update_that_does_not_begin_the_song_again_keeps_the_listen() {
+        let (mut test, mut say) = jam_behind();
+        let services = services(&mut test);
+        // twice in the queue: the engine is at the second one before the room says so
+        say(&mut test, started(3));
+        let mut said = Play::Idle;
+        room_plays(
+            &mut test,
+            |entry, at| {
+                said = from_the_top(entry, at);
+                said.clone()
+            },
+            3,
+        );
+        assert_eq!((told(&mut test), services()), (vec!["Song 3".to_owned()], vec![("now", 3)]));
+        hears_up_to(&mut test, &mut say, 0, 60);
+
+        say(&mut test, AudioEv::OutputFailed);
+        room_plays(&mut test, |_, _| said, 3);
+        room_plays(&mut test, |entry, _| Play::Paused { entry, pos: 60.0 }, 3);
+        room_plays(&mut test, |entry, at| Play::Playing { entry, pos: 60.0, at }, 3);
+        output_is_due(&mut test);
+        loads_and_plays(&mut test, &mut say);
+        assert_eq!((told(&mut test), services()), (vec![], vec![]));
+        hears_up_to(&mut test, &mut say, 60, 101);
+        assert_eq!(services(), [("heard", 3)], "both parts count");
     }
 
     #[test]
