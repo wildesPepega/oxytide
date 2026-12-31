@@ -2249,6 +2249,8 @@ mod tests {
             assert_eq!(artist_note(&mut test), None, "{what}");
             test.app.offline = false;
             test.app.logout();
+            test.events.send(failed(false)).unwrap();
+            test.frame(vec![]);
             assert_eq!(test.app.artists_load, HomeLoad::Waiting, "{what}: another account");
         }
     }

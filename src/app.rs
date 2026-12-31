@@ -1290,7 +1290,7 @@ impl App {
                 Ev::PlaylistsChanged => self.check_playlists(Instant::now()),
                 Ev::Deleted { uuid } => self.forget_playlist(&uuid),
                 Ev::CheckFailed { what, is_refused } => {
-                    if what == refresh::SAVED {
+                    if what == refresh::SAVED && self.user.is_some() {
                         self.artists_failed();
                     }
                     if self.refresh.check_failed(&what, is_refused) {
