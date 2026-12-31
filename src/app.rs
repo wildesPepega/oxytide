@@ -8790,12 +8790,17 @@ mod tests {
 
             evening.test.app.toggle_play();
             let mut drawn = runs(&mut evening, &mut stage);
-            for _ in 0..50 {
+            // the decks are fed by threads of their own, so how many callbacks it takes is open
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while evening.now().3 <= 0.2 {
+                let now = evening.now();
+                assert!(Instant::now() < deadline, "{is_there}: {now:?}");
                 stage.hear(441);
                 drawn = runs(&mut evening, &mut stage);
+                std::thread::sleep(Duration::from_millis(1));
             }
-            let (id, is_playing, _, position) = evening.now();
-            assert!((id, is_playing) == (2, true) && position > 0.2, "{is_there}: {position}");
+            let (id, is_playing, ..) = evening.now();
+            assert_eq!((id, is_playing), (2, true), "{is_there}");
             assert!(!drawn.texts(icons::PAUSE).is_empty(), "{is_there}");
             assert_eq!(is_told(), 1, "{is_there}");
         }
