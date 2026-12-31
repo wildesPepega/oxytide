@@ -2165,6 +2165,7 @@ mod tests {
         let mut test = flood(window);
         let followed = |(id, name): (u64, &str)| Saved { added: None, list: Artist { id, name: name.into(), picture: None }.as_list() };
         test.app.saved = [(9, "zoe"), (7, "Marlow"), (8, "alex")].map(followed).into();
+        test.app.settle_saved();
         test
     }
 

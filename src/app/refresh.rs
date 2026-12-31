@@ -19,7 +19,7 @@ const SLOWEST: Duration = Duration::from_secs(10 * 60);
 const LOST: Duration = Duration::from_secs(5 * 60);
 /// From a load of the liked songs that brought nothing new to the next one for new numbers.
 const APART: Duration = Duration::from_secs(5 * 60);
-/// What is saved changes seldom, and each look takes three requests, or more for a large library.
+/// What is saved changes seldom, and each look takes four requests, or more for a large library.
 const SAVED_EVERY: Duration = Duration::from_secs(5 * 60);
 const SAVED_WOKEN: Duration = Duration::from_secs(60);
 /// The list of the user's playlists, where a list is named by its id.

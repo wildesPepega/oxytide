@@ -40,10 +40,7 @@ impl App {
 
     /// The artists followed, sorted by name.
     pub(super) fn followed(&self) -> impl Iterator<Item = &Playlist> {
-        let mut all: Vec<&Playlist> = self.saved.iter().map(|saved| &saved.list).filter(|list| SavedKind::of(&list.uuid) == SavedKind::Artist).collect();
-        // without a new string for each name: this is asked for in every frame
-        all.sort_by(|a, b| a.title.chars().flat_map(char::to_lowercase).cmp(b.title.chars().flat_map(char::to_lowercase)));
-        all.into_iter()
+        self.saved.iter().map(|saved| &saved.list).filter(|list| SavedKind::of(&list.uuid) == SavedKind::Artist)
     }
 
     pub(super) fn set_saved(&mut self, mut list: Playlist, is_saved: bool) {
@@ -57,6 +54,7 @@ impl App {
         }
         let entry = Saved { added: None, list };
         Saved::change(&mut self.saved, entry.clone(), is_saved);
+        self.settle_saved();
         self.send_change(Cmd::SetSaved { entry: Box::new(entry), is_saved });
     }
 
@@ -76,6 +74,7 @@ impl App {
         if is_renamed || is_pictured {
             let entry = Box::new(saved.clone());
             self.net.send(Cmd::KeepSaved { entry });
+            self.settle_saved();
         }
     }
 
@@ -97,13 +96,15 @@ impl App {
         self.settle_saved();
     }
 
-    /// Puts the lists in order, each once, without those that turn out to be the user's own.
+    /// Puts the lists in order, the artists by name behind the others, each once, without those that turn out to be the
+    /// user's own.
     pub(super) fn settle_saved(&mut self) {
         let mut saved = std::mem::take(&mut self.saved);
         Saved::sort(&mut saved);
         // one can come on two pages if another is added while they are read
         let mut known = HashSet::new();
         saved.retain(|saved| !self.is_by_user(&saved.list) && known.insert(saved.list.uuid.clone()));
+        saved.sort_by_cached_key(|saved| (SavedKind::of(&saved.list.uuid) == SavedKind::Artist).then(|| saved.list.title.to_lowercase()));
         self.saved = saved;
     }
 }
@@ -117,7 +118,8 @@ mod tests {
     use super::super::test_app::{song, Drawn, TestApp};
     use super::super::{PlAction, View, LIKED_UUID};
     use crate::download::store::Collection;
-    use crate::model::{Artist, ArtistPage, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults};    use crate::net::{Cmd, Ev};
+    use crate::model::{Artist, ArtistPage, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults};
+    use crate::net::{Cmd, Ev};
     use crate::relief_gl::State;
     use crate::theme::files::FLOOD;
     use crate::theme::read::read;
@@ -802,6 +804,44 @@ mod tests {
         let tops = ["Rainy Days", "Artists", "alex", "Marlow", "zoe"].map(|text| in_library(&drawn, text).top());
         assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
         assert_eq!(drawn.texts("Artist").iter().filter(|text| text.left() < 220.0).count(), 3);
+    }
+
+    fn names(test: &TestApp) -> Vec<&str> {
+        test.app.followed().map(|artist| artist.title.as_str()).collect()
+    }
+
+    #[test]
+    fn whatever_changes_the_artists_sorts_them() {
+        let _cache = crate::cache::test_dir();
+        let kept: Vec<Saved> = three().iter().map(|artist| at("2026-01-01", artist.as_list())).collect();
+        crate::cache::write(SavedKind::Artist.cache_name(), &kept);
+        let mut test = with_library();
+        test.app.read_saved();
+        assert_eq!(names(&test), ["alex", "Marlow", "zoe"], "kept from the last start");
+
+        test.app.set_saved(artist(3, "Neon Orchard").as_list(), true);
+        assert_eq!(names(&test), ["alex", "Marlow", "Neon Orchard", "zoe"], "a follow");
+        page_arrives(&mut test, "Yarrow", None);
+        assert_eq!(names(&test), ["alex", "Neon Orchard", "Yarrow", "zoe"], "a name from the page");
+        test.app.set_saved(artist(8, "alex").as_list(), false);
+        assert_eq!(names(&test), ["Neon Orchard", "Yarrow", "zoe"], "the end of a follow");
+
+        test.app.logout();
+        test.app.login_busy = true;
+        tell(&mut test, Ev::LoggedIn { user_id: 6, user_name: "Sam".into(), picture: None, country_code: "US".into() });
+        assert!(names(&test).is_empty());
+        follows(&mut test, &[artist(5, "Quill"), artist(4, "birch"), artist(6, "Ash")]);
+        assert_eq!(names(&test), ["Ash", "birch", "Quill"], "another account");
+    }
+
+    #[test]
+    fn a_frame_does_not_sort_the_artists() {
+        let mut test = with_library();
+        follows(&mut test, &three());
+        test.app.saved.reverse();
+        let drawn = settled(&mut test);
+        let tops = ["zoe", "Marlow", "alex"].map(|name| in_library(&drawn, name).top());
+        assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
     }
 
     #[test]
