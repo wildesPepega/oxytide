@@ -137,10 +137,17 @@ struct Cover {
     colors: Colors,
 }
 
-/// A cover, or when it could not be fetched.
-type Fetched = Result<Arc<Cover>, Instant>;
+struct Failure {
+    at: Instant,
+    /// How long until the next try.
+    wait: Duration,
+}
 
+type Fetched = Result<Arc<Cover>, Failure>;
+
+/// Doubled after each failure.
 const COVER_RETRY_AFTER: Duration = Duration::from_secs(10);
+const COVER_RETRY_AT_MOST: Duration = Duration::from_secs(600);
 /// Who asked for the page within this time needs the next cover too.
 const PAGE_WANTED_FOR: Duration = Duration::from_secs(10);
 
@@ -194,23 +201,38 @@ impl Shared {
         self.covers.retain(|(url, _)| *url == now || *url == next);
         let is_page_asking = self.page_asked.is_some_and(|at| at.elapsed() < PAGE_WANTED_FOR);
         for url in [Some(now), is_page_asking.then_some(next)].into_iter().flatten() {
-            let is_settled = self.covers.iter().any(|(of, fetched)| *of == url && fetched.as_ref().err().is_none_or(|at| at.elapsed() < COVER_RETRY_AFTER));
+            let is_settled = self.covers.iter().any(|(of, fetched)| *of == url && fetched.as_ref().err().is_none_or(|failure| failure.at.elapsed() < failure.wait));
             if url.is_empty() || is_settled || self.fetching.contains(&url) {
                 continue;
             }
             self.fetching.push(url.clone());
             let shared = shared.clone();
             std::thread::spawn(move || {
-                let fetched = fetch_cover(&url).map(Arc::new).ok_or_else(Instant::now);
-                if let Ok(mut s) = shared.lock() {
-                    s.fetching.retain(|of| *of != url);
-                    if s.cover_urls().contains(&url.as_str()) {
-                        s.covers.retain(|(of, _)| *of != url);
-                        s.covers.push((url, fetched));
-                    }
-                }
+                let mut fetch = Fetch { shared, url, cover: None };
+                fetch.cover = fetch_cover(&fetch.url, crate::net::cached_cover);
             });
         }
+    }
+}
+
+/// Tells the result when it is dropped, so that a panic counts as a failure.
+struct Fetch {
+    shared: Arc<Mutex<Shared>>,
+    url: String,
+    cover: Option<Cover>,
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        let Ok(mut s) = self.shared.lock() else { return };
+        s.fetching.retain(|of| *of != self.url);
+        if !s.cover_urls().contains(&self.url.as_str()) {
+            return;
+        }
+        let last = s.covers.iter().position(|(of, _)| *of == self.url).and_then(|at| s.covers.swap_remove(at).1.err());
+        let wait = last.map_or(COVER_RETRY_AFTER, |last| (last.wait * 2).min(COVER_RETRY_AT_MOST));
+        let fetched = self.cover.take().map(Arc::new).ok_or_else(|| Failure { at: Instant::now(), wait });
+        s.covers.push((std::mem::take(&mut self.url), fetched));
     }
 }
 
@@ -366,8 +388,8 @@ impl Overlay {
 
     pub fn age_cover_failures(&self, ago: Duration) {
         for (_, fetched) in &mut self.shared.lock().unwrap().covers {
-            if let Err(at) = fetched {
-                *at = Instant::now().checked_sub(ago).unwrap();
+            if let Err(failure) = fetched {
+                failure.at = Instant::now().checked_sub(ago).unwrap();
             }
         }
     }
@@ -577,7 +599,18 @@ fn host_allowed(host: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name.parse::<Ipv4Addr>().is_ok()
 }
 
-fn fetch_cover(url: &str) -> Option<Cover> {
+/// `cached`: the file that Oxytide has on its disk for an address.
+fn fetch_cover(url: &str, cached: impl FnOnce(&str) -> Option<Vec<u8>>) -> Option<Cover> {
+    #[cfg(test)]
+    assert!(!url.ends_with("/panic.png"), "the test wants it");
+    if let Some(bytes) = cached(url).filter(|bytes| crate::net::decode_cover(bytes).is_some()) {
+        let colors = Colors::of_cover(&bytes);
+        return Some(Cover { bytes, colors });
+    }
+    // the songs of the tests have addresses at TIDAL
+    if cfg!(test) && !url.starts_with("http://127.0.0.1:") {
+        return None;
+    }
     let resp = crate::http::blocking(Duration::from_secs(10)).ok()?.get(url).send().ok()?.error_for_status().ok()?;
     let bytes = crate::http::body_blocking(resp, crate::http::MAX_IMAGE).ok()?;
     // a picture, not an error page
@@ -730,24 +763,6 @@ mod tests {
         o.apply(false, 27231, false);
         std::thread::sleep(Duration::from_millis(300));
         assert!(TcpStream::connect(("127.0.0.1", 27231)).is_err());
-    }
-
-    #[test]
-    #[ignore = "needs the network"]
-    fn serves_the_cover() {
-        let mut o = Overlay::new(no_themes());
-        o.set_features(Features { page: false, api: true, any_origin: false });
-        o.apply(true, 27232, false);
-        let mut b = brief(1, "T");
-        b.cover = "https://resources.tidal.com/images/bdc3106f/c00d/4ff6/8df2/7139ec2ca491/320x320.jpg".into();
-        o.set(Some(Song { now: b, next: None }), true, 0.0, None, 1.0, Quality::default());
-        for _ in 0..40 {
-            if get(27232, "/api/cover").starts_with("HTTP/1.1 200") {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        panic!("no cover");
     }
 
     #[test]
@@ -962,13 +977,12 @@ mod tests {
         tell(&o, song().0, song().1);
         assert!(!o.is_fetching_covers());
         assert_eq!(sorted(&asked), ["/red.png"]);
-        for (seconds, is_fetched) in [(11, false), (9, true)] {
+        for (seconds, fetched) in [(11, &["/red.png"][..]), (9, &["/blue.png", "/red.png"])] {
             o.ask_as_page(Duration::from_secs(seconds));
             tell(&o, song().0, song().1);
-            assert_eq!(o.is_fetching_covers(), is_fetched, "{seconds}");
+            until(|| !o.is_fetching_covers());
+            assert_eq!(sorted(&asked), fetched, "{seconds}");
         }
-        until(|| !o.is_fetching_covers());
-        assert_eq!(sorted(&asked), ["/blue.png", "/red.png"]);
     }
 
     #[test]
@@ -979,14 +993,68 @@ mod tests {
         until(|| !o.is_fetching_covers());
         assert!(get(27252, "/api/cover").starts_with("HTTP/1.1 404"));
         assert_eq!(body(&get(27252, "/overlay.json"))["track"].get("colors"), Some(&serde_json::Value::Null));
-        for (seconds, is_fetched) in [(9, false), (11, true)] {
+        for (seconds, times) in [(9, 1), (11, 2)] {
             o.age_cover_failures(Duration::from_secs(seconds));
             tell(&o, with_cover(1, &address, "red"), None);
-            assert_eq!(o.is_fetching_covers(), is_fetched, "{seconds}");
+            until(|| !o.is_fetching_covers());
+            assert_eq!(asked.lock().unwrap().len(), times, "{seconds}");
         }
-        until(|| !o.is_fetching_covers());
         assert_eq!(get_bytes(27252, "/api/cover").1, png(RED));
-        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_cover_that_keeps_failing_is_asked_for_less_and_less() {
+        let (address, asked) = pictures(|_, _| (404, Vec::new()));
+        let o = server(27293);
+        let ask = || {
+            tell(&o, with_cover(1, &address, "red"), None);
+            until(|| !o.is_fetching_covers());
+            asked.lock().unwrap().len()
+        };
+        assert_eq!(ask(), 1);
+        for (times, wait) in (1..).zip([10, 20, 40, 80, 160, 320, 600, 600, 600]) {
+            o.age_cover_failures(Duration::from_secs(wait - 1));
+            assert_eq!(ask(), times, "{wait}");
+            o.age_cover_failures(Duration::from_secs(wait + 1));
+            assert_eq!(ask(), times + 1, "{wait}");
+        }
+    }
+
+    #[test]
+    fn a_panic_while_fetching_leaves_no_address_behind() {
+        let (address, _) = pictures(red_and_blue);
+        let o = server(27294);
+        tell(&o, with_cover(1, &address, "panic"), None);
+        until(|| !o.is_fetching_covers());
+        assert!(get(27294, "/page/cover/1").starts_with("HTTP/1.1 404"));
+        tell(&o, with_cover(2, &address, "red"), None);
+        until(|| !o.is_fetching_covers());
+        assert_eq!(get_bytes(27294, "/page/cover/2").1, png(RED));
+    }
+
+    #[test]
+    fn a_cover_on_the_disk_is_not_fetched() {
+        let (address, asked) = pictures(red_and_blue);
+        let red = format!("{address}/red.png");
+        let blue = || png(BLUE);
+        for url in [&red, "https://pictures.example/red.png"] {
+            let cover = fetch_cover(url, |of| (of == url).then(blue)).unwrap();
+            assert!(cover.bytes == blue() && cover.colors == Colors::of_cover(&blue()), "{url}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        for broken in [None, Some(Vec::new()), Some(b"<html>".to_vec()), Some(blue()[..blue().len() / 2].to_vec())] {
+            assert_eq!(fetch_cover(&red, |_| broken).unwrap().bytes, png(RED));
+        }
+        assert_eq!(asked.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn no_test_asks_an_outside_server_for_a_cover() {
+        let (address, asked) = pictures(red_and_blue);
+        // this computer too, but by another name
+        let elsewhere = address.replace("127.0.0.1", "localhost");
+        assert!(fetch_cover(&format!("{elsewhere}/red.png"), |_| None).is_none());
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     #[test]
