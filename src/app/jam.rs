@@ -92,8 +92,6 @@ pub(super) struct JamState {
     out_rate: u32,
     /// The song that broke off last, and how often in a row.
     broken: Option<(u64, u8)>,
-    /// The song the engine has begun here, until it is over or the room starts one from the top.
-    begun: Option<u64>,
     /// When the user last started something here that the room has yet to play.
     by_hand_at: Option<Instant>,
     /// The user wants to hear the song that another device kept from playing: it loads anew once the room plays.
@@ -735,7 +733,6 @@ impl App {
             hold_until: None,
             out_rate: 0,
             broken: None,
-            begun: self.current.as_ref().filter(|_| !self.finished && self.loading.is_none()).map(|track| track.id),
             // whoever joins wants to hear it
             by_hand_at: Some(Instant::now()),
             takes_back: false,
@@ -743,6 +740,9 @@ impl App {
             drift_logged: None,
         };
         self.jam = Some(Box::new(state));
+        if self.interrupted.is_none() && (self.finished || self.loading.is_some()) {
+            self.listen.end();
+        }
         self.tell_transition();
         #[cfg(debug_assertions)]
         if let (Ok(path), Some(state)) = (std::env::var("OXYTIDE_JAM_CODE_OUT"), &self.jam) {
@@ -771,7 +771,7 @@ impl App {
         // a room that only takes a song up again prepares it in the middle
         if let Play::Preparing { prep, pos, .. } = &room.play {
             if *pos <= 0.0 && !matches!(&state.room.play, Play::Preparing { prep: before, .. } if before == prep) {
-                state.begun = None;
+                self.listen.end();
             }
         }
         state.room = room;
@@ -851,6 +851,10 @@ impl App {
                 } else {
                     return;
                 }
+                // this one may never begin, and the song before it come again
+                if !self.listen.is_of(track.id) {
+                    self.listen.end();
+                }
                 self.resume = Some((track.id, pos));
                 let by = if self.jam_was_by_hand() { By::Hand } else { By::Itself };
                 self.load_current(false, by);
@@ -910,13 +914,6 @@ impl App {
         self.playing = state.plays_here();
     }
 
-    /// Whether the song begins, and is not only loaded again, as after it broke off or on another output. Without a
-    /// jam it always does.
-    pub(super) fn jam_begins(&mut self, track_id: u64, auto: bool) -> bool {
-        let Some(state) = &mut self.jam else { return true };
-        state.begun.replace(track_id) != Some(track_id) || auto
-    }
-
     pub(super) fn jam_paused(&mut self, paused: bool) {
         if let Some(state) = &mut self.jam {
             state.engine.playing = !paused;
@@ -961,7 +958,7 @@ impl App {
         state.engine.idle = true;
         state.engine.playing = false;
         if !broke_off {
-            state.begun = None;
+            self.listen.end();
         }
         let times = state.broken.take().map_or(0, |(_, times)| times) + 1;
         if broke_off && times < BREAKS {
@@ -1072,6 +1069,13 @@ pub(super) mod tests {
 
     pub fn plays(entry: EntryId, at: u64) -> Play {
         Play::Playing { entry, pos: 1.0, at }
+    }
+
+    /// The time after which the jam tries a failed output again is over.
+    pub fn output_is_due(test: &mut TestApp) {
+        let state = test.app.jam.as_mut().unwrap();
+        state.hold_until = state.hold_until.map(|_| Instant::now());
+        test.frame(vec![]);
     }
 
     /// The song that loads begins.

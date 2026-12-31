@@ -1599,7 +1599,8 @@ impl App {
                         self.finished = false;
                     }
                     self.discord_track(&track, &quality);
-                    let goes_on = self.interrupted.take().is_some();
+                    // a jam loads its song again after a break, on another output and when it takes over
+                    let goes_on = self.interrupted.take().is_some() || self.in_jam() && !auto && self.listen.is_of(track_id);
                     if !goes_on {
                         // the cover of the full-screen player floods over as long as the crossfade
                         self.cover_flood_secs = if auto && fade > 0.2 { fade.clamp(0.5, 20.0) } else { 1.4 };
@@ -1640,7 +1641,7 @@ impl App {
                     });
                     if !goes_on || self.listen.is_unannounced() {
                         self.listen_begins();
-                        self.is_untold |= self.jam_begins(track_id, auto);
+                        self.is_untold |= !goes_on;
                     }
                     // paused while it loaded, the engine may still begin it, and is told to stop
                     if engine_playing && (auto || self.autoplay) {

@@ -207,6 +207,15 @@ impl Listen {
         *self = Self { track: Some(track_id), started: unix_now(), last: position, heard: 0.0, counted: false, is_announced: false };
     }
 
+    /// The song is over, or what comes next begins from the top: the same song is a new listen then.
+    pub fn end(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_of(&self, track_id: u64) -> bool {
+        self.track == Some(track_id)
+    }
+
     /// The engine reports `position`. True once, when the song has played long enough to count.
     pub fn progress(&mut self, position: f64, duration: f64) -> bool {
         if self.track.is_none() {

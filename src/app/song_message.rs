@@ -28,16 +28,18 @@ mod tests {
 
     use eframe::egui::vec2;
 
-    use super::super::jam::tests::{in_jam, joins, plays, room_plays};
+    use super::super::jam::tests::{in_jam, joins, output_is_due, plays, room_plays};
     use super::super::pieces::started;
     use super::super::pieces::tests::WINDOW;
     use super::super::sleep::Sleep;
     use super::super::test_app::{song, TestApp};
-    use super::super::tests::Evening;
-    use crate::app::SettingsTab;
+    use super::super::tests::{announced, Evening};
+    use crate::app::{App, SettingsTab};
     use crate::audio::{Audio, AudioEv};
     use crate::config::RepeatMode;
     use crate::jam::room::Play;
+    use crate::net::Ev;
+    use crate::scrobble::{ScrobbleCmd, Scrobbler};
     use crate::system::SysEvent;
 
     /// The switch is on and another window is in front.
@@ -245,6 +247,25 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_loads_again_when_the_sleep_timer_runs_out_is_told_once() {
+        let mut evening = behind();
+        let now_playing = announced(&mut evening.test);
+        evening.say(vec![AudioEv::Ended]);
+        evening.begins();
+        assert_eq!((told(&mut evening.test), now_playing()), (vec!["Song 3".to_owned()], vec![3]));
+        let started = evening.test.app.track_changed;
+        evening.breaks_off(60.0);
+        evening.test.app.set_sleep(Some(Sleep::At(Instant::now())));
+        evening.test.frame(vec![]);
+        assert_eq!(evening.now(), (3, false, true, 60.0));
+        evening.test.app.toggle_play();
+        evening.begins();
+        assert_eq!(evening.now(), (3, true, false, 60.0));
+        assert_eq!((told(&mut evening.test), now_playing()), (vec![], vec![]));
+        assert_eq!(evening.test.app.track_changed, started, "it is the same listen");
+    }
+
+    #[test]
     fn the_songs_of_a_jam_are_told() {
         let (mut test, _ops) = in_jam(3);
         let (audio, _asked, said) = Audio::watched();
@@ -284,6 +305,21 @@ mod tests {
         (test, say)
     }
 
+    /// What the services hear from now on: the song that plays now, and those that were heard.
+    fn services(test: &mut TestApp) -> impl Fn() -> Vec<(&'static str, u64)> {
+        let (scrobbler, said) = Scrobbler::watched();
+        (test.app.scrobbler, test.app.cfg.lastfm_session) = (scrobbler, "session".into());
+        move || {
+            said.try_iter()
+                .filter_map(|cmd| match cmd {
+                    ScrobbleCmd::NowPlaying(song) => Some(("now", song.id)),
+                    ScrobbleCmd::Scrobble { song, .. } => Some(("heard", song.id)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
     /// The engine loads what the jam has it load, and the room starts it.
     fn loads_and_plays(test: &mut TestApp, say: &mut impl FnMut(&mut TestApp, AudioEv)) {
         let id = test.app.loading.expect("a song to load");
@@ -311,17 +347,67 @@ mod tests {
     }
 
     #[test]
-    fn a_jam_that_takes_over_the_song_does_not_tell_it_again() {
-        assert!(told_by_a_jam_that_takes_up(false).is_empty());
+    fn a_listen_in_a_jam_goes_on_when_the_song_is_loaded_again() {
+        let breaks = || AudioEv::BrokeOff { track_id: 3, at: 60.0, message: "Playback failed: gone".into(), is_saved: false, is_lost: true };
+        for (what, event) in [("a break", breaks()), ("a failed output", AudioEv::OutputFailed)] {
+            let (mut test, mut say) = jam_behind();
+            let services = services(&mut test);
+            let plays = |test: &mut TestApp, say: &mut dyn FnMut(&mut TestApp, AudioEv), from: u32, to: u32| {
+                (from..=to).for_each(|at| say(test, AudioEv::Progress { position: at.into(), duration: 200.0 }));
+            };
+            plays(&mut test, &mut say, 0, 60);
+            say(&mut test, event);
+            output_is_due(&mut test);
+            loads_and_plays(&mut test, &mut say);
+            assert!(told(&mut test).is_empty(), "{what}");
+            assert_eq!(services(), [], "{what}: now playing");
+            plays(&mut test, &mut say, 60, 99);
+            assert_eq!(services(), [], "{what}: not half of it yet");
+            plays(&mut test, &mut say, 100, 101);
+            assert_eq!(services(), [("heard", 3)], "{what}: both parts count");
+
+            // once it has counted, it does not count again
+            say(&mut test, breaks());
+            loads_and_plays(&mut test, &mut say);
+            plays(&mut test, &mut say, 60, 199);
+            assert_eq!(services(), [], "{what}: twice");
+        }
     }
 
     #[test]
-    fn a_song_that_still_loads_when_the_jam_opens_is_told() {
-        assert_eq!(told_by_a_jam_that_takes_up(true), ["Song 2"]);
+    fn a_song_that_comes_again_in_a_jam_is_a_new_listen() {
+        let (mut test, mut say) = jam_behind();
+        let services = services(&mut test);
+        for song in [1, 3] {
+            room_plays(&mut test, plays, song);
+            loads_and_plays(&mut test, &mut say);
+            assert_eq!((told(&mut test), services()), (vec![format!("Song {song}")], vec![("now", song.into())]));
+        }
+        // the one between cannot be played here
+        room_plays(&mut test, plays, 1);
+        test.events.send(Ev::StreamFailed { track_id: 1, message: "none".into(), is_lost: false }).unwrap();
+        test.frame(vec![]);
+        assert!(test.app.loading.is_none() && test.app.jam_has_failed());
+        room_plays(&mut test, plays, 3);
+        loads_and_plays(&mut test, &mut say);
+        assert_eq!((told(&mut test), services()), (vec!["Song 3".to_owned()], vec![("now", 3)]));
+    }
+
+    #[test]
+    fn a_jam_that_takes_over_the_song_does_not_tell_it_again() {
+        assert!(told_by_a_jam_that_takes_up(|_| {}).is_empty());
+        let loads_again = |app: &mut App| (app.loading, app.interrupted) = (Some(2), Some(2));
+        assert!(told_by_a_jam_that_takes_up(loads_again).is_empty(), "after a break");
+    }
+
+    #[test]
+    fn a_song_that_does_not_play_when_the_jam_opens_is_told() {
+        assert_eq!(told_by_a_jam_that_takes_up(|app| app.loading = Some(2)), ["Song 2"], "it still loads");
+        assert_eq!(told_by_a_jam_that_takes_up(|app| app.finished = true), ["Song 2"], "it is over");
     }
 
     /// What is told when a jam takes up the second song in its middle. The third one is told in any case.
-    fn told_by_a_jam_that_takes_up(is_loading: bool) -> Vec<String> {
+    fn told_by_a_jam_that_takes_up(is_at: fn(&mut App)) -> Vec<String> {
         let mut test = TestApp::new(WINDOW);
         let (audio, _asked, said) = Audio::watched();
         test.app.audio = audio;
@@ -330,8 +416,9 @@ mod tests {
             said.send(event).unwrap();
             test.frame(vec![]);
         };
-        // the second song plays here when the jam begins, or is on its way
-        test.app.loading = is_loading.then_some(2);
+        // the second song was heard here before the jam begins
+        test.app.listen_begins();
+        is_at(&mut test.app);
         let _ops = joins(&mut test, &[2, 3], None);
         let prepares = |entry, _| Play::Preparing { prep: 1, entry, pos: 100.0, play: true, ready: Default::default(), missing: Default::default(), since: 0 };
         room_plays(&mut test, prepares, 2);

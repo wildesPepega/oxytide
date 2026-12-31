@@ -69,7 +69,10 @@ impl App {
         }
         self.fades_to_sleep = true;
         if self.loading.is_some() {
+            // it may be loaded again after a break: Play goes on with the same listen
+            let interrupted = self.interrupted;
             self.waits_at(self.position);
+            self.interrupted = interrupted;
         } else {
             self.audio.send(AudioCmd::FadeOut(FADE));
         }
