@@ -271,6 +271,14 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn artists_that_are_followed_are_not_counted_yet() {
+        let mut app = with_playlists(WINDOW, 4).app;
+        let artist = crate::model::Artist { id: 7, name: "Marlow".into(), picture: None };
+        app.saved.push(crate::model::Saved { added: None, list: artist.as_list() });
+        assert_eq!((app.known_playlist_count(), app.known_playlists(0..usize::MAX).len()), (5, 5));
+    }
+
+    #[test]
     fn only_the_playlists_scroll_and_the_words_stay() {
         let mut test = with_playlists(WINDOW, 60);
         let words = ["Home", "Search", "Playlists", "Settings"];

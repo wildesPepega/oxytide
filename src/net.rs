@@ -1046,13 +1046,13 @@ async fn read_saved(client: &TidalClient, ev: &Sender<Ev>, asked: u64, signed_ou
         let mut client = client.clone();
         async move { (kind, client.saved(kind).await) }
     };
-    let [a, b, c] = SavedKind::ALL;
-    let (a, b, c) = tokio::join!(read(a), read(b), read(c));
+    let [a, b, c, d] = SavedKind::ALL;
+    let (a, b, c, d) = tokio::join!(read(a), read(b), read(c), read(d));
     if asked < signed_out.load(Ordering::Relaxed) {
         return;
     }
     let (mut came, mut failure) = (Vec::new(), None);
-    for (kind, result) in [a, b, c] {
+    for (kind, result) in [a, b, c, d] {
         match result {
             Ok(all) => came.push((kind, all)),
             // a refusal says more than anything else
@@ -3769,6 +3769,8 @@ pub(crate) mod change_tests {
                 entry("2026-01-02", serde_json::json!({ "id": 7, "title": "a" }))
             } else if line.contains("/favorites/mixes?") {
                 r#"{"items":[{"dateAdded":"2026-01-03","id":"m","title":"m"}],"cursor":null}"#.into()
+            } else if line.contains("/favorites/artists") {
+                entry("2026-01-04", serde_json::json!({ "id": 3, "name": "b" }))
             } else {
                 r#"{"items":[],"totalNumberOfItems":0}"#.into()
             };
@@ -3793,12 +3795,12 @@ pub(crate) mod change_tests {
     fn what_is_saved_comes_with_the_user() {
         let (address, _) = library(|_| 200);
         let told = answers(&address, vec![Cmd::LoadUser], |event| matches!(event, Ev::Saved(..)));
-        assert_eq!(uuids(told.last().unwrap()), ["p", "mix:m", "album:7"]);
+        assert_eq!(uuids(told.last().unwrap()), ["p", "mix:m", "album:7", "artist:3"]);
     }
 
     #[test]
     fn a_kind_that_fails_does_not_keep_back_the_others() {
-        for (failing, status, came) in [("/playlists", 500, ["mix:m", "album:7"]), ("/mixes", 429, ["p", "album:7"]), ("/albums", 403, ["p", "mix:m"])] {
+        for (failing, status, came) in [("/playlists", 500, ["mix:m", "album:7", "artist:3"]), ("/mixes", 429, ["p", "album:7", "artist:3"]), ("/albums", 403, ["p", "mix:m", "artist:3"]), ("/artists", 500, ["p", "mix:m", "album:7"])] {
             let (address, _) = library(move |line| if line.contains(failing) { status } else { 200 });
             let told = answers(&address, vec![Cmd::CheckSaved], |event| matches!(event, Ev::Saved(..)));
             assert!(matches!(&told[..], [Ev::CheckFailed { what, is_refused }, Ev::Saved(..)] if what == "saved" && *is_refused == (status != 500)), "{failing}");
@@ -3829,12 +3831,12 @@ pub(crate) mod change_tests {
         let (address, _) = library(|line| if line.starts_with("DELETE ") { 500 } else { 200 });
         let wire = Wire::new(&address);
         wire.run(vec![Cmd::CheckSaved]);
-        assert_eq!(SavedKind::ALL.map(kept), [Some(vec!["p".to_string()]), Some(vec!["mix:m".into()]), Some(vec!["album:7".into()])]);
-        wire.run(vec![set_saved("mix:x", true), set_saved("p", false), set_saved("album:7", false)]);
-        assert_eq!(SavedKind::ALL.map(kept), [Some(vec![]), Some(vec!["mix:x".to_string(), "mix:m".into()]), Some(vec!["album:7".into()])]);
-        // a sign-out that is sent before the change is made: the changes above were 2 to 4, this one is 6, and
+        assert_eq!(SavedKind::ALL.map(kept), [Some(vec!["p".to_string()]), Some(vec!["mix:m".into()]), Some(vec!["album:7".into()]), Some(vec!["artist:3".into()])]);
+        wire.run(vec![set_saved("mix:x", true), set_saved("p", false), set_saved("album:7", false), set_saved("artist:4", true)]);
+        assert_eq!(SavedKind::ALL.map(kept), [Some(vec![]), Some(vec!["mix:x".to_string(), "mix:m".into()]), Some(vec!["album:7".into()]), Some(vec!["artist:4".to_string(), "artist:3".into()])]);
+        // a sign-out that is sent before the change is made: the changes above were 2 to 5, this one is 7, and
         // the harness has a command of its own behind each
-        wire.signed_out.store(7, Ordering::Relaxed);
+        wire.signed_out.store(8, Ordering::Relaxed);
         wire.run(vec![set_saved("mix:y", true)]);
         assert_eq!(kept(SavedKind::Mix).unwrap(), ["mix:x", "mix:m"]);
     }

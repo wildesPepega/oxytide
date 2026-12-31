@@ -4390,16 +4390,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 for artist in results.artists.iter().take(limit) {
                     let url = artist.picture_url(320);
-                    let pl = Playlist {
-                        uuid: format!("artist:{}", artist.id),
-                        title: format!("{} · Top tracks", artist.name),
-                        square_image: url.clone(),
-                        creator: Some(crate::model::PlaylistCreator {
-                            id: None,
-                            name: Some(artist.name.clone()),
-                        }),
-                        ..Default::default()
-                    };
+                    let pl = Playlist { title: format!("{} · Top tracks", artist.name), ..artist.as_list() };
                     let st = self.card_state(&pl);
                     if let Some(a) = media_card(ui, &self.textures, url.as_deref(), false, true, &artist.name, "Artists", &st) {
                         act = Some((pl, a));
@@ -4548,7 +4539,7 @@ impl App {
     fn playlists_of_all(&self, rows: Range<usize>) -> Vec<Playlist> {
         let first = (rows.start == 0 && rows.end > 0).then(|| self.liked_songs());
         let others = rows.start.saturating_sub(1)..rows.end.saturating_sub(1);
-        let all = self.playlists.iter().chain(self.saved.iter().map(|saved| &saved.list));
+        let all = self.playlists.iter().chain(self.saved_lists());
         first.into_iter().chain(all.skip(others.start).take(others.len()).cloned()).collect()
     }
 
@@ -5651,6 +5642,9 @@ impl App {
         }
         let (mut play_top, mut shuffle_top) = (false, false);
         let mut share = false;
+        let list = artist.as_list();
+        let is_followed = self.is_saved(&list) == Some(true);
+        let mut is_follow_clicked = false;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(150.0, 150.0), egui::Sense::hover());
             paint_cover_r(ui, &self.textures, pic.as_deref(), rect, look().disc(75.0));
@@ -5660,7 +5654,7 @@ impl App {
                 ui.label(ui::strong(RichText::new("ARTIST").size(11.5).color(look().accent)));
                 ui.label(ui::display(RichText::new(&artist.name).size(self.name_size.unwrap_or(34.0))));
                 ui.add_space(8.0);
-                side_by_side(ui, self.page_adapts(), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if !page.top_tracks.is_empty()
                         && action_button(ui, icons::PLAY, "Play", true).clicked()
                     {
@@ -5669,6 +5663,9 @@ impl App {
                     if !page.top_tracks.is_empty() && action_button(ui, icons::SHUFFLE, "Shuffle", false).clicked() {
                         shuffle_top = true;
                     }
+                    // the songs come after the page, and the button must stay the same one
+                    let follow = egui::Id::new(("follow", artist.id));
+                    is_follow_clicked = ui::toggle_button_with_id(ui, follow, icons::HEART, if is_followed { "Following" } else { "Follow" }, is_followed).clicked();
                     if action_button(ui, icons::SHARE_NETWORK, "Share", false).clicked() {
                         share = true;
                     }
@@ -5773,6 +5770,9 @@ impl App {
         }
         if share {
             self.share_url(format!("https://tidal.com/artist/{}", artist.id), ShareTarget::All);
+        }
+        if is_follow_clicked {
+            self.set_saved(list, !is_followed);
         }
         if let Some((track, action)) = menu_action {
             self.apply_track_action(track, action);
@@ -7672,9 +7672,10 @@ fn playlist_menu(ui: &mut egui::Ui, st: &CardState, action: &mut Option<PlAction
         Some(false) => entry(ui, action, icons::VINYL_RECORD, "Turn Mix on", PlAction::Mix(true)),
         None => {}
     }
+    let (add, remove) = if st.uuid.starts_with("artist:") { ("Follow", "Following") } else { ("Add to library", "Remove from library") };
     match st.saved {
-        Some(true) => entry(ui, action, icons::HEART, "Remove from library", PlAction::Save(false)),
-        Some(false) => entry(ui, action, icons::HEART, "Add to library", PlAction::Save(true)),
+        Some(true) => entry(ui, action, icons::HEART, remove, PlAction::Save(false)),
+        Some(false) => entry(ui, action, icons::HEART, add, PlAction::Save(true)),
         None => {}
     }
     match st.download {

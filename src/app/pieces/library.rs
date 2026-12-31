@@ -154,11 +154,11 @@ impl App {
     }
 
     pub(super) fn known_playlist_count(&self) -> usize {
-        if self.knows_only_downloads() { self.downloaded_lists().count() } else { self.playlists.len() + self.saved.len() + 1 }
+        if self.knows_only_downloads() { self.downloaded_lists().count() } else { self.playlists.len() + self.saved_lists().count() + 1 }
     }
 
     pub(super) fn knows_only_downloads(&self) -> bool {
-        self.offline && self.playlists.is_empty() && self.saved.is_empty()
+        self.offline && self.playlists.is_empty() && self.saved_lists().next().is_none()
     }
 }
 
@@ -167,6 +167,7 @@ fn what_it_is(list: &Playlist) -> String {
     let artist = list.creator.as_ref().and_then(|creator| creator.name.as_deref()).filter(|name| !name.is_empty());
     let (what, count) = match (SavedKind::of(&list.uuid), list.known_track_count()) {
         (SavedKind::Mix, _) => return "Mix".into(),
+        (SavedKind::Artist, _) => return "Artist".into(),
         (SavedKind::Album, count) => match artist {
             Some(artist) => return format!("Album · {artist}"),
             None => ("Album", count),

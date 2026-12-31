@@ -1,4 +1,4 @@
-//! Playlists of others, mixes and albums that are saved to the library.
+//! Playlists of others, mixes and albums that are saved to the library, and artists that are followed.
 
 use std::collections::HashSet;
 
@@ -19,7 +19,7 @@ impl App {
 
     /// Whether it is saved to the library, or `None` if it cannot be.
     pub(super) fn is_saved(&self, list: &Playlist) -> Option<bool> {
-        if list.uuid == LIKED_UUID || list.uuid.starts_with("artist:") || self.is_by_user(list) {
+        if list.uuid == LIKED_UUID || self.is_by_user(list) {
             return None;
         }
         if self.saved.iter().any(|saved| saved.list.uuid == list.uuid) {
@@ -33,10 +33,19 @@ impl App {
         (!is_doubtful).then_some(false)
     }
 
-    pub(super) fn set_saved(&mut self, list: Playlist, is_saved: bool) {
+    /// What of it the library shows: artists have no place there yet.
+    pub(super) fn saved_lists(&self) -> impl Iterator<Item = &Playlist> {
+        self.saved.iter().map(|saved| &saved.list).filter(|list| SavedKind::of(&list.uuid) != SavedKind::Artist)
+    }
+
+    pub(super) fn set_saved(&mut self, mut list: Playlist, is_saved: bool) {
         // taking an own playlist out of the library would delete it
         if self.is_saved(&list).is_none() {
             return;
+        }
+        // the card of an artist in the search is called after what it plays
+        if let Some(name) = list.creator.as_ref().and_then(|creator| creator.name.as_ref()).filter(|_| SavedKind::of(&list.uuid) == SavedKind::Artist) {
+            list.title.clone_from(name);
         }
         let entry = Saved { added: None, list };
         Saved::change(&mut self.saved, entry.clone(), is_saved);
@@ -74,14 +83,18 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{vec2, Event, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Shape};
+    use eframe::egui::{vec2, Event, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Shape, Vec2};
 
+    use super::super::pieces::tests::place;
     use super::super::pieces::WallKind;
     use super::super::test_app::{song, Drawn, TestApp};
-    use super::super::{PlAction, LIKED_UUID};
+    use super::super::{PlAction, View, LIKED_UUID};
     use crate::download::store::Collection;
-    use crate::model::{Playlist, PlaylistCreator, Saved, SavedKind};
+    use crate::model::{Artist, ArtistPage, Playlist, PlaylistCreator, Saved, SavedKind, SearchResults};
     use crate::net::{Cmd, Ev};
+    use crate::relief_gl::State;
+    use crate::theme::files::FLOOD;
+    use crate::theme::read::read;
     use crate::ui::icons;
 
     fn by(uuid: &str, title: &str, creator: (Option<u64>, &str)) -> Playlist {
@@ -111,6 +124,7 @@ mod tests {
             (SavedKind::Playlist, vec![at("2026-01-01", theirs())]),
             (SavedKind::Mix, vec![at("2026-01-02", mix())]),
             (SavedKind::Album, vec![at("2026-01-03", album())]),
+            (SavedKind::Artist, vec![]),
         ]
     }
 
@@ -219,7 +233,7 @@ mod tests {
         test.app.cfg.user_id = Some(5);
         let listed = test.app.playlists[0].clone();
         let not_listed_yet = by("new", "New", (Some(5), "Alex"));
-        for list in [listed, not_listed_yet, by(LIKED_UUID, "Liked Songs", (None, "Alex")), by("artist:3", "Three", (None, "Three"))] {
+        for list in [listed, not_listed_yet, by(LIKED_UUID, "Liked Songs", (None, "Alex"))] {
             assert_eq!(test.app.is_saved(&list), None, "{}", list.uuid);
             test.app.open_playlist_from(&list);
             let drawn = settled(&mut test);
@@ -348,7 +362,7 @@ mod tests {
     #[test]
     fn a_library_of_saved_lists_alone_is_not_empty() {
         let mut test = with_library();
-        test.app.cfg.theme = crate::theme::files::FLOOD.into();
+        test.app.cfg.theme = FLOOD.into();
         test.app.playlists.clear();
         test.app.open_wall(WallKind::Playlists);
         for is_offline in [false, true] {
@@ -365,7 +379,7 @@ mod tests {
     #[test]
     fn the_wall_and_the_text_navigation_show_them_too() {
         let mut test = with_library();
-        test.app.cfg.theme = crate::theme::files::FLOOD.into();
+        test.app.cfg.theme = FLOOD.into();
         settled(&mut test);
         test.wait_for_fonts();
         let drawn = settled(&mut test);
@@ -510,5 +524,173 @@ mod tests {
             assert!(test.app.downloads.collection(kind, &list.uuid).is_some(), "{}", list.uuid);
             assert_eq!(test.app.playing_from.as_deref(), Some(list.uuid.as_str()));
         }
+    }
+
+    const BOARD: &str = include_str!("../../examples/themes/board.toml");
+
+    fn marlow() -> Artist {
+        Artist { id: 7, name: "Marlow".into(), picture: Some("a-b".into()) }
+    }
+
+    /// The page of an artist in this theme.
+    fn page_of(theme: &str, window: Vec2) -> TestApp {
+        let mut test = TestApp::new(window);
+        match theme {
+            "Flood" => test.app.cfg.theme = FLOOD.into(),
+            "Board" => test.pick(read(BOARD).unwrap_or_else(|problem| panic!("{problem}"))),
+            _ => {}
+        }
+        test.app.stage.painter.set_state(State::Works);
+        test.wait_for_fonts();
+        test.app.view = View::Artist;
+        test.app.current_artist = Some(7);
+        let page = ArtistPage { artist: marlow(), top_tracks: (1..=6).map(song).collect(), done: true, ..Default::default() };
+        test.app.artist_pages.insert(7, page, 1);
+        settled(&mut test);
+        test
+    }
+
+    /// Scrolls the page until this can be seen.
+    #[track_caller]
+    fn scrolled_to(test: &mut TestApp, label: &str) -> Drawn {
+        for _ in 0..30 {
+            let drawn = settled(test);
+            if !drawn.texts(label).is_empty() {
+                return drawn;
+            }
+            let pointer = place(test, "content").center();
+            let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -20.0), modifiers: Modifiers::NONE };
+            test.frame(vec![Event::PointerMoved(pointer), wheel]);
+        }
+        panic!("no \"{label}\"");
+    }
+
+    #[test]
+    fn the_button_on_the_page_follows_and_stops() {
+        for theme in ["Glass", "Flood", "Board"] {
+            for window in [vec2(1440.0, 900.0), vec2(480.0, 300.0)] {
+                let what = format!("{theme} at {window:?}");
+                let mut test = page_of(theme, window);
+                for (label, change) in [("Follow", "save artist:7"), ("Following", "remove artist:7")] {
+                    let drawn = scrolled_to(&mut test, label);
+                    let family = if label == "Follow" { eframe::egui::FontFamily::Proportional } else { crate::ui::fill_family() };
+                    assert_eq!(heart_beside(&drawn, label).map(|font| font.family), Some(family), "{what}");
+                    sent(&mut test);
+                    test.click(drawn.texts(label)[0].center());
+                    assert_eq!(sent(&mut test), [change], "{what}");
+                }
+                assert!(test.app.saved.is_empty(), "{what}");
+            }
+        }
+    }
+
+    /// Tall, so that all of the header can be seen at once.
+    #[test]
+    fn the_buttons_of_an_artist_fit_into_a_narrow_window() {
+        for theme in ["Glass", "Flood", "Board"] {
+            let mut test = page_of(theme, vec2(480.0, 900.0));
+            for after in ["Follow", "Following"] {
+                let drawn = settled(&mut test);
+                let page = place(&test, "content");
+                let buttons = ["Play", "Shuffle", after, "Share"].map(|label| {
+                    let found = drawn.texts(label).into_iter().find(|found| page.contains_rect(*found));
+                    found.unwrap_or_else(|| panic!("{theme}: no {label} inside {page:?}"))
+                });
+                for (n, button) in buttons.iter().enumerate() {
+                    assert!(buttons[n + 1..].iter().all(|other| !other.intersects(*button)), "{theme}: {buttons:?}");
+                }
+                if after == "Follow" {
+                    test.click(buttons[2].center());
+                }
+            }
+        }
+    }
+
+    /// The search has found an artist.
+    fn searched() -> TestApp {
+        let mut test = TestApp::new(vec2(1440.0, 900.0));
+        test.app.view = View::Search;
+        (test.app.search_query, test.app.last_query) = ("marlow".into(), "marlow".into());
+        test.app.results = Some(SearchResults { artists: vec![marlow()], ..Default::default() });
+        test
+    }
+
+    fn menu_of_the_card(test: &mut TestApp) -> Drawn {
+        let card = settled(test).texts("Marlow")[0].center();
+        test.press(card, PointerButton::Secondary)
+    }
+
+    #[test]
+    fn the_menu_of_an_artist_follows() {
+        let mut test = searched();
+        for (label, change) in [("Follow", "save artist:7"), ("Following", "remove artist:7")] {
+            let menu = menu_of_the_card(&mut test);
+            let entry = menu.texts(&format!("{}  {label}", icons::HEART))[0].center();
+            sent(&mut test);
+            test.click(entry);
+            assert_eq!(sent(&mut test), [change]);
+            if let Some(kept) = test.app.saved.first() {
+                assert_eq!((kept.list.title.as_str(), kept.list.cover_url()), ("Marlow", marlow().picture_url(320)), "the name, not what the card is about");
+            }
+        }
+        assert!(test.app.saved.is_empty());
+    }
+
+    #[test]
+    fn an_artist_has_no_entries_for_playlists() {
+        let mut test = searched();
+        test.app.downloads.sign_in(5);
+        for is_followed in [false, true] {
+            if is_followed {
+                test.app.set_saved(marlow().as_list(), true);
+            }
+            let menu = menu_of_the_card(&mut test);
+            assert!(menu.contains("Add to queue") && menu.contains(if is_followed { "Following" } else { "Follow" }), "{is_followed}");
+            for entry in ["Add to playlist", "Download", "Turn Mix", "Edit details", "Delete", "to library", "from library"] {
+                assert!(!menu.contains(entry), "{is_followed}: {entry}");
+            }
+            test.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        }
+    }
+
+    #[test]
+    fn a_refused_change_goes_back_and_is_told() {
+        let mut test = page_of("Glass", vec2(1440.0, 900.0));
+        let button = scrolled_to(&mut test, "Follow").texts("Follow")[0].center();
+        test.click(button);
+        let change = test.app.net.sent();
+        assert!(settled(&mut test).contains("Following"));
+        // what the worker sends then
+        tell(&mut test, Ev::Error("HTTP 403".into()));
+        tell(&mut test, Ev::Saved(vec![(SavedKind::Artist, vec![])], change));
+        let drawn = settled(&mut test);
+        assert!(!drawn.contains("Following") && !drawn.texts("Follow").is_empty());
+        assert!(drawn.contains("HTTP 403"));
+    }
+
+    /// Until the library has a place for them.
+    #[test]
+    fn the_library_leaves_artists_out() {
+        let mut test = with_library();
+        let follow = |test: &mut TestApp| test.app.set_saved(marlow().as_list(), true);
+        follow(&mut test);
+        assert!(!settled(&mut test).contains("Marlow"), "the list");
+        test.app.cfg.theme = FLOOD.into();
+        settled(&mut test);
+        test.wait_for_fonts();
+        assert!(!settled(&mut test).contains("Marlow"), "the names");
+        test.app.open_wall(WallKind::Playlists);
+        for _ in 0..10 {
+            settled(&mut test);
+        }
+        assert!(!settled(&mut test).contains("Marlow"), "the wall");
+        assert_eq!(test.app.playlists_of_all(0..100).len(), 6);
+
+        test.app.playlists.clear();
+        test.app.saved.clear();
+        follow(&mut test);
+        assert!(settled(&mut test).contains("You have no playlists yet"));
+        test.app.offline = true;
+        assert!(settled(&mut test).contains("Nothing is downloaded yet"));
     }
 }

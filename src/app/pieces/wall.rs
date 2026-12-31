@@ -551,7 +551,7 @@ impl App {
             None
         } else if self.playlists_loading {
             Some("Loading playlists…")
-        } else if !self.saved.is_empty() {
+        } else if self.saved_lists().next().is_some() {
             None
         } else {
             Some("You have no playlists yet.")

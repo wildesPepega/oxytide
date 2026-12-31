@@ -1129,6 +1129,7 @@ impl TidalClient {
             SavedKind::Playlist => self.saved_of_user(user_id, "playlists", saved_playlist).await,
             SavedKind::Album => self.saved_of_user(user_id, "albums", saved_album).await,
             SavedKind::Mix => self.saved_mixes().await,
+            SavedKind::Artist => self.saved_of_user(user_id, "artists", saved_artist).await,
         }
     }
 
@@ -1139,7 +1140,7 @@ impl TidalClient {
         loop {
             let (limit, offset) = (SAVED_PAGE.to_string(), pages.sent.to_string());
             let mut query = vec![("countryCode", cc.as_str()), ("limit", &limit), ("offset", &offset)];
-            if what == "albums" {
+            if what != "playlists" {
                 query.extend([("order", "DATE"), ("orderDirection", "DESC")]);
             }
             let value = self.get_value(&format!("{API_URL}/users/{user_id}/favorites/{what}"), &query).await?;
@@ -1176,7 +1177,7 @@ impl TidalClient {
         }
     }
 
-    /// Saves a playlist of somebody else, a mix or an album to the library, or takes it out.
+    /// Saves a playlist of somebody else, a mix or an album to the library or follows an artist, or takes that back.
     pub async fn set_saved(&mut self, uuid: &str, is_saved: bool) -> Result<()> {
         use reqwest::Method;
         let user_id = self.user_id.ok_or_else(|| anyhow!("not signed in"))?;
@@ -1184,12 +1185,12 @@ impl TidalClient {
         if let Some(id) = uuid.strip_prefix("mix:") {
             let what = if is_saved { "add" } else { "remove" };
             self.write(Method::PUT, &format!("{API_V2_URL}/favorites/mixes/{what}?mixIds={id}&onArtifactNotFound=FAIL&countryCode={cc}"), &[], None).await?;
-        } else if let Some(id) = uuid.strip_prefix("album:") {
-            let albums = format!("{API_URL}/users/{user_id}/favorites/albums");
+        } else if let Some((kind @ ("album" | "artist"), id)) = uuid.split_once(':') {
+            let all = format!("{API_URL}/users/{user_id}/favorites/{kind}s");
             if is_saved {
-                self.write(Method::POST, &albums, &[("albumIds", id), ("countryCode", &cc)], None).await?;
+                self.write(Method::POST, &all, &[(&format!("{kind}Ids"), id), ("countryCode", &cc)], None).await?;
             } else {
-                self.write(Method::DELETE, &format!("{albums}/{id}?countryCode={cc}"), &[], None).await?;
+                self.write(Method::DELETE, &format!("{all}/{id}?countryCode={cc}"), &[], None).await?;
             }
         } else {
             let folders = format!("{API_V2_URL}/my-collection/playlists/folders");
@@ -1811,6 +1812,10 @@ fn saved_playlist(item: &Value) -> Option<Playlist> {
 
 fn saved_album(item: &Value) -> Option<Playlist> {
     serde_json::from_value::<Album>(item.clone()).ok().map(|album| album.as_playlist())
+}
+
+fn saved_artist(item: &Value) -> Option<Playlist> {
+    serde_json::from_value::<Artist>(item.clone()).ok().map(|artist| artist.as_list())
 }
 
 /// One of TIDAL's "most listened" mixes (of all time, a year or a month), with its date, as a
@@ -2586,6 +2591,59 @@ mod saved_tests {
             let head = head.to_ascii_lowercase();
             assert_eq!(head.contains("x-tidal-client-version: "), line.contains(" /v2/"), "{head}");
             assert!(!line.starts_with("PUT ") || head.contains("content-length: 0"), "{head}");
+        }
+    }
+
+    #[test]
+    fn followed_artists_are_read_page_by_page() {
+        let (address, seen) = serve(|line| {
+            let entry = |n: usize| serde_json::json!({ "created": format!("2026-12-01T00:00:00.{n:03}+0000"), "item": { "id": 100 + n, "name": format!("Band {n}"), "picture": "a-b" } });
+            let items: Vec<_> = (0..120).skip(number(line, "offset")).take(number(line, "limit")).map(entry).collect();
+            (200, serde_json::json!({ "limit": 50, "totalNumberOfItems": 120, "items": items }).to_string())
+        });
+        let saved = wait(signed_in(&address).saved(SavedKind::Artist)).unwrap();
+        assert_eq!(saved.len(), 120);
+        let last = &saved[119];
+        assert_eq!((last.list.uuid.as_str(), last.list.title.as_str(), last.added.as_deref()), ("artist:219", "Band 119", Some("2026-12-01T00:00:00.119+0000")));
+        assert_eq!(last.list.cover_url().as_deref(), Some("https://resources.tidal.com/images/a/b/320x320.jpg"));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(seen.iter().all(|line| line.starts_with("GET /v1/users/1/favorites/artists?") && line.contains("countryCode=DE") && line.contains("limit=50")), "{seen:?}");
+    }
+
+    #[test]
+    fn an_artist_without_a_picture_is_kept() {
+        let (address, _) = serve(|_| {
+            let items = serde_json::json!([
+                { "created": "2026-12-03", "item": { "id": 3, "name": "Cover", "picture": null, "selectedAlbumCoverFallback": "c-d" } },
+                { "created": "2026-12-02", "item": { "id": 4, "name": "Neither", "picture": null } },
+                { "created": "2026-12-01", "item": null },
+            ]);
+            (200, serde_json::json!({ "totalNumberOfItems": 3, "items": items }).to_string())
+        });
+        let saved = wait(signed_in(&address).saved(SavedKind::Artist)).unwrap();
+        assert_eq!(names(&saved), [("artist:3", "Cover"), ("artist:4", "Neither")]);
+        assert_eq!(saved.iter().map(|saved| saved.list.cover_url().is_some()).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn following_and_stopping_ask_for_that_artist() {
+        for (is_saved, line, form) in [(true, "POST /v1/users/1/favorites/artists ", "artistIds=3&countryCode=DE"), (false, "DELETE /v1/users/1/favorites/artists/3?countryCode=DE ", "")] {
+            let sent = changes("artist:3", is_saved, serde_json::Value::Null);
+            assert_eq!(sent.len(), 1, "{is_saved}: {sent:?}");
+            let (head, body) = sent[0].split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with(line), "{is_saved}: {head}");
+            assert_eq!(body, form, "{is_saved}");
+        }
+    }
+
+    #[test]
+    fn no_other_request_is_made_for_it() {
+        for is_saved in [true, false] {
+            let (address, seen) = serve(|_| (200, "{}".into()));
+            wait(signed_in(&address).set_saved("artist:3", is_saved)).unwrap();
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{is_saved}: {seen:?}");
         }
     }
 
