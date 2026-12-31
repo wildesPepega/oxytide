@@ -9,11 +9,11 @@ use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::check::check;
 use crate::fsx;
-use crate::theme::files::{is_valid, list, read_text, write_copy, Stamp, Watched, MAX_FILES, NO_FILE, WRONG_NAME};
+use crate::theme::files::{is_valid, list, read_text, write_copy, Watched, MAX_FILES, NO_FILE, WRONG_NAME};
 use crate::theme::fonts::{is_plain, read_file};
 use crate::theme::reader::Problem;
 
@@ -25,6 +25,8 @@ const MAX_BYTES: usize = 256 * 1024;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// A page asks once a second, so each time it asks there is a look.
 const LOOK_EVERY: Duration = Duration::from_millis(800);
+/// A file that is new to the overlay counts at once if nobody has written to it for so long.
+const SETTLED_AFTER: Duration = Duration::from_secs(2);
 /// How long a request waits for a theme of which another version is known, for one that is not known, and for a
 /// font or a picture. It counts from when the folder was last seen to do something.
 const LOOK_PATIENCE: Duration = Duration::from_millis(250);
@@ -44,7 +46,7 @@ pub enum News {
 
 #[derive(Clone)]
 enum Job {
-    Look { id: String, now: Instant, done: Sender<()> },
+    Look { id: String, done: Sender<()> },
     File { name: String, send: Sender<Option<Vec<u8>>> },
     Read,
     Copy(String),
@@ -55,11 +57,29 @@ enum Job {
 #[derive(Clone)]
 struct Known {
     file: Watched,
+    /// False while its first version may still be half saved.
+    is_read: bool,
     /// The last version that can be used.
     good: Option<Arc<str>>,
-    /// `None`: it has to be looked at again.
+    /// When the last look ended. `None`: it has to be looked at again.
     looked: Option<Instant>,
     asked: Instant,
+}
+
+/// What can be said of an own theme.
+enum Own {
+    /// The folder has not answered yet, or the file may still be half saved.
+    Unknown,
+    Missing,
+    /// With the last version that can be used.
+    Found(Option<Arc<str>>),
+}
+
+enum Seen {
+    /// It is not time for another look.
+    Nothing,
+    Missing,
+    File(Known),
 }
 
 #[derive(Default)]
@@ -95,6 +115,9 @@ pub struct Looks {
     /// Whoever holds it keeps the folder from answering.
     #[cfg(test)]
     gate: Mutex<()>,
+    /// How far the clock is ahead of the real one.
+    #[cfg(test)]
+    ahead: Mutex<Duration>,
 }
 
 impl Looks {
@@ -104,6 +127,8 @@ impl Looks {
             state: Mutex::default(),
             #[cfg(test)]
             gate: Mutex::default(),
+            #[cfg(test)]
+            ahead: Mutex::default(),
         })
     }
 
@@ -111,37 +136,63 @@ impl Looks {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn ahead(&self) -> Duration {
+        #[cfg(test)]
+        return *self.ahead.lock().unwrap();
+        #[cfg(not(test))]
+        Duration::ZERO
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + self.ahead()
+    }
+
     /// The text to be shown for the theme with this id, and its version.
     pub fn css(self: &Arc<Self>, id: &str) -> (String, u64) {
-        self.css_at(id, Instant::now())
+        let good = match self.own(id) {
+            Own::Found(good) => good,
+            Own::Unknown | Own::Missing => None,
+        };
+        let text = good.as_deref().unwrap_or(builtin(id).2);
+        (text.to_owned(), self.version(text))
     }
 
-    fn css_at(self: &Arc<Self>, id: &str, now: Instant) -> (String, u64) {
-        let own = self.own(id, now).and_then(|known| known.good);
-        let text = own.as_deref().unwrap_or_else(|| builtin(id).2);
+    fn version(&self, text: &str) -> u64 {
         let mut version = DefaultHasher::new();
         (text, self.state().reloads).hash(&mut version);
-        (text.to_owned(), version.finish())
+        version.finish()
     }
 
-    /// The id of the theme for a page: the one it asks for by name, if there is one, or else the chosen one.
-    pub fn pick(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> String {
+    /// The id and the version of the theme for a page: the one it asks for by name, if there is one, or else the
+    /// chosen one. `None` while that is not known.
+    pub fn pick(self: &Arc<Self>, asked: Option<&str>, chosen: &str) -> Option<(String, u64)> {
+        let shown = |id: &str, good: Option<Arc<str>>| Some((id.to_owned(), self.version(good.as_deref().unwrap_or(builtin(id).2))));
         if let Some(name) = asked.filter(|name| is_valid(name)) {
-            if self.own(name, Instant::now()).is_some() {
-                return name.to_owned();
+            match self.own(name) {
+                Own::Unknown => return None,
+                Own::Found(good) => return shown(name, good),
+                Own::Missing => {}
             }
             if let Some((id, ..)) = BUILTIN.iter().find(|(id, ..)| name_of(id) == name) {
-                return (*id).to_owned();
+                return shown(id, None);
             }
         }
-        if is_valid(chosen) { chosen.to_owned() } else { builtin(chosen).0.to_owned() }
+        if !is_valid(chosen) {
+            return shown(builtin(chosen).0, None);
+        }
+        match self.own(chosen) {
+            Own::Unknown => None,
+            Own::Found(good) => shown(chosen, good),
+            Own::Missing => shown(chosen, None),
+        }
     }
 
     /// What is known of this own theme, after a look at its file if it is time for one.
-    fn own(self: &Arc<Self>, id: &str, now: Instant) -> Option<Known> {
+    fn own(self: &Arc<Self>, id: &str) -> Own {
         if !is_valid(id) {
-            return None;
+            return Own::Missing;
         }
+        let now = self.now();
         let mut state = self.state();
         let is_idle = state.jobs.is_empty();
         let is_looking = state.jobs.iter().any(|job| matches!(job, Job::Look { id: other, .. } if other == id));
@@ -149,24 +200,23 @@ impl Looks {
             Some(known) => {
                 known.asked = now;
                 if is_looking || known.is_fresh(now) {
-                    return Some(known.clone());
+                    return known.told();
                 }
                 if is_idle { LOOK_PATIENCE } else { Duration::ZERO }
             }
             None => {
                 let left = state.left(FIRST_PATIENCE);
                 if left.is_zero() {
-                    return None;
+                    return Own::Unknown;
                 }
                 left
             }
         };
-        let answer = self.ask(&mut state, |done| Job::Look { id: id.to_owned(), now, done });
+        let answer = self.ask(&mut state, |done| Job::Look { id: id.to_owned(), done });
         drop(state);
-        if let Some(answer) = answer {
-            let _ = answer.recv_timeout(patience);
-        }
-        self.state().known.get(id).cloned()
+        let has_looked = answer.is_some_and(|answer| answer.recv_timeout(patience).is_ok());
+        let state = self.state();
+        state.known.get(id).map_or(if has_looked { Own::Missing } else { Own::Unknown }, Known::told)
     }
 
     /// A font or a picture of the folder.
@@ -225,11 +275,13 @@ impl Looks {
     /// The answer tells what has come of it.
     fn work_on(&self, job: Job) -> Box<dyn FnOnce(&mut State)> {
         match job {
-            Job::Look { id, now, done } => {
-                let known = self.look(&id, now);
+            Job::Look { id, done } => {
+                let seen = self.look(&id);
                 Box::new(move |state| {
-                    if let Some(known) = known {
-                        state.remember(id, known);
+                    match seen {
+                        Seen::Nothing => {}
+                        Seen::Missing => drop(state.known.remove(&id)),
+                        Seen::File(known) => state.remember(id, known),
                     }
                     let _ = done.send(());
                 })
@@ -253,31 +305,35 @@ impl Looks {
         }
     }
 
-    /// `None` if there is nothing to be remembered.
-    fn look(&self, id: &str, now: Instant) -> Option<Known> {
-        let path = path_of(&self.dir, id);
+    fn look(&self, id: &str) -> Seen {
         let known = self.state().known.get(id).cloned();
-        let mut known = match known {
-            Some(known) if known.is_fresh(now) => return None,
-            Some(mut known) => {
-                known.looked = Some(now);
-                if !known.file.has_changed() {
-                    return Some(known);
-                }
-                known
-            }
-            None => Known { file: Watched::new(path.clone(), Some(Stamp::of(&path)?)), good: None, looked: Some(now), asked: now },
-        };
-        match read(&path) {
-            Ok(text) => known.good = Some(text.into()),
-            Err(_) => known.file.forget(),
+        let is_first = known.is_none();
+        let new = || Known { file: Watched::new(path_of(&self.dir, id), None), is_read: false, good: None, looked: None, asked: self.now() };
+        let mut known = known.unwrap_or_else(new);
+        if known.is_fresh(self.now()) {
+            return Seen::Nothing;
         }
-        Some(known)
+        let has_changed = known.file.has_changed();
+        if !known.is_read && known.file.is_gone() {
+            return Seen::Missing;
+        }
+        if has_changed || is_first && known.file.is_older_than(SETTLED_AFTER, SystemTime::now() + self.ahead()) {
+            if let Some(text) = known.file.read(read) {
+                known.is_read = true;
+                match text {
+                    Ok(text) => known.good = Some(text.into()),
+                    Err(_) => known.file.forget(),
+                }
+            }
+        }
+        // Not when it was asked for: a slow folder can have answered much later.
+        known.looked = Some(self.now());
+        Seen::File(known)
     }
 
     fn search(&self) -> Vec<(String, Option<Problem>)> {
         let found = list(&self.dir, ENDING);
-        let is_used = |known: &Known| Instant::now().saturating_duration_since(known.asked) < IN_USE_FOR;
+        let is_used = |known: &Known| self.now().saturating_duration_since(known.asked) < IN_USE_FOR;
         let used: Vec<String> = self.state().known.iter().filter(|(_, known)| is_used(known)).map(|(id, _)| id.clone()).collect();
         let used = used.into_iter().filter(|id| !found.iter().any(|(other, _)| other == id)).map(|id| (id, None));
         let mut ids: Vec<_> = used.chain(found.iter().cloned()).take(MAX_FILES).collect();
@@ -355,6 +411,10 @@ impl Looks {
 }
 
 impl Known {
+    fn told(&self) -> Own {
+        if self.is_read { Own::Found(self.good.clone()) } else { Own::Unknown }
+    }
+
     fn is_fresh(&self, now: Instant) -> bool {
         self.looked.is_some_and(|looked| now.saturating_duration_since(looked) < LOOK_EVERY)
     }
@@ -409,6 +469,11 @@ impl Looks {
         self.gate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Lets time go by.
+    pub fn pass(&self, time: Duration) {
+        *self.ahead.lock().unwrap() += time;
+    }
+
     fn jobs(&self) -> usize {
         self.state().jobs.len()
     }
@@ -421,7 +486,6 @@ impl Looks {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::time::Duration;
 
     use super::*;
     use crate::theme::files::tests::Folder;
@@ -430,34 +494,46 @@ mod tests {
     const GREEN: &str = ".card { color: green; }";
     const BROKEN: &str = ".card {\n  color: blue;\n";
     const WAVEFORM: &str = BUILTIN[0].2;
+    const A_WHILE: Duration = Duration::from_secs(3600);
 
-    /// A folder, and a page that asks for its themes as if the seconds went by.
+    /// A folder with old files, and a page that asks for its themes as if the seconds went by.
     struct Page {
         folder: Folder,
         looks: Arc<Looks>,
-        now: Instant,
     }
 
     impl Page {
         fn new(name: &str, files: &[(&str, &str)]) -> Self {
             let folder = Folder::new(&format!("looks-{name}"), files);
-            Self { looks: Looks::new(folder.0.clone()), folder, now: Instant::now() }
+            let looks = Looks::new(folder.0.clone());
+            looks.pass(A_WHILE);
+            Self { folder, looks }
         }
 
         fn write(&self, name: &str, text: impl AsRef<[u8]>) {
-            fs::write(self.folder.0.join(name), text).unwrap();
+            let path = self.folder.0.join(name);
+            fs::write(&path, text).unwrap();
+            fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() + self.looks.ahead()).unwrap();
         }
 
         /// What is known a second later, when the look of that second has ended.
-        fn ask(&mut self, id: &str) -> (String, u64) {
-            self.now += Duration::from_secs(1);
-            self.looks.css_at(id, self.now);
+        fn ask(&self, id: &str) -> (String, u64) {
+            self.looks.pass(Duration::from_secs(1));
+            self.looks.css(id);
             settle(&self.looks);
-            self.looks.css_at(id, self.now)
+            self.looks.css(id)
         }
 
-        fn css(&mut self, id: &str) -> String {
+        fn css(&self, id: &str) -> String {
             self.ask(id).0
+        }
+
+        /// The id that a page is told a second later.
+        fn pick(&self, asked: Option<&str>, chosen: &str) -> Option<String> {
+            self.looks.pass(Duration::from_secs(1));
+            self.looks.pick(asked, chosen);
+            settle(&self.looks);
+            self.looks.pick(asked, chosen).map(|(id, _)| id)
         }
 
         fn listed(&self) -> Vec<(String, String)> {
@@ -495,13 +571,16 @@ mod tests {
 
     #[test]
     fn a_saved_change_is_seen() {
-        let mut page = Page::new("change", &[("mine.css", RED)]);
+        let page = Page::new("change", &[("mine.css", RED)]);
         let (css, version) = page.ask("mine");
         assert_eq!(css, RED, "the first look counts at once");
         assert_eq!(page.ask("mine"), (css, version));
         page.write("mine.css", GREEN);
-        assert_eq!(page.looks.css_at("mine", page.now + Duration::from_millis(700)).0, RED, "too early for a look");
         assert_eq!(page.css("mine"), RED, "it may still be half saved");
+        page.looks.pass(Duration::from_millis(300));
+        page.looks.css("mine");
+        settle(&page.looks);
+        assert_eq!(page.looks.css("mine").0, RED, "too early for another look");
         let (css, changed) = page.ask("mine");
         assert!(css == GREEN && changed != version);
 
@@ -510,12 +589,14 @@ mod tests {
         page.write("mine.css", RED);
         assert_eq!((page.css("mine"), page.css("mine")), (GREEN.into(), RED.into()), "the empty moment is never shown");
         assert_eq!(page.ask("mine").1, version);
-        assert_eq!(Looks::new(page.folder.0.clone()).css("mine").1, version, "the same after a restart");
+        let after_a_restart = Looks::new(page.folder.0.clone());
+        after_a_restart.pass(2 * A_WHILE);
+        assert_eq!(after_a_restart.css("mine").1, version);
     }
 
     #[test]
     fn the_last_good_version_stays_while_a_file_is_broken_or_gone() {
-        let mut page = Page::new("broken", &[("mine.css", RED)]);
+        let page = Page::new("broken", &[("mine.css", RED)]);
         let good = page.ask("mine");
         page.write("mine.css", BROKEN);
         assert_eq!([(); 3].map(|()| page.ask("mine")), [(); 3].map(|()| good.clone()));
@@ -529,19 +610,103 @@ mod tests {
 
     #[test]
     fn a_file_broken_from_the_start_shows_waveform() {
-        let mut page = Page::new("broken-first", &[("mine.css", BROKEN)]);
+        let page = Page::new("broken-first", &[("mine.css", BROKEN)]);
         for id in ["mine", "none", "", "builtin:waveform", "builtin:none", "../mine", "My Card"] {
             assert_eq!(page.css(id), WAVEFORM, "{id}");
         }
         page.write("mine.css", RED);
         assert_eq!((page.css("mine"), page.css("mine")), (WAVEFORM.into(), RED.into()));
-        page.write("none.css", GREEN);
-        assert_eq!(page.css("none"), GREEN);
+    }
+
+    #[test]
+    fn a_file_that_appears_is_never_shown_half_saved() {
+        let page = Page::new("appears", &[]);
+        assert_eq!((page.css("mine"), page.pick(None, "mine")), (WAVEFORM.into(), Some("mine".into())));
+        assert_eq!(page.pick(Some("mine"), ""), Some("builtin:waveform".into()));
+        page.write("mine.css", "");
+        assert_eq!((page.pick(Some("mine"), ""), page.looks.css("mine").0), (None, WAVEFORM.into()));
+        page.write("mine.css", RED);
+        assert_eq!((page.pick(None, "mine"), page.looks.css("mine").0), (None, WAVEFORM.into()));
+        assert_eq!((page.pick(Some("mine"), ""), page.looks.css("mine").0), (Some("mine".into()), RED.into()));
+
+        for (name, ago) in [("now", 0), ("just-now", 1)] {
+            page.write(&format!("{name}.css"), GREEN);
+            page.looks.pass(Duration::from_millis(ago * 500));
+            assert_eq!((page.pick(Some(name), ""), page.pick(Some(name), "")), (None, Some(name.into())), "{name}");
+        }
+        let file = |name: &str, time: SystemTime| {
+            page.write(&format!("{name}.css"), GREEN);
+            fs::File::options().write(true).open(page.folder.0.join(format!("{name}.css"))).unwrap().set_modified(time).unwrap();
+        };
+        let now = SystemTime::now() + page.looks.ahead();
+        file("late", now + Duration::from_secs(86400));
+        assert_eq!((page.pick(Some("late"), ""), page.pick(Some("late"), "")), (None, Some("late".into())));
+        file("old", now - Duration::from_secs(5));
+        file("of-a-store", SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        for name in ["old", "of-a-store"] {
+            let id = page.looks.pick(Some(name), "").map(|(id, _)| id);
+            assert_eq!((id, page.looks.css(name).0), (Some(name.into()), GREEN.into()), "{name}");
+        }
+
+        page.write("gone.css", "");
+        assert_eq!(page.pick(Some("gone"), ""), None);
+        fs::remove_file(page.folder.0.join("gone.css")).unwrap();
+        assert_eq!(page.pick(Some("gone"), ""), Some("builtin:waveform".into()));
+        page.write("broken.css", BROKEN);
+        assert_eq!(page.pick(None, "broken"), None);
+        assert_eq!((page.pick(None, "broken"), page.looks.css("broken").0), (Some("broken".into()), WAVEFORM.into()));
+    }
+
+    #[test]
+    fn a_folder_that_answers_late_shows_nothing_half_saved() {
+        let page = Page::new("late", &[("mine.css", RED)]);
+        page.css("mine");
+        let hanging = page.looks.hang();
+        page.looks.pass(Duration::from_secs(1));
+        assert_eq!(page.looks.css("mine").0, RED);
+        page.looks.pass(Duration::from_secs(5));
+        page.write("mine.css", "");
+        drop(hanging);
+        settle(&page.looks);
+        for _ in 0..3 {
+            assert_eq!(page.looks.css("mine").0, RED, "both looks came at the same moment");
+            settle(&page.looks);
+        }
+        page.write("mine.css", GREEN);
+        assert_eq!((page.css("mine"), page.css("mine")), (RED.into(), GREEN.into()));
+    }
+
+    #[test]
+    fn nothing_is_told_before_the_folder_has_answered() {
+        let page = Page::new("no-answer-yet", &[("mine.css", RED), ("broken.css", BROKEN)]);
+        let pick = |asked: Option<&str>, chosen: &str| page.looks.pick(asked, chosen).map(|(id, _)| id);
+        let waveform = || Some("builtin:waveform".to_owned());
+        let hanging = page.looks.hang();
+        let start = Instant::now();
+        for (asked, chosen) in [(Some("mine"), ""), (None, "mine"), (Some("none"), "mine"), (Some("waveform"), ""), (Some("broken"), "")] {
+            assert_eq!(pick(asked, chosen), None, "{asked:?} {chosen}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        for chosen in ["", "builtin:waveform", "builtin:none", "My Card"] {
+            assert_eq!((pick(None, chosen), pick(Some("../mine"), chosen)), (waveform(), waveform()), "{chosen}");
+        }
+        drop(hanging);
+        settle(&page.looks);
+        assert_eq!((pick(Some("mine"), ""), pick(None, "mine")), (Some("mine".into()), Some("mine".into())));
+        assert_eq!((pick(Some("none"), "mine"), pick(Some("none"), ""), pick(Some("waveform"), "mine")), (Some("mine".into()), waveform(), waveform()));
+        assert_eq!((pick(None, "none"), pick(None, "broken")), (Some("none".into()), Some("broken".into())));
+
+        let told = page.looks.pick(None, "mine");
+        let _hanging = page.looks.hang();
+        for _ in 0..30 {
+            page.looks.pass(Duration::from_secs(1));
+            assert_eq!((page.looks.pick(None, "mine"), page.looks.pick(Some("mine"), "")), (told.clone(), told.clone()));
+        }
     }
 
     #[test]
     fn a_file_that_comes_back_is_used_again() {
-        let mut page = Page::new("back", &[("mine.css", RED)]);
+        let page = Page::new("back", &[("mine.css", RED)]);
         page.css("mine");
         let [file, away] = ["mine.css", "away"].map(|name| page.folder.0.join(name));
         fs::rename(&file, &away).unwrap();
@@ -558,9 +723,10 @@ mod tests {
     #[test]
     fn an_own_file_goes_before_the_built_in_one_of_its_name() {
         let page = Page::new("own-first", &[("mine.css", RED)]);
-        let pick = |asked: Option<&str>, chosen: &str| page.looks.pick(asked, chosen);
+        let pick = |asked: Option<&str>, chosen: &str| page.looks.pick(asked, chosen).unwrap().0;
         assert_eq!(pick(Some("waveform"), "mine"), "builtin:waveform");
         page.write("waveform.css", GREEN);
+        page.looks.pass(A_WHILE);
         assert_eq!(pick(Some("waveform"), "mine"), "waveform");
         assert_eq!(page.looks.css("waveform").0, GREEN);
         assert_eq!(page.looks.css("builtin:waveform").0, WAVEFORM);
@@ -599,7 +765,7 @@ mod tests {
 
     #[test]
     fn a_copy_of_a_broken_file_is_its_last_good_version() {
-        let mut page = Page::new("copy-broken", &[("mine.css", RED), ("other.css", BROKEN)]);
+        let page = Page::new("copy-broken", &[("mine.css", RED), ("other.css", BROKEN)]);
         page.css("mine");
         page.write("mine.css", GREEN);
         assert_eq!((page.copy("mine"), page.read("mine-copy")), (Ok("mine-copy".into()), GREEN.into()), "the file as it is now");
@@ -612,7 +778,7 @@ mod tests {
 
     #[test]
     fn too_large_or_no_text_is_reported() {
-        let mut page = Page::new("large", &[("a.css", RED), ("b.css", RED), ("c.css", RED), ("notes.txt", "")]);
+        let page = Page::new("large", &[("a.css", RED), ("b.css", RED), ("c.css", RED), ("notes.txt", "")]);
         for id in ["a", "b", "c"] {
             page.css(id);
         }
@@ -640,7 +806,7 @@ mod tests {
     #[test]
     fn a_linked_theme_works() {
         let store = Folder::new("looks-store", &[("one", RED), ("two", GREEN)]);
-        let mut page = Page::new("linked", &[]);
+        let page = Page::new("linked", &[]);
         let link = page.folder.0.join("mine.css");
         std::os::unix::fs::symlink(store.0.join("one"), &link).unwrap();
         assert_eq!(page.css("mine"), RED);
@@ -653,10 +819,11 @@ mod tests {
 
     #[test]
     fn many_names_do_not_stay_in_memory() {
-        let mut page = Page::new("many", &[]);
+        let page = Page::new("many", &[]);
         for i in 0..150 {
             page.write(&format!("t{i:03}.css"), RED);
         }
+        page.looks.pass(A_WHILE);
         for i in 0..150 {
             assert_eq!(page.css(&format!("t{i:03}")), RED);
             page.css(&format!("none{i}"));
@@ -671,15 +838,15 @@ mod tests {
 
     #[test]
     fn a_folder_that_hangs_costs_no_answer() {
-        let mut page = Page::new("hangs", &[("mine.css", RED), ("late.css", GREEN), ("a.png", "a picture")]);
+        let page = Page::new("hangs", &[("mine.css", RED), ("late.css", GREEN), ("a.png", "a picture")]);
         page.css("mine");
         page.write("mine.css", GREEN);
         let looks = page.looks.clone();
         let hanging = looks.hang();
         let start = Instant::now();
         for _ in 0..50 {
-            page.now += Duration::from_secs(1);
-            assert_eq!(page.looks.css_at("mine", page.now).0, RED);
+            page.looks.pass(Duration::from_secs(1));
+            assert_eq!(page.looks.css("mine").0, RED);
         }
         assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         assert_eq!(page.looks.css("late").0, WAVEFORM);
@@ -707,7 +874,7 @@ mod tests {
 
     #[test]
     fn reload_makes_another_version() {
-        let mut page = Page::new("reload", &[("mine.css", RED)]);
+        let page = Page::new("reload", &[("mine.css", RED)]);
         let before = page.ask("mine");
         page.write("new.css", GREEN);
         page.looks.reload();

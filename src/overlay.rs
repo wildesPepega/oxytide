@@ -450,13 +450,13 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
     }
 }
 
-/// Where the theme for a page is. The address changes with each version of it.
-fn theme_address(shared: &Mutex<Shared>, looks: &Arc<Looks>, query: &str) -> String {
+/// Where the theme for a page is. The address changes with each version of it. `None` while it is not known what
+/// to show: the page keeps what it has.
+fn theme_address(shared: &Mutex<Shared>, looks: &Arc<Looks>, query: &str) -> Option<String> {
     let asked = query.split('&').find_map(|part| part.strip_prefix("theme=")).and_then(decode);
     let chosen = shared.lock().map_or_default(|s| s.theme.clone());
-    let id = looks.pick(asked.as_deref(), &chosen);
-    let (_, version) = looks.css(&id);
-    format!("/theme/{id}.css?v={version}")
+    let (id, version) = looks.pick(asked.as_deref(), &chosen)?;
+    Some(format!("/theme/{id}.css?v={version}"))
 }
 
 /// The type and the content of a theme, or of a font or a picture beside the themes.
@@ -803,6 +803,8 @@ mod tests {
 
     fn server_with(port: u16, themes: PathBuf) -> Overlay {
         let mut o = Overlay::new(themes);
+        // the files count as old ones
+        o.looks().pass(Duration::from_secs(60));
         o.set_features(Features { page: true, api: true, any_origin: false });
         o.apply(true, port, false);
         assert!(o.running(), "{:?}", o.error);
@@ -1059,6 +1061,22 @@ mod tests {
             let answer = get(27262, path);
             assert!(answer.starts_with("HTTP/1.1 404") && answer.contains("switched off"), "{path}: {answer}");
         }
+    }
+
+    #[test]
+    fn no_theme_is_told_before_the_folder_has_answered() {
+        let folder = Folder::new("overlay-first", &[("mine.css", RED_CARD)]);
+        let o = server_with(27264, folder.0.clone());
+        let hanging = o.looks().hang();
+        let theme = |query: &str| body(&get(27264, &format!("/overlay.json{query}"))).get("theme").cloned();
+        assert_eq!(theme("?theme=mine"), Some(serde_json::Value::Null));
+        assert!(theme("").unwrap().is_string());
+        o.set_theme("mine");
+        assert_eq!(theme(""), Some(serde_json::Value::Null));
+        drop(hanging);
+        until(|| theme("").unwrap().is_string());
+        assert_eq!(css_of(27264, ""), ("/theme/mine.css".to_string(), RED_CARD.to_string()));
+        assert_eq!(css_of(27264, "?theme=none").0, "/theme/mine.css");
     }
 
     #[test]

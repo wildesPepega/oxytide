@@ -198,6 +198,27 @@ impl Watched {
         has_changed
     }
 
+    pub(crate) fn is_gone(&self) -> bool {
+        self.last.is_none()
+    }
+
+    /// Whether the version of the last check was as old as this at the time `now`.
+    pub(crate) fn is_older_than(&self, age: Duration, now: SystemTime) -> bool {
+        let changed = self.last.as_ref().and_then(|last| last.changed);
+        changed.and_then(|changed| now.duration_since(changed).ok()).is_some_and(|old| old >= age)
+    }
+
+    /// What `read` makes of the version of the last check, which is then the one in use. `None` if the file has
+    /// changed since: then that has to be there at two checks as well.
+    pub(crate) fn read<T>(&mut self, read: impl FnOnce(&Path) -> T) -> Option<T> {
+        let made = read(&self.path);
+        let now = Stamp::of(&self.path);
+        let is_same = now == self.last;
+        self.seen = now.clone().filter(|_| is_same);
+        self.last = now;
+        is_same.then_some(made)
+    }
+
     /// The version in use counts as another one at the next check.
     pub(crate) fn forget(&mut self) {
         self.seen = None;
@@ -783,6 +804,28 @@ pub mod tests {
         assert_eq!(lead_to("one").expect("nothing has changed").unwrap().shape.gap, 30.0);
         assert_eq!(lead_to("two").expect("nothing has changed").unwrap().shape.gap, 31.0);
         assert_eq!(lead_to("nothing"), None);
+    }
+
+    #[test]
+    fn a_save_that_begins_while_a_file_is_read_is_noticed() {
+        let folder = Folder::new("read-between", &[("a", "one")]);
+        let path = folder.0.join("a");
+        let mut file = Watched::new(path.clone(), None);
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        assert_eq!((file.has_changed(), file.has_changed()), (false, true));
+        assert_eq!(file.read(read), Some("one".to_owned()));
+        assert!(!file.has_changed());
+        fs::write(&path, "three").unwrap();
+        assert_eq!((file.has_changed(), file.has_changed()), (false, true));
+        let cut_off = file.read(|path| {
+            fs::write(path, "").unwrap();
+            read(path)
+        });
+        assert_eq!(cut_off, None);
+        fs::write(&path, "whole again").unwrap();
+        assert_eq!((file.has_changed(), file.has_changed()), (false, true));
+        assert_eq!(file.read(read), Some("whole again".to_owned()));
+        assert_eq!(file.read(|path| fs::remove_file(path).unwrap()), None);
     }
 
     #[test]
