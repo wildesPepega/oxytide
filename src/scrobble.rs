@@ -198,12 +198,22 @@ pub struct Listen {
     last: f64,
     heard: f64,
     counted: bool,
+    is_announced: bool,
 }
 
 impl Listen {
     /// A song begins (at `position`, when playback picks up an earlier session).
     pub fn start(&mut self, track_id: u64, position: f64) {
-        *self = Self { track: Some(track_id), started: unix_now(), last: position, heard: 0.0, counted: false };
+        *self = Self { track: Some(track_id), started: unix_now(), last: position, heard: 0.0, counted: false, is_announced: false };
+    }
+
+    /// The song is over, or what comes next begins from the top: the same song is a new listen then.
+    pub fn end(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_of(&self, track_id: u64) -> bool {
+        self.track == Some(track_id)
     }
 
     /// The engine reports `position`. True once, when the song has played long enough to count.
@@ -222,6 +232,16 @@ impl Listen {
         }
         self.counted = true;
         true
+    }
+
+    /// The song sounds, and that is told now.
+    pub fn announce(&mut self) {
+        self.is_announced = true;
+    }
+
+    /// A song has begun, and paused until now.
+    pub fn is_unannounced(&self) -> bool {
+        self.track.is_some() && !self.is_announced
     }
 
     /// When the song began (Unix seconds).

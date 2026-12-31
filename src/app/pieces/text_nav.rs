@@ -62,6 +62,11 @@ impl App {
                             self.wants.push(Want::Wall(WallKind::Mixes));
                         }
                     }
+                    NavPart::Artists => {
+                        if entry(ui, "Artists", self.shows_wall(WallKind::Artists)).clicked() {
+                            self.wants.push(Want::Wall(WallKind::Artists));
+                        }
+                    }
                     NavPart::Settings => {
                         let has_news = self.has_news();
                         let (button, word) = entry_beside(ui, "Settings", false, if has_news { DOT.x } else { 0.0 });
@@ -195,8 +200,8 @@ pub(super) mod tests {
     #[test]
     fn mixes_stands_below_playlists() {
         let mut test = with_playlists(WINDOW, 12);
-        let [home, playlists, mixes, settings] = ["Home", "Playlists", "Mixes", "Settings"].map(|label| entry(&mut test, label).top());
-        assert_eq!([playlists, mixes, settings].map(|top| top - home), [72.0, 108.0, 144.0]);
+        let [home, playlists, mixes, artists, settings] = ["Home", "Playlists", "Mixes", "Artists", "Settings"].map(|label| entry(&mut test, label).top());
+        assert_eq!([playlists, mixes, artists, settings].map(|top| top - home), [72.0, 108.0, 144.0, 180.0]);
         assert_eq!(super::room_for(&[NavPart::Home, NavPart::Mixes, NavPart::Settings], NavPart::Settings).unwrap().y, 108.0);
     }
 
@@ -271,6 +276,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn artists_are_not_counted_among_the_playlists() {
+        let mut app = with_playlists(WINDOW, 4).app;
+        let artist = crate::model::Artist { id: 7, name: "Marlow".into(), picture: None };
+        app.saved.push(crate::model::Saved { added: None, list: artist.as_list() });
+        assert_eq!((app.known_playlist_count(), app.known_playlists(0..usize::MAX).len()), (5, 5));
+    }
+
+    #[test]
+    fn the_names_below_still_have_room() {
+        let mut test = with_playlists(vec2(960.0, 600.0), 30);
+        entry(&mut test, "Artists");
+        // Where there is no room for them, all of the `nav` scrolls.
+        let over_the_words = entry(&mut test, "Search").center();
+        scroll(&mut test, over_the_words, -500.0);
+        let seen = listed(&mut test).len();
+        assert!(seen >= super::LEAST_LISTED, "{seen}");
+    }
+
+    #[test]
     fn only_the_playlists_scroll_and_the_words_stay() {
         let mut test = with_playlists(WINDOW, 60);
         let words = ["Home", "Search", "Playlists", "Settings"];
@@ -330,6 +354,9 @@ pub(super) mod tests {
                 let mut test = with_playlists(window, 3);
                 test.app.playlists[0].title = name.into();
                 test.app.current.as_mut().unwrap().title = name.into();
+                // in a low window all of the `nav` scrolls, and the name may be below the edge
+                let over_the_words = entry(&mut test, "Search").center();
+                scroll(&mut test, over_the_words, -100.0);
                 let in_nav = entry(&mut test, name);
                 assert!(in_nav.height() < 36.0, "{name} in {window:?}: {in_nav:?}");
                 let all = settled(&mut test).texts(name);

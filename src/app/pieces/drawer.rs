@@ -123,7 +123,7 @@ mod tests {
     use crate::app::{Dialog, NowTab, View as Page};
     use crate::config::RepeatMode;
     use crate::demo::home_sections;
-    use crate::model::{CreditGroup, Lyrics, SearchResults};
+    use crate::model::{Artist, CreditGroup, Lyrics, Saved, SearchResults};
     use crate::net::Ev;
     use crate::theme::layout::{Drawing, What};
     use crate::theme::parts::{Click, GroupStyle, NavPart, Note};
@@ -431,6 +431,22 @@ mod tests {
                 settled(test);
             }
             test.app.wall.is_open && test.app.wall.kind == WallKind::Mixes && on_page(test, "Daily Mix 1")
+        }),
+        ("the artists", |test| {
+            let artist = Artist { id: 7, name: "Marlow".into(), picture: None };
+            test.app.saved = vec![Saved { added: None, list: artist.as_list() }];
+            settled(test);
+            if test.app.rects.missing.artists {
+                settings_menu(test, "Artists");
+            } else if let Some(word) = in_element(test, "nav", "Artists") {
+                // the word opens the wall; in the library with its covers it only stands above the names
+                test.click(word);
+                settled(test);
+            } else {
+                settings_menu(test, "Playlists");
+            }
+            choose(test, "Marlow");
+            test.app.view == Page::Artist && test.app.current_artist == Some(7)
         }),
         ("a new playlist", |test| {
             settings_menu(test, "Playlists");
@@ -1057,12 +1073,12 @@ mod tests {
         }
     }
 
-    /// Where "Playlists" and "Mixes" are in the open settings menu.
-    fn entries_of_the_library(test: &mut TestApp) -> [Option<f32>; 2] {
+    /// Where "Playlists", "Mixes" and "Artists" are in the open settings menu.
+    fn entries_of_the_library(test: &mut TestApp) -> [Option<f32>; 3] {
         test.app.profile_menu_open = true;
         let drawn = settled(test);
         let menu = only(&drawn, "Sign out").left();
-        ["Playlists", "Mixes"].map(|label| drawn.texts(label).into_iter().find(|text| (text.left() - menu).abs() < 3.0).map(|text| text.center().y))
+        ["Playlists", "Mixes", "Artists"].map(|label| drawn.texts(label).into_iter().find(|text| (text.left() - menu).abs() < 3.0).map(|text| text.center().y))
     }
 
     #[test]
@@ -1086,16 +1102,18 @@ mod tests {
             let mut test = flood(vec2(width, 600.0));
             test.app.now_open = in_detail;
             let entries = entries_of_the_library(&mut test);
-            assert_eq!(entries.map(|entry| entry.is_some()), [is_there; 2], "{width}, {in_detail}");
-            if let [Some(playlists), Some(mixes)] = entries {
+            assert_eq!(entries.map(|entry| entry.is_some()), [is_there; 3], "{width}, {in_detail}");
+            if let [Some(playlists), Some(mixes), Some(artists)] = entries {
                 assert!((mixes - playlists - 34.0).abs() < 2.0, "not right below at {width}: {playlists}, {mixes}");
+                // (a row and the gap: "Playlists" above reaches below the line, so its middle lies lower)
+                assert!((artists - mixes - 36.0).abs() < 2.0, "not right below at {width}: {mixes}, {artists}");
             }
         }
 
         // Where the menu has "Playlists", it has both.
-        for (show, are_there) in [("\"mixes\", \"settings\"", true), ("\"home\", \"playlists\", \"mixes\", \"settings\"", false)] {
+        for (show, are_there) in [("\"mixes\", \"settings\"", [true; 3]), ("\"home\", \"playlists\", \"mixes\", \"settings\"", [false, false, true])] {
             let mut test = with(&with_text_nav("nav", "\"300\"", show), WINDOW);
-            assert_eq!(entries_of_the_library(&mut test).map(|entry| entry.is_some()), [are_there; 2], "{show}");
+            assert_eq!(entries_of_the_library(&mut test).map(|entry| entry.is_some()), are_there, "{show}");
         }
 
         // Only the wide drawing of this one leads to them, and "Playlists" is in both.
@@ -1108,7 +1126,27 @@ mod tests {
         );
         for (width, is_there) in [(1440.0, false), (700.0, true)] {
             let mut test = with(&design, vec2(width, 900.0));
-            assert_eq!(entries_of_the_library(&mut test).map(|entry| entry.is_some()), [false, is_there], "{width}");
+            assert_eq!(entries_of_the_library(&mut test).map(|entry| entry.is_some()), [false, is_there, true], "{width}");
+        }
+    }
+
+    #[test]
+    fn a_theme_without_the_word_has_it_in_the_menu() {
+        // Sidecar as it was, with words that do not know of artists
+        let mut test = with(&with_text_nav("nav", "\"300\"", "\"home\", \"playlists\", \"mixes\", \"settings\""), WINDOW);
+        test.app.profile_menu_open = true;
+        let drawn = settled(&mut test);
+        let menu = only(&drawn, "Sign out").left();
+        let in_menu = |label: &str| drawn.texts(label).into_iter().find(|text| (text.left() - menu).abs() < 3.0);
+        let artists = in_menu("Artists").expect("an entry");
+        assert!(artists.top() < in_menu("Sleep timer").unwrap().top(), "above the sleep timer");
+        test.click(artists.center());
+        assert!(!test.app.profile_menu_open && test.app.wall.is_open && test.app.wall.kind == WallKind::Artists);
+
+        // Glass has them in its library, and Board too while that is in view.
+        for (design, width, is_there) in [(include_str!("../../theme/glass.toml"), 1440.0, false), (BOARD, 1440.0, false), (BOARD, 700.0, true)] {
+            let mut test = with(design, vec2(width, 900.0));
+            assert_eq!(entries_of_the_library(&mut test)[2].is_some(), is_there, "{width}");
         }
     }
 

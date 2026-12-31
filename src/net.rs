@@ -39,6 +39,8 @@ pub enum Cmd {
         entry: Box<Saved>,
         is_saved: bool,
     },
+    /// What the cache has of one that is saved takes over this name and picture.
+    KeepSaved { entry: Box<Saved> },
     /// Songs go to the end of an own playlist, without those that are in it already.
     AddToPlaylist {
         uuid: String,
@@ -460,7 +462,7 @@ impl Cmd {
     /// asked for.
     pub fn is_numbered(&self) -> bool {
         // (what is kept in the cache is numbered to be held against the last sign-out)
-        self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSongs { .. } | Self::Logout)
+        self.is_change() || self.is_list() || matches!(self, Self::CacheList { .. } | Self::UncacheSongs { .. } | Self::KeepSaved { .. } | Self::Logout)
     }
 
     /// Changes something in the account: answers asked for before it may no longer hold, and the app waits for it
@@ -739,6 +741,16 @@ async fn worker(
                     }
                 }
             }
+            // here, behind the changes sent before it: one of them may just have put it there
+            Cmd::KeepSaved { entry } if number >= signed_out.load(Ordering::Relaxed) => {
+                let name = SavedKind::of(&entry.list.uuid).cache_name();
+                let mut kept: Vec<Saved> = crate::cache::read(name).unwrap_or_default();
+                if let Some(old) = kept.iter_mut().find(|old| old.list.uuid == entry.list.uuid) {
+                    old.list = entry.list;
+                    crate::cache::write(name, &kept);
+                }
+            }
+            Cmd::KeepSaved { .. } => {}
             Cmd::Claim => right.claim(),
             Cmd::DropClaim => right.drop_claim(),
             Cmd::Online(is_online) => right.set_online(is_online),
@@ -1046,13 +1058,13 @@ async fn read_saved(client: &TidalClient, ev: &Sender<Ev>, asked: u64, signed_ou
         let mut client = client.clone();
         async move { (kind, client.saved(kind).await) }
     };
-    let [a, b, c] = SavedKind::ALL;
-    let (a, b, c) = tokio::join!(read(a), read(b), read(c));
+    let [a, b, c, d] = SavedKind::ALL;
+    let (a, b, c, d) = tokio::join!(read(a), read(b), read(c), read(d));
     if asked < signed_out.load(Ordering::Relaxed) {
         return;
     }
     let (mut came, mut failure) = (Vec::new(), None);
-    for (kind, result) in [a, b, c] {
+    for (kind, result) in [a, b, c, d] {
         match result {
             Ok(all) => came.push((kind, all)),
             // a refusal says more than anything else
@@ -1602,6 +1614,7 @@ async fn load_user(client: &mut TidalClient, ev: &Sender<Ev>, asked: u64, signed
         Err(e) => {
             send_error(ev, &e);
             let _ = ev.send(Ev::HomeFailed);
+            let _ = ev.send(Ev::SavedUnknown);
         }
     }
 }
@@ -2092,7 +2105,7 @@ mod lyrics_tests {
         };
         assert!(matches!(&told(500, Cmd::LoadHome)[..], [Ev::HomeFailed]));
         assert!(matches!(&told(200, Cmd::LoadHome)[..], [Ev::Home(sections)] if sections.is_empty()));
-        assert!(matches!(&told(500, Cmd::LoadUser)[..], [Ev::Error(_), Ev::HomeFailed]), "without a session nobody asks for Home");
+        assert!(matches!(&told(500, Cmd::LoadUser)[..], [Ev::Error(_), Ev::HomeFailed, Ev::SavedUnknown]), "without a session nobody asks for Home or what is saved");
     }
 
     #[test]
@@ -3769,6 +3782,8 @@ pub(crate) mod change_tests {
                 entry("2026-01-02", serde_json::json!({ "id": 7, "title": "a" }))
             } else if line.contains("/favorites/mixes?") {
                 r#"{"items":[{"dateAdded":"2026-01-03","id":"m","title":"m"}],"cursor":null}"#.into()
+            } else if line.contains("/favorites/artists") {
+                entry("2026-01-04", serde_json::json!({ "id": 3, "name": "b" }))
             } else {
                 r#"{"items":[],"totalNumberOfItems":0}"#.into()
             };
@@ -3793,12 +3808,12 @@ pub(crate) mod change_tests {
     fn what_is_saved_comes_with_the_user() {
         let (address, _) = library(|_| 200);
         let told = answers(&address, vec![Cmd::LoadUser], |event| matches!(event, Ev::Saved(..)));
-        assert_eq!(uuids(told.last().unwrap()), ["p", "mix:m", "album:7"]);
+        assert_eq!(uuids(told.last().unwrap()), ["p", "mix:m", "album:7", "artist:3"]);
     }
 
     #[test]
     fn a_kind_that_fails_does_not_keep_back_the_others() {
-        for (failing, status, came) in [("/playlists", 500, ["mix:m", "album:7"]), ("/mixes", 429, ["p", "album:7"]), ("/albums", 403, ["p", "mix:m"])] {
+        for (failing, status, came) in [("/playlists", 500, ["mix:m", "album:7", "artist:3"]), ("/mixes", 429, ["p", "album:7", "artist:3"]), ("/albums", 403, ["p", "mix:m", "artist:3"]), ("/artists", 500, ["p", "mix:m", "album:7"])] {
             let (address, _) = library(move |line| if line.contains(failing) { status } else { 200 });
             let told = answers(&address, vec![Cmd::CheckSaved], |event| matches!(event, Ev::Saved(..)));
             assert!(matches!(&told[..], [Ev::CheckFailed { what, is_refused }, Ev::Saved(..)] if what == "saved" && *is_refused == (status != 500)), "{failing}");
@@ -3829,14 +3844,30 @@ pub(crate) mod change_tests {
         let (address, _) = library(|line| if line.starts_with("DELETE ") { 500 } else { 200 });
         let wire = Wire::new(&address);
         wire.run(vec![Cmd::CheckSaved]);
-        assert_eq!(SavedKind::ALL.map(kept), [Some(vec!["p".to_string()]), Some(vec!["mix:m".into()]), Some(vec!["album:7".into()])]);
-        wire.run(vec![set_saved("mix:x", true), set_saved("p", false), set_saved("album:7", false)]);
-        assert_eq!(SavedKind::ALL.map(kept), [Some(vec![]), Some(vec!["mix:x".to_string(), "mix:m".into()]), Some(vec!["album:7".into()])]);
-        // a sign-out that is sent before the change is made: the changes above were 2 to 4, this one is 6, and
+        assert_eq!(SavedKind::ALL.map(kept), [Some(vec!["p".to_string()]), Some(vec!["mix:m".into()]), Some(vec!["album:7".into()]), Some(vec!["artist:3".into()])]);
+        wire.run(vec![set_saved("mix:x", true), set_saved("p", false), set_saved("album:7", false), set_saved("artist:4", true)]);
+        assert_eq!(SavedKind::ALL.map(kept), [Some(vec![]), Some(vec!["mix:x".to_string(), "mix:m".into()]), Some(vec!["album:7".into()]), Some(vec!["artist:4".to_string(), "artist:3".into()])]);
+        // a sign-out that is sent before the change is made: the changes above were 2 to 5, this one is 7, and
         // the harness has a command of its own behind each
-        wire.signed_out.store(7, Ordering::Relaxed);
+        wire.signed_out.store(8, Ordering::Relaxed);
         wire.run(vec![set_saved("mix:y", true)]);
         assert_eq!(kept(SavedKind::Mix).unwrap(), ["mix:x", "mix:m"]);
+    }
+
+    #[test]
+    fn what_is_learned_about_a_kept_one_is_written_behind_the_change() {
+        let _cache = crate::cache::test_dir();
+        let (address, seen) = library(|_| 200);
+        let keep = |uuid: &str, title: &str| {
+            let mut entry = saved(uuid);
+            entry.list.title = title.into();
+            Cmd::KeepSaved { entry: Box::new(entry) }
+        };
+        let wire = Wire::new(&address);
+        wire.run(vec![set_saved("artist:4", true), keep("artist:4", "Four"), keep("artist:5", "Five")]);
+        let kept: Vec<Saved> = crate::cache::read(SavedKind::Artist.cache_name()).unwrap();
+        assert_eq!(kept.iter().map(|saved| (saved.list.uuid.as_str(), saved.list.title.as_str())).collect::<Vec<_>>(), [("artist:4", "Four")]);
+        assert_eq!(seen.lock().unwrap().iter().filter(|line| line.starts_with("POST ")).count(), 1, "TIDAL hears of the follow alone");
     }
 
     #[test]

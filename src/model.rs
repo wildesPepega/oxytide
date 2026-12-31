@@ -198,6 +198,16 @@ impl Artist {
     pub fn picture_url(&self, size: u32) -> Option<String> {
         self.picture.as_deref().map(|id| tidal_image_url(id, size))
     }
+
+    pub fn as_list(&self) -> Playlist {
+        Playlist {
+            uuid: format!("artist:{}", self.id),
+            title: self.name.clone(),
+            square_image: self.picture_url(320),
+            creator: Some(PlaylistCreator { id: None, name: Some(self.name.clone()) }),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -345,16 +355,19 @@ pub enum SavedKind {
     Playlist,
     Mix,
     Album,
+    Artist,
 }
 
 impl SavedKind {
-    pub const ALL: [Self; 3] = [Self::Playlist, Self::Mix, Self::Album];
+    pub const ALL: [Self; 4] = [Self::Playlist, Self::Mix, Self::Album, Self::Artist];
 
     pub fn of(uuid: &str) -> Self {
         if uuid.starts_with("mix:") {
             Self::Mix
         } else if uuid.starts_with("album:") {
             Self::Album
+        } else if uuid.starts_with("artist:") {
+            Self::Artist
         } else {
             Self::Playlist
         }
@@ -366,11 +379,12 @@ impl SavedKind {
             Self::Playlist => "saved-playlists",
             Self::Mix => "saved-mixes",
             Self::Album => "saved-albums",
+            Self::Artist => "saved-artists",
         }
     }
 }
 
-/// A playlist of somebody else, a mix or an album that is saved to the library.
+/// A playlist of somebody else, a mix or an album that is saved to the library, or an artist that is followed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Saved {
     /// When, as TIDAL writes it. `None`: here, since TIDAL was asked last.

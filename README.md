@@ -34,10 +34,12 @@
 - **Hi-Res Lossless:** the best quality TIDAL has for each song, up to 24-bit/192 kHz. Songs start while they are still loading. *High* and *Data saver* are there for slow connections.
 - **Gapless, crossfade or Mix**, volume normalization from TIDAL's loudness data, and a 10-band parametric equalizer with presets. With Mix, songs change like in a DJ set: on the beat where the tempo allows it. You can have it everywhere or only in the playlists you pick. In your own playlists you can also change each transition by hand; these stay on your computer because TIDAL has no place for them, so others do not hear them.
 - **The queue:** it is still there after a restart. You can drag its songs into another order, take a change back with *Undo* or Ctrl+Z, and save the whole queue as a new playlist. It also names the list you started it from; click the name to go to the current song in that list.
+- **Sleep timer:** in the menu of the settings button. The music fades out and pauses after 15 to 60 minutes, or it stops at the end of the song and the next one waits for you.
 - **Your playlists:** drag a song to another place, or use its menu to move it to the top or the end. You can select several songs in a playlist, an album, a mix or your liked songs, then play them next, add them to the queue or to a playlist, or remove them from your own. Songs and whole albums can also start a new playlist. *Undo* or Ctrl+Z takes back a move or a removal.
 - **Sorting:** sort a playlist, an album, a mix or your liked songs by title, artist, album, length, date added, tempo or key, in either direction. The list also plays in that order, and Oxytide remembers it for each list on your computer.
 - **Explicit songs:** a small "E" after the title marks them in lists, in the search and on artist pages.
 - **Your library:** save playlists, mixes and albums to it, or take them out again. TIDAL's own apps show the same library.
+- **Following artists:** press *Follow* on the page of an artist, or choose it in the artist's menu. *Following* on the page, or *Stop following* in the menu, takes it back. The artists you follow are in your library, sorted by name: below the playlists in Glass, and in Flood as a wall of round pictures behind the word *Artists*. TIDAL's own apps know whom you follow too.
 - **Downloads:** albums, playlists and songs for offline listening, stored encrypted for your account.
 - **Links:** paste a TIDAL, Spotify or YouTube link into the search and it opens on TIDAL. Public Spotify playlists can be imported as TIDAL playlists.
 - **Jams:** listen to one queue together with friends, everyone can play, pause, skip and add songs. Join with a 16-character code, on your network without any server, or over the internet through the built-in server or a [server you run yourself](docs/jam-server.md). With *Connect directly* (beta), friends connect straight to whoever started the jam and the server only introduces them.
@@ -53,6 +55,7 @@
 **On your desktop**
 
 - **Media keys and media widgets** (MPRIS on Linux, where volume, shuffle and repeat can be set too; the media overlay on Windows, Now Playing on macOS), a tray or menu bar icon, and `tidal:` / `spotify:` links that open in the app.
+- **A message for each new song** (Linux): switch on *Show each new song* in *Settings → System*. Your desktop then shows title, artists and album of each song that begins while the window is not in front.
 - **Discord Rich Presence** with cover, progress and texts of your own.
 - **Stream overlay:** a now-playing card for OBS and a small local JSON API that also has the lyrics.
 - **Updates itself:** it checks GitHub for new releases and installs them after verifying their checksum.
@@ -108,7 +111,7 @@ On Linux this puts the latest release in `~/.local/bin/oxytide` and adds a menu 
 | J | Go to the song that plays in its list |
 | Alt + ← / Alt + → | Back / forward |
 | ? | The list of shortcuts in the settings |
-| Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists or mixes. Then end the selection of songs |
+| Esc | Close what is on top: a menu, the drawer, the full-screen player, the wall of playlists, mixes or artists. Then end the selection of songs |
 
 The keys work anywhere in the window, except while you type in a field. The Winamp look has its own keys.
 

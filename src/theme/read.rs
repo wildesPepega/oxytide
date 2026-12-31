@@ -1615,10 +1615,19 @@ settings
         let show = vec![NavPart::Mixes, NavPart::Settings];
         assert_eq!(piece(&design.main.wide, "nav").options, Options::Nav { style: NavStyle::Text, show });
         let problem = refused(&with_nav("style = \"text\"\nshow = [\"mix\"]"));
-        assert_eq!(problem, "line 12: \"mix\" is not a value of \"show\", use \"home\", \"search\", \"playlists\", \"mixes\", \"settings\" or \"library\"");
+        assert_eq!(problem, "line 12: \"mix\" is not a value of \"show\", use \"home\", \"search\", \"playlists\", \"mixes\", \"artists\", \"settings\" or \"library\"");
         let of_flood = &flood().main.wide;
-        let show = vec![NavPart::Home, NavPart::Search, NavPart::Playlists, NavPart::Mixes, NavPart::Settings, NavPart::Library];
+        let show = vec![NavPart::Home, NavPart::Search, NavPart::Playlists, NavPart::Mixes, NavPart::Artists, NavPart::Settings, NavPart::Library];
         assert_eq!(piece(of_flood, "nav").options, Options::Nav { style: NavStyle::Text, show });
+    }
+
+    #[test]
+    fn an_older_theme_file_reads_as_before() {
+        let words = |show: &str| piece(&read(&with_nav(show)).unwrap().main.wide, "nav").options.clone();
+        let show = vec![NavPart::Mixes, NavPart::Settings, NavPart::Library];
+        assert_eq!(words("style = \"text\"\nshow = [\"mixes\", \"settings\", \"library\"]"), Options::Nav { style: NavStyle::Text, show });
+        let show = vec![NavPart::Home, NavPart::Search, NavPart::Playlists, NavPart::Settings, NavPart::Library];
+        assert_eq!(words("style = \"text\""), Options::Nav { style: NavStyle::Text, show });
     }
 
     #[test]
@@ -1747,7 +1756,7 @@ settings
             (with_nav("style = \"words\""), "line 11: \"words\" is not a value of \"style\", use \"covers\" or \"text\""),
             (
                 with_nav("style = \"text\"\nshow = [\"queue\"]"),
-                "line 12: \"queue\" is not a value of \"show\", use \"home\", \"search\", \"playlists\", \"mixes\", \"settings\" or \"library\"",
+                "line 12: \"queue\" is not a value of \"show\", use \"home\", \"search\", \"playlists\", \"mixes\", \"artists\", \"settings\" or \"library\"",
             ),
             (with_nav("style = \"text\"\nshow = [\"home\", \"home\"]"), "line 12: \"home\" is in \"show\" twice"),
             (with_nav("style = \"text\"\nshow = \"home\""), "line 12: \"show\" must be a list"),

@@ -182,6 +182,11 @@ impl App {
         if plays {
             return self.start_current(By::Hand);
         }
+        self.waits_at(self.position);
+    }
+
+    /// The current song is put in without a sound: Play begins at `at`.
+    pub(super) fn waits_at(&mut self, at: f64) {
         self.audio.send(AudioCmd::Halt);
         self.mixing.left();
         (self.start_seek, self.broken, self.interrupted) = (None, None, None);
@@ -189,7 +194,7 @@ impl App {
         self.now_signal = None;
         self.cfg.last_track.clone_from(&self.current);
         self.keep_source();
-        self.wait_for_play(self.position);
+        self.wait_for_play(at);
         self.tell_transition();
         if let Some(track) = self.current.clone() {
             self.discord_track(&track, "");

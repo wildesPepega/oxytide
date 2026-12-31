@@ -80,6 +80,7 @@ words!(
         Search = "search",
         Playlists = "playlists",
         Mixes = "mixes",
+        Artists = "artists",
         Settings = "settings",
         Library = "library",
     }

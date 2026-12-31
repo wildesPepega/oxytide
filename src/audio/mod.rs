@@ -12,7 +12,7 @@
 
 mod decode;
 #[cfg(test)]
-mod mix_tests;
+pub mod mix_tests;
 mod output;
 #[cfg(target_os = "linux")]
 mod server;
@@ -141,6 +141,12 @@ pub enum AudioCmd {
     SetTransition(Transition),
     Pause,
     Toggle,
+    /// Pause at the end of a slow fade, told with `Paused(true)` once it is silent. If the song ends before that and
+    /// the next one is not in the mixer, that does not begin: it ends with `Ended`. What starts, seeks or pauses ends
+    /// the fade.
+    FadeOut(Duration),
+    /// Go on at full volume, if a `FadeOut` is under way.
+    EndFade,
     Stop,
     Seek(f64),
     /// Play from `pos` (s) so that it is heard at `at`: a start on an exact frame (jams).
@@ -488,6 +494,8 @@ struct Engine {
     /// Next decks that were taken back while the mixer may just have begun with them, until it hands them back.
     let_go: Vec<Deck>,
     paused: bool,
+    /// A [`AudioCmd::FadeOut`] is under way.
+    fades: bool,
     next_id: u64,
     last_progress: Instant,
     /// A start on an exact frame that waits for the current deck to reach the mixer.
@@ -525,6 +533,7 @@ impl Engine {
             entered: false,
             let_go: Vec::new(),
             paused: false,
+            fades: false,
             next_id: 0,
             last_progress: Instant::now(),
             start_at: None,
@@ -712,9 +721,7 @@ impl Engine {
         if let Some(next) = self.next.take() {
             if next.held.is_none() {
                 self.send(MixCmd::Unqueue);
-                if self.transition.mode == TransitionMode::Mix || matches!(next.follow, Follow::Mix(_)) {
-                    self.let_go.push(next);
-                }
+                self.let_go.push(next);
             }
         }
         self.planned = false;
@@ -735,6 +742,7 @@ impl Engine {
         self.send(MixCmd::Clear);
         // a planned start belongs to the song that goes
         self.start_at = None;
+        self.fades = false;
         self.cur = None;
         self.next = None;
         self.fading.clear();
@@ -750,7 +758,27 @@ impl Engine {
         self.eq.clear_meters();
     }
 
+    fn fade_out(&mut self, over: Duration, ev: &Events) {
+        let Some(cur) = self.cur.as_ref().filter(|_| !self.paused) else { return };
+        if cur.held.is_some() {
+            // the song before has ended, and this one has not begun
+            self.clear();
+            ev.send(AudioEv::Ended);
+        } else if let Some(rate) = self.output.as_ref().map(|out| out.rate) {
+            self.fades = true;
+            self.send(MixCmd::PauseOver { frames: (over.as_secs_f64() * f64::from(rate)) as u32 });
+        }
+    }
+
+    fn end_fade(&mut self) {
+        if std::mem::take(&mut self.fades) {
+            // the mixer may have come to its end already
+            self.send(MixCmd::Pause(false));
+        }
+    }
+
     fn seek(&mut self, pos: f64, ev: &Events) {
+        self.end_fade();
         let Some(cur) = self.cur.take() else { return };
         let playing = !self.paused;
         let started = cur.announce.is_none();
@@ -842,6 +870,7 @@ impl Engine {
         let Some(cur) = &self.cur else { return };
         let rate = self.output.as_ref().map(|o| o.rate).filter(|_| cur.held.is_none());
         let deck = rate.map(|r| cur.position(r));
+        self.fades = false;
         self.paused = true;
         self.send(MixCmd::Pause(true));
         // a deck a few ms off starts that much later or sooner instead: a seek costs a moment
@@ -971,6 +1000,8 @@ impl Engine {
             AudioCmd::ClearPreload => aside.next = None,
             AudioCmd::Refollow { track_id, follow } => aside.refollow(track_id, follow),
             AudioCmd::SetTransition(transition) => aside.set(transition),
+            // the song is paused
+            AudioCmd::FadeOut(_) | AudioCmd::EndFade => {}
             AudioCmd::Audition { .. } | AudioCmd::EndAudition | AudioCmd::SetNormalize(_) | AudioCmd::SetVolume(_) | AudioCmd::ListDevices => return Some(cmd),
             AudioCmd::Load { .. } | AudioCmd::Halt | AudioCmd::Stop | AudioCmd::SetDevice(_) => {
                 // they drop the song at once, so it is not fetched again
@@ -1076,6 +1107,12 @@ impl Engine {
         for e in events {
             match e {
                 MixEv::Unused(_) => {}
+                MixEv::Faded => {
+                    if std::mem::take(&mut self.fades) {
+                        self.paused = true;
+                        ev.send(AudioEv::Paused(true));
+                    }
+                }
                 MixEv::Entered { id } => {
                     self.recall(id);
                     if let Some(next) = self.next.as_ref().filter(|next| next.id == id) {
@@ -1091,7 +1128,6 @@ impl Engine {
                 MixEv::Switched { id, fade } => {
                     self.recall(id);
                     if let Some(follow) = self.next.as_ref().filter(|n| n.id == id).map(|n| n.follow) {
-                        let is_mix = matches!(follow, Follow::Mix(_));
                         let fade_secs = match follow {
                             _ if !fade => 0.0,
                             Follow::Mix(mix) => mix.length as f32,
@@ -1104,7 +1140,7 @@ impl Engine {
                         }
                         let mut next = self.next.take();
                         if let Some(n) = &mut next {
-                            n.announce = Some((true, fade_secs, Some(!(is_mix && self.paused))));
+                            n.announce = Some((true, fade_secs, None));
                             n.fade = fade_secs;
                         }
                         self.cur = next;
@@ -1124,9 +1160,8 @@ impl Engine {
                         match self.next.take() {
                             // the next song was not given to the mixer (another rate, or not
                             // known yet): it starts as the current one, see `settle`
-                            Some(mut next) if next.held.is_some() => {
-                                next.announce = Some((true, 0.0, Some(true)));
-                                self.paused = false;
+                            Some(mut next) if next.held.is_some() && !self.fades => {
+                                next.announce = Some((true, 0.0, None));
                                 self.planned = false;
                                 self.cur = Some(next);
                             }
@@ -1385,6 +1420,7 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
         }
         AudioCmd::Pause => {
             engine.start_at = None;
+            engine.fades = false;
             if engine.cur.is_some() {
                 engine.paused = true;
                 engine.send(MixCmd::Pause(true));
@@ -1393,6 +1429,7 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
         }
         AudioCmd::Toggle => {
             engine.start_at = None;
+            engine.fades = false;
             if engine.cur.is_some() {
                 engine.paused = !engine.paused;
                 let paused = engine.paused;
@@ -1400,6 +1437,8 @@ fn handle(cmd: AudioCmd, engine: &mut Engine, ev: &Events) {
                 ev.send(AudioEv::Paused(paused));
             }
         }
+        AudioCmd::FadeOut(over) => engine.fade_out(over, ev),
+        AudioCmd::EndFade => engine.end_fade(),
         AudioCmd::Halt => engine.clear(),
         AudioCmd::Stop => engine.release_output(),
         AudioCmd::Seek(pos) => {

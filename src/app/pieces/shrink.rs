@@ -659,6 +659,8 @@ pub(super) mod tests {
         test.app.playlists = lists(60);
         let mixes = lists(count).into_iter().map(|mix| Playlist { uuid: format!("mix:{}", mix.uuid), ..mix });
         test.app.home = vec![("Mixes for you".into(), mixes.collect())];
+        let artist = |id| crate::model::Artist { id, name: format!("Name {id:02}"), picture: None };
+        test.app.saved = (1..=60).map(|id| crate::model::Saved { added: None, list: artist(id).as_list() }).collect();
         test.step = 1.0 / 64.0;
         test.app.open_wall(WallKind::Mixes);
         frames(&mut test, 80);
@@ -689,6 +691,11 @@ pub(super) mod tests {
         show(&mut test, Some(WallKind::Playlists), (SMALL, 10.0), "in between it stays what it is");
         wheel(&mut test, pointer, -10.0);
         show(&mut test, Some(WallKind::Playlists), (REST, 0.0), "at the top it does not");
+        show(&mut test, Some(WallKind::Artists), (REST, 0.0), "artists at their top");
+        wheel(&mut test, pointer, 100.0);
+        show(&mut test, Some(WallKind::Artists), (SMALL, 100.0), "scrolled artists");
+        show(&mut test, Some(WallKind::Mixes), (SMALL, 100.0), "the mixes keep theirs");
+        show(&mut test, Some(WallKind::Artists), (SMALL, 100.0), "and the artists");
     }
 
     #[test]

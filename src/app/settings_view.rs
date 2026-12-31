@@ -1127,6 +1127,15 @@ impl App {
                 std::thread::spawn(move || crate::desktop::set_link_handler(handler));
                 self.touch();
             }
+            // at the end: the rows above keep their ids everywhere
+            if cfg!(target_os = "linux") {
+                divider(ui);
+                let mut notify = self.cfg.notify_songs;
+                if switch_row(ui, &mut notify, "Show each new song", "A message of the desktop with title and artist, while the window is not in front.") {
+                    self.cfg.notify_songs = notify;
+                    self.touch();
+                }
+            }
         });
 
         section(ui, "Storage", |ui| {

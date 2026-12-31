@@ -80,8 +80,9 @@ impl App {
         ui.add_space(6.0);
 
         let all = if self.library_downloads { self.downloaded_playlists(0..usize::MAX) } else { self.known_playlists(0..usize::MAX) };
-        let open_uuid = self.open_playlist.as_ref().map(|o| o.uuid.clone());
-        let on_playlists = self.view == View::Playlists;
+        // they are not downloads
+        let artists: Vec<Playlist> = if self.library_downloads { Vec::new() } else { self.followed().cloned().collect() };
+        let open_uuid = self.list_of_page();
         let mut want = Vec::new();
         let mut act: Option<(Playlist, PlAction)> = None;
         egui::ScrollArea::vertical()
@@ -90,9 +91,9 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let seen = ui.clip_rect();
-                for pl in &all {
+                let mut row = |ui: &mut egui::Ui, pl: &Playlist| {
                     let url = pl.cover_url();
-                    let selected = on_playlists && open_uuid.as_deref() == Some(pl.uuid.as_str());
+                    let selected = open_uuid.as_deref() == Some(pl.uuid.as_str());
                     let sub = what_it_is(pl);
                     let top = ui.cursor().top();
                     // more covers than there is room for would push each other out
@@ -112,7 +113,8 @@ impl App {
                         act = Some((pl.clone(), a));
                     }
                     want.extend(url.filter(|_| is_near));
-                }
+                };
+                all.iter().for_each(|pl| row(ui, pl));
                 if self.playlists_loading && self.playlists.is_empty() {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -120,6 +122,10 @@ impl App {
                         ui::spinner(ui);
                         ui.label(RichText::new("Loading playlists…").color(l.text_dim));
                     });
+                }
+                if !artists.is_empty() {
+                    section_word(ui, "Artists", t);
+                    artists.iter().for_each(|pl| row(ui, pl));
                 }
             });
         self.request_all(want);
@@ -148,17 +154,26 @@ impl App {
         }
     }
 
+    /// The entry of the library whose page the view shows.
+    pub(super) fn list_of_page(&self) -> Option<String> {
+        match self.view {
+            View::Playlists => self.open_playlist.as_ref().map(|open| open.uuid.clone()),
+            View::Artist => self.current_artist.map(|id| format!("artist:{id}")),
+            _ => None,
+        }
+    }
+
     /// These rows of the library, or without a connection of what is known of it.
     pub(super) fn known_playlists(&self, rows: Range<usize>) -> Vec<Playlist> {
         if self.knows_only_downloads() { self.downloaded_playlists(rows) } else { self.playlists_of_all(rows) }
     }
 
     pub(super) fn known_playlist_count(&self) -> usize {
-        if self.knows_only_downloads() { self.downloaded_lists().count() } else { self.playlists.len() + self.saved.len() + 1 }
+        if self.knows_only_downloads() { self.downloaded_lists().count() } else { self.playlists.len() + self.saved_lists().count() + 1 }
     }
 
     pub(super) fn knows_only_downloads(&self) -> bool {
-        self.offline && self.playlists.is_empty() && self.saved.is_empty()
+        self.offline && self.playlists.is_empty() && self.saved_lists().next().is_none()
     }
 }
 
@@ -167,6 +182,7 @@ fn what_it_is(list: &Playlist) -> String {
     let artist = list.creator.as_ref().and_then(|creator| creator.name.as_deref()).filter(|name| !name.is_empty());
     let (what, count) = match (SavedKind::of(&list.uuid), list.known_track_count()) {
         (SavedKind::Mix, _) => return "Mix".into(),
+        (SavedKind::Artist, _) => return "Artist".into(),
         (SavedKind::Album, count) => match artist {
             Some(artist) => return format!("Album · {artist}"),
             None => ("Album", count),
@@ -174,6 +190,18 @@ fn what_it_is(list: &Playlist) -> String {
         (SavedKind::Playlist, count) => ("Playlist", count),
     };
     count.map_or_else(|| what.into(), |count| format!("{what} · {count} tracks"))
+}
+
+/// Before the entries of another kind: a line, and below it the word for them once the names are there.
+fn section_word(ui: &mut egui::Ui, word: &str, reveal: f32) {
+    let l = look();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
+    let line = rect.top() + 8.0;
+    ui.painter().line_segment([egui::pos2(rect.left() + 6.0, line), egui::pos2(rect.right() - 6.0, line)], egui::Stroke::new(1.0_f32, l.line));
+    if reveal > 0.3 {
+        let fade = color::with_alpha(l.text_dim, (((reveal - 0.3) / 0.7).clamp(0.0, 1.0) * 255.0) as u8);
+        ui.painter().text(egui::pos2(rect.left() + 5.0, rect.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, word, egui::FontId::proportional(13.0), fade);
+    }
 }
 
 /// The cover in a row, in the middle of the collapsed library.
@@ -249,6 +277,8 @@ fn library_row(
         ui.painter().rect_filled(rect, l.round(10.0), l.card);
     }
     let art = art_rect(rect);
+    // artists are round, also where the theme has square corners
+    let corners = if st.uuid.starts_with("artist:") { egui::CornerRadius::from(art.width() / 2.0) } else { l.round(8.0) };
     let collapsed = reveal < 0.5;
     // the dimming and the play button belong to the cover alone
     let over_art = ui::is_pointed_at(ui, art);
@@ -262,9 +292,9 @@ fn library_row(
     if liked {
         paint_liked_art(ui, art, l.round(8.0), dim);
     } else {
-        paint_cover_r(ui, textures, cover_url, art, l.round(8.0));
+        paint_cover_r(ui, textures, cover_url, art, corners);
         if dim > 0 {
-            ui.painter().rect_filled(art, l.round(8.0), Color32::from_black_alpha(dim));
+            ui.painter().rect_filled(art, corners, Color32::from_black_alpha(dim));
         }
     }
 

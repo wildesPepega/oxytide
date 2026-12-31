@@ -708,6 +708,8 @@ impl App {
 
     fn jam_opened(&mut self, jam: Jam, code: Code, server: Option<String>, me: SenderId, opening: bool) {
         self.look_before_jam();
+        self.wakes();
+        (self.sleep, self.pause) = (None, None);
         let saved = SavedQueue::of(self);
         self.mixing.sought();
         self.radio_for = None;
@@ -738,6 +740,9 @@ impl App {
             drift_logged: None,
         };
         self.jam = Some(Box::new(state));
+        if self.interrupted.is_none() && (self.finished || self.loading.is_some()) {
+            self.listen.end();
+        }
         self.tell_transition();
         #[cfg(debug_assertions)]
         if let (Ok(path), Some(state)) = (std::env::var("OXYTIDE_JAM_CODE_OUT"), &self.jam) {
@@ -763,6 +768,18 @@ impl App {
 
     pub(super) fn jam_room(&mut self, room: Arc<Room>, clock: ClockView) {
         let Some(state) = &mut self.jam else { return };
+        // a room that only takes a song up again prepares it in the middle
+        if let Play::Preparing { prep, pos, .. } = &room.play {
+            if *pos <= 0.0 && !matches!(&state.room.play, Play::Preparing { prep: before, .. } if before == prep) {
+                self.listen.end();
+            }
+        }
+        // the engine says nothing about a song that the room begins again while there is no sound here; with
+        // sound it may have gone on to that song by itself, and its listen has begun
+        let is_silent = self.loading.is_some() || state.engine.failed || state.hold_until.is_some();
+        if is_silent && state.room.play != room.play && matches!(room.play, Play::Playing { pos, .. } if pos <= 0.0) {
+            self.listen.end();
+        }
         state.room = room;
         state.clock = clock;
         state.reconnecting = false;
@@ -840,6 +857,10 @@ impl App {
                 } else {
                     return;
                 }
+                // this one may never begin, and the song before it come again
+                if !self.listen.is_of(track.id) {
+                    self.listen.end();
+                }
                 self.resume = Some((track.id, pos));
                 let by = if self.jam_was_by_hand() { By::Hand } else { By::Itself };
                 self.load_current(false, by);
@@ -904,6 +925,9 @@ impl App {
             state.engine.playing = !paused;
             self.playing = state.plays_here();
         }
+        if !paused && self.loading.is_none() {
+            self.song_sounds();
+        }
     }
 
     /// The user has started something that the room will play.
@@ -939,6 +963,9 @@ impl App {
         let Some(state) = &mut self.jam else { return };
         state.engine.idle = true;
         state.engine.playing = false;
+        if !broke_off {
+            self.listen.end();
+        }
         let times = state.broken.take().map_or(0, |(_, times)| times) + 1;
         if broke_off && times < BREAKS {
             state.broken = state.engine.track_id.map(|song| (song, times));
@@ -1001,6 +1028,7 @@ pub(super) mod tests {
     use super::*;
     use crate::app::pieces::started;
     use crate::app::test_app::{song, TestApp};
+    use crate::app::tests::announced;
     use crate::app::PlAction;
     use crate::audio::{Audio, AudioEv};
     use crate::jam::clock::Clock;
@@ -1035,7 +1063,7 @@ pub(super) mod tests {
     }
 
     /// The room as a member hears it, with a clock that is known.
-    fn room_plays(test: &mut TestApp, play: impl FnOnce((SenderId, u32), u64) -> Play, entry: u32) {
+    pub fn room_plays(test: &mut TestApp, play: impl FnOnce((SenderId, u32), u64) -> Play, entry: u32) {
         let mut clock = Clock::new();
         clock.sample(0, 100_000_000, 0);
         let now = clock.room_now(Instant::now()).unwrap();
@@ -1045,8 +1073,15 @@ pub(super) mod tests {
         test.frame(vec![]);
     }
 
-    fn plays(entry: EntryId, at: u64) -> Play {
+    pub fn plays(entry: EntryId, at: u64) -> Play {
         Play::Playing { entry, pos: 1.0, at }
+    }
+
+    /// The time after which the jam tries a failed output again is over.
+    pub fn output_is_due(test: &mut TestApp) {
+        let state = test.app.jam.as_mut().unwrap();
+        state.hold_until = state.hold_until.map(|_| Instant::now());
+        test.frame(vec![]);
     }
 
     /// The song that loads begins.
@@ -1099,6 +1134,53 @@ pub(super) mod tests {
         assert!(test.app.loading.is_none() && test.app.toast.is_none());
         breaks_off(&mut test, &said);
         assert_eq!(test.app.loading, Some(2));
+    }
+
+    #[test]
+    fn a_song_that_begins_while_the_room_is_paused_is_announced_once_it_plays() {
+        let (mut test, _ops) = in_jam(3);
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        let told = announced(&mut test);
+        let says = |test: &mut TestApp, event| {
+            said.send(event).unwrap();
+            test.frame(vec![]);
+        };
+        room_plays(&mut test, |entry, _| Play::Paused { entry, pos: 1.0 }, 2);
+        let mut event = started(test.app.loading.expect("a song to load"));
+        if let AudioEv::Started { auto, playing, .. } = &mut event {
+            (*auto, *playing) = (false, false);
+        }
+        says(&mut test, event);
+        says(&mut test, AudioEv::Paused(true));
+        assert!(!test.app.playing && told().is_empty());
+        room_plays(&mut test, plays, 2);
+        says(&mut test, AudioEv::Paused(true));
+        assert!(told().is_empty(), "the room plays, and here it is still to begin");
+        says(&mut test, AudioEv::Paused(false));
+        assert_eq!((test.app.playing, told()), (true, vec![2]));
+        // the engine is put right, and the room pauses
+        for is_paused in [true, false, true, false] {
+            says(&mut test, AudioEv::Paused(is_paused));
+        }
+        assert!(told().is_empty());
+    }
+
+    #[test]
+    fn a_pause_from_before_the_jam_does_not_hold_its_songs() {
+        let mut test = TestApp::new(eframe::egui::vec2(1440.0, 900.0));
+        let (audio, _asked, said) = Audio::watched();
+        test.app.audio = audio;
+        test.app.play_tracks(vec![song(1), song(2)], 0, None);
+        begins(&mut test, &said);
+        test.app.toggle_play();
+        said.send(AudioEv::Paused(true)).unwrap();
+        test.frame(vec![]);
+        let _ops = joins(&mut test, &[3, 4], None);
+        // not by hand
+        test.app.jam.as_mut().unwrap().by_hand_at = None;
+        room_plays(&mut test, plays, 4);
+        assert_eq!((test.app.loading, test.app.playing), (Some(4), true));
     }
 
     #[test]

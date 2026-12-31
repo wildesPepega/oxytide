@@ -24,6 +24,15 @@ pub(super) enum By {
     Itself,
 }
 
+/// What a pause means for a song that comes up by itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Pause {
+    /// It waits for Play.
+    Holds,
+    /// The pause was for another device: the song is asked for, and plays if TIDAL allows it.
+    Yields,
+}
+
 fn plays_on(device: Option<&str>) -> String {
     format!("Playing on {} now", device.unwrap_or("another device"))
 }
@@ -93,6 +102,7 @@ impl App {
         } else if was_playing && self.loading.is_some() {
             (self.autoplay, self.playing) = (false, false);
         } else if was_playing {
+            self.pause.get_or_insert(Pause::Yields);
             self.audio.send(AudioCmd::Pause);
         }
         if was_playing {

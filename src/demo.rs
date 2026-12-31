@@ -253,11 +253,12 @@ pub fn home_sections() -> Vec<(String, Vec<Playlist>)> {
     vec![("Made for you".into(), mixes), ("Popular playlists".into(), popular), ("New albums".into(), albums)]
 }
 
-/// One playlist, one mix and one album of those on Home.
+/// One playlist, one mix and one album of those on Home, and an artist that is followed.
 fn saved_lists() -> Vec<Saved> {
     let sections = home_sections();
     let entry = |section: usize, n: usize| Saved { added: Some(format!("2026-01-0{}", 3 - section)), list: sections[section].1[n].clone() };
-    vec![entry(1, 1), entry(0, 0), entry(2, 0)]
+    let artist = Saved { added: Some("2026-01-01".into()), list: catalog().artists[1].as_list() };
+    vec![entry(1, 1), entry(0, 0), entry(2, 0), artist]
 }
 
 fn by_kind(saved: &[Saved]) -> Vec<(SavedKind, Vec<Saved>)> {

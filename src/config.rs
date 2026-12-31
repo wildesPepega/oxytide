@@ -104,6 +104,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Closing the window keeps oxytide running in the tray.
     pub close_to_tray: bool,
+    /// A message of the desktop for each new song while the window is not in front (Linux).
+    pub notify_songs: bool,
     /// How one track leads into the next. With `mix` it stays `Crossfade`: versions up to 1.6.0 drop the whole file for
     /// a mode they do not know. Read by [`Settings::transition`], changed by [`Settings::set_transition`].
     #[serde(deserialize_with = "or_default")]
@@ -308,6 +310,7 @@ impl Default for Settings {
             check_updates: true,
             auto_update: false,
             close_to_tray: false,
+            notify_songs: false,
             transition: TransitionMode::Off,
             mix: false,
             mix_lists: Vec::new(),
@@ -763,6 +766,17 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_settings_file_has_it_off() {
+        let dir = std::env::temp_dir().join(format!("oxytide-config-songs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"refresh_token": "r", "close_to_tray": true}"#).unwrap();
+        let s = Settings::load_from(&path);
+        assert!(s.close_to_tray && !s.notify_songs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
