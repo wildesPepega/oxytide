@@ -1,4 +1,5 @@
-/* Waveform: the whole song as bars, the played part bright. Without a waveform a plain bar takes its place.
+/* Waveform: the whole song as bars, the played part bright, on the blurred cover, which turns slowly.
+   Without a waveform a plain bar takes its place.
    Uses cover, title, artist, progress, time, quality and next. */
 
 .card {
@@ -15,8 +16,30 @@
   column-gap: 10px;
   width: 320px;
   padding: 10px;
+  overflow: hidden;
   border-radius: 14px;
   background: var(--dark);
+  color: #fff;
+}
+
+/* Two copies of the cover that turn against each other. They hang on --played, as some programs switch animations off. */
+.card::before,
+.card::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 50%;
+  top: 50%;
+  width: 115%;
+  aspect-ratio: 1;
+  background: var(--blur, linear-gradient(90deg, var(--deep), var(--dark))) 0 0 / 100% 100%;
+  transform: translate(-50%, -50%) rotate(calc(var(--played) * 5deg));
+}
+
+.card::after {
+  -webkit-mask: radial-gradient(closest-side, #000, transparent);
+  mask: radial-gradient(closest-side, #000, transparent);
+  transform: translate(-50%, -50%) rotate(calc(var(--played) * -8deg)) translateX(30%);
 }
 
 .cover {
@@ -36,7 +59,7 @@
   grid-area: artist;
   font-size: 10.5px;
   line-height: 15px;
-  color: var(--soft);
+  opacity: 0.8;
 }
 
 .progress {
@@ -44,7 +67,7 @@
   align-self: end;
   height: 4px;
   border-radius: 2px;
-  background: linear-gradient(90deg, var(--light) var(--progress), var(--mute) var(--progress));
+  background: linear-gradient(90deg, #fff var(--progress), rgb(255 255 255 / 0.4) var(--progress));
 }
 
 .has-wave .progress {

@@ -8,6 +8,7 @@
 /* The colours of a song whose cover is grey or not there. */
 :root {
   --progress: 0%;
+  --played: 0;
   --dark: #1b1030;
   --deep: #2e2245;
   --mid: #5b3f9e;

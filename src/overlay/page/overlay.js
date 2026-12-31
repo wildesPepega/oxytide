@@ -8,6 +8,8 @@ const hideAfter = (parseFloat(query.get("hide")) || 0) * 1000;
 
 const ASK_EVERY = 1000;
 const DRAW_EVERY = 250;
+/** So long after a new song came without its cover, it is asked for every 250 ms. */
+const COVER_PATIENCE = 3000;
 /** An answer that takes longer is given up. The card goes when none came for so long. */
 const PATIENCE = 3000;
 /** An answer waits so long for its covers and its theme, then the card does without them. */
@@ -15,6 +17,8 @@ const FILE_PATIENCE = 1000;
 const FILE_RETRY_AFTER = 5000;
 /** A picture without an address gets a frame from the browser, a transparent one does not. */
 const NO_PICTURE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+/** White has a contrast of 6 on a ground of this luminance, and still 4.5 at an opacity of 80 %. */
+const BLUR_LIGHT = 0.125;
 const COLORS = ["dark", "deep", "mid", "light", "soft", "mute"];
 
 const root = document.documentElement;
@@ -30,6 +34,9 @@ let heard = 0;
 let song = null;
 let songSince = 0;
 let drawn = 0;
+/** How long music has played here, in seconds, and when that was counted last. */
+let played = 0;
+let playedAt = 0;
 /** The `<link>` of the theme, and how often it was not known which one to use. */
 let sheet = null;
 let unknown = 0;
@@ -151,6 +158,36 @@ function setColors(which, start, colors) {
   for (const name of COLORS) setVariable(start + name, covers[which] ? colors[name] : "");
 }
 
+/** The brightness of a colour as WCAG counts it, from three values of 0 to 255. */
+function luminance(rgb) {
+  const [r, g, b] = [...rgb].map(value => (value / 255 <= 0.04045 ? value / 255 / 12.92 : ((value / 255 + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** The cover as a small soft picture for a ground, nowhere brighter than `BLUR_LIGHT`. Throws in a sandboxed
+    `<iframe>`, where a page may not read its own pictures. */
+function blurred(image) {
+  const size = 48;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const brush = canvas.getContext("2d", { willReadFrequently: true });
+  brush.filter = "blur(4px) saturate(1.6)";
+  // larger than the canvas, or the edges would fade out
+  brush.drawImage(image, -12, -12, size + 24, size + 24);
+  const picture = brush.getImageData(0, 0, size, size);
+  const { data } = picture;
+  const bright = [];
+  for (let i = 0; i < data.length; i += 4) bright.push(luminance(data.subarray(i, i + 3)));
+  const brightest = Math.max(...bright);
+  bright.forEach((own, i) => {
+    const wanted = BLUR_LIGHT * Math.sqrt(own / brightest);
+    const by = own > 0 ? Math.min(4, (wanted / own) ** (1 / 2.2)) : 1;
+    for (let part = i * 4; part < i * 4 + 3; part++) data[part] *= by;
+  });
+  brush.putImageData(picture, 0, 0);
+  return `url("${canvas.toDataURL()}")`;
+}
+
 function write(name, text) {
   const place = part(name);
   if (place.textContent !== text) place.textContent = text;
@@ -256,6 +293,12 @@ async function show(answer, at) {
     track && newCover("track", track),
     track && newCover("next", next),
   ]);
+  let blur = "";
+  try {
+    if (cover?.address) blur = blurred(cover.image);
+  } catch {
+    // the theme has its own ground without it
+  }
   told = answer;
   toldAt = at;
   if (newLook) {
@@ -276,6 +319,7 @@ async function show(answer, at) {
     putCover("track", part("cover").firstElementChild, cover);
     putCover("next", part("next-cover"), nextCover);
     setColors("track", "--", track.colors);
+    if (cover) setVariable("--blur", blur);
     if (next) setColors("next", "--next-", next.colors);
     else for (const name of COLORS) setVariable(`--next-${name}`, `var(--${name})`);
     for (const [name, text] of Object.entries(texts)) write(name, text);
@@ -302,7 +346,10 @@ function draw() {
     drawn = place;
     setVariable("--progress", `${(length > 0 ? (place / length) * 100 : 0).toFixed(2)}%`);
     write("position", length > 0 ? clock(place) : "");
+    if (told.playing) played += Math.min(1, (now - playedAt) / 1000);
+    setVariable("--played", played.toFixed(2));
   }
+  playedAt = now;
   const isOver = hideAfter > 0 && now - songSince > hideAfter;
   states.toggle("shown", Boolean(isHere && sheet && told.playing) && !isOver);
 }
@@ -326,7 +373,8 @@ async function run() {
       if (!logged.has(String(error))) console.error(error);
       logged.add(String(error));
     }
-    await sleep(Math.max(DRAW_EVERY, ASK_EVERY - (performance.now() - start)));
+    const isWithoutCover = song?.cover && !covers.track && start - songSince < COVER_PATIENCE;
+    await sleep(isWithoutCover ? DRAW_EVERY : Math.max(DRAW_EVERY, ASK_EVERY - (performance.now() - start)));
   }
 }
 

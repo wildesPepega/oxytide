@@ -34,8 +34,8 @@ overlays that follow the app's own theme.
 
 ## The new look: "Waveform"
 
-A card of 320 points with round corners in the dark colour of the cover, 10 points from the
-bottom left corner, about 100 points high:
+A card of 320 points with round corners, 10 points from the bottom left corner, about 100
+points high. Behind the text lies the blurred cover, which turns slowly while music plays:
 
 ```
 ┌──────┐  Title
@@ -46,8 +46,13 @@ bottom left corner, about 100 points high:
 ```
 
 - Font: Onest, which ships with Oxytide and is served with the page.
-- Colours: `dark`, `mid` and `light` of the cover, by the same recipe as in Flood. For a
-  grey cover or none, Flood's own three.
+- Colours: white on the blurred cover, which is made darker or lighter until white has a
+  contrast of 6 on its brightest place. Without a cover, a dark gradient of Flood's own
+  colours. The other themes take `dark`, `mid` and `light` of the cover, by the same recipe
+  as in Flood.
+- The movement hangs on the time that music has played, not on a CSS animation. A recorder
+  that switches animations off shows it too, and it costs only the 4 pictures a second that
+  the progress needs anyway.
 - The waveform is the progress. Until it is there, and where it cannot be had, a plain bar
   takes its place in the same row.
 - What does not fit ends with "…". A missing next song or missing audio values leave their
@@ -100,6 +105,8 @@ for the word, `next-title`, `next-artist` and `next-cover`). A theme arranges, s
 | `--deep` | A ground a little lighter than `--dark` that `--light` can be read on. |
 | `--next-…` | The same six for the next song. Without one, those of the current song. |
 | `--wave` | The waveform as a picture, to be used as a `mask`. |
+| `--blur` | The cover as a small blurred picture for a ground, dark enough for white text (contrast 6). |
+| `--played` | For how many seconds music has played on the page, as a number. It stands still in a pause. |
 
 A theme can set these on `card`:
 

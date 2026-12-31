@@ -1405,7 +1405,7 @@ mod tests {
     const PROPERTIES: &[&str] = &["wave-bars", "wave-bar", "title-min", "title-lines"];
 
     fn is_variable(name: &str) -> bool {
-        ["progress", "wave"].contains(&name) || COLORS.contains(&name.strip_prefix("next-").unwrap_or(name))
+        ["progress", "played", "wave", "blur"].contains(&name) || COLORS.contains(&name.strip_prefix("next-").unwrap_or(name))
     }
 
     /// The names that stand in `css` behind each `start`.

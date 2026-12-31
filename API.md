@@ -785,7 +785,7 @@ The look of the [overlay page](#overlay-api) is one CSS file. Six themes come wi
 
 | Theme | Look |
 | --- | --- |
-| Waveform | A card with cover, title, artist and the waveform of the song, its played part bright. The default. |
+| Waveform | A card with cover, title, artist and the waveform of the song, its played part bright. The blurred cover turns slowly behind them. The default. |
 | Fill | A large title that fills with the light colour as the song goes on. |
 | Handover | The lower bar has the colours of the next song and grows towards its cover. |
 | Outline | No card: cover and outlined text, the progress rises beside the cover. |
@@ -854,6 +854,8 @@ Before your theme, the page loads a base style. It places the card, fades it in 
 | `--deep` | A ground a little lighter than `--dark` that `--light` can be read on. |
 | `--next-dark`, `--next-mid`, `--next-light`, `--next-soft`, `--next-mute`, `--next-deep` | The same six for the next song. Without one, those of the current song. |
 | `--wave` | The waveform as a picture, to be used as a `mask`. Only there with `has-wave`. |
+| `--blur` | The cover as a small, strongly blurred picture for a background: `background: var(--blur, var(--dark)) 0 0 / 100% 100%`. It is dark enough for white text (contrast 6). Not there without a cover or while it is still loading. |
+| `--played` | For how many seconds music has played since the page was opened, as a plain number. Set 4 times a second, and it stands still while the music is paused. |
 
 ### Settings of a theme
 
@@ -895,6 +897,7 @@ A theme with `--wave-bars` loads the current and the next song once more for the
 - Give `cover` and `next-cover` a size, or hide them with `display: none`. Without one the picture is as wide as the card.
 - Where a theme fills the letters with a background (`background-clip: text`), colour emoji turn into shapes of one colour.
 - Keep everything inside the card. Some people crop their source to it.
+- Slow movement can hang on `--played`, for example `transform: rotate(calc(var(--played) * 5deg))`. It costs less than an animation and also works in programs that switch animations off.
 - A card that keeps its size from song to song is easier to place.
 
 ### Fonts and pictures
