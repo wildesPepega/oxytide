@@ -98,6 +98,8 @@ pub struct TestApp {
     pub discards: bool,
     /// The keys that are held down.
     pub modifiers: Modifiers,
+    /// What the app has put on the clipboard.
+    pub copied: Vec<String>,
     /// Far enough ahead that nothing the app does by itself comes later.
     looked: Instant,
     /// They go away with the app.
@@ -178,6 +180,7 @@ impl TestApp {
             is_live: false,
             discards: false,
             modifiers: Modifiers::NONE,
+            copied: Vec::new(),
             looked: Instant::now() + Duration::from_secs(3600),
             _folders: [downloads, overlay],
             font_folder: None,
@@ -294,6 +297,11 @@ impl TestApp {
                 ctx.request_discard("a test");
             }
         });
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied.push(text.clone());
+            }
+        }
         let sent = output.textures_delta.set.iter().map(|(_, delta)| &delta.image).filter(|image| matches!(image, egui::ImageData::Font(_)));
         Drawn {
             window: self.window,

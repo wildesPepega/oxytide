@@ -636,7 +636,7 @@ impl App {
 
         section(ui, "Lyrics", |ui| {
             let mut is_on = self.cfg.word_lyrics;
-            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
+            let help = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while an overlay with lyrics is open or another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
             if switch_row(ui, &mut is_on, "Lyrics from LRCLIB, word by word", help) {
                 self.switch_lrclib(is_on);
             }
@@ -1053,6 +1053,7 @@ impl App {
                 let mut urls = Vec::new();
                 if self.cfg.overlay {
                     urls.push(("Overlay", format!("{base}/")));
+                    urls.push(("Lyrics only", format!("{base}/?show=lyrics")));
                 }
                 if self.cfg.overlay_api {
                     urls.push(("API", format!("{base}/api/now")));
@@ -1070,7 +1071,7 @@ impl App {
         }
 
         section(ui, "How to use it", |ui| {
-            note(ui, "Overlay: add the address as a browser source (OBS: Browser, width and height of your canvas). Options in the address: ?theme=fill for another look (also the name of your own file without .css), ?scale=1.5 for a bigger card, ?bar=0 without progress bar, ?hide=30 hides the card after 30 seconds.");
+            note(ui, "Overlay: add the address as a browser source (OBS: Browser, width and height of your canvas). Options in the address: ?theme=fill for another look (also the name of your own file without .css), ?scale=1.5 for a bigger card, ?bar=0 without progress bar, ?hide=30 hides the card after 30 seconds, ?lyrics=1 or ?lyrics=0 for lyrics in this source only or not in it, ?show=lyrics for the lyrics without the card.");
             ui.add_space(8.0);
             note(ui, "API, read-only: GET /api/now returns {playing, position, duration, progress, track, next, quality} (each track with id, title, artist, artists, album, duration, cover, url); GET /api/cover returns the current cover picture.");
         });

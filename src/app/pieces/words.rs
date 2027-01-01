@@ -1257,7 +1257,7 @@ mod tests {
     #[test]
     fn the_setting_is_the_first_of_the_lyrics_in_every_design() {
         const TITLE: &str = "Lyrics from LRCLIB, word by word";
-        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
+        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while an overlay with lyrics is open or another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
         for mut test in [glass(), asked()] {
             test.app.cfg.word_lyrics = false;
             (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Appearance);

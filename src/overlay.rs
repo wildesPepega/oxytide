@@ -1601,14 +1601,19 @@ mod tests {
     }
 
     #[test]
-    fn the_example_in_the_docs_works() {
+    fn the_examples_in_the_docs_work() {
         let docs = include_str!("../API.md").replace("\r\n", "\n");
         let chapter = docs.split_once("\n## Overlay themes\n").expect("there is no chapter").1;
         let chapter = chapter.split("\n## ").next().unwrap();
-        let css = chapter.split_once("```css\n").expect("there is no example").1.split_once("```").unwrap().0;
-        assert_eq!(unpromised(css), None, "{css}");
-        assert!(css.starts_with("/*") && css.contains("--progress"), "{css}");
-        assert!(looks::BUILTIN.iter().all(|(.., own)| *own != css));
+        for (heading, moves_lyrics) in [("An example", false), ("Lyrics", true)] {
+            let part = chapter.split_once(&format!("\n### {heading}\n")).unwrap_or_else(|| panic!("there is no \"{heading}\"")).1;
+            let part = part.split("\n### ").next().unwrap();
+            let css = part.split_once("```css\n").expect("there is no example").1.split_once("```").unwrap().0;
+            assert_eq!(unpromised(css), None, "{css}");
+            assert!(css.starts_with("/*") && css.contains("--progress"), "{css}");
+            assert!(looks::BUILTIN.iter().all(|(.., own)| *own != css));
+            assert_eq!(css.contains(".only-lyrics .lyrics"), moves_lyrics, "{css}");
+        }
     }
 
     #[test]
