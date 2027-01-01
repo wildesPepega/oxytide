@@ -476,7 +476,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; 16 * 1024];
     let n = stream.read(&mut buf)?;
     let request = String::from_utf8_lossy(&buf[..n]);
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
@@ -505,6 +505,9 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
         Some(_) => return respond(&mut stream, "403 Forbidden", "application/json", None, "", r#"{"error":"other websites and local files may not read this (see Oxytide's settings)"}"#),
     };
     let cors = cors.as_deref();
+    // An <img> on another website sends no Origin. With a long address it could push this header out of `buf`.
+    let is_whole = request.lines().any(str::is_empty);
+    let may_load = features.any_origin || (is_whole && header("Sec-Fetch-Site").as_deref() != Some("cross-site"));
     let is_for_the_page = path == "/overlay.json" || path.starts_with("/page/") || path.starts_with("/theme/");
     let more = if is_for_the_page && !features.any_origin { ONLY_FOR_THE_PAGE } else { "" };
     let allowed = match path {
@@ -525,15 +528,15 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
             }
             let mut told = snapshot(shared, true);
             told["theme"] = theme_address(shared, looks, query).into();
-            told["lyrics"] = lyrics_address(shared, query, &told["track"]).into();
+            told["lyrics"] = lyrics_address(shared, query, &told["track"], may_load).into();
             if query.split('&').any(|part| part == "wave=1") {
-                add_wave(shared, &mut told["track"]);
+                add_wave(shared, &mut told["track"], may_load);
             }
             respond(&mut stream, "200 OK", "application/json", cors, more, &told.to_string())
         }
         "/api/now" => respond(&mut stream, "200 OK", "application/json", cors, more, &snapshot(shared, false).to_string()),
         "/api/lyrics" => {
-            let body = lyrics_answer(shared).to_string();
+            let body = lyrics_answer(shared, may_load).to_string();
             respond(&mut stream, "200 OK", "application/json", cors, more, &body)
         }
         "/api/cover" => respond_cover(&mut stream, shared, None, cors, more),
@@ -697,17 +700,20 @@ fn snapshot(shared: &Mutex<Shared>, for_page: bool) -> serde_json::Value {
     })
 }
 
-/// Adds the waveform to the song `track` of an answer: `null` until it is there.
-fn add_wave(shared: &Mutex<Shared>, track: &mut serde_json::Value) {
+/// Adds the waveform to the song `track` of an answer: `null` until it is there. With `may_load` the app hears that
+/// somebody wants it.
+fn add_wave(shared: &Mutex<Shared>, track: &mut serde_json::Value, may_load: bool) {
     let Ok(mut s) = shared.lock() else { return };
-    let was_wanted = s.wants_wave();
-    s.wave_asked = Some(Instant::now());
+    let is_news = may_load && !s.wants_wave();
+    if may_load {
+        s.wave_asked = Some(Instant::now());
+    }
     if track.is_object() {
         let wave = s.wave.as_ref().filter(|(song, _)| track["id"] == *song);
         track["wave"] = serde_json::json!(wave.map(|(_, wave)| wave));
     }
     drop(s);
-    if !was_wanted {
+    if is_news {
         crate::wake::wake();
     }
 }
@@ -724,7 +730,8 @@ fn note_lyrics_asked(shared: &Mutex<Shared>) {
 }
 
 /// Where the page gets the lyrics of the song `track` of an answer. `None` if it wants none or there are none to show.
-fn lyrics_address(shared: &Mutex<Shared>, query: &str, track: &serde_json::Value) -> Option<String> {
+/// `may_load`: see [`add_wave`].
+fn lyrics_address(shared: &Mutex<Shared>, query: &str, track: &serde_json::Value, may_load: bool) -> Option<String> {
     let asked = query.split('&').find_map(|part| match part {
         "lyrics=1" => Some(true),
         "lyrics=0" => Some(false),
@@ -733,14 +740,18 @@ fn lyrics_address(shared: &Mutex<Shared>, query: &str, track: &serde_json::Value
     if !asked.unwrap_or_else(|| shared.lock().is_ok_and(|s| s.page_lyrics)) {
         return None;
     }
-    note_lyrics_asked(shared);
+    if may_load {
+        note_lyrics_asked(shared);
+    }
     let s = shared.lock().ok()?;
     let number = s.lyrics.as_ref().filter(|told| track["id"] == told.of.0)?.number?;
     Some(format!("/page/lyrics/{number}"))
 }
 
-fn lyrics_answer(shared: &Mutex<Shared>) -> serde_json::Value {
-    note_lyrics_asked(shared);
+fn lyrics_answer(shared: &Mutex<Shared>, may_load: bool) -> serde_json::Value {
+    if may_load {
+        note_lyrics_asked(shared);
+    }
     let nothing = || serde_json::json!({ "id": null, "status": "none", "source": null, "offset": 0.0, "text": "", "lines": [] });
     let Ok(s) = shared.lock() else { return nothing() };
     s.song.as_ref().map_or_else(nothing, |song| {
@@ -990,6 +1001,41 @@ mod tests {
         assert!(!o.wants_lyrics());
         get(27266, "/page/lyrics/1");
         assert!(!o.wants_lyrics(), "the address alone is no asking");
+    }
+
+    #[test]
+    fn other_websites_cannot_have_lyrics_or_waves_loaded() {
+        let o = server(27267);
+        o.set_page_lyrics(true);
+        tell(&o, brief(1, "T"), None);
+        o.set_wave(1, || vec![7; WAVE_PARTS]);
+        tell_lyrics(&o, 1, &timed(&[(1.0, "Hey you")]), 1, 0);
+        // whether it counts as asking for lyrics and for a waveform, and the answer
+        let ask = |path: &str, more: &str| {
+            o.ask_for_lyrics(Duration::from_secs(11));
+            o.ask_for_wave(Duration::from_secs(11));
+            let answer = raw(27267, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:27267\r\n{more}\r\n"));
+            ((o.wants_lyrics(), o.wants_wave()), answer)
+        };
+        let foreign = "Sec-Fetch-Site: cross-site\r\n";
+        let paths = [("/overlay.json?lyrics=1&wave=1", (true, true)), ("/overlay.json", (true, false)), ("/api/lyrics", (true, false))];
+        for (path, wanted) in paths {
+            let (asked, answer) = ask(path, "");
+            assert_eq!(asked, wanted, "{path}");
+            for site in ["same-origin", "same-site", "none"] {
+                assert_eq!(ask(path, &format!("Sec-Fetch-Site: {site}\r\n")).0, wanted, "{path} {site}");
+            }
+            assert_eq!(ask(path, foreign), ((false, false), answer), "{path}");
+        }
+        let long = format!("/overlay.json?lyrics=1&wave=1&{}", "a".repeat(4000));
+        assert_eq!((ask(&long, "").0, ask(&long, foreign).0), ((true, true), (false, false)), "a long address before the header");
+        o.ask_for_lyrics(Duration::from_secs(11));
+        raw(27267, "GET /overlay.json?lyrics=1 HTTP/1.1\r\nHost: 127.0.0.1:27267\r\nAccept: ");
+        assert!(!o.wants_lyrics(), "cut off before the header");
+        o.set_features(Features { page: true, api: true, any_origin: true });
+        for (path, wanted) in paths {
+            assert_eq!(ask(path, foreign).0, wanted, "{path}, any website allowed");
+        }
     }
 
     fn png(pixel: [u8; 3]) -> Vec<u8> {
