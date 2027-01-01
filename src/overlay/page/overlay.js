@@ -56,8 +56,8 @@ let lyrics = null;
 let isLoadingLyrics = false;
 /** The line in the page, null for none. Undefined: it has to be put there again. */
 let line;
-/** Draws when the next word or line begins. */
-let nextDraw = 0;
+/** The timer for the next word or line. */
+let nextWord = 0;
 
 async function ask() {
   const wanted = [];
@@ -420,26 +420,39 @@ async function show(answer, at) {
   loadLyrics();
 }
 
+/** The seconds of the song that have played by `now`, or null without a song and when no answer came for too long. */
+function placeAt(now) {
+  if (!song || now - heard >= PATIENCE) return null;
+  const place = Math.min(told.duration, told.position + (told.playing ? (now - toldAt) / 1000 : 0));
+  // An answer that was on its way for longer does not turn the clock back.
+  if (place >= drawn || drawn - place >= 0.5) drawn = place;
+  return drawn;
+}
+
+/** Draws the lyrics, and again when the next word or line begins. Without the card, which costs a recorder work
+    each time it is drawn. */
+function followLyrics() {
+  clearTimeout(nextWord);
+  const place = placeAt(performance.now());
+  if (place === null) return;
+  const change = drawLyrics(place) * 1000;
+  if (told.playing && place < told.duration && change < DRAW_EVERY) nextWord = setTimeout(followLyrics, Math.max(10, change));
+}
+
 function draw() {
   const now = performance.now();
-  const isHere = song && now - heard < PATIENCE;
-  if (isHere) {
+  const place = placeAt(now);
+  if (place !== null) {
     const length = told.duration;
-    let place = Math.min(length, told.position + (told.playing ? (now - toldAt) / 1000 : 0));
-    // An answer that was on its way for longer does not turn the clock back.
-    if (place < drawn && drawn - place < 0.5) place = drawn;
-    drawn = place;
     setVariable("--progress", `${(length > 0 ? (place / length) * 100 : 0).toFixed(2)}%`);
     write("position", length > 0 ? clock(place) : "");
     if (told.playing) played += Math.min(1, (now - playedAt) / 1000);
     setVariable("--played", played.toFixed(2));
-    const change = drawLyrics(place) * 1000;
-    clearTimeout(nextDraw);
-    if (told.playing && place < length && change < DRAW_EVERY) nextDraw = setTimeout(draw, Math.max(10, change));
   }
+  followLyrics();
   playedAt = now;
   const isOver = hideAfter > 0 && now - songSince > hideAfter;
-  states.toggle("shown", Boolean(isHere && sheet && told.playing) && !isOver);
+  states.toggle("shown", Boolean(place !== null && sheet && told.playing) && !isOver);
 }
 
 /** Fits the texts again when what they are measured with has changed. */
