@@ -1751,8 +1751,8 @@ mod tests {
             servers.push(o);
         }
 
-        // All at 50 seconds into the song, where the last word has begun 2 seconds ago or begins in 2 seconds: an
-        // answer comes every second, and the clock of the page runs on until then.
+        // All at 50 seconds into the song, where the last word has begun 2 seconds ago or begins in 2 seconds: the
+        // clock of the page runs on for a second until the next answer has the same place.
         let lit = Lyrics {
             word_times: vec![vec![(46.0, 46.5), (46.5, 47.0), (47.0, 48.0), (52.0, 52.5), (52.5, 53.0), (53.0, 53.2), (53.2, 53.5)]],
             ..timed(&[(46.0, "We hung the lanterns over the water"), (54.0, "And nobody asked who would row")])

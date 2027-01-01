@@ -34,6 +34,8 @@ const sleep = time => new Promise(done => setTimeout(done, time));
 let told = null;
 let toldAt = 0;
 let heard = 0;
+/** Whether the place is that of the answer before: Oxytide says `playing` while the music is loading too. */
+let isStanding = false;
 /** The song in the card and since when, and the place that was drawn last. */
 let song = null;
 let songSince = 0;
@@ -381,6 +383,8 @@ async function show(answer, at) {
   } catch {
     // the theme has its own ground without it
   }
+  // Two answers are at least 250 ms apart, in which the slowest music (half speed) gets further than this.
+  isStanding = Boolean(track) && told?.track?.id === track.id && Math.abs(answer.position - told.position) <= 0.05;
   told = answer;
   toldAt = at;
   if (!answer.lyrics || song?.id !== track?.id) lyrics = null;
@@ -420,10 +424,12 @@ async function show(answer, at) {
   loadLyrics();
 }
 
+const isRunning = () => told.playing && !isStanding;
+
 /** The seconds of the song that have played by `now`, or null without a song and when no answer came for too long. */
 function placeAt(now) {
   if (!song || now - heard >= PATIENCE) return null;
-  const place = Math.min(told.duration, told.position + (told.playing ? (now - toldAt) / 1000 : 0));
+  const place = Math.min(told.duration, told.position + (isRunning() ? (now - toldAt) / 1000 : 0));
   // An answer that was on its way for longer does not turn the clock back.
   if (place >= drawn || drawn - place >= 0.5) drawn = place;
   return drawn;
@@ -436,7 +442,7 @@ function followLyrics() {
   const place = placeAt(performance.now());
   if (place === null) return;
   const change = drawLyrics(place) * 1000;
-  if (told.playing && place < told.duration && change < DRAW_EVERY) nextWord = setTimeout(followLyrics, Math.max(10, change));
+  if (isRunning() && place < told.duration && change < DRAW_EVERY) nextWord = setTimeout(followLyrics, Math.max(10, change));
 }
 
 function draw() {
