@@ -324,6 +324,26 @@ mod tests {
     }
 
     #[test]
+    fn the_lyrics_address_fits_into_a_small_window() {
+        const ADDRESS: &str = "http://127.0.0.1:27273/?show=lyrics";
+        // not 480 × 300 too: the rows of the addresses are cut off there
+        let window = vec2(700.0, 500.0);
+        let folder = Folder::new::<&str>("overlay-address-small", &[]);
+        let mut test = open(window, &folder.0, "");
+        (test.app.cfg.overlay, test.app.cfg.overlay_port) = (true, 27273);
+        test.frame(vec![]);
+        wait(&mut test);
+        let row = scrolled_through(&mut test).iter().find_map(|drawn| {
+            let title = drawn.texts("Lyrics only").first().copied()?;
+            let button = drawn.texts("Copy").into_iter().find(|button| (title.top()..title.top() + 36.0).contains(&button.center().y))?;
+            Some([title, button, *drawn.texts(ADDRESS).first()?])
+        });
+        for rect in row.expect("the row cannot be reached") {
+            assert!(rect.left() >= 0.0 && rect.right() <= window.x, "{rect:?}");
+        }
+    }
+
+    #[test]
     fn own_files_and_their_faults_are_listed() {
         let broken = format!("{}.card {{", "\n".repeat(11));
         let files = [("mine.css", RED), ("my-card.css", &broken), ("notes.css.txt", RED), ("My Card.css", RED)];

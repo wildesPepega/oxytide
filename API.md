@@ -829,9 +829,9 @@ A file name may only have small letters, digits, `-` and `_`, at most 40 of them
 | `next-title` | Its title. |
 | `next-artist` | Its artists. |
 | `next-cover` | Its cover. This one is the `img` itself. |
-| `lyrics` | Holds `line` and `next-line`. It stands above the card, not in it, and is as wide. It is invisible until `body` has `shown` and `has-lyrics`. |
+| `lyrics` | Holds `line` and `next-line`. It is not in the card: it stands above it, or below it if the card is at the top, and is as wide. It is invisible until `body` has `shown` and `has-lyrics`. |
 | `line` | The line of the [lyrics](#lyrics) that is being sung. Each word is a `span`. |
-| `sung` | A word of `line` that was sung. |
+| `sung` | A word of `line` that has begun. |
 | `next-line` | The line after it. |
 
 Before your theme, the page loads a base style. It places the card and the lyrics, fades them in and out, lets a picture fill its box, and cuts a title or artist that does not fit with "…". The two names of the next song stand in one line of text, where the base style cannot cut them: give `next` `display: flex`, or cut `next` as a whole. Your theme can change all of the base style.
@@ -867,7 +867,7 @@ Before your theme, the page loads a base style. It places the card and the lyric
 
 ### Settings of a theme
 
-A theme can set these on `.card`, and the two for the lyrics on `.lyrics`.
+A theme can set these on `.card`, and the two for the lyrics on `.lyrics`. With `?show=lyrics` the base style [sets its own](#lyrics).
 
 | Property | Meaning |
 | --- | --- |
@@ -904,11 +904,11 @@ A theme with `--wave-bars` loads the current and the next song once more for the
 
 ### Lyrics
 
-With the switch *Lyrics* under *Settings → Overlay & API → Look*, the page shows the line being sung above the card and the next one, smaller, below it. Songs whose lyrics have no times show none.
+With the switch *Lyrics* under *Settings → Overlay & API → Look*, the page shows the line being sung and, smaller, the next one. They stand above the card, or below it if the card is at the top. Songs whose lyrics have no times show none.
 
 - Words light up one by one where the lyrics have times for words. Otherwise the whole line is lit from its start.
 - The next line shows from 5 seconds before it starts. In a break there is only that one, and nothing before then.
-- A long line wraps to two lines, then gets smaller, and is cut off with "…" last. Sleeve has smaller text in up to four lines and no next line.
+- A long line wraps to two lines, then gets smaller, and is cut off with "…" last. Next to its card, Sleeve has smaller text in up to four lines and no next line. With `?show=lyrics` it has the sizes and the next line of the other themes.
 - The lyrics come and go with the card: in a pause, after `?hide` and when Oxytide closes.
 - The shift of the lyrics that is set in Oxytide counts here too.
 - For a page that shows lyrics, Oxytide loads them as it does for a program that reads [`/api/lyrics`](#apilyrics), also while its window is hidden. With [lyrics from LRCLIB](#lyrics-word-by-word) on, the songs you play are then sent to lrclib.net.
@@ -922,7 +922,11 @@ In the address of a source, whatever the switch says:
 
 So one source can have the card (`?lyrics=0`) and another the lyrics.
 
-A theme whose card is not 10 pixels from the left and from the bottom or the top has to move `.lyrics` itself, with both `top` and `bottom` if it moves them up or down, and with a rule for `.only-lyrics .lyrics` that places them for `?show=lyrics`. This one has its card at the bottom right:
+A theme whose card is not 10 pixels from the left and from the bottom or the top has to move `.lyrics` itself, with both `top` and `bottom` if it moves them up or down.
+
+With `?show=lyrics` the base style itself sets the size of the text, the line height, `--line-min`, `--line-lines`, `display`, `background`, `top`, `right`, `bottom`, `width` and `height`, so change those there with `.only-lyrics .lyrics` and `.only-lyrics .next-line`. The box is 106 pixels high and cuts off what stands out, so give it more `height` for larger text or more lines. Everything else set on `.lyrics` carries over, such as `left`, the font and the colour. A rule as specific as `.only-lyrics .lyrics`, such as `.shown .lyrics`, applies there in full.
+
+This theme has its card at the bottom right:
 
 ```css
 /* Corner: a narrow card at the bottom right, with the lyrics above it. */
@@ -947,7 +951,7 @@ A theme whose card is not 10 pixels from the left and from the bottom or the top
 
 - Give `cover` and `next-cover` a size, or hide them with `display: none`. Without one the picture is as wide as the card.
 - Where a theme fills the letters with a background (`background-clip: text`), colour emoji turn into shapes of one colour.
-- Keep everything inside the card. Some people crop their source to it. The lyrics are the exception: they stand above or below the card and are never wider than it.
+- Keep everything inside the card. Some people crop their source to it. The lyrics are the exception: they stand above or below the card and are never wider than it, except with `?show=lyrics`.
 - Slow movement can hang on `--played`, for example `transform: rotate(calc(var(--played) * 5deg))`. It costs less than an animation and also works in programs that switch animations off.
 - A card that keeps its size from song to song is easier to place.
 
