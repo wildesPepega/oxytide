@@ -79,9 +79,11 @@ each word is a `span`, with the class `sung` once it was sung. `body` has the cl
 | `--line-min` | Set on `lyrics`: a long line shrinks down to this size in points. |
 | `--line-lines` | Set on `lyrics`: it may take so many lines, usually `2`. |
 
-Without a word in the theme, the lyrics stand 8 points above the card at its left edge, or 8
-points below a card that stands nearer to the top of the page. `body` has the class
-`card-at-top` then.
+Without a word in the theme, the lyrics stand 10 points from the left and 8 points above a card
+that is 10 points from the bottom. If the card is nearer to the top of the page, `body` has the
+class `card-at-top`, and they stand 8 points below a card that is 10 points from the top. They
+do not follow a card in any other place, as one at the right or higher up: such a theme has to
+move `lyrics` itself, and API.md shows how.
 
 ## How it works
 

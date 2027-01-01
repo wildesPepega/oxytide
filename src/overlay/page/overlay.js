@@ -308,7 +308,9 @@ function fitTitle() {
 /** Puts `line` into the page, each word in a `<span>` of its own. */
 function putLine() {
   const card = part("card").getBoundingClientRect();
-  states.toggle("card-at-top", card.top < innerHeight - card.bottom);
+  // not innerHeight: before Chromium 128 it counts other points than the card with ?scale
+  const end = document.body.getBoundingClientRect().bottom;
+  states.toggle("card-at-top", card.height > 0 && card.top < end - card.bottom);
   const box = part("line");
   const put = text => {
     const words = text.split(" ").map(word => {
@@ -329,7 +331,8 @@ async function loadLyrics() {
   isLoadingLyrics = true;
   const answer = await getJson(address);
   isLoadingLyrics = false;
-  if (!answer || told.lyrics !== address || song?.id !== answer.id) return;
+  if (told.lyrics !== address) return loadLyrics();
+  if (!answer || song?.id !== answer.id) return;
   lyrics = { address, ...answer };
   draw();
 }
@@ -432,7 +435,7 @@ function draw() {
     setVariable("--played", played.toFixed(2));
     const change = drawLyrics(place) * 1000;
     clearTimeout(nextDraw);
-    if (told.playing && change < DRAW_EVERY) nextDraw = setTimeout(draw, Math.max(10, change));
+    if (told.playing && place < length && change < DRAW_EVERY) nextDraw = setTimeout(draw, Math.max(10, change));
   }
   playedAt = now;
   const isOver = hideAfter > 0 && now - songSince > hideAfter;
