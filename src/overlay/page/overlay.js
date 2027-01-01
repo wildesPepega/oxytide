@@ -335,7 +335,7 @@ function putLine() {
   const isFromRight = RIGHT_TO_LEFT.test(box.textContent);
   box.classList.toggle("from-right", isFromRight);
   // A copy on its own would order the letters of both directions in another way.
-  if (isFromRight && LEFT_TO_RIGHT.test(box.textContent)) return;
+  if ((isFromRight && LEFT_TO_RIGHT.test(box.textContent)) || isDistorted(box)) return;
   const isWhole = word => word.getClientRects().length === 1;
   const whole = [...box.children].find(isWhole);
   if (whole) placeCopies(box, whole);
@@ -343,9 +343,15 @@ function putLine() {
   for (const word of box.children) if (isWhole(word)) word.dataset.text = word.textContent;
 }
 
-/** The points of the page in one of `getBoundingClientRect`. */
-function pointSize() {
-  return parseFloat(getComputedStyle(document.body).width) / document.body.getBoundingClientRect().width;
+/** The points inside `box` in one of `getBoundingClientRect`, which counts the scale of the page and of the theme. */
+function pointSize(box) {
+  return parseFloat(getComputedStyle(box).width) / box.getBoundingClientRect().width;
+}
+
+/** Whether a theme turns `box` or scales it unevenly: no rectangle tells then where something is in it. */
+function isDistorted(box) {
+  const height = parseFloat(getComputedStyle(box).height) / box.getBoundingClientRect().height;
+  return Math.abs(height / pointSize(box) - 1) > 0.01;
 }
 
 /** Tells base.css where the letters are in a word, whatever padding, line height and fonts the theme has. */
@@ -355,7 +361,7 @@ function placeCopies(box, word) {
   const letters = range.getBoundingClientRect();
   const around = word.getBoundingClientRect();
   const { borderTopWidth, borderLeftWidth } = getComputedStyle(word);
-  const unit = pointSize();
+  const unit = pointSize(box);
   // a little more each, as the browser rounds down and could move the letters by a whole pixel
   const sizes = {
     "--copy-top": (letters.top - around.top) * unit - parseFloat(borderTopWidth),
@@ -370,7 +376,9 @@ function placeCopies(box, word) {
 function move(element, motion, end = () => {}) {
   element.style.animation = "";
   element.getAnimations(); // or the same motion would go on instead of starting again
-  element.style.animation = `var(--${motion})`;
+  // That of the theme goes on below it, or it would start anew afterwards. The leaving line has none.
+  const ofTheme = element.matches(".leaving") ? "" : getComputedStyle(element).animation;
+  element.style.animation = `${ofTheme || "none"}, var(--${motion})`;
   const own = element.getAnimations().find(each => each.animationName === motion);
   element.motion = own;
   const stop = () => {
@@ -396,7 +404,6 @@ function firstLetter(element) {
 function changeLine(to) {
   const box = part("line");
   const next = part("next-line");
-  const unit = pointSize();
   const size = element => parseFloat(getComputedStyle(element).fontSize);
   const small = to && nextLine?.text === to.text ? firstLetter(next) : null;
   const old = box.cloneNode(true);
@@ -404,6 +411,8 @@ function changeLine(to) {
   const { transform, opacity } = getComputedStyle(box);
   box.style.animation = "";
   const before = box.getBoundingClientRect();
+  const unit = pointSize(box);
+  const { width } = getComputedStyle(box);
 
   line = to;
   putLine();
@@ -418,7 +427,7 @@ function changeLine(to) {
   if (old.childElementCount === 0) return;
   old.classList.add("leaving");
   // a little wider, or rounding could wrap it anew
-  Object.assign(old.style, { animation: "none", position: "absolute", top: 0, left: 0, width: `${before.width * unit + 0.02}px` });
+  Object.assign(old.style, { animation: "none", position: "absolute", top: 0, left: 0, width: `${parseFloat(width) + 0.02}px` });
   part("lyrics").append(old);
   const at = old.getBoundingClientRect();
   Object.assign(old.style, { top: `${(before.top - at.top) * unit}px`, left: `${(before.left - at.left) * unit}px`, transform, opacity });

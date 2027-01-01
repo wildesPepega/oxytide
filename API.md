@@ -908,7 +908,7 @@ A theme with `--wave-bars` loads the current and the next song once more for the
 
 With the switch *Lyrics* under *Settings → Overlay & API → Look*, the page shows the line being sung and, smaller, the next one. They stand above the card, or below it if the card is at the top. Songs whose lyrics have no times show none.
 
-- Where the lyrics have times for words, each word fills while it is sung, from left to right, or from right to left in right-to-left text. A word that wraps, and the words of a line that mixes both directions, get brighter as a whole. Without times for words, the whole line is lit from its start.
+- Where the lyrics have times for words, each word fills while it is sung, from left to right, or from right to left in right-to-left text. A word that wraps, and the words of a line that mixes both directions, get brighter as a whole. So do all words if a theme turns the lyrics or stretches them unevenly. Without times for words, the whole line is lit from its start.
 - When the line changes, the next one grows into its place and the old one leaves upwards. Without a next line to grow from, the new one fades in where it is.
 - The next line shows from 5 seconds before it starts. In a break there is only that one, and nothing before then.
 - A long line wraps to two lines, then gets smaller, and is cut off with "…" last. Next to its card, Sleeve has smaller text in up to four lines and no next line. With `?show=lyrics` it has the sizes and the next line of the other themes.
