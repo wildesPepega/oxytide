@@ -279,7 +279,7 @@ impl TestApp {
         self.time += self.step;
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.window));
         let max_texture_side = (std::mem::replace(&mut self.told_side, self.texture_side) != self.texture_side).then_some(self.texture_side);
-        let mut input = egui::RawInput { screen_rect, max_texture_side, events, time: Some(self.time), focused: true, ..Default::default() };
+        let mut input = egui::RawInput { screen_rect, max_texture_side, events, time: Some(self.time), focused: self.viewport.focused != Some(false), ..Default::default() };
         input.modifiers = self.modifiers;
         let viewport = egui::ViewportInfo { native_pixels_per_point: Some(self.pixels_per_point), ..self.viewport.clone() };
         input.viewports.insert(input.viewport_id, viewport);
@@ -302,6 +302,7 @@ impl TestApp {
             repaint: output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             events: output.platform_output.events,
             cursor: output.platform_output.cursor_icon,
+            commands: output.platform_output.commands,
         }
     }
 
@@ -342,6 +343,7 @@ pub struct Drawn {
     /// What a screen reader is told.
     pub events: Vec<egui::output::OutputEvent>,
     pub cursor: egui::CursorIcon,
+    pub commands: Vec<egui::OutputCommand>,
 }
 
 impl Drawn {

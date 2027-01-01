@@ -28,6 +28,8 @@ mod audio;
 mod beat;
 mod cache;
 mod cleanup;
+#[cfg(target_os = "linux")]
+mod clipboard;
 mod config;
 mod cover3d;
 #[cfg(debug_assertions)]
