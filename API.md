@@ -1069,7 +1069,7 @@ A song is loaded:
 - `source` is `tidal` or `lrclib`, and `null` unless `status` is `ready`.
 - `start` and `end` are seconds. To find the line being sung, add `offset` to the `position` of `/api/now`. It is the shift of the lyrics that is set in Oxytide.
 - A line without `text` is a break. `words` is empty when there are no times for the words of a line. `lines` is empty when the lyrics have no times at all, and then there is only `text`.
-- For ten seconds after a request, Oxytide loads lyrics as if you had them open, even if its window is closed. The first answer is therefore often `loading`. Ask again every few seconds: this keeps the lyrics coming for the next song, and the times of the words can arrive later than the lines.
+- For ten seconds after a request, Oxytide loads lyrics as if you had them open, even if its window is closed. The first answer is therefore often `loading`. Ask again every few seconds: this keeps the lyrics coming for the next song, and the times of the words can arrive later than the lines. A request that a browser sends for another website loads nothing, unless *Allow any website to read the API* is on.
 - [Lyrics from LRCLIB](#lyrics-word-by-word) are only used if they are switched on in Oxytide. While a program asks for lyrics, the songs you play are then sent to lrclib.net.
 
 ---

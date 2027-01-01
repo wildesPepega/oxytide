@@ -1005,7 +1005,7 @@ mod tests {
 
     #[test]
     fn other_websites_cannot_have_lyrics_or_waves_loaded() {
-        let o = server(27267);
+        let o = server(27268);
         o.set_page_lyrics(true);
         tell(&o, brief(1, "T"), None);
         o.set_wave(1, || vec![7; WAVE_PARTS]);
@@ -1014,7 +1014,7 @@ mod tests {
         let ask = |path: &str, more: &str| {
             o.ask_for_lyrics(Duration::from_secs(11));
             o.ask_for_wave(Duration::from_secs(11));
-            let answer = raw(27267, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:27267\r\n{more}\r\n"));
+            let answer = raw(27268, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:27268\r\n{more}\r\n"));
             ((o.wants_lyrics(), o.wants_wave()), answer)
         };
         let foreign = "Sec-Fetch-Site: cross-site\r\n";
@@ -1030,7 +1030,7 @@ mod tests {
         let long = format!("/overlay.json?lyrics=1&wave=1&{}", "a".repeat(4000));
         assert_eq!((ask(&long, "").0, ask(&long, foreign).0), ((true, true), (false, false)), "a long address before the header");
         o.ask_for_lyrics(Duration::from_secs(11));
-        raw(27267, "GET /overlay.json?lyrics=1 HTTP/1.1\r\nHost: 127.0.0.1:27267\r\nAccept: ");
+        raw(27268, "GET /overlay.json?lyrics=1 HTTP/1.1\r\nHost: 127.0.0.1:27268\r\nAccept: ");
         assert!(!o.wants_lyrics(), "cut off before the header");
         o.set_features(Features { page: true, api: true, any_origin: true });
         for (path, wanted) in paths {
