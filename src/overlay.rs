@@ -193,7 +193,6 @@ impl Shared {
         self.lyrics_asked.is_some_and(|at| at.elapsed() < LYRICS_WANTED_FOR)
     }
 
-    /// Those of the current song.
     fn told_of_song(&self) -> Option<&Told> {
         let song = self.song.as_ref()?.now.id;
         self.lyrics.as_ref().filter(|told| told.of.0 == song)
@@ -526,7 +525,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
             }
             let mut told = snapshot(shared, true);
             told["theme"] = theme_address(shared, looks, query).into();
-            told["lyrics"] = lyrics_address(shared, query).into();
+            told["lyrics"] = lyrics_address(shared, query, &told["track"]).into();
             if query.split('&').any(|part| part == "wave=1") {
                 add_wave(shared, &mut told["track"]);
             }
@@ -724,8 +723,8 @@ fn note_lyrics_asked(shared: &Mutex<Shared>) {
     }
 }
 
-/// Where the page gets the lyrics of the current song. `None` if it wants none or there are none to show.
-fn lyrics_address(shared: &Mutex<Shared>, query: &str) -> Option<String> {
+/// Where the page gets the lyrics of the song `track` of an answer. `None` if it wants none or there are none to show.
+fn lyrics_address(shared: &Mutex<Shared>, query: &str, track: &serde_json::Value) -> Option<String> {
     let asked = query.split('&').find_map(|part| match part {
         "lyrics=1" => Some(true),
         "lyrics=0" => Some(false),
@@ -735,7 +734,8 @@ fn lyrics_address(shared: &Mutex<Shared>, query: &str) -> Option<String> {
         return None;
     }
     note_lyrics_asked(shared);
-    let number = shared.lock().ok()?.told_of_song()?.number?;
+    let s = shared.lock().ok()?;
+    let number = s.lyrics.as_ref().filter(|told| track["id"] == told.of.0)?.number?;
     Some(format!("/page/lyrics/{number}"))
 }
 
@@ -938,7 +938,7 @@ mod tests {
         assert!(told("").is_null() && told("?lyrics=0").is_null() && !o.wants_lyrics());
         assert!(told("?lyrics=1").is_null() && o.wants_lyrics(), "wanted, but still loading");
 
-        let [first, other] = ["Hey you", "So long"].map(|text| timed(&[(1.0, text), (5.0, "Bye")]));
+        let [first, other] = ["Hey you", "So long"].map(|text| timed(&[(1.0, text), (3.0, ""), (5.0, "Bye")]));
         tell_lyrics(&o, 1, &first, 1, 0);
         let mut address = told("?lyrics=1").as_str().unwrap().to_owned();
         assert!(address.starts_with("/page/lyrics/") && told("").is_null());
