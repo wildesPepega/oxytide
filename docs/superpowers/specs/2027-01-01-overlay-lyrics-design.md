@@ -71,13 +71,17 @@ one place (`?lyrics=0`) and the lyrics in another.
 
 - **Words:** a word fills from left to right for as long as it is sung, and from right to left
   in right-to-left text. A page that is opened in the middle of a word, or a jump into one,
-  starts the filling where the song is. Without times for words the whole line is lit from its
-  start.
+  starts the filling where the song is. Words that wrap, and those of a line that mixes both
+  writing directions, get brighter as a whole. Without times for words the whole line is lit
+  from its start.
 - **Lines:** the next line grows from its small place into the place of the line being sung.
   The old one moves up and fades fast enough that the two are never read on top of each other.
   The line after that fades in below. A line that did not stand there as the next one before,
-  after a break or a jump, fades in where it is.
-- It takes 0.4 seconds and never delays a word.
+  after a break or a jump, fades in where it is: in 0.2 seconds and readable from the start,
+  while the old one goes in 0.1.
+- The change takes 0.4 seconds at most and never delays a word.
+- An animation that a theme sets on the words takes the place of the filling.
+- Nothing runs on while the lyrics are hidden.
 - Programs that switch transitions and animations off see the lyrics as they are without
   motion: words turn white at their start, and nothing of the old line stays behind.
 - Nothing that moves is wider than the card.

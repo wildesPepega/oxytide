@@ -55,6 +55,11 @@ body {
   --line-lines: 2;
   --sung: #fff;
   --to-sing: #b0b0b0;
+  --grow: grow 0.4s cubic-bezier(0.22, 0.8, 0.25, 1);
+  --rise: rise 0.28s 0.12s ease-out backwards;
+  --leave: leave 0.4s cubic-bezier(0.22, 0.8, 0.25, 1) forwards;
+  --appear: appear 0.2s ease-out;
+  --vanish: vanish 0.1s ease-out forwards;
   position: fixed;
   z-index: -1;
   left: 10px;
@@ -109,21 +114,24 @@ body {
   position: relative;
 }
 
-.line > .from-right {
+.from-right > [data-text] {
   --unsung: inset(-0.3em 0 -0.3em 100%);
 }
 
 .line > [data-text]::after {
   content: attr(data-text);
   position: absolute;
-  left: 0; /* without a top, it stands on the same baseline in any font */
+  top: var(--copy-top);
+  left: var(--copy-left);
   clip-path: var(--unsung);
   color: var(--sung);
+  line-height: var(--copy-height);
   text-shadow: none;
   white-space: pre;
 }
 
-.sung[data-text] {
+/* As weak as .sung, so that an animation of a theme wins. */
+.sung:where([data-text]) {
   animation-name: wait;
 }
 
@@ -131,35 +139,20 @@ body {
   animation: fill var(--word-time, 0s) linear;
 }
 
-.growing {
-  animation: grow 0.4s cubic-bezier(0.22, 0.8, 0.25, 1);
-}
-
-.appearing {
-  animation: appear 0.4s ease-out;
-}
-
-.next-line.appearing {
-  animation: rise 0.28s 0.12s ease-out backwards;
-}
-
-.leaving {
-  position: absolute;
-  animation: leave 0.4s cubic-bezier(0.22, 0.8, 0.25, 1) forwards;
-}
-
-.leaving > .sung,
-.leaving > .sung::after {
-  animation: none;
+.leaving *,
+.leaving *::before,
+.leaving *::after {
+  animation: none !important;
 }
 
 @keyframes brighten { from { color: var(--to-sing); } }
 @keyframes wait { from, to { color: var(--to-sing); } }
 @keyframes fill { from { clip-path: var(--unsung); } to { clip-path: inset(-0.3em -0.1em); } }
 @keyframes grow { from { transform: var(--small); } }
-@keyframes appear { from, 20% { opacity: 0; } }
+@keyframes appear { from { opacity: 0.6; } }
 @keyframes rise { from { transform: translateY(8px); opacity: 0; } }
 @keyframes leave { 45% { opacity: 0; } to { transform: translateY(var(--up)); opacity: 0; } }
+@keyframes vanish { from { opacity: 0.25; } to { transform: translateY(var(--up)); opacity: 0; } }
 
 /* As high without a text, so that the line above it does not jump. */
 .next-line {

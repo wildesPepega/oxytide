@@ -23,8 +23,9 @@ const NEXT_LINE_EARLY = 5;
 const NO_PICTURE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 /** White has a contrast of 6 on a ground of this luminance, and still 4.5 at an opacity of 80 %. */
 const BLUR_LIGHT = 0.125;
-/** Letters of Hebrew, Arabic and their neighbours. */
+/** Letters of Hebrew, Arabic and their neighbours, and all other letters. */
 const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
+const LEFT_TO_RIGHT = /[^\P{L}\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/u;
 const COLORS = ["dark", "deep", "mid", "light", "soft", "mute"];
 
 const root = document.documentElement;
@@ -319,7 +320,7 @@ function putLine() {
   const end = document.body.getBoundingClientRect().bottom;
   states.toggle("card-at-top", card.height > 0 && card.top < end - card.bottom);
   const box = part("line");
-  box.classList.remove("growing", "appearing");
+  box.style.animation = "";
   document.querySelector(".leaving")?.remove();
   const put = text => {
     const words = text.split(" ").map(word => {
@@ -331,17 +332,53 @@ function putLine() {
   };
   if (!line) box.replaceChildren();
   else fit(box, line.text, put, { least: setting("--line-min", Infinity, "lyrics"), lines: setting("--line-lines", 2, "lyrics"), wrapsFirst: true });
-  for (const word of box.children) {
-    if (word.getClientRects().length > 1) continue;
-    word.dataset.text = word.textContent;
-    word.classList.toggle("from-right", RIGHT_TO_LEFT.test(word.textContent));
-  }
+  const isFromRight = RIGHT_TO_LEFT.test(box.textContent);
+  box.classList.toggle("from-right", isFromRight);
+  // A copy on its own would order the letters of both directions in another way.
+  if (isFromRight && LEFT_TO_RIGHT.test(box.textContent)) return;
+  const isWhole = word => word.getClientRects().length === 1;
+  const whole = [...box.children].find(isWhole);
+  if (whole) placeCopies(box, whole);
+  // Each is measured after the copy before it: all at once, Chromium would kern some words anew and move them.
+  for (const word of box.children) if (isWhole(word)) word.dataset.text = word.textContent;
 }
 
-/** Runs a motion of base.css or the theme, then calls `end`: at once if motion is switched off. */
-function move(element, motion, end = () => element.classList.remove(motion)) {
-  element.classList.add(motion);
-  Promise.all(element.getAnimations().map(each => each.finished)).then(end, () => {});
+/** The points of the page in one of `getBoundingClientRect`. */
+function pointSize() {
+  return parseFloat(getComputedStyle(document.body).width) / document.body.getBoundingClientRect().width;
+}
+
+/** Tells base.css where the letters are in a word, whatever padding, line height and fonts the theme has. */
+function placeCopies(box, word) {
+  const range = document.createRange();
+  range.selectNodeContents(word);
+  const letters = range.getBoundingClientRect();
+  const around = word.getBoundingClientRect();
+  const { borderTopWidth, borderLeftWidth } = getComputedStyle(word);
+  const unit = pointSize();
+  // a little more each, as the browser rounds down and could move the letters by a whole pixel
+  const sizes = {
+    "--copy-top": (letters.top - around.top) * unit - parseFloat(borderTopWidth),
+    "--copy-left": (letters.left - around.left) * unit - parseFloat(borderLeftWidth),
+    "--copy-height": letters.height * unit,
+  };
+  for (const [name, size] of Object.entries(sizes)) box.style.setProperty(name, `${size + 0.004}px`);
+}
+
+/** Runs a motion of base.css, then calls `end`: at once if motion is switched off. It stands in the `style`, where
+    it wins over an animation of the theme, but not over `animation: none !important`. */
+function move(element, motion, end = () => {}) {
+  element.style.animation = "";
+  element.getAnimations(); // or the same motion would go on instead of starting again
+  element.style.animation = `var(--${motion})`;
+  const own = element.getAnimations().find(each => each.animationName === motion);
+  element.motion = own;
+  const stop = () => {
+    if (element.motion !== own) return;
+    element.style.animation = "";
+    end();
+  };
+  Promise.resolve(own?.finished).then(stop, stop);
 }
 
 /** The middle of the first letter in `element`, null if it is not displayed. */
@@ -359,14 +396,13 @@ function firstLetter(element) {
 function changeLine(to) {
   const box = part("line");
   const next = part("next-line");
-  const page = document.body;
-  const unit = parseFloat(getComputedStyle(page).width) / page.getBoundingClientRect().width;
+  const unit = pointSize();
   const size = element => parseFloat(getComputedStyle(element).fontSize);
   const small = to && nextLine?.text === to.text ? firstLetter(next) : null;
   const old = box.cloneNode(true);
   // a line that is still growing leaves from where it is
   const { transform, opacity } = getComputedStyle(box);
-  box.classList.remove("growing", "appearing");
+  box.style.animation = "";
   const before = box.getBoundingClientRect();
 
   line = to;
@@ -378,16 +414,16 @@ function changeLine(to) {
     const [x, y] = [small.x - after.left - by * (large.x - after.left), small.y - after.top - by * (large.y - after.top)];
     box.style.setProperty("--small", `translate(${x * unit}px, ${y * unit}px) scale(${by})`);
   }
-  if (to) move(box, large ? "growing" : "appearing");
+  if (to) move(box, large ? "grow" : "appear");
   if (old.childElementCount === 0) return;
-  old.className = "line";
+  old.classList.add("leaving");
   // a little wider, or rounding could wrap it anew
-  Object.assign(old.style, { position: "absolute", top: 0, left: 0, width: `${before.width * unit + 0.02}px` });
+  Object.assign(old.style, { animation: "none", position: "absolute", top: 0, left: 0, width: `${before.width * unit + 0.02}px` });
   part("lyrics").append(old);
   const at = old.getBoundingClientRect();
   Object.assign(old.style, { top: `${(before.top - at.top) * unit}px`, left: `${(before.left - at.left) * unit}px`, transform, opacity });
   old.style.setProperty("--up", `${-(after.height || before.height) * unit}px`);
-  move(old, "leaving", () => old.remove());
+  move(old, to && !large ? "vanish" : "leave", () => old.remove());
 }
 
 /** Shows how far the song is in each word. */
@@ -403,6 +439,8 @@ function fillWords(time) {
       word.style.setProperty("--word-time", `${end - start}s`);
       word.classList.add("sung");
       word.fillings = word.getAnimations({ subtree: true });
+      // an animation of the theme takes the place of the filling
+      if (!word.fillings.some(filling => filling.animationName === "wait")) delete word.dataset.text;
     }
     for (const filling of word.fillings) {
       const place = (time - start) * 1000;
@@ -410,10 +448,13 @@ function fillWords(time) {
         if (filling.playState !== "finished") filling.finish();
         continue;
       }
-      // Between two pictures the clock of an animation stands still.
-      if (isNew || Math.abs(filling.currentTime - place) > 100) filling.currentTime = place;
-      if (!isRunning()) filling.pause();
-      else if (filling.playState === "paused") filling.play();
+      const isPaused = filling.playState === "paused";
+      const isHidden = !states.contains("shown");
+      if (isHidden && isPaused) continue;
+      if (isHidden || !isRunning()) filling.pause();
+      else if (isPaused) filling.play();
+      // After `play`, which can start again from 0. Between two pictures the clock of an animation stands still.
+      if (isNew || isPaused || Math.abs(filling.currentTime - place) > 100) filling.currentTime = place;
     }
   });
 }
@@ -457,8 +498,8 @@ function drawLyrics(place) {
     const nextBox = part("next-line");
     write("next-line", due?.text ?? "");
     if (isOther(nextLine, due)) {
-      nextBox.classList.remove("appearing");
-      if (moves && due) move(nextBox, "appearing");
+      nextBox.style.animation = "";
+      if (moves && due) move(nextBox, "rise");
     }
     nextLine = due;
     linesOf = lyrics;
@@ -564,7 +605,9 @@ function draw() {
   followLyrics();
   playedAt = now;
   const isOver = hideAfter > 0 && now - songSince > hideAfter;
-  states.toggle("shown", Boolean(place !== null && sheet && told.playing) && !isOver);
+  const wasShown = states.contains("shown");
+  // The words rest while nobody sees them.
+  if (states.toggle("shown", Boolean(place !== null && sheet && told.playing) && !isOver) !== wasShown) followLyrics();
 }
 
 /** Fits the texts again when what they are measured with has changed. */

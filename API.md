@@ -831,7 +831,7 @@ A file name may only have small letters, digits, `-` and `_`, at most 40 of them
 | `next-cover` | Its cover. This one is the `img` itself. |
 | `lyrics` | Holds `line` and `next-line`. It is not in the card: it stands above it, or below it if the card is at the top, and is as wide. It is invisible until `body` has `shown` and `has-lyrics`. |
 | `line` | The line of the [lyrics](#lyrics) that is being sung. Each word is a `span`. When the line changes, the old one leaves as a second `line` for up to 0.4 seconds. |
-| `sung` | A word of `line` that has begun. It fills for as long as it is sung. |
+| `sung` | A word of `line` that has begun. It [fills](#lyrics) for as long as it is sung. |
 | `next-line` | The line after it. |
 
 Before your theme, the page loads a base style. It places the card and the lyrics, fades them in and out, lets a picture fill its box, and cuts a title or artist that does not fit with "…". The two names of the next song stand in one line of text, where the base style cannot cut them: give `next` `display: flex`, or cut `next` as a whole. Your theme can change all of the base style.
@@ -908,8 +908,8 @@ A theme with `--wave-bars` loads the current and the next song once more for the
 
 With the switch *Lyrics* under *Settings → Overlay & API → Look*, the page shows the line being sung and, smaller, the next one. They stand above the card, or below it if the card is at the top. Songs whose lyrics have no times show none.
 
-- Where the lyrics have times for words, each word fills while it is sung, from left to right, or from right to left in right-to-left text. Otherwise the whole line is lit from its start.
-- When the line changes, the next one grows into its place and the old one leaves upwards.
+- Where the lyrics have times for words, each word fills while it is sung, from left to right, or from right to left in right-to-left text. A word that wraps, and the words of a line that mixes both directions, get brighter as a whole. Without times for words, the whole line is lit from its start.
+- When the line changes, the next one grows into its place and the old one leaves upwards. Without a next line to grow from, the new one fades in where it is.
 - The next line shows from 5 seconds before it starts. In a break there is only that one, and nothing before then.
 - A long line wraps to two lines, then gets smaller, and is cut off with "…" last. Next to its card, Sleeve has smaller text in up to four lines and no next line. With `?show=lyrics` it has the sizes and the next line of the other themes.
 - The lyrics come and go with the card: in a pause, after `?hide` and when Oxytide closes.
@@ -929,7 +929,9 @@ A theme whose card is not 10 pixels from the left and from the bottom or the top
 
 With `?show=lyrics` the base style sets size, place and alignment itself. Change them there with `.only-lyrics .lyrics`, `.only-lyrics .line` and `.only-lyrics .next-line`. The box is 106 pixels high and cuts off what stands out, so give it more `height` for larger text or more lines. The `left` and the font family that you set on `.lyrics` carry over. The colours are set with `--sung` and `--to-sing` on `.lyrics` and with `color` on `.next-line`, with and without the card.
 
-`.lyrics *, .lyrics ::after { animation: none !important; }` switches the motion off: words light up at their start, and lines change at once. An `animation` of your own on `.line .sung` takes the place of the filling, and `--word-time` tells it how long the word is sung.
+`.lyrics *, .lyrics ::after { animation: none !important; }` switches the motion off: words light up at their start, and lines change at once. An `animation` of your own on `.line .sung` takes the place of the filling, and `--word-time` tells it how long the word is sung. While a line changes, the page's motion goes before an `animation` on `.line` or `.next-line`.
+
+The base style cuts off what stands out of `.lyrics` at the bottom, also a `box-shadow`, unless you set `clip-path: none` there.
 
 This theme has its card at the bottom right:
 
