@@ -924,7 +924,7 @@ So one source can have the card (`?lyrics=0`) and another the lyrics.
 
 A theme whose card is not 10 pixels from the left and from the bottom or the top has to move `.lyrics` itself, with both `top` and `bottom` if it moves them up or down.
 
-With `?show=lyrics` the base style itself sets the size of the text, the line height, `--line-min`, `--line-lines`, `display`, `background`, `top`, `right`, `bottom`, `width` and `height`, so change those there with `.only-lyrics .lyrics` and `.only-lyrics .next-line`. The box is 106 pixels high and cuts off what stands out, so give it more `height` for larger text or more lines. Everything else set on `.lyrics` carries over, such as `left`, the font and the colour. A rule as specific as `.only-lyrics .lyrics`, such as `.shown .lyrics`, applies there in full.
+With `?show=lyrics` the base style sets size, place and alignment itself. Change them there with `.only-lyrics .lyrics`, `.only-lyrics .line` and `.only-lyrics .next-line`. The box is 106 pixels high and cuts off what stands out, so give it more `height` for larger text or more lines. The `left` and the font family that you set on `.lyrics` carry over. The colours are set on `.line`, `.sung` and `.next-line`, with and without the card.
 
 This theme has its card at the bottom right:
 
