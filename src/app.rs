@@ -483,6 +483,8 @@ pub struct App {
     dialog: Option<Dialog>,
     /// The open window's context; `None` while there is no window.
     egui_ctx: Option<egui::Context>,
+    /// A link that became ready while another window had the focus and could not be copied then.
+    late_copy: Option<String>,
     /// Something asked for the window while there was none.
     window_wanted: bool,
     /// The window is closing because it goes to the tray, not because the app quits.
@@ -907,6 +909,7 @@ impl App {
             rewind_since: Instant::now(),
             dialog: None,
             egui_ctx: None,
+            late_copy: None,
             window_wanted: true,
             closing_to_tray: false,
             #[cfg(target_os = "linux")]
@@ -1479,12 +1482,7 @@ impl App {
                         self.credits = Some(groups.unwrap_or_default());
                     }
                 }
-                Ev::Copy(text) => {
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.copy_text(text);
-                    }
-                    self.toast("Link copied".into());
-                }
+                Ev::Copy(text) => self.copy_late(text, on_wayland()),
                 Ev::Open(opened, true) => {
                     // a link typed into the search: show what it points to
                     let mut results = SearchResults::default();
@@ -3137,6 +3135,24 @@ impl App {
         self.view = View::Import;
         self.search_loading = false;
         self.net.send(Cmd::ImportSpotify { id, job: self.import_job });
+    }
+
+    /// Copies a link that took a while: Wayland takes text only from the window with the focus, and the listener may
+    /// be in another one by now.
+    fn copy_late(&mut self, text: String, needs_focus: bool) {
+        self.late_copy = None;
+        let Some(ctx) = self.egui_ctx.as_ref().filter(|_| !needs_focus || self.has_focus) else {
+            match offer_without_focus(&text) {
+                Ok(()) => self.toast("Link copied".into()),
+                Err(e) => {
+                    log::info!("the link is copied when the window has the focus again: {e}");
+                    self.late_copy = Some(text);
+                }
+            }
+            return;
+        };
+        ctx.copy_text(text);
+        self.toast("Link copied".into());
     }
 
     fn share_url(&mut self, tidal_url: String, target: ShareTarget) {
@@ -6186,6 +6202,9 @@ impl App {
         self.front = None;
         self.stage.begin_frame(self.sight);
         self.find_sight(ctx);
+        if let Some(text) = self.late_copy.take_if(|_| self.has_focus) {
+            self.copy_late(text, true);
+        }
         ui::set_least_gap(ctx, self.glide_gap(self.now_open));
         self.textures.next_frame();
         self.blur_tex.next_frame();
@@ -6529,6 +6548,13 @@ const HIDE_SETTLE: Duration = Duration::from_secs(2);
 /// Does the window live on Wayland?
 pub fn on_wayland() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn offer_without_focus(text: &str) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    return crate::clipboard::offer(text.to_owned());
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    Err(format!("no way to copy {} bytes here", text.len()))
 }
 
 /// Is the desktop logging out or shutting down?
@@ -10571,6 +10597,21 @@ mod tests {
             press_key(&mut test, egui::Key::Escape, egui::Modifiers::NONE);
             assert!(!test.app.settings_open, "{name}: Esc does not close the settings");
         }
+    }
+
+    #[test]
+    fn a_link_that_is_ready_while_another_window_has_the_focus_is_copied_later() {
+        let copied = |drawn: &test_app::Drawn| matches!(&drawn.commands[..], [egui::OutputCommand::CopyText(text)] if text == "a link");
+        let mut test = test_app::TestApp::new(egui::vec2(1440.0, 900.0));
+        test.viewport.focused = Some(false);
+        test.frame(vec![]);
+        test.app.copy_late("a link".into(), true);
+        assert!(test.frame(vec![]).commands.is_empty(), "a compositor drops text from a window without the focus");
+        assert!(test.app.toast.is_none(), "it says that the link is copied");
+        test.viewport.focused = Some(true);
+        assert!(copied(&test.frame(vec![])));
+        assert_eq!(test.app.toast.as_ref().map(|(text, _)| text.as_str()), Some("Link copied"));
+        assert!(test.frame(vec![]).commands.is_empty(), "it is copied twice");
     }
 
     #[test]
