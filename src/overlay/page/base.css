@@ -50,6 +50,101 @@ body {
   opacity: 1;
 }
 
+.lyrics {
+  --line-min: 14;
+  --line-lines: 2;
+  position: fixed;
+  z-index: -1;
+  left: 10px;
+  bottom: calc(16px + var(--card-height, 0px));
+  width: var(--card-width, 320px);
+  padding: 4px 4px 2px;
+  overflow: hidden; /* a shadow past the edge would widen a picture that is cut to what is there */
+  font: 700 20px/1.25 Onest, sans-serif;
+  color: #fff;
+  text-shadow:
+    1px 0 rgb(0 0 0 / 0.55),
+    0 1px rgb(0 0 0 / 0.55),
+    -1px 0 rgb(0 0 0 / 0.55),
+    0 -1px rgb(0 0 0 / 0.55),
+    0 0 2px rgb(0 0 0 / 0.8),
+    0 1px 4px rgb(0 0 0 / 0.8);
+  opacity: 0;
+  transition: opacity 0.5s;
+}
+
+/* As weak as .lyrics alone, so that a theme can still move them. */
+:where(.card-at-top) .lyrics {
+  top: calc(14px + var(--card-height, 0px));
+  bottom: auto;
+}
+
+.shown.has-lyrics .lyrics {
+  opacity: 1;
+}
+
+.line,
+.next-line {
+  text-align: left;
+}
+
+.line {
+  overflow-wrap: anywhere;
+  color: #b0b0b0;
+}
+
+.sung {
+  color: #fff;
+}
+
+/* As high without a text, so that the line above it does not jump. */
+.next-line {
+  height: 20px;
+  margin: 0 -4px;
+  padding: 0 4px; /* room for the shadow */
+  overflow: clip visible;
+  color: #dcdcdc;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.only-lyrics .card {
+  display: none;
+}
+
+/* The ground cannot be seen. It gives programs that cut the picture to what is there the same size for every line. */
+.only-lyrics .lyrics {
+  --line-min: 20;
+  --line-lines: 2;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  top: auto;
+  right: 10px;
+  bottom: 10px;
+  width: auto;
+  height: 106px;
+  background: rgb(0 0 0 / 0.004);
+  font-size: 30px;
+  line-height: 1.25;
+}
+
+.only-lyrics .line,
+.only-lyrics .next-line {
+  text-align: center;
+}
+
+.only-lyrics .next-line {
+  display: block;
+  flex: none;
+  height: 24px;
+  font-size: 16px;
+  line-height: 24px;
+}
+
 img {
   display: block;
   width: 100%;

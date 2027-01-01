@@ -1,10 +1,12 @@
 "use strict";
 
 // ?theme=fill picks a theme, ?scale=1.5 makes everything larger, ?bar=0 hides the progress, and ?hide=30 hides
-// the card after 30 s of the same song (0: never).
+// the card after 30 s of the same song (0: never). ?lyrics=1 shows the line being sung, ?lyrics=0 does not, and
+// ?show=lyrics shows nothing else.
 const query = new URLSearchParams(location.search);
 const scale = Math.min(4, Math.max(0.4, parseFloat(query.get("scale")) || 1));
 const hideAfter = (parseFloat(query.get("hide")) || 0) * 1000;
+const hasOnlyLyrics = query.get("show") === "lyrics";
 
 const ASK_EVERY = 1000;
 const DRAW_EVERY = 250;
@@ -15,6 +17,8 @@ const PATIENCE = 3000;
 /** An answer waits so long for its covers and its theme, then the card does without them. */
 const FILE_PATIENCE = 1000;
 const FILE_RETRY_AFTER = 5000;
+/** The next line shows so many seconds before it is sung. */
+const NEXT_LINE_EARLY = 5;
 /** A picture without an address gets a frame from the browser, a transparent one does not. */
 const NO_PICTURE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 /** White has a contrast of 6 on a ground of this luminance, and still 4.5 at an opacity of 80 %. */
@@ -47,15 +51,29 @@ const files = {};
 const covers = { track: null, next: null };
 /** The song and the theme that the waveform in the card was made for. */
 let wave = "";
+/** The lyrics of the song in the card with their address, and whether some are on their way. */
+let lyrics = null;
+let isLoadingLyrics = false;
+/** The line in the page, null for none. Undefined: it has to be put there again. */
+let line;
+/** Draws when the next word or line begins. */
+let nextDraw = 0;
 
 async function ask() {
   const wanted = [];
   if (query.get("theme")) wanted.push(`theme=${encodeURIComponent(query.get("theme"))}`);
-  if (setting("--wave-bars", 0) > 0) wanted.push("wave=1");
+  if (!hasOnlyLyrics && setting("--wave-bars", 0) > 0) wanted.push("wave=1");
+  const withLyrics = hasOnlyLyrics ? "1" : query.get("lyrics");
+  if (withLyrics === "0" || withLyrics === "1") wanted.push(`lyrics=${withLyrics}`);
+  return getJson(`/overlay.json?${wanted.join("&")}`);
+}
+
+/** The answer of Oxytide, or null if it is late, broken or a refusal. */
+async function getJson(address) {
   const late = new AbortController();
   const timer = setTimeout(() => late.abort(), PATIENCE);
   try {
-    const answer = await fetch(`/overlay.json?${wanted.join("&")}`, { cache: "no-store", signal: late.signal });
+    const answer = await fetch(address, { cache: "no-store", signal: late.signal });
     return answer.ok ? await answer.json() : null;
   } catch {
     return null;
@@ -193,9 +211,9 @@ function write(name, text) {
   if (place.textContent !== text) place.textContent = text;
 }
 
-/** A number that the theme sets on the card. */
-function setting(name, otherwise) {
-  const value = parseFloat(getComputedStyle(part("card")).getPropertyValue(name));
+/** A number that the theme sets on the card or another part. */
+function setting(name, otherwise, of = "card") {
+  const value = parseFloat(getComputedStyle(part(of)).getPropertyValue(name));
   return Number.isFinite(value) ? value : otherwise;
 }
 
@@ -233,35 +251,37 @@ function setWave(heights) {
   root.style.setProperty("--wave", `url("data:image/svg+xml,${address}")`);
 }
 
-/** Makes the title smaller, wraps it and cuts it off, as far as the theme wants that. */
-function fitTitle() {
-  if (!song) return;
-  const box = part("title");
-  const text = box.firstElementChild;
-  const least = setting("--title-min", Infinity);
-  const lines = setting("--title-lines", 1);
-  const put = title => (text.textContent = title);
-  const measure = () => {
-    const range = document.createRange();
-    range.selectNodeContents(text);
-    return range;
-  };
+/** Makes a text smaller, down to `least`, wraps it to `lines` and cuts it off, as far as it takes. `put` fills the
+    box with one or more `<span>` for the text or its beginning. */
+function fit(box, text, put, { least, lines, wrapsFirst }) {
+  const measure = () =>
+    [...box.children].flatMap(span => {
+      const range = document.createRange();
+      range.selectNodeContents(span);
+      return [...range.getClientRects()];
+    });
   box.style.cssText = "text-overflow: clip";
-  put(song.title);
-  text.style.display = "block";
-  const room = text.getBoundingClientRect().width + 0.01;
-  text.style.display = "";
-  const isTooWide = () => measure().getBoundingClientRect().width > room;
+  put(text);
+  const first = box.firstElementChild;
+  first.style.display = "block";
+  const room = first.getBoundingClientRect().width + 0.01;
+  first.style.display = "";
+  const isTooWide = () => {
+    const found = measure();
+    return Math.max(...found.map(each => each.right)) - Math.min(...found.map(each => each.left)) > room;
+  };
+  const isTooHigh = () => new Set(measure().map(each => Math.round(each.top))).size > lines;
+  if (wrapsFirst) box.style.whiteSpace = "normal";
+  const isTooLarge = wrapsFirst ? isTooHigh : isTooWide;
   let size = parseFloat(getComputedStyle(box).fontSize);
-  while (size > least && isTooWide()) {
+  while (size > least && isTooLarge()) {
     size = Math.max(least, size - 0.5);
     box.style.fontSize = `${size}px`;
   }
-  if (lines > 1 && isTooWide()) {
+  if (wrapsFirst || (lines > 1 && isTooWide())) {
     box.style.whiteSpace = "normal";
-    const isTooHigh = () => new Set([...measure().getClientRects()].map(line => Math.round(line.top))).size > lines;
     if (isTooHigh()) {
-      const letters = [...new Intl.Segmenter().segment(song.title)].map(letter => letter.segment);
+      const letters = [...new Intl.Segmenter().segment(text)].map(letter => letter.segment);
       const start = length => letters.slice(0, length).join("").trimEnd();
       let [fits, tooLong] = [0, letters.length];
       while (tooLong - fits > 1) {
@@ -276,6 +296,65 @@ function fitTitle() {
     }
   }
   box.style.textOverflow = "";
+}
+
+function fitTitle() {
+  if (!song) return;
+  const box = part("title");
+  const put = text => (box.firstElementChild.textContent = text);
+  fit(box, song.title, put, { least: setting("--title-min", Infinity), lines: setting("--title-lines", 1) });
+}
+
+/** Puts `line` into the page, each word in a `<span>` of its own. */
+function putLine() {
+  const card = part("card").getBoundingClientRect();
+  states.toggle("card-at-top", card.top < innerHeight - card.bottom);
+  const box = part("line");
+  const put = text => {
+    const words = text.split(" ").map(word => {
+      const span = document.createElement("span");
+      span.textContent = word;
+      return span;
+    });
+    box.replaceChildren(...words.flatMap((word, i) => (i > 0 ? [" ", word] : [word])));
+  };
+  if (!line) box.replaceChildren();
+  else fit(box, line.text, put, { least: setting("--line-min", Infinity, "lyrics"), lines: setting("--line-lines", 2, "lyrics"), wrapsFirst: true });
+}
+
+/** Fetches the lyrics that were told last, if they are not here. The card does not wait for them. */
+async function loadLyrics() {
+  const address = told.lyrics;
+  if (!address || lyrics?.address === address || isLoadingLyrics) return;
+  isLoadingLyrics = true;
+  const answer = await getJson(address);
+  isLoadingLyrics = false;
+  if (!answer || told.lyrics !== address || song?.id !== answer.id) return;
+  lyrics = { address, ...answer };
+  draw();
+}
+
+/** Shows the line of this moment of the song and the next one. Returns the seconds until something changes. */
+function drawLyrics(place) {
+  const lines = lyrics?.lines ?? [];
+  const time = place + (lyrics?.offset ?? 0);
+  const at = lines.findLastIndex(each => each.start <= time);
+  const sung = lines[at]?.text ? lines[at] : null;
+  const next = lines.find((each, i) => i > at && each.text);
+  const isNextDue = Boolean(next) && next.start - time <= NEXT_LINE_EARLY;
+  const isThere = Boolean(sung) || isNextDue;
+  states.toggle("has-lyrics", isThere);
+  // In a break the last line stays in the page while it fades out.
+  if (isThere || !lyrics) {
+    if (line !== sung) {
+      line = sung;
+      putLine();
+    }
+    write("next-line", isNextDue ? next.text : "");
+    [...part("line").children].forEach((word, i) => word.classList.toggle("sung", !(line.words[i]?.start > time)));
+  }
+  const changes = [...(sung?.words.map(word => word.start) ?? []), lines[at + 1]?.start, next?.start - NEXT_LINE_EARLY];
+  return Math.min(...changes.filter(change => change > time)) - time;
 }
 
 /** Puts an answer into the card, all of it at the same moment: whatever can fail comes before the first change. */
@@ -301,6 +380,7 @@ async function show(answer, at) {
   }
   told = answer;
   toldAt = at;
+  if (!answer.lyrics || song?.id !== track?.id) lyrics = null;
   if (newLook) {
     newLook.media = "all";
     sheet?.remove();
@@ -332,7 +412,9 @@ async function show(answer, at) {
     }
     if (newLook || hasNewTitle) fitTitle();
   }
+  if (newLook) line = undefined;
   draw();
+  loadLyrics();
 }
 
 function draw() {
@@ -348,18 +430,39 @@ function draw() {
     write("position", length > 0 ? clock(place) : "");
     if (told.playing) played += Math.min(1, (now - playedAt) / 1000);
     setVariable("--played", played.toFixed(2));
+    const change = drawLyrics(place) * 1000;
+    clearTimeout(nextDraw);
+    if (told.playing && change < DRAW_EVERY) nextDraw = setTimeout(draw, Math.max(10, change));
   }
   playedAt = now;
   const isOver = hideAfter > 0 && now - songSince > hideAfter;
   states.toggle("shown", Boolean(isHere && sheet && told.playing) && !isOver);
 }
 
+/** Fits the texts again when what they are measured with has changed. */
+function refit() {
+  fitTitle();
+  line = undefined;
+  draw();
+}
+
+/** Tells the theme how large the card is, in points of the page, also with `?scale`. */
+function measureCard([{ borderBoxSize }]) {
+  const [{ inlineSize, blockSize }] = borderBoxSize;
+  for (const [name, size] of [["--card-width", inlineSize], ["--card-height", blockSize]]) setVariable(name, size > 0 ? `${size}px` : "");
+  line = undefined;
+  draw();
+}
+
 async function run() {
   root.style.zoom = scale;
+  states.toggle("only-lyrics", hasOnlyLyrics);
   if (query.get("bar") === "0") part("progress").style.setProperty("display", "none", "important");
   const fonts = ["400 16px Onest", "600 16px Onest", "700 16px Onest", "700 16px Unbounded"];
   await Promise.race([Promise.allSettled(fonts.map(font => document.fonts.load(font))), sleep(PATIENCE)]);
-  document.fonts.addEventListener("loadingdone", fitTitle);
+  document.fonts.addEventListener("loadingdone", refit);
+  addEventListener("resize", refit);
+  new ResizeObserver(measureCard).observe(part("card"));
   setInterval(draw, DRAW_EVERY);
   const logged = new Set();
   for (;;) {

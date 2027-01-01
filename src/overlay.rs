@@ -1535,14 +1535,16 @@ mod tests {
 
     /// What a theme can use, as the design lists it: the parts, the classes of the body, the colours, and the
     /// properties it can set.
-    const PARTS: &[&str] =
-        &["card", "cover", "title", "artist", "progress", "time", "position", "duration", "quality", "next", "next-title", "next-artist", "next-cover"];
-    const STATES: &[&str] = &["shown", "has-wave", "no-next", "no-quality"];
+    const PARTS: &[&str] = &[
+        "card", "cover", "title", "artist", "progress", "time", "position", "duration", "quality", "next", "next-title", "next-artist", "next-cover",
+        "lyrics", "line", "next-line", "sung",
+    ];
+    const STATES: &[&str] = &["shown", "has-wave", "no-next", "no-quality", "has-lyrics", "only-lyrics", "card-at-top"];
     const COLORS: &[&str] = &["dark", "mid", "light", "soft", "mute", "deep"];
-    const PROPERTIES: &[&str] = &["wave-bars", "wave-bar", "title-min", "title-lines"];
+    const PROPERTIES: &[&str] = &["wave-bars", "wave-bar", "title-min", "title-lines", "line-min", "line-lines"];
 
     fn is_variable(name: &str) -> bool {
-        ["progress", "played", "wave", "blur"].contains(&name) || COLORS.contains(&name.strip_prefix("next-").unwrap_or(name))
+        ["progress", "played", "wave", "blur", "card-width", "card-height"].contains(&name) || COLORS.contains(&name.strip_prefix("next-").unwrap_or(name))
     }
 
     /// The names that stand in `css` behind each `start`.
@@ -1645,7 +1647,8 @@ mod tests {
         assert_eq!(page.matches("<script").count(), page.matches("<script src=\"/page/overlay.js\"").count());
         let is_handler = |word: &str| word.to_ascii_lowercase().starts_with("on") && word.contains('=');
         assert!(!page.split(|c: char| c.is_whitespace() || matches!(c, '<' | '"' | '\'')).any(is_handler), "{page}");
-        for part in PARTS {
+        // the script makes the words
+        for part in PARTS.iter().filter(|part| **part != "sung") {
             assert_eq!(page.matches(&format!("class=\"{part}\"")).count(), 1, "{part}");
         }
         assert!(!script.contains("requestAnimationFrame") && !script.contains("innerHTML"));
@@ -1681,6 +1684,22 @@ mod tests {
         file
     }
 
+    /// Lines that are sung from `start` on, without a break. Their words take 0.2 to 0.6 seconds each.
+    fn sung(start: f64, lines: &[&str]) -> Lyrics {
+        let mut lyrics = Lyrics::default();
+        let (mut at, mut count) = (start, 0.0_f64);
+        for line in lines {
+            lyrics.synced.push((at, (*line).into()));
+            lyrics.word_times.push(line.split_whitespace().map(|_| {
+                count += 1.0;
+                let begin = at;
+                at += 0.2 + 0.4 * (count * 0.37).fract();
+                (begin, at)
+            }).collect());
+        }
+        lyrics
+    }
+
     /// The page with invented songs, one scene on each port. An own theme can be tried in the folder it names.
     #[test]
     #[ignore = "serves until it is stopped"]
@@ -1702,6 +1721,8 @@ mod tests {
         let high = Quality { bits: Some(24), rate: Some(96_000) };
         let folder = std::env::temp_dir().join("oxytide-overlay-scenes");
         std::fs::create_dir_all(&folder).unwrap();
+        let loud = |part: usize| [30.0, 55.0, 90.0, 60.0, 95.0, 70.0, 40.0][part * 7 / WAVE_PARTS];
+        let wave = || (0..WAVE_PARTS).map(|part| (loud(part) * (0.75 + 0.25 * (part as f32 * 2.3).sin() * (part as f32 * 0.7).cos())) as u8).collect();
         let mut servers = Vec::new();
         for (port, (name, now, next, share, quality, has_wave)) in (27240..).zip([
             ("usual", lanterns(), Some(slow_tide()), 0.38, high, true),
@@ -1719,12 +1740,80 @@ mod tests {
             let (id, place) = (now.id, now.duration * share);
             o.set(Some(Song { now, next }), true, place, None, 1.0, quality);
             if has_wave {
-                let loud = |part: usize| [30.0, 55.0, 90.0, 60.0, 95.0, 70.0, 40.0][part * 7 / WAVE_PARTS];
-                o.set_wave(id, || (0..WAVE_PARTS).map(|part| (loud(part) * (0.75 + 0.25 * (part as f32 * 2.3).sin() * (part as f32 * 0.7).cos())) as u8).collect());
+                o.set_wave(id, wave);
             }
             println!("http://127.0.0.1:{port}/?theme=fill  {name}");
             servers.push(o);
         }
+
+        // All at 50 seconds into the song, where the last word has begun 2 seconds ago or begins in 2 seconds: an
+        // answer comes every second, and the clock of the page runs on until then.
+        let lit = Lyrics {
+            word_times: vec![vec![(46.0, 46.5), (46.5, 47.0), (47.0, 48.0), (52.0, 52.5), (52.5, 53.0), (53.0, 53.2), (53.2, 53.5)]],
+            ..timed(&[(46.0, "We hung the lanterns over the water"), (54.0, "And nobody asked who would row")])
+        };
+        let of_lines = |text: &str| timed(&[(46.0, text), (54.0, "And nobody asked who would row")]);
+        let scenes = [
+            ("words", lit),
+            ("lines", of_lines("We hung the lanterns over the water")),
+            ("a long line", of_lines("And all the boats came back without their names, and all the names came back without their boats, and we stood counting both until the morning found the pier")),
+            ("a line without spaces", of_lines(&"Lalalaleylalalaloo".repeat(9))),
+            ("arabic", timed(&[(46.0, "\u{0639}\u{0644}\u{0642}\u{0646}\u{0627} \u{0627}\u{0644}\u{0645}\u{0635}\u{0627}\u{0628}\u{064a}\u{062d} \u{0641}\u{0648}\u{0642} \u{0627}\u{0644}\u{0645}\u{0627}\u{0621} \u{0648}\u{0627}\u{0646}\u{062a}\u{0638}\u{0631}\u{0646}\u{0627}"), (54.0, "\u{0648}\u{0644}\u{0645} \u{064a}\u{0633}\u{0623}\u{0644} \u{0623}\u{062d}\u{062f}")])),
+            ("letters the fonts lack", timed(&[(46.0, "\u{6c34}\u{306e}\u{4e0a}\u{306b} \u{706f}\u{7c60}\u{3092} \u{639b}\u{3051}\u{305f} \u{1f3ee}"), (54.0, "\u{03ba}\u{03b1}\u{03b9} \u{03ba}\u{03b1}\u{03bd}\u{03b5}\u{03af}\u{03c2} \u{1f30a}")])),
+            ("html", of_lines("<img src=x onerror=alert(1)> <b>row</b> &amp; on")),
+            ("a break, the next line due", timed(&[(40.0, "We hung the lanterns over the water"), (45.0, ""), (54.0, "And nobody asked who would row")])),
+            ("a break", timed(&[(40.0, "We hung the lanterns over the water"), (45.0, ""), (90.0, "And nobody asked who would row")])),
+            ("lyrics without times", Lyrics { plain: "We hung the lanterns over the water".into(), ..Lyrics::default() }),
+        ];
+        // 27250 and the ports after it belong to other tests
+        for (port, (name, lyrics)) in (27300..).zip(&scenes) {
+            let o = server_with(port, folder.clone());
+            o.set(Some(Song { now: lanterns(), next: Some(slow_tide()) }), true, 50.0, None, 1.0, high);
+            o.set_wave(1, wave);
+            tell_lyrics(&o, 1, lyrics, 1, 0);
+            println!("http://127.0.0.1:{port}/?theme=fill&lyrics=1  {name}");
+            servers.push(o);
+        }
+
+        let text = [
+            "We hung the lanterns over the water", "And nobody asked who would row", "The tide was a letter that came without stamps", "I read it aloud to the boats",
+            "Oh, slow down, harbour", "Keep one of the lights for me", "The ferryman counted his coins in the dark", "And gave us the smallest one back",
+            "So we paid with a song that we only half knew", "And he hummed us the rest of the way", "Oh, slow down, harbour", "Keep one of the lights for me",
+            "There is salt on the window and sand in the bread", "There is somebody's coat by the door", "We hung the lanterns over the water", "And nobody asks any more",
+        ];
+        let other = ["Slow tide, carry the morning", "Under the bridge and away", "Nothing we said was a warning", "Nothing we meant was to stay"].repeat(4);
+        let mut runs = Vec::new();
+        for (port, (name, has_words)) in (27310..).zip([("running words", true), ("running lines", false)]) {
+            let o = server_with(port, folder.clone());
+            let lyrics = [&text[..], &other[..]].map(|lines| {
+                let all = sung(1.0, lines);
+                if has_words { all } else { Lyrics { word_times: Vec::new(), ..all } }
+            });
+            println!("http://127.0.0.1:{port}/?theme=fill&lyrics=1  {name}");
+            runs.push((o, lyrics));
+        }
+        let songs = [lanterns(), slow_tide()];
+        let run = move |which: usize, place: f64| {
+            for (o, lyrics) in &runs {
+                let song = &songs[which];
+                o.set(Some(Song { now: song.clone(), next: Some(songs[1 - which].clone()) }), true, place, Some(Instant::now()), 1.0, high);
+                tell_lyrics(o, song.id, &lyrics[which], 1, 0);
+            }
+            (which, place, Instant::now())
+        };
+        let now = Mutex::new(run(0, 0.0));
+        let (remote, _) = pictures(move |path, _| {
+            let mut now = now.lock().unwrap();
+            let (which, place, since) = *now;
+            *now = match path {
+                "/start" => run(0, 0.0),
+                "/back" => run(which, (place + since.elapsed().as_secs_f64() - 20.0).max(0.0)),
+                "/next" => run(1 - which, 0.0),
+                _ => return (404, Vec::new()),
+            };
+            (200, Vec::new())
+        });
+        println!("remote: {remote}/start, /back (by 20 seconds) and /next, for what runs");
         println!("own themes: {}", folder.display());
         loop {
             std::thread::park();
