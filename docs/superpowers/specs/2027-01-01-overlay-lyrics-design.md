@@ -67,6 +67,21 @@ wide as the source allows. `?scale` and `?theme` work there too. The settings li
 address below the one of the overlay, with a button to copy it. So you can have the card in
 one place (`?lyrics=0`) and the lyrics in another.
 
+## Motion
+
+- **Words:** a word fills from left to right for as long as it is sung, and from right to left
+  in right-to-left text. A page that is opened in the middle of a word, or a jump into one,
+  starts the filling where the song is. Without times for words the whole line is lit from its
+  start.
+- **Lines:** the next line grows from its small place into the place of the line being sung.
+  The old one moves up and fades fast enough that the two are never read on top of each other.
+  The line after that fades in below. A line that did not stand there as the next one before,
+  after a break or a jump, fades in where it is.
+- It takes 0.4 seconds and never delays a word.
+- Programs that switch transitions and animations off see the lyrics as they are without
+  motion: words turn white at their start, and nothing of the old line stays behind.
+- Nothing that moves is wider than the card.
+
 ## For themes
 
 Next to `card`, `body` holds the part `lyrics`, and in it `line` and `next-line`. In `line`,
@@ -78,6 +93,7 @@ each word is a `span`, with the class `sung` once it was sung. `body` has the cl
 | `--card-width`, `--card-height` | The size of the card, for a place next to it. |
 | `--line-min` | Set on `lyrics`: a long line shrinks down to this size in points. |
 | `--line-lines` | Set on `lyrics`: it may take so many lines, usually `2`. |
+| `--sung`, `--to-sing` | Set on `lyrics`: the colours of the words that were sung and of those to come. |
 
 Without a word in the theme, the lyrics stand 10 points from the left and 8 points above a card
 that is 10 points from the bottom. If the card is nearer to the top of the page, `body` has the
