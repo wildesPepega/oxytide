@@ -31,6 +31,9 @@ GitHub Actions builds every download from a tag (`.github/workflows/release.yml`
    goes into the same release.
 4. Write the release notes in the draft and publish it once `oxytide-macos-universal.zip` is
    there. Until you publish it nobody sees it, and the apps' update check ignores it.
+5. Run `scripts/update-nix-release.sh` and bring the changed `nix/release.json` to main in a pull
+   request. It holds the version and checksums of the binaries that the Nix flake installs. Until
+   then the flake builds the new version from source.
 
 If a release for the tag already exists when you push it, the workflow adds the files to it
 instead of making a draft. If that release is already published, the files go public as soon as

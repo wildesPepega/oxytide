@@ -16,23 +16,36 @@
       forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      overlays.default = final: _prev: {
-        oxytide = final.callPackage ./nix/package.nix { };
-        oxytide-jam-server = final.callPackage ./nix/jam-server.nix { };
-      };
+      overlays.default =
+        final: _prev:
+        let
+          packages = import ./nix/packages.nix final;
+        in
+        {
+          inherit (packages) oxytide oxytide-source;
+          oxytide-jam-server = packages.jam-server;
+          oxytide-jam-server-source = packages.jam-server-source;
+        };
 
-      packages = forAllSystems (pkgs: {
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.oxytide;
-        oxytide = pkgs.callPackage ./nix/package.nix { };
-        jam-server = pkgs.callPackage ./nix/jam-server.nix { };
-      });
+      packages = forAllSystems (
+        pkgs:
+        let
+          packages = import ./nix/packages.nix pkgs;
+        in
+        packages // { default = packages.oxytide; }
+      );
 
       nixosModules.default = import ./nix/module.nix self;
 
       checks = forAllSystems (
         pkgs:
         {
-          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) oxytide jam-server;
+          inherit (self.packages.${pkgs.stdenv.hostPlatform.system})
+            oxytide
+            oxytide-source
+            jam-server
+            jam-server-source
+            ;
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           nixos = pkgs.testers.runNixOSTest (import ./nix/test.nix { inherit self pkgs; });
@@ -42,7 +55,7 @@
       devShells = forAllSystems (
         pkgs:
         let
-          oxytide = self.packages.${pkgs.stdenv.hostPlatform.system}.oxytide;
+          oxytide = self.packages.${pkgs.stdenv.hostPlatform.system}.oxytide-source;
         in
         {
           default = pkgs.mkShell {
