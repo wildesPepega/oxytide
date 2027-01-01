@@ -4,6 +4,7 @@
 //! - the overlay page (`/`, and what it loads from `/page/` and `/theme/`): a transparent card for a browser source,
 //! - the API (`/api/now`, `/api/lyrics`, `/api/cover`): what plays now and next, as JSON.
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -108,8 +109,14 @@ impl SongLyrics<'_> {
     }
 }
 
-/// Song, `rev` and offset of the lyrics that were told last, and the answer made of them.
-type Told = ((u64, u64, i32), serde_json::Value);
+/// The lyrics that were told last.
+struct Told {
+    /// Song, `rev` and offset.
+    of: (u64, u64, i32),
+    answer: serde_json::Value,
+    /// Of the address where the page gets them. `None`: no line with a time has a text to show.
+    number: Option<u64>,
+}
 
 /// Who asked for lyrics within this time wants those of the next song too.
 const LYRICS_WANTED_FOR: Duration = Duration::from_secs(10);
@@ -163,6 +170,8 @@ struct Shared {
     features: Features,
     /// The id of the chosen one.
     theme: String,
+    /// Whether the pages that say nothing about lyrics get them.
+    page_lyrics: bool,
     quality: Quality,
     /// Those of the current and the next song, by address.
     covers: Vec<(String, Fetched)>,
@@ -182,6 +191,12 @@ struct Shared {
 impl Shared {
     fn wants_lyrics(&self) -> bool {
         self.lyrics_asked.is_some_and(|at| at.elapsed() < LYRICS_WANTED_FOR)
+    }
+
+    /// Those of the current song.
+    fn told_of_song(&self) -> Option<&Told> {
+        let song = self.song.as_ref()?.now.id;
+        self.lyrics.as_ref().filter(|told| told.of.0 == song)
     }
 
     fn wants_wave(&self) -> bool {
@@ -311,6 +326,13 @@ impl Overlay {
         }
     }
 
+    /// Whether the pages that say nothing about lyrics get them (cheap; call every frame).
+    pub fn set_page_lyrics(&self, on: bool) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.page_lyrics = on;
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.server.is_some()
     }
@@ -334,16 +356,23 @@ impl Overlay {
 }
 
 impl Overlay {
-    /// Somebody asks the API for lyrics, which nothing else may load.
+    /// Somebody asks the API or a page for lyrics, which nothing else may load.
     pub fn wants_lyrics(&self) -> bool {
         self.shared.lock().is_ok_and(|s| s.wants_lyrics())
     }
 
     pub fn set_lyrics(&self, new: &SongLyrics) {
         let Ok(mut s) = self.shared.lock() else { return };
-        let key = (new.song, new.rev, new.offset_ms);
-        if s.lyrics.as_ref().is_none_or(|(told, _)| *told != key) {
-            s.lyrics = Some((key, new.json()));
+        let of = (new.song, new.rev, new.offset_ms);
+        if s.lyrics.as_ref().is_none_or(|told| told.of != of) {
+            let answer = new.json();
+            let has_text = answer["lines"].as_array().into_iter().flatten().any(|line| line["text"] != "");
+            let number = has_text.then(|| {
+                let mut number = DefaultHasher::new();
+                answer.to_string().hash(&mut number);
+                number.finish()
+            });
+            s.lyrics = Some(Told { of, answer, number });
         }
     }
 
@@ -406,7 +435,7 @@ impl Overlay {
     }
 
     pub fn told_lyrics(&self) -> serde_json::Value {
-        self.shared.lock().unwrap().lyrics.as_ref().map_or_default(|(_, answer)| answer.clone())
+        self.shared.lock().unwrap().lyrics.as_ref().map_or_default(|told| told.answer.clone())
     }
 }
 
@@ -497,6 +526,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
             }
             let mut told = snapshot(shared, true);
             told["theme"] = theme_address(shared, looks, query).into();
+            told["lyrics"] = lyrics_address(shared, query).into();
             if query.split('&').any(|part| part == "wave=1") {
                 add_wave(shared, &mut told["track"]);
             }
@@ -511,6 +541,9 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
         p => {
             if let Some(song) = p.strip_prefix("/page/cover/").and_then(|id| id.parse().ok()) {
                 return respond_cover(&mut stream, shared, Some(song), cors, more);
+            }
+            if let Some(number) = p.strip_prefix("/page/lyrics/").and_then(|number| number.parse().ok()) {
+                return respond_lyrics(&mut stream, shared, number, cors, more);
             }
             if let Some((kind, file)) = p.strip_prefix("/page/").and_then(page_file) {
                 return respond_bytes(&mut stream, "200 OK", kind, cors, more, file);
@@ -585,6 +618,15 @@ fn respond_cover(stream: &mut TcpStream, shared: &Mutex<Shared>, song: Option<u6
             respond_bytes(stream, "200 OK", kind, cors, more, &cover.bytes)
         }
         None => respond(stream, "404 Not Found", "application/json", cors, more, r#"{"error":"no cover"}"#),
+    }
+}
+
+/// The lyrics of the current song, if `number` is that of their address.
+fn respond_lyrics(stream: &mut TcpStream, shared: &Mutex<Shared>, number: u64, cors: Option<&str>, more: &str) -> std::io::Result<()> {
+    let answer = shared.lock().ok().and_then(|s| s.told_of_song().filter(|told| told.number == Some(number)).map(|told| told.answer.to_string()));
+    match answer {
+        Some(answer) => respond(stream, "200 OK", "application/json", cors, more, &answer),
+        None => respond(stream, "404 Not Found", "application/json", cors, more, r#"{"error":"no lyrics"}"#),
     }
 }
 
@@ -671,21 +713,40 @@ fn add_wave(shared: &Mutex<Shared>, track: &mut serde_json::Value) {
     }
 }
 
-fn lyrics_answer(shared: &Mutex<Shared>) -> serde_json::Value {
-    let nothing = || serde_json::json!({ "id": null, "status": "none", "source": null, "offset": 0.0, "text": "", "lines": [] });
-    let Ok(mut s) = shared.lock() else { return nothing() };
+/// Somebody wants the lyrics, which the app has to hear of if it did not load them.
+fn note_lyrics_asked(shared: &Mutex<Shared>) {
+    let Ok(mut s) = shared.lock() else { return };
     let was_wanted = s.wants_lyrics();
     s.lyrics_asked = Some(Instant::now());
-    let answer = s.song.as_ref().map_or_else(nothing, |song| {
-        let told = s.lyrics.as_ref().filter(|((id, ..), _)| *id == song.now.id);
-        let loading = SongLyrics { song: song.now.id, lyrics: None, is_of_lrclib: false, rev: 0, duration: 0.0, offset_ms: 0 };
-        told.map_or_else(|| loading.json(), |(_, answer)| answer.clone())
-    });
     drop(s);
     if !was_wanted {
         crate::wake::wake();
     }
-    answer
+}
+
+/// Where the page gets the lyrics of the current song. `None` if it wants none or there are none to show.
+fn lyrics_address(shared: &Mutex<Shared>, query: &str) -> Option<String> {
+    let asked = query.split('&').find_map(|part| match part {
+        "lyrics=1" => Some(true),
+        "lyrics=0" => Some(false),
+        _ => None,
+    });
+    if !asked.unwrap_or_else(|| shared.lock().is_ok_and(|s| s.page_lyrics)) {
+        return None;
+    }
+    note_lyrics_asked(shared);
+    let number = shared.lock().ok()?.told_of_song()?.number?;
+    Some(format!("/page/lyrics/{number}"))
+}
+
+fn lyrics_answer(shared: &Mutex<Shared>) -> serde_json::Value {
+    note_lyrics_asked(shared);
+    let nothing = || serde_json::json!({ "id": null, "status": "none", "source": null, "offset": 0.0, "text": "", "lines": [] });
+    let Ok(s) = shared.lock() else { return nothing() };
+    s.song.as_ref().map_or_else(nothing, |song| {
+        let loading = SongLyrics { song: song.now.id, lyrics: None, is_of_lrclib: false, rev: 0, duration: 0.0, offset_ms: 0 };
+        s.told_of_song().map_or_else(|| loading.json(), |told| told.answer.clone())
+    })
 }
 
 fn respond(stream: &mut TcpStream, status: &str, kind: &str, cors: Option<&str>, more: &str, body: &str) -> std::io::Result<()> {
@@ -856,6 +917,79 @@ mod tests {
         o.set(Some(Song { now: brief(2, "N"), next: None }), false, 0.0, None, 1.0, Quality::default());
         assert_eq!((&ask()["id"], &ask()["status"]), (&2.into(), &"loading".into()), "not those of the song before");
         o.apply(false, 27235, false);
+    }
+
+    fn timed(lines: &[(f64, &str)]) -> Lyrics {
+        Lyrics { synced: lines.iter().map(|&(at, text)| (at, text.into())).collect(), ..Lyrics::default() }
+    }
+
+    fn tell_lyrics(o: &Overlay, song: u64, lyrics: &Lyrics, rev: u64, offset_ms: i32) {
+        o.set_lyrics(&SongLyrics { song, lyrics: Some(lyrics), is_of_lrclib: false, rev, duration: 100.0, offset_ms });
+    }
+
+    #[test]
+    fn the_page_is_told_the_lyrics_it_wants() {
+        let o = server(27265);
+        o.set_features(Features { page: true, api: false, any_origin: false });
+        let told = |query: &str| body(&get(27265, &format!("/overlay.json{query}")))["lyrics"].clone();
+        let status = |path: &str| get(27265, path)["HTTP/1.1 ".len()..][..3].to_string();
+        assert_eq!(body(&get(27265, "/overlay.json")).get("lyrics"), Some(&serde_json::Value::Null), "nothing plays");
+        tell(&o, brief(1, "T"), None);
+        assert!(told("").is_null() && told("?lyrics=0").is_null() && !o.wants_lyrics());
+        assert!(told("?lyrics=1").is_null() && o.wants_lyrics(), "wanted, but still loading");
+
+        let [first, other] = ["Hey you", "So long"].map(|text| timed(&[(1.0, text), (5.0, "Bye")]));
+        tell_lyrics(&o, 1, &first, 1, 0);
+        let mut address = told("?lyrics=1").as_str().unwrap().to_owned();
+        assert!(address.starts_with("/page/lyrics/") && told("").is_null());
+        assert_eq!(body(&get(27265, &address))["lines"][0]["text"], "Hey you");
+        o.set_page_lyrics(true);
+        for query in ["", "?lyrics", "?lyrics=2", "?lyrics=1"] {
+            assert_eq!(told(query), address.as_str(), "{query}");
+        }
+        assert!(told("?lyrics=0").is_null() && told("?theme=fill&lyrics=0").is_null());
+
+        tell(&o, brief(2, "N"), None);
+        assert!(told("").is_null(), "not those of the song before");
+        assert_eq!(status(&address), "404");
+        tell(&o, brief(1, "T"), None);
+        for (what, song, lyrics, rev) in [("shifted", 1, &first, 1), ("better", 1, &other, 2), ("another song", 2, &other, 3)] {
+            tell(&o, brief(song, "T"), None);
+            tell_lyrics(&o, song, lyrics, rev, 250);
+            let before = std::mem::replace(&mut address, told("").as_str().unwrap().to_owned());
+            assert_ne!(address, before, "{what}");
+            assert_eq!((status(&before), status(&address)), ("404".into(), "200".into()), "{what}");
+        }
+        tell_lyrics(&o, 2, &other, 9, 250);
+        assert_eq!(told(""), address.as_str(), "the same once more");
+
+        o.set_features(Features { page: true, api: true, any_origin: false });
+        assert_eq!(body(&get(27265, &address)), body(&get(27265, "/api/lyrics")));
+
+        let plain = Lyrics { plain: "Hey you".into(), ..Lyrics::default() };
+        let breaks = timed(&[(1.0, ""), (5.0, " ")]);
+        for (rev, (what, lyrics)) in (10..).zip([("no times", &plain), ("none", &Lyrics::default()), ("only breaks", &breaks)]) {
+            tell_lyrics(&o, 2, lyrics, rev, 250);
+            assert!(told("").is_null(), "{what}");
+            assert_eq!(status(&address), "404", "{what}");
+        }
+
+        tell_lyrics(&o, 2, &other, 13, 250);
+        assert_eq!(told(""), address.as_str());
+        o.set_features(Features { page: false, api: true, any_origin: false });
+        assert!(get(27265, &address).contains("switched off"));
+        assert_eq!(status("/api/lyrics"), "200");
+    }
+
+    #[test]
+    fn a_page_without_lyrics_asks_for_none() {
+        let o = server(27266);
+        tell(&o, brief(1, "T"), None);
+        get(27266, "/overlay.json");
+        get(27266, "/overlay.json?lyrics=0");
+        assert!(!o.wants_lyrics());
+        get(27266, "/page/lyrics/1");
+        assert!(!o.wants_lyrics(), "the address alone is no asking");
     }
 
     fn png(pixel: [u8; 3]) -> Vec<u8> {
@@ -1071,7 +1205,7 @@ mod tests {
         // what is not there has to look the same from outside
         let of_the_page = [
             "/overlay.json", "/overlay.json?wave=1", "/page/base.css", "/page/overlay.js", "/page/Onest-Regular.ttf", "/page/cover/1", "/page/cover/9", "/page/none",
-            "/theme/builtin:waveform.css", "/theme/1/mine.css", "/theme/1/p.png", "/theme/none.png", "/theme/",
+            "/theme/builtin:waveform.css", "/theme/1/mine.css", "/theme/1/p.png", "/theme/none.png", "/theme/", "/overlay.json?lyrics=1", "/page/lyrics/1",
         ];
         let api = ["/api/now", "/api/lyrics", "/api/cover", "/api/none"];
         let head = |path: &str| format!("{}\r\n", get_bytes(27295, path).0);

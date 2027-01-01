@@ -3455,6 +3455,7 @@ impl App {
         self.overlay.apply(features.any(), self.cfg.overlay_port, self.cfg.overlay_lan);
         self.overlay.set_features(features);
         self.overlay.set_theme(&self.cfg.overlay_theme);
+        self.overlay.set_page_lyrics(self.cfg.overlay_lyrics);
         let song = self.overlay_song();
         let place = self.heard_position();
         let speed = self.mixing.speed(place);

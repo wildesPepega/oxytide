@@ -102,6 +102,9 @@ pub struct Settings {
     /// which is Waveform.
     #[serde(deserialize_with = "or_default")]
     pub overlay_theme: String,
+    /// The overlay shows the line of the lyrics that is being sung.
+    #[serde(deserialize_with = "or_default")]
+    pub overlay_lyrics: bool,
     /// Look for a new version at startup (and every few hours).
     pub check_updates: bool,
     /// Download and install new versions without asking.
@@ -312,6 +315,7 @@ impl Default for Settings {
             overlay_any_origin: false,
             overlay_api: false,
             overlay_theme: String::new(),
+            overlay_lyrics: false,
             check_updates: true,
             auto_update: false,
             close_to_tray: false,
@@ -794,6 +798,18 @@ mod tests {
             std::fs::write(&path, format!(r#"{{"refresh_token": "r", "overlay_port": 7790{field}}}"#)).unwrap();
             let s = Settings::load_from(&path);
             assert_eq!((s.refresh_token.as_str(), s.overlay_port, s.overlay_theme.as_str()), ("r", 7790, theme), "{field}");
+        }
+    }
+
+    #[test]
+    fn the_lyrics_of_the_overlay_cost_no_other_setting() {
+        for (field, is_on) in [("", false), (r#", "overlay_lyrics": null"#, false), (r#", "overlay_lyrics": "yes""#, false), (r#", "overlay_lyrics": true"#, true)] {
+            let dir = test_dir();
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let path = dir.0.join(FILE);
+            std::fs::write(&path, format!(r#"{{"refresh_token": "r", "overlay_port": 7790{field}}}"#)).unwrap();
+            let s = Settings::load_from(&path);
+            assert_eq!((s.refresh_token.as_str(), s.overlay_port, s.overlay_lyrics), ("r", 7790, is_on), "{field}");
         }
     }
 
