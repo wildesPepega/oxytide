@@ -1,8 +1,8 @@
-//! *Settings → Overlay & API → Look*: the theme of the overlay page.
+//! *Settings → Overlay & API → Look*: the theme of the overlay page and its lyrics.
 
 use eframe::egui;
 
-use super::settings_kit::{divider, row_below, section};
+use super::settings_kit::{divider, row_below, section, switch_row};
 use super::themes_ui::{about_file, file_buttons, message_lines, name_pill, FileButton};
 use super::{open_url, pill, App};
 use crate::overlay::looks::{self, News, BUILTIN};
@@ -92,6 +92,13 @@ impl App {
                 message_lines(ui, "overlay_messages", lines);
             });
             divider(ui);
+            let mut lyrics = self.cfg.overlay_lyrics;
+            let help = "The line being sung above the card, for songs whose lyrics have times. With the lyrics from LRCLIB on, the songs you play are sent to lrclib.net while an overlay is open.";
+            if switch_row(ui, &mut lyrics, "Lyrics", help) {
+                self.cfg.overlay_lyrics = lyrics;
+                self.touch();
+            }
+            divider(ui);
             row_below(ui, "Theme files", &found, |ui| clicked = file_buttons(ui));
             ui.is_rect_visible(ui.min_rect())
         });
@@ -177,6 +184,7 @@ mod tests {
     const SIX: [&str; 6] = ["Waveform", "Fill", "Handover", "Outline", "Sleeve", "Classic"];
     const BUTTONS: [&str; 3] = ["Copy this theme", "Reload", "Open folder"];
     const NO_SUCH: &str = "there is no such file";
+    const LYRICS_HELP: &str = "The line being sung above the card, for songs whose lyrics have times. With the lyrics from LRCLIB on, the songs you play are sent to lrclib.net while an overlay is open.";
 
     /// The overlay page of the settings with the themes in `dir`.
     fn open(window: Vec2, dir: &Path, chosen: &str) -> TestApp {
@@ -271,6 +279,67 @@ mod tests {
         for unknown in ["builtin:none", "No Such Theme"] {
             test.app.cfg.overlay_theme = unknown.into();
             assert_eq!(marked(&mut test, &all), ["Waveform"], "{unknown}");
+        }
+    }
+
+    #[test]
+    fn the_overlay_can_show_lyrics() {
+        let (mut test, _folder) = settings::<&str>("overlay-lyrics", &[], "");
+        let page = test.frame(vec![]);
+        let top = |label: &str| page.texts(label).first().unwrap_or_else(|| panic!("there is no \"{label}\"")).top();
+        assert!(top("Theme") < top("Lyrics") && top("Lyrics") < top("Theme files"));
+        assert_eq!(page.texts(LYRICS_HELP).len(), 1);
+        for is_on in [true, false] {
+            test.app.dirty = false;
+            click(&mut test, "Lyrics");
+            assert_eq!((test.app.cfg.overlay_lyrics, test.app.dirty), (is_on, true));
+        }
+    }
+
+    #[test]
+    fn the_lyrics_have_an_address() {
+        const ADDRESS: &str = "http://127.0.0.1:27272/?show=lyrics";
+        let folder = Folder::new::<&str>("overlay-address", &[]);
+        let mut test = open(vec2(1440.0, 900.0), &folder.0, "");
+        (test.app.cfg.overlay_api, test.app.cfg.overlay_port) = (true, 27272);
+        let at_the_end = |test: &mut TestApp| {
+            let center = Rect::from_min_size(Default::default(), test.window).center();
+            let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -9000.0), modifiers: Modifiers::NONE };
+            test.frame(vec![]);
+            test.frame(vec![Event::PointerMoved(center), wheel]);
+            (0..40).map(|_| wait(test)).last().unwrap()
+        };
+        let page = at_the_end(&mut test);
+        assert!(page.contains("http://127.0.0.1:27272/api/now"), "{:?}", test.app.overlay.error);
+        assert!(page.texts("Lyrics only").is_empty() && !page.contains(ADDRESS), "without the overlay page");
+
+        test.app.cfg.overlay = true;
+        let page = at_the_end(&mut test);
+        let top = |text: &str| page.texts(text).first().unwrap_or_else(|| panic!("there is no \"{text}\"")).top();
+        assert!(top("http://127.0.0.1:27272/") < top("Lyrics only") && top(ADDRESS) < top("http://127.0.0.1:27272/api/now"));
+        let row = top("Lyrics only");
+        let button = page.texts("Copy").into_iter().find(|button| (row..row + 36.0).contains(&button.center().y));
+        test.click(button.expect("the row has no button").center());
+        assert_eq!((test.copied.as_slice(), toast(&test)), ([ADDRESS.to_owned()].as_slice(), "Address copied"));
+    }
+
+    #[test]
+    fn the_lyrics_address_fits_into_a_small_window() {
+        const ADDRESS: &str = "http://127.0.0.1:27273/?show=lyrics";
+        // not 480 × 300 too: the rows of the addresses are cut off there
+        let window = vec2(700.0, 500.0);
+        let folder = Folder::new::<&str>("overlay-address-small", &[]);
+        let mut test = open(window, &folder.0, "");
+        (test.app.cfg.overlay, test.app.cfg.overlay_port) = (true, 27273);
+        test.frame(vec![]);
+        wait(&mut test);
+        let row = scrolled_through(&mut test).iter().find_map(|drawn| {
+            let title = drawn.texts("Lyrics only").first().copied()?;
+            let button = drawn.texts("Copy").into_iter().find(|button| (title.top()..title.top() + 36.0).contains(&button.center().y))?;
+            Some([title, button, *drawn.texts(ADDRESS).first()?])
+        });
+        for rect in row.expect("the row cannot be reached") {
+            assert!(rect.left() >= 0.0 && rect.right() <= window.x, "{rect:?}");
         }
     }
 
@@ -459,6 +528,15 @@ mod tests {
     }
 
     #[test]
+    fn the_help_names_the_options_for_lyrics() {
+        let (mut test, _folder) = settings::<&str>("overlay-lyrics-help", &[], "");
+        let page = scrolled_through(&mut test);
+        for options in ["?lyrics=1 or ?lyrics=0", "?show=lyrics"] {
+            assert!(page.iter().any(|drawn| drawn.contains(options)), "{options}");
+        }
+    }
+
+    #[test]
     fn the_section_fits_into_a_small_window() {
         let own: Vec<String> = (0..30).map(|i| format!("a-theme-with-a-very-long-file-name-{i:02}.css")).collect();
         let mut files: Vec<(&str, &str)> = own.iter().map(|name| (name.as_str(), RED)).collect();
@@ -468,7 +546,7 @@ mod tests {
             let mut test = open(window, &folder.0, "");
             test.frame(vec![]);
             wait(&mut test);
-            let labels: Vec<&str> = SIX.into_iter().chain(own.iter().map(String::as_str)).chain(BUTTONS).collect();
+            let labels: Vec<&str> = SIX.into_iter().chain(own.iter().map(String::as_str)).chain(BUTTONS).chain(["Lyrics", LYRICS_HELP]).collect();
             let page = scrolled_through(&mut test);
             for label in &labels {
                 let rect = page.iter().find_map(|drawn| drawn.texts(label).first().copied());

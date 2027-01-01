@@ -92,6 +92,10 @@
   content: "— ";
 }
 
+.lyrics {
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+}
+
 .no-next .next,
 .next-cover,
 .time,

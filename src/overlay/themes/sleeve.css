@@ -62,10 +62,18 @@
   white-space: nowrap;
 }
 
+.lyrics {
+  --line-min: 11;
+  --line-lines: 4;
+  font-size: 14px;
+  line-height: 1.215;
+}
+
 .no-quality .quality,
 .next-artist,
 .next-cover,
 .progress,
-.time {
+.time,
+.next-line {
   display: none;
 }

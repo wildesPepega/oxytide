@@ -220,6 +220,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1255,7 +1257,7 @@ mod tests {
     #[test]
     fn the_setting_is_the_first_of_the_lyrics_in_every_design() {
         const TITLE: &str = "Lyrics from LRCLIB, word by word";
-        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
+        const HELP: &str = "Sends title, artist, album and length of songs you play while the full-screen player or their lyrics are open (in Flood also the main window), or while an overlay with lyrics is open or another program asks the API for lyrics, to lrclib.net, a free lyrics service that has nothing to do with TIDAL. Nothing about you or your account goes with them; like any website it sees your IP address. Words then light up one by one wherever lyrics are shown, if LRCLIB times them and they fit the sound of the song. To check that, Oxytide loads a small version of the current and the next song (about 3 MB each), with Data saver too. Where TIDAL has no lyrics, LRCLIB's are shown.";
         for mut test in [glass(), asked()] {
             test.app.cfg.word_lyrics = false;
             (test.app.settings_open, test.app.settings_tab) = (true, SettingsTab::Appearance);
@@ -1394,9 +1396,12 @@ mod tests {
         assert_eq!(test.app.overlay.told_place(), place);
     }
 
+    fn asks_tidal(test: &mut TestApp) -> bool {
+        std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::LoadTrackInfo { track_id: 2 }))
+    }
+
     #[test]
     fn a_program_that_asks_gets_the_lyrics_without_a_view_of_them() {
-        let asks_tidal = |test: &mut TestApp| std::iter::from_fn(|| test.commands.try_recv().ok()).any(|cmd| matches!(cmd, Cmd::LoadTrackInfo { track_id: 2 }));
         let ways: [Change; 3] = [("Glass", |_| ()), ("hidden", |test| test.app.window_hidden = true), ("the WinAMP look", |test| test.app.enter_winamp(&test.ctx.clone()))];
         for (what, change) in ways {
             let mut test = glass();
@@ -1414,6 +1419,29 @@ mod tests {
         test.app.user = None;
         pass_asked(&mut test, 1.0);
         assert!(!asks_tidal(&mut test), "signed out");
+    }
+
+    #[test]
+    fn an_overlay_with_lyrics_loads_them() {
+        let page_asks = || {
+            let mut page = TcpStream::connect(("127.0.0.1", 27267)).unwrap();
+            page.write_all(b"GET /overlay.json HTTP/1.1\r\nHost: 127.0.0.1:27267\r\n\r\n").unwrap();
+            page.read_to_end(&mut Vec::new()).unwrap();
+        };
+        let mut test = glass();
+        play(&mut test, 2);
+        test.app.window_hidden = true;
+        (test.app.cfg.overlay, test.app.cfg.overlay_port) = (true, 27267);
+        for is_on in [false, true] {
+            test.app.cfg.overlay_lyrics = is_on;
+            pass(&mut test, 1.0);
+            assert!(test.app.overlay.running(), "{:?}", test.app.overlay.error);
+            page_asks();
+            pass(&mut test, 1.0);
+            assert_eq!(asks_tidal(&mut test), is_on);
+        }
+        tidal_answers(&mut test, 2, of_tidal());
+        assert_eq!(told_outside(&test), (2.into(), "Of TIDAL".into()));
     }
 
     #[test]

@@ -629,7 +629,7 @@ The timeline shows the waveform of the whole song, also of songs you have never 
 
 TIDAL gives a time for each line only. On *Lyrics* the whole sung line starts just right of the playhead, and elsewhere it lights up as a whole. *Settings → Appearance → Lyrics → Lyrics from LRCLIB, word by word*, off at first, asks [LRCLIB](https://lrclib.net) for a time for each word. The words then run through the playhead of a `timeline`. In both styles of `lyrics` and in the *Full lyrics* drawer they light up from left to right as they are sung:
 
-- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Full lyrics* drawer. A program that asks the [local API](#apilyrics) for lyrics counts as well. The next song is not asked about before it plays.
+- Oxytide sends the title, artist, album and length of a song to lrclib.net. It only asks about a song that has played, and only while something that shows lyrics is open: a view with a `timeline`, a column or a single line of lyrics, or the *Full lyrics* drawer. A program that asks the [local API](#apilyrics) for lyrics counts as well, and so does an overlay that [shows lyrics](#lyrics). The next song is not asked about before it plays.
 - Word times are shown only if they fit the sound of the song, which Oxytide checks while it loads the waveform. For that it loads the current and the next song a second time, about 3 MB each, while lyrics are open. It does so in designs without a `timeline` too, and with *Waveform of the whole song* off. Songs over 20 minutes are not checked. Songs that do not pass keep TIDAL's lines. Some songs with good word times do not pass, and now and then one with wrong times does.
 - At an ordinary change to the next song the words are there from the start. After a jump to another song TIDAL's lines show first, and the words take their place once the waveform is loaded.
 - With the setting on a waveform takes a few seconds longer to load. If you switch it on while a song's waveform is already there, that song is loaded once more.
@@ -816,7 +816,7 @@ A file name may only have small letters, digits, `-` and `_`, at most 40 of them
 
 | Class | What it is |
 | --- | --- |
-| `card` | Holds all the others. It sits in the bottom left corner and is invisible until `body` has `shown`. |
+| `card` | Holds all the others but those of the lyrics. It sits in the bottom left corner and is invisible until `body` has `shown`. |
 | `cover` | The cover, as an `img` inside. |
 | `title` | The title, in a `span` inside. |
 | `artist` | All artists of the song. |
@@ -829,8 +829,12 @@ A file name may only have small letters, digits, `-` and `_`, at most 40 of them
 | `next-title` | Its title. |
 | `next-artist` | Its artists. |
 | `next-cover` | Its cover. This one is the `img` itself. |
+| `lyrics` | Holds `line` and `next-line`. It is not in the card: it stands above it, or below it if the card is at the top, and is as wide. It is invisible until `body` has `shown` and `has-lyrics`. |
+| `line` | The line of the [lyrics](#lyrics) that is being sung. Each word is a `span`. When the line changes, the old one leaves as a second `line` for up to 0.4 seconds. |
+| `sung` | A word of `line` that has begun. It [fills](#lyrics) for as long as it is sung. |
+| `next-line` | The line after it. |
 
-Before your theme, the page loads a base style. It places the card, fades it in and out, lets a picture fill its box, and cuts a title or artist that does not fit with "…". The two names of the next song stand in one line of text, where the base style cannot cut them: give `next` `display: flex`, or cut `next` as a whole. Your theme can change all of the base style.
+Before your theme, the page loads a base style. It places the card and the lyrics, fades them in and out, lets a picture fill its box, and cuts a title or artist that does not fit with "…". The two names of the next song stand in one line of text, where the base style cannot cut them: give `next` `display: flex`, or cut `next` as a whole. Your theme can change all of the base style.
 
 ### States
 
@@ -842,6 +846,9 @@ Before your theme, the page loads a base style. It places the card, fades it in 
 | `has-wave` | The waveform is there. |
 | `no-next` | No song follows. The base style keeps the space of `next` and hides what is in it. |
 | `no-quality` | Bit depth and sample rate are unknown. |
+| `has-lyrics` | A line of the lyrics is shown, the one being sung or the next one. |
+| `only-lyrics` | The address has `?show=lyrics`. The card is not displayed. |
+| `card-at-top` | The card is nearer to the top of the page than to the bottom. The base style then puts the lyrics below it. |
 
 ### Variables
 
@@ -856,10 +863,12 @@ Before your theme, the page loads a base style. It places the card, fades it in 
 | `--wave` | The waveform as a picture, to be used as a `mask`. Only there with `has-wave`. |
 | `--blur` | The cover as a small, strongly blurred picture for a background: `background: var(--blur, var(--dark)) 0 0 / 100% 100%`. It is dark enough for white text (contrast 6). Not there without a cover or while it is still loading. |
 | `--played` | For how many seconds music has played since the page was opened, as a plain number. Set 4 times a second, and it stands still while the music is paused. |
+| `--card-width`, `--card-height` | The size of the card, for a place next to it. Not there while the card is not displayed. |
+| `--word-time` | Set on each word with `sung`: how long it is sung, such as `0.42s`. It is `0s` if the lyrics have no times for words. |
 
 ### Settings of a theme
 
-A theme can set these on `.card`.
+A theme can set these on `.card`, and the four for the lyrics on `.lyrics`. With `?show=lyrics` the base style [sets its own](#lyrics) `--line-lines` and `--line-min`.
 
 | Property | Meaning |
 | --- | --- |
@@ -867,6 +876,9 @@ A theme can set these on `.card`.
 | `--wave-bar` | The width of a bar as a share of its place, `0.05` to `1`. `0.65` if you leave it out. |
 | `--title-min` | A title that does not fit gets smaller, down to this size in pixels, before it is cut. |
 | `--title-lines` | If it still does not fit, it may take this many lines. |
+| `--line-lines` | A long line of the lyrics wraps to this many lines. The base style has `2`. |
+| `--line-min` | If it still does not fit, it gets smaller, down to this size in pixels, before it is cut. The base style has `14`, and `20` with `?show=lyrics`. |
+| `--sung`, `--to-sing` | The colours of the words that were sung and of those to come. The base style has `#fff` and `#b0b0b0`. |
 
 A theme with `--wave-bars` loads the current and the next song once more for their waveforms, about 3 MB each. *Settings → Appearance → Waveform of the whole song* switches that off.
 
@@ -892,11 +904,61 @@ A theme with `--wave-bars` loads the current and the next song once more for the
 .time, .quality, .next { display: none; }
 ```
 
+### Lyrics
+
+With the switch *Lyrics* under *Settings → Overlay & API → Look*, the page shows the line being sung and, smaller, the next one. They stand above the card, or below it if the card is at the top. Songs whose lyrics have no times show none.
+
+- Where the lyrics have times for words, each word fills while it is sung, from left to right, or from right to left in right-to-left text. A word that wraps, and the words of a line that mixes both directions, get brighter as a whole. So do all words if a theme turns the lyrics or stretches them unevenly. Without times for words, the whole line is lit from its start.
+- When the line changes, the next one grows into its place and the old one leaves upwards. Without a next line to grow from, the new one fades in where it is.
+- The next line shows from 5 seconds before it starts. In a break there is only that one, and nothing before then.
+- A long line wraps to two lines, then gets smaller, and is cut off with "…" last. Next to its card, Sleeve has smaller text in up to four lines and no next line. With `?show=lyrics` it has the sizes and the next line of the other themes.
+- The lyrics come and go with the card: in a pause, after `?hide` and when Oxytide closes.
+- The shift of the lyrics that is set in Oxytide counts here too.
+- For a page that shows lyrics, Oxytide loads them as it does for a program that reads [`/api/lyrics`](#apilyrics), also while its window is hidden. With [lyrics from LRCLIB](#lyrics-word-by-word) on, the songs you play are then sent to lrclib.net.
+
+In the address of a source, whatever the switch says:
+
+| Option | Meaning |
+| --- | --- |
+| `?lyrics=1`, `?lyrics=0` | With or without lyrics in this source. |
+| `?show=lyrics` | Only the lyrics, without the card: larger, in the middle at the bottom of the source, and as wide as it allows. It wins over `?lyrics`. |
+
+So one source can have the card (`?lyrics=0`) and another the lyrics.
+
+A theme whose card is not 10 pixels from the left and from the bottom or the top has to move `.lyrics` itself, with both `top` and `bottom` if it moves them up or down.
+
+With `?show=lyrics` the base style sets size, place and alignment itself. Change them there with `.only-lyrics .lyrics`, `.only-lyrics .line` and `.only-lyrics .next-line`. The box is 106 pixels high and cuts off what stands out, so give it more `height` for larger text or more lines. The `left` and the font family that you set on `.lyrics` carry over. The colours are set with `--sung` and `--to-sing` on `.lyrics` and with `color` on `.next-line`, with and without the card.
+
+`.lyrics *, .lyrics ::after { animation: none !important; }` switches the motion off: words light up at their start, and lines change at once. An `animation` of your own on `.line .sung` takes the place of the filling, and `--word-time` tells it how long the word is sung. While a line changes, the page's motion goes before an `animation` on `.line` or `.next-line`.
+
+The base style cuts off what stands out of `.lyrics` at the bottom, also a `box-shadow`, unless you set `clip-path: none` there.
+
+This theme has its card at the bottom right:
+
+```css
+/* Corner: a narrow card at the bottom right, with the lyrics above it. */
+.card {
+  left: auto;
+  right: 10px;
+  width: 280px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--dark);
+}
+.title { font-size: 13px; font-weight: 700; }
+.artist { color: var(--soft); }
+.progress { height: 4px; margin-top: 6px; background: linear-gradient(90deg, var(--light) var(--progress), var(--mute) var(--progress)); }
+.cover, .time, .quality, .next { display: none; }
+.lyrics { left: auto; right: 10px; }
+/* without a card, over the whole width again */
+.only-lyrics .lyrics { left: 10px; }
+```
+
 ### Good to know
 
 - Give `cover` and `next-cover` a size, or hide them with `display: none`. Without one the picture is as wide as the card.
 - Where a theme fills the letters with a background (`background-clip: text`), colour emoji turn into shapes of one colour.
-- Keep everything inside the card. Some people crop their source to it.
+- Keep everything inside the card. Some people crop their source to it. The lyrics are the exception: they stand above or below the card and are never wider than it, except with `?show=lyrics`.
 - Slow movement can hang on `--played`, for example `transform: rotate(calc(var(--played) * 5deg))`. It costs less than an animation and also works in programs that switch animations off.
 - A card that keeps its size from song to song is easier to place.
 
@@ -936,7 +998,8 @@ The settings list the first 100 theme files.
 | Path | Part | What it answers |
 | --- | --- | --- |
 | `/` (also `/index.html`) | overlay page | A transparent page with the song that plays, for a browser source in OBS and similar programs. Its look is a [theme](#overlay-themes). |
-| `/overlay.json` | overlay page | What the page reads: the data of `/api/now`, the colours of the covers, the theme to show and, on request, the waveform (`track.wave`). It may change at any time, so use `/api/now` for your own programs. |
+| `/overlay.json` | overlay page | What the page reads: the data of `/api/now`, the colours of the covers, the theme to show and, on request, the waveform (`track.wave`) and the address of the lyrics (`lyrics`). It may change at any time, so use `/api/now` for your own programs. |
+| `/page/lyrics/…` | overlay page | The lyrics for the page, in the form of `/api/lyrics`, at the address that `/overlay.json` names. |
 | `/page/…`, `/theme/…` | overlay page | What the page loads: its script, base style, fonts and covers, and the themes with their files. |
 | `/api/now` | API | What plays now and next, as JSON (below). |
 | `/api/lyrics` | API | The lyrics of the current song, with the times of lines and words, as JSON ([below](#apilyrics)). |
@@ -1013,7 +1076,7 @@ A song is loaded:
 - `source` is `tidal` or `lrclib`, and `null` unless `status` is `ready`.
 - `start` and `end` are seconds. To find the line being sung, add `offset` to the `position` of `/api/now`. It is the shift of the lyrics that is set in Oxytide.
 - A line without `text` is a break. `words` is empty when there are no times for the words of a line. `lines` is empty when the lyrics have no times at all, and then there is only `text`.
-- For ten seconds after a request, Oxytide loads lyrics as if you had them open, even if its window is closed. The first answer is therefore often `loading`. Ask again every few seconds: this keeps the lyrics coming for the next song, and the times of the words can arrive later than the lines.
+- For ten seconds after a request, Oxytide loads lyrics as if you had them open, even if its window is closed. The first answer is therefore often `loading`. Ask again every few seconds: this keeps the lyrics coming for the next song, and the times of the words can arrive later than the lines. A request that a browser sends for another website loads nothing, unless *Allow any website to read the API* is on.
 - [Lyrics from LRCLIB](#lyrics-word-by-word) are only used if they are switched on in Oxytide. While a program asks for lyrics, the songs you play are then sent to lrclib.net.
 
 ---
