@@ -472,9 +472,9 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>, looks: &Arc<Looks>
     let cors = match origin.as_deref() {
         None => None,
         Some(o) if features.any_origin => Some(o.to_string()),
-        Some("null") => Some("null".to_string()),
         Some(o) if o.strip_prefix("http://") == Some(host.as_str()) => Some(o.to_string()),
-        Some(_) => return respond(&mut stream, "403 Forbidden", "application/json", None, "", r#"{"error":"other websites may not read this (see Oxytide's settings)"}"#),
+        // Also "null". Local files send it, but a sandboxed <iframe> does too, which any website can open.
+        Some(_) => return respond(&mut stream, "403 Forbidden", "application/json", None, "", r#"{"error":"other websites and local files may not read this (see Oxytide's settings)"}"#),
     };
     let cors = cors.as_deref();
     let is_for_the_page = path == "/overlay.json" || path.starts_with("/page/") || path.starts_with("/theme/");
@@ -807,9 +807,11 @@ mod tests {
         // OBS, curl: no origin, no CORS header needed
         let plain = ask("127.0.0.1:27234", None);
         assert!(plain.starts_with("HTTP/1.1 200") && !plain.contains("Access-Control-Allow-Origin"), "{plain}");
-        // the overlay page itself and local files
+        // the overlay page itself
         assert!(ask("127.0.0.1:27234", Some("http://127.0.0.1:27234")).contains("Access-Control-Allow-Origin: http://127.0.0.1:27234"));
-        assert!(ask("127.0.0.1:27234", Some("null")).contains("Access-Control-Allow-Origin: null"));
+        // a local file, but also a sandboxed <iframe> on any website
+        let nameless = ask("127.0.0.1:27234", Some("null"));
+        assert!(nameless.starts_with("HTTP/1.1 403") && !nameless.contains("Access-Control-Allow-Origin"), "{nameless}");
         // another site, and DNS rebinding
         assert!(ask("127.0.0.1:27234", Some("https://evil.example")).starts_with("HTTP/1.1 403"));
         assert!(ask("evil.example:27234", Some("http://evil.example:27234")).starts_with("HTTP/1.1 421"));
@@ -817,6 +819,7 @@ mod tests {
         // switched on in the settings
         o.set_features(Features { page: true, api: true, any_origin: true });
         assert!(ask("127.0.0.1:27234", Some("https://widgets.example")).contains("Access-Control-Allow-Origin: https://widgets.example"));
+        assert!(ask("127.0.0.1:27234", Some("null")).contains("Access-Control-Allow-Origin: null"));
         assert!(ask("evil.example:27234", None).starts_with("HTTP/1.1 421"), "rebinding stays refused");
         o.apply(false, 27234, false);
     }

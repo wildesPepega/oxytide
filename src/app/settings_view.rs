@@ -1028,7 +1028,7 @@ impl App {
             }
             divider(ui);
             let mut any_origin = self.cfg.overlay_any_origin;
-            let help = if any_origin { "Every web page open in your browser can then see what you play." } else { "Off: web pages can only read the API from the overlay itself." };
+            let help = if any_origin { "Every web page open in your browser can see what you play." } else { "Off: only the overlay itself and programs can read it. An overlay that you open as a file on this computer needs this switch." };
             if switch_row(ui, &mut any_origin, "Allow any website to read the API", help) {
                 self.cfg.overlay_any_origin = any_origin;
                 self.touch();

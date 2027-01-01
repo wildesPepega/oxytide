@@ -93,8 +93,8 @@ pub struct Settings {
     pub overlay_port: u16,
     /// Listen on 0.0.0.0 so other devices on the network can reach the overlay and API.
     pub overlay_lan: bool,
-    /// Web pages from any site may read the overlay API (off: only the overlay page itself and
-    /// local files / OBS browser sources).
+    /// Web pages from any site, and pages opened as local files, may read the overlay API (off: only
+    /// the overlay page itself and what is no web page, such as OBS browser sources and scripts).
     pub overlay_any_origin: bool,
     /// Serve the JSON API (`/api/now`, `/api/cover`).
     pub overlay_api: bool,

@@ -947,7 +947,7 @@ Only `GET` and `HEAD` are answered (anything else: `405`). A part that is switch
 ### Who may ask
 
 - **Host:** the server answers only when the `Host` header is `localhost` or an IP address (with or without the port), so a web page cannot reach it under a domain name of its own (DNS rebinding). Anything else gets `421`. From other devices, use the computer's IP address.
-- **Web pages:** a request without an `Origin` (OBS browser sources, `curl`, scripts), from the overlay page itself, or from a local file (`Origin: null`) is answered, with the matching `Access-Control-Allow-Origin`. A page from any other website gets `403`, unless *Allow any website to read the API* is switched on in the settings (off by default). Without that switch, other websites cannot embed anything under `/page/…`, `/theme/…` or `/overlay.json` either, for example a cover as an `<img>`.
+- **Web pages:** a request without an `Origin` (OBS browser sources, `curl`, scripts) is answered, and so is the overlay page itself, with the matching `Access-Control-Allow-Origin`. A page from any other website gets `403`. So does a page that you open as a local file, because its `Origin: null` can come from any website as well. To let them in, switch on *Allow any website to read the API* in the settings (off by default). Without that switch, other websites cannot embed anything under `/page/…`, `/theme/…` or `/overlay.json` either, for example a cover as an `<img>`.
 
 ### `/api/now`
 
