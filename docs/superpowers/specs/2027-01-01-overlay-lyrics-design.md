@@ -39,7 +39,7 @@ And nobody asked who would row     the next line, small
 - **The text** is white with a dark edge and shadow, so it needs no box behind it.
 - **A long line** wraps to two lines, then gets smaller, and is cut off with "…" last.
 - **The next line** shows from 5 seconds before it starts. In a break there is only that one,
-  and nothing before then.
+  and nothing before then. Its place stays free, so the line above it does not jump.
 - **No lyrics, or none with times:** the place stays empty.
 - **The lyrics come and go with the card**: in a pause, with `?hide`, and when Oxytide closes.
 - The shift of the lyrics that is set in Oxytide counts here too.
@@ -85,10 +85,10 @@ theme that puts its card at the top has to move them, and API.md shows how.
 ## How it works
 
 **The page** asks `/overlay.json` as before and adds `lyrics=1` or `lyrics=0` if its address
-says so. If lyrics are wanted, the answer names a version of them, which changes with the song,
-with better lyrics for the same song, and with the shift. Only then does the page fetch
-`/page/lyrics/<version>`, so the text does not travel once a second. The version is `null`
-while there is nothing to show. It works out the line itself from the place in the song and
+says so. If lyrics are wanted, the answer names their address, `/page/lyrics/<number>`. The number
+follows from the content, so it changes with the song, with better lyrics for the same song,
+and with the shift. The page fetches an address once, so the text does not travel every second.
+The address is `null` while there is nothing to show. It works out the line itself from the place in the song and
 draws again at the moment the next word or line starts, not only 4 times a second.
 
 **The server** treats the new path like the others of the page: switched with the overlay, not
@@ -107,7 +107,7 @@ any other than the current one. Text is put into the page as text, never as HTML
 
 ## Tests
 
-- Server: the version is there only when wanted, by the switch or the address; it changes with
+- Server: the address is there only when wanted, by the switch or the query; it changes with
   the song, the lyrics and the shift; the path is closed with the overlay off and to other
   websites and sandboxed frames, and open with the API off; `/api/lyrics` has not changed.
 - Loading: nothing without the switch; the current and the next song with it, also with the
