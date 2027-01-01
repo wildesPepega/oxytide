@@ -53,15 +53,17 @@ body {
 .lyrics {
   --line-min: 14;
   --line-lines: 2;
+  --sung: #fff;
+  --to-sing: #b0b0b0;
   position: fixed;
   z-index: -1;
   left: 10px;
   bottom: calc(16px + var(--card-height, 0px));
   width: var(--card-width, 320px);
   padding: 4px 4px 2px;
-  overflow: hidden; /* a shadow past the edge would widen a picture that is cut to what is there */
+  overflow: clip visible; /* a shadow past the edge would widen a picture that is cut to what is there */
+  clip-path: inset(-100vh -9px 0); /* only the line that leaves may stand out, at the top */
   font: 700 20px/1.25 Onest, sans-serif;
-  color: #fff;
   text-shadow:
     1px 0 rgb(0 0 0 / 0.55),
     0 1px rgb(0 0 0 / 0.55),
@@ -77,6 +79,7 @@ body {
 :where(.card-at-top) .lyrics {
   top: calc(14px + var(--card-height, 0px));
   bottom: auto;
+  overflow: hidden;
 }
 
 .shown.has-lyrics .lyrics {
@@ -90,12 +93,73 @@ body {
 
 .line {
   overflow-wrap: anywhere;
-  color: #b0b0b0;
+  color: var(--to-sing);
+  transform-origin: 0 0;
 }
 
 .sung {
-  color: #fff;
+  color: var(--sung);
+  animation: brighten var(--word-time, 0s) linear;
 }
+
+/* A word in one piece fills: a bright copy uncovers over it. Without animations the copy stays hidden and the word
+   itself turns bright at its start. */
+.line > [data-text] {
+  --unsung: inset(-0.3em 100% -0.3em 0);
+  position: relative;
+}
+
+.line > .from-right {
+  --unsung: inset(-0.3em 0 -0.3em 100%);
+}
+
+.line > [data-text]::after {
+  content: attr(data-text);
+  position: absolute;
+  left: 0; /* without a top, it stands on the same baseline in any font */
+  clip-path: var(--unsung);
+  color: var(--sung);
+  text-shadow: none;
+  white-space: pre;
+}
+
+.sung[data-text] {
+  animation-name: wait;
+}
+
+.line > .sung::after {
+  animation: fill var(--word-time, 0s) linear;
+}
+
+.growing {
+  animation: grow 0.4s cubic-bezier(0.22, 0.8, 0.25, 1);
+}
+
+.appearing {
+  animation: appear 0.4s ease-out;
+}
+
+.next-line.appearing {
+  animation: rise 0.28s 0.12s ease-out backwards;
+}
+
+.leaving {
+  position: absolute;
+  animation: leave 0.4s cubic-bezier(0.22, 0.8, 0.25, 1) forwards;
+}
+
+.leaving > .sung,
+.leaving > .sung::after {
+  animation: none;
+}
+
+@keyframes brighten { from { color: var(--to-sing); } }
+@keyframes wait { from, to { color: var(--to-sing); } }
+@keyframes fill { from { clip-path: var(--unsung); } to { clip-path: inset(-0.3em -0.1em); } }
+@keyframes grow { from { transform: var(--small); } }
+@keyframes appear { from, 20% { opacity: 0; } }
+@keyframes rise { from { transform: translateY(8px); opacity: 0; } }
+@keyframes leave { 45% { opacity: 0; } to { transform: translateY(var(--up)); opacity: 0; } }
 
 /* As high without a text, so that the line above it does not jump. */
 .next-line {
@@ -127,6 +191,7 @@ body {
   bottom: 10px;
   width: auto;
   height: 106px;
+  overflow: hidden;
   background: rgb(0 0 0 / 0.004);
   font-size: 30px;
   line-height: 1.25;

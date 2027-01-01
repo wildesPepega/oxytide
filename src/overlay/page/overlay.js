@@ -23,6 +23,8 @@ const NEXT_LINE_EARLY = 5;
 const NO_PICTURE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 /** White has a contrast of 6 on a ground of this luminance, and still 4.5 at an opacity of 80 %. */
 const BLUR_LIGHT = 0.125;
+/** Letters of Hebrew, Arabic and their neighbours. */
+const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
 const COLORS = ["dark", "deep", "mid", "light", "soft", "mute"];
 
 const root = document.documentElement;
@@ -58,6 +60,9 @@ let lyrics = null;
 let isLoadingLyrics = false;
 /** The line in the page, null for none. Undefined: it has to be put there again. */
 let line;
+/** The next line in the page, and the lyrics that both are from. */
+let nextLine = null;
+let linesOf = null;
 /** The timer for the next word or line. */
 let nextWord = 0;
 
@@ -307,13 +312,15 @@ function fitTitle() {
   fit(box, song.title, put, { least: setting("--title-min", Infinity), lines: setting("--title-lines", 1) });
 }
 
-/** Puts `line` into the page, each word in a `<span>` of its own. */
+/** Puts `line` into the page, each word in a `<span>` of its own, without any motion that is on its way. */
 function putLine() {
   const card = part("card").getBoundingClientRect();
   // not innerHeight: before Chromium 128 it counts other points than the card with ?scale
   const end = document.body.getBoundingClientRect().bottom;
   states.toggle("card-at-top", card.height > 0 && card.top < end - card.bottom);
   const box = part("line");
+  box.classList.remove("growing", "appearing");
+  document.querySelector(".leaving")?.remove();
   const put = text => {
     const words = text.split(" ").map(word => {
       const span = document.createElement("span");
@@ -324,6 +331,91 @@ function putLine() {
   };
   if (!line) box.replaceChildren();
   else fit(box, line.text, put, { least: setting("--line-min", Infinity, "lyrics"), lines: setting("--line-lines", 2, "lyrics"), wrapsFirst: true });
+  for (const word of box.children) {
+    if (word.getClientRects().length > 1) continue;
+    word.dataset.text = word.textContent;
+    word.classList.toggle("from-right", RIGHT_TO_LEFT.test(word.textContent));
+  }
+}
+
+/** Runs a motion of base.css or the theme, then calls `end`: at once if motion is switched off. */
+function move(element, motion, end = () => element.classList.remove(motion)) {
+  element.classList.add(motion);
+  Promise.all(element.getAnimations().map(each => each.finished)).then(end, () => {});
+}
+
+/** The middle of the first letter in `element`, null if it is not displayed. */
+function firstLetter(element) {
+  const range = document.createRange();
+  const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode();
+  range.setStart(text, 0);
+  range.setEnd(text, 1);
+  const { left, top, width, height } = range.getBoundingClientRect();
+  return height > 0 ? { x: left + width / 2, y: top + height / 2 } : null;
+}
+
+/** Puts another line into the page. It grows from its place as the next line if it stood there, and the old one
+    leaves upwards. */
+function changeLine(to) {
+  const box = part("line");
+  const next = part("next-line");
+  const page = document.body;
+  const unit = parseFloat(getComputedStyle(page).width) / page.getBoundingClientRect().width;
+  const size = element => parseFloat(getComputedStyle(element).fontSize);
+  const small = to && nextLine?.text === to.text ? firstLetter(next) : null;
+  const old = box.cloneNode(true);
+  // a line that is still growing leaves from where it is
+  const { transform, opacity } = getComputedStyle(box);
+  box.classList.remove("growing", "appearing");
+  const before = box.getBoundingClientRect();
+
+  line = to;
+  putLine();
+  const after = box.getBoundingClientRect();
+  const large = small && firstLetter(box);
+  if (large) {
+    const by = size(next) / size(box);
+    const [x, y] = [small.x - after.left - by * (large.x - after.left), small.y - after.top - by * (large.y - after.top)];
+    box.style.setProperty("--small", `translate(${x * unit}px, ${y * unit}px) scale(${by})`);
+  }
+  if (to) move(box, large ? "growing" : "appearing");
+  if (old.childElementCount === 0) return;
+  old.className = "line";
+  // a little wider, or rounding could wrap it anew
+  Object.assign(old.style, { position: "absolute", top: 0, left: 0, width: `${before.width * unit + 0.02}px` });
+  part("lyrics").append(old);
+  const at = old.getBoundingClientRect();
+  Object.assign(old.style, { top: `${(before.top - at.top) * unit}px`, left: `${(before.left - at.left) * unit}px`, transform, opacity });
+  old.style.setProperty("--up", `${-(after.height || before.height) * unit}px`);
+  move(old, "leaving", () => old.remove());
+}
+
+/** Shows how far the song is in each word. */
+function fillWords(time) {
+  [...part("line").children].forEach((word, i) => {
+    const { start, end } = line.words[i] ?? { start: line.start, end: line.start };
+    if (start > time) {
+      word.classList.remove("sung");
+      return;
+    }
+    const isNew = !word.classList.contains("sung");
+    if (isNew) {
+      word.style.setProperty("--word-time", `${end - start}s`);
+      word.classList.add("sung");
+      word.fillings = word.getAnimations({ subtree: true });
+    }
+    for (const filling of word.fillings) {
+      const place = (time - start) * 1000;
+      if (place >= filling.effect.getComputedTiming().endTime) {
+        if (filling.playState !== "finished") filling.finish();
+        continue;
+      }
+      // Between two pictures the clock of an animation stands still.
+      if (isNew || Math.abs(filling.currentTime - place) > 100) filling.currentTime = place;
+      if (!isRunning()) filling.pause();
+      else if (filling.playState === "paused") filling.play();
+    }
+  });
 }
 
 /** Fetches the lyrics that were told last, if they are not here. The card does not wait for them. */
@@ -348,15 +440,29 @@ function drawLyrics(place) {
   const next = lines.find((each, i) => i > at && each.text);
   const isNextDue = Boolean(next) && next.start - time <= NEXT_LINE_EARLY;
   const isThere = Boolean(sung) || isNextDue;
+  const isSeen = states.contains("shown") && states.contains("has-lyrics");
   states.toggle("has-lyrics", isThere);
   // In a break the last line stays in the page while it fades out.
   if (isThere || !lyrics) {
-    if (line !== sung) {
+    // Better lyrics for the same song can have the same line.
+    const isOther = (was, now) => was !== now && (linesOf === lyrics || was?.text !== now?.text);
+    const moves = isSeen && lyrics;
+    if (moves && line !== undefined && isOther(line, sung)) {
+      changeLine(sung);
+    } else if (line !== sung) {
       line = sung;
       putLine();
     }
-    write("next-line", isNextDue ? next.text : "");
-    [...part("line").children].forEach((word, i) => word.classList.toggle("sung", !(line.words[i]?.start > time)));
+    const due = isNextDue ? next : null;
+    const nextBox = part("next-line");
+    write("next-line", due?.text ?? "");
+    if (isOther(nextLine, due)) {
+      nextBox.classList.remove("appearing");
+      if (moves && due) move(nextBox, "appearing");
+    }
+    nextLine = due;
+    linesOf = lyrics;
+    fillWords(time);
   }
   const changes = [...(sung?.words.map(word => word.start) ?? []), lines[at + 1]?.start, next?.start - NEXT_LINE_EARLY];
   return Math.min(...changes.filter(change => change > time)) - time;

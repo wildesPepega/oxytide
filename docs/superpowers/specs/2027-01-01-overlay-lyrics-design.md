@@ -35,7 +35,7 @@ And nobody asked who would row     the next line, small
 ```
 
 - **Words light up one by one** where the lyrics have times for words. Otherwise the whole
-  line is lit from its start. Nothing slides or fills up.
+  line is lit from its start. How they move is described under [Motion](#motion).
 - **The text** is white with a dark edge and shadow, so it needs no box behind it.
 - **A long line** wraps to two lines, then gets smaller, and is cut off with "…" last.
 - **The next line** shows from 5 seconds before it starts. In a break there is only that one,
@@ -94,6 +94,7 @@ each word is a `span`, with the class `sung` once it was sung. `body` has the cl
 | `--line-min` | Set on `lyrics`: a long line shrinks down to this size in points. |
 | `--line-lines` | Set on `lyrics`: it may take so many lines, usually `2`. |
 | `--sung`, `--to-sing` | Set on `lyrics`: the colours of the words that were sung and of those to come. |
+| `--word-time` | On each word with `sung`: how long it is sung. |
 
 Without a word in the theme, the lyrics stand 10 points from the left and 8 points above a card
 that is 10 points from the bottom. If the card is nearer to the top of the page, `body` has the

@@ -1587,10 +1587,10 @@ mod tests {
     ];
     const STATES: &[&str] = &["shown", "has-wave", "no-next", "no-quality", "has-lyrics", "only-lyrics", "card-at-top"];
     const COLORS: &[&str] = &["dark", "mid", "light", "soft", "mute", "deep"];
-    const PROPERTIES: &[&str] = &["wave-bars", "wave-bar", "title-min", "title-lines", "line-min", "line-lines"];
+    const PROPERTIES: &[&str] = &["wave-bars", "wave-bar", "title-min", "title-lines", "line-min", "line-lines", "sung", "to-sing"];
 
     fn is_variable(name: &str) -> bool {
-        ["progress", "played", "wave", "blur", "card-width", "card-height"].contains(&name) || COLORS.contains(&name.strip_prefix("next-").unwrap_or(name))
+        ["progress", "played", "wave", "blur", "card-width", "card-height", "word-time"].contains(&name) || COLORS.contains(&name.strip_prefix("next-").unwrap_or(name))
     }
 
     /// The names that stand in `css` behind each `start`.
@@ -1630,6 +1630,7 @@ mod tests {
             (".crad { }", Some("crad")),
             (".card { color: var(--next-soft, var( --drak)); }", Some("drak")),
             (".card { --mine: 1; }", Some("mine")),
+            (".lyrics { --sung: gold; --to-sing: grey; } .line .sung { animation: none var(--word-time); }", None),
             (".card { background: url( 'data:image/png;base64,AA==' ); }", None),
             (".card { background: URL(a.png); }", Some("an address")),
             ("@import \"a.css\";", Some("an address")),
