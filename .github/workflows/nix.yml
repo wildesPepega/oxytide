@@ -36,13 +36,19 @@ jobs:
       - run: nix flake check -L
       - name: The program finds the libraries it opens at run time
         run: |
-          nix build -L .#oxytide
-          for lib in libEGL.so.1 libGL.so.1 libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0 \
-                     libwayland-cursor.so.0 libwayland-egl.so.1 libX11.so.6 libXcursor.so.1 libXi.so.6 libXrandr.so.2; do
-            found=
-            for dir in $(readelf -d result/bin/oxytide | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' | tr : ' '); do
-              [ -e "$dir/$lib" ] && found=$dir/$lib
+          for package in oxytide oxytide-source; do
+            echo "== $package"
+            nix build -L ".#$package"
+            for lib in libEGL.so.1 libGL.so.1 libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0 \
+                       libwayland-cursor.so.0 libwayland-egl.so.1 libX11.so.6 libXcursor.so.1 libXi.so.6 libXrandr.so.2; do
+              found=
+              for dir in $(readelf -d result/bin/oxytide | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' | tr : ' '); do
+                [ -e "$dir/$lib" ] && found=$dir/$lib
+              done
+              echo "$lib: ${found:-MISSING}"
+              [ -n "$found" ]
             done
-            echo "$lib: ${found:-MISSING}"
-            [ -n "$found" ]
+            # Ubuntu's ldd would use Ubuntu's loader and glibc
+            loader=$(readelf -l result/bin/oxytide | sed -n 's/.*interpreter: \(.*\)\]/\1/p')
+            "$loader" --list result/bin/oxytide
           done

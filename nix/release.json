@@ -1,0 +1,9 @@
+{
+  "version": "1.8.0",
+  "sha256": {
+    "oxytide-jam-server-linux-aarch64": "c329a96cf9e7e785192458dc00c4f3e8105ee51c3536dc84e3c1221bddcdd97f",
+    "oxytide-jam-server-linux-x86_64": "29ab75a2488bc5433d4f587f5e2a2a2c570303f53bd6ccfabf12eb96798ca023",
+    "oxytide-linux-x86_64": "182f7f5d5ace83fd1fc966a59e55f2b97ac86fcde03b093c022d7e2f423d3ba2",
+    "oxytide-macos-universal.zip": "aab40a862a22c8daef3d1a1bdbb0f371c653edaf64aac19d651012cb70868636"
+  }
+}
